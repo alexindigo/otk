@@ -770,6 +770,124 @@ for (const reason of ["missing", "unmeasurable", "remapped away"] as const) {
   });
 }
 
+Deno.test("paint samples wait for transcript geometry after a held-page replacement", async () => {
+  await viewportFixture(async ({ pane, height, flush }) => {
+    const lease = acquireViewport(pane), { owner } = lease;
+    const unregister = owner.register({
+      id: "transcript",
+      depth: 1,
+      anchor: () => undefined,
+      resolve: () => undefined,
+      prompt: () => undefined,
+      openingTop: () => 1200,
+    });
+    try {
+      height(1200);
+      owner.sessionOpened({});
+      await Promise.resolve();
+      flush();
+      assertEquals(owner.paintMetrics()?.scrollTop, 1100);
+
+      const release = owner.hold();
+      try {
+        height(2300);
+        owner.layout();
+        flush();
+        assertEquals(owner.paintMetrics(), undefined);
+      } finally {
+        release();
+      }
+      flush();
+      await Promise.resolve();
+      assertEquals(owner.paintMetrics()?.scrollTop, 2200);
+    } finally {
+      unregister();
+      lease.release();
+    }
+  }, { tail: false });
+});
+
+for (
+  const reason of [
+    "zero-height tail",
+    "hidden tail",
+    "zero-height anchor",
+    "ready empty projection",
+  ] as const
+) {
+  Deno.test(`SessionOpened settles by content end with a ${reason}`, async () => {
+    await viewportFixture(async ({ pane, height, flush, writes }) => {
+      const lease = acquireViewport(pane), { owner } = lease;
+      const hidden = { isConnected: false } as HTMLElement;
+      const unbind = owner.bindTranscript({
+        isConnected: true,
+        contains: () => false,
+      } as unknown as HTMLElement);
+      let anchorHeight = 160, tailDemanded = false;
+      const unregister = owner.register({
+        id: "transcript",
+        depth: 1,
+        anchor: () => undefined,
+        prompt: () => undefined,
+        openingTop: (anchor) =>
+          anchor ? 250 : reason === "ready empty projection" ? 0 : 1200,
+        resolve: (_, measured) =>
+          !measured || anchorHeight > 0 ? 250 : undefined,
+        // Model the old tail contract: a zero-extent or hidden key supplies no
+        // connected trailing row, even after every measurement has settled.
+        ...{ trailingRow: () => reason === "hidden tail" ? hidden : undefined },
+      });
+      const unsubscribe = owner.subscribe((demand) => {
+        if (demand && typeof demand === "object") {
+          if (!anchorHeight) return false;
+          owner.measure(() => {
+            anchorHeight = 0;
+            return true;
+          });
+          return true;
+        }
+        if (typeof demand !== "number" || tailDemanded) return false;
+        tailDemanded = true;
+        return true;
+      });
+      try {
+        height(1200);
+        owner.sessionOpened(
+          reason === "zero-height anchor"
+            ? {
+              source: { id: "transcript", anchor: { key: "saved", offset: 0 } },
+            }
+            : {},
+        );
+        await Promise.resolve();
+        flush();
+        assertEquals(tailDemanded, true);
+        assertEquals(
+          pane.scrollTop,
+          1100,
+          "the measured content end settles Follow",
+        );
+        assertEquals(writes(), 1);
+        assertEquals(owner.following(), true);
+        anchorHeight = 160;
+        owner.reconcileAfterDOM();
+        await Promise.resolve();
+        flush();
+        assertEquals(
+          pane.scrollTop,
+          1100,
+          "late validity does not restore an abandoned anchor",
+        );
+      } finally {
+        unsubscribe();
+        unregister();
+        unbind();
+        lease.release();
+      }
+    }, { tail: false });
+  });
+}
+
 Deno.test("SessionOpened settles the cold tail and descendants before its first position write", async () => {
   await viewportFixture(async ({ pane, height, flush, writes }) => {
     const lease = acquireViewport(pane), { owner } = lease;
