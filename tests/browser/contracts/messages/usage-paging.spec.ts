@@ -127,13 +127,13 @@ test("messages.complete-usage-pages-duplicates-held-reload", {
       .toBeCloseTo(total, 6);
   };
   await page.goto(state.url + "/#/local/tstv1-core");
-  await hydration("102 model calls · 102 tokens · $1.02");
-  await summary("102 model calls · 102 tokens · $1.02", 1.02);
+  await hydration("102 model calls · 102 · $1.02");
+  await summary("102 model calls · 102 · $1.02", 1.02);
   await page.reload();
   await hydration(
-    "102 model calls · 102 tokens · $1.02",
+    "102 model calls · 102 · $1.02",
   );
-  await expect(last).toHaveText("102 model calls · 102 tokens · $1.02");
+  await expect(last).toHaveText("102 model calls · 102 · $1.02");
   const detailBodyReads = (await state.observe<Observation>()).calls.length;
   await hoverUsage();
   const rows = page.locator(".otk-usage-breakdown tbody tr");
@@ -200,25 +200,25 @@ test("messages.complete-usage-pages-duplicates-held-reload", {
   );
   await noDetailBodyReads();
   await control("succeed");
-  await summary("1 model call · 2 tokens · $0.02", 1.04);
+  await summary("1 model call · 2 · $0.02", 1.04);
   await control("succeed");
-  await summary("1 model call · 5 tokens · $0.05", 1.07);
+  await summary("1 model call · 5 · $0.05", 1.07);
   await control("hold");
   await noDetailBodyReads();
   await page.reload();
-  await hydration("1 model call · 5 tokens · $0.05");
-  await expect(last).toHaveText("1 model call · 5 tokens · $0.05");
+  await hydration("1 model call · 5 · $0.05");
+  await expect(last).toHaveText("1 model call · 5 · $0.05");
   await hoverUsage();
   await expect.poll(() => state.observe<Observation>().then((o) => o.held))
     .toBe(true);
   await control("succeed");
-  await summary("1 model call · 7 tokens · $0.07", 1.09);
+  await summary("1 model call · 7 · $0.07", 1.09);
   await control("succeed");
-  await summary("1 model call · 9 tokens · $0.09", 1.11);
+  await summary("1 model call · 9 · $0.09", 1.11);
   await noDetailBodyReads();
   await page.reload();
-  await hydration("1 model call · 9 tokens · $0.09");
-  await summary("1 model call · 9 tokens · $0.09", 1.11);
+  await hydration("1 model call · 9 · $0.09");
+  await summary("1 model call · 9 · $0.09", 1.11);
   await noDetailBodyReads();
   expect(documents).toHaveLength(4);
 });

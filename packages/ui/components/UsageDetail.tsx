@@ -3,18 +3,17 @@ import ScalarMeter from "./ScalarMeter.tsx";
 import "./TurnUsage.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
 import { For, Show } from "solid-js";
-import { exactCount, type TurnUsage as Usage, usageTokens } from "@otk/client";
+import { exactCount, tokenCount, type TurnUsage as Usage } from "@otk/client";
 import { timingExplanation, workingTimeValue } from "@otk/client";
 import TimeValue from "./TimeValue.tsx";
 import UsageCost from "./UsageCost.tsx";
+import UsageTokenCount from "./UsageTokenCount.tsx";
 import type { FailureValue } from "@otk/client";
 
 /** Presentation only; the usage owner supplies every call, price and clock. */
 export default function UsageDetail(
   props: { usage?: Usage; error?: string | FailureValue; showCost: boolean },
 ): import("solid-js").Element {
-  const count = (value: number | null) =>
-    value === null ? "Not reported" : exactCount(value);
   return (
     <div class="otk-usage-detail">
       <Show when={props.usage}>
@@ -27,20 +26,30 @@ export default function UsageDetail(
             <div
               data-usage-summary="context"
               role="group"
-              aria-label={`Context peak: ${count(usage().contextPeak)} tokens`}
-              title={`${count(usage().contextPeak)} tokens`}
+              aria-label={`Context peak: ${
+                usage().contextPeak === null
+                  ? "Not reported"
+                  : tokenCount(usage().contextPeak!).label
+              }`}
             >
               <dt>Context peak</dt>
-              <dd>{usageTokens(usage().contextPeak)}</dd>
+              <dd>
+                <DetailCount value={usage().contextPeak} compact />
+              </dd>
             </div>
             <div
               data-usage-summary="tokens"
               role="group"
-              aria-label={`Total tokens: ${count(usage().tokens)}`}
-              title={`${count(usage().tokens)} tokens`}
+              aria-label={`Total tokens: ${
+                usage().tokens === null
+                  ? "Not reported"
+                  : exactCount(usage().tokens!)
+              }`}
             >
               <dt>Total tokens</dt>
-              <dd>{usageTokens(usage().tokens)}</dd>
+              <dd>
+                <DetailCount value={usage().tokens} compact />
+              </dd>
             </div>
             <Show when={props.showCost}>
               <div data-usage-summary="cost">
@@ -119,7 +128,9 @@ export default function UsageDetail(
                       </td>
                       <td>
                         <span class="otk-usage-context">
-                          <span>{count(call().context)}</span>
+                          <span>
+                            <DetailCount value={call().context} />
+                          </span>
                           <ScalarMeter
                             variant="usage"
                             percent={usage().contextPeak &&
@@ -133,7 +144,11 @@ export default function UsageDetail(
                         each={call().categories}
                         keyed={(category) => category.label}
                       >
-                        {(category) => <td>{count(category().tokens)}</td>}
+                        {(category) => (
+                          <td>
+                            <DetailCount value={category().tokens} />
+                          </td>
+                        )}
                       </For>
                       <Show when={props.showCost}>
                         <td>
@@ -156,14 +171,16 @@ export default function UsageDetail(
               <tfoot role="rowgroup">
                 <tr role="row">
                   <th scope="row" colspan="2" aria-colspan={2}>Total</th>
-                  <td>{count(usage().context)}</td>
+                  <td>
+                    <DetailCount value={usage().context} />
+                  </td>
                   <For
                     each={usage().categories}
                     keyed={(category) => category.label}
                   >
                     {(category) => (
                       <td>
-                        <span>{count(category().tokens)}</span>
+                        <DetailCount value={category().tokens} />
                         <Show
                           when={props.showCost && category().cost !== null}
                         >
@@ -213,5 +230,18 @@ export default function UsageDetail(
         )}
       </Show>
     </div>
+  );
+}
+
+function DetailCount(props: { value: number | null; compact?: boolean }) {
+  return (
+    <Show when={props.value !== null} fallback="Not reported">
+      <UsageTokenCount
+        count={tokenCount(
+          props.value!,
+          props.compact ? "compact-audited" : "exact",
+        )}
+      />
+    </Show>
   );
 }

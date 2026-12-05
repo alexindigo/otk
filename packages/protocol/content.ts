@@ -370,6 +370,8 @@ export interface Activity {
   /** Independent agent control; title contains only the remaining heading. */
   entity?: { label: string; sessionID?: string };
   detail?: string;
+  /** Reported before/after context counts, not a prose fragment. */
+  tokenRange?: { from: number; to: number };
   parameters?: ActivityParameter[];
   body?: Block[];
   child?: ChildRef;

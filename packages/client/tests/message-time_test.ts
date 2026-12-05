@@ -128,8 +128,15 @@ Deno.test("live usage and a saved footer share reported facts, not placeholders"
     segments: [],
     showCost: true,
   });
-  assertEquals(saved.facts, ["2 model calls", "15 tokens", "$0.01"]);
-  assertEquals(turnUsageLabel(live, true).summary, saved.facts.join(" · "));
+  assertEquals(saved.facts, [
+    "2 model calls",
+    { display: "15", label: "15 tokens" },
+    "$0.01",
+  ]);
+  assertEquals(
+    turnUsageLabel(live, true).summary,
+    "2 model calls · 15 tokens · $0.01",
+  );
   assertEquals(messagePresentation(reply, undefined, "saved").facts, []);
   assertEquals(
     turnUsageLabel(messagePresentation(reply).usage!, false).summary,

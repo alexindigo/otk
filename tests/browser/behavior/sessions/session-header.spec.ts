@@ -71,7 +71,10 @@ test("sessions.header-title-and-usage-fit-on-one-line", {
 
   await page.setViewportSize({ width: 1280, height: 800 });
   await expect(meter).toBeVisible();
-  await expect(meter).toContainText(/\d+ tokens?/);
+  const count = meter.locator(".otk-token-count");
+  await expect(count).toHaveText(/^[\d,]+$/);
+  await expect(count).toHaveAccessibleName(/^[\d,]+ tokens?$/);
+  await expect(count.locator("svg")).toBeVisible();
   await expect(meter.locator(".otk-context-bar")).toBeVisible();
   await expect(meter.locator(".otk-usage-cost")).toBeVisible();
   const rects = await header.evaluate(headerTextLines);

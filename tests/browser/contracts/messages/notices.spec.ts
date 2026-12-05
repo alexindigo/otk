@@ -232,7 +232,9 @@ test.describe("V2 records", () => {
       '[data-native-record="opencode-v2/compaction"]',
     );
     await expect(compaction).toContainText("Context compacted");
-    await expect(compaction).toContainText("439.7K to 2.9K tokens");
+    await expect(compaction.locator(".otk-token-count")).toHaveAccessibleName(
+      "439.7K to 2.9K tokens",
+    );
     await compaction.locator(".otk-boundary-plate").click();
     await expect(compaction.locator("strong")).toHaveText("Compaction summary");
     await expect(page.locator('[data-native-record="opencode-v2/retry"]'))

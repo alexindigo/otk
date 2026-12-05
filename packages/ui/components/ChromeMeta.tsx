@@ -7,8 +7,10 @@ import {
   META_SEPARATOR,
   metaParts,
   type TimeText as Time,
+  type TokenCount,
 } from "@otk/client";
 import TimeText from "./TimeText.tsx";
+import UsageTokenCount from "./UsageTokenCount.tsx";
 import { TreeNode } from "./Tree.tsx";
 import { BoundDisclosure } from "./Disclosure.tsx";
 import { MetaItem } from "./MetaRow.tsx";
@@ -20,14 +22,18 @@ export { metaList } from "@otk/client";
 
 /** The same metadata flow, with structured values rendered by their presenter. */
 export function MetaText(
-  props: { items: readonly (string | Time | undefined | false)[] },
+  props: { items: readonly (string | Time | TokenCount | undefined | false)[] },
 ): Element {
   return (
     <For each={metaParts(props.items)}>
       {(item, index) => (
         <>
           {index() ? META_SEPARATOR : ""}
-          {typeof item === "string" ? item : <TimeText time={item} />}
+          {typeof item === "string"
+            ? item
+            : "display" in item
+            ? <UsageTokenCount count={item} reserveLabelSpace />
+            : <TimeText time={item} />}
         </>
       )}
     </For>

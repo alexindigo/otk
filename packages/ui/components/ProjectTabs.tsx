@@ -52,6 +52,8 @@ import { MAX_SESSION_TITLE } from "@otk/protocol";
 import EdgeTriangle from "./EdgeTriangle.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
 import UsageCost from "./UsageCost.tsx";
+import UsageTokenCount from "./UsageTokenCount.tsx";
+import { tokenCount } from "@otk/client";
 import ScalarMeter from "./ScalarMeter.tsx";
 import { ChevronIcon, PlusIcon } from "./ChromeIcons.tsx";
 import {
@@ -66,7 +68,6 @@ import {
   chooseSessionTask,
   createTaskControls,
 } from "../features/task-controls.ts";
-import { countLabel } from "./tools/count.ts";
 import { contextTarget } from "./context-target.ts";
 import type { SessionContextTarget } from "../features/session-context.ts";
 import CrumbRow from "./CrumbRow.tsx";
@@ -535,12 +536,7 @@ export default function ProjectTabs(props: {
   const cost = () => sessionSummary(props.entry)?.cost ?? undefined;
   const shownCost = () => props.showCost === false ? undefined : cost();
   const contextRange = () =>
-    countLabel(
-      meter().limit!,
-      "token",
-      undefined,
-      `${exactCount(meter().tokens!)} of ${exactCount(meter().limit!)}`,
-    );
+    `${exactCount(meter().tokens!)} of ${tokenCount(meter().limit!).label}`;
   return (
     <section
       ref={orderInput}
@@ -743,7 +739,7 @@ export default function ProjectTabs(props: {
                   : "Session context and cost"}
                 title={meter().tokens === undefined
                   ? "Session cost"
-                  : `${"Session context"}; latest reported context tokens; ${
+                  : `Session context; ${tokenCount(meter().tokens!).label}; ${
                     meter().phase === "pending"
                       ? "limit pending"
                       : meter().limit === undefined
@@ -758,14 +754,10 @@ export default function ProjectTabs(props: {
                 data-limit-phase={meter().phase}
               >
                 <Show when={meter().tokens !== undefined}>
-                  <span>
-                    {countLabel(
-                      meter().tokens!,
-                      "token",
-                      undefined,
-                      exactCount(meter().tokens!),
-                    )}
-                  </span>
+                  <UsageTokenCount
+                    count={tokenCount(meter().tokens!)}
+                    reserveLabelSpace
+                  />
                   <ScalarMeter
                     variant="context"
                     percent={meter().fraction === undefined

@@ -157,7 +157,7 @@ test("messages.reading-column-renderers-metadata-retry-tab-title", {
       "test/reported-model",
       "6s",
       "interrupted",
-      "76 tokens · $0.25",
+      "76 · $0.25",
     ]
   ) {
     await expect(page.locator("[data-role=assistant] .otk-message-footer"))
