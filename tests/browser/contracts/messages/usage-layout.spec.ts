@@ -284,6 +284,7 @@ test.describe("real hover intent", () => {
   test("messages.usage-hover-rest-focus-grace", {
     tag: ["@messages", "@contracts"],
   }, async ({ isolatedState: state, page }, info) => {
+    await page.clock.install();
     await page.goto(`${state.url}/#/local/tstv1-core`);
     await expect(page.locator(trigger)).toBeAttached();
     await page.evaluate(() => document.fonts.ready);
@@ -327,20 +328,28 @@ test.describe("real hover intent", () => {
     await expect(promptBox(page)).toBeFocused();
     await page.locator(scroll).hover();
     await hoverInterval(page, 200, true);
-    // Resolve the re-entry point before leaving. Locator actionability checks
-    // themselves can consume the entire real 150ms grace interval.
+    // Keep native pointer hit-testing, but don't let runner round trips consume
+    // the grace. Leave and re-enter 60ms apart on the browser's paused clock.
     const reentry = await point(page, scroll);
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
     await away();
-    await hoverInterval(page, 60, true);
+    await page.clock.runFor(60);
+    await expect(page.locator(panel)).toBeVisible();
     await page.mouse.move(reentry.x, reentry.y);
-    await hoverInterval(page, 200, true);
+    await expect(page.locator(`${scroll}:hover`)).toBeAttached();
+    await page.clock.runFor(200);
+    await expect(page.locator(panel)).toBeVisible();
+    expect(await page.evaluate("hoverTimes.closed")).toBeUndefined();
     await away();
+    await page.clock.runFor(149);
+    await expect(page.locator(panel)).toBeVisible();
+    await page.clock.runFor(1);
     await expect(page.locator(panel)).toHaveCount(0);
     const closed = await page.evaluate<number>(
       "hoverTimes.closed-hoverTimes.leave",
     );
     expect(closed).toBeGreaterThanOrEqual(150);
-    expect(closed).toBeLessThan(500);
+    // Keyboard focus opens without advancing the hover clock, in either motion mode.
     await page.locator(trigger).focus();
     await expect(page.locator(panel)).toBeVisible();
     await page.keyboard.press("Escape");
@@ -356,11 +365,11 @@ test.describe("real hover intent", () => {
         "hoverTimes.open-hoverTimes.focus",
       );
       expect(focused).toBeGreaterThanOrEqual(0);
-      expect(focused).toBeLessThan(500);
       await page.keyboard.press("Escape");
       await expect(page.locator(panel)).toHaveCount(0);
       await page.keyboard.press("Tab");
     }
+    await page.clock.resume();
     await page.locator(trigger).hover();
     await hoverInterval(page, 250, false);
     await expect(page.locator(panel)).toBeVisible();
