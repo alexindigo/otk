@@ -43,6 +43,12 @@ The held settings scenes use this canonical profile too.
 path template save, and `project-inactive-held` holds Mark inactive for a quiet
 project in the sidebar.
 
+`composer-stop-held` opens the running parent and clicks its Stop button. The
+real `session.abort` request is held before it reaches the server. The capture
+requires the actual parent target, the pending button, and the still-running
+reply. It uses the existing toolbar bounds and seeds the visible project visit
+at 1280 px.
+
 The `display-dialog` and `image-dialog` region maps cover the frame and shadow
 at both the original top alignment and the centered position. Where the dialog
 shadow overlaps the crumbs or right panel, the dialog owns those pixels.
