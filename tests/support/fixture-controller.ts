@@ -14,6 +14,7 @@ import { seedProviderPackages } from "./provider-cache.ts";
 import { transportScenario } from "./transport-scenario.ts";
 import { nativeMessageScenario } from "./native-message-scenario.ts";
 import { pricedMessageProvider } from "./priced-message-provider.ts";
+import { prepareProjectSettings } from "./project-settings-fixture.ts";
 import { composerProfile } from "./composer-profile.ts";
 import { nativeComposerScenario } from "./native-composer-scenario.ts";
 import { delayedNativeRead } from "./delayed-native-read.ts";
@@ -462,8 +463,11 @@ try {
                   skill: "allow",
                 }
                 : undefined,
-              composer
-                ? composer.options
+              composer ? composer.options : profile === "project-settings"
+                ? {
+                  prepare: (owner) =>
+                    prepareProjectSettings(owner.directory, owner.kind),
+                }
                 : profile === "sessions-discovery"
                 ? { env: { OPENCODE_PRINT_LOGS: "1" } }
                 : [
@@ -788,9 +792,11 @@ try {
         case "beginTest": {
           if (lease || poisoned) throw new Error("Worker lease not clean");
           await resetPrefs();
-          if (profile === "sessions-discovery") {
-            // This isolated contract begins after native restart but before any
-            // sidecar-selected namespace or tool/catalog admission can wake it.
+          if (
+            profile === "sessions-discovery" || profile === "project-settings"
+          ) {
+            // Discovery observes the restarted native root. Project settings
+            // uses the same root whose inputs were prepared before native start.
             lease = {
               lease: crypto.randomUUID(),
               directory: fixture!.oc.directory,

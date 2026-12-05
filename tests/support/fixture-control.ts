@@ -115,6 +115,7 @@ export const profiles = {
   "messages-tool-states": "v1",
   "messages-priced": "v1",
   isolated: "v1",
+  "project-settings": "v1",
   "provider-hold": "v1",
   "transport-page": "v1",
   "transport-deleted-seen": "v1",
