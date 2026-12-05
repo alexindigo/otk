@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import {
+  checkpointQuarantine,
+  type QuarantinedCheckpoint,
+} from "./checkpoint-quarantine.ts";
 import { createState, type StateFactory } from "./state.ts";
 
 /** Each feature exports only its unsaved state, never credentials or server caches. */
@@ -149,6 +153,7 @@ export interface Reload {
     subscribe: (changed: () => void) => () => void,
   ): () => void;
   failure(): InputSaveFailure | undefined;
+  quarantined(): QuarantinedCheckpoint | undefined;
   subscribe(listener: () => void): () => void;
   readonly ready: Promise<void>;
   readonly state: Readonly<{ pending: boolean }>;
@@ -173,45 +178,80 @@ export function createReload(options: {
   const owners = new Map<string, ReloadOwner>();
   const storage = options.storage;
   const prefix = `${key}/input/`;
+  const quarantine = checkpointQuarantine(key, storage);
   const committed = new Map<string, string>();
   const durable = new Map<string, Map<string, Encoded>>();
   const dirty = new Set<string>();
   const listeners = new Set<() => void>();
   let failure: InputSaveFailure | undefined;
   let scheduled = false;
-  let saved: string | null | undefined;
   let unreadable = false;
   let pending = new Map<string, unknown>();
   let encoded: Encoded | undefined;
   let filesReady = false;
   const refs: ReloadFile[] = [];
   try {
-    saved = storage?.getItem(key);
-    if (saved) {
-      encoded = JSON.parse(saved);
-      pending = new Map(
-        decode(encoded!, undefined, refs) as [string, unknown][],
-      );
-    }
+    // Moving records changes the key index. Enumerate first so a corrupt
+    // record never causes a valid neighbor to be skipped.
+    const keys: string[] = [];
     for (let i = 0; i < (storage?.length ?? 0); i++) {
       const full = storage?.key?.(i);
-      if (!full?.startsWith(prefix)) continue;
-      const [name, id] = JSON.parse(full.slice(prefix.length)) as [
-        string,
-        string,
-      ];
-      const bytes = storage?.getItem(full);
-      if (bytes === null || bytes === undefined) continue;
-      const record = JSON.parse(bytes) as Encoded;
-      decode(record, undefined, refs);
-      committed.set(full, bytes);
-      const inputs = durable.get(name) ?? new Map();
-      inputs.set(id, record);
-      durable.set(name, inputs);
+      if (full) keys.push(full);
+    }
+    quarantine.load(keys);
+    readRecord(key, (raw, found) => {
+      const candidate = JSON.parse(raw) as Encoded;
+      const rows = decode(candidate, undefined, found);
+      if (
+        !Array.isArray(rows) ||
+        !rows.every((row) =>
+          Array.isArray(row) && row.length === 2 && typeof row[0] === "string"
+        )
+      ) throw new Error("Invalid reload owner directory");
+      pending = new Map(rows);
+      encoded = candidate;
+    });
+    for (const full of keys) {
+      if (!full.startsWith(prefix)) continue;
+      readRecord(full, (bytes, found) => {
+        const partition: unknown = JSON.parse(full.slice(prefix.length));
+        if (
+          !Array.isArray(partition) || partition.length !== 2 ||
+          typeof partition[0] !== "string" || typeof partition[1] !== "string"
+        ) {
+          throw new Error("Invalid reload input key");
+        }
+        const [name, id] = partition;
+        const record = JSON.parse(bytes) as Encoded;
+        decode(record, undefined, found);
+        committed.set(full, bytes);
+        const inputs = durable.get(name) ?? new Map();
+        inputs.set(id, record);
+        durable.set(name, inputs);
+      });
     }
   } catch (cause) {
     unreadable = true;
     console.error("Reload storage diagnostic", cause);
+  }
+  function readRecord(
+    full: string,
+    read: (raw: string, refs: ReloadFile[]) => void,
+  ) {
+    try {
+      const bytes = storage?.getItem(full);
+      if (bytes == null) return;
+      const found: ReloadFile[] = [];
+      try {
+        read(bytes, found);
+        refs.push(...found);
+      } catch {
+        quarantine.retain(full, bytes);
+      }
+    } catch (cause) {
+      unreadable = true;
+      console.error("Reload storage diagnostic", cause);
+    }
   }
   let hydrating = refs.length > 0 && !!options.files;
   const restore = (key: string, owner: ReloadOwner) => {
@@ -249,26 +289,27 @@ export function createReload(options: {
   for (const [key, owner] of Object.entries(options.owners ?? {})) {
     register(key, owner);
   }
-  const ready = options.files?.load(refs, !unreadable).then(() => {
-    if (hydrating) {
-      if (encoded) {
-        pending = new Map(
-          decode(encoded, options.files) as [string, unknown][],
-        );
+  const ready =
+    options.files?.load(refs, !unreadable && !quarantine.current()).then(() => {
+      if (hydrating) {
+        if (encoded) {
+          pending = new Map(
+            decode(encoded, options.files) as [string, unknown][],
+          );
+        }
+        hydrating = false;
+        for (const [key, owner] of owners) restore(key, owner);
       }
+      if (!unreadable) {
+        filesReady = true;
+        options.files?.restored?.(refs);
+      }
+    }, (cause) => {
       hydrating = false;
+      unreadable = true;
+      console.error("Reload attachment diagnostic", cause);
       for (const [key, owner] of owners) restore(key, owner);
-    }
-    if (!unreadable) {
-      filesReady = true;
-      options.files?.restored?.(refs);
-    }
-  }, (cause) => {
-    hydrating = false;
-    unreadable = true;
-    console.error("Reload attachment diagnostic", cause);
-    for (const [key, owner] of owners) restore(key, owner);
-  }) ?? Promise.resolve();
+    }) ?? Promise.resolve();
   const publishFailure = (next?: InputSaveFailure) => {
     if (next?.reason === failure?.reason) return;
     failure = next;
@@ -440,6 +481,7 @@ export function createReload(options: {
       });
     },
     failure: () => failure,
+    quarantined: quarantine.current,
     subscribe(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);

@@ -5,6 +5,8 @@ import type {
   RequestOptions,
 } from "./requests.ts";
 import { browserStorage, tryStorageOperation } from "./browser-storage.ts";
+import { isSessionID, type StorageProbe } from "@otk/protocol";
+import type { RequestTracker } from "./requests.ts";
 
 /** Per owner/key: keep the admitted flight and only the latest successor. */
 export interface IntentFlight<T> {
@@ -60,6 +62,11 @@ export interface HeldIntent<T> {
 
 export interface IntentCustody<T> {
   load(): Map<string, IntentFlight<HeldIntent<T>>>;
+  /** Hold saved choices outside the live model until their owner can prove them. */
+  restore(
+    accept: (slot: string, pair: IntentFlight<HeldIntent<T>>) => boolean,
+    ready: () => void,
+  ): boolean;
   save(entries: Iterable<readonly [string, IntentFlight<HeldIntent<T>>]>): void;
 }
 
@@ -70,6 +77,8 @@ export function intentWriteThrough<T>(options: {
   clientID: string;
   principal: string | undefined;
   decode(value: unknown): T;
+  check?: Pick<RequestTracker, "stageStorage">;
+  identify?(value: T): { method: string; sessionID?: string };
 }): IntentCustody<T> {
   const storage = options.storage ?? browserStorage();
   const key = JSON.stringify([
@@ -79,6 +88,8 @@ export function intentWriteThrough<T>(options: {
     options.principal,
   ]);
   type Pair = IntentFlight<HeldIntent<T>>;
+  const retained = new Map<string, [string, Pair, boolean?]>();
+  let loaded = false;
   function decodeHeld(value: unknown): HeldIntent<T> {
     const entry = value as HeldIntent<unknown>;
     if (
@@ -90,25 +101,109 @@ export function intentWriteThrough<T>(options: {
     return { ...entry, value: options.decode(entry.value) };
   }
   function load(): Map<string, Pair> {
-    const saved: [string, Pair][] = JSON.parse(
+    const saved: [string, Pair, boolean?][] = JSON.parse(
       tryStorageOperation(() => storage?.getItem(key)) ?? "[]",
     );
-    return new Map(saved.map(([id, pair]) => [id, {
-      flight: decodeHeld(pair.flight),
-      queued: pair.queued && decodeHeld(pair.queued),
-    }]));
+    return new Map(saved.flatMap(([id, pair, held]) => {
+      if (held) {
+        retained.set(pair.flight.intent.key, [id, pair, true]);
+        return [];
+      }
+      return [[id, {
+        flight: decodeHeld(pair.flight),
+        queued: pair.queued && decodeHeld(pair.queued),
+      }]];
+    }));
+  }
+  function restore(
+    accept: (slot: string, pair: Pair) => boolean,
+    ready: () => void,
+  ): boolean {
+    if (loaded) return retained.size > 0;
+    const saved = load();
+    loaded = true;
+    for (const [slot, pair] of saved) {
+      retained.set(pair.flight.intent.key, [slot, pair]);
+    }
+    for (const [slot, pair] of saved) {
+      const key = pair.flight.intent.key;
+      stageStoredIntent(
+        options.check,
+        options.identify,
+        pair,
+        (result, parked) => {
+          if (parked || result && !accept(slot, result)) {
+            retained.set(key, [slot, pair, true]);
+          } else retained.delete(key);
+          ready();
+        },
+      );
+    }
+    return saved.size > 0;
   }
   function save(entries: Iterable<readonly [string, Pair]>) {
-    const records = [...entries].map(([id, pair]) => [id, {
+    const active = [...entries];
+    const occupied = new Set(active.map(([id]) => id));
+    const selected = [...retained.values()].map(([slot, pair, parked]) =>
+      [slot, pair, parked || occupied.has(slot)] as const
+    );
+    const records = [...active, ...selected].map(([id, pair, parked]) => [id, {
       flight: persistedIntent(pair.flight),
       queued: pair.queued && persistedIntent(pair.queued),
-    }]);
+    }, ...(parked ? [true] : [])]);
     if (records.length) {
       const bytes = JSON.stringify(records);
       tryStorageOperation(() => storage?.setItem(key, bytes));
     } else tryStorageOperation(() => storage?.removeItem(key));
   }
-  return { load, save };
+  return { load, restore, save };
+}
+
+/** A missing receipt is not proof that an admitted effect never happened. */
+export function stageStoredIntent<T extends HeldIntent<unknown>>(
+  check: Pick<RequestTracker, "stageStorage"> | undefined,
+  identify:
+    | ((value: T["value"]) => { method: string; sessionID?: string })
+    | undefined,
+  pair: IntentFlight<T>,
+  ready: (pair: IntentFlight<T> | undefined, parked?: true) => void,
+): void {
+  if (!identify || !check?.stageStorage) return ready(pair);
+  const { method, sessionID } = identify(pair.flight.value);
+  const { clientID, key, origin } = pair.flight.intent;
+  const probe: StorageProbe = {
+    kind: "intent",
+    method,
+    intent: {
+      clientID,
+      key,
+      origin,
+      window: pair.flight.admission?.window,
+    },
+  };
+  const target: StorageProbe | undefined = isSessionID(sessionID)
+    ? { kind: "session", sessionID }
+    : undefined;
+  if (
+    !check.stageStorage(target ? [probe, target] : [probe], (lookup) => {
+      const state = lookup(probe).state;
+      if (state === "settled") {
+        if (!pair.queued || target && lookup(target).state === "orphan") {
+          return ready(undefined, pair.queued ? true : undefined);
+        }
+        return ready({ flight: pair.queued });
+      }
+      if (target && lookup(target).state === "orphan") {
+        return ready(undefined, true);
+      }
+      if (
+        state === "current" || state === "absent" && !pair.flight.admission
+      ) {
+        return ready(pair);
+      }
+      ready(undefined, true);
+    })
+  ) ready(pair);
 }
 
 function persistedIntent<T>({ value, intent, admission }: HeldIntent<T>) {

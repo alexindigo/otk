@@ -95,9 +95,25 @@ export function createProjectOrder(factory: StateFactory = createState, io?: {
       clientID,
       principal: conn.principal,
       decode: decodeProjectMove,
+      check: conn.requests,
+      identify: () => ({ method: "projects.move" }),
     });
     try {
-      for (const [key, pair] of storage.load()) choices.set(key, pair);
+      const journal = storage;
+      journal.restore((key, pair) => {
+        if (storage !== journal || choices.has(key)) return false;
+        choices.set(key, pair);
+        return true;
+      }, () => {
+        if (storage !== journal) return;
+        try {
+          remember();
+        } catch (cause) {
+          io.failed(cause);
+        }
+        publish();
+        pump();
+      });
     } catch (cause) {
       io.failed(cause);
     }
