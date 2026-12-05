@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { errorFeedback, type Feedback } from "@otk/client";
 import { createMemo, type Element, Show } from "solid-js";
-import { ComposerNoticeRow, noticeDismiss } from "./ComposerNotice.tsx";
+import { noticeDismiss } from "./ComposerNotice.tsx";
+import { NoticeRow } from "./NoticeFrame.tsx";
 import { ActivityIcon } from "./ChromeIcons.tsx";
 import "./OperationFeedback.css" with { type: "text" };
 import { feedbackState } from "./feedback-state.ts";
@@ -23,7 +24,7 @@ export default function OperationFeedback(
   const dismiss = () => props.onDismiss ?? props.feedback.dismiss;
   let frame: { focus(): void } | undefined;
   const row = (content: FailureFeedbackRow) => (
-    <ComposerNoticeRow
+    <NoticeRow
       focusable
       control={(control) => {
         frame = control;
@@ -42,7 +43,7 @@ export default function OperationFeedback(
         : content.actions}
     >
       {content.label}
-    </ComposerNoticeRow>
+    </NoticeRow>
   );
   return (
     <Show

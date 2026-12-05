@@ -13,7 +13,7 @@ import {
   savedPromptDraft,
 } from "@otk/client";
 import type { Preferences } from "@otk/protocol";
-import { ComposerNoticeRow } from "./ComposerNotice.tsx";
+import { NoticeRow } from "./NoticeFrame.tsx";
 import { RevertIcon } from "./ChromeIcons.tsx";
 import Message from "./Message.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
@@ -35,10 +35,10 @@ export function RevertSendChoice(
     <Show when={choice()}>
       {(pending) => (
         <div class="otk-permanence-choice">
-          <ComposerNoticeRow>
+          <NoticeRow>
             Sending makes the revert permanent
-          </ComposerNoticeRow>
-          <ComposerNoticeRow>
+          </NoticeRow>
+          <NoticeRow>
             <FittedActions
               items={[
                 {
@@ -68,7 +68,7 @@ export function RevertSendChoice(
                 },
               ]}
             />
-          </ComposerNoticeRow>
+          </NoticeRow>
         </div>
       )}
     </Show>
@@ -97,14 +97,14 @@ export function SavedBranchNotice(
         when={props.recoveryVisible !== false && state().recovery &&
           !state().permanence}
       >
-        <ComposerNoticeRow>
+        <NoticeRow>
           <BranchCopyRecovery owner={props.owner} />
-        </ComposerNoticeRow>
+        </NoticeRow>
       </Show>
       <Show when={props.statusVisible !== false && state().pending}>
-        <ComposerNoticeRow icon={RevertIcon} role="status">
+        <NoticeRow icon={RevertIcon} role="status">
           Saving the earlier conversation...
-        </ComposerNoticeRow>
+        </NoticeRow>
       </Show>
       <Show when={state().choice}>
         {(choice) => (
