@@ -6,7 +6,7 @@ import {
   assertThrows,
 } from "@std/assert";
 import type { Harness } from "@otk/harness";
-import type { OtkDb } from "@otk/store";
+import { OtkDb, SessionOwners, sessionOwnersMigrations } from "@otk/store";
 import { startApplication } from "../../../application.ts";
 import {
   ConfigError,
@@ -21,6 +21,50 @@ const descriptor = { id: kind, kind, upgradeOwner: kind };
 const startup = (
   run: (db: OtkDb) => void | Promise<void>,
 ) => [{ owner: kind, kind, run }];
+
+test("startup upgrades the existing sidecar with empty held transcript tables", async () => {
+  const { config } = loadServiceConfig({
+    defaultsPath,
+    env: { OTK_STATE_PATH: await fixture() },
+  });
+  const before = new OtkDb(
+    config.state.path,
+    [sessionOwnersMigrations],
+    config.storage,
+  );
+  try {
+    new SessionOwners(before).claim("host", ["existing"], 123);
+  } finally {
+    before.close();
+  }
+  const inspected = new Error("held transcript upgrade inspected");
+  await assertRejects(
+    () =>
+      startApplication(
+        config,
+        new InstanceRegistry(descriptor, {} as Harness),
+        "unused",
+        {
+          upgrades: startup((db) => {
+            assertEquals(new SessionOwners(db).get("existing"), "host");
+            assertEquals(
+              db.connection.prepare("SELECT * FROM held_transcript_messages")
+                .all(),
+              [],
+            );
+            assertEquals(
+              db.connection.prepare("SELECT * FROM held_transcript_tombstones")
+                .all(),
+              [],
+            );
+            throw inspected;
+          }),
+        },
+      ),
+    Error,
+    inspected.message,
+  );
+});
 
 test("storage busy policy layers leaf overrides and reaches the user-data connection", async () => {
   const { config } = loadServiceConfig({
@@ -113,11 +157,13 @@ for (const phase of ["before upgrade", "during upgrade"] as const) {
     );
     if (phase === "during upgrade") {
       assertThrows(() => database!.connection.prepare("SELECT 1"));
-    } else {assertEquals(
+    } else {
+      assertEquals(
         database,
         undefined,
         "a pre-aborted startup never enters upgrade",
-      );}
+      );
+    }
   });
 }
 

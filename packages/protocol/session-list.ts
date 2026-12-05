@@ -67,6 +67,8 @@ export interface LoadChunk {
   } | {
     kind: "message-page";
     page: import("./transcript.ts").MessagePage | null;
+    /** A held paint seed, not authoritative native page coverage. */
+    held?: import("./transcript.ts").HeldMessageWindow;
   };
 }
 /** Current-project row discovery has no status, marks, digests or history. */

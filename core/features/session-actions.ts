@@ -5,7 +5,7 @@ import { object, sessionID, text } from "../ws/params.ts";
 import type { StoreWrite } from "@otk/store";
 import type { ContentSession } from "@otk/protocol";
 import { MAX_SESSION_TITLE } from "@otk/protocol";
-import type { RpcContext } from "../ws/registry.ts";
+import type { RpcContext, SessionTarget } from "../ws/registry.ts";
 import type { taskCreate } from "./task-create.ts";
 import {
   capability,
@@ -32,6 +32,7 @@ export function register(
   standalone?: Harness,
   created?: (directory: string, tx?: StoreWrite) => void,
   prepareFork?: ReturnType<typeof taskCreate>["prepareFork"],
+  ownedDelete?: (target: SessionTarget, sessionID: string) => void,
 ): void {
   if (!standalone || standalone.capabilities.sessionArchive) {
     rpc.register("session.archive", {
@@ -188,6 +189,7 @@ export function register(
       const actions = capability(target, "sessionActions");
       return sessionEffect(ctx, target, id, async (operation) => {
         await actions.remove(id, operation);
+        ownedDelete?.(target, id);
         return null;
       }, deleted);
     },

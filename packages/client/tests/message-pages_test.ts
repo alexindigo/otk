@@ -113,6 +113,51 @@ Deno.test("selected page installs coordinated metadata and latest prompt outside
   }
 });
 
+Deno.test("held messages paint before native and reconcile in the same projection by ID", async () => {
+  const f = fixture();
+  try {
+    f.owner.open({ sidecarId: "server", sessionID: "opcv1-s" });
+    const request = f.frames.find((frame) =>
+      frame.method === "session.messages"
+    )!;
+    const native = page();
+    const items = [
+      { ...native.items[0], time: { created: -1 } },
+      { ...native.items[1], id: "removed" },
+    ];
+    const data = {
+      kind: "message-page" as const,
+      page: null,
+      held: { generation: 0, items },
+    };
+    const chunk = {
+      t: "load.chunk" as const,
+      request: request.ref,
+      epoch: 0,
+      load: {
+        id: request.ref.key,
+        scope: { kind: "session-messages" as const, sessionID: "opcv1-s" },
+        boundary: { kind: "page" as const, limit: 10 },
+        generation: "pending",
+        revision: 0,
+        state: "loading" as const,
+      },
+      data,
+    };
+    f.owner.receive("server", { ...chunk, epoch: 99 });
+    assertEquals(f.owner.state.content.messages, []);
+    f.owner.receive("server", chunk);
+    assertEquals(f.owner.state.content.messages, items);
+    assertEquals(f.owner.state.loading, false);
+    assertEquals(f.owner.state.clock, undefined);
+    f.reply(native);
+    await f.settle();
+    assertEquals(f.owner.state.content.messages, native.items);
+  } finally {
+    f.stop();
+  }
+});
+
 Deno.test("only an explicit transcript refresh carries recovery retry intent", async () => {
   const f = fixture();
   const request = () =>
