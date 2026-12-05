@@ -18,7 +18,7 @@ import {
 const block = (page: Page, kind: string) =>
   page.locator(`.otk-code-block[data-code-kind=${kind}]`);
 const button = (scope: Locator) =>
-  scope.getByRole("button", { name: "Copy code", exact: true });
+  scope.getByRole("button", { name: "Copy", exact: true });
 const fence = (lang: string, source: string) =>
   "```" + lang + "\n" + source + "\n```";
 
@@ -193,7 +193,7 @@ test.describe("plain HTTP", () => {
       );
       await button(code).click();
       const { close, card } = await expectOtkNotice(page, {
-        title: "Copy code failed",
+        title: "Copy failed",
         reason: "The browser refused access to the clipboard.",
         recovery: /Select the code and press Ctrl\+C/,
         kind: "error",
@@ -202,7 +202,7 @@ test.describe("plain HTTP", () => {
       await expect(button(code)).not.toHaveAccessibleDescription(/Ctrl\+C/);
       await expect(button(code)).toBeEnabled();
       await expect(
-        code.getByRole("button", { name: "Copy code failed", exact: true }),
+        code.getByRole("button", { name: "Copy failed", exact: true }),
       ).toHaveCount(0);
       await expect(code.getByRole("alert")).toHaveCount(0);
       await expect(code.locator(".otk-failure-signal")).toHaveCount(0);

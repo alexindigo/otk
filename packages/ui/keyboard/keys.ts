@@ -15,6 +15,19 @@ export interface KeyEvent {
   getModifierState?(key: string): boolean;
   preventDefault?(): void;
 }
+
+/** Option is Alt on the wire; AltGr is text input, never an alternate action. */
+export function optionHeld(
+  event: Pick<KeyEvent, "altKey" | "getModifierState">,
+): boolean {
+  return !!event.altKey && !event.getModifierState?.("AltGraph");
+}
+
+export function menuKeyAllowed(event: KeyEvent, allowOption = false): boolean {
+  if (event.isComposing || event.ctrlKey || event.metaKey) return false;
+  if (!event.altKey) return true;
+  return allowOption && optionHeld(event) && ["Enter", " "].includes(event.key);
+}
 export function comboFromEvent(e: KeyEvent): string {
   return [
     ...(e.ctrlKey ? ["Ctrl"] : []),

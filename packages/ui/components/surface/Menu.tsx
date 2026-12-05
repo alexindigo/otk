@@ -6,6 +6,7 @@ import Popover, {
   type PopoverOpenReason,
 } from "./Popover.tsx";
 import { focusControl, hasLayoutBox } from "../../keyboard/focus.ts";
+import { menuKeyAllowed } from "../../keyboard/keys.ts";
 import type { UnsettledPaint } from "../Unsettled.tsx";
 
 export default function Menu(props: {
@@ -27,6 +28,9 @@ export default function Menu(props: {
   onOpen?(reason: PopoverOpenReason): void;
   /** An actual pointer/focus transition between rows, never repeated motion. */
   onItemChange?(): void;
+  optionActivation?(button: HTMLButtonElement): boolean;
+  onKeyUp?(event: KeyboardEvent): void;
+  onFocusExit?(): void;
   status?: Element;
   children: Element;
 }): Element {
@@ -144,12 +148,20 @@ export default function Menu(props: {
         }}
         onPointerMove={(event) => track(event.target)}
         onPointerDown={(event) => track(event.target)}
+        onKeyUp={props.onKeyUp}
+        onFocusOut={(event) => {
+          if (!root.contains(event.relatedTarget as Node | null)) {
+            props
+              .onFocusExit?.();
+          }
+        }}
         onKeyDown={(event) => {
-          if (
-            event.isComposing || event.ctrlKey || event.metaKey || event.altKey
-          ) return;
           const rows = items(),
             at = rows.indexOf(document.activeElement as HTMLButtonElement);
+          const active = rows[at];
+          if (
+            !menuKeyAllowed(event, !!active && props.optionActivation?.(active))
+          ) return;
           if (["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) {
             event.preventDefault();
             event.stopPropagation();
@@ -165,7 +177,16 @@ export default function Menu(props: {
           } else if (event.key === "Enter" || event.key === " ") {
             event.preventDefault();
             event.stopPropagation();
-            if (!event.repeat) rows[at]?.click();
+            if (event.repeat) return;
+            if (event.altKey) {
+              active?.dispatchEvent(
+                new MouseEvent("click", {
+                  altKey: true,
+                  bubbles: true,
+                  cancelable: true,
+                }),
+              );
+            } else active?.click();
           } else if (event.key === "Tab") {
             event.preventDefault();
             event.stopPropagation();

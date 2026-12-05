@@ -992,7 +992,7 @@ export async function surfaces(
         await menuGeometry(page);
         await shot(`menu-source-${name}-${theme.id}`);
         if (name === "hunk") {
-          await pick(page, "Copy code");
+          await pick(page, "Copy");
           await copied(page, "const current = true;");
         }
         await close(page);

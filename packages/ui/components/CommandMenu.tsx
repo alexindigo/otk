@@ -16,6 +16,7 @@ import {
 } from "@otk/client";
 import { commandHints, useCommandPorts } from "../keyboard/context.tsx";
 import { focusControl } from "../keyboard/focus.ts";
+import { optionHeld } from "../keyboard/keys.ts";
 import Menu from "./surface/Menu.tsx";
 import type { PopoverControl } from "./surface/Popover.tsx";
 import { commandRows } from "./list-presentation.ts";
@@ -31,6 +32,9 @@ export default function CommandMenu(props: {
   tooltip?: string;
   triggerClass?: string;
   targets(): readonly ContextTarget[];
+  optionHeld?(): boolean;
+  onKeyUp?(event: KeyboardEvent): void;
+  onFocusExit?(): void;
   control?(control: PopoverControl): void;
   beforeRun?(): void;
   onClose?(): void;
@@ -41,6 +45,10 @@ export default function CommandMenu(props: {
   const [revision, setRevision] = createSignal(0);
   const [groups, setGroups] = createSignal<ContextAction[][]>([]);
   const rows = createMemo(() => commandRows(groups()));
+  const invocation = (option = props.optionHeld?.()) => ({
+    ...commands.context(),
+    optionHeld: option,
+  });
   const [armed, setArmed] = createSignal<{
     key: string;
     title: string;
@@ -62,7 +70,7 @@ export default function CommandMenu(props: {
     setPending(undefined);
     const targets = props.targets();
     setCaptured(targets);
-    const next = contextGroups(commands, targets);
+    const next = contextGroups(commands, targets, invocation());
     setGroups(next);
     return next.length > 0;
   };
@@ -76,7 +84,7 @@ export default function CommandMenu(props: {
   createEffect(() => {
     revision();
     const targets = captured();
-    return targets && contextGroups(commands, targets);
+    return targets && contextGroups(commands, targets, invocation());
   }, (next) => {
     if (!next) return;
     setGroups(next);
@@ -92,15 +100,17 @@ export default function CommandMenu(props: {
   });
   const run = async (
     action: ContextAction,
+    event: MouseEvent,
     focusPending: () => void,
     focusAction: () => void,
   ) => {
     if (pending()) return;
     const current = generation;
-    const next = contextGroups(commands, captured() ?? []);
+    const context = invocation(action.optionActivation && optionHeld(event));
+    const next = contextGroups(commands, captured() ?? [], context);
     setGroups(next);
     const item = next.flat().find((item) => item.key === action.key);
-    if (!item) {
+    if (!item || item.unavailable) {
       if (!next.length) menu.close();
       return;
     }
@@ -127,7 +137,7 @@ export default function CommandMenu(props: {
       ) focusPending();
     });
     try {
-      await commands.runContext(action);
+      await commands.runContext(action, context);
       if (current === generation) menu.close(false);
     } catch {
       // The command owner retains the occurrence even if its menu has closed.
@@ -170,6 +180,9 @@ export default function CommandMenu(props: {
       }}
       onClose={clear}
       onItemChange={() => setArmed(undefined)}
+      optionActivation={(button) => button.hasAttribute("data-context-option")}
+      onKeyUp={props.onKeyUp}
+      onFocusExit={props.onFocusExit}
     >
       <For each={rows()} keyed={false}>
         {(group) => (
@@ -206,11 +219,16 @@ export default function CommandMenu(props: {
                         ref={(element) => button = element}
                         type="button"
                         role="menuitem"
-                        {...tooltip(hints.tooltip(action().id))}
+                        {...tooltip(
+                          action().unavailable ?? hints.tooltip(action().id),
+                        )}
                         aria-disabled={action().unavailable
                           ? "true"
                           : undefined}
                         data-context-command={action().id}
+                        data-context-option={action().optionActivation
+                          ? ""
+                          : undefined}
                         data-context-command-name={commands.metadata(
                           action().id,
                         )
@@ -223,10 +241,11 @@ export default function CommandMenu(props: {
                           action().destructive ? "is-destructive" : "",
                           armed()?.key === action().key ? "is-armed" : "",
                         ].filter(Boolean).join(" ")}
-                        onClick={() =>
+                        onClick={(event) =>
                           !action().unavailable &&
                           void run(
                             action(),
+                            event,
                             () => focusStatus?.(),
                             focusAction,
                           )}
@@ -235,6 +254,14 @@ export default function CommandMenu(props: {
                           {armed()?.key === action().key
                             ? action().confirm
                             : action().title}
+                          <Show
+                            when={action().optionActivation &&
+                              action().unavailable}
+                          >
+                            {(reason) => (
+                              <span aria-hidden="true">{` - ${reason()}`}</span>
+                            )}
+                          </Show>
                         </span>
                       </button>
                     </ActionSlot>

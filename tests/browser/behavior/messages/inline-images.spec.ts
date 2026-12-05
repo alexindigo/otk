@@ -269,7 +269,9 @@ test(
     }
     await expect(page.getByRole("menuitem", { name: "Copy image address" }))
       .toHaveCount(0);
-    await expect(page.getByRole("menuitem", { name: /Run in terminal/ }))
+    await expect(
+      page.getByRole("menuitem", { name: /(Send to|Run in) terminal/ }),
+    )
       .toHaveCount(0);
   },
 );

@@ -70,11 +70,11 @@ export class TerminalBox {
     this.#changed();
   }
   /** Open this session's dock and wait for delivery to its selected shell. */
-  run(text: string): Promise<void> {
-    return this.runs.request(text, "submit");
+  run(text: string, preserveWhitespace = false): Promise<void> {
+    return this.runs.request(text, "submit", preserveWhitespace);
   }
-  paste(text: string): Promise<void> {
-    return this.runs.request(text, "confirm");
+  paste(text: string, preserveWhitespace = false): Promise<void> {
+    return this.runs.request(text, "confirm", preserveWhitespace);
   }
   toggle(): void {
     this.setVisible(this.#mode === "closed");
