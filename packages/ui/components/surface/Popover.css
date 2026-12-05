@@ -161,21 +161,24 @@
   margin: var(--popover-gutter);
 }
 .otk-popover-tooltip[data-help-side="above"] {
-  position-area: top span-inline-end;
+  position-area: block-start span-all;
   align-self: end;
+  justify-self: anchor-center;
 }
 .otk-popover-tooltip[data-help-side="below"] {
-  position-area: bottom span-inline-end;
+  position-area: block-end span-all;
   align-self: start;
+  justify-self: anchor-center;
 }
 .otk-popover-tooltip[data-help-side="after"] {
-  --popover-inline-start: anchor(right);
-  --popover-block-start: anchor(bottom);
-  align-self: start;
+  position-area: block-end inline-end;
 }
 .otk-popover-tooltip[data-help-side="before"] {
-  --popover-inline-end: anchor(left);
-  --popover-block-start: anchor(bottom);
-  align-self: start;
+  position-area: block-end inline-start;
   justify-self: end;
+}
+.otk-popover-panel.otk-popover-tooltip:is([data-help-side="after"], [data-help-side="before"]) {
+  align-self: start;
+  max-width: min(22rem, var(--popover-bound-width),
+    calc(100% - 2 * var(--popover-gutter)));
 }

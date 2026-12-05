@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 
-export const HELP_SIDES = ["above", "below", "after", "before"] as const;
+export const HELP_SIDES = ["after", "before", "above", "below"] as const;
 type Side = typeof HELP_SIDES[number];
 type Bounds = Pick<DOMRectReadOnly, "left" | "top" | "right" | "bottom">;
 
