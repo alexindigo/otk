@@ -142,14 +142,17 @@ test("messages.native-newest10-offpage-undo-cursors-live-reload", {
     "The cursor keeps every earlier step.",
   );
   await waitForHeldPage(capture);
+  // D122 paints the held D82 window on reload before the older page lands.
   await expect(page.locator(".otk-message-flow")).toHaveAttribute(
     "data-message-count",
-    "10",
+    "20",
   );
   // A gesture still expresses reader intent when the newest ten fit at zero.
   await wheelTranscript(page, -120);
   await scrollTranscript(page, false);
   capture.release();
+  // With D122's held window, scroll to the acquired boundary to read it.
+  await revealAcquired(page, `[data-message="${newest.prompt!.id}"]`);
   await expect(page.locator(".otk-message-flow")).toContainText(
     "Boundary prompt outside newest ten",
   );
