@@ -1,0 +1,19 @@
+{
+  "schema": 2,
+  "issue": "2.232",
+  "reason": "Show what distinguishes each sibling worktree before the row truncates.",
+  "changes": [
+    {
+      "scene": "sidebar-worktrees",
+      "width": 1280,
+      "region": "sidebar",
+      "expect": "The three worktree rows start with backup, catalog, and storage instead of the same infrastructure prefix. The project row and tree controls stay put."
+    },
+    {
+      "scene": "sidebar-worktrees",
+      "width": 600,
+      "region": "sidebar",
+      "expect": "In the narrow sidebar, the three worktree rows keep their distinct starts and truncate on the right. The project row and tree controls stay put."
+    }
+  ]
+}
