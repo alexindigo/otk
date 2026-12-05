@@ -88,7 +88,7 @@ export interface OpencodeV1DigestStorage {
 export interface OpencodeV1DigestReadiness {
   requestTranscript?(id: string): void;
   wait?<T>(readiness: Promise<T>, join?: boolean): Promise<T>;
-  ioWait?<T>(readiness: Promise<T>, join?: boolean): Promise<T>;
+  ioWait?: import("@otk/harness").WaitForNativeRead;
   retryable?(error: unknown): boolean;
   admission?: import("@otk/harness").DigestPort["admission"];
   work?(elapsedMs: number): void;

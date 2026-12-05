@@ -14,11 +14,12 @@ import {
   processStorage,
 } from "@otk/store";
 import { selectDigestProvider, type WorkerDigestSink } from "./providers.ts";
-import type { ProviderReadCodecs } from "@otk/harness";
+import type { NativeReadLane, ProviderReadCodecs } from "@otk/harness";
 import {
   type DigestDelta,
   errorMessage,
   isCancellation,
+  nativePermitWait,
   OperationFailure,
   preserveFailure,
   type SessionMetadata,
@@ -43,6 +44,7 @@ let storageTimer: ReturnType<typeof setInterval> | undefined;
 let storageProbePending = false;
 let stopStorage: (() => void) | undefined;
 let nativeWaiting = 0;
+let nativePermitsWaiting = 0;
 let nativeUnavailable = false;
 const nativeReads: Record<string, number> = {};
 
@@ -104,10 +106,16 @@ function releaseServing(id: number): void {
   value.controller.abort();
   value.release?.();
 }
-function nativeWait<T>(readiness: Promise<T>, join = false): Promise<T> {
-  nativeWaiting++;
+function nativeWait<T>(
+  readiness: Promise<T>,
+  join = false,
+  permitLane?: NativeReadLane,
+): Promise<T> {
+  if (permitLane) nativePermitsWaiting++;
+  else nativeWaiting++;
   readiness = readiness.finally(() => {
-    nativeWaiting--;
+    if (permitLane) nativePermitsWaiting--;
+    else nativeWaiting--;
   });
   const turn = execution.getStore()?.turn;
   return turn
@@ -559,7 +567,11 @@ async function start(
           : waitingCredit.size
           ? "waiting for publication credit"
           : scheduler?.waitReason ??
-            (nativeWaiting ? "waiting for native data" : undefined),
+            (nativePermitsWaiting
+              ? nativePermitWait
+              : nativeWaiting
+              ? "waiting for native data"
+              : undefined),
       ),
     });
   }, 1000);

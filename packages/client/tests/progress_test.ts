@@ -24,6 +24,19 @@ Deno.test("ready progress clears pending copy for every resource label", () => {
     assertEquals(estimate.display(label, 1000), { busy: false, text: "" });
   }
 });
+Deno.test("stalled indexing distinguishes queue admission from native response", () => {
+  const estimate = new ProgressEstimate();
+  estimate.update({ ...facts(), wait: "waiting for a native read slot" });
+  assertEquals(
+    estimate.display("Indexing sessions", 61000).text,
+    "Indexing sessions: 0 of 100. No progress for 1m, waiting for a native read slot",
+  );
+  estimate.update({ ...facts(), wait: "waiting for native data" });
+  assertStringIncludes(
+    estimate.display("Indexing sessions", 61000).text,
+    "opencode isn't responding",
+  );
+});
 Deno.test("progress estimates steady work from active time, never from waiting", () => {
   const owner = new ProgressEstimate();
   owner.update(facts());
