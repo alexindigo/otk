@@ -4,7 +4,6 @@ import { useOptionalSessionPorts } from "../registries/session.tsx";
 import { scopedEntityFacts } from "../entity-facts.ts";
 import "./Message.css" with { type: "text" };
 import {
-  isRunFailureRecord,
   messageOutcomeAt,
   messageTimeValue,
   runnableText,
@@ -34,7 +33,11 @@ import ResponseProgress from "./ResponseProgress.tsx";
 import TurnUsage from "./TurnUsage.tsx";
 import type { TurnUsage as Usage } from "@otk/client";
 import type { UsageSummary } from "@otk/protocol";
-import { createMessageLayout, messageLayoutRole } from "./message-layout.ts";
+import {
+  createMessageLayout,
+  messageLayoutRole,
+  messagePartPresentation,
+} from "./message-layout.ts";
 import type { WorkRuns } from "./work-log.ts";
 import MessageFooter, { type FooterCompletion } from "./MessageFooter.tsx";
 import { contextTarget } from "./context-target.ts";
@@ -177,13 +180,13 @@ export default function Message(
       props.ownerID ?? props.message.id,
       messageLayoutRole(props.message),
       segments(),
-      JSON.stringify(props.prefs),
-      (part) => {
-        const value = parts.presentation(part, props.prefs);
-        return isRunFailureRecord(props.runStatus, part)
-          ? { ...value, hidden: true }
-          : value;
-      },
+      JSON.stringify([props.prefs, props.runStatus]),
+      (part) =>
+        messagePartPresentation(
+          part,
+          parts.presentation(part, props.prefs),
+          props.runStatus,
+        ),
       props.inlineWork,
     )
   );
@@ -380,6 +383,9 @@ export default function Message(
             </div>
           )}
         </For>
+        <Show when={progress() && !frames().length}>
+          <ResponseProgress />
+        </Show>
         <Show when={props.recovery}>
           <FeedbackStatus
             feedback={props.recovery === "unavailable"

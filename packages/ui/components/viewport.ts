@@ -120,15 +120,15 @@ export interface ViewportGeometry {
   distance?(anchor: WindowAnchor): number;
   anchorable?(key: string): boolean;
   anchor(anchorable?: (key: string) => boolean): WindowAnchor | undefined;
-  /** Opening restoration requires the connected row's settled measurement. */
+  /** Opening restoration requires a connected row with measured positive extent. */
   resolve(anchor: WindowAnchor, measured?: boolean): number | undefined;
   retain?(anchor: WindowAnchor): () => void;
   /** Connected, actual extent, never a virtual estimate. */
   extent?(key: string): number | undefined;
   prompt?(): WindowAnchor | undefined;
-  /** The keyed node of the current trailing row, not a virtual spacer. */
+  /** Optional DOM identity for early compensation under leases, never settlement. */
   trailingRow?(): HTMLElement | undefined;
-  /** Prefix coordinate for materialization only. Undefined while unacquired. */
+  /** Opening readiness (no anchor), or an acquired anchor's demand coordinate. */
   openingTop?(anchor?: WindowAnchor): number | undefined;
 }
 export interface ViewportTarget {
@@ -177,7 +177,8 @@ export interface ViewportPosition {
   /** Reveal the range's caret rectangle in this scrollport, without following. */
   revealCaret(caret: Range): void;
   snapshot(): ViewportSnapshot;
-  paintMetrics(): ViewportPaintMetrics;
+  /** A sample for the paint witness, never an in-flight position. */
+  paintMetrics(): ViewportPaintMetrics | undefined;
   subscribeSnapshot(change: (snapshot: ViewportSnapshot) => void): () => void;
   history(value: ViewportHistory): void;
   latest(ready: (signal: AbortSignal) => Promise<void>): Promise<void>;
@@ -226,6 +227,11 @@ type Attachment = { id: string; anchor: WindowAnchor };
 type Read = { kind: "Read"; source?: Attachment; top?: number; opening?: true };
 type Follow = { kind: "Follow"; prompt?: Attachment; opening?: true };
 type Reading = Read | Follow;
+type OpeningDecision =
+  | { kind: "Wait" }
+  | { kind: "Restore"; top: number }
+  | { kind: "Fallback" }
+  | { kind: "Follow" };
 type Command =
   | {
     kind: "latest";
@@ -413,17 +419,18 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     source && geometries.get(source.id)?.resolve(source.anchor, measured);
   const opening = () =>
     intent.kind !== "Navigate" && intent.opening ? intent : undefined;
+  const openingReady = () => root()?.openingTop?.() !== undefined;
   const openingDemand = (): WindowDemand | undefined => {
     const state = opening();
     if (!state) return;
-    const source = state.kind === "Read" ? state.source : undefined;
-    const geometry = source ? geometries.get(source.id) : root();
-    const top = geometry?.openingTop?.(source?.anchor);
+    if (state.kind === "Follow") {
+      return openingReady() ? capture().maximum : null;
+    }
+    const source = state.source;
+    if (!source) return null;
+    const top = geometries.get(source.id)?.openingTop?.(source.anchor);
     if (top === undefined) return null;
-    const maximum = capture().maximum;
-    return source
-      ? { source, top: Math.max(0, Math.min(top, maximum)) }
-      : maximum;
+    return { source, top: Math.max(0, Math.min(top, capture().maximum)) };
   };
   const retain = (source = anchored()) => {
     if (
@@ -586,8 +593,26 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     return progressed;
   };
 
+  const decideOpening = (
+    state: Reading,
+    demand: WindowDemand | undefined,
+  ): OpeningDecision => {
+    if (state.kind === "Follow") {
+      // Acquisition and settled range geometry are sufficient. An empty or
+      // virtualized final key need not supply a connected row at the native end.
+      return typeof demand === "number" && !leases
+        ? { kind: "Follow" }
+        : { kind: "Wait" };
+    }
+    const top = resolve(state.source, true);
+    if (top !== undefined && Number.isFinite(top)) {
+      return leases ? { kind: "Wait" } : { kind: "Restore", top };
+    }
+    return openingReady() ? { kind: "Fallback" } : { kind: "Wait" };
+  };
+
   const settleOpening = (initial: Reading) => {
-    // Demand borrows the prefix model to mount the next connected witnesses;
+    // Demand borrows the prefix model to mount the next rows;
     // only the subsequent native sample can publish a position. A blocked
     // lease waits for its own invalidation, not a spin in this opportunity.
     let state = initial;
@@ -606,27 +631,12 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
       if (drainMeasurements()) progressed = true;
       if (progressed) continue;
       if (opening() !== state) return;
-      if (state.kind === "Read") {
-        const restored = demand != null
-          ? resolve(state.source, true)
-          : undefined;
-        if (restored !== undefined && Number.isFinite(restored)) {
-          return { state, ready: !leases };
-        }
-        // No acquired tail yet: wait for keys, not a spacer. Once there is
-        // one, retire the failed restore before asking the same owner to
-        // materialize the tail. Late anchor geometry cannot reclaim it.
-        if (root()?.openingTop?.() === undefined) {
-          return { state, ready: false };
-        }
-        intent = state = { kind: "Follow", opening: true };
-        retain();
-        continue;
-      }
-      return {
-        state,
-        ready: !leases && demand != null && !!trailingRow(root()),
-      };
+      const decision = decideOpening(state, demand);
+      if (decision.kind !== "Fallback") return { state, decision };
+      // Retire the failed restore before rerunning the same drain as cold
+      // Follow. A late measurement cannot restore the abandoned source.
+      intent = state = { kind: "Follow", opening: true };
+      retain();
     }
   };
   const targetTop = (
@@ -657,12 +667,16 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     if (!facts.height) return;
     applying = true;
     try {
+      let restoredTop: number | undefined;
       if (initial) {
         const settled = settleOpening(initial);
         if (!settled || opening() !== settled.state) return;
         // Reconcile callbacks from the drain were already included here.
         postDOM = false;
-        if (!settled.ready) return;
+        if (settled.decision.kind === "Wait") return;
+        if (settled.decision.kind === "Restore") {
+          restoredTop = settled.decision.top;
+        }
         settled.state.opening = undefined;
         facts = capture();
       }
@@ -691,7 +705,7 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
         const sizes = live.rows.map((row) => geometry.extent?.(row));
         if (
           sizes.every((size): size is number => size !== undefined) &&
-          resolve(prompt) !== undefined
+          (restoredTop ?? resolve(prompt)) !== undefined
         ) earned = Math.round(sizes.reduce((sum, size) => sum + size, 0));
       } else if (admitted) consumed = admitted.revision;
 
@@ -701,7 +715,7 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
       const credit = (bridge?.credit ?? 0) + earned;
       const attachment = state.kind === "Read" ? state.source : source;
       let sampledAt = at;
-      const attached = resolve(attachment);
+      const attached = restoredTop ?? resolve(attachment);
       // A geometry callback that joins a synchronous DOM revision invalidates
       // the root sample; ordinary geometry probes only read it.
       if (sampledAt !== revision) {
@@ -711,10 +725,10 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
       const row = follow || committedTail ? trailingRow(geometry) : undefined;
       const sameTail = sameCommittedTail(geometry, row);
       if (!sameTail) committedTail = undefined;
-      // Leases still gate settlement. Only the same committed root row can
-      // vouch for a new native tail offset before those leases finish.
-      const compensateTail = sameTail && at === revision && !source &&
-        !track.present && !insertion();
+      // The same committed root and row can opt into early compensation only
+      // while leases are held. They have no authority over Follow settlement.
+      const compensateTail = leases > 0 && sameTail && at === revision &&
+        !source && !track.present && !insertion();
       let wanted = command?.kind === "latest" && command.ready
         ? facts.maximum
         : target
@@ -1010,6 +1024,10 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     },
     snapshot: () => snapshot,
     paintMetrics() {
+      // A registered window may have materialized at the new extent while
+      // the native viewport still sits at its old, clamped offset. It cannot
+      // supply a paint verdict until the position transaction settles.
+      if (changing || leases || (root() && (pending || opening()))) return;
       const { top, height, content } = capture();
       return { scrollTop: top, scrollHeight: content, clientHeight: height };
     },

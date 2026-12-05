@@ -25,13 +25,16 @@ Deno.test("transcript paint witness accepts metrics and never copies content", (
     const invalid of [
       { sessionID: "invalid" },
       { temperature: "invalid" },
-      { messageCount: 0 },
+      { messageCount: -1 },
+      { messageCount: 0, groupedKeysCount: 0 },
       { groupedKeysCount: -1 },
       { clientHeight: 0 },
       { scrollTop: Infinity },
       { virtualRange: { start: 1, end: 0, mounted: 2 } },
     ]
   ) assertEquals(transcriptPaintWitness({ ...witness, ...invalid }), undefined);
+  const actionOnly = { ...witness, messageCount: 0 };
+  assertEquals(transcriptPaintWitness(actionOnly), actionOnly);
   assertEquals(transcriptPaintWitness({ ...witness, virtualRange: null }), {
     ...witness,
     virtualRange: null,
