@@ -1008,6 +1008,14 @@ the owner can compensate an unchanged, committed Follow tail during resize
 delivery. Neither observer changes reader intent or bypasses pending measurement
 leases for settlement.
 
+On opening, the viewport owner drains range demand and measurements before
+choosing a position. It restores only a connected, measured, nonzero anchor;
+otherwise, once a tail is acquired, it retires the anchor and follows the native
+scroll extent. Following does not depend on the last logical row mounting. The
+paint witness uses that owner's settled geometry; a held page can paint while
+native acquisition replaces it, but a blank intermediate measurement cannot
+replace the viewport with a failure notice.
+
 Reader displacement marks source transfer pending even when the target rows have
 not materialized and no measurement barrier has started yet. The old attachment
 bridges that space only until an intersecting measured source can replace it;

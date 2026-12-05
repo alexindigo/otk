@@ -18,6 +18,11 @@ import RecordRow from "./RecordRow.tsx";
 import type { FittedAction } from "./FittedActions.tsx";
 import { BoundDisclosure, useDisclosure } from "./Disclosure.tsx";
 import { useRecordKindsRegion } from "./RecordKinds.tsx";
+import {
+  activityGroupDisclosure,
+  activityGroupHasContent,
+  activityGroupRenderable,
+} from "./activity-group.ts";
 
 /** The same disclosure frame serves spans and their identical-record groups. */
 export default function ActivityGroup(props: {
@@ -35,22 +40,24 @@ export default function ActivityGroup(props: {
   hasContent?(): boolean;
   disclosureKind?: "revert";
   failed?: boolean;
+  /** The transcript window has already admitted this frame. */
+  admitted?: true;
 }): Element {
   const session = useOptionalSessionPorts();
   const identify = transcriptDisclosureIdentity();
-  const kind = () =>
-    props.disclosureKind ?? (props.group.silent ? "silent" : "activity");
+  const descriptor = () =>
+    activityGroupDisclosure(
+      props.group,
+      () => props.prefs,
+      props.disclosureKind,
+    );
+  const kind = () => descriptor().kind;
   const identity = () => identify({ owner: props.group.key });
-  const input = () => ({
-    category: props.group.category ?? "record" as const,
-    prefs: () => props.prefs,
-  });
-  const binding = useDisclosure(kind, identity, input);
-  const { open, chosen } = binding;
+  const binding = useDisclosure(kind, identity, () => descriptor().input);
+  const { open } = binding;
   const recordKinds = useRecordKindsRegion();
   const hasContent = () =>
-    props.hasContent?.() ??
-      !!(props.group.members.length || props.group.breakouts?.length);
+    props.hasContent?.() ?? activityGroupHasContent(props.group);
   const title = () =>
     props.group.silent ? "Completion details" : props.group.title || "Details";
   const art = () => props.icon?.() ?? <ActivityIcon />;
@@ -138,8 +145,11 @@ export default function ActivityGroup(props: {
   const outgoing = () => props.group.direction === "outgoing";
   return (
     <Show
-      when={(!props.group.silent || open() || chosen()) &&
-        (hasContent() || props.collapsible === false)}
+      when={props.admitted || activityGroupRenderable(
+        props.group,
+        () => binding,
+        hasContent() || props.collapsible === false,
+      )}
     >
       <section
         class={["otk-tool-line otk-record-group", {

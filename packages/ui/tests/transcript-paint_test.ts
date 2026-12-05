@@ -2,14 +2,36 @@
 import { assertEquals } from "@std/assert";
 import type { TranscriptPaintWitness } from "@otk/protocol";
 import {
+  createTranscriptPaintReporter,
   intersectsViewport,
   observeTranscriptPaint,
   transcriptPaintFailed,
 } from "../components/transcript-paint.ts";
 
+Deno.test("a replacement report port does not resend the same paint witness", () => {
+  const reportPaint = createTranscriptPaintReporter();
+  const witness: TranscriptPaintWitness = {
+    sessionID: "opcv2-ses_paint",
+    temperature: "screen",
+    messageCount: 1,
+    groupedKeysCount: 1,
+    virtualRange: null,
+    scrollTop: 0,
+    scrollHeight: 100,
+    clientHeight: 100,
+  };
+  const reports: TranscriptPaintWitness[] = [];
+  reportPaint(witness, undefined);
+  reportPaint(witness, (value) => reports.push(value));
+  reportPaint(witness, (value) => reports.push(value));
+  assertEquals(reports, [witness]);
+  reportPaint({ ...witness }, (value) => reports.push(value));
+  assertEquals(reports, [witness, witness]);
+});
+
 Deno.test("settled populated transcript requires an intersecting row", () => {
   const ready = {
-    messageCount: 1,
+    renderableRowCount: 1,
     settled: true,
     loading: false,
     paging: false,
@@ -18,7 +40,7 @@ Deno.test("settled populated transcript requires an intersecting row", () => {
   assertEquals(transcriptPaintFailed(ready), true);
   for (
     const exception of [
-      { messageCount: 0 },
+      { renderableRowCount: 0 },
       { settled: false },
       { loading: true },
       { paging: true },
