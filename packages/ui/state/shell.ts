@@ -439,6 +439,9 @@ export function createShellState(
   }, "sessionStorage");
   const drafts = createDrafts(solidState, {
     scope: attachmentScope,
+    savePrompts(records) {
+      reload.writeInput("prompts", records);
+    },
     unavailable(file) {
       navigation.fail(
         new RequestFailure({
@@ -465,6 +468,7 @@ export function createShellState(
     reachable: () => serverReachable(o.api),
     owners: {
       drafts,
+      ...(drafts.promptReload ? { prompts: drafts.promptReload } : {}),
       connections: keyedReload({
         ids: () => sidecars.state.list.map(({ id }) => id),
         snapshot(id) {
@@ -483,6 +487,18 @@ export function createShellState(
       }),
     },
   });
+  onCleanup(reload.observeInput("prompts", drafts.subscribe));
+  let retireInputFailure: void | (() => void);
+  function publishInputSaveFailure() {
+    retireInputFailure?.();
+    const failure = reload.failure();
+    retireInputFailure = failure && o.reportOperation(operationFailure(
+      new Error(failure.reason),
+      { recover: { label: "Retry", run: failure.retry } },
+    ));
+  }
+  onCleanup(reload.subscribe(publishInputSaveFailure));
+  onCleanup(() => retireInputFailure?.());
   const beforeUnload = (event: BeforeUnloadEvent) => {
     try {
       reload.checkpoint();
@@ -515,6 +531,17 @@ export function createShellState(
     resources,
     session,
     current,
+    prompts: drafts.prompts,
+    recallRecords: drafts.recallRecords,
+    takeRecalledPrompt: (target, prompt, remove, stop) =>
+      drafts.recall(
+        sessionKey(target.sidecarId, target.sessionID),
+        prompt,
+        new Set(),
+        reload.persist,
+        remove,
+        stop,
+      ),
     branchHistory,
     revertReady: (target) => revert.ready(target),
     factory: solidState,
@@ -527,7 +554,11 @@ export function createShellState(
     const delivery = actions.delivery(target);
     const key = sessionKey(target.sidecarId, target.sessionID);
     const id = "message" in saved ? saved.message.id : saved.messageID;
-    const outcome = drafts.resumeSend(key, id, () => void delivery.reload());
+    const outcome = drafts.resumeSend(
+      key,
+      id,
+      () => void delivery.checkSend(id),
+    );
     const operation = intent && sidecars.connection(target.sidecarId).requests
       .operations(target.sessionID)
       .find(({ state }) =>
@@ -538,7 +569,10 @@ export function createShellState(
       operation?.result as
         | Promise<import("@otk/protocol").SubmissionReceipt | null>
         | undefined,
-      outcome && { outcome },
+      outcome && {
+        outcome,
+        recovery: () => drafts.recoveries(key).find((draft) => draft.id === id),
+      },
     );
   };
   const rename = createSessionRename({
@@ -655,7 +689,7 @@ export function createShellState(
             drafts.resumeSend(
               key,
               id,
-              () => void actions.delivery(target).reload(),
+              () => void actions.delivery(target).checkSend(id),
             );
           actions.restoreSend(
             target,
@@ -690,6 +724,17 @@ export function createShellState(
     },
   });
   void reload.ready.then(() => {
+    for (const record of drafts.prompts?.snapshot() ?? []) {
+      if (record.phase === "draft" || record.phase === "merged") continue;
+      const separator = record.session.indexOf("/");
+      const sidecarId = record.session.slice(0, separator);
+      if (separator < 0 || !hasServer(sidecarId)) continue;
+      void actions.restorePrompt({
+        sidecarId,
+        sessionID: record.session.slice(separator + 1),
+      }, record)
+        .catch(navigation.fail);
+    }
     for (const { key, messageID, intent } of drafts.pendingSends()) {
       const separator = key.indexOf("/");
       const sidecarId = key.slice(0, separator);
@@ -760,6 +805,28 @@ export function createShellState(
   }, (value) => {
     if (value) resources.syncTabs(value.p, value.input, value.selected);
   });
+  const deletedRecoveries: ShellState["deletedRecoveries"] = (target) => {
+    const key = sessionKey(target.sidecarId, target.sessionID);
+    return [
+      ...drafts.recoveries(key),
+      ...drafts.deletedPrompts(key).map((row) => ({
+        id: row.messageID,
+        kind: "recoverable" as const,
+        draft: row.content,
+        run: () => void navigation.recoverDeletedPrompt(target, row),
+        discard() {
+          try {
+            if (
+              drafts.prompts?.discardDeleted(row) &&
+              row.messageID === navigation.state.recoveringPrompt
+            ) navigation.cancelDeletedRecovery();
+          } catch (cause) {
+            navigation.fail(cause);
+          }
+        },
+      })),
+    ];
+  };
   return {
     reload,
     textSize,
@@ -772,8 +839,7 @@ export function createShellState(
     resources,
     session,
     drafts,
-    deletedRecoveries: (target) =>
-      drafts.recoveries(sessionKey(target.sidecarId, target.sessionID)),
+    deletedRecoveries,
     branchHistory,
     current,
     actions,

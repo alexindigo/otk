@@ -67,7 +67,8 @@ for (const available of [true, false]) {
         name: "Details",
         exact: true,
       });
-      await expect(details).toBeEnabled();
+      // D87 ruling: the outbox rejection notification has no second disclosure.
+      await expect(details).toHaveCount(0);
       const before =
         (await state.observe<{ pages: (string | null)[] }>()).pages.length;
       await scrollTranscript(page, false);
@@ -86,7 +87,7 @@ for (const available of [true, false]) {
       } else {
         await expect(record).toHaveCount(0);
         await expect(toast).toHaveCount(1);
-        await expect(details).toBeEnabled();
+        await expect(link).toBeEnabled();
       }
       await toast.getByRole("button", {
         name: "Dismiss notification",
@@ -94,7 +95,11 @@ for (const available of [true, false]) {
       }).click();
       await expect(toast).toHaveCount(0);
       await expect(record).toHaveCount(available ? 1 : 0);
-      await expectPrompt(editor, "Keep this draft when revealing the error");
+      // D116: revealing or dismissing an error never changes input custody.
+      await expectPrompt(editor, "");
+      await scrollTranscript(page, true);
+      await expect(page.locator('[data-role="user"][data-send-state="failed"]'))
+        .toContainText("Keep this draft when revealing the error");
       await expect(page.locator(".otk-session-error")).toHaveCount(0);
     },
   );

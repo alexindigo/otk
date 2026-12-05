@@ -286,13 +286,14 @@ for (
           pendingGate = gate;
           socket.hold((frame, request) =>
             frame.t === "content" && frame.sessionID === session.id ||
-            frame.t === "request.result" && request?.method === "session.prompt"
+            frame.t === "request.result" &&
+              request?.method === "session.outbox.enqueue"
           );
           await input.fill(prompt);
           await sendButton.click();
           await expect.poll(() =>
             socket.held.some(({ request }) =>
-              request?.method === "session.prompt"
+              request?.method === "session.outbox.enqueue"
             )
           ).toBe(true);
           await expect(userRow).toHaveCount(1);

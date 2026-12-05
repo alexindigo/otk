@@ -173,6 +173,31 @@ export function serialize(draft: Draft): PromptPart[] {
     }),
   ];
 }
+
+/** Serialized prompts already contain inline mention text. Recover chip ranges
+ * from the same string instead of appending a second copy of the label. */
+export function recalledChip(
+  part: Exclude<PromptPart, { kind: "text" }>,
+  input: string,
+  offset: number,
+): Chip {
+  const { mention, ...content } = part;
+  const inline = mention && mention.start >= 0 && mention.end > mention.start &&
+    mention.end <= input.length &&
+    input.slice(mention.start, mention.end) === mention.text;
+  return {
+    id: randomID(),
+    label: inline
+      ? mention.text
+      : part.kind === "file" && part.source === "path"
+      ? part.label ?? part.path
+      : part.name,
+    part: content,
+    ...(inline
+      ? { start: offset + mention.start, end: offset + mention.end }
+      : {}),
+  };
+}
 export function editorSave(draft: Draft): Draft {
   const editor = draft.editor;
   if (!editor) return draft;

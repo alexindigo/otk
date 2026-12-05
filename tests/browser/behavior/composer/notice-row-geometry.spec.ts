@@ -4,7 +4,8 @@ import { promptBox } from "../../support/prompt.ts";
 import type { Locator } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
-import { openSession, wire } from "../../fixtures/wire.ts";
+import { receivedPrompt } from "../../fixtures/provider.ts";
+import { openSession } from "../../fixtures/wire.ts";
 
 test.use({ profile: "isolated", viewport: { width: 1280, height: 800 } });
 
@@ -39,19 +40,6 @@ test("composer.2.229 D105: failure and Details stay in the reply footer", {
   const session = await state.native<{ id: string }>("/session", "POST", {
     title: "Review deployment settings",
   });
-  await wire(
-    page,
-    (frame) =>
-      frame.t === "request" && frame.method === "session.prompt"
-        ? {
-          ...frame,
-          params: {
-            ...frame.params,
-            model: { provider: "fake", model: "scripte" },
-          },
-        }
-        : frame,
-  );
   await openSession(state, page, session.id);
   const input = promptBox(page);
   const sent = "Check which settings are required for deployment";
@@ -145,6 +133,11 @@ test("composer.2.229 D105: failure and Details stay in the reply footer", {
   await expect(notice).toHaveCount(0);
   await input.fill(sent);
   await matrix("before");
+  await state.controller.call("queueScript", {
+    lease: state.lease.lease,
+    chunks: [],
+    failure: { status: 403, message: "The provider refused scripte." },
+  });
   await input.press("Enter");
   await expect(record).toHaveCount(1);
   await matrix("failed");
@@ -163,6 +156,8 @@ test("composer.2.229 D105: failure and Details stay in the reply footer", {
   expect(disclosed).toBe(true);
   await details.click();
   await expect(detailBody).toHaveCount(0);
+  const { requests } = await state.observe<{ requests: unknown[] }>();
+  expect(receivedPrompt(requests, sent)).toBe(true);
 
   // End 1.19.3's still-busy native run without withdrawing the test prompt.
   if (info.project.name === "oc-1.19.3") {

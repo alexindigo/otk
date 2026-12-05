@@ -9,6 +9,13 @@ const label = "Pasted 2.4k chars";
 const png =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aF9sAAAAASUVORK5CYII=";
 
+function promptCheckpoint() {
+  // D117: before Send, the per-session prompt record owns the draft and refs.
+  return Object.entries(sessionStorage).filter(([key]) =>
+    key.startsWith("otk.reload.v1:") && key.includes('/input/["prompts",')
+  ).map(([, value]) => value).join("\n");
+}
+
 test("composer.reference-pill-reloads-and-sends-the-visible-mention", {
   tag: "@composer",
 }, async ({ state, page }) => {
@@ -26,17 +33,14 @@ test("composer.reference-pill-reloads-and-sends-the-visible-mention", {
   await page.reload();
   await expect(reference).toBeVisible();
   await expectPrompt(box, "Read @README.md ");
-  const checkpoint = await page.evaluate(() =>
-    Object.entries(sessionStorage).find(([key]) =>
-      key.startsWith("otk.reload.v1:")
-    )?.[1]
-  );
+  const checkpoint = await page.evaluate(promptCheckpoint);
   expect(checkpoint).toContain("README.md");
   expect(checkpoint).not.toContain("dataBase64");
   await state.queue(["Read from the reference."]);
   await page.getByRole("button", { name: "Send", exact: true }).click();
   await expect.poll(() =>
-    frames.sent.find(({ frame }) => frame.method === "session.prompt")?.frame
+    frames.sent.find(({ frame }) => frame.method === "session.outbox.enqueue")
+      ?.frame
       .params?.parts
   ).toEqual([
     { kind: "text", text: "Read @README.md " },
@@ -76,25 +80,23 @@ test("composer.upload-pill-reloads-by-reference-and-sends-original-bytes", {
   await expect(attachment).toHaveCount(1);
   await expect(attachment).toHaveAttribute("src", source);
   await expectPrompt(box, "Keep this unsent image");
-  const storage = await page.evaluate((bytes) => {
-    const checkpoint = Object.entries(sessionStorage).find(([key]) =>
-      key.startsWith("otk.reload.v1:")
-    )?.[1];
-    return {
-      checkpoint,
-      retainsBody: [localStorage, sessionStorage].some((store) =>
+  const checkpoint = await page.evaluate(promptCheckpoint);
+  const retainsBody = await page.evaluate(
+    (bytes) =>
+      [localStorage, sessionStorage].some((store) =>
         Object.values(store).some((value) => value.includes(bytes))
       ),
-    };
-  }, bytes);
-  expect(storage.retainsBody).toBe(false);
-  expect(storage.checkpoint).toMatch(
+    bytes,
+  );
+  expect(retainsBody).toBe(false);
+  expect(checkpoint).toMatch(
     /\["upload",\{"draft":"[^"]+","attachment":"[^"]+"/,
   );
   await state.queue(["The original image arrived."]);
   await page.getByRole("button", { name: "Send", exact: true }).click();
   await expect.poll(() =>
-    frames.sent.find(({ frame }) => frame.method === "session.prompt")?.frame
+    frames.sent.find(({ frame }) => frame.method === "session.outbox.enqueue")
+      ?.frame
       .params?.parts
   ).toEqual([
     { kind: "text", text: "Keep this unsent image" },

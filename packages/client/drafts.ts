@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type ModelRef, type PromptPart, randomID } from "@otk/protocol";
+import {
+  type ModelRef,
+  type OutboxPrompt,
+  type PromptPart,
+  randomID,
+} from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
 import { createDraftReverts, type DraftReverts } from "./draft-revert.ts";
 import type { SendOutcome } from "./send-outcome.ts";
@@ -13,10 +18,20 @@ import type { ReloadFile, ReloadFiles } from "./reload.ts";
 import { failureValue } from "./failure-features.ts";
 import { RequestFailure } from "./failures.ts";
 import { sessionKey } from "./index.ts";
+import { recalledChip } from "./draft-content.ts";
+import {
+  createPromptRecords,
+  type LocalPromptRecord,
+  promptPartition,
+  type PromptRecord,
+  promptRecordInputs,
+} from "./prompt-record.ts";
 
 export interface DraftSendCapture {
   readonly draft: Draft;
+  accept?(): void;
   readonly activation?: string;
+  readonly promptID?: string;
   recovery?(messageID: string): DraftRecovery | undefined;
   take(
     messageID: string,
@@ -28,7 +43,11 @@ export interface DraftSendCapture {
 export interface DraftRecovery {
   readonly id: string;
   readonly kind: "uncertain" | "recoverable";
-  readonly cause?: "withdrawn" | "stop-unconfirmed" | "deleted-close";
+  readonly cause?:
+    | "withdrawn"
+    | "stop-unconfirmed"
+    | "deleted-close"
+    | "not-sent";
   readonly draft: Draft;
   run(): void;
   discard(): void;
@@ -179,6 +198,9 @@ export interface Drafts {
   restore(value: unknown): void;
   readonly reverts: DraftReverts;
   readonly reloadFiles?: ReloadFiles;
+  readonly prompts?: ReturnType<typeof createPromptRecords>;
+  readonly promptReload?: import("./reload.ts").ReloadOwner;
+  deletedPrompts(key: string): LocalPromptRecord[];
   get(key: string): Draft;
   /** Invocation-current, non-creating read without framework publication tracking. */
   current(key: string): Draft;
@@ -190,6 +212,19 @@ export interface Drafts {
     release?: () => void,
   ): void;
   captureSend(key: string, draft: Draft): DraftSendCapture;
+  recall(
+    key: string,
+    prompts: readonly OutboxPrompt[],
+    missing: ReadonlySet<string>,
+    persist: () => Promise<void>,
+    remove: () => Promise<boolean>,
+    stop?: boolean,
+  ): Promise<{ accepted: boolean; recovery?: DraftRecovery }>;
+  recallRecords?(
+    key: string,
+    prompts: readonly OutboxPrompt[],
+    remove: () => Promise<import("./prompt-record.ts").RecallVerdict>,
+  ): Promise<void>;
   pendingSends(): { key: string; messageID: string; intent?: ClientIntent }[];
   resumeSend(key: string, messageID: string, check: () => void):
     | ((outcome: SendOutcome) => boolean | void)
@@ -206,6 +241,7 @@ export function createDrafts(
   attachments?: {
     scope: string | DraftAttachmentDB;
     unavailable(file: ReloadFile): void;
+    savePrompts?(records: readonly PromptRecord[]): void;
   },
 ): Drafts {
   const values = new Map<string, DraftOwner>();
@@ -214,6 +250,7 @@ export function createDrafts(
     : attachments?.scope;
   type StoredFile = { ref: ReloadFile; bytes: string; persisted: boolean };
   const files = new Map<string, StoredFile>();
+  let restoringFiles = false;
   const notices = new Set<string>();
   const operations = new Set<Promise<void>>();
   const missing = (file: ReloadFile) => {
@@ -226,14 +263,49 @@ export function createDrafts(
     operations.add(work);
     void work.finally(() => operations.delete(work));
   };
-  const newOwner = (draft: Draft): DraftOwner => ({
-    draft,
-    revision: 0,
-    captures: new Map(),
-    writer: {},
-  });
   const store = factory({ revision: 0 });
-  const current = (key: string) => values.get(key)?.draft ?? emptyDraft();
+  const prompts = attachments?.savePrompts && createPromptRecords({
+    save(records) {
+      // New references must be available to the encoder, but files reachable
+      // from the last checkpoint remain live until the write succeeds.
+      syncFiles(records, false);
+      attachments.savePrompts!(records);
+    },
+    publish: publishPrompts,
+  });
+  function publishPrompts() {
+    changed();
+  }
+  function newOwner(draft: Draft, key = ""): DraftOwner {
+    let fallback = draft;
+    if (
+      prompts && draft.mode === "normal" && draftHasInput(draft) &&
+      !prompts.draft(key)
+    ) {
+      prompts.updateDraft(key, draft, true);
+      fallback = clearDraft(draft);
+    }
+    return {
+      get draft() {
+        return prompts?.draft(key)?.content ?? fallback;
+      },
+      set draft(next) {
+        if (prompts && next.mode === "normal") {
+          const retain = draftHasInput(next);
+          fallback = retain ? clearDraft(next) : next;
+          prompts.updateDraft(key, next, retain);
+        } else {
+          fallback = next;
+          prompts?.updateDraft(key, next, false);
+        }
+      },
+      revision: 0,
+      captures: new Map(),
+      writer: {},
+    };
+  }
+  const current = (key: string) =>
+    prompts?.draft(key)?.content ?? values.get(key)?.draft ?? emptyDraft();
   const get = (key: string): Draft => {
     void store.state.revision;
     return current(key);
@@ -260,7 +332,7 @@ export function createDrafts(
   const writer = (key: string, transaction = false) => {
     let owner = values.get(key);
     if (!owner) {
-      owner = newOwner(emptyDraft());
+      owner = newOwner(emptyDraft(), key);
       values.set(key, owner);
     }
     const captured = owner, identity = owner.writer;
@@ -290,8 +362,8 @@ export function createDrafts(
       }
       const previous = captured.draft;
       const next = typeof change === "function" ? change(previous) : change;
-      captured.draft = next;
       if (next !== previous) {
+        captured.draft = next;
         captured.revision++;
         if (!transaction) reverts.changed(key);
         changed();
@@ -303,8 +375,11 @@ export function createDrafts(
     current,
     writer: (key) => writer(key, true),
   });
-  function syncFiles() {
-    if (!database) return;
+  function syncFiles(
+    next = prompts?.snapshot() as readonly PromptRecord[] | undefined,
+    prune = true,
+  ) {
+    if (!database || restoringFiles) return;
     const live = new Set<string>();
     const retain = (key: string, draft?: Draft) => {
       for (const chip of draft?.chips ?? []) {
@@ -313,10 +388,7 @@ export function createDrafts(
           p.kind !== "file" || p.source !== "upload" || chip.pending ||
           chip.error || typeof p.dataBase64 !== "string"
         ) continue;
-        let file = [...files.values()].find(({ ref, bytes }) =>
-          ref.draft === key && bytes === p.dataBase64 && ref.name === p.name &&
-          ref.mime === p.mime
-        );
+        let file = storedFile(p);
         if (!file) {
           const attachment = files.has(draftAttachmentKey(key, chip.id))
             ? randomID()
@@ -343,10 +415,16 @@ export function createDrafts(
       }
     };
     for (const [key, owner] of values) {
-      retain(key, owner.draft);
+      // The DraftOwner getter projects the canonical prompt; it is not a
+      // second upload owner under the composer's current session key.
+      if (!prompts?.draft(key)) retain(key, owner.draft);
       for (const { saved } of owner.captures.values()) retain(key, saved.draft);
       retain(key, reverts.before(key));
     }
+    for (const row of next ?? []) {
+      if (row.phase !== "merged") retain(promptPartition(row), row.content);
+    }
+    if (!prune) return;
     for (const [id, file] of files) {
       if (live.has(id)) continue;
       files.delete(id);
@@ -355,18 +433,25 @@ export function createDrafts(
       );
     }
   }
+  // Keep exactly the same handle alive that the reload encoder will use.
+  function storedFile(
+    part: { name: string; mime: string; dataBase64: string },
+  ) {
+    return [...files.values()].find(({ ref, bytes }) =>
+      ref.name === part.name && ref.mime === part.mime &&
+      bytes === part.dataBase64
+    );
+  }
   const reloadFiles: ReloadFiles | undefined = database && {
     lookup(part) {
-      const file = [...files.values()].find(({ ref, bytes }) =>
-        ref.name === part.name && ref.mime === part.mime &&
-        bytes === part.dataBase64
-      );
+      const file = storedFile(part);
       if (file) return file.ref;
       // Projections can outlive the draft (e.g. after the native start receipt).
       // Their local preview is optional and cannot become another byte owner.
       return { draft: "", attachment: "", name: part.name, mime: part.mime };
     },
     async load(refs) {
+      restoringFiles = true;
       const unique = new Map(
         refs.filter((ref) => ref.draft && ref.attachment).map((ref) => [
           draftAttachmentKey(ref.draft, ref.attachment),
@@ -386,6 +471,10 @@ export function createDrafts(
       await database.sweep(new Set([...unique.keys(), ...files.keys()])).catch(
         () => {},
       );
+    },
+    restored() {
+      restoringFiles = false;
+      syncFiles();
     },
     read: (ref) =>
       files.get(draftAttachmentKey(ref.draft, ref.attachment))?.bytes,
@@ -421,6 +510,11 @@ export function createDrafts(
         const recovered = value.saved.draft;
         if (!offered() || !recovered) return;
         if (kind === "uncertain") return value.check?.();
+        if (cause === "not-sent") {
+          owner.captures.delete(id);
+          writer(key)((current) => mergeRecalledDraft(current, recovered));
+          return;
+        }
         if (cause === "deleted-close") {
           const current = owner.draft;
           const reading = rotateWriter(owner);
@@ -473,6 +567,8 @@ export function createDrafts(
       if (outcome.kind === "started") {
         owner.captures.delete(id);
         changed();
+      } else if (outcome.kind === "failed" && outcome.verifiedAbsent) {
+        offer(key, owner, id, value, "recoverable", "not-sent");
       } else if (outcome.kind === "unconfirmed" && outcome.stop) {
         offer(key, owner, id, value, "recoverable", "stop-unconfirmed");
       } else if (outcome.kind === "withdrawn" && outcome.recall) {
@@ -517,10 +613,35 @@ export function createDrafts(
   };
   const drop = (key: string) => {
     reverts.drop(key);
+    prompts?.updateDraft(key, emptyDraft(), false);
     if (values.delete(key)) changed();
   };
   return {
     reloadFiles,
+    prompts,
+    deletedPrompts(key) {
+      void store.state.revision;
+      return prompts?.deletedPrompts(key) ?? [];
+    },
+    promptReload: prompts && {
+      snapshot: prompts.snapshot,
+      restore(value) {
+        prompts.restore(value as PromptRecord[]);
+      },
+      inputs: promptRecordInputs,
+    },
+    async recallRecords(key, inputs, remove) {
+      if (!prompts) return;
+      await prompts.recall(
+        inputs.map((input) => ({
+          messageID: input.messageID,
+          session: key,
+          phase: "draft",
+          content: recalledPromptDraft([input], new Set()),
+        })),
+        remove,
+      );
+    },
     snapshot: () => {
       if (
         [...values.values()].some(({ draft, captures }) =>
@@ -533,7 +654,12 @@ export function createDrafts(
         );
       }
       return {
-        drafts: [...values].map(([key, value]) => [key, value.draft]),
+        drafts: [...values].map((
+          [key, value],
+        ) => [
+          key,
+          prompts?.draft(key) ? clearDraft(value.draft) : value.draft,
+        ]),
         // Keep the existing reload wire shape for these recovery entries.
         sends: [...values].flatMap(([key, owner]) =>
           owner.captures.size
@@ -583,7 +709,7 @@ export function createDrafts(
         reverts: unknown;
       };
       for (const [key, draft] of snapshot.drafts) {
-        values.set(key, newOwner(recover(draft)));
+        values.set(key, newOwner(recover(draft), key));
       }
       for (const { key, revision, items } of snapshot.sends ?? []) {
         const owner = values.get(key);
@@ -620,7 +746,7 @@ export function createDrafts(
         release?.();
         return;
       }
-      const owner = current ?? newOwner(emptyDraft());
+      const owner = current ?? newOwner(emptyDraft(), key);
       values.set(key, owner);
       const park = (draft: Draft, reading?: object) => {
         const id = randomID();
@@ -647,6 +773,15 @@ export function createDrafts(
       let taken = false;
       return {
         draft: captured,
+        promptID: prompts?.draft(key)?.messageID,
+        accept() {
+          if (
+            taken || !owner || values.get(key) !== owner ||
+            owner.writer !== writerIdentity
+          ) return;
+          taken = true;
+          if (revision === owner.revision) writer(key)(clearDraft(owner.draft));
+        },
         recovery: (id) => owner?.captures.get(id)?.recovery,
         take(id, check, intent) {
           if (
@@ -664,6 +799,29 @@ export function createDrafts(
           return resumeSend(key, id, check);
         },
       };
+    },
+    async recall(key, prompts, missing, persist, remove, stop) {
+      const first = prompts[0];
+      if (!first) return { accepted: false };
+      const owner = values.get(key) ?? newOwner(emptyDraft(), key);
+      values.set(key, owner);
+      const id = `recall:${first.messageID}`;
+      const draft = recalledPromptDraft(prompts, missing);
+      // The recovery record is written and read back before the server is
+      // permitted to erase its copy. A lost response still leaves this copy.
+      const recovery: Capture = { saved: { draft, waiting: false } };
+      owner.captures.set(id, recovery);
+      offer(key, owner, id, recovery, "recoverable");
+      await persist();
+      const recalled = await remove();
+      if (recalled && stop && draftHasInput(owner.draft)) {
+        return { accepted: true, recovery: recovery.recovery };
+      }
+      if (owner.captures.get(id) === recovery) owner.captures.delete(id);
+      if (recalled) {
+        writer(key)((current) => mergeRecalledDraft(current, draft));
+      } else changed();
+      return { accepted: recalled };
     },
     pendingSends: () =>
       [...values].flatMap(([key, owner]) =>
@@ -717,4 +875,49 @@ export function createDrafts(
     drop,
     subscribe: store.subscribe,
   };
+}
+
+function recalledPromptDraft(
+  prompts: readonly OutboxPrompt[],
+  missing: ReadonlySet<string>,
+): Draft {
+  const first = prompts[0];
+  const draft: Draft = {
+    ...emptyDraft(),
+    agent: first.agent,
+    model: first.model,
+    variant: first.variant,
+  };
+  for (const [index, prompt] of prompts.entries()) {
+    const text = prompt.parts.flatMap((part) =>
+      part.kind === "text" ? [part.text] : []
+    ).join("");
+    if (index && draft.input && text) draft.input += "\n\n";
+    const offset = draft.input.length;
+    draft.input += text;
+    for (const part of prompt.parts) {
+      if (part.kind !== "text") {
+        const chip = recalledChip(part, text, offset);
+        draft.chips.push({
+          ...chip,
+          ...(part.kind === "file" && part.source === "path" &&
+              missing.has(part.path)
+            ? {
+              error: failureValue(
+                new RequestFailure({
+                  code: "attachment.unavailable",
+                  diagnosticID: randomID(),
+                  retry: "new-intent",
+                  facts: {
+                    reason: `Attach ${chip.label} again before sending.`,
+                  },
+                }),
+              ),
+            }
+            : {}),
+        });
+      }
+    }
+  }
+  return draft;
 }

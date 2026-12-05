@@ -20,7 +20,9 @@ for (const scenario of ["before", "after", "blur", "normal"] as const) {
     await input.fill(draft);
     await expect(send(page)).toBeEnabled();
     const submissions = () =>
-      frames.sent.filter(({ frame }) => frame.method === "session.prompt");
+      frames.sent.filter(({ frame }) =>
+        frame.method === "session.outbox.enqueue"
+      );
 
     const time = new Date();
     await page.clock.install({ time });

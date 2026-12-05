@@ -728,7 +728,7 @@ export class RequestCoordinator {
       },
     };
   }
-  async #acquire(entry: Entry, queue?: string): Promise<void> {
+  async #acquire(entry: Pick<Entry, "turn">, queue?: string): Promise<void> {
     if (queue && !entry.turn) {
       const predecessor = this.#queues.get(queue);
       const released = Promise.withResolvers<void>();
@@ -745,9 +745,48 @@ export class RequestCoordinator {
     }
     await entry.turn?.ready;
   }
-  #yield(entry: Entry): void {
+  #yield(entry: Pick<Entry, "turn">): void {
     entry.turn?.release();
     entry.turn = undefined;
+  }
+  /** A durable feature can own its own receipt. It still takes the same
+   * native ordering permission and yields the same executing turn on I/O. */
+  sessionEffect<T>(
+    principal: string,
+    sessionID: string,
+    signal: AbortSignal,
+    run: (wait: <R>(ready: Promise<R>) => Promise<R>) => Promise<T>,
+  ): Promise<T> {
+    const key = JSON.stringify([principal, sessionID]);
+    const predecessor = this.#nativeEffects.get(key);
+    const entry: Pick<Entry, "turn"> = {};
+    const result = Promise.resolve(predecessor).then(async () => {
+      signal.throwIfAborted();
+      await this.#acquire(entry, key);
+      try {
+        signal.throwIfAborted();
+        return await run(async <R>(ready: Promise<R>) => {
+          this.#yield(entry);
+          try {
+            return await ready;
+          } finally {
+            if (!signal.aborted) await this.#acquire(entry, key);
+          }
+        });
+      } finally {
+        this.#yield(entry);
+      }
+    });
+    const work = result.then(() => {}, () => {});
+    this.#nativeEffects.set(key, work);
+    this.#jobs.add(work);
+    void work.then(() => {
+      this.#jobs.delete(work);
+      if (this.#nativeEffects.get(key) === work) {
+        this.#nativeEffects.delete(key);
+      }
+    });
+    return result;
   }
   #execution(entry: Entry, queue?: string): RequestExecution {
     return {

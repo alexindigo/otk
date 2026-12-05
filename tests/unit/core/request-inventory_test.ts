@@ -15,6 +15,7 @@ import {
   projectsMigrations,
   ProjectTemplates,
   projectTemplatesMigrations,
+  promptOutboxMigrations,
   Requests,
   requestsMigrations,
   SavedBranches,
@@ -90,6 +91,7 @@ async function composition(withContainerLifecycle = false) {
     finishesMigrations,
     projectTemplatesMigrations,
     requestsMigrations,
+    promptOutboxMigrations,
     savedBranchesMigrations,
     prefsMigrations,
     frecencyMigrations,
@@ -345,6 +347,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     ) => [name, name === "history" ? { entry: () => undefined } : {}])),
   } as unknown as Harness;
   const rpc = new RpcRegistry(harness, f.db), index = new IndexStore();
+  const outbox = new Core.PromptDeliveryOutbox(rpc, index);
   const approvals = new PermissionFeature(
     new PermissionStore(f.db),
     index,
@@ -436,6 +439,14 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "session.revertCode",
     "session.restore",
     "session.prompt",
+    "session.outbox.enqueue",
+    "session.outbox.consent",
+    "session.outbox.input",
+    "session.outbox.recall",
+    "session.outbox.retry",
+    "session.outbox.stopped",
+    "session.outbox.status",
+    "session.outbox.check",
     "session.shell",
     "shell.terminate",
     "session.command",
@@ -557,15 +568,16 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       );
     }
     assertEquals(counts, {
-      read: 46,
+      read: 50,
       native: 31,
-      local: 28,
+      local: 32,
       "prepared-local": 13,
       lease: 3,
     });
   } finally {
     await terminals.stop();
     approvals.close();
+    outbox.close();
     f.inbox.close();
     f.db.close();
   }

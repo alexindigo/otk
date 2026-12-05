@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { PromptInput, PromptReceipt, WithdrawReceipt } from "../rpc.ts";
+import type {
+  PromptEvidence,
+  PromptInput,
+  PromptReceipt,
+  WithdrawReceipt,
+} from "../rpc.ts";
 import type { OperationContext } from "../requests.ts";
 export interface PromptCapability {
   prompt(
@@ -13,6 +18,12 @@ export interface PromptCapability {
     messageID: string,
     signal: AbortSignal,
   ): Promise<PromptReceipt | undefined>;
+  /** Only a port with authoritative exact absence may return absent. */
+  checkSubmission?(
+    sessionID: string,
+    messageID: string,
+    signal: AbortSignal,
+  ): Promise<PromptEvidence>;
   withdraw?(
     sessionID: string,
     messageID: string,

@@ -2,6 +2,107 @@
 import { assertEquals, assertExists, assertThrows } from "@std/assert";
 import * as store from "../mod.ts";
 
+for (const first of ["outbox", "browser"] as const) {
+  Deno.test(`exact revert has one saved copy when ${first} publishes first`, () => {
+    const path = Deno.makeTempDirSync({ prefix: "exact-saved-branch-" });
+    const db = new store.OtkDb(path, [store.savedBranchesMigrations], {
+      busyms: 0,
+    });
+    try {
+      const saved = new store.SavedBranches(db);
+      const scope = { principal: "alice", profile: "profile" };
+      const session = "opcv2-session", boundary = "m1";
+      const witness = {
+        boundary,
+        stage: "stage-1",
+        epoch: "epoch",
+        ids: [boundary],
+        revisions: { m1: 1 },
+      };
+      const begin = function (id: string, stage = witness.stage) {
+        saved.begin(scope, {
+          id,
+          session,
+          boundary,
+          created: 10,
+          pending: true,
+          witness: JSON.stringify({ ...witness, stage }),
+        });
+      };
+      const payload = new Uint8Array([5, 6]);
+      begin("outbox");
+      saved.append(scope, "outbox", 0, "session", 0, new Uint8Array([1]), true);
+      begin("browser");
+      saved.append(
+        scope,
+        "browser",
+        0,
+        "draft",
+        0,
+        payload.subarray(0, 1),
+        false,
+      );
+      saved.append(scope, "browser", 0, "draft", 1, payload.subarray(1), true);
+      if (first === "browser") {
+        saved.append(
+          scope,
+          "browser",
+          1,
+          "session",
+          0,
+          new Uint8Array([1]),
+          true,
+        );
+        assertEquals(saved.finishCapture(scope, "browser", 2, 1).id, first);
+        assertEquals(saved.finishCapture(scope, "outbox", 1, 0).id, first);
+      } else {
+        assertEquals(saved.finishCapture(scope, "outbox", 1, 0).id, first);
+        saved.settle(scope, "outbox", 20);
+        assertEquals(saved.finishCapture(scope, "browser", 1, 1).id, first);
+      }
+      assertEquals(saved.list(scope, session, 10).map((row) => row.id), [
+        first,
+      ]);
+      assertEquals(saved.exactCopy(scope, session, witness)?.id, first);
+      assertEquals(
+        saved.exactCopy({ ...scope, profile: "other" }, session, witness),
+        undefined,
+      );
+      assertEquals(
+        saved.exactCopy(scope, session, { ...witness, stage: "new" }),
+        undefined,
+      );
+      const ordinal = first === "browser" ? 0 : 1;
+      assertEquals(
+        saved.chunk(scope, first, ordinal, 0)?.payload,
+        payload.subarray(0, 1),
+      );
+      assertEquals(
+        saved.chunk(scope, first, ordinal, 1)?.payload,
+        payload.subarray(1),
+      );
+      assertEquals(saved.retire(scope, first, true), true);
+      while (saved.reclaim(scope, first)) { /* bounded store reclamation */ }
+      assertEquals(saved.retire(scope, first, true), false);
+      assertEquals(saved.list(scope, session, 10), []);
+      begin("late");
+      saved.append(scope, "late", 0, "draft", 0, payload, true);
+      assertThrows(
+        () => saved.finishCapture(scope, "late", 1, 1),
+        Error,
+        "deleted",
+      );
+      assertEquals(saved.list(scope, session, 10), []);
+      begin("restaged", "stage-2");
+      saved.append(scope, "restaged", 0, "session", 0, payload, true);
+      assertEquals(saved.finishCapture(scope, "restaged", 1, 0).id, "restaged");
+    } finally {
+      db.close();
+      Deno.removeSync(path, { recursive: true });
+    }
+  });
+}
+
 Deno.test("current otk.db upgrades without modifying pre-archive user state", () => {
   const path = Deno.makeTempDirSync({ prefix: "saved-branches-" });
   const opts = { busyms: 0 };

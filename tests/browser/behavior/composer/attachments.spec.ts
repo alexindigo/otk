@@ -185,7 +185,11 @@ test("composer.oversize-combined-files-retain-draft-without-send", {
   await expect(page.locator(".otk-composer-notice [role=alert]")).toHaveCount(
     0,
   );
-  expect(frames.sent.filter(({ frame }) => frame.method === "session.prompt"))
+  expect(
+    frames.sent.filter(({ frame }) =>
+      frame.method === "session.outbox.enqueue"
+    ),
+  )
     .toHaveLength(0);
   await expect(chips(page)).toHaveCount(3);
   expect((await state.observe<{ requests: unknown[] }>()).requests)

@@ -632,7 +632,7 @@ Deno.test("UI convention: framed composer rows borrow their owner's inline inset
         "--composer-content-inset",
       ],
       ["Prompt", ["otk-prompt"], "--composer-content-inset"],
-      ["ComposerNotice", ["otk-composer-notice"], "--composer-content-inset"],
+      ["NoticeFrame", ["otk-composer-notice"], "--composer-content-inset"],
       ["TakeoverHeader", ["otk-takeover-header"], "--surface-slot-inset"],
       ["ActivityGroup", ["otk-record-group-heading"], "--tree-content-inset"],
       [
@@ -905,6 +905,24 @@ Deno.test("UI convention: composer-owned content never mounts in the transcript 
   assertEquals(
     composerInTranscriptErrors(
       fixture('<div class="otk-message-flow"><ActivityGroup /></div>'),
+    ),
+    [],
+  );
+  assertEquals(
+    composerInTranscriptErrors(
+      new Map([
+        [
+          "ComposerNotice.tsx",
+          `import NoticeFrame, {NoticeRow} from "./NoticeFrame.tsx";
+export function ComposerNotice(){return <NoticeFrame><NoticeRow>Draft</NoticeRow></NoticeFrame>}`,
+        ],
+        [
+          "View.tsx",
+          `import {ComposerNotice} from "./ComposerNotice.tsx";
+import NoticeFrame, {NoticeRow} from "./NoticeFrame.tsx";
+const view=<><div class="otk-composer-dock"><ComposerNotice /></div><div class="otk-message-flow"><NoticeFrame><NoticeRow>Delivery</NoticeRow></NoticeFrame></div></>;`,
+        ],
+      ]),
     ),
     [],
   );

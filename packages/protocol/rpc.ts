@@ -37,6 +37,42 @@ export const coreRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
   "session.messages": { kind: "read", pending: "Loading messages" },
   "session.create": { kind: "mutation", pending: "Creating session" },
   "session.prompt": { kind: "mutation", pending: "Sending prompt" },
+  "session.outbox.enqueue": {
+    kind: "mutation",
+    pending: "Sending prompt",
+    presentation: "feature-owned",
+    reloadCustody: "feature",
+  },
+  "session.outbox.recall": {
+    kind: "mutation",
+    pending: "Recalling prompt",
+    presentation: "feature-owned",
+  },
+  "session.outbox.retry": {
+    kind: "mutation",
+    pending: "Sending prompt again",
+    presentation: "feature-owned",
+  },
+  "session.outbox.input": { kind: "read", pending: "Loading queued input" },
+  "session.outbox.status": {
+    kind: "read",
+    pending: "Checking prompt custody",
+    presentation: "feature-owned",
+  },
+  "session.outbox.check": {
+    kind: "read",
+    pending: "Checking send",
+    presentation: "feature-owned",
+  },
+  "session.outbox.consent": {
+    kind: "mutation",
+    pending: "Confirming Send anyway",
+    presentation: "feature-owned",
+  },
+  "session.outbox.stopped": {
+    kind: "read",
+    pending: "Loading stopped prompts",
+  },
   "session.shell": { kind: "mutation", pending: "Running command" },
   "shell.terminate": { kind: "mutation", pending: "Terminating shell" },
   "session.command": { kind: "mutation", pending: "Running command" },
@@ -202,6 +238,10 @@ export interface PromptReceipt {
   /** Effective native delivery, after any native prompt hook. */
   delivery?: PromptDelivery;
 }
+/** Evidence for one exact session/message pair, never a send instruction. */
+export type PromptEvidence =
+  | { state: "present"; receipt: PromptReceipt }
+  | { state: "absent" | "unsupported" | "unavailable" };
 export interface WithdrawReceipt {
   state: "withdrawn" | "started" | "absent" | "unconfirmed";
 }
@@ -324,6 +364,35 @@ export interface RpcMethods
     result: ContentSession;
   };
   "session.prompt": { params: PromptInput; result: PromptReceipt | null };
+  "session.outbox.enqueue": {
+    params: import("./prompt-outbox.ts").OutboxPrompt;
+    result: import("./prompt-outbox.ts").OutboxWriteReceipt;
+  };
+  "session.outbox.recall": {
+    params: import("./prompt-outbox.ts").OutboxID & { additional?: string[] };
+    result: { recalled: boolean };
+  };
+  "session.outbox.retry": {
+    params: import("./prompt-outbox.ts").OutboxID;
+    result: { queued: boolean };
+  };
+  "session.outbox.input": {
+    params: import("./prompt-outbox.ts").OutboxID;
+    result: import("./prompt-outbox.ts").OutboxPrompt | null;
+  };
+  "session.outbox.stopped": { params: { sessionID: string }; result: string[] };
+  "session.outbox.status": {
+    params: import("./prompt-outbox.ts").OutboxID;
+    result: import("./prompt-outbox.ts").OutboxStatus | null;
+  };
+  "session.outbox.check": {
+    params: import("./prompt-outbox.ts").OutboxID;
+    result: PromptEvidence;
+  };
+  "session.outbox.consent": {
+    params: import("./prompt-outbox.ts").OutboxID & { boundary: string };
+    result: { queued: boolean };
+  };
   "session.shell": { params: ShellInput; result: SubmissionReceipt };
   "shell.terminate": {
     params: { sessionID: string; shellID: string };
@@ -373,7 +442,10 @@ export interface RpcMethods
     params: { sessionID: string; path: string };
     result: null;
   };
-  "session.abort": { params: { sessionID: string }; result: null };
+  "session.abort": {
+    params: { sessionID: string; recoverOutbox?: true };
+    result: null;
+  };
   "session.withdraw": {
     params: { sessionID: string; messageID: string };
     result: WithdrawReceipt;
@@ -445,6 +517,9 @@ export interface CoreRequestReceipts {
     after?: number;
   };
   "prompt-sent": { completed: true; submission?: PromptReceipt };
+  "prompt-outbox-enqueued": import("./prompt-outbox.ts").OutboxWriteReceipt;
+  "prompt-outbox-recalled": { recalled: boolean };
+  "prompt-outbox-retried": { queued: boolean };
   "prompt-selection": {
     sessionID: string;
     agent?: string;

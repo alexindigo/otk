@@ -7,6 +7,7 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { scrollTranscript } from "../../pages/transcript.ts";
+import { deliveryNoticeAction } from "../../pages/delivery-notice.ts";
 
 test.describe("pre-message rejection", () => {
   test.use({ profile: "composer-request-failure" });
@@ -49,14 +50,21 @@ test.describe("pre-message rejection", () => {
     await expect(page.locator(".otk-composer-notice [role=alert]")).toHaveCount(
       0,
     );
-    await expectPrompt(editor, "Keep this unsent draft intact");
+    // D116 and the D87 ruling: the toast links the failure, not the prompt.
+    await expectPrompt(editor, "");
+    await expect(notice).not.toContainText("Keep this unsent draft intact");
+    await expect(
+      notice.getByRole("button", { name: "Show error", exact: true }),
+    )
+      .toBeVisible();
+    await expect(notice.getByRole("button", { name: /Edit|Retry|Details/ }))
+      .toHaveCount(0);
     await notice.getByRole("button", { name: "Dismiss notification" })
       .click();
     await expect(notice).toHaveCount(0);
     await expect(failure).toHaveCount(1);
-    await expectPrompt(editor, "Keep this unsent draft intact");
-    // 2.39: rejected input remains one failed local transcript entry, not a
-    // native prompt. Refusal must retain both its input and the editable draft.
+    await expectPrompt(editor, "");
+    // D116 supersedes the duplicate editable draft from the 2.39 fixture.
     const local = page.locator('[data-role="user"][data-send-state="failed"]');
     await expect(local).toHaveCount(1);
     await scrollTranscript(page, false);
@@ -84,6 +92,10 @@ test.describe("pre-message rejection", () => {
     await page.reload();
     await expect(failure).toHaveCount(1);
     await expect(failure).toContainText("opencode.config.ts");
+    await expectPrompt(editor, "");
+    await (await deliveryNoticeAction(local, "Edit")).click();
+    await expect(local).toHaveCount(0);
+    await expectPrompt(editor, "Keep this unsent draft intact");
   });
   test("composer.model-rejection-retains-native-suggestions-once", {
     tag: ["@messages", "@composer", "@isolated"],
@@ -111,7 +123,10 @@ test.describe("pre-message rejection", () => {
     );
     await expect(notice.getByRole("button", { name: "Dismiss notification" }))
       .toBeVisible();
-    await expectPrompt(editor, "Keep the model draft");
+    // D116: the rejected prompt stays in the bubble until Edit.
+    await expectPrompt(editor, "");
+    await expect(page.locator('[data-role="user"][data-send-state="failed"]'))
+      .toContainText("Keep the model draft");
   });
 });
 
@@ -126,7 +141,7 @@ test.describe("native accepted failure", () => {
     await wire(
       page,
       (frame) =>
-        frame.t === "request" && frame.method === "session.prompt"
+        frame.t === "request" && frame.method === "session.outbox.enqueue"
           ? {
             ...frame,
             params: {

@@ -81,7 +81,7 @@ test("transport.created-before-index", {
     .toEqual([expect.objectContaining({
       params: { taskID: task.id },
     })]);
-  expect(requests.filter((frame) => frame.method === "session.prompt"))
+  expect(requests.filter((frame) => frame.method === "session.outbox.enqueue"))
     .toEqual([expect.objectContaining({
       params: expect.objectContaining({ sessionID: id }),
     })]);

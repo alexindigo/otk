@@ -196,6 +196,9 @@ export function applicationNotifications(input: {
     }
     const next = {
       ...note,
+      ...(value.referenceOnly && reveal
+        ? { body: failure?.reason, detail: undefined, referenceOnly: true }
+        : {}),
       location,
       dismissAction,
       actions: [

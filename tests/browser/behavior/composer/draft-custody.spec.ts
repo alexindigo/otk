@@ -4,6 +4,7 @@ import { send } from "../../pages/primary-action.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
+import { deliveryNoticeAction } from "../../pages/delivery-notice.ts";
 import {
   messages,
   prompt,
@@ -24,7 +25,7 @@ for (const mode of ["normal", "shell", "slash"] as const) {
     const frames = await wire(page);
     await openSession(state, page, session.id);
     const method = mode === "normal"
-      ? "session.prompt"
+      ? "session.outbox.enqueue"
       : mode === "shell"
       ? "session.shell"
       : "session.command";
@@ -128,7 +129,8 @@ test.describe("choice-only custody", () => {
     const frames = await wire(page);
     await openSession(state, page, session.id);
     frames.hold((frame, request) =>
-      frame.t === "request.result" && request?.method === "session.prompt"
+      frame.t === "request.result" &&
+      request?.method === "session.outbox.enqueue"
     );
     await state.queue(["Choice reply."]);
     await prompt(page).fill("Captured before changing agent");
@@ -143,7 +145,11 @@ test.describe("choice-only custody", () => {
     } finally {
       frames.release();
     }
-    expect(frames.sent.filter(({ frame }) => frame.method === "session.prompt"))
+    expect(
+      frames.sent.filter(({ frame }) =>
+        frame.method === "session.outbox.enqueue"
+      ),
+    )
       .toHaveLength(1);
     await expect(page.locator(".otk-composer-agent:not([inert] *)")).toHaveText(
       "Reviewer",
@@ -165,13 +171,13 @@ test("composer.custody-refusal-retains-both-drafts-across-session-switch", {
   const frames = await wire(
     page,
     (frame) =>
-      frame.method === "session.prompt"
+      frame.method === "session.outbox.enqueue"
         ? { ...frame, method: "test.refused-custody" }
         : frame,
   );
   await openSession(state, page, first.id);
   frames.hold((frame, request) =>
-    request?.method === "session.prompt" &&
+    request?.method === "session.outbox.enqueue" &&
     (frame.t === "request.result" || frame.t === "request.rejected")
   );
   await upload(page, [{
@@ -194,20 +200,27 @@ test("composer.custody-refusal-retains-both-drafts-across-session-switch", {
   frames.release();
   await expectPrompt(prompt(page), "Other session input");
   await openSession(state, page, first.id);
-  const recover = page.getByRole("button", {
-    name: "Recover draft",
-    exact: true,
-  });
-  await expect(recover).toBeVisible();
+  // D116 / addendum 5: Edit alone transfers a refused prompt from its
+  // bubble and appends it to the already-open draft rather than swapping copies.
+  const refused = page.locator('[data-role="user"][data-send-state="failed"]')
+    .filter({
+      hasText: "Original with an attachment",
+    });
+  await expect(refused).toHaveCount(1);
   await expectPrompt(prompt(page), "Newer input");
-  await recover.click();
-  await expectPrompt(prompt(page), "Original with an attachment");
+  await (await deliveryNoticeAction(refused, "Edit")).click();
+  await expectPrompt(
+    prompt(page),
+    "Newer input\n\nOriginal with an attachment",
+  );
   await expect(readyChips(page)).toHaveCount(1);
-  await recover.click();
-  await expectPrompt(prompt(page), "Newer input");
-  await expect(readyChips(page)).toHaveCount(0);
+  await expect(refused).toHaveCount(0);
   expect(await messages(state, first.id)).toHaveLength(0);
-  expect(frames.sent.filter(({ frame }) => frame.method === "session.prompt"))
+  expect(
+    frames.sent.filter(({ frame }) =>
+      frame.method === "session.outbox.enqueue"
+    ),
+  )
     .toHaveLength(1);
 });
 
@@ -222,22 +235,32 @@ test("composer.custody-uncertain-retry-checks-the-original-native-send", {
     frame.t === "load.chunk" &&
       (frame.data as { kind?: string })?.kind === "message-page" ||
     request?.method === "session.messages" ||
-    request?.method === "session.prompt" && frame.t === "request.result"
+    frame.t === "session.outbox" && frame.sessionID === session.id ||
+    request?.method === "session.outbox.enqueue" && frame.t === "request.result"
   );
   await state.queue(["Late commitment stayed authoritative."]);
   await prompt(page).fill("Submitted once before uncertainty");
   await send(page).click();
   const entry = page.locator("[data-send-key]");
-  await expect(entry).toHaveAttribute("data-send-state", "failed", {
-    timeout: 20_000,
-  });
+  // D117/addendum 1: a lost browser receipt is not an uncertain native POST.
+  // Preserve the independent draft and recover the original ID on reconnect.
+  await expect.poll(
+    () =>
+      frames.held.some(({ frame, request }) =>
+        request?.method === "session.outbox.enqueue" &&
+        (frame.outcome as { ok?: boolean } | undefined)?.ok === true
+      ),
+    { timeout: 20_000 },
+  ).toBe(true);
+  await expect(entry).toHaveAttribute("data-send-state", "pending");
   await expectPrompt(prompt(page), "");
   await prompt(page).fill("Unrelated next input");
   const toast = page.locator(".otk-toast").filter({
     hasText: "not been observed",
   });
-  await expect(toast).toHaveCount(1);
-  await toast.getByRole("button", { name: "Check send", exact: true }).click();
+  await expect(toast).toHaveCount(0);
+  frames.held.splice(0);
+  frames.close();
   frames.release();
   await expect(
     page.locator("[data-message][data-role=user]").filter({
@@ -247,13 +270,15 @@ test("composer.custody-uncertain-retry-checks-the-original-native-send", {
   await expect(toast).toHaveCount(0);
   await expectPrompt(prompt(page), "Unrelated next input");
   const sent = frames.sent.filter(({ frame }) =>
-    frame.method === "session.prompt"
+    frame.method === "session.outbox.enqueue"
   );
-  expect(sent).toHaveLength(1);
+  expect(new Set(sent.map(({ frame }) => frame.ref?.key)).size).toBe(1);
+  await expect(entry).toHaveAttribute("data-send-state", "committed");
   await expect(entry).toHaveAttribute(
     "data-message",
     String(sent[0].frame.params?.messageID),
   );
+  await reply(state, page, session.id, "Late commitment stayed authoritative.");
   expect(
     (await messages(state, session.id)).filter(({ info }) =>
       info.role === "user"
