@@ -19,7 +19,9 @@ export type StorageReconcileState =
   | { state: "current"; outbox?: OutboxStatus }
   | { state: "settled" }
   | { state: "refused" }
-  | { state: "absent" }
+  // For an intent only: no receipt exists and its original request window
+  // can still accept input. This does not authorize a new intent or window.
+  | { state: "absent"; inputRequired?: true }
   | { state: "unknown" }
   | { state: "unavailable" }
   | { state: "orphan" };
