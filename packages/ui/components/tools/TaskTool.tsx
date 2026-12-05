@@ -4,7 +4,12 @@ import "./TaskTool.css" with { type: "text" };
 import { createMemo, Show } from "solid-js";
 import type { TaskCall } from "@otk/protocol";
 import { derivedValue } from "@otk/protocol";
-import { type ActionControl, segmentTime } from "@otk/client";
+import {
+  type ActionControl,
+  helperOpenLabel,
+  OPEN_HELPER,
+  segmentTime,
+} from "@otk/client";
 import { MetaText } from "../ChromeMeta.tsx";
 import type { ToolRegistry } from "../../registries/renderers.ts";
 import { useCommandPorts } from "../../keyboard/context.tsx";
@@ -41,7 +46,7 @@ export default function TaskTool(
       sessionOpenControl(
         commands,
         props.call.childSessionID ?? "",
-        props.call.description ?? "Task",
+        props.call.description ?? "Helper session",
         props.onOpenChild,
       )
   );
@@ -79,8 +84,9 @@ export default function TaskTool(
         <ActionButton
           action={open()}
           class="otk-task-card"
+          label={helperOpenLabel(props.call.description)}
         >
-          <strong>Open task</strong>
+          <strong>{OPEN_HELPER}</strong>
           <span>{progress()}</span>
         </ActionButton>
       </Show>

@@ -29,6 +29,10 @@ export {
   entityFacts,
   type EntityFactSources,
   type EntityIdentity,
+  helperOpenLabel,
+  helperPreview,
+  OPEN_HELPER,
+  sessionFactMetadata,
 } from "./entity-facts.ts";
 export {
   createLiveWork,

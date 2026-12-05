@@ -99,8 +99,7 @@ test("messages.background-interval-owns-one-frame-and-compact-chronology", {
       .toHaveCount(7);
     await expect(
       interval.getByRole("button", {
-        name: "Open task details",
-        exact: true,
+        name: /^Open helper session(?:$|:)/,
       }),
     ).toHaveCount(2);
     const records = await interval.locator(".otk-message[data-role=context]")

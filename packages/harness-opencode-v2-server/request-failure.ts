@@ -91,7 +91,7 @@ export function helperFailure(
     facts: {
       actionLabel: "Running helper",
       target: { sessionID, label },
-      recovery: "Open the task and retry it.",
+      recovery: "Open the helper to retry it.",
       ...facts,
     },
   };
