@@ -1,12 +1,33 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
 import {
   attachmentImageUrl,
   imageFactsLine,
   imageReason,
   imageSource,
   inlineImageUrl,
+  readInlineImage,
 } from "../inline-images.ts";
+
+Deno.test("remote image reuse detects raster bytes behind a generic MIME type", async () => {
+  const bytes = Uint8Array.fromBase64(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aPn8AAAAASUVORK5CYII=",
+  );
+  const url = `data:application/octet-stream;base64,${bytes.toBase64()}`;
+  const file = await readInlineImage(url, "download", false);
+  assertEquals(file.type, "image/png");
+  assertEquals(new Uint8Array(await file.arrayBuffer()), bytes);
+  await assertRejects(
+    () =>
+      readInlineImage(
+        "data:application/octet-stream,plain%20text",
+        "fake.png",
+        false,
+      ),
+    Error,
+    "Not an image",
+  );
+});
 
 Deno.test("image source classification reuses POSIX path semantics and keeps remote URLs", () => {
   for (
