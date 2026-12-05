@@ -389,7 +389,7 @@ test(
       await page.locator(".otk-task-new").click();
       await page.locator("input[name=taskName]").fill("Scale pending task");
       await page.locator('dialog button[type="submit"]').click();
-      await expect(page.locator("dialog")).toHaveCount(0);
+      await expect(page.locator("dialog[open]")).toHaveCount(0);
       await expect(page.locator(".otk-project-tabs")).toContainText(
         "Scale pending task",
       );

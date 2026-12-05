@@ -618,5 +618,19 @@ test(
     );
     await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
     await expect(label).toBeVisible();
+    for (const via of ["outside", "escape", "close"]) {
+      await label.getByRole("button", { name: /Program menu for/ }).click();
+      await page.getByRole("menuitem", { name: "Delete program..." }).click();
+      await expect(dialog.getByRole("button", { name: "Cancel", exact: true }))
+        .toBeFocused();
+      if (via === "outside") await page.mouse.click(1, 1);
+      else if (via === "escape") await page.keyboard.press("Escape");
+      else {await dialog.getByRole("button", {
+          name: 'Close Delete program "fixture-owner"?',
+          exact: true,
+        }).click();}
+      await expect(dialog).toBeHidden();
+      await expect(label).toBeVisible();
+    }
   },
 );

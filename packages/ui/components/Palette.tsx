@@ -15,6 +15,7 @@ export default function Palette(
     onClose(): void;
     catalog?(): CatalogOwner<unknown> | undefined;
     report?(cause: unknown): void;
+    initialFocus?(control: HTMLElement): void;
   },
 ): import("solid-js").Element {
   const ports = useCommandPorts();
@@ -62,6 +63,7 @@ export default function Palette(
         aria-label="Find a command"
         placeholder="Find a command..."
         autofocus
+        ref={(control) => props.initialFocus?.(control)}
         value={query()}
         onInput={(event) => setQuery(event.currentTarget.value)}
         onKeyDown={(event) => {

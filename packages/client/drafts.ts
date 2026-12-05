@@ -106,6 +106,16 @@ export interface Draft {
   editor?: { text: string; chipID?: string };
 }
 export type DraftChange = Draft | ((current: Draft) => Draft);
+/** Compare the editor's buffer to the one record it would replace. */
+export function draftEditorDirty(
+  draft: Pick<Draft, "editor" | "chips" | "input">,
+): boolean {
+  const editor = draft.editor;
+  if (!editor) return false;
+  if (!editor.chipID) return editor.text !== draft.input;
+  const part = draft.chips.find((chip) => chip.id === editor.chipID)?.part;
+  return part?.kind !== "text" || editor.text !== part.text;
+}
 interface DraftDiscard {
   readonly hasUnsent: boolean;
   current(): boolean;

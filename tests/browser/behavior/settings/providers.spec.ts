@@ -206,3 +206,65 @@ test("transport.provider-account-and-sign-in-failures-stay-out-of-forms", {
   );
   await expect(connect.getByRole("alert")).toHaveCount(0);
 });
+
+test("transport.provider-dialog-guards-unsaved-key-and-pending-remove", {
+  tag: ["@transport", "@isolated"],
+}, async ({ isolatedState, page }) => {
+  const rpc = await fixture(page);
+  const panel = await settings(page, isolatedState.url);
+  (await rpc.take("providers.list")).ok([provider]);
+  const actions = panel.getByRole("button", {
+    name: `Provider actions for ${provider.name}`,
+  });
+  await actions.click();
+  await page.getByRole("menuitem", {
+    name: "Connect another account",
+    exact: true,
+  }).click();
+  const connect = page.getByRole("dialog", {
+    name: `Connect ${provider.name}`,
+  });
+  const key = connect.getByLabel("API key", { exact: true });
+  await key.fill("fixture-unsaved-key");
+  await page.mouse.click(1, 1);
+  const review = connect.getByRole("group", {
+    name: "Discard changes?",
+    exact: true,
+  });
+  const keep = review.getByRole("button", {
+    name: "Keep editing",
+    exact: true,
+  });
+  await expect(keep).toBeFocused();
+  await keep.click();
+  await expect(key).toHaveValue("fixture-unsaved-key");
+  expect(
+    await page.evaluate(() =>
+      [localStorage, sessionStorage].some((store) =>
+        Object.values(store).some((value) =>
+          value.includes("fixture-unsaved-key")
+        )
+      )
+    ),
+  ).toBe(false);
+  await page.keyboard.press("Escape");
+  await review.getByRole("button", { name: "Discard", exact: true }).click();
+  await expect(connect).toBeHidden();
+  await actions.click();
+  await page.getByRole("menuitem", { name: "Remove", exact: true }).click();
+  const remove = page.getByRole("dialog", { name: "Remove: Example account" });
+  await remove.getByRole("button", { name: "Remove account", exact: true })
+    .click();
+  const pending = await rpc.take("providers.account");
+  for (const dismiss of ["outside", "escape", "close"]) {
+    if (dismiss === "outside") await page.mouse.click(1, 1);
+    else if (dismiss === "escape") await page.keyboard.press("Escape");
+    else await remove.getByRole("button", { name: /^Close / }).click();
+    await expect(remove).toBeVisible();
+    await expect(remove.getByText("Working...", { exact: true })).toBeVisible();
+  }
+  pending.fail("held-remove", "Removal was refused.");
+  await expect(remove.getByText("Working...", { exact: true })).toBeHidden();
+  await page.mouse.click(1, 1);
+  await expect(remove).toBeHidden();
+});

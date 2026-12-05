@@ -154,6 +154,10 @@ test(
       .toBeEnabled();
     await painted(page, "otk-light", "#f4eee3");
     await page.locator(".otk-theme-actions button").first().click();
+    const review = dialog.getByRole("group", { name: "Discard changes?" });
+    await expect(review.getByRole("button", { name: "Keep editing" }))
+      .toBeFocused();
+    await review.getByRole("button", { name: "Discard", exact: true }).click();
     await expect(page.getByRole("dialog", { name: "Theme", exact: true }))
       .toHaveCount(0);
     await painted(page, "otk-dark", "#1a1c1e");
@@ -242,12 +246,25 @@ test(
     expect(styles(light)).toEqual(styles(dark));
     expect(traffic.sent.filter(({ frame }) => frame.method === "prefs.set"))
       .toHaveLength(writes);
+    const discardPreview = async () => {
+      const review = page.getByRole("group", {
+        name: "Discard changes?",
+        exact: true,
+      });
+      await expect(
+        review.getByRole("button", { name: "Keep editing", exact: true }),
+      ).toBeFocused();
+      await review.getByRole("button", { name: "Discard", exact: true })
+        .click();
+    };
     await page.locator(".otk-theme-actions button").first().click();
+    await discardPreview();
     await painted(page, "otk-dark", "#1a1c1e");
     expect(await paint()).toEqual(dark);
     await openTheme(page);
     await choose(page, "otk-light");
     await page.keyboard.press("Escape");
+    await discardPreview();
     await painted(page, "otk-dark", "#1a1c1e");
     await expectPrompt(promptBox(page), "Preserve this draft");
     const { page: other, errors } = await independentPage(state, browser);
@@ -261,6 +278,7 @@ test(
       .click();
     await painted(page, "otk-light", "#f4eee3");
     await page.keyboard.press("Escape");
+    await discardPreview();
     await painted(page, "system", "#1a1c1e");
     await openTheme(page);
     await choose(page, "otk-light");

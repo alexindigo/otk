@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { createSignal, For, onCleanup } from "solid-js";
+import { createMemo, createSignal, onCleanup, Show, untrack } from "solid-js";
 import { ownedCommand, useCommandPorts } from "../keyboard/context.tsx";
 import { useUiRegistries } from "../registries/context.tsx";
 import Dialog from "./surface/Dialog.tsx";
+import type { DialogGuard, DialogProps } from "../registries/shell.ts";
 
 interface OpenDialog {
   id: string;
   input: unknown;
   origin?: HTMLElement;
+  guard?: DialogGuard;
+  initialFocus?: HTMLElement;
 }
 
 /** A single owner for registered dialogs, including external feature dialogs. */
@@ -34,6 +37,22 @@ export default function DialogHost(
   const close = (owner = opened()) => {
     if (owner && opened() === owner && !ended.has(owner)) replace();
   };
+  let requestDismiss: ((afterClose?: () => void) => void) | undefined;
+  const active = createMemo(() => {
+    const owner = opened();
+    if (!owner) return;
+    const definition = dialogs.resolve(owner.id)!;
+    const dialogProps: DialogProps = {
+      input: owner.input,
+      close: () => close(owner),
+      requestDismiss: (afterClose) => {
+        if (opened() === owner) requestDismiss?.(afterClose);
+      },
+      guard: (policy) => owner.guard = policy,
+      initialFocus: (control) => owner.initialFocus = control,
+    };
+    return { owner, definition, dialogProps };
+  });
   onCleanup(() => {
     const owner = opened();
     if (owner) end(owner);
@@ -63,35 +82,59 @@ export default function DialogHost(
     id: "dialog.close",
     title: "Close dialog",
     category: "Dialogs",
-    run: () => close(),
+    run: () => requestDismiss?.(),
+  });
+  const title = () => {
+    const entry = active();
+    if (!entry) return "";
+    const { definition, owner } = entry;
+    return typeof definition.title === "function"
+      ? definition.title(owner.input)
+      : definition.title ?? definition.id;
+  };
+  const actions = createMemo(() => {
+    const entry = active();
+    return untrack(() => entry?.definition.actions?.(entry.dialogProps));
   });
   return (
-    <For each={opened() ? [opened()!] : []} keyed={(value) => value}>
-      {(value) => {
-        const owner = value(), definition = dialogs.resolve(owner.id)!;
-        const dialogProps = { input: owner.input, close: () => close(owner) };
-        return (
-          <Dialog
-            size={definition.size}
-            id={definition.commandId ?? definition.id}
-            origin={owner.origin}
-            title={typeof definition.title === "function"
-              ? definition.title(owner.input)
-              : definition.title ?? definition.id}
-            actions={definition.actions?.(dialogProps)}
-            onClosed={dialogProps.close}
-            onModal={props.onModal}
-            onClose={() => {
-              if (opened() !== owner) return;
-              if (definition.dismiss) {
-                definition.dismiss(owner.input, () => close(owner));
-              } else close(owner);
-            }}
-          >
-            {definition.component(dialogProps)}
-          </Dialog>
-        );
+    <Dialog
+      occurrence={active()}
+      size={active()?.definition.size}
+      id={active()?.definition.commandId ?? active()?.definition.id ?? ""}
+      origin={active()?.owner.origin}
+      initialFocus={() => active()?.owner.initialFocus}
+      title={title()}
+      dirty={() => {
+        const entry = active();
+        return entry?.owner.guard?.dirty?.() ??
+          entry?.definition.dirty?.(entry.owner.input) ?? false;
       }}
-    </For>
+      pending={() => {
+        const entry = active();
+        return entry?.owner.guard?.pending?.() ??
+          entry?.definition.pending?.(entry.owner.input) ?? false;
+      }}
+      request={(request) => requestDismiss = request}
+      reviewDetail={active()?.definition.reviewDetail}
+      actions={actions()}
+      onClosed={() => close()}
+      onModal={props.onModal}
+      onClose={(occurrence, afterClose) => {
+        const entry = active();
+        if (!entry || entry !== occurrence) return;
+        const { definition, owner, dialogProps } = entry;
+        const finish = () => {
+          if (opened() !== owner) return;
+          dialogProps.close();
+          afterClose?.();
+        };
+        if (definition.dismiss) definition.dismiss(owner.input, finish);
+        else finish();
+      }}
+    >
+      <Show when={active()} keyed>
+        {(entry) => entry.definition.component(entry.dialogProps)}
+      </Show>
+    </Dialog>
   );
 }

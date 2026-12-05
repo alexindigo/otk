@@ -170,6 +170,10 @@ test.describe("live hints", () => {
     await edit.click();
     await editor.fill("Cancel this edit");
     await page.keyboard.press("Escape");
+    const review = page.getByRole("group", { name: "Discard changes?" });
+    await expect(review.getByRole("button", { name: "Keep editing" }))
+      .toBeFocused();
+    await review.getByRole("button", { name: "Discard", exact: true }).click();
     await expect(page.locator("dialog[open]")).toHaveCount(0);
     await expectPrompt(prompt(page), "Saved prompt");
     await expect(edit).toBeFocused();
