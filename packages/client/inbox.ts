@@ -25,7 +25,7 @@ import type {
 import { createState, type StateFactory } from "./state.ts";
 import type { TabSession } from "./tabs.ts";
 import { reportDiagnostic } from "./diagnostics.ts";
-import { checkoutLabel } from "./project-names.ts";
+import { checkoutLabel, folderName, worktreeLabel } from "./project-names.ts";
 import { sidebarTimer, type SidebarTiming } from "./sidebar-timer.ts";
 import {
   placeProjectRow,
@@ -98,6 +98,7 @@ export interface InboxProject extends ProjectRecord, Partial<ProjectPlacement> {
   level?: "project" | "worktree";
   artwork?: "avatar" | "none";
   displayName?: string;
+  worktreeTitle?: { text: string; tooltip: string };
   parentLabel?: string;
   /** The persisted intent when it differs from the row's placement. */
   inactivePolicy?: boolean;
@@ -162,17 +163,25 @@ export function projectHierarchy<
     node: ReturnType<typeof projectTree<T>>[number],
     depth = 0,
     parentLabel?: string,
+    siblingNames: readonly string[] = [],
   ) => {
     const row = node.project;
-    const worktree = !!row.topology &&
-      row.topology.canonicalRoot !== row.directory;
+    const main = row.topology?.canonicalRoot;
+    const worktree = !!main && main !== row.directory;
+    const displayName = checkoutLabel(row.directory, {
+      presentation: row.summary?.presentation,
+      topology: row.topology,
+    });
     const presentation = {
       level: worktree ? "worktree" as const : "project" as const,
       artwork: worktree ? "none" as const : "avatar" as const,
-      displayName: checkoutLabel(row.directory, {
-        presentation: row.summary?.presentation,
-        topology: row.topology,
-      }),
+      displayName,
+      worktreeTitle: worktree
+        ? {
+          text: worktreeLabel(displayName, folderName(main), siblingNames),
+          tooltip: `${displayName}\n${row.directory}`,
+        }
+        : undefined,
     };
     const placement = projectBranchPlacement(
       row,
@@ -197,8 +206,11 @@ export function projectHierarchy<
       hierarchyRows.set(row, cached);
     }
     result.push(cached.row as HierarchyRow<T>);
+    const childrenNames = node.children.map((child) =>
+      folderName(child.project.directory)
+    );
     for (const child of node.children) {
-      walk(child, depth + 1, presentation.displayName);
+      walk(child, depth + 1, displayName, childrenNames);
     }
   };
   for (const root of projectTree(rows)) walk(root);
