@@ -346,13 +346,14 @@ export function register(
         const key = instanceID
           ? { instanceID, sessionID: p.sessionID }
           : undefined;
-        const generation = key ? held?.store.generation(key) : undefined;
+        const generation = key ? held?.directory.generation(key) : undefined;
         const newest = p.before === undefined;
         const requireCurrent = () => {
           signal?.throwIfAborted();
           if (
             key &&
-            (generation === undefined || !held!.store.current(key, generation))
+            (generation === undefined ||
+              !held!.directory.current(key, generation))
           ) {
             throw new HarnessError(
               "session",

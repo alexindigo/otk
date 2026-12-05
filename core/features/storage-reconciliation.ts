@@ -97,7 +97,7 @@ export function reconcileIntentReceipt(
 interface EvidenceSources {
   receipt(clientID: string, key: string): RequestRecord | undefined;
   hasLiveWindow?(id: string): boolean;
-  session(id: string): Promise<"exists" | "orphan" | "unavailable">;
+  session(id: string): Promise<"exists" | "orphan" | "unavailable" | "deleted">;
   outbox(id: OutboxID): OutboxStatus | null;
   prompt(id: OutboxID): Promise<PromptEvidence>;
 }
@@ -128,7 +128,11 @@ export async function reconcileStorageBatch(
       sessions.set(probe.sessionID, session);
     }
     if (session !== "exists") {
-      result.push({ state: session });
+      result.push(
+        session === "deleted"
+          ? { state: "orphan", tombstone: true }
+          : { state: session },
+      );
     } else if (probe.kind === "session") {
       result.push({ state: "current" });
     } else {
@@ -206,11 +210,12 @@ async function lookupSession(
   ctx: RpcContext,
   id: string,
   signal?: AbortSignal,
-): Promise<"exists" | "orphan" | "unavailable"> {
-  if (ctx.sessionMetadata?.(id)?.deleted) return "orphan";
+): Promise<"exists" | "orphan" | "unavailable" | "deleted"> {
+  if (ctx.sessionMetadata?.(id)?.deleted) return "deleted";
   try {
     if (ctx.sessionTarget(id).available === false) return "unavailable";
     const rows = await ctx.sessionReads.identities([id], signal);
+    if (ctx.sessionMetadata?.(id)?.deleted) return "deleted";
     return rows.some((row) => row.id === id) ? "exists" : "orphan";
   } catch {
     signal?.throwIfAborted();

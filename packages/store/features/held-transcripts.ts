@@ -1,19 +1,23 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { OtkDb } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
+import {
+  SessionDirectory,
+  type SessionDirectoryKey,
+} from "./session-directory.ts";
 
 export const heldTranscriptsMigrations: FeatureMigrations = {
   feature: "held-transcripts",
   migrations: [{
     version: 1,
     sql: new URL("./migrations/held-transcripts/001.sql", import.meta.url),
+  }, {
+    version: 2,
+    sql: new URL("./migrations/held-transcripts/002.sql", import.meta.url),
   }],
 };
 
-export interface HeldTranscriptKey {
-  instanceID: string;
-  sessionID: string;
-}
+export type HeldTranscriptKey = SessionDirectoryKey;
 
 export interface HeldTranscriptBody {
   id: string;
@@ -26,30 +30,23 @@ export interface HeldTranscriptEntry extends HeldTranscriptBody {
 
 /** Persistence owns window bounds and order; callers supply encoded bodies in source order. */
 export class HeldTranscripts {
-  constructor(readonly db: OtkDb) {}
+  constructor(
+    readonly db: OtkDb,
+    readonly directory: SessionDirectory = new SessionDirectory(db),
+  ) {}
 
-  generation({ instanceID, sessionID }: HeldTranscriptKey): number | undefined {
-    const fence = this.db.connection.prepare(
-      `SELECT generation, deleted FROM held_transcript_tombstones
-       WHERE instance_id = ? AND session_id = ?`,
-    ).get(instanceID, sessionID);
-    return fence?.deleted ? undefined : Number(fence?.generation ?? 0);
+  generation(key: HeldTranscriptKey): number | undefined {
+    return this.directory.generation(key);
   }
 
   current(key: HeldTranscriptKey, generation: number): boolean {
-    return this.generation(key) === generation;
+    return this.directory.current(key, generation);
   }
 
   purge({ instanceID, sessionID }: HeldTranscriptKey): void {
-    this.db.write(() => {
-      const table = this.db.connection;
-      table.prepare(
-        `INSERT INTO held_transcript_tombstones
-           (instance_id, session_id, generation, deleted) VALUES (?, ?, 1, 1)
-         ON CONFLICT(instance_id, session_id) DO UPDATE SET
-           generation = generation + 1, deleted = 1 WHERE deleted = 0`,
-      ).run(instanceID, sessionID);
-      table.prepare(
+    this.db.write((tx) => {
+      this.directory.accept({ instanceID, sessionID }, true, tx);
+      this.db.connection.prepare(
         `DELETE FROM held_transcript_messages
          WHERE instance_id = ? AND session_id = ?`,
       ).run(instanceID, sessionID);
