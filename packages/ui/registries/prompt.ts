@@ -100,7 +100,7 @@ export interface PromptFeature {
   key?(event: KeyboardEvent): boolean;
   paste?(event: ClipboardEvent): void | Promise<void>;
   drop?(files: File[]): void | Promise<void>;
-  openChip?(chip: Chip): void;
+  openChip?(chip: Chip, remove: () => void): void | Promise<void>;
   /** Recognize an explicit local command without preparing a native send. */
   localCommand?(draft: Draft): (() => Promise<void>) | undefined;
   submit?(

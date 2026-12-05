@@ -35,7 +35,7 @@
   gap: var(--space-2);
   inline-size: 100%;
 }
-.otk-image-dialog-show,
+.otk-image-dialog-action,
 .otk-image-dialog-add {
   padding: var(--space-1) var(--space-2);
   border-radius: var(--radius-row);

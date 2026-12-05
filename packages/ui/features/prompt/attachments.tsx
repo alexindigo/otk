@@ -1,12 +1,53 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { attachmentFailure, RequestFailure } from "@otk/client";
-import type { PromptRegistry } from "../../registries/prompt.ts";
+import type {
+  ComposerBindings,
+  PromptRegistry,
+} from "../../registries/prompt.ts";
+import type { ImageDialogInput } from "../../components/parts/FilePart.tsx";
 import {
   attachChip,
   type Chip,
+  draftImageSource,
   insertChip,
 } from "../../components/prompt/model.ts";
 import { upload } from "../../components/prompt/attachments.ts";
+
+export async function openAttachmentChip(
+  ctx: Pick<ComposerBindings, "commands" | "change" | "focus">,
+  chip: Chip,
+  remove: () => void,
+) {
+  if (chip.part.kind === "text") {
+    ctx.change((current) => {
+      const found = current.chips.find((value) => value.id === chip.id);
+      return found?.part.kind === "text"
+        ? {
+          ...current,
+          editor: { chipID: found.id, text: found.part.text },
+        }
+        : current;
+    });
+    return;
+  }
+  const source = draftImageSource(chip.part);
+  if (!source) {
+    ctx.focus("draft-edit");
+    return;
+  }
+  await ctx.commands.run("dialog.open", {
+    id: "image",
+    input: {
+      ...source,
+      facts: "In your draft",
+      removeFromPrompt(close) {
+        remove();
+        close();
+      },
+    } satisfies ImageDialogInput,
+  });
+}
+
 export function registerAttachmentsPrompt(prompt: PromptRegistry): void {
   prompt.enableComposer("attach");
   prompt.register({
@@ -23,6 +64,7 @@ export function registerAttachmentsPrompt(prompt: PromptRegistry): void {
       "focus",
       "selection",
       "fail",
+      "commands",
     ],
     create: (ctx) => {
       ctx.mount(() =>
@@ -40,19 +82,7 @@ export function registerAttachmentsPrompt(prompt: PromptRegistry): void {
         })
       );
       return {
-        openChip: (chip) => {
-          if (chip.part.kind === "text") {
-            ctx.change((current) => {
-              const found = current.chips.find((value) => value.id === chip.id);
-              return found?.part.kind === "text"
-                ? {
-                  ...current,
-                  editor: { chipID: found.id, text: found.part.text },
-                }
-                : current;
-            });
-          } else ctx.focus("draft-edit");
-        },
+        openChip: (chip, remove) => openAttachmentChip(ctx, chip, remove),
         async drop(items) {
           if (!items.length) return;
           const uploads: { file: File; id: string }[] = [];

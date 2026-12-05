@@ -196,10 +196,13 @@ export default function Composer(
     actions.filter((action) => !action.needsInput || !collapsed())
   );
   const hasExtensionActions = createMemo(() => extensionActions().length > 0);
-  const openChip = (chip: Chip) =>
-    features.find((feature) => feature.openChip)?.openChip?.(chip);
   const removeChip = (chip: Chip) =>
     text?.select(apply({ kind: "remove", id: chip.id }, selection()));
+  const openChip = (chip: Chip) =>
+    features.find((feature) => feature.openChip)?.openChip?.(
+      chip,
+      () => removeChip(chip),
+    );
   // Invoke synchronously so feature-owned preventDefault still precedes native
   // paste, then contain either a synchronous throw or an asynchronous rejection.
   const interact = (action: () => void | Promise<void>) => {
