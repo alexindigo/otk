@@ -18,7 +18,6 @@ export default function ModeControl(props: {
   choices: readonly PickerItem[];
   selected?: string;
   openIntent?: ComponentProps<typeof ListPicker>["openIntent"];
-  onClose(): void;
   onChoose(value: string): void;
   onRetry(): void;
   onFocusInput(): void;
@@ -57,7 +56,6 @@ export default function ModeControl(props: {
         replacement={status(false)}
         status={status(true)}
         openIntent={props.openIntent}
-        onClose={props.onClose}
         onPick={props.onChoose}
         focusAfterPick={props.onFocusInput}
       />
