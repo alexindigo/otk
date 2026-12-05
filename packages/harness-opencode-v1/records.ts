@@ -153,6 +153,7 @@ export function recordPart(part: RawPart): ExternalPart {
         const task = part.synthetic ? taskEnvelope(part.text ?? "") : undefined;
         if (task) {
           const failed = task.state === "error";
+          const description = helperResultDescription(task.summary);
           return {
             ...common,
             ...(failed
@@ -160,7 +161,7 @@ export function recordPart(part: RawPart): ExternalPart {
                 failure: helperFailure(
                   task.text,
                   ids.encode(task.sessionID),
-                  task.summary,
+                  description,
                   part.id,
                 ),
               }
@@ -174,15 +175,15 @@ export function recordPart(part: RawPart): ExternalPart {
                 plural: failed ? "helpers failed" : "helpers finished",
               },
               title: failed
-                ? "Task failed"
+                ? "Helper failed"
                 : task.state === "running"
-                ? "Task running"
-                : "Task finished",
-              detail: task.summary,
+                ? "Helper running"
+                : "Helper finished",
+              detail: description,
               tone: failed ? "error" : "normal",
               child: {
                 sessionID: ids.encode(task.sessionID),
-                label: "Open task",
+                label: "Open helper",
               },
               state: {
                 key: task.state,
@@ -263,6 +264,17 @@ export function recordPart(part: RawPart): ExternalPart {
       break;
   }
   return { ...common, activity };
+}
+
+/** Strip the native envelope's redundant heading, not the entered title. */
+export function helperResultDescription(summary?: string): string | undefined {
+  if (
+    summary === "Background task started" ||
+    summary === "Background task updated"
+  ) {
+    return undefined;
+  }
+  return summary?.replace(/^Background task (?:completed|failed): /, "");
 }
 
 export function nativeError(value: unknown): string | undefined {

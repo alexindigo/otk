@@ -11,6 +11,7 @@ import {
   type Selection,
   type ServerResources,
   type SessionActions,
+  sessionFactMetadata,
   sessionShells,
   terminalBoxFor,
 } from "@otk/client";
@@ -124,12 +125,13 @@ export function sessionPorts(o: {
     directory: () => actions.directory(target),
     entry: (id) => resources.entry(target.sidecarId, id),
     entities,
+    retainSessionReference: (id) =>
+      resources.retainSessionReference(target.sidecarId, id),
     entityFacts: (identity) =>
       entityFacts(identity, {
         entities: entities(),
-        session: (id) => ({
-          title: resources.entry(target.sidecarId, id)?.title,
-        }),
+        session: (id) =>
+          sessionFactMetadata(resources.entry(target.sidecarId, id)),
       }),
     status: (id) => lamp(entities(), entityKey("session", id)),
     location: (id) => actions.location(target, id),

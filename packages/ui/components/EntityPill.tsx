@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./EntityPill.css" with { type: "text" };
 import Clock from "./Clock.tsx";
-import { createMemo, Show } from "solid-js";
+import { createEffect, createMemo, Show } from "solid-js";
 import {
   type ActionControl,
   type EntityFacts,
   entityTimeValue,
   hashFor,
+  helperPreview,
   label,
   lamp,
+  OPEN_HELPER,
   type SessionReference,
 } from "@otk/client";
 import { entityKey } from "@otk/protocol";
@@ -27,6 +29,8 @@ export default function EntityPill(
       facts: EntityFacts;
       open?: ActionControl;
       onOpenChild?(id: string): void;
+      helper?: boolean;
+      retainSession?(id: string): () => void;
       reference?: never;
       onFailure?: never;
     }
@@ -37,10 +41,22 @@ export default function EntityPill(
       facts?: never;
       open?: never;
       onOpenChild?: never;
+      helper?: never;
+      retainSession?: never;
     },
 ): import("solid-js").Element {
   const { commands } = useCommandPorts();
-  const title = () => props.reference ? props.reference.label : props.label;
+  const helper = createMemo(() =>
+    props.helper && props.facts ? helperPreview(props.facts.session) : undefined
+  );
+  const title = () =>
+    props.reference
+      ? props.reference.label
+      : props.helper
+      ? OPEN_HELPER
+      : props.label;
+  const helperID = () => props.helper ? props.facts?.session.id : undefined;
+  createEffect(helperID, (id) => id ? props.retainSession?.(id) : undefined);
   const target = () => props.reference?.target;
   const href = () => {
     const selection = target();
@@ -75,14 +91,22 @@ export default function EntityPill(
         ? entityKey("session", props.facts.session.id)
         : undefined,
     );
+  const helperHref = (id: string) =>
+    hashFor({
+      sidecarId: commands.context().sidecar ?? "local",
+      sessionID: id,
+    });
   return (
     <Popover
-      tooltip={props.reference
+      tooltip={props.helper
+        ? "Opens the helper's session."
+        : props.reference
         ? target()
           ? "Session reference - open the referenced conversation."
           : "Session reference - no conversation context to open it from."
         : `${title()} details - pin this preview open.`}
       label={props.reference ? title() : `${title()} details`}
+      triggerLabel={helper()?.label}
       class={props.reference ? "otk-entity otk-entity-reference" : "otk-entity"}
       triggerClass="otk-entity-pill otk-pill-surface"
       trigger={
@@ -103,8 +127,9 @@ export default function EntityPill(
           <span class="otk-control-label">{title()}</span>
         </>
       }
-      title={title()}
-      size="content"
+      title={props.helper ? "Helper session" : title()}
+      size={props.helper ? undefined : "content"}
+      place={props.helper ? "row" : undefined}
       preview
       pinOnClick={!target()}
       href={href()}
@@ -126,7 +151,7 @@ export default function EntityPill(
           <>
             <dl class="otk-entity-facts">
               <dt>Agent</dt>
-              <dd>{title()}</dd>
+              <dd>{helper()?.agent ?? title()}</dd>
               <Show when={facts().model}>
                 {(model) => (
                   <>
@@ -164,7 +189,30 @@ export default function EntityPill(
                 {(id) => (
                   <>
                     <dt>Session</dt>
-                    <dd>{facts().session.title ?? id()}</dd>
+                    <dd>
+                      <Show
+                        when={helper()}
+                        fallback={facts().session.title ?? id()}
+                      >
+                        {(value) => (
+                          <Show
+                            when={value().title ? open() : undefined}
+                            fallback="Not loaded yet"
+                          >
+                            {(action) => (
+                              <ActionButton
+                                action={action()}
+                                href={helperHref(id())}
+                                class="otk-control-label"
+                                title={value().title}
+                              >
+                                {value().title}
+                              </ActionButton>
+                            )}
+                          </Show>
+                        )}
+                      </Show>
+                    </dd>
                   </>
                 )}
               </Show>
@@ -173,8 +221,10 @@ export default function EntityPill(
                   <>
                     <dt>Session now</dt>
                     <dd class="otk-entity-status">
-                      <StatusLight state={state()} small />
-                      {label(state())}
+                      <Show when={!props.helper}>
+                        <StatusLight state={state()} small />
+                      </Show>
+                      {helper()?.status ?? label(state())}
                     </dd>
                   </>
                 )}

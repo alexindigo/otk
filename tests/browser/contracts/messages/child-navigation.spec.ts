@@ -17,7 +17,9 @@ for (const renderer of ["activity", "task"] as const) {
       await action.click();
     } else {
       await page.locator('[data-tool="task"] .otk-tool-toggle').click();
-      const action = page.getByRole("button", { name: /Open task/ });
+      const action = page.getByRole("button", {
+        name: /^Open helper session:/,
+      });
       await expect(action).toBeEnabled();
       await action.click();
     }

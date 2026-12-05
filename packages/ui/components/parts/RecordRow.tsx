@@ -71,6 +71,8 @@ export function RecordRow(props: PartProps): import("solid-js").Element {
     <EntityPill
       label={ref.label}
       facts={scopedEntityFacts(session, ref)}
+      helper={activity()?.category === "delegation"}
+      retainSession={session?.retainSessionReference}
     />
   );
   const heading = () => (
