@@ -11,10 +11,19 @@ export const TRANSIENT_HELP = {
 } as const;
 
 export function closesOnAnchorLeave(
-  policy: typeof TRANSIENT_HELP.closeOn | undefined,
+  policy: typeof TRANSIENT_HELP.closeOn | "preview-leave" | undefined,
   event: string,
   staysInAnchor: boolean,
 ): boolean {
   return policy === "anchor-leave" && !staysInAnchor &&
     (event === "pointerleave" || event === "focusout");
+}
+
+export function closesOnPreviewLeave(
+  policy: typeof TRANSIENT_HELP.closeOn | "preview-leave" | undefined,
+  event: string,
+  staysInPreview: boolean,
+): boolean {
+  return policy === "preview-leave" && !staysInPreview &&
+    (event === "mouseleave" || event === "focusout");
 }

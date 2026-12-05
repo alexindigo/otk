@@ -618,7 +618,7 @@ function deriveMessage(
       const agent = text(meta.agent),
         childID = text(meta.childID),
         sessionID = optionalSessionID(childID),
-        child = sessionID ? { sessionID, label: "Open task" } : undefined;
+        child = sessionID ? { sessionID, label: "Open helper" } : undefined;
       const outcome = state === "error"
         ? "failed"
         : state === "cancelled"

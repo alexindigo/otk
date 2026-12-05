@@ -440,7 +440,9 @@ test.describe("finished work and opening paths", () => {
             await expect(helper.getByRole("button", { name: "Open session" }))
               .toBeVisible();
             await helper.locator(".otk-tool-toggle").click();
-            await expect(helper.getByRole("button", { name: "Open task" }))
+            await expect(
+              helper.getByRole("button", { name: /^Open helper session:/ }),
+            )
               .toBeVisible();
           }
         }

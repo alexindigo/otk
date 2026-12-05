@@ -84,6 +84,8 @@ export default function ActivityGroup(props: {
             label={child().label}
             facts={scopedEntityFacts(session, child())}
             onOpenChild={props.onOpenChild}
+            helper={props.group.category === "delegation"}
+            retainSession={session?.retainSessionReference}
           />
         )}
       </Show>

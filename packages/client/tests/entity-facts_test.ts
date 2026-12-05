@@ -1,8 +1,78 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { entityFacts } from "../entity-facts.ts";
-import type { ToolCall } from "@otk/protocol";
-import { createEntityStateStore, lamp } from "../entity-state.ts";
+import {
+  entityFacts,
+  helperOpenLabel,
+  helperPreview,
+  sessionFactMetadata,
+} from "../entity-facts.ts";
+import { type EntityState, knownDerived, type ToolCall } from "@otk/protocol";
+import {
+  createEntityStateStore,
+  lamp,
+  presentedEntity,
+} from "../entity-state.ts";
+
+Deno.test("helper identity uses the native session agent and a known legacy digest when necessary", () => {
+  const entry = {
+    title: "Inspect changes",
+    digest: {
+      state: "ready" as const,
+      revision: 1,
+      turns: {},
+      last: knownDerived({ callID: "reply", agent: "general" }, "native", 1),
+    },
+  };
+  assertEquals(sessionFactMetadata(entry), {
+    title: entry.title,
+    agent: "general",
+  });
+  assertEquals(sessionFactMetadata({ ...entry, agent: "junior-opencode" }), {
+    title: entry.title,
+    agent: "junior-opencode",
+  });
+  assertEquals(sessionFactMetadata(), { title: undefined, agent: undefined });
+  assertEquals(
+    helperOpenLabel(entry.title),
+    "Open helper session: Inspect changes",
+  );
+  assertEquals(helperOpenLabel(), "Open helper session");
+});
+
+Deno.test("helper preview names the destination and distinguishes unpublished state from idle", () => {
+  let current: EntityState | undefined;
+  const entities = createEntityStateStore({
+    read: () => current ? { "session:helper": current } : undefined,
+  });
+  const session = () =>
+    entityFacts({ sessionID: "helper" }, {
+      entities,
+      session: () => ({ title: "Inspect changes", agent: "junior-opencode" }),
+    }).session;
+  assertEquals(helperPreview(session()), {
+    title: "Inspect changes",
+    agent: "junior-opencode",
+    label: "Open helper session: Inspect changes",
+    status: "Not loaded yet",
+  });
+  assertEquals(helperPreview({ id: "raw-id" }), {
+    title: undefined,
+    agent: "Not loaded yet",
+    label: "Open helper session",
+    status: "Not loaded yet",
+  });
+  current = presentedEntity("session", "helper", "none");
+  assertEquals(helperPreview(session()).status, "Idle");
+  current = { ...current, terminal: 42, outcome: "failed" };
+  assertEquals(helperPreview(session()).status, "Failed");
+  current = { ...current, state: "working" };
+  assertEquals(helperPreview(session()).status, "Running");
+  current = { ...current, state: "blocked", cause: "question" };
+  assertEquals(helperPreview(session()).status, "Needs you");
+  entities.stale(true);
+  assertEquals(helperPreview(session()).status, "Not loaded yet");
+  entities.stop();
+});
 
 Deno.test("reply facts use canonical work, never session age or helper endpoints", () => {
   const sources = {

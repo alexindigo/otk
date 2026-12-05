@@ -182,3 +182,25 @@
   max-width: min(22rem, var(--popover-bound-width),
     calc(100% - 2 * var(--popover-gutter)));
 }
+.otk-popover-panel.otk-popover-row {
+  --popover-block-start: auto;
+  --popover-block-end: auto;
+  --popover-inline-start: auto;
+  --popover-inline-end: auto;
+  position-area: block-end span-all;
+  position-try-fallbacks:
+    flip-block,
+    --otk-row-preview-fit,
+    --otk-row-preview-fit flip-block;
+  position-try-order: normal;
+  position-visibility: anchors-visible;
+  align-self: start;
+  justify-self: anchor-center;
+  /* Touching edges bridge pointer travel without an invisible hit target. */
+  margin: 0 var(--popover-gutter);
+  width: min(28rem, var(--popover-bound-width));
+  max-height: none;
+}
+@position-try --otk-row-preview-fit {
+  max-height: stretch;
+}
