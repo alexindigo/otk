@@ -275,6 +275,9 @@ export class RequestCoordinator {
     );
     return { id: value.id, expiresAt: value.expires_at };
   }
+  #hasLiveWindow = (id: string): boolean =>
+    (this.options.receipts.windowInfo(id)?.expires_at ?? 0) > this.#now();
+
   async start(): Promise<void> {
     if (this.#started || this.#stopped) return;
     let after: ReceiptKey | undefined;
@@ -543,9 +546,7 @@ export class RequestCoordinator {
         ) lease.close();
         if (!record || record.window_id !== ref.window) {
           if (control.t !== "request.resume") continue;
-          const live = !record && control.t === "request.resume" &&
-            (this.options.receipts.windowInfo(ref.window)?.expires_at ?? 0) >
-              this.#now();
+          const live = !record && this.#hasLiveWindow(ref.window);
           recipient.send({
             t: "request.rejected",
             ref,
@@ -791,6 +792,7 @@ export class RequestCoordinator {
   #execution(entry: Entry, queue?: string): RequestExecution {
     return {
       principal: entry.record.principal,
+      hasLiveWindow: this.#hasLiveWindow,
       get instanceID() {
         return entry.record.scope_instance ?? undefined;
       },

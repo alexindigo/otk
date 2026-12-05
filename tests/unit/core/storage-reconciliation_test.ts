@@ -102,3 +102,30 @@ Deno.test("batch checks a shared session once, tracks exact native absence and p
   assertEquals(sessions, [sessionID, "opcv2-ses_deleted"]);
   assertEquals(checks, ["msg_absent", "msg_offline"]);
 });
+
+Deno.test("missing input is recoverable only in the original live request window", async () => {
+  const live = crypto.randomUUID();
+  const expired = crypto.randomUUID();
+  const clientID = crypto.randomUUID();
+  const probes = [live, expired, undefined].map((window) => ({
+    kind: "intent" as const,
+    method: "permission.auto",
+    intent: { clientID, key: crypto.randomUUID(), window },
+  }));
+  const evidence = {
+    receipt: () => undefined,
+    hasLiveWindow: (id: string) => id === live,
+    session: () => Promise.resolve("exists" as const),
+    outbox: () => null,
+    prompt: () => Promise.resolve({ state: "absent" as const }),
+  };
+  const expected = [
+    { state: "absent", inputRequired: true },
+    { state: "absent" },
+    { state: "absent" },
+  ] as const;
+  assertEquals<unknown>(
+    await reconcileStorageBatch(probes, evidence),
+    expected,
+  );
+});
