@@ -45,6 +45,7 @@ export interface ImageDialogInput {
   step?(delta: -1 | 1): Promise<void>;
   showMessage?(): Promise<void>;
   addToPrompt?(close: () => void): ReturnType<DraftImages["action"]>;
+  removeFromPrompt?(close: () => void): void;
 }
 export function registerImageDialog(dialogs: DialogRegistry): void {
   dialogs.register<ImageDialogInput>({
@@ -107,9 +108,25 @@ function ImageDialogActions(props: { input: ImageDialogInput; close(): void }) {
     <Show
       when={props.input.position}
       fallback={
-        <Show when={props.input.target}>
-          {(target) => (
-            <FileDialogActions target={target()} name={props.input.name} />
+        <Show
+          when={props.input.removeFromPrompt}
+          fallback={
+            <Show when={props.input.target}>
+              {(target) => (
+                <FileDialogActions target={target()} name={props.input.name} />
+              )}
+            </Show>
+          }
+        >
+          {(remove) => (
+            <ImageAction
+              label="Remove from prompt"
+              class="otk-image-dialog-action"
+              description="Remove from prompt - remove this image from your draft."
+              run={() => remove()(props.close)}
+            >
+              Remove from prompt
+            </ImageAction>
           )}
         </Show>
       }
@@ -152,7 +169,7 @@ function ImageDialogActions(props: { input: ImageDialogInput; close(): void }) {
             </Show>
             <ImageAction
               label="Show message"
-              class="otk-image-dialog-show"
+              class="otk-image-dialog-action"
               description="Show message - jump to this message in the transcript."
               run={() => props.input.showMessage?.()}
             >

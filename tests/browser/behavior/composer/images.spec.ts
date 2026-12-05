@@ -18,6 +18,64 @@ import {
 } from "../../pages/composer.ts";
 import { scrollTranscript, wheelTranscript } from "../../pages/transcript.ts";
 
+test("composer.draft-image-opens-shared-preview-and-removes-locally", {
+  tag: "@composer",
+}, async ({ state, page }) => {
+  const session = await state.native<{ id: string }>("/session", "POST", {
+    title: "Draft image preview",
+  });
+  const bytes =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aF9sAAAAASUVORK5CYII=";
+  const attach = (name: string) =>
+    upload(page, [{ name, mime: "image/png", bytes }]);
+  await openSession(state, page, session.id);
+  await prompt(page).fill("Keep this text");
+  await attach("draft.png");
+  const chip = chips(page);
+  const label = chip.getByRole("button", { name: "Image 1", exact: true });
+  const dialog = page.getByRole("dialog", { name: "draft.png" });
+
+  await chip.locator("img").click();
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByText("In your draft", { exact: true }))
+    .toBeVisible();
+  const image = dialog.getByRole("img", { name: "draft.png" });
+  await expect(image).toHaveAttribute("src", `data:image/png;base64,${bytes}`);
+  await expect(image).toHaveJSProperty("naturalWidth", 1);
+  for (const name of ["Fit", "Zoom in", "Zoom out", "Actual size"]) {
+    await expect(dialog.getByRole("button", { name, exact: true }))
+      .toBeEnabled();
+  }
+  await expect(dialog.getByText("Open in new tab", { exact: true }))
+    .toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Add to prompt" }))
+    .toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(label).toBeFocused();
+
+  // Drafts restores the bytes after a reload, not from history or a new upload.
+  await page.reload();
+  await label.focus();
+  await page.keyboard.press("Enter");
+  await expect(image).toHaveAttribute("src", `data:image/png;base64,${bytes}`);
+  await page.keyboard.press("Escape");
+  await expect(label).toBeFocused();
+  await page.keyboard.press("Space");
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole("button", { name: "Remove from prompt" }).click();
+  await expect(chip).toHaveCount(0);
+  await expect(dialog).toBeHidden();
+  await expectPrompt(prompt(page), "Keep this text");
+
+  await attach("remove-with-x.png");
+  await chip.getByRole("button", { name: "Remove Image 1", exact: true })
+    .click();
+  await expect(chip).toHaveCount(0);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expectPrompt(prompt(page), "Keep this text");
+});
+
 test(
   "composer.images-paste-drop-unique-chip-native-original-dialog-and-recall",
   { tag: "@composer" },
