@@ -79,6 +79,21 @@ Deno.test("S9 follows the D102 terminal binding and rejects a leaf mirror or ung
         ),
       },
       { [prompt]: coordinator.replace("bound.terminal", "ctx.terminal") },
+      {
+        [binder]: producer.replace(
+          "  return {\n    selection,",
+          "  const shadow = {\n    selection,",
+        ).replace(
+          /\n}\s*$/,
+          "\n  return { ...shadow, terminal: undefined };\n}\n",
+        ),
+      },
+      {
+        [binder]: producer.replace(
+          "terminalDockID(ctx.sessionID())",
+          '"unrelated-panel"',
+        ),
+      },
     ]
   ) {
     assert(
@@ -150,6 +165,23 @@ Deno.test("S14 requires D102's independent groups, fixed slots and data-only lea
           "@media(width < 800px) { .otk-composer-attach-slot { display:none; } }",
       },
       { [css]: shape[css] + ".otk-composer-attach-slot { order: 2; }" },
+      { [css]: shape[css] + ".otk-composer-attach-slot { flex-shrink: 1; }" },
+      {
+        [css]: shape[css] +
+          ".otk-composer-attach-slot:focus-within { flex: 0 1 auto; }",
+      },
+      {
+        [controls]: shape[controls].replace(
+          'return <div class="otk-composer-controls">',
+          'return <Show when={!props.busy}><div class="otk-composer-controls">',
+        ).replace("</div>; }", "</div></Show>; }"),
+      },
+      {
+        [controls]: shape[controls].replace(
+          "function Controls(props) {",
+          'function Controls(props) { const attach = "terminal";',
+        ).replace("when={props.attach}", "when={props[attach]}"),
+      },
       {
         [footer + "AttachControl.tsx"]:
           `import { createComposerSelection } from "@otk/client";`,
