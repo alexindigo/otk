@@ -13,6 +13,7 @@ import GlobalSurfaces from "../components/GlobalSurfaces.tsx";
 import ProgressStatus from "../components/ProgressStatus.tsx";
 import { clockTitle } from "../components/Clock.tsx";
 import { TimeFace } from "../components/TimeText.tsx";
+import { POPOVER_BLOCK_CLEARANCE } from "../components/surface/Popover.tsx";
 import "./Shell.css" with { type: "text" };
 import ScrollRegion from "../components/ScrollRegion.tsx";
 import {
@@ -148,7 +149,12 @@ function TranscriptToastSlot(props: {
 }) {
   let element!: HTMLDivElement;
   onSettled(() => props.mount(element));
-  return <div class="otk-transcript-notifications" ref={element} />;
+  return (
+    <div
+      class={["otk-transcript-notifications", POPOVER_BLOCK_CLEARANCE]}
+      ref={element}
+    />
+  );
 }
 
 /** Reusable application shell; web/src selects modules and the API address. */
