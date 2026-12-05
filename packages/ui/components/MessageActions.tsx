@@ -12,6 +12,7 @@ import {
 } from "solid-js";
 import type { ContextAction } from "@otk/client";
 import type { ContentTarget } from "../features/transcript-context.tsx";
+import { CODE_CONTROLS } from "../features/content-target.ts";
 import { commandHints, useCommandPorts } from "../keyboard/context.tsx";
 import { CheckIcon, CopyIcon, ForkIcon, RevertIcon } from "./ChromeIcons.tsx";
 import { RunIcon } from "./tools/ToolIcons.tsx";
@@ -49,7 +50,7 @@ export default function MessageActions(props: {
   const available = () => {
     revision();
     const commands = ports.commands.contextActions({
-      kind: props.kind,
+      kind: props.kind === "code" ? CODE_CONTROLS : props.kind,
       data: props.target,
     }, props.kind === "code");
     return actions[props.kind].flatMap((id) =>
@@ -105,7 +106,12 @@ export default function MessageActions(props: {
                 disabled={action().unavailable !== undefined}
                 aria-disabled={action().unavailable ? "true" : undefined}
                 {...tooltip(
-                  [hints.tooltip(action().id), action().unavailable]
+                  [
+                    action().id === "code.copy"
+                      ? hints.title(action().id, action().title)
+                      : hints.tooltip(action().id),
+                    action().unavailable,
+                  ]
                     .filter(Boolean).join(" "),
                 )}
                 aria-busy={paint()?.["aria-busy"] ??

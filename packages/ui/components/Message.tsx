@@ -6,7 +6,6 @@ import "./Message.css" with { type: "text" };
 import {
   messageOutcomeAt,
   messageTimeValue,
-  runnableText,
   workFailureFeedback,
 } from "@otk/client";
 import FeedbackStatus from "./FeedbackStatus.tsx";
@@ -299,27 +298,13 @@ export default function Message(
           (element) => {
             article = element;
           },
-          contextTarget((invocation) => {
+          contextTarget(() => {
             const kind = props.readOnly
               ? "saved-message"
               : prompt()
               ? "prompt"
               : "reply";
-            const data = target();
-            if (kind !== "reply") return { kind, data };
-            const span = invocation.inner.find(({ kind }) =>
-              kind === "code-span"
-            )?.data as { text: string } | undefined;
-            return {
-              kind,
-              data: {
-                ...data,
-                runText: runnableText({
-                  selection: invocation.selection,
-                  span: span?.text,
-                }),
-              },
-            };
+            return { kind, data: target() };
           }),
         ]}
         class={["otk-message", {

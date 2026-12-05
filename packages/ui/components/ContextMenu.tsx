@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { onCleanup, onSettled } from "solid-js";
+import { createSignal, onCleanup, onSettled } from "solid-js";
 import type { ContextTarget } from "@otk/client";
 import { useCommandPorts } from "../keyboard/context.tsx";
 import { focusControl } from "../keyboard/focus.ts";
 import { localKeyboard } from "../keyboard/ownership.ts";
+import { optionHeld } from "../keyboard/keys.ts";
 import {
   browserContextTargets,
   nativeTextContext,
@@ -42,6 +43,8 @@ export default function ContextMenu(
 ): import("solid-js").Element {
   const { commands, keyboard: dispatcher } = useCommandPorts();
   let targets: ContextTarget[] = [];
+  const [option, setOption] = createSignal(false);
+  const updateOption = (event: KeyboardEvent) => setOption(optionHeld(event));
   let menu!: PopoverControl, returnFocus = () => {};
   let retained: (() => void)[] = [];
   const releaseOrigin = () => {
@@ -62,7 +65,7 @@ export default function ContextMenu(
       ? []
       : browserContextTargets(
         path,
-        (node, invocation) => contextTargets([node], invocation),
+        (node) => contextTargets([node]),
         reason === "pointer" ? anchor : undefined,
       );
     returnFocus = () => {
@@ -133,6 +136,7 @@ export default function ContextMenu(
     };
     const pointer = (event: MouseEvent) => {
       if (event.shiftKey) return;
+      setOption(optionHeld(event));
       // A registered touch gesture may own the long press, not the menu.
       // Its completion may request this same menu with a plain MouseEvent.
       const { sourceCapabilities } = event as MouseEvent & {
@@ -169,6 +173,7 @@ export default function ContextMenu(
       if (!rightPressed) finish();
     };
     const keyboard = (event: KeyboardEvent) => {
+      updateOption(event);
       if (
         event.isComposing || event.repeat || event.defaultPrevented ||
         localKeyboard(event.target)
@@ -222,6 +227,9 @@ export default function ContextMenu(
       size="fit"
       class="otk-context-menu"
       targets={() => targets}
+      optionHeld={option}
+      onKeyUp={updateOption}
+      onFocusExit={() => setOption(false)}
       beforeRun={() => returnFocus()}
       control={(control) => {
         menu = control;

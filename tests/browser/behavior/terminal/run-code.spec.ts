@@ -274,6 +274,18 @@ test("terminal.run-code-unavailable-is-quiet-and-disabled", {
     await expect(run(page)).toHaveAccessibleDescription(
       /Terminals are unavailable on this OTK server$/,
     );
+    await page.locator('[data-code-kind="fence"]').click({ button: "right" });
+    const send = page.getByRole("menuitem", {
+      name: `Send to terminal: ${command("unavailable")}`,
+      exact: true,
+    });
+    await expect(send).toBeDisabled();
+    await expect(send).toHaveAccessibleDescription(
+      "Terminals are unavailable on this OTK server",
+    );
+    await expect(send).toContainText(
+      "Terminals are unavailable on this OTK server",
+    );
     await expect(page.getByRole("button", { name: "Run in terminal failed" }))
       .toHaveCount(0);
   } finally {
