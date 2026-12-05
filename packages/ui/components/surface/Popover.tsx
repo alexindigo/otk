@@ -59,6 +59,7 @@ export function anchorBounds(origin: HTMLElement): DOMRect {
 
 export const POPOVER_BOUNDS = "otk-popover-bounds";
 export const POPOVER_BLOCK_START = "otk-popover-block-start";
+export const POPOVER_BLOCK_CLEARANCE = "otk-popover-block-clearance";
 
 type Layer = {
   panel: HTMLElement;
