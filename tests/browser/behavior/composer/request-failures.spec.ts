@@ -9,6 +9,21 @@ import { openSession, wire } from "../../fixtures/wire.ts";
 import { scrollTranscript } from "../../pages/transcript.ts";
 import { deliveryNoticeAction } from "../../pages/delivery-notice.ts";
 
+function encodeLegacyCheckpoint(value: unknown): unknown[] {
+  if (value === undefined) return ["undefined"];
+  if (Array.isArray(value)) return ["array", value.map(encodeLegacyCheckpoint)];
+  if (value !== null && typeof value === "object") {
+    return [
+      "object",
+      Object.entries(value).map(([key, item]) => [
+        key,
+        encodeLegacyCheckpoint(item),
+      ]),
+    ];
+  }
+  return ["value", value];
+}
+
 test.describe("pre-message rejection", () => {
   test.use({ profile: "composer-request-failure" });
   test("composer.send-rejection-toast-opens-originating-session", {
@@ -56,6 +71,96 @@ test.describe("pre-message rejection", () => {
     }
     await link.click();
     await expect(page).toHaveURL(new RegExp(`#/local/${session.id}$`));
+  });
+  test("composer.dismiss-reconciled-send-rejection", {
+    tag: ["@messages", "@composer", "@transport", "@isolated"],
+  }, async ({ isolatedState: state, page }, info) => {
+    const session = await state.native<{ id: string }>("/session", "POST", {
+      title: "Dismiss a send from an older tab",
+    });
+    const frames = await wire(
+      page,
+      (frame) =>
+        frame.method === "session.outbox.enqueue"
+          ? { ...frame, method: "session.prompt" }
+          : frame,
+    );
+    function submission() {
+      return frames.sent.find(({ frame }) =>
+        frame.method === "session.outbox.enqueue"
+      )?.frame;
+    }
+    function failure() {
+      const key = submission()?.ref?.key;
+      if (!key) return;
+      return frames.received.find((frame) =>
+        frame.ref?.key === key && frame.t === "request.result" &&
+        !(frame.outcome as { ok: boolean }).ok
+      );
+    }
+    await openSession(state, page, session.id);
+    const text = "Keep the original rejected send after dismissing its notice";
+    const editor = composerBox(page);
+    await editor.fill(text);
+    await editor.press("Enter");
+    await expect.poll(() => !!failure()).toBe(true);
+    const result = failure()!;
+    const { principal } = frames.received.find((frame) =>
+      frame.t === "welcome"
+    )!.requests as { principal: string };
+    const ref = submission()!.ref! as { key: string; clientID: string };
+    const messageID = submission()!.params!.messageID;
+    const server = new URL("/api/", state.url).href;
+    // Restore the old connection owner's persisted terminal operation, using
+    // the authenticated receipt from the native rejection above. The input
+    // stays under the prompt owner, not in the connection checkpoint.
+    const connections = [{
+      id: "local",
+      attention: [],
+      requests: {
+        server,
+        clientID: ref.clientID,
+        operations: [{
+          principal,
+          submitted: true,
+          state: {
+            method: "session.prompt",
+            phase: "failed",
+            connection: "connected",
+            owner: session.id,
+            seq: result.seq,
+            ref,
+            error: (result.outcome as { error: unknown }).error,
+          },
+        }],
+      },
+    }];
+    const checkpoint = JSON.stringify(encodeLegacyCheckpoint([
+      ["connections", connections],
+    ]));
+    await page.addInitScript(({ server, checkpoint }) => {
+      if (sessionStorage.getItem("restored-legacy-send-rejection")) return;
+      sessionStorage.setItem("restored-legacy-send-rejection", "yes");
+      sessionStorage.setItem(`otk.reload.v1:${server}`, checkpoint);
+    }, { server, checkpoint });
+
+    await page.reload();
+    const notice = page.locator(".otk-toast").filter({
+      hasText: "opencode.config.ts",
+    });
+    await expect(notice).toHaveCount(1);
+    const bubble = page.locator(`[data-message="${messageID}"]`);
+    await expect(bubble).toContainText(text);
+    await info.attach("restored-rejection-before-dismiss", {
+      body: await page.screenshot(),
+      contentType: "image/png",
+    });
+    await notice.getByRole("button", { name: "Dismiss notification" }).click();
+    await expect(notice).toHaveCount(0);
+    await page.reload();
+    await expect(bubble).toContainText(text);
+    await expect(await deliveryNoticeAction(bubble, "Edit")).toBeVisible();
+    await expect(notice).toHaveCount(0);
   });
   test("composer.failed-submit-keeps-draft-and-visible-session-record", {
     tag: ["@messages", "@composer", "@isolated"],
@@ -138,6 +243,7 @@ test.describe("pre-message rejection", () => {
     await page.reload();
     await expect(failure).toHaveCount(1);
     await expect(failure).toContainText("opencode.config.ts");
+    await expect(notice).toHaveCount(0);
     await expectPrompt(editor, "");
     await (await deliveryNoticeAction(local, "Edit")).click();
     await expect(local).toHaveCount(0);
