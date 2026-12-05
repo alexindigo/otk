@@ -45,7 +45,12 @@ export interface ShellPorts {
     records?():
       | Pick<
         import("@otk/client").TranscriptOwner,
-        "state" | "interaction" | "nativeSource" | "projection" | "source"
+        | "state"
+        | "interaction"
+        | "nativeSource"
+        | "projection"
+        | "prepareSource"
+        | "residentSource"
       >
       | undefined;
     exhausted(): boolean;

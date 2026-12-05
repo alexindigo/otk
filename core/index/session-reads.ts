@@ -220,6 +220,7 @@ export class SessionReads {
     if (page.sessionID !== id) {
       throw new Error(`History returned ${page.sessionID} for ${id}`);
     }
+    if (opts.scope?.bodyOnly) return page;
     this.#accept(source, id, page.session);
     return source.admission
       ? {

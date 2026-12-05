@@ -20,6 +20,7 @@ import {
 } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
 import { RequestFailure, retireFailureOccurrence } from "./failures.ts";
+import { createReplyCopySource, exactReplyBody } from "./reply-copy-source.ts";
 import { createProgress, type ProgressDisplay } from "./progress.ts";
 import {
   type FailureValue,
@@ -157,10 +158,14 @@ export interface TranscriptOwner {
     signal?: AbortSignal,
     scope?: import("@otk/protocol").MessageSnapshotScope,
   ): Promise<MessagePage>;
-  source(
+  prepareSource?(
     messageID: string,
     text: (part: Part) => string | undefined,
-  ): Promise<string>;
+  ): Promise<void> | undefined;
+  residentSource?(
+    messageID: string,
+    text: (part: Part) => string | undefined,
+  ): string | undefined;
   /** Exact native source behind a plugin-owned reference, read on demand. */
   /** Borrow one Source resource for this reference's current content lifetime. */
   nativeSource?(
@@ -1468,6 +1473,18 @@ export function createTranscript(
     }
   };
   const snapshotLifetime = new AbortController();
+  const copyState = factory({ revision: 0 });
+  const copySource = createReplyCopySource(
+    (messageID) =>
+      owner.snapshotPage(undefined, controller?.signal, {
+        messageIDs: [messageID],
+        bodyOnly: true,
+      }),
+    () =>
+      copyState.update((draft) => {
+        draft.revision++;
+      }),
+  );
   const releaseRequests = requests.subscribe(() =>
     setState((draft) => {
       draft.content = attach(contentMetadata(draft.content));
@@ -1519,44 +1536,41 @@ export function createTranscript(
       );
     },
     nativeSource: sources.get,
-    async source(messageID, text) {
-      const id = generation;
-      await owner.ensure(messageID);
+    residentSource(messageID, text) {
+      void binding.state.revision;
+      void copyState.state.revision;
       const message = state.messagesByID[messageID];
-      if (!message) throw new Error("Message is no longer available");
-      if (message.role === "assistant") {
-        const turnID = message.replyTo ?? message.id, key = `reply:${turnID}`;
-        // The authoritative first boundary proves completeness; otherwise walk to the prompt/end.
-        while (selected && id === generation) {
-          const reply = state.repliesByID[key];
-          if (!reply) throw new Error("Reply is no longer available");
-          const boundary = projection.boundary(turnID);
-          const first = boundary?.firstID ?? message.replyTo;
-          if (
-            first && projection.materialized(first) &&
-            acquired.current(first) &&
-            reply.segments.every((segment) =>
-              acquired.current(segment.messageID)
-            )
-          ) break;
-          if (state.exhausted) break;
-          await owner.older();
-          if (state.pageError) throw feedbackError(state.pageError);
-        }
-        if (id !== generation || !selected) {
-          throw new Error("Reply changed while loading source");
-        }
-        const reply = state.repliesByID[key];
-        if (
-          !reply ||
-          reply.segments.some((segment) => !acquired.current(segment.messageID))
-        ) {
-          throw missingMessage();
-        }
-        return reply.segments.flatMap((segment) => segment.parts.map(text))
-          .filter(Boolean).join("\n\n");
+      if (!message) return;
+      const detached = copySource.text(message);
+      if (!acquired.current(messageID)) return detached;
+      if (message.role !== "assistant") {
+        return message.parts.map(text).filter(Boolean).join("\n\n");
       }
-      return message.parts.map(text).filter(Boolean).join("\n\n");
+      const turnID = message.replyTo ?? message.id;
+      const reply = state.repliesByID[`reply:${turnID}`];
+      const first = projection.boundary(turnID)?.firstID ?? message.replyTo;
+      if (
+        !reply || !state.exhausted &&
+          !(first && projection.materialized(first) &&
+            acquired.current(first)) ||
+        reply.segments.some((segment) => !acquired.current(segment.messageID))
+      ) return detached;
+      return reply.segments.flatMap((segment) => segment.parts.map(text))
+        .filter(Boolean).join("\n\n");
+    },
+    prepareSource(messageID, text) {
+      const message = state.messagesByID[messageID];
+      if (message?.role !== "assistant" || !selected) return;
+      const turnID = message.replyTo ?? messageID;
+      if (
+        !exactReplyBody(messageID, projection.boundary(turnID)) ||
+        owner.residentSource!(messageID, text) !== undefined
+      ) return;
+      const epoch = generation;
+      return copySource.prepare(message, text, () =>
+        selected !== undefined &&
+        generation === epoch && state.messagesByID[messageID] === message &&
+        exactReplyBody(messageID, projection.boundary(turnID)));
     },
     get state() {
       void binding.state.revision;

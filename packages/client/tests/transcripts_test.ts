@@ -771,11 +771,14 @@ Deno.test("refetch reacquires older source after a same-version clock gap", asyn
     await refetch;
     assertStrictEquals(a.state.messagesByID["a-060"], visible);
 
-    const source = a.source("a-060", (part) => part.id);
+    assertEquals(a.prepareSource?.("a-060", (part) => part.id), undefined);
+    assertEquals(a.residentSource?.("a-060", (part) => part.id), undefined);
+    const olderWork = a.older();
     const older = f.requests.shift()!;
     assertEquals((older.params as { before?: string }).before, "fixture:70");
     replyRequest(f.connection.rpc, older, page("fixture:70"));
-    assertEquals(await source, "edited");
+    await olderWork;
+    assertEquals(a.residentSource?.("a-060", (part) => part.id), "edited");
     assertEquals(a.state.messagesByID["a-060"].parts[0].id, "edited");
   } finally {
     f.stop();

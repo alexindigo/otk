@@ -601,7 +601,7 @@ Deno.test("a changed segment in a giant reply borrows historical segments withou
   );
 });
 
-Deno.test("the canonical transcript publishes one thousand part replacements without traversing history and lazily copies every missing step", async () => {
+Deno.test("part updates and grouped Copy preparation do not traverse history", async () => {
   const messages = Array.from(
     { length: 102 },
     (_, i) => ({
@@ -671,7 +671,19 @@ Deno.test("the canonical transcript publishes one thousand part replacements wit
     }
     assertEquals(visits, 0);
     assertStrictEquals(owner.state.messageIDs, ids);
-    const result = await owner.source("step-101", (part) => part.id);
+    const countBeforeCopy = calls.length;
+    assertEquals(
+      owner.residentSource?.("step-101", (part) => part.id),
+      undefined,
+    );
+    assertEquals(
+      owner.prepareSource?.("step-101", (part) => part.id),
+      undefined,
+    );
+    assertStrictEquals(owner.state.messageIDs, ids);
+    assertEquals(calls.length, countBeforeCopy);
+    while (owner.state.olderCursor) await owner.older();
+    const result = owner.residentSource?.("step-101", (part) => part.id);
     assertEquals(
       result,
       Array.from({ length: 102 }, (_, i) => `text-${i}`).join("\n\n"),
@@ -680,6 +692,95 @@ Deno.test("the canonical transcript publishes one thousand part replacements wit
     owner.temperature("cold");
     assertEquals(owner.state.messageIDs, []);
     assertEquals(owner.state.replyIDs, []);
+  } finally {
+    owner.stop();
+    connection.stop();
+  }
+});
+
+Deno.test("detached Copy reads the selected parked singleton without publishing a page", async () => {
+  const reply = step("step-29", "turn-29", 29);
+  const messages = Array.from(
+    { length: 29 },
+    (_, i) => step(`step-${i}`, `turn-${i}`, i),
+  ).concat(reply);
+  const history: unknown[] = [];
+  const connection = new SidecarConnection("http://example.test", {
+    status() {},
+    frame() {},
+  }, { messages: fixtureMessagePolicy });
+  connection.subscribe = () => {};
+  connection.supports = () => false;
+  connection.rpc.call = (method, params) => {
+    if (method === "history.messages") {
+      history.push(params);
+      return Promise.resolve(fixturePage(reply.sessionID, [{
+        ...reply,
+        parts: [{
+          id: "detached-text",
+          kind: "text",
+          synthetic: false,
+          blocks: [],
+        }],
+      }])) as never;
+    }
+    if (method === "session.messages") {
+      history.push(params);
+      return Promise.resolve(
+        fixturePage(
+          reply.sessionID,
+          messages,
+          (params as { before?: string }).before,
+        ),
+      ) as never;
+    }
+    return Promise.resolve([]) as never;
+  };
+  const owner = createTranscript(
+    { sidecarId: "server", sessionID: reply.sessionID },
+    () => connection,
+    () => undefined,
+    (read) => read(),
+  );
+  try {
+    owner.temperature("screen");
+    for (let i = 0; i < 40; i++) await Promise.resolve();
+    const boundary = {
+      turnID: "turn-29",
+      firstID: reply.id,
+      lastID: reply.id,
+      complete: true,
+    };
+    owner.projection.boundaries([boundary]);
+    owner.projection.park([reply.id]);
+    const { messageIDs, olderCursor, clock, revision } = owner.state;
+    const record = owner.state.messagesByID[reply.id];
+    const offset = history.length;
+    assertEquals(
+      owner.residentSource?.(reply.id, (part) => part.id),
+      undefined,
+    );
+    await owner.prepareSource?.(reply.id, (part) => part.id);
+    assertEquals(history.slice(offset), [{
+      sessionID: reply.sessionID,
+      before: undefined,
+      scope: { messageIDs: [reply.id], bodyOnly: true },
+    }]);
+    assertStrictEquals(owner.state.messageIDs, messageIDs);
+    assertStrictEquals(owner.state.messagesByID[reply.id], record);
+    assertEquals(owner.state.olderCursor, olderCursor);
+    assertStrictEquals(owner.state.clock, clock);
+    assertEquals(owner.state.revision, revision);
+    assertEquals(owner.projection.materialized(reply.id), false);
+    assertEquals(
+      owner.residentSource?.(reply.id, (part) => part.id),
+      "detached-text",
+    );
+    owner.projection.boundaries([{ ...boundary, firstID: "another" }]);
+    assertEquals(
+      owner.residentSource?.(reply.id, (part) => part.id),
+      undefined,
+    );
   } finally {
     owner.stop();
     connection.stop();

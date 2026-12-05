@@ -29,11 +29,14 @@ requiring a click. Native execution failures remain transcript history. Send
 announces its queue policy and capable connections expose a one-shot Steer
 action during ordinary work.
 
-All Copy actions borrow `clipboard.ts`: native clipboard writes on secure pages,
-then a selection-preserving textarea/execCommand fallback, including plain HTTP.
-If both refuse, the owner rejects with FP1 action, target, reason and
-manual-copy instructions; existing action surfaces render that failure and
-retain content.
+All Copy actions borrow `clipboard.ts`. Programmatic writes start with literal
+text in the input gesture. The owner tries the browser clipboard, then a
+selection-preserving textarea/execCommand fallback, including plain HTTP. Native
+Copy and Cut events write through the same owner without asking for programmatic
+permission. Reply Copy borrows resident source from the transcript; hover or
+focus can prepare missing text, but activating Copy does no reads. If both write
+paths refuse, existing action surfaces show the browser reason and manual-copy
+instructions without discarding the source.
 
 Reusable Solid **2.0.0-rc.13** components, isolated feature registries, syntax
 rendering and thin Solid bindings over `@otk/client`. The only OTK dependencies

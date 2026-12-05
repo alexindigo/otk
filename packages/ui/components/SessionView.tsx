@@ -1274,13 +1274,23 @@ export default function SessionView(props: {
                                                             .transcript
                                                           ? (id, text) =>
                                                             props.transcript!
-                                                              .source(
+                                                              .prepareSource?.(
                                                                 id,
                                                                 text,
                                                               )
                                                           : undefined}
                                                         activeRecord={progressRecord() ===
                                                           message().id}
+                                                        residentCopySource={props
+                                                            .transcript
+                                                            ?.residentSource
+                                                          ? (id, text) =>
+                                                            props.transcript!
+                                                              .residentSource!(
+                                                                id,
+                                                                text,
+                                                              )
+                                                          : undefined}
                                                         copyIncomplete={!!props
                                                           .transcript &&
                                                           replySourceIncomplete(

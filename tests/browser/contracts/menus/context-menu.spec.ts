@@ -206,4 +206,32 @@ test("menus.semantic-links-images-selection-real-clipboard-and-popup", {
   ]);
   await pick(page, "Copy");
   await copied(page, "Context link");
+  await page.evaluate(() => navigator.clipboard.writeText("before Ctrl+C"));
+  await page.locator("#context-probe a").evaluate((el) => {
+    el.querySelector("img")?.remove();
+    (document.activeElement as HTMLElement).blur();
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    getSelection()!.removeAllRanges();
+    getSelection()!.addRange(range);
+  });
+  await page.keyboard.press("Control+c");
+  await copied(page, "Context link");
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = () =>
+      Promise.reject(
+        new DOMException("Write permission denied.", "NotAllowedError"),
+      );
+    document.addEventListener("copy", (event) => {
+      document.documentElement.dataset.fallbackCopy = event.clipboardData
+        ?.getData("text/plain");
+    }, { once: true });
+  });
+  await rightClick(page, "#context-probe a");
+  await pick(page, "Copy");
+  await expect(page.locator("html")).toHaveAttribute(
+    "data-fallback-copy",
+    "Context link",
+  );
+  await expect(page.getByText("Copy failed", { exact: true })).toHaveCount(0);
 });

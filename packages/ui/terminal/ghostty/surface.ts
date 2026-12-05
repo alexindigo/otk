@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import { copyText, readText } from "../../clipboard.ts";
+import { copyText, readText, writeClipboardData } from "../../clipboard.ts";
 import { terminalFrame, terminalRepeat, terminalTimeout } from "../effects.ts";
 import {
   createTerminalLayout,
@@ -411,11 +411,9 @@ export function applyTerminalCopyEvent(
     | null
     | undefined,
 ): { preventDefault: boolean; claimWriteFallback: boolean } {
-  if (selection.length === 0 || !clipboardData) {
-    return { preventDefault: false, claimWriteFallback: false };
-  }
-  clipboardData.setData("text/plain", selection);
-  return { preventDefault: true, claimWriteFallback: true };
+  const written = selection.length !== 0 &&
+    writeClipboardData(clipboardData, selection);
+  return { preventDefault: written, claimWriteFallback: written };
 }
 
 function isTerminalPasteShortcut(
@@ -709,7 +707,6 @@ export class GhosttyTerminalSurface {
   private pasteShortcutGesture: { code: string; readText: string } | null =
     null;
   private copyShortcutToken = 0;
-  private clearSelectionAfterCopy = false;
   private primedCopySelection = "";
   private wheelRemainder = 0;
   private touchScroll: {
@@ -1353,38 +1350,19 @@ export class GhosttyTerminalSurface {
       }
     }
     if (isTerminalCopyShortcut(event) && this.hasSelection()) {
-      // WebKit can omit copy without DOM selection. Ctrl+Shift+C and Ctrl+Insert need synthesized copy events.
       const selection = this.getSelection();
-      this.primeCopy(selection);
-      if (event.shiftKey || event.key.toLowerCase() === "insert") {
-        event.preventDefault();
-        document.execCommand("copy");
-      } else {
-        // Clear after plain non-mac Ctrl+C so the next press sends SIGINT.
-        this.clearSelectionAfterCopy = !event.shiftKey &&
-          !isMacPlatform(navigator.platform);
-        {
-          // Defer fallback writes until native copy can claim the token; browsers may omit copy events.
-          const token = ++this.copyShortcutToken;
-          void Promise.resolve().then(() => {
-            if (this.disposed || this.copyShortcutToken !== token) return;
-            void copyText(selection).then(
-              () => {
-                if (this.disposed || this.copyShortcutToken !== token) return;
-                if (this.clearSelectionAfterCopy) {
-                  this.clearSelectionAfterCopy = false;
-                  this.clearSelection();
-                }
-              },
-              () => {
-                if (this.copyShortcutToken === token) {
-                  this.clearSelectionAfterCopy = false;
-                }
-              },
-            );
-          });
-        }
-      }
+      event.preventDefault();
+      const token = ++this.copyShortcutToken;
+      // Plain non-mac Ctrl+C clears the copied selection so the next press
+      // sends SIGINT. An intervening native Copy or changed selection wins.
+      const clear = !event.shiftKey && event.key.toLowerCase() !== "insert" &&
+        !isMacPlatform(navigator.platform);
+      void copyText(selection).then(() => {
+        if (
+          clear && !this.disposed && this.copyShortcutToken === token &&
+          this.getSelection() === selection
+        ) this.clearSelection();
+      }, () => {});
       return;
     }
     if (isTerminalPasteShortcut(event)) {
@@ -1508,12 +1486,8 @@ export class GhosttyTerminalSurface {
     const result = applyTerminalCopyEvent(selection, event.clipboardData);
     if (result.preventDefault) event.preventDefault();
     if (result.claimWriteFallback) {
-      // Native copy wrote successfully; invalidate writeText so it cannot overwrite a later copy.
+      // A native Copy supersedes any earlier keyboard Copy receipt.
       this.copyShortcutToken += 1;
-      if (this.clearSelectionAfterCopy) {
-        this.clearSelectionAfterCopy = false;
-        this.clearSelection();
-      }
     }
   };
 
