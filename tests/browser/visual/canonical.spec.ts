@@ -426,6 +426,23 @@ async function captureCanonical(
       await action(state, "release");
       await expect(runningReply(page)).toBeHidden();
       return;
+    case "composer-stop-held":
+      return await shot(["composer-toolbar"], async () => {
+        const held = await holdChoice(page, "session.abort");
+        if (width === 1280) await visitProject();
+        await open(parent);
+        if (width === 1280) await expect(projectVisit()).toHaveText("now");
+        await action(state, "hold");
+        const button = stop(page);
+        await expect(runningReply(page)).toBeVisible();
+        await expect(button).toBeEnabled();
+        await button.click();
+        await held().toMatchObject({ sessionID: parent });
+        await expect(button).toHaveAttribute("aria-busy", "true");
+        await expect(runningReply(page)).toBeVisible();
+        await button.blur();
+        await page.mouse.move(0, registry.height - 1);
+      });
     case "task-crumbs":
       return await shot(
         [
