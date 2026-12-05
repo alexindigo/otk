@@ -59,9 +59,17 @@ export interface HarnessSink {
     source: "event" | "reply",
   ): boolean;
   content(sessionID: string, op: ContentOp, clock?: ContentClock): void;
+  /** Storage-only native mutation; does not create a subscription or a frame. */
+  heldContent?(sessionID: string, op: ContentOp): void;
+  /** An authoritative change without a renderable replacement yet. */
+  heldRepair?(sessionID: string, target: HeldRepair): void;
   bootstrapComplete(): void;
   invalidate(value: TranscriptInvalidation): void;
 }
+export type HeldRepair =
+  | { kind: "message"; messageID: string }
+  | { kind: "revert"; boundaryID?: string }
+  | { kind: "compaction" };
 /** Native event delivery pressure, not a content-completeness certificate. */
 export interface EventDispatchPressure {
   generation: number;

@@ -36,6 +36,12 @@ export function connectionPublication(
     content: (id, event, clock) => {
       if (!signal.aborted) sink.content(id, event, clock);
     },
+    heldContent: (id, event) => {
+      if (!signal.aborted) sink.heldContent?.(id, event);
+    },
+    heldRepair: (id, target) => {
+      if (!signal.aborted) sink.heldRepair?.(id, target);
+    },
     bootstrapComplete: () => {
       if (!signal.aborted) sink.bootstrapComplete();
     },

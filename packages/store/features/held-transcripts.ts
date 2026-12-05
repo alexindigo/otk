@@ -28,6 +28,34 @@ export interface HeldTranscriptEntry extends HeldTranscriptBody {
 export class HeldTranscripts {
   constructor(readonly db: OtkDb) {}
 
+  generation({ instanceID, sessionID }: HeldTranscriptKey): number | undefined {
+    const fence = this.db.connection.prepare(
+      `SELECT generation, deleted FROM held_transcript_tombstones
+       WHERE instance_id = ? AND session_id = ?`,
+    ).get(instanceID, sessionID);
+    return fence?.deleted ? undefined : Number(fence?.generation ?? 0);
+  }
+
+  current(key: HeldTranscriptKey, generation: number): boolean {
+    return this.generation(key) === generation;
+  }
+
+  purge({ instanceID, sessionID }: HeldTranscriptKey): void {
+    this.db.write(() => {
+      const table = this.db.connection;
+      table.prepare(
+        `INSERT INTO held_transcript_tombstones
+           (instance_id, session_id, generation, deleted) VALUES (?, ?, 1, 1)
+         ON CONFLICT(instance_id, session_id) DO UPDATE SET
+           generation = generation + 1, deleted = 1 WHERE deleted = 0`,
+      ).run(instanceID, sessionID);
+      table.prepare(
+        `DELETE FROM held_transcript_messages
+         WHERE instance_id = ? AND session_id = ?`,
+      ).run(instanceID, sessionID);
+    });
+  }
+
   read({ instanceID, sessionID }: HeldTranscriptKey): HeldTranscriptBody[] {
     return this.db.connection.prepare(
       `SELECT message_id AS id, body FROM held_transcript_messages
@@ -39,6 +67,7 @@ export class HeldTranscripts {
     { instanceID, sessionID }: HeldTranscriptKey,
     entries: readonly HeldTranscriptEntry[],
     limit: number,
+    generation = 0,
   ): void {
     if (!Number.isSafeInteger(limit) || limit < 1) {
       throw new TypeError("Invalid held transcript window size");
@@ -48,6 +77,7 @@ export class HeldTranscripts {
       index >= first || entry.inProgress
     );
     this.db.write(() => {
+      if (!this.current({ instanceID, sessionID }, generation)) return;
       const table = this.db.connection;
       table.prepare(
         `DELETE FROM held_transcript_messages
@@ -57,13 +87,20 @@ export class HeldTranscripts {
       const insert = table.prepare(
         `INSERT INTO held_transcript_messages
            (instance_id, session_id, message_id, ordinal, generation, body)
-         VALUES (?, ?, ?, ?, 0, ?)
+         VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(instance_id, session_id, message_id) DO UPDATE SET
            ordinal = excluded.ordinal, body = excluded.body
          WHERE ordinal <> excluded.ordinal OR body <> excluded.body`,
       );
       for (const [order, entry] of kept.entries()) {
-        insert.run(instanceID, sessionID, entry.id, order, entry.body);
+        insert.run(
+          instanceID,
+          sessionID,
+          entry.id,
+          order,
+          generation,
+          entry.body,
+        );
       }
     });
   }

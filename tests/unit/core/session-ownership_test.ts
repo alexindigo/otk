@@ -7,7 +7,7 @@ import {
   entityKey,
   type SessionMetadata,
 } from "@otk/protocol";
-import { OtkDb, prefsMigrations } from "@otk/store";
+import { HeldTranscripts, OtkDb, prefsMigrations } from "@otk/store";
 import { startApplication } from "../../../application.ts";
 import { InboxFeature } from "../../../core/features/inbox.ts";
 import { ProjectIdentity } from "../../../core/index/project-identity.ts";
@@ -117,6 +117,104 @@ async function settings() {
   config.auth.type = "none";
   return config;
 }
+
+test("admitted transcript content is durable before fanout, even without recipients", async () => {
+  const host = publisher("host");
+  const config = await settings();
+  const app = await startApplication(config, host.instances, config.state.path);
+  try {
+    const key = { instanceID: "host", sessionID: hostID };
+    const held = new HeldTranscripts(app.connections.rpc.context.store);
+    const message = {
+      id: "prompt",
+      sessionID: hostID,
+      role: "user" as const,
+      time: { created: 123 },
+      parts: [],
+    };
+    const fanout = app.connections.content.bind(app.connections);
+    let writes = 0;
+    app.connections.content = (...args) => {
+      assertEquals(held.read(key).map(({ body }) => JSON.parse(body)), [
+        message,
+      ]);
+      writes++;
+      fanout(...args);
+    };
+    host.sink.content(hostID, { op: "message.upsert", message });
+    assertEquals(writes, 1);
+  } finally {
+    await app.stop();
+  }
+});
+
+test("offscreen native transcript mutations update only held content without fanout", async () => {
+  const host = publisher("host");
+  const config = await settings();
+  const app = await startApplication(config, host.instances, config.state.path);
+  try {
+    const key = { instanceID: "host", sessionID: hostID };
+    const held = new HeldTranscripts(app.connections.rpc.context.store);
+    const bodies = () => held.read(key).map(({ body }) => JSON.parse(body));
+    const record = {
+      id: "held",
+      sessionID: hostID,
+      role: "user" as const,
+      time: { created: 123 },
+      parts: [],
+    };
+    host.sink.content(hostID, { op: "message.upsert", message: record });
+    app.connections.content = () => {
+      throw new Error("Storage-only mutation was fanned out");
+    };
+    const edit = { ...record, time: { created: 124 } };
+    host.sink.heldContent?.(hostID, { op: "message.upsert", message: edit });
+    assertEquals(bodies(), [edit]);
+    host.sink.heldContent?.(hostID, {
+      op: "message.upsert",
+      message: { ...record, id: "unheld" },
+    });
+    assertEquals(bodies(), [edit]);
+    host.sink.heldContent?.(hostID, {
+      op: "message.remove",
+      messageID: edit.id,
+    });
+    assertEquals(bodies(), []);
+  } finally {
+    await app.stop();
+  }
+});
+
+test("native transcript repair invalidates only the affected held records", async () => {
+  const host = publisher("host");
+  const config = await settings();
+  const app = await startApplication(config, host.instances, config.state.path);
+  try {
+    const key = { instanceID: "host", sessionID: hostID };
+    const held = new HeldTranscripts(app.connections.rpc.context.store);
+    const ids = () => held.read(key).map(({ id }) => id);
+    for (const [created, id] of ["one", "two", "three"].entries()) {
+      host.sink.content(hostID, {
+        op: "message.upsert",
+        message: {
+          id,
+          sessionID: hostID,
+          role: "user",
+          time: { created },
+          parts: [],
+        },
+      });
+    }
+    host.sink.heldRepair?.(hostID, { kind: "message", messageID: "two" });
+    assertEquals(ids(), ["one", "three"]);
+    host.sink.heldRepair?.(hostID, { kind: "revert", boundaryID: "three" });
+    assertEquals(ids(), ["one"]);
+    host.sink.heldRepair?.(hostID, { kind: "revert", boundaryID: "missing" });
+    assertEquals(ids(), []);
+  } finally {
+    await app.stop();
+  }
+});
 
 function projectSeed(
   directory: string,

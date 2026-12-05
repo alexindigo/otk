@@ -8,6 +8,8 @@ import type {
 import type { Derived, UsageSummary } from "./digest.ts";
 
 export const MESSAGE_PAGE_SIZE = 10;
+/** D82: one screenful of newest messages, independent of the native page size. */
+export const MESSAGE_WINDOW_SIZE = 50;
 export const MAX_MESSAGE_CURSOR_LENGTH = 4096;
 /** Space for an empty replay checkpoint and its identity bookkeeping. */
 export const MIN_MESSAGE_REPLAY_BYTES = 128;
