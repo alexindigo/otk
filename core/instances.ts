@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { type Harness, HarnessError, type HarnessSink } from "@otk/harness";
+import { resolve } from "@std/path";
+import type { InstanceDigest } from "./digest/runtime.ts";
+import type { InstancePublication, OwnershipMap } from "./index/ownership.ts";
+import {
+  type HarnessInstance,
+  type HarnessState,
+  type ProgramContainerStatus,
+  type PublicFailure,
+  randomID,
+} from "@otk/protocol";
+
+/** A durable owner wins even if it is unavailable. Only the singleton can
+ * serve a key ahead of index admission; the ID's codec is never a selector. */
+export function resolveSessionInstance(
+  instances: InstanceRegistry,
+  ownership: OwnershipMap,
+  sessionID: string,
+): InstanceRuntime | undefined {
+  const owner = ownership.get(sessionID);
+  const instance = owner === undefined
+    ? instances.size === 1 ? instances.default : undefined
+    : instances.get(owner);
+  if (owner !== undefined && !instance?.publication().active()) {
+    const failure = new HarnessError(
+      "session",
+      "That session is no longer available.",
+    );
+    failure.cause = new Error(
+      `Session ${sessionID} belongs to unavailable instance ${owner}`,
+    );
+    throw failure;
+  }
+  return instance;
+}
+
+/** Core only needs identity; the boot descriptor can also carry native inputs. */
+type InstanceIdentity = Readonly<{
+  id: string;
+  kind: string;
+  label?: string;
+  pluginNamespace?: string;
+  upgradeOwner?: string | null;
+  protectedLocalPaths?: readonly string[];
+}>;
+type InstanceStatus =
+  | "idle"
+  | "starting"
+  | "started"
+  | "failed"
+  | "stopping"
+  | "stopped";
+type StartResource = {
+  start(): Promise<void>;
+  stop(): Promise<void>;
+};
+type ResourceStatus = "attempted" | "started";
+
+/** One adapter lifetime, irrespective of native connect/reconnect state. */
+export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
+  container?: {
+    status: ProgramContainerStatus;
+    failure?: PublicFailure;
+    existingSessionsOnly?: boolean;
+  };
+
+  /** Connection readiness and admission lifetime are separate. Dormant
+   * profiles may still serve cached reads but never acquire active inventory. */
+  get serving(): boolean {
+    return this.publication().active() &&
+      (!this.container ||
+        this.container.status === "running" &&
+          this.connectionState === "connected");
+  }
+  #connectionState: HarnessState = "connecting";
+  #providerGeneration = randomID();
+  get connectionState(): HarnessState {
+    return this.#connectionState;
+  }
+  set connectionState(state: HarnessState) {
+    if (this.#connectionState === state) return;
+    this.#connectionState = state;
+    this.#providerGeneration = randomID();
+  }
+  /** Dialog authority, invalidated at native connection boundaries as well as process restarts. */
+  get providerGeneration(): string {
+    return this.#providerGeneration;
+  }
+  #generation = 0;
+  #publicationsRetired = false;
+  #status: InstanceStatus = "idle";
+  #resources = new Map<
+    string,
+    { resource: StartResource; status: ResourceStatus }
+  >();
+  #stopping?: Promise<void>;
+
+  constructor(
+    readonly descriptor: D,
+    readonly harness: Harness,
+    readonly digest?: InstanceDigest,
+  ) {}
+
+  get generation(): number {
+    return this.#generation;
+  }
+  get status(): InstanceStatus {
+    return this.#status;
+  }
+  resourceStatus(name: string): ResourceStatus | undefined {
+    return this.#resources.get(name)?.status;
+  }
+
+  /** A pre-core upgrade worker and its adapter publish for the same lifetime. */
+  publication(): InstancePublication {
+    const generation = this.#status === "idle"
+      ? this.#generation + 1
+      : this.#generation;
+    return {
+      instanceID: this.descriptor.id,
+      generation,
+      active: () =>
+        !this.#publicationsRetired &&
+        (this.#status === "idle"
+          ? this.#generation + 1 === generation
+          : this.#generation === generation &&
+            (this.#status === "starting" || this.#status === "started")),
+    };
+  }
+
+  retirePublications(): void {
+    this.#publicationsRetired = true;
+  }
+
+  /** Register cleanup before an upgrade can acquire any adapter resource. */
+  startBeforeCore(name: string, resource: StartResource): Promise<void> {
+    if (this.#status !== "idle" || name === "harness") {
+      throw new Error("Cannot prepare an instance resource after core startup");
+    }
+    return this.#acquire(name, resource);
+  }
+
+  async #acquire(name: string, resource: StartResource): Promise<void> {
+    if (this.#resources.has(name)) {
+      throw new Error(`Instance resource already attempted: ${name}`);
+    }
+    const record = { resource, status: "attempted" as ResourceStatus };
+    this.#resources.set(name, record);
+    await resource.start();
+    record.status = "started";
+  }
+
+  async start(sink: HarnessSink): Promise<void> {
+    if (this.#status !== "idle") throw new Error("Instance already used");
+    this.#generation++;
+    this.#status = "starting";
+    try {
+      await this.#acquire("harness", {
+        start: () => this.harness.core.start(sink),
+        stop: () => this.harness.core.stop(),
+      });
+      if (this.status === "starting") this.#status = "started";
+    } catch (error) {
+      if (this.status === "starting") this.#status = "failed";
+      throw error;
+    }
+  }
+
+  stop(): Promise<void> {
+    if (this.#stopping) return this.#stopping;
+    this.retirePublications();
+    this.#status = "stopping";
+    return this.#stopping = Promise.resolve().then(async () => {
+      const errors = new Set<unknown>();
+      // The adapter stops first. A pre-core resource may also be used by the
+      // adapter; its joined stop must be idempotent so rollback covers either
+      // a skipped adapter start or a partial/failed adapter stop.
+      for (const { resource } of [...this.#resources.values()].reverse()) {
+        try {
+          await resource.stop();
+        } catch (error) {
+          errors.add(error);
+        }
+      }
+      try {
+        await this.digest?.bridge.stop();
+      } catch (error) {
+        errors.add(error);
+      }
+      this.#status = "stopped";
+      if (errors.size === 1) throw errors.values().next().value;
+      if (errors.size) {
+        throw new AggregateError(errors, "Instance cleanup failed");
+      }
+    });
+  }
+}
+
+/** The default is required; secondary runtimes have independent lifetimes. */
+export class InstanceRegistry<D extends InstanceIdentity = InstanceIdentity> {
+  readonly #records = new Map<string, InstanceRuntime<D>>();
+  readonly #added = new Set<(instance: InstanceRuntime) => void>();
+  readonly default: InstanceRuntime<D>;
+  readonly unavailable = new Map<string, HarnessInstance>();
+
+  constructor(
+    descriptor: D,
+    harness: Harness,
+    digest?: InstanceDigest,
+    readonly expandable = false,
+  ) {
+    this.default = this.add(descriptor, harness, digest);
+  }
+
+  add(
+    descriptor: D,
+    harness: Harness,
+    digest?: InstanceDigest,
+  ): InstanceRuntime<D> {
+    if (this.#records.has(descriptor.id)) {
+      throw new Error(`Duplicate instance: ${descriptor.id}`);
+    }
+    if (digest) {
+      if (digest.descriptor.id !== descriptor.id) {
+        throw new Error(
+          `Digest belongs to a different instance: ${descriptor.id}`,
+        );
+      }
+      const directory = resolve(digest.descriptor.digestStatePath);
+      for (const current of this.#records.values()) {
+        if (
+          current.digest &&
+          resolve(current.digest.descriptor.digestStatePath) === directory
+        ) {
+          throw new Error(
+            `Digest directory already owned by ${current.descriptor.id}`,
+          );
+        }
+      }
+    }
+    const instance = new InstanceRuntime(descriptor, harness, digest);
+    this.#records.set(descriptor.id, instance);
+    for (const added of this.#added) added(instance);
+    return instance;
+  }
+
+  get size(): number {
+    return this.#records.size;
+  }
+
+  values(): IterableIterator<InstanceRuntime<D>> {
+    return this.#records.values();
+  }
+
+  onAdd(added: (instance: InstanceRuntime) => void): () => void {
+    this.#added.add(added);
+    return () => this.#added.delete(added);
+  }
+
+  get(id: string): InstanceRuntime<D> | undefined {
+    return this.#records.get(id);
+  }
+
+  /** Small / standalone compositions have no native startup configuration. */
+  static standalone(harness: Harness): InstanceRegistry {
+    return new InstanceRegistry(
+      {
+        id: "standalone",
+        kind: harness.core.kind,
+        pluginNamespace: harness.core.kind,
+      },
+      harness,
+    );
+  }
+}

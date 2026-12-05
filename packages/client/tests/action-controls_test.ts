@@ -1,6 +1,64 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
 import { CommandHub } from "../commands.ts";
+import type { OperationReportPort } from "../failure-features.ts";
+
+Deno.test("publication settles its invocation before follow-up; later state and rejection cannot undo it", async function publicationBeforeFollowUp() {
+  const reports: Parameters<OperationReportPort>[0][] = [];
+  const reported = Promise.withResolvers<void>();
+  const hub = new CommandHub(
+    undefined,
+    undefined,
+    undefined,
+    function report(failure) {
+      reports.push(failure);
+      reported.resolve();
+    },
+  );
+  const save = Promise.withResolvers<void>();
+  let visible = false, observations = 0;
+  hub.register({
+    id: "open",
+    title: "Open",
+    category: "Test",
+    async run(context) {
+      visible = true;
+      context.published?.();
+      await save.promise;
+    },
+  });
+  const action = hub.control("open", undefined, {
+    target: { label: "Target" },
+    shown() {
+      observations++;
+      return visible;
+    },
+    unshown: "No view opened",
+    recovery: "Try again",
+  });
+  const first = action.run();
+  assertEquals(action.run(), first);
+  await Promise.resolve();
+  assert(visible);
+  visible = false;
+  // Release a broken follow-up only after the UI has consumed the success.
+  assertEquals(await first, { kind: "shown" });
+  save.reject(new Error("save failed"));
+  await reported.promise;
+  assertEquals(observations, 0);
+  assertEquals(reports.length, 1);
+});
+
+Deno.test("a publication-only control refuses an invocation that never publishes", async function noPublication() {
+  const hub = new CommandHub();
+  hub.register({ id: "open", title: "Open", category: "Test", run() {} });
+  const action = hub.control("open", undefined, {
+    target: { label: "Target" },
+    unshown: "No view opened",
+    recovery: "Try again",
+  });
+  assertEquals((await action.run()).kind, "refused");
+});
 
 Deno.test("action control rechecks availability and presents every non-shown outcome", async () => {
   const hub = new CommandHub();

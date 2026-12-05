@@ -10,6 +10,9 @@ export const tasksMigrations: FeatureMigrations = {
   }, {
     version: 2,
     sql: new URL("./migrations/tasks/002.sql", import.meta.url),
+  }, {
+    version: 3,
+    sql: new URL("./migrations/tasks/003.sql", import.meta.url),
   }],
 };
 export interface TaskRecord {
@@ -18,6 +21,9 @@ export interface TaskRecord {
   name: string;
   order: number;
   sessions: string[];
+  closeRevision?: number;
+  closed?: true;
+  reopenSession?: string;
 }
 export interface TaskChange {
   upsert: TaskRecord[];
@@ -35,13 +41,16 @@ export class Tasks extends MetadataChanges<TaskChange> {
   }
   #read(where: string, params: string[]): TaskRecord[] {
     const tasks = this.db.connection.prepare(
-      `SELECT t.* FROM tasks t ${where} ORDER BY t.position,t.id`,
+      `SELECT t.*,v.close_revision,v.closed,v.reopen_session FROM tasks t LEFT JOIN task_visibility v ON v.task=t.id ${where} ORDER BY t.position,t.id`,
     ).all(...params).map((r) => ({
       id: String(r.id),
       directory: String(r.directory),
       name: String(r.name),
       order: Number(r.position),
       sessions: [] as string[],
+      ...(r.close_revision ? { closeRevision: Number(r.close_revision) } : {}),
+      ...(r.closed ? { closed: true as const } : {}),
+      ...(r.reopen_session ? { reopenSession: String(r.reopen_session) } : {}),
     }));
     const byID = new Map(tasks.map((task) => [task.id, task]));
     const members = this.db.connection.prepare(
@@ -105,7 +114,7 @@ export class Tasks extends MetadataChanges<TaskChange> {
       key(name);
       ordered(sessions);
       this.db.connection.prepare(
-        "INSERT INTO tasks SELECT ?,?,?,COALESCE(MAX(position)+1,0) FROM tasks WHERE directory=?",
+        "INSERT INTO tasks(id,directory,name,position) SELECT ?,?,?,COALESCE(MAX(position)+1,0) FROM tasks WHERE directory=?",
       ).run(id, directory, name, directory);
       this.#members(id, sessions);
       return this.#upsert(this.get(id), scope);
@@ -192,14 +201,34 @@ export class Tasks extends MetadataChanges<TaskChange> {
       return upsert;
     }, tx);
   }
-  close(id: string, tx?: StoreWrite): void {
-    this.db.write((scope) => {
-      this.get(id);
-      this.db.connection.prepare("DELETE FROM task_sessions WHERE task=?").run(
-        id,
-      );
-      this.db.connection.prepare("DELETE FROM tasks WHERE id=?").run(id);
-      this.changed({ upsert: [], remove: [id] }, scope);
+  close(id: string, tx?: StoreWrite): TaskRecord {
+    return this.db.write((scope) => {
+      const task = this.get(id);
+      if (task.closed) return task;
+      this.db.connection.prepare(
+        "INSERT INTO task_visibility(task,close_revision,closed) VALUES(?,1,1) ON CONFLICT(task) DO UPDATE SET closed=1,close_revision=close_revision+1,reopen_session=NULL",
+      ).run(id);
+      return this.#upsert(this.get(id), scope);
+    }, tx);
+  }
+  /** A delayed activation cannot reopen a later closure. Only the winning
+   * transition stores its member; events on an open task do not select it. */
+  reopen(
+    id: string,
+    closeRevision: number,
+    session: string,
+    tx?: StoreWrite,
+  ): TaskRecord {
+    return this.db.write((scope) => {
+      const task = this.get(id);
+      if ((task.closeRevision ?? 0) !== closeRevision) {
+        throw new Error("The task was closed after this open started");
+      }
+      if (!task.closed) return task;
+      this.db.connection.prepare(
+        "UPDATE task_visibility SET closed=0,reopen_session=? WHERE task=?",
+      ).run(key(session), id);
+      return this.#upsert(this.get(id), scope);
     }, tx);
   }
 }

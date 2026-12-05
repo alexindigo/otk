@@ -9,6 +9,7 @@ import {
 import {
   age,
   CommandHub,
+  createDisclosures,
   createDrafts,
   createInbox,
   createNativeSources,
@@ -20,6 +21,9 @@ import {
   exactCount,
   type MergedEntry,
   NotificationHub,
+  type Operation,
+  operationFailureNote,
+  type OperationReportPort,
   type SessionDelivery,
   type SidecarState,
 } from "@otk/client";
@@ -35,10 +39,12 @@ import {
   type PreferenceKey,
   type Preferences,
   type ShellLayout,
+  type SubmissionReceipt,
   type ToolBase,
 } from "@otk/protocol";
 import {
   ActivityIndicator,
+  attentionBadge,
   CommandProvider,
   ConnectionLight,
   createUiRegistries,
@@ -60,12 +66,12 @@ import {
   ProjectTabs,
   Prompt,
   QuestionDock,
-  registerBadgeChannel,
   registerEditTool,
   registerGenericTool,
   registerPatchTool,
   registerTaskDialogs,
   registerTextPart,
+  registerToastChannel,
   registerToolPart,
   registerUnknownPart,
   RightPanel,
@@ -75,6 +81,7 @@ import {
   Sidebar,
   solidState,
   TimeText,
+  Toasts,
   ToolLine,
   ToolOutput,
   ToolPath,
@@ -82,6 +89,7 @@ import {
   UiProvider,
   VisualSettings,
 } from "@otk/ui";
+import { consumerNotices } from "./notices.tsx";
 
 export function LazyPreview(): Element {
   const prefix = "OTK_LAZY_PREVIEW_";
@@ -239,6 +247,17 @@ export function PickerLifetime(): Element {
 
 export function LayoutTabs(props: { onTheme(id: string): void }): Element {
   const commands = new CommandHub();
+  const hub = new NotificationHub(
+    () => ({ channels: ["toast"] }),
+    () => Promise.resolve(),
+    () => {},
+  );
+  const toast = registerToastChannel(hub);
+  const reportOperation: OperationReportPort = (report) => {
+    const note = operationFailureNote(report);
+    if (note) hub.publish(note);
+  };
+  onCleanup(toast.stop);
   const entries: MergedEntry[] = Array.from({ length: 12 }, (_, i) => ({
     id: `tstv1-independent-${i}`,
     parentID: i ? `tstv1-independent-${i - 1}` : undefined,
@@ -274,10 +293,11 @@ export function LayoutTabs(props: { onTheme(id: string): void }): Element {
   };
   const model = createTabs(() => Promise.resolve(task), solidState);
   model.update({ directory: "/independent", entries, inbox });
-  model.select({ kind: "task", id: task.id }, entries[6].id);
+  model.observeSelection(entries[6].id);
   let settle: ReturnType<typeof Promise.withResolvers<void>> | undefined;
   const rename = createSessionRename({
     factory: solidState,
+    reportOperation,
     rename: () => {
       settle = Promise.withResolvers<void>();
       return settle.promise;
@@ -288,7 +308,7 @@ export function LayoutTabs(props: { onTheme(id: string): void }): Element {
     call: () => Promise.reject(new Error("Unexpected task mutation")),
   }, "/independent");
   return (
-    <CommandProvider commands={commands}>
+    <CommandProvider commands={commands} reportOperation={reportOperation}>
       <button
         type="button"
         data-theme-dark
@@ -323,6 +343,7 @@ export function LayoutTabs(props: { onTheme(id: string): void }): Element {
         Reject rename
       </button>
       <ProjectTabs
+        createOffer={() => undefined}
         project={{ sidecarId: "independent", directory: "/independent" }}
         model={model}
         entries={entries}
@@ -331,15 +352,23 @@ export function LayoutTabs(props: { onTheme(id: string): void }): Element {
         ready
         onOpen={() => true}
         onEmpty={() => true}
+        onSelectTask={() => {
+          if (new URLSearchParams(location.search).has("reject-tab-control")) {
+            return Promise.reject(new Error("Tab control fixture refused"));
+          }
+          return Promise.resolve();
+        }}
         onCreateSession={() => Promise.resolve()}
         actions={actions}
       />
+      <Toasts model={toast.model} onMore={() => {}} />
     </CommandProvider>
   );
 }
 
 /** Independent public consumer: controlled read port, real resource and stable keyed UI. */
 export function SourceOwnership(): Element {
+  const notices = consumerNotices();
   let serial = 0, hold = false;
   const [reads, setReads] = createSignal(0);
   let canonical: RecordMessage = {
@@ -365,6 +394,7 @@ export function SourceOwnership(): Element {
   const [message, setMessage] = createSignal<RecordMessage>(canonical);
   const pending: (() => void)[] = [];
   const sources = createNativeSources({
+    reportOperation: notices.report,
     messages: () => ({ record: canonical }),
     limit: 64,
     load: () => {
@@ -414,7 +444,11 @@ export function SourceOwnership(): Element {
   const ui = createUiRegistries();
   registerUnknownPart(ui.parts);
   return (
-    <CommandProvider commands={new CommandHub()}>
+    <CommandProvider
+      commands={notices.commands}
+      reportOperation={notices.report}
+    >
+      <notices.Host />
       <UiProvider registries={ui}>
         <button type="button" onClick={() => change(false)}>
           Update record
@@ -463,7 +497,8 @@ export function SourceOwnership(): Element {
 
 /** Deliberately independent composition: only public content/callback ports. */
 export function LayoutControls(props: { onTheme(id: string): void }): Element {
-  const commands = new CommandHub(), ui = createUiRegistries();
+  const notices = consumerNotices(), ui = createUiRegistries();
+  const { commands } = notices;
   registerTaskDialogs(ui.dialogs);
   const [diffWidth, setDiffWidth] = createSignal(800);
   const [mode, setMode] = createSignal("setup"),
@@ -481,7 +516,8 @@ export function LayoutControls(props: { onTheme(id: string): void }): Element {
       input: { save: (name: string) => save({ name }) },
     });
   return (
-    <CommandProvider commands={commands}>
+    <CommandProvider commands={commands} reportOperation={notices.report}>
+      <notices.Host />
       <UiProvider registries={ui}>
         <header class="otk-control-row">
           <button
@@ -583,7 +619,7 @@ export function LayoutControls(props: { onTheme(id: string): void }): Element {
             feedback={{ kind: "info", text: "Independent empty state" }}
           />
         </section>
-        <DialogHost />
+        <DialogHost onModal={notices.setModal} />
         <section data-independent-diff style={{ width: `${diffWidth()}px` }}>
           <Diff
             file={{
@@ -615,23 +651,9 @@ export function LayoutControls(props: { onTheme(id: string): void }): Element {
 
 export function MetadataPolicy(): Element {
   const commands = new CommandHub();
-  const hub = new NotificationHub(
-    () => ({ channels: ["badge"] }),
-    async () => {},
-    () => {},
-  );
-  const release = registerBadgeChannel(hub);
-  hub.publish({
-    id: "attention",
-    kind: "permission",
-    title: "Needs attention",
-    sessionRef: { sidecar: "external", session: "tstv1-external" },
-    actions: [],
-  });
-  onCleanup(() => {
-    hub.stop();
-    release();
-  });
+  const badge = attentionBadge();
+  badge.update(1);
+  onCleanup(badge.stop);
   return (
     <CommandProvider commands={commands}>
       <main>
@@ -731,7 +753,9 @@ export function Indicators(props: { onTheme(id: string): void }): Element {
           </button>
         </div>
         <section data-independent-connection>
-          <ConnectionLight connection={server()} />
+          <Show when={server()}>
+            {(connection) => <ConnectionLight connection={connection()} />}
+          </Show>
         </section>
         <section data-independent-activity>
           <ActivityIndicator small />
@@ -771,11 +795,11 @@ declare module "@otk/protocol" {
 export function InteractionFailures(
   props: { onTheme(id: string): void },
 ): Element {
-  const ui = createUiRegistries(), commands = new CommandHub();
+  const ui = createUiRegistries(), notices = consumerNotices();
   registerGenericTool(ui.tools);
   registerUnknownPart(ui.parts);
   registerTextPart(ui.parts);
-  registerToolPart(ui.parts);
+  registerToolPart(ui.parts, ui.tools);
   const [draft, setDraft] = createSignal(emptyDraft()),
     [kind, setKind] = createSignal("async");
   const reject = (source: string) => {
@@ -784,6 +808,7 @@ export function InteractionFailures(
   };
   ui.prompt.register({
     id: "refusing-port",
+    ports: [],
     create: () => ({
       paste(event) {
         event.preventDefault();
@@ -793,7 +818,10 @@ export function InteractionFailures(
     }),
   });
   return (
-    <CommandProvider commands={commands}>
+    <CommandProvider
+      commands={notices.commands}
+      reportOperation={notices.report}
+    >
       <UiProvider registries={ui}>
         <main
           style={{
@@ -864,20 +892,37 @@ export function InteractionFailures(
                     id: "part",
                     label: "Extension label must not render",
                   },
-                  {
-                    kind: "tool",
-                    id: "tool",
-                    call: {
-                      tool: "consumer.unregistered",
-                      callID: "tool",
-                      status: "completed",
-                      time: {},
-                      output:
-                        "Common output survives an unregistered extension.",
-                      outputTruncated: "collision",
-                    },
-                  },
                 ],
+              }}
+              prefs={DEFAULT_PREFS}
+              permissions={[]}
+              paneWidth={736}
+              queued={false}
+              onOpenChild={() => {}}
+            />
+            {
+              /* D74: standalone native context keeps its own record fold;
+              * the assistant Work pane is not part of this public consumer. */
+            }
+            <Message
+              sidecarId="probe"
+              message={{
+                id: "tool-record",
+                sessionID: "probe",
+                role: "context",
+                time: { created: 1 },
+                parts: [{
+                  kind: "tool",
+                  id: "tool",
+                  call: {
+                    tool: "consumer.unregistered",
+                    callID: "tool",
+                    status: "completed",
+                    time: {},
+                    output: "Common output survives an unregistered extension.",
+                    outputTruncated: "collision",
+                  },
+                }],
               }}
               prefs={{ ...DEFAULT_PREFS, genericToolOutput: true }}
               permissions={[]}
@@ -922,6 +967,7 @@ export function InteractionFailures(
             />
           </SessionProvider>
         </main>
+        <notices.Host />
       </UiProvider>
     </CommandProvider>
   );
@@ -931,7 +977,8 @@ export function ErrorBoundaries(props: { onTheme(id: string): void }): Element {
   const [kind, setKind] = createSignal("null");
   const reject = () =>
     Promise.reject(kind() === "null" ? null : "Injected failure");
-  const commands = new CommandHub();
+  const notices = consumerNotices();
+  const { commands } = notices;
   commands.register({
     id: "consumer.failure",
     title: "Run failing action",
@@ -939,7 +986,8 @@ export function ErrorBoundaries(props: { onTheme(id: string): void }): Element {
     run: reject,
   });
   return (
-    <CommandProvider commands={commands}>
+    <CommandProvider commands={commands} reportOperation={notices.report}>
+      <notices.Host />
       <main
         style={{
           padding: "24px",
@@ -999,7 +1047,13 @@ export const deliverFixturePrompt: SessionDelivery["send"] = async (
   id = "msg_fixture",
   custody,
 ) => {
-  await action(() => custody?.admit?.(id, () => {}));
+  await action(
+    Object.assign(() => custody?.admit?.(id, () => {}), {
+      track: (
+        operation: Operation<SubmissionReceipt | null>,
+      ) => operation.result,
+    }),
+  );
   const outcome = { kind: "committed", messageID: id } as const;
   custody?.outcome(outcome);
   return outcome;
@@ -1024,7 +1078,6 @@ export function SecondaryFailures(
     delivery: { send: deliverFixturePrompt },
     directory: () => Promise.resolve("/project"),
     inbox,
-    tabs: () => ({ ensureTask: () => Promise.withResolvers<never>().promise }),
     report: (error) => setDiagnostic(errorMessage(error)),
   });
   return (
@@ -1116,8 +1169,10 @@ export function SecondaryFailures(
 export default function SharedControls(
   props: { onTheme(id: string): void },
 ): Element {
+  const tree = createDisclosures({ factory: solidState });
+  const notices = consumerNotices();
   const registry = createPreferences(),
-    commands = new CommandHub(),
+    commands = notices.commands,
     ui = createUiRegistries();
   registry.register(
     Object.assign({
@@ -1196,6 +1251,7 @@ export default function SharedControls(
   });
   ui.prompt.register({
     id: "completion-probe",
+    ports: ["change"],
     create: (ctx) => ({
       source: {
         trigger: (input) =>
@@ -1230,12 +1286,32 @@ export default function SharedControls(
     }],
   };
   return (
-    <CommandProvider commands={commands}>
+    <CommandProvider commands={commands} reportOperation={notices.report}>
+      <notices.Host />
       <UiProvider registries={ui}>
         <nav
           aria-label="Fixture controls"
           style={{ display: "flex", gap: "8px" }}
         >
+          <button
+            type="button"
+            onClick={() =>
+              notices.hub.publish({
+                id: "fixture-action-help",
+                kind: "info",
+                title: "Action descriptions",
+                actions: [
+                  { label: "Keep", command: "test.keep" },
+                  {
+                    label: "Archive",
+                    command: "test.archive",
+                    description: "Keep a read-only copy.",
+                  },
+                ],
+              })}
+          >
+            Show action descriptions
+          </button>
           <button
             type="button"
             data-dark
@@ -1295,7 +1371,6 @@ export default function SharedControls(
             <DisplayMenu
               prefs={prefs()}
               ready={ready()}
-              error=""
               registry={registry}
               onSet={onSet}
             />
@@ -1316,6 +1391,7 @@ export default function SharedControls(
         </div>
         <div style={{ display: "flex", height: "220px" }}>
           <ProjectInbox
+            disclosure={tree}
             projects={[]}
             duplicateName={() => false}
             servers={[]}

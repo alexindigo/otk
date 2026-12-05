@@ -1,51 +1,331 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type FailureValue, failureValue } from "./failure-features.ts";
+import type { ReadState } from "./collection-state.ts";
 import {
+  type ApprovalDecision,
   type ApprovalSnapshot,
-  autoApproveOwner,
   canAutoApprove,
+  isSessionID,
   type PermissionActivityPage,
+  type ProjectEditTarget,
+  randomID,
   type ServerFrame,
   type SessionLookup,
 } from "@otk/protocol";
 import type { InboxRpc } from "./inbox.ts";
+import {
+  advanceIntent,
+  type IntentFlight,
+  publishIntent,
+  stageStoredIntent,
+} from "./publish-intent.ts";
+import type { ChoiceAdmission, ClientIntent } from "./requests.ts";
 import { createState, type StateFactory } from "./state.ts";
 
 export interface ApprovalState {
   ready: boolean;
   snapshot: ApprovalSnapshot;
-  activity: PermissionActivityPage & {
-    sessionID?: string;
-    loading: boolean;
-    error?: FailureValue;
-  };
+  activity: ReadState<PermissionActivityPage> & { sessionID?: string };
 }
 export interface ApprovalModel {
   readonly state: ApprovalState;
   subscribe(listener: (state: ApprovalState) => void): () => void;
   receive(frame: ServerFrame): void;
   owner(sessionID: string): string | undefined;
+  decision(sessionID: string): ApprovalDecision | undefined;
+  policy(sessionID: string): ApprovalPolicy;
   canEnable(sessionID: string): boolean;
   activityFor(sessionID: string): ApprovalState["activity"];
-  setAuto(sessionID: string, enabled: boolean): Promise<void>;
+  setAuto(sessionID: string, enabled: boolean | null): void;
+  project(
+    target: ProjectEditTarget,
+    signal: AbortSignal,
+  ): Promise<{ enabled: boolean }>;
+  setProject(
+    target: ProjectEditTarget,
+    enabled: boolean,
+    expected: boolean,
+  ): Promise<void>;
   selectActivity(sessionID: string): Promise<void>;
   retainActivity(sessionID: string): { release(): void };
   loadActivity(sessionID: string, more?: boolean): Promise<void>;
   stop(): void;
+}
+
+type ApprovalChoice = boolean | null;
+type Choice = {
+  value: ApprovalChoice;
+  intent: ClientIntent;
+  admission?: ChoiceAdmission;
+};
+type Flight = Choice & {
+  started?: true;
+  scheduled?: true;
+  restored?: true;
+  revision?: number;
+};
+type Pair = IntentFlight<Flight>;
+
+export interface ApprovalPolicy {
+  on: boolean;
+  selected: ApprovalChoice;
+  requested?: { choice: ApprovalChoice; on: boolean };
+}
+
+export function approvalPolicy(
+  snapshot: ApprovalSnapshot,
+  id: string,
+  requested?: ApprovalChoice,
+): ApprovalPolicy {
+  const decision = snapshot.decisions?.[id];
+  const on = decision?.enabled === true;
+  return {
+    on,
+    selected: decision?.scope === "session" ? on : null,
+    ...(requested !== undefined && {
+      requested: {
+        choice: requested,
+        on: requested ?? snapshot.projectFallbacks?.[id] ??
+          (decision?.scope !== "session" && on),
+      },
+    }),
+  };
+}
+
+function confirms(
+  snapshot: ApprovalSnapshot,
+  id: string,
+  choice: ApprovalChoice,
+): boolean {
+  const decision = snapshot.decisions?.[id];
+  return !!decision &&
+    (choice === null
+      ? decision.scope !== "session"
+      : decision.scope === "session" && decision.id === id &&
+        decision.enabled === choice);
+}
+
+function restoreChoice(
+  value: unknown,
+  clientID: string,
+  principal?: string,
+): Flight {
+  const choice = value as Choice;
+  if (
+    !choice || (choice.value !== null && typeof choice.value !== "boolean") ||
+    choice.intent?.clientID !== clientID ||
+    typeof choice.intent.key !== "string" ||
+    (choice.admission &&
+      (typeof choice.admission.window !== "string" ||
+        choice.admission.principal !== principal))
+  ) {
+    throw new TypeError("Invalid saved approval choice");
+  }
+  return {
+    value: choice.value,
+    intent: choice.intent,
+    admission: choice.admission,
+    restored: true,
+  };
+}
+
+interface ApprovalCustody {
+  storage: Storage | null;
+  key: string;
+  clientID: string;
+  principal(): string | undefined;
+  intent(): ClientIntent;
+  failed(id: string | undefined, cause: unknown): void;
+  check?: Pick<import("./requests.ts").RequestTracker, "stageStorage">;
 }
 /** One authoritative policy/activity resource per serving sidecar, not browser policy. */
 export function createApprovals(
   rpc: InboxRpc,
   lookup: SessionLookup,
   factory: StateFactory = createState,
+  reportActivity?: (
+    id: string,
+    cause: unknown,
+    retry: () => Promise<void>,
+  ) => void,
+  custody?: ApprovalCustody,
 ): ApprovalModel {
   const revision = factory({ value: 0 });
   let value: ApprovalState = {
     ready: false,
     snapshot: { enabled: [], revision: -1 },
-    activity: { entries: [], loading: false },
+    activity: { tag: "loading" },
   };
   let epoch = 0, activityRevision = 0, stopped = false;
+  const choices = new Map<string, Pair>();
+  const retained = new Map<
+    string,
+    { id: string; pair: Pair; parked?: boolean }
+  >();
+  let storageKey: string | undefined;
+  const standaloneID = custody ? undefined : randomID();
+  function remember() {
+    if (!custody || !storageKey) return;
+    if (!custody.storage) throw new Error("Browser storage is unavailable");
+    if (!choices.size && !retained.size) custody.storage.removeItem(storageKey);
+    else {
+      const durable = ({ value, intent, admission }: Flight) => ({
+        value,
+        intent,
+        admission,
+      });
+      custody.storage.setItem(
+        storageKey,
+        JSON.stringify(
+          [
+            ...[...choices].map(([id, pair]) => ({ id, pair, parked: false })),
+            ...[...retained.values()].map((entry) => ({
+              ...entry,
+              parked: entry.parked || choices.has(entry.id),
+            })),
+          ].map((
+            { id, pair, parked },
+          ) => [
+            id,
+            durable(pair.flight),
+            pair.queued && durable(pair.queued),
+            ...(parked ? [true] : []),
+          ]),
+        ),
+      );
+    }
+  }
+  function keepChoice(id: string) {
+    try {
+      remember();
+    } catch (cause) {
+      custody?.failed(id, cause);
+    }
+  }
+  function loadChoices() {
+    if (!custody) return;
+    const principal = custody.principal();
+    const key = JSON.stringify([custody.key, custody.clientID, principal]);
+    if (key === storageKey) return;
+    choices.clear();
+    retained.clear();
+    storageKey = key;
+    let records: unknown[][];
+    try {
+      records = JSON.parse(custody.storage?.getItem(key) ?? "[]");
+      if (!Array.isArray(records) || !records.every(Array.isArray)) {
+        throw new TypeError("Invalid saved approval choices");
+      }
+    } catch (cause) {
+      custody.failed(undefined, cause);
+      return;
+    }
+    for (const [id, flight, queued, parked] of records) {
+      if (!isSessionID(id)) continue;
+      try {
+        const pair = {
+          flight: restoreChoice(flight, custody.clientID, principal),
+          ...(queued != null &&
+            { queued: restoreChoice(queued, custody.clientID, principal) }),
+        };
+        const intentKey = pair.flight.intent.key;
+        retained.set(intentKey, { id, pair, parked: parked === true });
+        if (parked === true) continue;
+        stageStoredIntent(
+          custody.check,
+          () => ({ method: "permission.auto", sessionID: id }),
+          pair,
+          (active, keep) => {
+            if (stopped || key !== storageKey) return;
+            if (keep || choices.has(id)) {
+              retained.set(intentKey, { id, pair, parked: true });
+            } else {
+              retained.delete(intentKey);
+              if (active) {
+                choices.set(id, active);
+              }
+            }
+            settleChoices(value.snapshot);
+            keepChoice(id);
+            publish({});
+            pumpChoices();
+          },
+        );
+      } catch (cause) {
+        custody.failed(id, cause);
+      }
+    }
+  }
+  function finishChoice(id: string, pair: Pair, cause?: unknown) {
+    if (!advanceIntent(choices, id, pair, (_id, choice) => choice)) return;
+    keepChoice(id);
+    publish({});
+    if (cause !== undefined && !pair.queued) custody?.failed(id, cause);
+    pumpChoices();
+  }
+  function settleChoices(snapshot: ApprovalSnapshot) {
+    for (const id of choices.keys()) {
+      for (let pair = choices.get(id); pair; pair = choices.get(id)) {
+        const { flight } = pair;
+        const proved = confirms(snapshot, id, flight.value);
+        if (
+          !(flight.restored && !flight.started && proved ||
+            flight.revision !== undefined &&
+              snapshot.revision >= flight.revision &&
+              (proved || snapshot.revision > flight.revision))
+        ) break;
+        advanceIntent(choices, id, pair, (_id, choice) => choice);
+        keepChoice(id);
+      }
+    }
+  }
+  function pumpChoices() {
+    if (stopped || !value.ready) return;
+    for (const [id, pair] of choices) {
+      const { flight } = pair;
+      if (
+        flight.scheduled || flight.started ||
+        flight.restored && !value.snapshot.decisions?.[id] &&
+          value.snapshot.projectFallbacks?.[id] === undefined
+      ) continue;
+      flight.scheduled = true;
+      queueMicrotask(() => {
+        flight.scheduled = undefined;
+        if (stopped || choices.get(id) !== pair) return;
+        if (!value.ready) return;
+        flight.started = true;
+        void sendChoice(id, pair);
+      });
+    }
+  }
+  async function sendChoice(id: string, pair: Pair) {
+    const { flight } = pair;
+    try {
+      const receipt = await rpc.call(
+        "permission.auto",
+        { sessionID: id, enabled: flight.value },
+        custody
+          ? {
+            intent: flight.intent,
+            presentation: "feature-owned",
+            choice: {
+              admission: flight.admission,
+              dispatched(admission) {
+                flight.admission = admission;
+                keepChoice(id);
+              },
+            },
+          }
+          : undefined,
+      );
+      if (choices.get(id) !== pair) return;
+      flight.revision = receipt.revision;
+      settleChoices(value.snapshot);
+      publish({});
+      pumpChoices();
+    } catch (cause) {
+      finishChoice(id, pair, cause);
+    }
+  }
   const leases = new Map<string, Set<object>>();
   const demanded = (id: string) => !!leases.get(id)?.size;
   let running:
@@ -65,7 +345,9 @@ export function createApprovals(
   const apply = (snapshot: ApprovalSnapshot) => {
     if (value.ready && snapshot.revision < value.snapshot.revision) return;
     const initial = !value.ready;
+    settleChoices(snapshot);
     publish({ ready: true, snapshot });
+    pumpChoices();
     const id = value.activity.sessionID;
     if (initial && id && demanded(id)) {
       if (running?.id === id) running.again = true;
@@ -79,24 +361,39 @@ export function createApprovals(
     },
     subscribe: (listener) => revision.subscribe(() => listener(value)),
     owner(id) {
-      return autoApproveOwner(id, model.state.snapshot.enabled, lookup);
+      const decision = model.decision(id);
+      return decision?.enabled ? decision.id : undefined;
+    },
+    decision: (id) => model.state.snapshot.decisions?.[id],
+    policy(id) {
+      const pair = choices.get(id);
+      return approvalPolicy(
+        model.state.snapshot,
+        id,
+        (pair?.queued ?? pair?.flight)?.value,
+      );
     },
     canEnable: (id) => canAutoApprove(lookup(id)),
     activityFor(id) {
       const current = model.state.activity;
       return current.sessionID === id
         ? current
-        : { sessionID: id, entries: [], loading: model.state.ready };
+        : { sessionID: id, tag: "loading" };
     },
     receive(frame) {
       if (stopped) return;
       if (frame.t === "welcome") {
         epoch++;
+        loadChoices();
         running?.controller.abort();
         running = undefined;
         publish({
           ready: false,
-          activity: { ...value.activity, loading: false },
+          activity: {
+            tag: "loading",
+            sessionID: value.activity.sessionID,
+            value: value.activity.value,
+          },
         });
       }
       if (frame.t === "approvals") apply(frame.approvals);
@@ -111,13 +408,37 @@ export function createApprovals(
         }
       }
     },
-    async setAuto(sessionID, enabled) {
+    setAuto(sessionID, enabled) {
       if (stopped || !value.ready) {
         throw new Error("Session approvals are unavailable");
       }
-      const generation = epoch;
-      const result = await rpc.call("permission.auto", { sessionID, enabled });
-      if (!stopped && generation === epoch) apply(result);
+      const previous = choices.get(sessionID);
+      const saved = previous && { ...previous };
+      try {
+        publishIntent(choices, [[sessionID, {
+          value: enabled,
+          intent: custody?.intent() ??
+            { clientID: standaloneID!, key: randomID() },
+        }]], {
+          admit: (_id, choice) => choice,
+          remember,
+          publish: () => publish({}),
+          pump: pumpChoices,
+        });
+      } catch (cause) {
+        if (saved) choices.set(sessionID, saved);
+        else choices.delete(sessionID);
+        throw cause;
+      }
+    },
+    project: ({ directory, projectID }, signal) =>
+      rpc.call("permission.project.get", { directory, projectID }, signal),
+    async setProject(target, enabled, expected) {
+      await rpc.call("permission.project.set", {
+        ...target,
+        enabled,
+        expected,
+      });
     },
     selectActivity(id) {
       if (stopped) return Promise.resolve();
@@ -125,7 +446,7 @@ export function createApprovals(
         running?.controller.abort();
         running = undefined;
         activityRevision++;
-        publish({ activity: { sessionID: id, entries: [], loading: false } });
+        publish({ activity: { sessionID: id, tag: "loading" } });
         return model.loadActivity(id);
       }
       return value.activity.sessionID === id
@@ -153,12 +474,7 @@ export function createApprovals(
           running?.controller.abort();
           running = undefined;
           publish({
-            activity: {
-              sessionID: id,
-              before: value.activity.before,
-              entries: [],
-              loading: false,
-            },
+            activity: { sessionID: id, tag: "loading" },
           });
         },
       };
@@ -168,12 +484,10 @@ export function createApprovals(
       if (running?.id === id) return running.promise;
       running?.controller.abort();
       const generation = epoch, snapshot = activityRevision;
-      const before = more && value.activity.sessionID === id
-        ? value.activity.before
-        : undefined;
       const previous = value.activity.sessionID === id
-        ? value.activity.entries
-        : [];
+        ? value.activity.value
+        : undefined;
+      const before = more ? previous?.before : undefined;
       const flight = {
         id,
         again: false,
@@ -186,37 +500,53 @@ export function createApprovals(
           if (flight.controller.signal.aborted) return;
           const result = await rpc.call("permission.activity", {
             sessionID: id,
-            ...(before ? { before } : {}),
+            ...(before !== undefined ? { before } : {}),
           }, flight.controller.signal);
           if (stopped || epoch !== generation || running !== flight) return;
           if (snapshot !== activityRevision) {
             flight.again = true;
             return;
           }
+          const entries = before !== undefined && previous
+            ? [...previous.entries, ...result.entries]
+            : result.entries;
           publish({
             activity: {
               sessionID: id,
-              entries: before
-                ? [...previous, ...result.entries]
-                : result.entries,
-              before: result.before,
-              loading: false,
+              tag: entries.length ? "ready" : "empty",
+              value: { ...result, entries },
             },
           });
         } catch (error) {
           if (!stopped && epoch === generation && running === flight) {
+            const retry = () => {
+              const read = value.activity;
+              return read.tag === "failed" && read.cause.action?.run === retry
+                ? model.loadActivity(id, before !== undefined)
+                : Promise.resolve();
+            };
             publish({
               activity: {
-                ...value.activity,
-                loading: false,
-                error: failureValue(error),
+                sessionID: id,
+                tag: "failed",
+                value: previous,
+                cause: {
+                  kind: "info",
+                  text: "Activity unavailable",
+                  action: {
+                    label: "Retry activity",
+                    description:
+                      "Permission activity - retry loading these events.",
+                    run: retry,
+                  },
+                },
               },
             });
+            reportActivity?.(id, error, retry);
           }
         } finally {
           if (!stopped && epoch === generation && running === flight) {
             running = undefined;
-            publish({ activity: { ...value.activity, loading: false } });
             if (flight.again) await model.loadActivity(id);
           }
         }
@@ -224,11 +554,8 @@ export function createApprovals(
       publish({
         activity: {
           sessionID: id,
-          entries: previous,
-          before: value.activity.sessionID === id
-            ? value.activity.before
-            : undefined,
-          loading: true,
+          value: previous,
+          tag: "loading",
         },
       });
       return flight.promise;
@@ -236,11 +563,12 @@ export function createApprovals(
     stop() {
       if (stopped) return;
       stopped = true;
+      choices.clear();
       epoch++;
       running?.controller.abort();
       running = undefined;
       leases.clear();
-      publish({ activity: { entries: [], loading: false } });
+      publish({ activity: { tag: "loading" } });
     },
   };
   return model;

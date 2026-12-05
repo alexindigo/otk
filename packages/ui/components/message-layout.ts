@@ -1,14 +1,104 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { Part } from "@otk/protocol";
+import type { Message, Part, RunStatus } from "@otk/protocol";
 import type { TranscriptReply } from "@otk/client";
+import { isRunAttemptRecord, isRunFailureRecord } from "@otk/client";
 import type { PartPresentation } from "../registries/renderers.ts";
-import {
-  partFrames,
-  type PartGroup,
-  partGroups,
-  type ReplyStart,
-  segmentWorkingTime,
-} from "./work-log.ts";
+
+interface PartGroup {
+  id: string;
+  parts: Part[];
+}
+
+export interface PartFrame {
+  id: string;
+  parts: Part[];
+  transcript: boolean;
+}
+type FramedMessage = Pick<Message, "id" | "role" | "parts"> & {
+  origin?: Extract<Message, { role: "user" }>["origin"];
+};
+/** Provider context is visible content, never a user prompt or prompt action. */
+export function messageLayoutRole(
+  message: Pick<FramedMessage, "role" | "origin">,
+): "user" | "assistant" | "context" {
+  return message.role === "assistant"
+    ? "assistant"
+    : message.role === "user" && message.origin === undefined
+    ? "user"
+    : "context";
+}
+
+export function messagePartPresentation(
+  part: Part,
+  value: PartPresentation,
+  status: RunStatus | undefined,
+): PartPresentation {
+  return isRunFailureRecord(status, part) ? { ...value, hidden: true } : value;
+}
+
+/** Frame membership without allocating a frame or evaluating copy source. */
+export function renderablePartPresentation(
+  part: Part,
+  presentation: (part: Part) => PartPresentation,
+  workProjectedSeparately = false,
+): PartPresentation | undefined {
+  if (isRunAttemptRecord(part)) return;
+  const value = presentation(part);
+  if (!value.hidden && !(workProjectedSeparately && value.work)) return value;
+}
+/** Feature-owned framing is separate from work grouping; mixed messages keep
+ * ordinary adjacent content together without enclosing transcript markers. */
+export function partFrames(
+  parts: Part[],
+  presentation: (part: Part) => PartPresentation,
+  workProjectedSeparately = false,
+): PartFrame[] {
+  const frames: PartFrame[] = [];
+  for (const part of parts) {
+    const value = renderablePartPresentation(
+      part,
+      presentation,
+      workProjectedSeparately,
+    );
+    if (!value) continue;
+    const transcript = value.frame === "transcript",
+      previous = frames.at(-1);
+    if (!transcript && previous && !previous.transcript) {
+      previous.parts.push(part);
+    } else frames.push({ id: part.id, parts: [part], transcript });
+  }
+  return frames;
+}
+/** One presentation contract for transcript frames and prompt navigation. */
+export function messageFrames(
+  message: FramedMessage,
+  presentation: (part: Part) => PartPresentation,
+): {
+  frames: PartFrame[];
+  userBubble: boolean;
+  prompt: boolean;
+  copyable: boolean;
+} {
+  let copyable = false;
+  const frames = partFrames(message.parts, (part) => {
+    const value = presentation(part);
+    copyable ||= value.copyable ?? !!value.text;
+    return value;
+  }, message.role === "assistant");
+  const role = messageLayoutRole(message);
+  const userBubble = role === "user" &&
+    frames.some((frame) => !frame.transcript);
+  return {
+    copyable,
+    userBubble,
+    frames: frames.length || message.role === "user" ? frames : [{
+      id: message.id,
+      parts: [],
+      transcript: false,
+    }],
+    prompt: role === "user" && userBubble,
+  };
+}
 
 export interface MessageLayout {
   frames: { id: string; transcript: boolean; groups: PartGroup[] }[];
@@ -32,60 +122,39 @@ export function createMessageLayout() {
     copyable: false,
   };
   let preference: string | undefined, previousRole = "", copyable = 0;
+  let previousInlineWork = false;
   let order: string[] = [];
-  let waits: Part[] = [];
   const segments = new Map<
     string,
     {
       parts: Part[];
       rows: Descriptor[];
-      agent?: string;
-      model?: ReplyStart["model"];
-      time?: ReplyStart["time"];
-      turnID?: string;
     }
   >();
   const parts = new Map<string, Descriptor>();
-  const sourceSlots = new Map<string, { frame: number; group: number }>();
   const slots = new Map<
     string,
     { frame: number; group: number; index: number }
   >();
   return {
     source: (id: string) => parts.get(id)?.messageID,
+    failure: (id: string) => parts.get(id)?.value.failure,
     update(
       id: string,
       role: string,
       input: readonly TranscriptReply["segments"][number][],
       version: string,
       present: (part: Part) => PartPresentation,
+      inlineWork = false,
     ): MessageLayout {
       const changedPreferences = preference !== version;
-      let structural = role !== previousRole || order.length !== input.length ||
+      let structural = role !== previousRole ||
+        inlineWork !== previousInlineWork ||
+        order.length !== input.length ||
         input.some((segment, i) => segment.messageID !== order[i]);
       const replacements: { before: Descriptor; after: Descriptor }[] = [];
-      const changedSources = new Set<string>();
       for (const segment of input) {
         const old = segments.get(segment.messageID);
-        if (
-          old?.agent !== segment.agent || old?.time !== segment.time ||
-          old?.model !== segment.model || old?.turnID !== segment.turnID
-        ) {
-          changedSources.add(segment.messageID);
-          if (
-            !!(old?.agent !== undefined && old.time) !==
-              !!(segment.agent !== undefined && segment.time)
-          ) structural = true;
-          if (old) {
-            segments.set(segment.messageID, {
-              ...old,
-              agent: segment.agent,
-              model: segment.model,
-              time: segment.time,
-              turnID: segment.turnID,
-            });
-          }
-        }
         if (!changedPreferences && old?.parts === segment.parts) continue;
         const rows = segment.parts.map((part) => {
           const before = parts.get(part.id);
@@ -103,9 +172,7 @@ export function createMessageLayout() {
           if (
             !before || !!before.value.hidden !== !!value.hidden ||
             before.value.frame !== value.frame ||
-            !!before.value.prose !== !!value.prose ||
-            !!before.value.work !== !!value.work ||
-            !!before.value.required !== !!value.required
+            !!before.value.work !== !!value.work
           ) structural = true;
           if (before) replacements.push({ before, after });
           parts.set(part.id, after);
@@ -118,25 +185,16 @@ export function createMessageLayout() {
         segments.set(segment.messageID, {
           parts: segment.parts,
           rows,
-          agent: segment.agent,
-          model: segment.model,
-          time: segment.time,
-          turnID: segment.turnID,
         });
       }
       preference = version;
       previousRole = role;
-      const waitsChanged = replacements.some(({ before, after }) =>
-        before.value.timing?.waitsForUser || after.value.timing?.waitsForUser
-      );
+      previousInlineWork = inlineWork;
       if (structural) {
         const rows = input.flatMap((segment) =>
           segments.get(segment.messageID)!.rows
         );
         const retained = new Set(rows.map((row) => row.part.id));
-        waits = rows.filter((row) => row.value.timing?.waitsForUser).map((
-          row,
-        ) => row.part);
         for (const key of parts.keys()) {
           if (!retained.has(key)) parts.delete(key);
         }
@@ -148,39 +206,18 @@ export function createMessageLayout() {
         const frames = partFrames(
           rows.map((row) => row.part),
           (part) => parts.get(part.id)!.value,
-          role === "assistant",
+          role === "assistant" && !inlineWork,
         );
         if (!frames.length && role === "assistant") {
           frames.push({ id, parts: [], transcript: false });
         }
         const usedGroups = new Set<string>(), usedFrames = new Set<string>();
-        const proseSources = new Set<string>();
         const next = frames.map((frame) => {
-          const groups = partGroups(
-            frame.parts,
-            (part) => role === "assistant" ? parts.get(part.id)!.value : {},
-            waits,
-            (part) => {
-              if (role !== "assistant") return;
-              const messageID = parts.get(part.id)!.messageID;
-              const source = segments.get(messageID)!;
-              if (
-                source.agent === undefined || !source.time ||
-                proseSources.has(messageID)
-              ) return;
-              const continuation = proseSources.size > 0;
-              proseSources.add(messageID);
-              return {
-                messageID,
-                turnID: source.turnID,
-                agent: source.agent,
-                model: source.model,
-                time: source.time,
-                continuation,
-              };
-            },
-          );
-          // Prepending a work prefix keeps an already-known fold's identity.
+          const groups = frame.parts.map((part): PartGroup => ({
+            id: part.id,
+            parts: [part],
+          }));
+          // Prepending source keeps already-measured prose identities.
           for (const group of groups) {
             const known = group.parts.map((part) => slots.get(part.id)).find((
               slot,
@@ -206,15 +243,8 @@ export function createMessageLayout() {
           return { id: key, transcript: frame.transcript, groups };
         });
         slots.clear();
-        sourceSlots.clear();
         next.forEach((frame, f) =>
           frame.groups.forEach((group, g) => {
-            if (group.replyStart) {
-              sourceSlots.set(group.replyStart.messageID, {
-                frame: f,
-                group: g,
-              });
-            }
             group.parts.forEach((part, index) =>
               slots.set(part.id, { frame: f, group: g, index })
             );
@@ -230,11 +260,6 @@ export function createMessageLayout() {
           copyable: copyable > 0,
         };
         return state;
-      }
-      if (waitsChanged) {
-        waits = [...parts.values()].filter((row) =>
-          row.value.timing?.waitsForUser
-        ).map((row) => row.part);
       }
       let frames = state.frames;
       const changedFrames = new Set<number>(),
@@ -253,56 +278,16 @@ export function createMessageLayout() {
         }
         return frames[f].groups[g];
       };
-      for (const id of changedSources) {
-        const slot = sourceSlots.get(id), source = segments.get(id);
-        if (!slot || source?.agent === undefined || !source.time) continue;
-        const group = writable(slot.frame, slot.group);
-        group.replyStart = {
-          ...group.replyStart!,
-          agent: source.agent,
-          model: source.model,
-          time: source.time,
-          turnID: source.turnID,
-        };
-      }
       for (const { before, after } of replacements) {
         copyable += Number(after.copyable) - Number(before.copyable);
         const slot = slots.get(after.part.id);
-        if (
-          !slot ||
-          before.part === after.part &&
-            before.value.timing === after.value.timing
-        ) continue;
+        if (!slot || before.part === after.part) continue;
         writable(slot.frame, slot.group).parts[slot.index] = after.part;
       }
-      for (const key of changedGroups) {
-        const [f, g] = key.split(":").map(Number);
-        const group = frames[f].groups[g];
-        if (group.work) {
-          group.workingMs = segmentWorkingTime(
-            group.parts,
-            (part) => parts.get(part.id)!.value,
-            waits,
-          );
-        }
-      }
-      if (waitsChanged) {
-        for (let f = 0; f < frames.length; f++) {
-          for (let g = 0; g < frames[f].groups.length; g++) {
-            const group = frames[f].groups[g];
-            if (!group.work || changedGroups.has(`${f}:${g}`)) continue;
-            const workingMs = segmentWorkingTime(
-              group.parts,
-              (part) => parts.get(part.id)!.value,
-              waits,
-            );
-            if (workingMs !== group.workingMs) {
-              writable(f, g).workingMs = workingMs;
-            }
-          }
-        }
-      }
-      if (frames !== state.frames || state.copyable !== (copyable > 0)) {
+      if (
+        frames !== state.frames ||
+        state.copyable !== (copyable > 0)
+      ) {
         state = { ...state, frames, copyable: copyable > 0 };
       }
       return state;

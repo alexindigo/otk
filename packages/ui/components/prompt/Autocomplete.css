@@ -8,9 +8,17 @@
   margin-bottom: var(--space-2);
   border-radius: var(--radius-card);
 }
-.otk-autocomplete button {
+.otk-autocomplete-list button {
   text-align: left;
   border: 0;
+}
+.otk-autocomplete-list {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.otk-autocomplete-feedback {
+  padding: var(--space-1) var(--space-2);
 }
 .otk-autocomplete-content {
   align-items: center;

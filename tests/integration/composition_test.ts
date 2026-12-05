@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { test } from "../support/resources.ts";
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertMatch,
+  assertNotEquals,
+  assertRejects,
+} from "@std/assert";
 import { join } from "@std/path";
 import {
   createIndex,
@@ -8,7 +14,12 @@ import {
   RequestFailure,
   SidecarConnection,
 } from "@otk/client";
-import type { Preferences, PromptInput } from "@otk/protocol";
+import {
+  ascendingID,
+  type Preferences,
+  type ProgramsFrame,
+  type PromptInput,
+} from "@otk/protocol";
 import { CapabilityRegistry, requireCapability } from "@otk/harness";
 import { coreBackendFixture } from "../support/core-backend.ts";
 import { fixture } from "../support/config.ts";
@@ -48,6 +59,7 @@ async function consumer(url: string) {
   );
   let connected = false;
   let prefs: Preferences | undefined;
+  let programs: ProgramsFrame | undefined;
   let socket: WebSocket | undefined;
   const connection = new SidecarConnection(url, {
     status: (state) => connected = state === "connected",
@@ -56,6 +68,7 @@ async function consumer(url: string) {
         assert(index.receive("app", frame));
       }
       if (frame.t === "prefs") prefs = frame.prefs;
+      if (frame.t === "programs") programs = frame;
       session.receive("app", frame);
     },
   }, {
@@ -78,6 +91,7 @@ async function consumer(url: string) {
     index,
     session,
     prefs: () => prefs,
+    programs: () => programs,
     async stop() {
       session.stop();
       const closed = !socket || socket.readyState === WebSocket.CLOSED
@@ -90,6 +104,75 @@ async function consumer(url: string) {
     },
   };
 }
+
+test("execution policy commits once and publishes to both connections", async () => {
+  const fixtureApp = await coreBackendFixture(await fixture());
+  const clients: Awaited<ReturnType<typeof consumer>>[] = [];
+  try {
+    const first = await consumer(fixtureApp.url);
+    clients.push(first);
+    const second = await consumer(fixtureApp.url);
+    clients.push(second);
+    const project = await waitFor(
+      () =>
+        first.programs()?.execution?.find((entry) =>
+          entry.scope.kind === "project"
+        )?.scope,
+      Boolean,
+    );
+    assert(project);
+    const rpc = first.connection.rpc;
+    const scope = { kind: "other", id: "other" } as const;
+    const { revision } = await rpc.call("execution.set", {
+      scope,
+      mode: "container",
+      template: "legacy",
+    });
+    const desired = { mode: "container", scope, template: "legacy" } as const;
+    for (const client of clients) {
+      await waitFor(
+        () => client.programs()?.revision,
+        (seen) => (seen ?? 0) >= revision,
+      );
+      assertEquals(
+        client.programs()?.execution?.find((entry) =>
+          entry.scope.id === project.id
+        )?.desired,
+        desired,
+      );
+    }
+    const { revision: off } = await second.connection.rpc.call(
+      "execution.set",
+      { scope: project, mode: "host" },
+    );
+    for (const client of clients) {
+      await waitFor(
+        () => client.programs()?.revision,
+        (seen) => (seen ?? 0) >= off,
+      );
+      assertEquals(
+        client.programs()?.execution?.find((entry) =>
+          entry.scope.id === project.id
+        )?.desired,
+        { mode: "host", scope: project },
+      );
+    }
+    assertEquals((await rpc.call("execution.get", { scope })).desired, desired);
+    const failure = await assertRejects(
+      () =>
+        rpc.call("execution.set", {
+          scope: { kind: "project", id: "not-canonical" },
+          mode: "host",
+        }),
+      RequestFailure,
+    );
+    assert(failure.failure.diagnosticID);
+    assertEquals(first.programs()?.revision, off);
+  } finally {
+    for (const client of clients) await client.stop();
+    await fixtureApp.app.stop();
+  }
+});
 
 test("application composition with an external core-only backend reaches client state and retains store contributions across restart", async () => {
   const root = await fixture();
@@ -179,8 +262,19 @@ test("application composition registers only supplied optional capabilities and 
       mode: "normal",
       parts: [{ kind: "text", text: "Caller prompt" }],
     };
+    // D116 / 2.225: admission preserves a caller ID or supplies one for exact recovery.
+    const identified = { ...input, messageID: ascendingID("msg") };
+    await client.connection.rpc.call("session.prompt", identified);
     await client.connection.rpc.call("session.prompt", input);
-    assertEquals(JSON.parse(JSON.stringify(prompts)), [input]);
+    assertEquals(prompts.length, 2);
+    const admittedID = prompts[1].messageID;
+    assert(admittedID);
+    assertMatch(admittedID, /^msg_[a-zA-Z0-9]{20,40}$/);
+    assertNotEquals(admittedID, identified.messageID);
+    assertEquals(JSON.parse(JSON.stringify(prompts)), [
+      identified,
+      { ...input, messageID: admittedID },
+    ]);
     assertEquals(
       await client.connection.rpc.call("find.files", {
         sessionID: "tstv1-core",

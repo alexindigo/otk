@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "../components/tooltip.ts";
 import "./projects.css" with { type: "text" };
 import ScrollRegion from "../components/ScrollRegion.tsx";
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
-import { createProjectPicker } from "@otk/client";
+import { createProjectPicker, type ServerResources } from "@otk/client";
 import type { DialogProps, DialogRegistry } from "../registries/shell.ts";
 import { useShellPorts } from "../shell/context.tsx";
 import Form, {
@@ -12,8 +13,9 @@ import Form, {
 } from "../components/Form.tsx";
 import { solidState } from "../state/binding.ts";
 import { useCommandPorts } from "../keyboard/context.tsx";
-import PreferenceControls from "../components/PreferenceControls.tsx";
-import FeedbackStatus from "../components/FeedbackStatus.tsx";
+import PreferenceControls, {
+  SettingsToggle,
+} from "../components/PreferenceControls.tsx";
 import { registerProjectSettings } from "./project-settings.tsx";
 import { retainForReload } from "../state/reload.tsx";
 
@@ -29,11 +31,12 @@ export function registerProjectDialogs(dialogs: DialogRegistry): void {
 }
 function AddProject(props: DialogProps) {
   const shell = useShellPorts();
-  const { commands } = useCommandPorts();
+  const { commands, reportOperation } = useCommandPorts();
   const [server, setServer] = createSignal(
     shell.servers().find((s) => s.status === "connected")?.id ?? "local",
   );
   const [path, setPath] = createSignal("");
+  props.guard({ dirty: () => !!path() });
   retainForReload("add-project", {
     snapshot: () => ({ server: server(), path: path() }),
     restore(value) {
@@ -52,6 +55,7 @@ function AddProject(props: DialogProps) {
   };
   const picker = createProjectPicker({
     connection,
+    reportOperation,
     scan: (id, signal) =>
       shell.connection(id).rpc.call("projects.scan", {}, signal),
     add: (id, directory) =>
@@ -70,6 +74,7 @@ function AddProject(props: DialogProps) {
       <Form
         title="Project directory"
         submitLabel="Create session"
+        tooltip="Project directory - add the directory and create its first session."
         pendingLabel="Creating project session..."
         onSubmit={(data) =>
           picker.add({
@@ -82,6 +87,7 @@ function AddProject(props: DialogProps) {
         </p>
         <label>
           Server<FormSelect
+            tooltip="Server - choose where to look for the directory."
             name="server"
             label="Server"
             value={server()}
@@ -111,11 +117,14 @@ function AddProject(props: DialogProps) {
           <p class="otk-muted">Scanning directories...</p>
         </Show>
         <Show when={picker.state.error}>
-          <FeedbackStatus feedback={picker.state.error || undefined} />
+          <p class="otk-muted">Directories unavailable</p>
         </Show>
         <For each={picker.state.paths} keyed={false}>
           {(directory) => (
             <button
+              {...tooltip(
+                "Suggested directory - fill the directory field with this path.",
+              )}
               type="button"
               class="otk-path"
               onClick={() => setPath(directory())}
@@ -138,8 +147,14 @@ function AddProject(props: DialogProps) {
   );
 }
 
+const autoProgramsLabel = "Auto group programs by owner";
+const autoProgramsHelp =
+  "Projects whose GitHub remote has the same owner or organization share a program, marked Auto. A program you choose for a project always wins.";
+
 /** Server-scoped templates and host-owned project controls live with inbox UI. */
-export function ProjectSettings(): import("solid-js").Element {
+export function ProjectSettings(props: {
+  programs: ServerResources["programs"];
+}): import("solid-js").Element {
   const shell = useShellPorts();
   const { commands } = useCommandPorts();
   return (
@@ -150,7 +165,43 @@ export function ProjectSettings(): import("solid-js").Element {
         prefs={shell.toggles.state.prefs}
         ready={shell.toggles.state.ready}
         onSet={(key, value) => commands.run("prefs.set", { key, value })}
-      />
+      >
+        <For each={shell.servers()} keyed={(s) => s.id}>
+          {(s) => {
+            const replica = () => props.programs(s().id);
+            const [saving, setSaving] = createSignal(false);
+            const ready = () => s().status === "connected" && replica().ready;
+            return (
+              <SettingsToggle
+                label={shell.servers().length > 1
+                  ? `${autoProgramsLabel} - ${s().label}`
+                  : autoProgramsLabel}
+                tooltip={autoProgramsHelp}
+                role="switch"
+                checked={replica().auto}
+                disabled={!ready()}
+                onChange={async (value) => {
+                  if (!ready() || saving()) return;
+                  const id = s().id;
+                  const programs = replica();
+                  setSaving(true);
+                  try {
+                    const { revision } = await shell.connection(id).rpc.call(
+                      "programs.auto",
+                      { value },
+                    );
+                    await programs.settled(revision);
+                  } catch (error) {
+                    shell.reportFailure?.(error);
+                  } finally {
+                    setSaving(false);
+                  }
+                }}
+              />
+            );
+          }}
+        </For>
+      </PreferenceControls>
       <For each={shell.servers()} keyed={(s) => s.id}>
         {(s) => (
           <>
@@ -158,6 +209,7 @@ export function ProjectSettings(): import("solid-js").Element {
             <Form
               title={`${s().label} path templates`}
               submitLabel="Save templates"
+              tooltip="Directory templates - save these suggestions for this server."
               onSubmit={async (data) => {
                 await shell.connection(s().id).rpc.call("projects.templates", {
                   templates: String(data.get("templates") ?? "").split("\n")

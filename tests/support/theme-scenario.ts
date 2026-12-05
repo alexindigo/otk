@@ -30,6 +30,7 @@ import {
 import { publishUsage, turnDetail } from "./usage-summary.ts";
 import { themeUsage } from "./theme-usage.ts";
 import { resources } from "./resources.ts";
+import { styleListScene } from "./style-list-scene.ts";
 import { OtkDb, permissionMigrations, PermissionStore } from "@otk/store";
 import type { PermissionRequest } from "@otk/protocol";
 import type { ControlRequest, Json, TestLease } from "./fixture-control.ts";
@@ -480,12 +481,14 @@ export async function themeScenario() {
     status: "busy",
   });
   const baseline = await c.rpc<Record<string, Json>>("prefs.get", {});
-  await Deno.mkdir(join(root, "projects", "empty"));
+  const emptyProject = join(root, "projects", "empty");
+  await Deno.mkdir(emptyProject);
   await c.rpc("projects.templates", {
     templates: [join(root, "projects", "{project}")],
   });
   const overflow: { ids: string[]; tasks: string[] } = { ids: [], tasks: [] };
   let lease: TestLease | undefined;
+  let lists: ReturnType<typeof styleListScene> | undefined;
   const info = {
     root,
     url: f.url,
@@ -527,6 +530,8 @@ export async function themeScenario() {
         case "observe":
           return {
             entries: f.entries,
+            emptyProject,
+            lists: await (lists ??= styleListScene(join(root, "lists"))),
             scenes,
             native: {
               url: sidecar.url,
@@ -566,6 +571,25 @@ export async function themeScenario() {
             directory: native.oc.directory,
           });
         case "scenario": {
+          if (frame.params.sessionID === "tstv1-crumb-context") {
+            const { action } = frame.params;
+            if (action !== "hold" && action !== "release") {
+              throw new Error("Unknown crumb context state");
+            }
+            // Publish explicit unreported values, not omitted properties in a
+            // digest patch (which would retain the preceding usage in clients).
+            const collection = action === "hold"
+              ? "usage-small"
+              : "usage-unreported";
+            const call = usageHeader(
+              usage.collections[collection][1] as AssistantMessage,
+            );
+            publishUsage(
+              f.app.index,
+              new UsageLedger(base.id, [call]).snapshot(),
+            );
+            return null;
+          }
           if (
             ["hold", "release"].includes(frame.params.action) &&
             frame.params.sessionID === "tstv1-crumb-path"
@@ -686,6 +710,13 @@ export async function themeScenario() {
               turns: { upsert: {}, remove: Object.keys(previousDigest.turns) },
               deleted: null,
             });
+            // Publish the same native request keys served by the inventory;
+            // the inbox owner decides whether the takeover may present them.
+            const caps = f.app.backend.capabilities;
+            const [permissions, questions] = await Promise.all([
+              caps.permissions!.listPermissions(corpus.sessionID),
+              caps.questions!.listQuestions(corpus.sessionID),
+            ]);
             f.update(corpus.sessionID, {
               status: contentState === "streaming" || contentState === "queued"
                 ? "busy"
@@ -699,6 +730,9 @@ export async function themeScenario() {
                   next: 1793736006000,
                 }
                 : undefined,
+            }, {
+              permissions: permissions.map(({ id }) => id),
+              inputs: questions.map(({ id }) => id),
             });
             if (contentState.startsWith("usage-")) {
               if (!usageSeeded) {

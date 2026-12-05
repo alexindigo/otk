@@ -9,8 +9,47 @@ import {
 } from "@otk/protocol";
 import { mappedReceipt, metadataReceipt } from "../requests/policies.ts";
 import { object, sessionID, text } from "../ws/params.ts";
+import type { SessionTarget } from "../ws/registry.ts";
+import { foreignSession } from "../index/ownership.ts";
 
-function session(value: unknown): CreatedSessionReceipt {
+/** Existing targets and legacy receipts aren't new ownership witnesses. */
+export function requireSessionSource(
+  ctx: SessionTarget,
+  ...ids: (string | undefined)[]
+): void {
+  const scope = ctx.sessionAdmission;
+  if (scope && (!scope.active() || ids.some((id) => id && !scope.allows(id)))) {
+    foreignSession();
+  }
+}
+
+/** Admit the native result before any receipt or activation can publish it. */
+export function admitCreated(
+  ctx: SessionTarget,
+  session: ContentSession,
+): ContentSession {
+  if (
+    ctx.sessionAdmission &&
+    !ctx.sessionAdmission.claim(session.id, session.parentID)
+  ) {
+    foreignSession();
+  }
+  const scope = ctx.sessionAdmission;
+  if (ctx.executionOwner) {
+    scope?.recordPlacement?.(session.id, ctx.executionOwner);
+  }
+  const placement = scope?.placement?.(session.id);
+  return scope && placement
+    ? {
+      ...session,
+      owner: scope.instanceID,
+      ownerKind: placement.kind,
+      ownerSource: placement.source,
+    }
+    : session;
+}
+
+export function parseCreatedSession(value: unknown): CreatedSessionReceipt {
   const row = object(value);
   const id = text(row, "id")!;
   if (
@@ -32,7 +71,9 @@ function session(value: unknown): CreatedSessionReceipt {
     ...(row.parentID === undefined ? {} : { parentID: String(row.parentID) }),
   };
 }
-const project = (value: ContentSession): CreatedSessionReceipt => ({
+export const encodeCreatedSession = (
+  value: ContentSession,
+): CreatedSessionReceipt => ({
   id: value.id,
   directory: value.directory,
   title: value.title,
@@ -42,7 +83,9 @@ const project = (value: ContentSession): CreatedSessionReceipt => ({
   timeUpdated: value.time.updated,
   ...(value.parentID ? { parentID: value.parentID } : {}),
 });
-const restore = (value: CreatedSessionReceipt): ContentSession => ({
+export const decodeCreatedSession = (
+  value: CreatedSessionReceipt,
+): ContentSession => ({
   id: value.id,
   directory: value.directory,
   title: value.title,
@@ -53,21 +96,21 @@ const restore = (value: CreatedSessionReceipt): ContentSession => ({
 });
 export const createdReceipt = mappedReceipt(
   "session-created",
-  session,
-  project,
-  restore,
+  parseCreatedSession,
+  encodeCreatedSession,
+  decodeCreatedSession,
 );
 export const renamedReceipt = mappedReceipt(
   "session-renamed",
-  session,
-  project,
-  restore,
+  parseCreatedSession,
+  encodeCreatedSession,
+  decodeCreatedSession,
 );
 export const archivedReceipt = mappedReceipt(
   "session-archived",
-  session,
-  project,
-  restore,
+  parseCreatedSession,
+  encodeCreatedSession,
+  decodeCreatedSession,
 );
 export const skillReceipt = metadataReceipt(
   "command-skill-activated",
@@ -166,6 +209,9 @@ export const sentPromptReceipt = mappedReceipt<
       submission: {
         messageID: text(submission, "messageID")!,
         state: submission.state,
+        ...(submission.delivery === "queue" || submission.delivery === "steer"
+          ? { delivery: submission.delivery }
+          : {}),
       },
     };
   },

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import { ViewHeader } from "./View.tsx";
 import "./Settings.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
@@ -6,16 +7,16 @@ import { For, Show } from "solid-js";
 import {
   type DiscoveryState,
   elapsed,
-  errorFeedback,
   LOCAL_SIDECAR,
   type SidecarState,
+  unavailableHarnesses,
 } from "@otk/client";
 import Form, { FormInput } from "./Form.tsx";
 import TimeText from "./TimeText.tsx";
 import Login from "./Login.tsx";
 import Setup from "./Setup.tsx";
 import ConnectionBadge from "./ConnectionBadge.tsx";
-import FeedbackStatus from "./FeedbackStatus.tsx";
+import ServerIdentity from "./ServerIdentity.tsx";
 import { ownedAction } from "../keyboard/context.tsx";
 export default function Settings(props: {
   sidecars: SidecarState[];
@@ -35,6 +36,7 @@ export default function Settings(props: {
   onClose(): void;
   notifications?: import("solid-js").Element;
   appearance?: import("solid-js").Element;
+  composer?: import("solid-js").Element;
   transcript?: import("solid-js").Element;
 }): import("solid-js").Element {
   const defaults = () =>
@@ -51,6 +53,7 @@ export default function Settings(props: {
         title="Settings / servers"
         actions={
           <button
+            {...tooltip("Settings - return to the session view.")}
             type="button"
             onClick={() => void close()}
           >
@@ -61,6 +64,15 @@ export default function Settings(props: {
       <ScrollRegion class="otk-settings-body">
         <div class="otk-settings-content">
           {props.appearance}
+          <Show when={props.composer}>
+            <section
+              class="otk-composer-settings"
+              aria-label="Composer settings"
+            >
+              <h2>Composer</h2>
+              {props.composer}
+            </section>
+          </Show>
           {props.transcript}
           {props.notifications}
           <For each={props.sidecars} keyed={(item) => item.id}>
@@ -69,19 +81,28 @@ export default function Settings(props: {
                 class="otk-sidecar-card"
                 data-settings-sidecar={sidecar().id}
               >
-                <header>
-                  <h2>{sidecar().label}</h2>
-                  <Show when={sidecar().id !== LOCAL_SIDECAR}>
-                    <button
-                      type="button"
-                      onClick={() => void remove(sidecar().id)}
-                    >
-                      Remove server
-                    </button>
-                  </Show>
-                </header>
+                <ServerIdentity
+                  variant="settings"
+                  label={sidecar().label}
+                  actions={
+                    <Show when={sidecar().id !== LOCAL_SIDECAR}>
+                      <button
+                        {...tooltip(
+                          `Server ${sidecar().label} - remove this connection from OTK.`,
+                        )}
+                        type="button"
+                        onClick={() => void remove(sidecar().id)}
+                      >
+                        Remove server
+                      </button>
+                    </Show>
+                  }
+                />
                 <p>{sidecar().baseUrl || "Serving server · relative /api/"}</p>
                 <ConnectionBadge sidecar={sidecar()} label={false} />
+                <Show when={unavailableHarnesses(sidecar())}>
+                  {(notice) => <p>{notice()}</p>}
+                </Show>
                 <Show when={sidecar().status === "login required"}>
                   <div class="otk-sidecar-auth">
                     <Login
@@ -138,6 +159,8 @@ export default function Settings(props: {
           <Form
             title="Add server"
             submitLabel="Add server"
+            tooltip="Server connection - check and add the entered server."
+            cancelTooltip="Server check - cancel the connection attempt."
             pendingLabel="Checking server..."
             pending={props.discovery?.pending}
             editableWhilePending
@@ -164,9 +187,8 @@ export default function Settings(props: {
               />
             </label>
             <label>
-              Label<FormInput
+              Name (optional)<FormInput
                 name="label"
-                placeholder="Optional name"
                 value={props.addition?.label}
                 onInput={(event) =>
                   props.onEditAdd?.({ label: event.currentTarget.value })}
@@ -188,13 +210,7 @@ export default function Settings(props: {
                           when={step().result?.kind === "error"}
                           fallback={<p>{step().result?.text}</p>}
                         >
-                          <FeedbackStatus
-                            feedback={step().result?.feedback ??
-                              errorFeedback(step().result?.text, {
-                                actionLabel: step().label,
-                                target: { label: props.discovery?.target },
-                              })}
-                          />
+                          <p>Unsuccessful</p>
                         </Show>
                       </Show>
                     </li>

@@ -9,7 +9,11 @@ export function composerInTranscriptErrors(
     "ComposerNotice",
     "ComposerNoticeRow",
     "ComposerTakeovers",
+    "OperationFeedback",
+    "SavedBranchNotice",
     "RevertSendChoice",
+    "StoppedExecutionNotice",
+    "WaitingExecutionNotice",
   ]);
   const sources = [...files].filter(([path]) => path.endsWith(".tsx")).map((
     [path, text],

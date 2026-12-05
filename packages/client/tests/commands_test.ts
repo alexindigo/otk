@@ -1,6 +1,73 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertRejects, assertThrows } from "@std/assert";
+import {
+  assertEquals,
+  assertRejects,
+  assertStrictEquals,
+  assertThrows,
+} from "@std/assert";
 import { CommandHub } from "@otk/client";
+
+Deno.test("private commands remain dispatchable but do not appear in public discovery", async () => {
+  const hub = new CommandHub();
+  let calls = 0;
+  const close = {
+    id: "--otk-close",
+    title: "Close control",
+    category: "Controls",
+    userFacing: false,
+    run: () => calls++,
+  };
+  hub.register(close);
+  hub.register({ id: "open", title: "Open", category: "Controls", run() {} });
+  assertEquals(hub.availableCommands().map(({ id }) => id), ["open"]);
+  assertEquals(hub.enabled(close.id), true);
+  await hub.run(close.id);
+  assertEquals(calls, 1);
+});
+
+Deno.test("command discovery does not construct errors for unavailable inputs", () => {
+  const hub = new CommandHub();
+  hub.register({
+    id: "copy.record",
+    title: "Copy record",
+    category: "Record",
+    arguments: { type: "object" },
+    run() {},
+  });
+  hub.register({
+    id: "copy.record.binding",
+    title: "Copy record binding",
+    category: "Record",
+    action: "copy.record",
+    run() {},
+  });
+  const NativeError = globalThis.Error;
+  let errors = 0;
+  const projected = (() => {
+    try {
+      globalThis.Error = new Proxy(NativeError, {
+        construct(target, args, constructor) {
+          errors++;
+          return Reflect.construct(target, args, constructor);
+        },
+      });
+      return { rows: hub.availableCommands(), listed: hub.list() };
+    } finally {
+      globalThis.Error = NativeError;
+    }
+  })();
+  assertEquals(projected.rows, []);
+  assertEquals(projected.listed.map(({ availability }) => availability), [
+    { available: false, reason: "Invalid arguments: expected object" },
+    { available: false, reason: "Invalid arguments: expected object" },
+  ]);
+  assertEquals(
+    errors,
+    0,
+    "Inspecting availability must not build error stacks",
+  );
+});
+
 Deno.test("commands: invocation context, args, enabled state, metadata and owned unregister", async () => {
   let session = "one", calls = 0;
   const hub = new CommandHub(() => ({ session }), () => ["Mod+k"]);
@@ -86,6 +153,8 @@ Deno.test("command metadata is immutable data independent of discovery and canno
   });
   aliases.push("caller-change");
   const metadata = hub.metadata("external.private")!;
+  hub.contextChanged();
+  assertStrictEquals(hub.metadata("external.private"), metadata);
   assertEquals(metadata.title, "Private action");
   assertEquals(metadata.aliases, ["private"]);
   assertEquals(Object.isFrozen(metadata), true);
@@ -116,4 +185,38 @@ Deno.test("command metadata is immutable data independent of discovery and canno
   assertEquals("run" in listed, false);
   assertEquals("enabled" in listed, false);
   assertEquals(Object.isFrozen(listed), true);
+});
+Deno.test("command discovery preserves descriptors across transcript updates and refreshes bound schemas on registration", () => {
+  const hub = new CommandHub();
+  let available = false;
+  hub.register({
+    id: "builtin.action",
+    title: "Bound action",
+    category: "Bindings",
+    action: "session.action",
+    run() {},
+  });
+  const input = {
+    id: "session.action",
+    title: "Session action",
+    category: "Transcript",
+    enabled: () => available,
+    run() {},
+  };
+  const release = hub.register({ ...input, kind: "submission" });
+  const discovery = hub.discover();
+  const before = hub.list();
+  assertEquals(before.map((row) => row.enabled), [false, false]);
+  available = true;
+  hub.contextChanged();
+  assertStrictEquals(hub.discover(), discovery);
+  const after = hub.list();
+  assertEquals(after.map((row) => row.enabled), [true, true]);
+  after.forEach((row, index) => assertStrictEquals(row.cmd, before[index].cmd));
+  release();
+  assertEquals(hub.discover().map((cmd) => cmd.id), ["builtin.action"]);
+  assertEquals(hub.metadata("builtin.action")?.kind, "action");
+  hub.register({ ...input, arguments: { type: "string" } });
+  assertEquals(hub.metadata("builtin.action")?.arguments?.type, "string");
+  assertEquals(hub.list().map((row) => row.enabled), [false, false]);
 });

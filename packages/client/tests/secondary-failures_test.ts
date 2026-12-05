@@ -26,16 +26,21 @@ Deno.test("successful session actions and submissions retain their result when v
       sessionID: "s",
       delivery: {
         send: async (action) => {
-          await action(() => {});
+          await action(
+            Object.assign(() => {}, {
+              track: (
+                operation: import("../requests.ts").Operation<
+                  import("@otk/protocol").SubmissionReceipt | null
+                >,
+              ) => operation.result,
+            }),
+          );
           return { kind: "committed", messageID: "submitted" };
         },
       },
       directory: () => Promise.resolve("/p"),
       inbox,
       report: console.error,
-      tabs: () => ({
-        ensureTask: () => Promise.withResolvers<never>().promise,
-      }),
     });
     assertEquals(
       await submit(() => {

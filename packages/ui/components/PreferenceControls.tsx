@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { errorFeedback, type FailureValue, failureValue } from "@otk/client";
+import { tooltip } from "./tooltip.ts";
 import "./PreferenceControls.css" with { type: "text" };
-import { createSignal, type Element, For, onCleanup, Show } from "solid-js";
+import { type Element, For, onCleanup, Show } from "solid-js";
+import type { ActionControl, ActionOutcome } from "@otk/client";
 import {
   type PreferenceKey,
   type PreferenceRegistry,
@@ -9,25 +10,155 @@ import {
   preferences,
   preferenceToggleValue,
 } from "@otk/protocol";
-import { ownedAction } from "../keyboard/context.tsx";
-import FieldFeedback from "./FieldFeedback.tsx";
+import { ownedAction, useOperationReporter } from "../keyboard/context.tsx";
 import Select from "./Select.tsx";
 import { selection } from "./selection.ts";
 import SelectionContent from "./SelectionContent.tsx";
 import Checkbox from "./Checkbox.tsx";
+import ActionButton from "./ActionButton.tsx";
+import { nativeAttributes } from "./native-attributes.ts";
 
 export interface PreferenceControlsProps {
   prefs: Preferences;
   ready: boolean;
   registry?: PreferenceRegistry;
+  status?(key: PreferenceKey): string | undefined;
   onSet(key: PreferenceKey, value: Preferences[PreferenceKey]): Promise<void>;
+}
+
+/** A segment owns its selection face; activation may be local or a command. */
+export function ExclusiveSegment(props: {
+  selected: boolean;
+  vertical?: boolean;
+  class?: string;
+  label?: string;
+  tooltip?: string;
+  themeChoice?: string;
+  action?: ActionControl;
+  onActionFeedback?(outcome: Exclude<ActionOutcome, { kind: "shown" }>): void;
+  onChoose?(): void;
+  children: Element;
+}): Element {
+  const state = () =>
+    selection({
+      selected: props.selected,
+      kind: "pressed",
+      class: props.class,
+    });
+  const native = nativeAttributes(state);
+  return (
+    <Show
+      when={props.action}
+      fallback={
+        <button
+          data-theme-choice={props.themeChoice}
+          type="button"
+          aria-label={props.label}
+          data-otk-selection={props.vertical ? "vertical" : "horizontal"}
+          ref={native.ref}
+          {...native.attributes}
+          {...tooltip(props.tooltip)}
+          onClick={props.onChoose}
+        >
+          <SelectionContent>{props.children}</SelectionContent>
+        </button>
+      }
+    >
+      {(action) => (
+        <ActionButton
+          action={action()}
+          label={props.label}
+          tooltip={props.tooltip}
+          attributes={{
+            "data-theme-choice": props.themeChoice,
+            "data-otk-selection": props.vertical ? "vertical" : "horizontal",
+          }}
+          selection={state()}
+          onFeedback={props.onActionFeedback}
+        >
+          <SelectionContent>{props.children}</SelectionContent>
+        </ActionButton>
+      )}
+    </Show>
+  );
+}
+
+/** Shared segmented preference presentation; callers supply selection and intent. */
+export function PreferenceSegments<T extends string>(props: {
+  label: string;
+  description?: string;
+  value: unknown;
+  options: readonly { value: T; label: string }[];
+  onValue(value: T): void;
+}): Element {
+  return (
+    <>
+      <span class="otk-control-label" title={props.label}>{props.label}</span>
+      <div
+        class="otk-preference-segments"
+        role="group"
+        aria-label={props.label}
+      >
+        <For each={props.options}>
+          {(option) => (
+            <ExclusiveSegment
+              selected={props.value === option.value}
+              tooltip={`${props.label} - apply ${option.label} now.${
+                props.description ? ` ${props.description}` : ""
+              }`}
+              onChoose={() => props.onValue(option.value)}
+            >
+              {option.label}
+            </ExclusiveSegment>
+          )}
+        </For>
+      </div>
+    </>
+  );
+}
+
+/** A Settings toggle reflects its published value, not the browser's intent. */
+export function SettingsToggle(props: {
+  label: string;
+  name?: string;
+  tooltip: string;
+  checked: boolean;
+  disabled?: boolean;
+  role?: "switch";
+  onChange(value: boolean, restore: () => void): void;
+}): Element {
+  return (
+    <label class="otk-preference-toggle">
+      <Checkbox
+        name={props.name}
+        role={props.role}
+        tooltip={props.tooltip}
+        checked={props.checked}
+        disabled={props.disabled}
+        onChange={(event) => {
+          const field = event.currentTarget;
+          const value = field.checked;
+          const restore = () => field.checked = props.checked;
+          restore();
+          props.onChange(value, restore);
+        }}
+      />
+      <span class="otk-control-label">
+        {props.label}
+      </span>
+    </label>
+  );
 }
 
 /** The browser owns native intent, never an optimistic preference snapshot. */
 export default function PreferenceControls(
-  props: PreferenceControlsProps & { group?: string },
+  props: PreferenceControlsProps & {
+    group?: string;
+    firstRow?: Element;
+    children?: Element;
+  },
 ): Element {
-  const [error, setError] = createSignal<FailureValue>("");
+  const report = useOperationReporter();
   let alive = true;
   onCleanup(() => {
     alive = false;
@@ -48,16 +179,12 @@ export default function PreferenceControls(
   const change = (
     key: PreferenceKey,
     value: Preferences[PreferenceKey],
-    restore: () => void,
+    restore?: () => void,
   ) => {
-    restore();
-    setError("");
     void set({ key, value }).catch((failure: unknown) => {
-      if (alive) {
-        setError(failureValue(failure, { actionLabel: "Saving preferences" }));
-      }
+      report(failure, { actionLabel: "Saving preferences" });
     }).finally(() => {
-      if (alive) restore();
+      if (alive) restore?.();
     });
   };
   const rows = () => {
@@ -67,6 +194,9 @@ export default function PreferenceControls(
   return (
     <div class="otk-preference-controls">
       <fieldset>
+        <Show when={props.firstRow}>
+          {(row) => <div class="otk-preference-control">{row()}</div>}
+        </Show>
         <For each={rows()} keyed={(row) => row.key}>
           {(row) => {
             const control = () =>
@@ -81,84 +211,64 @@ export default function PreferenceControls(
                   when={control().kind === "toggle"}
                   fallback={
                     <>
-                      <span class="otk-control-label" title={row().label}>
-                        {row().label}
-                      </span>
                       <Show
                         when={control().kind === "segmented"}
                         fallback={
-                          <Select
-                            containerClass="otk-preference-select"
-                            label={row().label}
-                            name={row().key}
-                            aria-label={row().label}
-                            value={String(props.prefs[row().key])}
-                            options={options()}
-                            onValue={(value) =>
-                              change(row().key, value, () => {})}
-                          />
+                          <>
+                            <span class="otk-control-label" title={row().label}>
+                              {row().label}
+                            </span>
+                            <Select
+                              containerClass="otk-preference-select"
+                              label={row().label}
+                              tooltip={[
+                                `${row().label} - open the choices.`,
+                                row().description,
+                              ].filter(Boolean).join(" ")}
+                              name={row().key}
+                              aria-label={row().label}
+                              value={String(props.prefs[row().key])}
+                              options={options()}
+                              onValue={(value) => change(row().key, value)}
+                            />
+                          </>
                         }
                       >
-                        <div
-                          class="otk-preference-segments"
-                          role="group"
-                          aria-label={row().label}
-                        >
-                          <For each={options()}>
-                            {(option) => (
-                              <button
-                                type="button"
-                                data-otk-selection="horizontal"
-                                {...selection({
-                                  selected:
-                                    props.prefs[row().key] === option.value,
-                                  kind: "pressed",
-                                })}
-                                onClick={() =>
-                                  change(row().key, option.value, () => {})}
-                              >
-                                <SelectionContent>
-                                  {option.label}
-                                </SelectionContent>
-                              </button>
-                            )}
-                          </For>
-                        </div>
+                        <PreferenceSegments
+                          label={row().label}
+                          description={row().description}
+                          value={props.prefs[row().key]}
+                          options={options()}
+                          onValue={(value) => change(row().key, value)}
+                        />
                       </Show>
                     </>
                   }
                 >
-                  <label class="otk-preference-toggle">
-                    <Checkbox
-                      name={row().key}
-                      checked={props.prefs[row().key] ===
-                        preferenceToggleValue(control(), true)}
-                      onChange={(event) => {
-                        const field = event.currentTarget,
-                          value = preferenceToggleValue(
-                            control(),
-                            field.checked,
-                          );
-                        change(row().key, value, () => {
-                          field.checked = props.prefs[row().key] ===
-                            preferenceToggleValue(control(), true);
-                        });
-                      }}
-                    />
-                    <span class="otk-control-label" title={row().label}>
-                      {row().label}
-                    </span>
-                  </label>
+                  <SettingsToggle
+                    name={row().key}
+                    label={row().label}
+                    tooltip={[
+                      row().description ??
+                        `${row().label} - turn this setting on or off.`,
+                      props.status?.(row().key),
+                    ].filter(Boolean).join(" ")}
+                    checked={props.prefs[row().key] ===
+                      preferenceToggleValue(control(), true)}
+                    onChange={(checked, restore) =>
+                      change(
+                        row().key,
+                        preferenceToggleValue(control(), checked),
+                        restore,
+                      )}
+                  />
                 </Show>
               </div>
             );
           }}
         </For>
+        {props.children}
       </fieldset>
-      <FieldFeedback
-        action
-        feedback={errorFeedback(error())}
-      />
     </div>
   );
 }

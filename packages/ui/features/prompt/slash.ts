@@ -6,20 +6,29 @@ import type {
 } from "../../registries/prompt.ts";
 import { createSignal } from "solid-js";
 import {
+  catalogReadFeedback,
   createHarnessCommands,
   type DraftSendCapture,
-  requireCommittedSend,
   type SendOutcome,
 } from "@otk/client";
 import {
   commandOptions,
   parseCommand,
+  trigger,
 } from "../../components/prompt/autocomplete.ts";
 import { editDraft } from "../../components/prompt/model.ts";
 import type { CommandOption, PromptPart, SkillOption } from "@otk/protocol";
 /** Shared native submission path for catalog commands and explicit skill selections. */
 export function submitPromptCommand(
-  ctx: PromptContext,
+  ctx: PromptContext<
+    | "submit"
+    | "ready"
+    | "nextSelection"
+    | "change"
+    | "attachments"
+    | "rpc"
+    | "sessionID"
+  >,
   command: CommandOption,
   args: {
     arguments?: string;
@@ -64,7 +73,26 @@ export function submitPromptCommand(
 export function registerSlashPrompt(prompt: PromptRegistry): void {
   prompt.register({
     id: "slash",
+    ports: [
+      "mount",
+      "commands",
+      "active",
+      "props",
+      "supports",
+      "own",
+      "directoryCatalog",
+      "fail",
+      "change",
+      "settleDraft",
+      "submit",
+      "ready",
+      "nextSelection",
+      "attachments",
+      "rpc",
+      "sessionID",
+    ],
     create: (ctx) => {
+      const catalog = ctx.directoryCatalog?.view("commands");
       const [revision, setRevision] = createSignal(0);
       ctx.mount(() =>
         ctx.commands.subscribe(() => setRevision((value) => value + 1))
@@ -75,35 +103,28 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
           ctx.supports("commands"),
         execute: (command, args, origin, capture) =>
           submitPromptCommand(ctx, command, args, origin, capture).then(
-            requireCommittedSend,
+            () => {},
           ),
       });
       ctx.own(owner.dispose);
       let mounted = false;
-      // CM3 adds disabled-row paint. The registry inventory itself is complete.
-      const options = () =>
-        ctx.commands.list().filter((row) => row.enabled).map(({ cmd }) => ({
-          name: ctx.commands.spelling(cmd.id),
-          description: cmd.description ?? cmd.title,
-          aliases: [...cmd.aliases ?? [], cmd.id],
-          source: cmd.source ?? "builtin" as const,
-        }));
-      const catalog = () => {
-        if (!mounted) return options();
-        if (!ctx.props.connected || !ctx.supports("commands")) {
-          return options();
-        }
-        const values = ctx.directoryCatalog?.state.catalog?.values;
-        if (!ctx.active()) return [];
-        owner.update(values?.commands?.value ?? []);
-        return options();
+      let registered: readonly CommandOption[] | undefined;
+      const empty: readonly CommandOption[] = [];
+      const refresh = () => {
+        if (
+          !mounted || !ctx.props.connected || !ctx.supports("commands") ||
+          !ctx.active()
+        ) return;
+        const commands = ctx.directoryCatalog?.state.catalog?.values.commands
+          ?.value ?? empty;
+        if (commands === registered) return;
+        registered = commands;
+        owner.update(commands);
       };
       ctx.mount(() => {
         mounted = true;
-        catalog();
-        const stop = ctx.directoryCatalog?.subscribe(() => {
-          catalog();
-        });
+        refresh();
+        const stop = ctx.directoryCatalog?.subscribe(refresh);
         return () => {
           mounted = false;
           stop?.();
@@ -116,22 +137,45 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
             !parseCommand(ctx.props.value.input)
           ) return;
           await ctx.directoryCatalog?.ready("commands");
-          catalog();
+          refresh();
         },
         source: {
+          feedback: () => {
+            const feedback = catalogReadFeedback(catalog, "commands", ctx.fail);
+            return feedback ? [feedback] : [];
+          },
           revision: () =>
             `${revision()}:${
               ctx.directoryCatalog?.state.catalog?.revision ?? ""
             }`,
           trigger(input, caret) {
-            const before = input.slice(0, caret);
-            return /^\/[^\s]*$/.test(before)
-              ? { start: 0, end: caret, query: before.slice(1) }
-              : undefined;
+            const token = trigger(input, caret);
+            return token?.kind === "slash" ? token : undefined;
           },
-          options: (token) => {
-            void ctx.directoryCatalog?.ready("commands").catch(ctx.fail);
-            return Promise.resolve(commandOptions(options(), token.query));
+          options(token, signal) {
+            if (signal?.aborted || !ctx.active()) return Promise.resolve([]);
+            void catalog?.settle().catch(ctx.fail);
+            refresh();
+            // A registered spelling owns its token even when it cannot run.
+            // No completion leaves refusal and draft custody to typed submit.
+            let exact: string | undefined;
+            try {
+              exact = ctx.commands.resolveSlash(token.query);
+            } catch {
+              return Promise.resolve([]); // Typed submit reports ambiguity through the hub.
+            }
+            const available = ctx.commands.availableCommands().filter((cmd) =>
+              exact === undefined || cmd.id === exact
+            ).map((cmd) => ({
+              name: ctx.commands.spelling(cmd.id),
+              description: cmd.description ?? cmd.title,
+              aliases: [...cmd.aliases ?? [], cmd.id],
+              source: cmd.source ?? "builtin" as const,
+            }));
+            return Promise.resolve(commandOptions(
+              available,
+              exact === undefined ? token.query : "",
+            ));
           },
           select(token, option) {
             const command = option.command;
@@ -155,47 +199,55 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
             }
           },
         },
-        async beforeSubmit(draft) {
+        localCommand(draft) {
           const parsed = draft.mode === "normal"
             ? parseCommand(draft.input)
             : undefined;
-          if (!parsed) return false;
-          await ctx.directoryCatalog?.ready("commands");
-          catalog();
-          let invocation;
+          if (!parsed) return;
+          let id;
           try {
-            invocation = ctx.commands.parse(parsed.command, parsed.arguments);
+            id = ctx.commands.resolveSlash(parsed.command);
           } catch (error) {
-            ctx.fail(error);
-            return true;
+            return () => {
+              ctx.fail(error);
+              return Promise.resolve();
+            };
           }
-          if (!invocation) return false;
-          if (ctx.commands.metadata(invocation.id)?.kind === "submission") {
-            return false;
-          }
-          const prepared = ctx.change((current) =>
-            current === draft
-              ? editDraft(
-                current,
-                current.input.slice(parsed.command.length + 1).replace(
-                  /^\s/,
-                  "",
-                ),
-              )
-              : current
-          );
-          try {
-            await ctx.commands.run(invocation.id, invocation.args, {
-              ...ctx.commands.context(),
-              command: "prompt.submit",
-            });
-          } catch (error) {
-            if (ctx.active()) {
-              ctx.change((current) => current === prepared ? draft : current);
+          if (!id || ctx.commands.metadata(id)?.kind === "submission") return;
+          return async () => {
+            let invocation;
+            try {
+              invocation = ctx.commands.parse(parsed.command, parsed.arguments);
+            } catch (error) {
+              ctx.fail(error);
+              return;
             }
-            ctx.fail(error);
-          }
-          return true;
+            if (!invocation) return;
+            const prepared = ctx.change((current) =>
+              current === draft
+                ? editDraft(
+                  current,
+                  current.input.slice(parsed.command.length + 1).replace(
+                    /^\s/,
+                    "",
+                  ),
+                )
+                : current
+            );
+            try {
+              await ctx.commands.run(invocation.id, invocation.args, {
+                ...ctx.commands.context(),
+                command: "prompt.submit",
+              });
+            } catch (error) {
+              if (ctx.active()) {
+                ctx.settleDraft((current) =>
+                  current === prepared ? draft : current
+                );
+              }
+              ctx.fail(error);
+            }
+          };
         },
         async submit(draft, parts, selection, draftSend) {
           const parsed = draft.mode === "normal"

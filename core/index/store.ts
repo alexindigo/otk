@@ -4,13 +4,137 @@ import type {
   IndexEntry,
   IndexMetadata,
   IndexOp,
+  SessionMetadata,
 } from "@otk/protocol";
 import type { ServerFrame } from "@otk/protocol";
-import { SessionIndex } from "@otk/harness";
+import { SessionIndex, type SessionIndexView } from "@otk/harness";
 import { SessionHierarchy } from "./session-hierarchy.ts";
 import type { SectionObserver } from "../diagnostics.ts";
+import type { OwnershipMap, SessionAdmission } from "./ownership.ts";
+type ProjectMetadataListener = (
+  project: import("@otk/harness").ProjectMetadata,
+  source: "event" | "reply",
+  instance: string,
+) => boolean;
 export class IndexStore extends SessionIndex {
-  readonly hierarchy = new SessionHierarchy();
+  requestID?: (
+    session: string,
+    kind: "permission" | "question",
+    native: string,
+  ) => string;
+  #owners?: OwnershipMap;
+  #defaultInstance = "";
+  get defaultInstance(): string {
+    return this.#defaultInstance;
+  }
+  bindProjectOwners(owners: OwnershipMap, defaultInstance: string): void {
+    this.#owners = owners;
+    this.#defaultInstance = defaultInstance;
+  }
+  projectInstance(id: string): string {
+    return this.sessionInstance(id) ?? this.#defaultInstance;
+  }
+  sessionInstance(id: string): string | undefined {
+    return this.#owners?.get(id);
+  }
+
+  refreshPlacement(id: string): void {
+    const row = this.getMetadata(id);
+    const owner = this.#owners?.placement(id);
+    if (row && owner) {
+      this.upsertMetadata({
+        ...row,
+        ownerKind: owner.kind,
+        ownerSource: owner.source,
+      });
+    }
+  }
+  readonly hierarchy = new SessionHierarchy((id) => this.projectInstance(id));
+
+  /** A port, not another index. All writes reuse the aggregate publication hooks. */
+  scoped(admission: SessionAdmission): SessionIndexView {
+    const { active, owns, claim, allows, instanceID } = admission;
+    const admit = ({ id, parentID }: SessionMetadata) => claim(id, parentID);
+    const tag = (entry: SessionMetadata): SessionMetadata => {
+      const value = admission.placement?.(entry.id) ??
+        (entry.parentID ? admission.placement?.(entry.parentID) : undefined);
+      return {
+        ...entry,
+        owner: instanceID,
+        ...(value ? { ownerKind: value.kind, ownerSource: value.source } : {}),
+      };
+    };
+    const upsert = (entry: SessionMetadata) => {
+      if (admit(entry)) this.upsertMetadata(tag(entry));
+    };
+    const catalog = (
+      entries: readonly SessionMetadata[],
+      merge?: Parameters<SessionIndexView["upsertCatalog"]>[1],
+    ) =>
+      this.publishCatalog(
+        entries.map(tag),
+        merge && ((entry, previous) => tag(merge(entry, previous))),
+        admit,
+      );
+    const snapshotEntries = () =>
+      active()
+        ? Object.freeze(this.snapshotEntries().filter(({ id }) => owns(id)))
+        : [];
+    return {
+      get: (id) => owns(id) ? this.get(id) : undefined,
+      getMetadata: (id) => owns(id) ? this.getMetadata(id) : undefined,
+      helper: (id) => owns(id) ? this.helper(id) : undefined,
+      snapshotEntry: (id) => owns(id) ? this.snapshotEntry(id) : undefined,
+      snapshotEntries,
+      *values() {
+        for (const entry of snapshotEntries()) {
+          if (!active()) return;
+          yield structuredClone(entry);
+        }
+      },
+      ancestors: (id) => owns(id) ? this.ancestors(id).filter(owns) : [],
+      descendants: (id) =>
+        owns(id) ? new Set([...this.descendants(id)].filter(owns)) : new Set(),
+      observeDigest: (listener) =>
+        this.observeDigest((id) => {
+          if (owns(id)) listener(id);
+        }),
+      observeTopology: (listener) =>
+        this.observeTopology((id, parentID) => {
+          if (owns(id)) {
+            listener(id, parentID && owns(parentID) ? parentID : undefined);
+          }
+        }),
+      applyDigest: (delta) =>
+        allows(delta.id) && owns(delta.id) && this.applyDigest(delta),
+      upsert,
+      upsertMetadata: upsert,
+      upsertCatalog: catalog,
+      resetMetadata: catalog,
+      remove: (id) => {
+        if (claim(id)) this.remove(id);
+      },
+      reset: (entries) => {
+        if (!active()) return;
+        const accepted = entries.filter(admit).map(tag);
+        // A partial/conflicting inventory is not evidence to evict anything.
+        if (accepted.length !== entries.length) {
+          this.resetMetadata(accepted);
+          return;
+        }
+        const current = this.snapshotEntries();
+        if (current.every(({ id }) => owns(id))) {
+          this.reset(accepted);
+          return;
+        }
+        const retained = new Set(accepted.map(({ id }) => id));
+        for (const { id } of current) {
+          if (owns(id) && !retained.has(id)) this.remove(id);
+        }
+        this.resetMetadata(accepted);
+      },
+    };
+  }
   #catalogs = new Map<string, readonly IndexMetadata[]>();
   /** Project-local structural inputs; never copy digests or retained turns. */
   catalog(directory: string): readonly IndexMetadata[] {
@@ -27,39 +151,91 @@ export class IndexStore extends SessionIndex {
   flush(): void {
     this.#flush();
   }
-  #authority = new Set<(value: "current" | "stale" | "unknown") => void>();
+  #authority = new Set<
+    (value: "current" | "stale" | "unknown", instance: string) => void
+  >();
   observeAuthority(
-    listener: (value: "current" | "stale" | "unknown") => void,
+    listener: (
+      value: "current" | "stale" | "unknown",
+      instance: string,
+    ) => void,
   ): () => void {
     this.#authority.add(listener);
     return () => {
       this.#authority.delete(listener);
     };
   }
-  projectAuthority(value: "current" | "stale" | "unknown"): void {
-    for (const listener of this.#authority) listener(value);
+  projectAuthority(
+    value: "current" | "stale" | "unknown",
+    instance = this.defaultInstance,
+  ): void {
+    for (const listener of this.#authority) listener(value, instance);
   }
   #seeds = new Set<
-    (values: readonly import("@otk/harness").ProjectSeed[]) => void
+    (
+      values: readonly import("@otk/harness").ProjectSeed[],
+      instance: string,
+    ) => void
   >();
   observeSeeds(
-    listener: (values: readonly import("@otk/harness").ProjectSeed[]) => void,
+    listener: (
+      values: readonly import("@otk/harness").ProjectSeed[],
+      instance: string,
+    ) => void,
   ): () => void {
     this.#seeds.add(listener);
     return () => {
       this.#seeds.delete(listener);
     };
   }
-  projectSeeds(values: readonly import("@otk/harness").ProjectSeed[]): void {
-    for (const listener of this.#seeds) listener(values);
+  projectSeeds(
+    values: readonly import("@otk/harness").ProjectSeed[],
+    instance = this.defaultInstance,
+  ): void {
+    for (const listener of this.#seeds) listener(values, instance);
+  }
+  #projectMetadata?: ProjectMetadataListener;
+  observeProjectMetadata(
+    listener: ProjectMetadataListener,
+  ): () => void {
+    this.#projectMetadata = listener;
+    return () => {
+      this.#projectMetadata = undefined;
+    };
+  }
+  projectMetadata(
+    project: import("@otk/harness").ProjectMetadata,
+    source: "event" | "reply",
+    instance = this.defaultInstance,
+  ): boolean {
+    return this.#projectMetadata?.(project, source, instance) ?? false;
   }
   constructor(readonly diagnostics?: SectionObserver) {
     super();
+  }
+  #catalogAdmission = new Set<(entries: readonly IndexEntry[]) => void>();
+  /** Durable admission runs before publishing catalog row observations. */
+  observeCatalogAdmission(
+    listener: (entries: readonly IndexEntry[]) => void,
+  ): () => void {
+    this.#catalogAdmission.add(listener);
+    return () => this.#catalogAdmission.delete(listener);
+  }
+  protected override admitCatalog(entries: readonly IndexEntry[]): void {
+    for (const listen of this.#catalogAdmission) listen(entries);
   }
   #observers = new Set<
     (entry: IndexEntry, previous?: IndexEntry, delta?: DigestIndexDelta) => void
   >();
   #removals = new Set<(id: string) => void>();
+  #directories = new Set<(directories: Iterable<string>) => void>();
+  /** Admission runs after identity observation and before socket publication. */
+  observeDirectories(
+    listener: (directories: Iterable<string>) => void,
+  ): () => void {
+    this.#directories.add(listener);
+    return () => this.#directories.delete(listener);
+  }
   /** Explicit evictions are observed at their owner before wire publication. */
   observeRemoval(listener: (id: string) => void): () => void {
     this.#removals.add(listener);
@@ -79,12 +255,28 @@ export class IndexStore extends SessionIndex {
     return () => this.#observers.delete(listener);
   }
   #listeners = new Set<(frame: ServerFrame) => void>();
+  #inventory = new Set<() => void>();
+  #inventoryChanged = false;
+  observeInventory(listener: () => void): () => void {
+    this.#inventory.add(listener);
+    return () => this.#inventory.delete(listener);
+  }
   #pending: IndexOp[] = [];
   #scheduled = false;
   rev = 0;
   listen(listener: (frame: ServerFrame) => void): () => void {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
+  }
+  taskFamilies(
+    roots: readonly string[],
+  ): import("@otk/protocol").TaskProjectionReceipt["index"] {
+    const ids = new Set(roots.flatMap((id) => [...this.descendants(id)]));
+    const families = [...ids].flatMap((id) => {
+      const hierarchy = this.hierarchy.node(id);
+      return hierarchy ? [{ id, hierarchy }] : [];
+    });
+    return { revision: this.hierarchy.revision, families };
   }
   snapshot(): Extract<ServerFrame, { t: "index.snapshot" }> {
     const start = performance.now();
@@ -103,6 +295,7 @@ export class IndexStore extends SessionIndex {
     previous: ReadonlyMap<string, IndexEntry>,
   ): void {
     const start = performance.now();
+    this.#inventoryChanged = true;
     this.#catalogs.clear();
     this.#pending = [];
     this.hierarchy.reset(entries);
@@ -115,6 +308,8 @@ export class IndexStore extends SessionIndex {
         listener(entry, previous);
       }
     }
+    const directories = new Set(entries.map((entry) => entry.directory));
+    for (const listen of this.#directories) listen(directories);
     this.rev++;
     // Observer writes are represented by this replacement snapshot too.
     this.#pending = [];
@@ -127,6 +322,15 @@ export class IndexStore extends SessionIndex {
     delta?: DigestIndexDelta,
   ): void {
     const start = performance.now();
+    if (
+      !previous || entry.owner !== previous.owner ||
+      entry.ownerKind !== previous.ownerKind ||
+      entry.parentID !== previous.parentID ||
+      entry.directory !== previous.directory ||
+      entry.deleted !== previous.deleted
+    ) {
+      this.#inventoryChanged = true;
+    }
     if (!delta) this.hierarchy.entry(entry);
     if (
       !delta ||
@@ -138,18 +342,26 @@ export class IndexStore extends SessionIndex {
     for (const listener of this.#observers) {
       listener(entry, previous, delta);
     }
+    if (entry.directory !== previous?.directory) {
+      for (const listen of this.#directories) listen([entry.directory]);
+    }
     this.#queue(
       delta ? { op: "digest", ...delta } : { op: "upsert", entry },
     );
     this.diagnostics?.("index:observers", performance.now() - start);
   }
   protected override removed(id: string): void {
+    this.#inventoryChanged = true;
     this.hierarchy.remove(id);
     this.#catalogs.clear();
     for (const listener of this.#removals) listener(id);
     this.#queue({ op: "remove", id });
   }
   #emit(frame: ServerFrame): void {
+    if (this.#inventoryChanged) {
+      this.#inventoryChanged = false;
+      for (const listener of this.#inventory) listener();
+    }
     for (const listener of this.#listeners) listener(frame);
   }
   #flush(): void {

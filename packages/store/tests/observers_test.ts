@@ -62,7 +62,10 @@ test("committed metadata writes survive observer failure and notify independent 
     assertEquals(tasks.reorder("/p", [task.id]).length, 1);
     assertEquals(delivered, beforeReorder, "unchanged order emits no delta");
     tasks.close(task.id);
-    assertEquals(tasks.list(), []);
+    assertEquals(
+      tasks.list().map((row) => [row.id, row.closed, row.sessions]),
+      [[task.id, true, ["c"]]],
+    );
     assertEquals(seen.mark("u", "s"), 8);
     assertEquals(finishes.record("s"), 9);
     assertEquals(templates.set(["/root/{project}"]), ["/root/{project}"]);
@@ -173,7 +176,7 @@ test("permission changes publish final keys once per committed write scope and n
       );
     });
     assertEquals(changes, [
-      { kind: "policy", session: "root", enabled: false },
+      { kind: "policy", scope: "session", id: "root", enabled: false },
       {
         kind: "activity",
         sessions: ["root"],
@@ -226,7 +229,7 @@ test("permission journal returns committed intent identity despite observer fail
       "confirmed",
     );
     assertEquals(changes, [
-      { kind: "policy", session: "s", enabled: true },
+      { kind: "policy", scope: "session", id: "s", enabled: true },
       {
         kind: "activity",
         sessions: ["s", "parent"],

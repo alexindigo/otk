@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -44,11 +45,29 @@ test("composer.notice-flow-keeps-transcript-tail-uncovered", {
   ).toBe(0);
   await prompt(page).fill("/probe retain this draft");
   await prompt(page).press("Enter");
-  const notice = page.locator(".otk-composer-notice");
-  await expect(notice).toBeVisible();
-  await expect(prompt(page)).toHaveValue("/probe retain this draft");
+  const notice = page.locator(".otk-toast");
+  await expect(notice).toHaveCount(1);
+  await expect(notice).toContainText(
+    "Unknown method: test.refused-notice-probe",
+  );
+  await expect(page.locator(".otk-composer-notice [role=alert]")).toHaveCount(
+    0,
+  );
+  await notice.getByRole("button", { name: "Dismiss notification" }).click();
+  await expect(notice).toHaveCount(0);
+  await expectPrompt(prompt(page), "/probe retain this draft");
   for (const width of [1440, 760]) {
     await page.setViewportSize({ width, height: 900 });
+    if (width === 760) {
+      // D74 / WL3: the right panel intentionally covers the conversation in
+      // sheet mode. Test notice placement in the exposed conversation.
+      await page.getByRole("button", {
+        name: "Back to conversation",
+        exact: true,
+      })
+        .click();
+      await expect(page.locator(".otk-main")).not.toHaveAttribute("inert");
+    }
     for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
       await state.product("prefs.set", { key: "theme", value: theme });
       await expect(page.locator("html")).toHaveAttribute(
@@ -60,10 +79,8 @@ test("composer.notice-flow-keeps-transcript-tail-uncovered", {
           const viewport = document.querySelector(".otk-transcript-viewport")!;
           const messages = document.querySelector(".otk-messages")!;
           const dock = document.querySelector(".otk-composer-dock")!;
-          const notice = document.querySelector(".otk-composer-notice")!;
           const v = viewport.getBoundingClientRect();
           const d = dock.getBoundingClientRect();
-          const n = notice.getBoundingClientRect();
           const covered: string[] = [];
           for (let x = 0; x < 12; x++) {
             for (let y = 0; y < 12; y++) {
@@ -78,7 +95,6 @@ test("composer.notice-flow-keeps-transcript-tail-uncovered", {
           }
           return {
             dockAfterTranscript: d.top >= v.bottom - .5,
-            noticeAfterTranscript: n.top >= v.bottom - .5,
             tailDistance: Math.abs(
               messages.scrollHeight - messages.clientHeight -
                 messages.scrollTop,
@@ -88,7 +104,6 @@ test("composer.notice-flow-keeps-transcript-tail-uncovered", {
         })
       ).toMatchObject({
         dockAfterTranscript: true,
-        noticeAfterTranscript: true,
         tailDistance: expect.any(Number),
         covered: [],
       });

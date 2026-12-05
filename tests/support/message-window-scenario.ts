@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { Message } from "@otk/protocol";
+import { type Message, MESSAGE_PAGE_SIZE } from "@otk/protocol";
 import { mapPart } from "@otk/harness-opencode-v1";
 import { fixture } from "./config.ts";
 import { inboxBrowserFixture } from "./inbox-browser.ts";
@@ -11,6 +11,56 @@ import type {
   Profile,
   TestLease,
 } from "./fixture-control.ts";
+
+/** Enough quiet pages to fill the automatic reserve without reaching the prompt. */
+function quietCompletionHistory(sessionID: string): Message[] {
+  const quietCount = 5 * MESSAGE_PAGE_SIZE;
+  return [
+    {
+      id: "older-prompt",
+      sessionID,
+      role: "user",
+      time: { created: 1 },
+      parts: [{
+        id: "older-text",
+        kind: "text",
+        synthetic: false,
+        blocks: [{
+          b: "paragraph",
+          inline: [{
+            i: "text",
+            text: "Earlier conversation behind the cursor",
+          }],
+        }],
+      }],
+    },
+    ...Array.from({ length: quietCount }, (_, index): Message => ({
+      id: `idle-${index}`,
+      sessionID,
+      role: "context",
+      time: { created: index + 2 },
+      parts: [{
+        id: `idle-part-${index}`,
+        kind: "external",
+        name: "opencode-v2/idle",
+        activity: {
+          kindLabel: "Execution",
+          title: "Execution succeeded",
+          layout: "row",
+          category: "record",
+          tone: "normal",
+          summary: { kind: "execution", noun: "run", plural: "runs" },
+          completion: { placement: "footer" },
+          state: {
+            key: "succeeded",
+            label: "succeeded",
+            facts: { terminal: true, active: false },
+          },
+        },
+      }],
+    })),
+  ];
+}
 
 /** Original external-backend scenes; only their browser driver changes. */
 export async function messageWindowScenario(profile: Profile) {
@@ -201,12 +251,26 @@ export async function messageWindowScenario(profile: Profile) {
   const f = await inboxBrowserFixture(root, [], {
     [sessionID]: messages,
     ...geometry,
+    ...(!anchor && !diff && !disclosure
+      ? {
+        "tstv1-quiet-completion": quietCompletionHistory(
+          "tstv1-quiet-completion",
+        ),
+      }
+      : {}),
   });
   f.add({
     ...f.entries[0],
     id: "tstv1-inline-tail",
     title: "Inline footprint",
   });
+  if (!anchor && !diff && !disclosure) {
+    f.add({
+      ...f.entries[0],
+      id: "tstv1-quiet-completion",
+      title: "Quiet completion history",
+    });
+  }
   const client = new WsClient(f.url);
   await client.connect(f.entries[0].directory);
   await client.rpc("prefs.set", { key: "theme", value: "otk-dark" });

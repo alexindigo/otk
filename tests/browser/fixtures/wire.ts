@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../support/prompt.ts";
 import { expect, type Page, type WebSocketRoute } from "@playwright/test";
 import type { TestState } from "./test-state.ts";
 import { observeTranscript } from "./transcript-publication.ts";
+import type { ShellLayout } from "@otk/protocol";
 
 export interface Frame {
   t: string;
@@ -75,16 +77,24 @@ export async function wire(
     },
   };
 }
-export async function openSession(state: TestState, page: Page, id: string) {
+export async function openSession(
+  state: TestState,
+  page: Page,
+  id: string,
+  layout?: Pick<ShellLayout, "leftCollapsed" | "rightCollapsed">,
+) {
   await observeTranscript(page.context());
   await state.product("layout.patch", {
     leftCollapsed: false,
     rightCollapsed: false,
     rightView: "sessions",
+    ...layout,
   });
   if (!page.url().startsWith(state.url)) {
     await page.goto(`${state.url}/#/local/${id}`);
   } else {
+    const sessions = page.getByRole("tab", { name: "Sessions", exact: true });
+    await expect(sessions).toHaveAttribute("aria-selected", "true");
     if (!await page.locator(`[data-session="${id}"]`).count()) {
       const session = await state.product("session.get", { sessionID: id });
       await page.locator(
@@ -97,7 +107,7 @@ export async function openSession(state: TestState, page: Page, id: string) {
     await page.locator(`[data-session="${id}"]`).click();
   }
   await expect(page).toHaveURL(new RegExp(`${id}$`));
-  await expect(page.locator("textarea[name=prompt]")).toBeAttached();
+  await expect(promptBox(page)).toBeAttached();
   await expect(page.getByRole("region", { name: "Transcript", exact: true }))
     .toHaveAttribute("aria-busy", "false");
 }

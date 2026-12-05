@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "reason": "Add the Images icon to the right-panel toolbar and collapsed rail",
+  "changes": [
+    { "scene": "sidebar", "width": 1280, "region": "sessions-panel" },
+    { "scene": "sidebar", "width": 600, "region": "sessions-panel" },
+    { "scene": "composer-idle", "width": 1280, "region": "right-rail" },
+    { "scene": "composer-steer", "width": 1280, "region": "right-rail" },
+    { "scene": "model-picker", "width": 1280, "region": "right-rail" },
+    { "scene": "task-crumbs", "width": 1280, "region": "right-rail" },
+    { "scene": "toast-update", "width": 1280, "region": "right-rail" },
+    { "scene": "question-dock", "width": 1280, "region": "right-rail" },
+    { "scene": "settings-rows", "width": 1280, "region": "right-rail" },
+    { "scene": "composer-idle", "width": 600, "region": "right-rail" },
+    { "scene": "composer-steer", "width": 600, "region": "right-rail" },
+    { "scene": "model-picker", "width": 600, "region": "right-rail" },
+    { "scene": "task-crumbs", "width": 600, "region": "right-rail" },
+    { "scene": "toast-update", "width": 600, "region": "right-rail" },
+    { "scene": "question-dock", "width": 600, "region": "right-rail" },
+    { "scene": "settings-rows", "width": 600, "region": "right-rail" }
+  ]
+}

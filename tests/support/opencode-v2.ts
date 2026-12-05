@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { OpenCode, type OpenCodeClient } from "@opencode/client";
+import type { Endpoint, Info as Registration } from "@opencode/client/service";
 import { join } from "@std/path";
 import type { ChildProcess } from "node:child_process";
 import {
-  discoverV2,
   opencodeV2SessionID as ids,
   serviceHeaders,
 } from "@otk/harness-opencode-v2-server";
 import type { FakeLlm } from "./fake-llm.ts";
 import { acquire, resources, tempDir } from "./resources.ts";
 import { ownedProcess } from "./process.ts";
-import { waitFor } from "./opencode.ts";
 import { nativeBinary, nativeVersion } from "./native.ts";
 import { FreezeProxy } from "./freeze-proxy.ts";
 import type { NativeFixture } from "./native-fixture.ts";
 import { nativeListeningURL } from "./native-announcement.ts";
+import { announcedEndpoint } from "./bound-endpoint.ts";
+import { NativeStartup, NativeStartupFailure } from "./native-startup.ts";
 
 /** Stock managed V2 service, private HOME/XDG and test-owned discovery proxy. */
 export class OpencodeV2Test implements NativeFixture {
@@ -36,6 +37,7 @@ export class OpencodeV2Test implements NativeFixture {
   #env: Record<string, string> = {};
   #logPath = "";
   #hostname: "127.0.0.1" | "0.0.0.0" = "127.0.0.1";
+  #endpoint!: Endpoint;
   #stop: () => Promise<void> = () => Promise.resolve();
   static async start(provider: FakeLlm, options: {
     config?: Record<string, unknown>;
@@ -57,6 +59,9 @@ export class OpencodeV2Test implements NativeFixture {
         OPENCODE_DISABLE_CLAUDE_CODE_SKILLS: "1",
         OPENCODE_DISABLE_EXTERNAL_SKILLS: "1",
         OPENCODE_DISABLE_MODELS_FETCH: "1",
+        // Isolated fixtures seed configuration explicitly. OTK's file
+        // inventory has its own watcher; don't start native subscriptions.
+        OPENCODE_FILEWATCHER_DISABLE: "1",
         ...options.env,
       };
       for (
@@ -119,90 +124,128 @@ export class OpencodeV2Test implements NativeFixture {
   }
   async #start(): Promise<void> {
     const env = this.#env, logPath = this.#logPath;
-    const offset = this.log.length;
-    const owner = ownedProcess(nativeBinary, [
-      "serve",
-      "--service",
-      "--hostname",
-      this.#hostname,
-      "--port",
-      "0",
-    ], {
-      cwd: this.directory,
-      env,
-      detached: true,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    this.process = owner.child;
-    this.#stop = resources().defer("V2 native generation", async () => {
-      try {
-        this.proxy?.retarget();
-      } finally {
-        await owner.stop();
-      }
-    });
+    const startup = new NativeStartup(this.root, this.version, this.directory);
     const record = (bytes: Uint8Array) => {
       const text = new TextDecoder().decode(bytes);
       this.log += text;
       Deno.writeTextFileSync(logPath, text, { append: true });
     };
-    this.process.stdout!.on("data", record);
-    this.process.stderr!.on("data", record);
     try {
-      // Admit only this process's own announcement and exact managed identity.
-      const announced = await waitFor(
-        () => {
-          if (this.process.exitCode !== null) {
-            throw new Error(`V2 native exited: ${this.log}`);
+      await startup.phase("spawn", "owned V2 subprocess", () => {
+        const owner = ownedProcess(nativeBinary, [
+          "serve",
+          "--service",
+          "--hostname",
+          this.#hostname,
+          "--port",
+          "0",
+        ], {
+          cwd: this.directory,
+          env,
+          detached: true,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        this.process = owner.child;
+        startup.pid = owner.child.pid;
+        this.#stop = resources().defer("V2 native generation", async () => {
+          try {
+            this.proxy?.retarget();
+          } finally {
+            await owner.stop();
           }
-          return nativeListeningURL(
-            this.log.slice(offset),
-            this.kind,
-            this.#hostname,
-          );
-        },
-        Boolean,
-        120_000,
-      );
-      const service = await waitFor(
-        () => discoverV2(this.registration),
-        (s) =>
-          s.pid === this.process.pid && s.version === nativeVersion &&
-          s.endpoint.url === announced,
-        60_000,
-      );
-      const endpoint = service.endpoint;
-      this.api = OpenCode.make({
-        baseUrl: endpoint.url,
-        headers: serviceHeaders(endpoint),
+        });
+        this.process.stdout!.on("data", record);
+        this.process.stderr!.on("data", record);
+        if (!startup.pid) throw new NativeStartupFailure("no child PID");
       });
-      this.nativeApi = this.api;
+      const announced = await startup.phase(
+        "port",
+        "stdout announcement",
+        () =>
+          announcedEndpoint(
+            this.process,
+            "stdout",
+            (line) => nativeListeningURL(line, this.kind, this.#hostname),
+            120_000,
+          ),
+      );
       const signal = AbortSignal.timeout(30_000);
-      const stream = await fetch(endpoint.url + "/api/event", {
-        headers: serviceHeaders(endpoint),
-        signal,
-      });
-      if (!stream.ok || !stream.body) {
-        throw new Error("V2 fixture SSE not accepted");
-      }
-      const reader = stream.body.getReader();
-      try {
-        let text = "";
-        while (!text.includes('"server.connected"')) {
-          const bytes = await reader.read();
-          if (bytes.done) {
-            throw new Error("V2 fixture SSE ended before connected");
+      // Stock V2 publishes the managed record before it announces. The SDK's
+      // discover() probes again with its own budget, so use the record only to
+      // authenticate this single health read against our announced listener.
+      const { endpoint, registration } = await startup.phase(
+        "health",
+        "GET /api/info",
+        async (observe) => {
+          const text = await Deno.readTextFile(this.registration, { signal });
+          const registration: Registration = JSON.parse(text);
+          if (
+            registration?.url !== announced.origin ||
+            registration.pid !== startup.pid ||
+            (registration.version !== undefined &&
+              registration.version !== this.version) ||
+            (registration.password !== undefined &&
+              typeof registration.password !== "string")
+          ) throw new NativeStartupFailure("managed registration mismatch");
+          const endpoint = {
+            url: registration.url,
+            ...(registration.password === undefined ? {} : {
+              auth: {
+                type: "basic" as const,
+                username: "opencode",
+                password: registration.password,
+              },
+            }),
+          };
+          const response = await observe(endpoint.url + "/api/info", {
+            headers: serviceHeaders(endpoint),
+            signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+            redirect: "error",
+          });
+          if (response.status !== 200) {
+            await response.body?.cancel();
+            throw new NativeStartupFailure("managed API not healthy");
           }
-          text += new TextDecoder().decode(bytes.value);
+          const info = await response.json();
+          if (info?.pid !== startup.pid || info?.version !== this.version) {
+            throw new NativeStartupFailure("managed API identity mismatch");
+          }
+          if (await Deno.readTextFile(this.registration, { signal }) !== text) {
+            throw new NativeStartupFailure("managed registration changed");
+          }
+          return { endpoint, registration };
+        },
+        signal,
+      );
+      await this.#readyLocation(startup, endpoint, signal);
+      await startup.phase("event", "GET /api/event", async (observe) => {
+        const stream = await observe(endpoint.url + "/api/event", {
+          headers: serviceHeaders(endpoint),
+          signal,
+        });
+        if (!stream.ok || !stream.body) {
+          await stream.body?.cancel();
+          throw new NativeStartupFailure("SSE not accepted");
         }
-      } finally {
-        await reader.cancel();
-        reader.releaseLock();
-      }
-      const location = { directory: this.directory };
-      await this.api.agent.list({ location }, { signal });
-      await this.api.model.list({ location }, { signal });
-      const nativePort = Number(new URL(endpoint.url).port);
+        const reader = stream.body.getReader(), decoder = new TextDecoder();
+        try {
+          let text = "";
+          while (!text.includes('"server.connected"')) {
+            const bytes = await reader.read();
+            if (bytes.done) {
+              throw new NativeStartupFailure("SSE ended before connected");
+            }
+            text += decoder.decode(bytes.value, { stream: true });
+          }
+        } finally {
+          await reader.cancel();
+          reader.releaseLock();
+        }
+      }, signal);
+      await this.#readyCatalogs(startup, endpoint, signal);
+      this.#endpoint = endpoint;
+      this.nativeApi = this.#privateApi(endpoint);
+      const nativePort = Number(announced.port);
       this.nativePort = nativePort;
       this.proxy ??= new FreezeProxy();
       this.proxy.retarget(nativePort);
@@ -211,9 +254,6 @@ export class OpencodeV2Test implements NativeFixture {
       await Deno.mkdir(join(state, "opencode"), { recursive: true });
       this.serviceFile = join(state, "opencode/service.json");
       // The live managed record is never replaced: its owner monitors custody.
-      const registration = JSON.parse(
-        await Deno.readTextFile(this.registration),
-      );
       await Deno.writeTextFile(
         this.serviceFile,
         JSON.stringify({ ...registration, url: this.url }),
@@ -226,12 +266,68 @@ export class OpencodeV2Test implements NativeFixture {
       };
       this.api = OpenCode.make({
         baseUrl: this.url,
-        headers: serviceHeaders(service.endpoint),
+        headers: serviceHeaders(endpoint),
       });
     } catch (error) {
       await this.stop();
-      throw new Error(`${error}\n${this.log}`, { cause: error });
+      throw error;
     }
+  }
+  /** Secondary directories use the same private native admission as the root. */
+  async readyDirectory(directory: string): Promise<void> {
+    const startup = new NativeStartup(
+      this.root,
+      this.version,
+      directory,
+      this.process.pid,
+    );
+    const signal = AbortSignal.timeout(30_000), endpoint = this.#endpoint;
+    await this.#readyLocation(startup, endpoint, signal);
+    await this.#readyCatalogs(startup, endpoint, signal);
+  }
+  #privateApi(endpoint: Endpoint, observe?: typeof fetch) {
+    return OpenCode.make({
+      baseUrl: endpoint.url,
+      headers: serviceHeaders(endpoint),
+      fetch: observe,
+    });
+  }
+  #readyLocation(
+    startup: NativeStartup,
+    endpoint: Endpoint,
+    signal: AbortSignal,
+  ) {
+    return startup.phase("location", "GET /api/location", async (observe) => {
+      const location = { directory: startup.directory };
+      await this.#privateApi(endpoint, observe).location.get({ location }, {
+        signal,
+      });
+    }, signal);
+  }
+  async #readyCatalogs(
+    startup: NativeStartup,
+    endpoint: Endpoint,
+    signal: AbortSignal,
+  ) {
+    const location = { directory: startup.directory };
+    await startup.phase(
+      "agents",
+      "GET /api/agent",
+      (observe) =>
+        this.#privateApi(endpoint, observe).agent.list({ location }, {
+          signal,
+        }),
+      signal,
+    );
+    await startup.phase(
+      "models",
+      "GET /api/model",
+      (observe) =>
+        this.#privateApi(endpoint, observe).model.list({ location }, {
+          signal,
+        }),
+      signal,
+    );
   }
   async createSession(
     title = "V2 fixture session",

@@ -13,13 +13,21 @@ read channel, without acquiring bodies, usage, helpers or the ordinary session
 catalog. OTK acknowledgements, never native viewed state, decide which finishes
 are unseen.
 
-Current-folder choice warm-up is separate from idle backfill: one page-ready
-input currently releases models, agents, commands and skills at project
-acquisition. Those reads use revocable background admission, without an idle
-silence delay. Consumer demand promotes/joins the same kind; essential reads
-interpose and cancellation joins native cleanup. Other kinds require their
-consumer, and files start only on a file mention/completion. A passive watch
-does not acquire any kind or enumerate other folders. Proofs:
+One PK2 page-ready input releases current-folder models, agents, commands and
+skills at project acquisition. V1 models use the same worker and scheduler but
+borrow one I/O permit on a distinct native lane to the configured companion.
+After that local release, model warm-up does not wait for global page settlement
+or request silence and does not reserve an optional digest batch. Its scheduler
+turns stay at background priority until consumer demand (including picker and
+submit) promotes the same worker read and native acquisition. V2 model catalog
+HTTP also uses one isolated I/O permit, leaving the default lane available for
+transcript source proof and sibling reads. V2 source validation and scheduler
+priority are unchanged. Cancellation joins native cleanup. Other kinds require
+their consumer, and files start only on a file mention/completion. A passive
+watch does not acquire any kind or enumerate other folders. Proofs:
+`tests/unit/core/digest-model-warm_test.ts`,
+`packages/harness-opencode-v2-server/tests/catalogs_test.ts`,
+`packages/harness/tests/digest-scheduler_test.ts`,
 `tests/unit/catalog-demand_test.ts`,
 `packages/client/tests/server-resources_test.ts` and the `@load` catalog-demand
 case in `tests/browser/behavior/composer/model-picker.spec.ts` on both natives.
@@ -36,7 +44,7 @@ test metadata. Supporting unit proofs run in the full unit gate.
 | 4 | Newest-first metadata stops at the inclusive boundary, extends older, advances high then normal one batch per break, removes completed membership, then discovers other Active projects         | `tests/integration/demand-loading_test.ts`, "metadata demand stops newest-first"; `packages/harness-opencode-v1/tests/digest-checkpoint_test.ts`                                                   |
 | 5 | Atomic bodies paint before metadata; matching boundary alone completes; held sources retain rows, after 60 seconds report the actual wait, and never move existing content                      | `tests/integration/demand-loading_test.ts`, "replies complete only their requested boundary"; `tests/browser/behavior/sessions/progress.spec.ts`                                                   |
 | 6 | Combined metadata/newest page; next older memory hit reads zero native HTTP/SQL; TTL, FIFO, oversize/byte bounds and mutation/revert/reconnect authority fences                                 | `tests/integration/demand-loading_test.ts`, "idle prefetch"; `packages/harness-opencode-v1/tests/message-pages_test.ts` and `message-prefetch_test.ts`                                             |
-| 7 | Replacement/reconnect reject stale scopes, cached restart retains authority, lamps/phantoms remain visible outside acquired lists                                                               | `tests/integration/view-lease_test.ts`; `packages/client/tests/server-resources_test.ts`; `tests/browser/behavior/sessions/{axiom,projects,progress}.spec.ts`                                      |
+| 7 | Replacement/reconnect reject stale scopes, cached restart retains authority, lamps and Discovered remain visible outside acquired lists                                                         | `tests/integration/view-lease_test.ts`; `packages/client/tests/server-resources_test.ts`; `tests/browser/behavior/sessions/{axiom,projects,progress}.spec.ts`                                      |
 | 8 | Full-turn 102-call totals finish after idle without loading detail; copying still acquires all 203 reply segments exactly                                                                       | `tests/browser/behavior/messages/pages.spec.ts`, "native-102-step-ledger-offpage-copy"                                                                                                             |
 
 Run in `/home/tester/otk` inside `otk-tests-a` on `ark.home`, with disk-backed
@@ -62,6 +70,12 @@ across populations. Catalog endpoint counts and their aggregate share fixed
 ceilings. Unrelated-session RPCs, including batched scope identities, and
 discovered-directory native reads are zero. Index entries contain only the
 leased session; every project has one keyed summary.
+
+The unrelated population contains full historical transcripts with their exact
+native terminal receipts already acknowledged by the fixture. This keeps the
+required D82 working set fixed while varying unrelated history. The selected
+session still has a fresh terminal. D82's separate retention cases exercise
+unacknowledged completions and prove they acquire and release source.
 
 Acknowledgements follow causes, not timing. Opening acknowledges the finish
 known at that moment (0 if none yet); a finish learned after opening is a

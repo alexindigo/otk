@@ -1,14 +1,44 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import {
+  actionFeedback,
   attachmentFailure,
   createFailurePresenter,
   errorFeedback,
   FailurePresenter,
   failureValue,
+  feedbackError,
   notificationFailure,
+  operationFailure,
+  operationFailureNote,
   RequestFailure,
 } from "../mod.ts";
+
+Deno.test("an earlier-page exception survives feedback conversion without becoming toast copy", () => {
+  const cause = new Error("Invalid message coverage: secret=private-value");
+  const feedback = actionFeedback(cause)!;
+  const failure = notificationFailure(
+    operationFailureNote(
+      operationFailure(feedbackError(feedback), {
+        facts: { actionLabel: "Loading earlier messages" },
+      }),
+    )!,
+  )!;
+  assertEquals(failure.heading, "Loading earlier messages failed");
+  assertEquals(failure.value.diagnosticID, feedback.diagnosticID);
+  assert(!failure.reason.includes("OTK has no further details"));
+  assert(!JSON.stringify(failure).includes("private-value"));
+});
+
+Deno.test("a reveal failure keeps the supplied read cause in operation Details", () => {
+  const reason = "The requested message page is no longer available";
+  const cause = feedbackError({ kind: "error", text: reason });
+  const note = operationFailureNote(operationFailure(cause, {
+    facts: { actionLabel: "Revealing messages" },
+  }))!;
+  assertEquals(note.title, "Revealing messages failed");
+  assertEquals(notificationFailure(note)?.details, reason);
+});
 
 Deno.test("attachment errors carry file identity through the app's presentation owner", () => {
   const value = attachmentFailure(

@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { coreBackendFixture } from "./core-backend.ts";
+import {
+  coreBackendFixture,
+  publishFixturePermissions,
+} from "./core-backend.ts";
 import { typedFormScenario } from "./typed-form-scenario.ts";
 import { messagesScenario } from "./messages-scenario.ts";
 import { composerContractScenario } from "./composer-contract-scenario.ts";
 import { sessionsScenario } from "./sessions-scenario.ts";
 import { attentionScenario } from "./attention-scenario.ts";
+import { permissionGraceScenario } from "./permission-grace-scenario.ts";
 import { menusScenario } from "./menus-scenario.ts";
 import { sessionActionsScenario } from "./session-actions-scenario.ts";
 import { publicUiScenario } from "./public-ui-scenario.ts";
 import { visualScenario } from "./visual-scenario.ts";
+import { visualCanonScenario } from "./visual-canon-scenario.ts";
 import { themeScenario } from "./theme-scenario.ts";
 import { loadPriorityScenario } from "./load-priority-scenario.ts";
 import { loadPopulationScenario } from "./load-population-scenario.ts";
@@ -51,6 +56,13 @@ export async function contractScenario(profile: Profile) {
     return await scaleScenario(profile);
   }
   if (profile === "contract-visual-inbox") return await visualScenario();
+  if (profile === "contract-visual-canon") return await visualCanonScenario();
+  if (profile === "contract-visual-completion") {
+    return await visualCanonScenario("completion");
+  }
+  if (profile === "contract-visual-desktop") {
+    return await visualCanonScenario("desktop");
+  }
   if (profile === "contract-visual-styles") {
     return await publicUiScenario("styles");
   }
@@ -62,6 +74,9 @@ export async function contractScenario(profile: Profile) {
   }
   if (profile.startsWith("contract-menus-")) {
     return await menusScenario(profile);
+  }
+  if (profile === "contract-attention-permission-grace") {
+    return await permissionGraceScenario();
   }
   if (profile.startsWith("contract-attention-")) {
     return await attentionScenario(profile);
@@ -103,6 +118,7 @@ export async function contractScenario(profile: Profile) {
     }],
   };
   const capabilities: Capabilities = {};
+  const pendingPermissions = () => done ? [] : [permission];
   const reply = async () => {
     calls++;
     await held.promise;
@@ -114,6 +130,9 @@ export async function contractScenario(profile: Profile) {
       );
     }
     done = true;
+    if (capabilities.permissions) {
+      publishFixturePermissions(f.app, sessionID, pendingPermissions());
+    }
     f.app.connections.content(sessionID, {
       op: profile === "contract-permission-feedback"
         ? "permission.remove"
@@ -129,7 +148,7 @@ export async function contractScenario(profile: Profile) {
     profile === "contract-permission-feedback"
   ) {
     capabilities.permissions = {
-      listPermissions: () => Promise.resolve(done ? [] : [permission]),
+      listPermissions: () => Promise.resolve(pendingPermissions()),
       replyPermission: reply,
     };
   }
@@ -141,21 +160,25 @@ export async function contractScenario(profile: Profile) {
       answerQuestion: reply,
     };
   }
-  if (profile === "contract-initial-question") {
+  const emptyQuestion = profile === "contract-empty-question";
+  if (profile === "contract-initial-question" || emptyQuestion) {
     capabilities.questions = {
       listQuestions: () =>
-        Promise.resolve([{
-          id: "initial-question",
-          sessionID,
-          questions: [{
-            text: "Initial question",
-            options: [],
-            multiple: false,
-            custom: true,
+        Promise.resolve(
+          done ? [] : [{
+            id: "initial-question",
+            sessionID,
+            questions: [{
+              text: "Initial question",
+              options: [],
+              multiple: false,
+              custom: true,
+            }],
           }],
-        }]),
+        ),
       answerQuestion: (requestID) => {
         calls++;
+        done = emptyQuestion;
         f.app.connections.content(sessionID, {
           op: "question.remove",
           requestID,
@@ -173,7 +196,12 @@ export async function contractScenario(profile: Profile) {
     profile === "contract-rpc";
   const f = inbox
     ? await inboxBrowserFixture(root)
-    : await coreBackendFixture(root, capabilities);
+    : await coreBackendFixture(root, capabilities, sessionID, {
+      emptyTranscript: emptyQuestion,
+    });
+  if (capabilities.permissions) {
+    publishFixturePermissions(f.app, sessionID, pendingPermissions());
+  }
   resources().defer("release contract scenario", () => {
     held.resolve();
   });
@@ -185,7 +213,7 @@ export async function contractScenario(profile: Profile) {
       prepare = registry.prepare.bind(registry);
     registry.prepare = (method, params) => {
       const prepared = prepare(method, params);
-      return method === "tasks.create"
+      return method === "tasks.createSession"
         ? {
           ...prepared,
           run: async (...args) => {

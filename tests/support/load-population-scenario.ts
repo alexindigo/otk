@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { DatabaseSync } from "node:sqlite";
 import { createCatalogCodecs } from "@otk/protocol";
+import { OtkDb } from "@otk/store";
 import { join } from "@std/path";
 import { start } from "../../main.ts";
 import { cfg } from "./config.ts";
+import { beta2Migrations } from "./beta1-state.ts";
 import { FakeLlm } from "./fake-llm.ts";
 import { OpencodeTest, waitFor } from "./opencode.ts";
 import { nativeBinary, nativeKind, nativeVersion } from "./native.ts";
@@ -16,6 +18,7 @@ import {
 import { useNativeDiscovery } from "./native-testing.ts";
 import { resources } from "./resources.ts";
 import { SessionScale } from "./session-scale.ts";
+import { seedScaleSeen } from "./scale-seen.ts";
 import type { ControlRequest, TestLease } from "./fixture-control.ts";
 
 /** Paired stock-native populations; only the visible demand stays fixed. */
@@ -142,22 +145,24 @@ export async function loadPopulationScenario(large: boolean) {
     path: string;
     directory: string | null;
   }[] = [];
-  const proxy = Deno.serve(
-    { hostname: "127.0.0.1", port: 0, onListen() {} },
-    (request) => {
-      const url = new URL(request.url);
-      requests.push({
-        at: Date.now(),
-        method: request.method,
-        path: browserScenarioPath(native, url.pathname, request.method),
-        directory: url.searchParams.get("directory") ??
-          request.headers.get("x-opencode-directory"),
-      });
-      return fetch(
-        new Request(new URL(url.pathname + url.search, native.url), request),
-      );
-    },
-  );
+  const observeNative = (target: string) =>
+    Deno.serve(
+      { hostname: "127.0.0.1", port: 0, onListen() {} },
+      (request) => {
+        const url = new URL(request.url);
+        requests.push({
+          at: Date.now(),
+          method: request.method,
+          path: browserScenarioPath(native, url.pathname, request.method),
+          directory: url.searchParams.get("directory") ??
+            request.headers.get("x-opencode-directory"),
+        });
+        return fetch(
+          new Request(new URL(url.pathname + url.search, target), request),
+        );
+      },
+    );
+  const proxy = observeNative(native.url);
   resources().defer("load native proxy", () => proxy.shutdown());
   const config = cfg();
   config.auth.type = "none";
@@ -168,6 +173,27 @@ export async function loadPopulationScenario(large: boolean) {
   if (native instanceof BrowserV2Native) {
     config.harness.type = "opencode-v2-server";
     await useNativeDiscovery(native.native, config.harness.url);
+  } else {
+    const catalog = observeNative((await native.modelCatalog()).url);
+    resources().defer("load model companion proxy", () => catalog.shutdown());
+    config.harness.modelcatalogurl = `http://127.0.0.1:${catalog.addr.port}`;
+  }
+  // Keep demand fixed as population changes. D82 deliberately admits real
+  // unseen terminals, so seed the same unrelated sources as already seen.
+  // The selected terminal is left untouched for the acknowledgement proof.
+  const store = new OtkDb(config.state.path, beta2Migrations, config.storage);
+  try {
+    seedScaleSeen(
+      store,
+      native.db,
+      native.kind,
+      Array.from({ length: population }, (_, i) => {
+        const nativeID = `ses_scale${String(i + 1).padStart(6, "0")}`;
+        return { nativeID, id: browserSessionID(nativeID) };
+      }),
+    );
+  } finally {
+    store.close();
   }
   const app = await start(config);
   resources().defer("load application", () => app.stop());

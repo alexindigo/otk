@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
+import { receivedPrompt } from "../../fixtures/provider.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { seed, tool } from "../../pages/attention.ts";
 import {
   openBlockedSubagents,
   restorePermissionDock,
   subagent,
+  subagentLamp,
   subagents,
 } from "../../pages/crumbs.ts";
-import { openWorkLogs } from "../../pages/transcript.ts";
+import { openLatestWork, showSessions } from "../../pages/transcript.ts";
 
 test.use({ profile: "isolated", timezoneId: "America/Los_Angeles" });
 for (
@@ -39,9 +42,19 @@ for (
       description: "Helper permission owner probe",
     });
     await state.queue(["Helper permission owner completed"]);
+    const prompt = "Run the helper permission probe";
     await state.native(`/session/${child.id}/prompt_async`, "POST", {
-      parts: [{ type: "text", text: "Run the helper permission probe" }],
+      parts: [{ type: "text", text: prompt }],
     });
+    // Native async acceptance can precede the first provider call on a cold
+    // stack. Start the permission witness only once this prompt has arrived.
+    await expect.poll(async () => {
+      const { requests } = await state.observe<{ requests: unknown[] }>({
+        fields: ["requests"],
+      });
+      return receivedPrompt(requests, prompt);
+    }, { timeout: 30_000, message: "Provider received the helper prompt" })
+      .toBe(true);
     await expect.poll(async () =>
       (await state.native<{ sessionID: string }[]>("/permission")).some((p) =>
         p.sessionID === child.nativeID
@@ -86,14 +99,14 @@ for (
     await expect(childRow).toContainText("P 1");
     // 2.67: asking helpers remain inside their human task, with their own lamp.
     const childTab = page.locator(`[data-tab="${child.id}"]`);
-    const parentTab = page.locator(`[data-tab="${parent.id}"]`);
+    const parentTab = page.locator('[data-tab="discovered"]');
     await expect(childTab).toHaveCount(0);
     const crumb = page.locator(`[data-crumb="${child.id}"]`);
     await expect(crumb).toHaveCount(0);
     const inventory = subagents(page);
     await openBlockedSubagents(page);
     const helper = subagent(page, child.id);
-    await expect(helper.locator(".otk-status-light")).toHaveAttribute(
+    await expect(subagentLamp(page, child.id)).toHaveAttribute(
       "data-state",
       "blocked",
     );
@@ -152,10 +165,14 @@ for (
       await expect(page.getByRole("button", { name, exact: true }))
         .toBeVisible();
     }
-    const hasComposer = view === "parent" || view === "publication";
-    await expect(page.locator(".otk-draft-kept")).toHaveCount(
-      hasComposer ? 1 : 0,
-    );
+    // D17: the takeover suspends the composer even in a child session.
+    const composer = page.locator(".otk-composer");
+    await expect(composer).toHaveAttribute("data-takeover", "true");
+    await expect(composer).toHaveAttribute("inert", "");
+    await expect(composer).toBeHidden();
+    // This fixture has no draft in the open session.
+    await expect(page.locator(".otk-permission-dock .otk-draft-kept"))
+      .toHaveCount(0);
     if (view === "direct") {
       // Permission age must not depend on unfinished session indexing.
       await expect.poll(() => {
@@ -173,12 +190,14 @@ for (
         .toHaveText(/^Session idle 12d(?: \d+(?:\.\d+)?[hms])*$/);
       await expect(
         page.getByRole("button", { name: "Allow once", exact: true }),
-      ).toHaveAttribute("title", "Allow once (1 when focused)");
+      ).toHaveAccessibleDescription(
+        /^Permission - grant only this request\. \(1 when focused\)/,
+      );
       await expect(
         page.getByRole("button", { name: "Allow once", exact: true }),
       )
         .toHaveAccessibleDescription(
-          /^Resumes work paused 12d(?: \d+(?:\.\d+)?[hms])* ago$/,
+          /Resumes work paused 12d(?: \d+(?:\.\d+)?[hms])* ago$/,
         );
       for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
         await state.product("prefs.set", { key: "theme", value: theme });
@@ -236,20 +255,24 @@ for (
       ? "task"
       : "bash";
     if (pendingTool === "bash") {
-      await openWorkLogs(page);
+      await openLatestWork(page);
       await expect(page.locator("[data-tool=bash]")).toContainText(
         "Awaiting permission",
       );
-      await expect(page.locator("textarea[name=prompt]")).toHaveCount(0);
+      await expect(promptBox(page)).toBeHidden();
     }
     // Replies go through the visible existing dock, to the asking helper.
     await page.getByRole("button", { name: "Allow once", exact: true }).click();
     await expect(page.locator(".otk-permission-dock")).toHaveCount(0);
     if (pendingTool === "bash") {
-      // The read-only header may still own Subagents after the request closes.
-      await expect(page.locator(".otk-composer:visible")).toHaveCount(0);
-      await expect(page.locator("textarea[name=prompt]")).toHaveCount(0);
+      // Answering a permission does not join the child's conversation.
+      await expect(page.getByRole("button", {
+        name: "Join the conversation",
+        exact: true,
+      })).toBeVisible();
+      await expect(promptBox(page)).toBeHidden();
     }
+    await showSessions(page);
     await expect(parentRow).not.toContainText("P 1");
     await expect(childRow).not.toContainText("P 1");
     await expect.poll(async () =>
@@ -269,6 +292,7 @@ for (
         )
     ).toBe(true);
     if (pendingTool === "bash") {
+      await openLatestWork(page);
       await expect(page.locator("[data-tool=bash]")).not.toContainText(
         "Awaiting permission",
       );

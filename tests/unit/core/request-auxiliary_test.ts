@@ -82,7 +82,8 @@ test("auto-approve commits its receipt before automatic work, and activity is a 
     await coordinator.idle();
     const terminal = events.at(-1);
     assert(terminal?.t === "request.result" && terminal.outcome.ok);
-    assertEquals(terminal.outcome.result, feature.get());
+    const { enabled, revision } = feature.get();
+    assertEquals(terminal.outcome.result, { enabled, revision });
     assertEquals(store.enabled(), ["tstv1-root"]);
     assertEquals(automaticReads, 1);
     await coordinator.stop();

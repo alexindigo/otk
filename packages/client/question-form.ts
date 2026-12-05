@@ -14,7 +14,7 @@ export interface QuestionDraft {
   ownChosen: boolean;
 }
 export interface QuestionFormState {
-  /** 0..questions-1 are the questions; `questions.length` is the review step. */
+  /** Question index, or `questions.length` for review in a multi-step request. */
   step: number;
   drafts: QuestionDraft[];
 }
@@ -27,6 +27,8 @@ export interface QuestionForm {
   readonly state: Readonly<QuestionFormState>;
   /** The review step's index. */
   readonly review: number;
+  readonly hasReview: boolean;
+  primary(): "next" | "review" | "send";
   /** Go to a step (clamped). */
   goTo(step: number): void;
   /** The next step; from the last question that is the review step. */
@@ -61,6 +63,7 @@ export function createQuestionForm(
 ): QuestionForm {
   const questions = request.questions;
   const review = questions.length;
+  const hasReview = review > 1;
   const form = createForm(
     {
       id: request.id,
@@ -76,7 +79,7 @@ export function createQuestionForm(
     form.state.drafts[`q${index}`]?.choice ?? empty();
   const state: Readonly<QuestionFormState> = {
     get step() {
-      return form.state.step;
+      return hasReview ? form.state.step : 0;
     },
     get drafts() {
       return questions.map((_, index) => draft(index));
@@ -92,12 +95,19 @@ export function createQuestionForm(
     });
   };
   const goTo = (step: number) => {
-    form.goTo(step, review);
+    form.goTo(step, hasReview ? review : 0);
   };
   return {
     questions,
     state,
     review,
+    hasReview,
+    primary: () =>
+      !hasReview || state.step === review
+        ? "send"
+        : state.step === review - 1
+        ? "review"
+        : "next",
     goTo,
     next: () => goTo(form.state.step + 1),
     pick(question, option) {

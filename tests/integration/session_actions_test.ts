@@ -269,8 +269,14 @@ test("delete tombstones a real native family and retains task membership until e
     const task = await client.rpc<TaskRecord>("tasks.create", {
       directory: f.oc.directory,
       name: "Delete members",
-      sessions: [root.id, child.id],
+      sessions: [root.id],
     });
+    const destination = (sessionID: string) =>
+      client!.rpc<import("@otk/protocol").TaskDestination>(
+        "tasks.destination",
+        { sessionID },
+      );
+    assertEquals((await destination(child.id)).task?.id, task.id);
     await client.rpc("session.delete", { sessionID: root.id });
     if (f.oc.kind === "opencode-v1") {
       for (const id of [root.id, child.id]) {
@@ -291,8 +297,8 @@ test("delete tombstones a real native family and retains task membership until e
       (await client.rpc<{ inbox: InboxSnapshot }>("inbox.get", {})).inbox;
     assertEquals(inbox.tasks.find((item) => item.id === task.id)?.sessions, [
       root.id,
-      child.id,
     ]);
+    assertEquals((await destination(child.id)).task?.id, task.id);
     assertEquals(
       client.frames.some((frame) =>
         frame.t === "index.patch" &&
@@ -311,8 +317,9 @@ test("delete tombstones a real native family and retains task membership until e
         (await client.rpc<{ inbox: InboxSnapshot }>("inbox.get", {})).inbox;
       assertEquals(
         updated.tasks.find((item) => item.id === task.id)!.sessions,
-        [child.id],
+        [],
       );
+      assertEquals((await destination(child.id)).task, undefined);
     }
   } finally {
     await client?.close();

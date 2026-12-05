@@ -85,7 +85,6 @@ Deno.test("composed Send dispatches under the fresh welcome after restart during
     delivery: delivery("opcv2-ses_composed", "composed"),
     group: () => new IntentGroup(tracker.intent()),
     directory: () => directory.promise,
-    tabs: () => ({ ensureTask: () => Promise.withResolvers<never>().promise }),
     inbox: { visit: () => Promise.resolve() },
     wrap: async (action) => {
       await admitted.promise;
@@ -133,7 +132,7 @@ function fixture() {
   const rpc: InboxRpc = {
     call(method, params) {
       calls.push([method, params]);
-      if (method === "tasks.create") {
+      if (method === "tasks.promote") {
         if (failPromotion) return Promise.reject(new Error("Cannot promote"));
         const task: TaskRecord = {
           id: "task",
@@ -166,10 +165,8 @@ function fixture() {
   };
 }
 
-Deno.test("session submission dispatches while directory resolution and promotion are held", async () => {
+Deno.test("session submission dispatches while project bookkeeping waits for directory resolution", async () => {
   const f = fixture(), directory = Promise.withResolvers<string>();
-  const promoting = Promise.withResolvers<void>();
-  const promoted = Promise.withResolvers<TaskRecord>();
   const visited = Promise.withResolvers<void>();
   const submit = createSessionSubmission({
     sessionID: "original",
@@ -181,15 +178,6 @@ Deno.test("session submission dispatches while directory resolution and promotio
         return Promise.resolve();
       },
     },
-    tabs: (value) => {
-      assertEquals(value, "/original");
-      return {
-        ensureTask: () => {
-          promoting.resolve();
-          return promoted.promise;
-        },
-      };
-    },
   });
   const action: Parameters<typeof submit>[0] = (_options, dispatch) => {
     dispatch();
@@ -199,28 +187,17 @@ Deno.test("session submission dispatches while directory resolution and promotio
   const completed = submit(action);
   assertEquals(f.calls, ["submitted to original"]);
   directory.resolve("/original");
-  await promoting.promise;
   assertEquals(await completed, { kind: "committed", messageID: "submitted" });
   await visited.promise;
-  promoted.resolve({
-    id: "task",
-    directory: "/original",
-    name: "Original",
-    sessions: ["original"],
-    order: 0,
-  });
 });
 
-Deno.test("session submission reports failed promotion independently of native success and can retry pinning", async () => {
+Deno.test("session submission does not attempt task creation even when explicitly adding would fail", async () => {
   const f = fixture();
-  const reported = Promise.withResolvers<unknown>();
   const submit = createSessionSubmission({
     sessionID: "original",
     delivery: delivery(),
     directory: () => Promise.resolve("/original"),
     inbox: f.inbox,
-    tabs: () => f.tabs,
-    report: reported.resolve,
   });
   f.failPromotion(true);
   let admitted = 0;
@@ -230,13 +207,9 @@ Deno.test("session submission reports failed promotion independently of native s
   };
   assertEquals((await submit(action)).kind, "committed");
   assertEquals(admitted, 1);
-  assertEquals((await reported.promise as Error).message, "Cannot promote");
-  f.failPromotion(false);
-  await f.tabs.pin("original");
+  for (let i = 0; i < 12 && !f.calls.length; ++i) await Promise.resolve();
   assertEquals(f.calls.map((value) => (value as unknown[])[0]), [
     "projects.visit",
-    "tasks.create",
-    "tasks.create",
   ]);
 });
 
@@ -247,7 +220,6 @@ Deno.test("session submission preserves action errors without visits and retries
     delivery: delivery(),
     directory: () => Promise.resolve("/original"),
     inbox: f.inbox,
-    tabs: () => f.tabs,
   });
   assertEquals(
     (await submit(() => Promise.reject(new Error("Native rejection")))).kind,
@@ -258,10 +230,10 @@ Deno.test("session submission preserves action errors without visits and retries
     kind: "committed",
     messageID: "submitted",
   });
-  await f.tabs.pin("original");
-  assertEquals(f.calls.map((value) => (value as unknown[])[0]), [
+  for (let i = 0; i < 12 && !f.calls.length; ++i) await Promise.resolve();
+  // Project visit is non-blocking; Send never creates a task.
+  assertEquals(f.calls.map((value) => String((value as unknown[])[0])).sort(), [
     "projects.visit",
-    "tasks.create",
   ]);
 });
 
@@ -273,7 +245,6 @@ Deno.test("session submission reports directory failure without dropping native 
     delivery: delivery(),
     directory: () => Promise.reject(new Error("No directory")),
     inbox: f.inbox,
-    tabs: () => f.tabs,
     report: reported.resolve,
   });
   let admitted = false;

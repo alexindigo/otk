@@ -114,6 +114,7 @@ test("selected digest bootstrap prepares attention and publishes metadata within
     );
   }, digest);
   const rows = new Map<number, number>(), ready = Promise.withResolvers<void>();
+  const packets: number[] = [];
   const pulse = setInterval(() => tick++, 0);
   const record = (count: number) =>
     rows.set(tick, (rows.get(tick) ?? 0) + count);
@@ -122,6 +123,8 @@ test("selected digest bootstrap prepares attention and publishes metadata within
       index,
       connection() {},
       indexReset: (entries) => {
+        preparing = false;
+        packets.push(entries.length);
         record(entries.length);
         index.resetMetadata(entries);
       },
@@ -153,6 +156,7 @@ test("selected digest bootstrap prepares attention and publishes metadata within
       "Catalog preparation must yield within its row budget without copying turn history",
     );
     assertEquals([...rows.values()].reduce((a, b) => a + b, 0), 8);
+    assertEquals(packets, [2, 2, 2, 2]);
     assertEquals(
       Math.max(...rows.values()) <= 2,
       true,

@@ -66,6 +66,16 @@ function branch(summary?: Derived<UsageSummary>): SavedBranch {
     drafts: [],
   };
 }
+const agentSummary = {
+  leading: {
+    agent: "build",
+    messageID: "a",
+    model: message.model,
+    turnID: "p",
+  },
+  additional: [],
+};
+
 Deno.test("saved projection admits no live activity or unresolved metadata and never invents terminal evidence", () => {
   for (
     const summary of [undefined, { state: "pending" }, {
@@ -78,6 +88,7 @@ Deno.test("saved projection admits no live activity or unresolved metadata and n
       streaming: false,
       progress: false,
       facts: [],
+      agentSummary,
     });
     assertEquals(JSON.stringify(saved), before);
     assertEquals(result.repliesByID["reply:p"].message.time, { created: 1 });
@@ -97,6 +108,7 @@ Deno.test("saved projection retains only known captured facts, including zero an
     progress: false,
     time: { timing: value.timing },
     facts: ["1 model call", "5 tokens", "$0.00"],
+    agentSummary,
   });
   assertEquals(project(value, false).facts, ["1 model call", "5 tokens"]);
   for (
@@ -109,7 +121,12 @@ Deno.test("saved projection retains only known captured facts, including zero an
   ) {
     assertEquals(
       project({ ...value, timing, tokens: message.tokens, cost: null }),
-      { streaming: false, progress: false, facts: ["1 model call"] },
+      {
+        streaming: false,
+        progress: false,
+        facts: ["1 model call"],
+        agentSummary,
+      },
     );
   }
 });

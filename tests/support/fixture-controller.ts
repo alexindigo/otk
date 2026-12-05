@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./fixture-diagnostics.ts";
+import { decodeBase64 } from "@std/encoding/base64";
 import { fromFileUrl, join, relative, resolve } from "@std/path";
+import { DatabaseSync } from "node:sqlite";
 import { nativeFixture } from "./native-fixture.ts";
 import { submitFailureScenario } from "./request-failure-fixture.ts";
 import { nativeBinary, nativeVersion } from "./native.ts";
@@ -12,8 +14,11 @@ import { seedProviderPackages } from "./provider-cache.ts";
 import { transportScenario } from "./transport-scenario.ts";
 import { nativeMessageScenario } from "./native-message-scenario.ts";
 import { pricedMessageProvider } from "./priced-message-provider.ts";
+import { prepareProjectSettings } from "./project-settings-fixture.ts";
 import { composerProfile } from "./composer-profile.ts";
 import { nativeComposerScenario } from "./native-composer-scenario.ts";
+import { delayedNativeRead } from "./delayed-native-read.ts";
+import { heldNativeLanes } from "./held-native-lanes.ts";
 import { contractScenario } from "./contract-scenario.ts";
 import { transcriptConsumer } from "../reuse/transcript-consumer.ts";
 import {
@@ -55,6 +60,43 @@ async function bind<T>(start: () => Promise<T>): Promise<T> {
   }
 }
 
+async function writeFixtureFiles(
+  root: string,
+  files: Record<string, string>,
+  write: (target: string, data: string) => Promise<void>,
+): Promise<void> {
+  for (const [name, data] of Object.entries(files)) {
+    const target = resolve(root, name);
+    const path = relative(root, target);
+    if (
+      !path || path === ".." || path.startsWith("../") || path.startsWith("/")
+    ) {
+      throw new Error("File outside fixture root");
+    }
+    // Check every existing path segment before proceeding to the next one.
+    let parent = root;
+    for (const part of path.split("/").slice(0, -1)) {
+      parent = join(parent, part);
+      try {
+        if ((await Deno.lstat(parent)).isSymlink) {
+          throw new Error("Symlink parent");
+        }
+      } catch (error) {
+        if (!(error instanceof Deno.errors.NotFound)) throw error;
+        await Deno.mkdir(parent);
+      }
+    }
+    try {
+      if ((await Deno.lstat(target)).isSymlink) {
+        throw new Error("Symlink target");
+      }
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
+    await write(target, data);
+  }
+}
+
 let stopID: string | undefined;
 let shutdownFailure: unknown;
 try {
@@ -64,6 +106,7 @@ try {
     let client: WsClient | undefined;
     let baseline: Record<string, Json> = {};
     let lease: TestLease | undefined;
+    let privateHome: string | undefined;
     let profile = "ordinary" as Profile;
     let composer: ReturnType<typeof composerProfile> | undefined;
     let poisoned = false;
@@ -91,6 +134,7 @@ try {
           ports: [
             ...extraPorts,
             ...(transport?.port ? [transport.port] : []),
+            ...(heldNative ? [heldNative.port] : []),
             ...owners.flatMap((
               owner,
             ) => [
@@ -113,10 +157,14 @@ try {
     let transport:
       | ReturnType<typeof transportScenario>
       | Awaited<ReturnType<typeof nativeMessageScenario>>
-      | ReturnType<typeof nativeComposerScenario>
+      | Awaited<ReturnType<typeof nativeComposerScenario>>
       | ReturnType<typeof submitFailureScenario>
       | undefined;
     let submitFailure: ReturnType<typeof submitFailureScenario> | undefined;
+    let delayedCatalog:
+      | Awaited<ReturnType<typeof delayedNativeRead>>
+      | undefined;
+    let heldNative: ReturnType<typeof heldNativeLanes> | undefined;
     let contract: Awaited<ReturnType<typeof contractScenario>> | undefined;
     let bootstrap: {
       busy: { id: string };
@@ -286,10 +334,19 @@ try {
             throw new Error("Project/native version mismatch");
           }
           profile = frame.params.profile;
-          if (profile.startsWith("composer-")) {
+          if (
+            profile.startsWith("composer-") || profile === "delayed-native-read"
+          ) {
             composer = composerProfile(profile);
           }
           let contextOptions: Parameters<typeof nativeFixture>[1];
+          if (
+            profile === "attention-failed-helper" && nativeVersion === "1.19.3"
+          ) {
+            contextOptions = {
+              env: { OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS: "true" },
+            };
+          }
           if (profile === "menus-default") {
             contextOptions = { config: { default_agent: "plan" } };
           }
@@ -348,9 +405,11 @@ try {
             };
             contextOptions = {
               config: {
-                model: "opencode/beam-free",
+                model: "context-fixture/beam-free",
                 provider: {
-                  opencode: {
+                  // The built-in opencode provider has public catalog and
+                  // credential-dependent rules. Own both fixture providers.
+                  "context-fixture": {
                     npm: "@ai-sdk/openai-compatible",
                     options,
                     models: {
@@ -361,7 +420,7 @@ try {
                       },
                     },
                   },
-                  other: {
+                  "context-fixture-other": {
                     npm: "@ai-sdk/openai-compatible",
                     options,
                     models: {
@@ -381,7 +440,8 @@ try {
                 ? { "*": "allow" }
                 : profile === "revert-native"
                 ? { edit: "allow", read: "allow", bash: "allow" }
-                : profile === "sessions-tasks"
+                : profile === "sessions-tasks" ||
+                    profile === "attention-failed-helper"
                 ? { bash: "ask", task: "allow" }
                 : profile === "composer-pickers"
                 ? { bash: "allow" }
@@ -406,11 +466,19 @@ try {
                   skill: "allow",
                 }
                 : undefined,
-              composer
-                ? composer.options
+              composer ? composer.options : profile === "project-settings"
+                ? {
+                  prepare: (owner) =>
+                    prepareProjectSettings(owner.directory, owner.kind),
+                }
                 : profile === "sessions-discovery"
                 ? { env: { OPENCODE_PRINT_LOGS: "1" } }
-                : ["messages-context", "messages-priced", "menus-default"]
+                : [
+                    "messages-context",
+                    "messages-priced",
+                    "menus-default",
+                    "attention-failed-helper",
+                  ]
                     .includes(profile)
                 ? contextOptions
                 : profile === "messages-tool-states"
@@ -583,7 +651,13 @@ try {
             transport = transportScenario(fixture.oc, profile);
           }
           if (profile === "composer-native-default") {
-            transport = nativeComposerScenario(fixture.oc);
+            transport = await nativeComposerScenario(fixture.oc);
+          }
+          if (profile === "delayed-native-read") {
+            delayedCatalog = await delayedNativeRead(fixture.oc);
+          }
+          if (profile === "held-native-lanes") {
+            heldNative = heldNativeLanes(fixture.oc);
           }
           if (profile === "composer-request-failure") {
             transport = submitFailure = submitFailureScenario(fixture.oc);
@@ -598,15 +672,31 @@ try {
           ) {
             transport = await nativeMessageScenario(fixture.oc, profile);
           }
+          if (profile === "messages-private-home") {
+            privateHome = join(fixture.oc.root, `home-${crypto.randomUUID()}`);
+          }
           const server = await bind(() =>
             fixture!.sidecar(
-              transport
+              heldNative
+                ? { harness: { url: heldNative.url, ...heldNative.harness } }
+                : delayedCatalog
                 ? {
+                  harness: {
+                    url: delayedCatalog.url,
+                    ...delayedCatalog.harness,
+                  },
+                }
+                : transport
+                ? {
+                  ...(profile === "transport-parked-send"
+                    ? { requests: { livenessms: 120000 } }
+                    : {}),
                   ...(profile === "transport-cooling"
                     ? { messages: { coolms: 2500, preloadms: 1500 } }
                     : {}),
                   harness: {
                     url: transport.url,
+                    ...("harness" in transport ? transport.harness : {}),
                     ...([
                         "transport-enrichment",
                         "transport-page",
@@ -619,16 +709,16 @@ try {
                         requestms: 90000,
                       }
                       : {}),
-                    ...(profile === "transport-freeze" ||
-                        profile === "transport-stall"
-                      ? { heartbeattimeout: 2 }
+                    ...("heartbeatTimeout" in transport &&
+                        transport.heartbeatTimeout !== undefined
+                      ? { heartbeattimeout: transport.heartbeatTimeout }
                       : {}),
                   },
                 }
                 : ["messages-cooling", "messages-temperature"].includes(profile)
                 ? { messages: { coolms: 2500, preloadms: 1500 } }
                 : {},
-              { stableOrigin: profile !== "ordinary" },
+              { stableOrigin: profile !== "ordinary", home: privateHome },
             )
           );
           if (record) {
@@ -710,9 +800,11 @@ try {
         case "beginTest": {
           if (lease || poisoned) throw new Error("Worker lease not clean");
           await resetPrefs();
-          if (profile === "sessions-discovery") {
-            // This isolated contract begins after native restart but before any
-            // sidecar-selected namespace or tool/catalog admission can wake it.
+          if (
+            profile === "sessions-discovery" || profile === "project-settings"
+          ) {
+            // Discovery observes the restarted native root. Project settings
+            // uses the same root whose inputs were prepared before native start.
             lease = {
               lease: crypto.randomUUID(),
               directory: fixture!.oc.directory,
@@ -766,7 +858,12 @@ try {
               await Deno.writeTextFile(target, source);
             }
           }
-          await fixture!.oc.request("/experimental/tool/ids", { directory });
+          const oc = fixture!.oc;
+          if (profile === "transport-page" && oc.kind === "opencode-v1") {
+            await oc.readyDirectory(directory, "deferred");
+          } else {
+            await oc.readyDirectory(directory);
+          }
           directories.push(directory);
           lease = { lease: crypto.randomUUID(), directory, baseline };
           return lease;
@@ -780,6 +877,13 @@ try {
           }
           return null;
         case "queueScript": {
+          if (
+            frame.params.failHelper && profile !== "attention-failed-helper"
+          ) {
+            throw new Error(
+              "Provider rejection requires the failed-helper profile",
+            );
+          }
           if (
             (frame.params.delay ?? 0) > 2000 &&
             !["composer-long-command", "revert-native"].includes(profile)
@@ -797,6 +901,13 @@ try {
           const id = crypto.randomUUID();
           const script = {
             chunks: frame.params.chunks,
+            ...(frame.params.failure ? { failure: frame.params.failure } : {}),
+            ...(frame.params.failHelper
+              ? {
+                forPrompt: "Run the provider error fixture",
+                failure: { status: 403, message: "Scripted helper refused" },
+              }
+              : {}),
             ...(frame.params.reasoning
               ? { reasoning: frame.params.reasoning }
               : {}),
@@ -835,7 +946,8 @@ try {
               : null,
             selectedRequests: composer?.selected?.requests ?? [],
             mcpRequests: composer?.mcp?.requests ?? [],
-            transport: transport?.observe() ?? null,
+            transport: heldNative?.observe() ?? delayedCatalog?.observe() ??
+              transport?.observe() ?? null,
             bootstrap: bootstrap ?? null,
             operation: operation ?? null,
             cooling: cooling ?? null,
@@ -866,6 +978,34 @@ try {
           };
         case "nativeRequest": {
           const params = frame.params;
+          if (params.path === "/config/providers") {
+            const catalog = fixture!.oc.modelCatalog;
+            if (
+              profile !== "messages-context" || !catalog || params.target ||
+              params.project || params.body !== undefined
+            ) throw new Error("Catalog companion read outside context fixture");
+            const { url } = await catalog.call(fixture!.oc);
+            const endpoint = new URL(params.path, url);
+            endpoint.searchParams.set("directory", lease!.directory);
+            const response = await fetch(endpoint, {
+              redirect: "error",
+              signal: AbortSignal.timeout(10_000),
+            });
+            if (!response.ok) {
+              throw new Error(`Native catalog returned ${response.status}`);
+            }
+            return await response.json();
+          }
+          if (
+            (params.path.startsWith("/experimental/job?") ||
+              params.path === "/shell") &&
+            (profile !== "attention-orphaned-jobs" || params.target ||
+              params.project)
+          ) {
+            throw new Error(
+              "Job and shell inventories belong to the isolated orphan-job scenario",
+            );
+          }
           if (params.target === "remote") {
             if (profile !== "composer-history" || !remote || params.project) {
               throw new Error(
@@ -907,9 +1047,7 @@ try {
             if (nativeVersion.startsWith("1.")) {
               await seedProviderPackages(join(secondaryDirectory, ".opencode"));
             }
-            await fixture!.oc.request("/experimental/tool/ids", {
-              directory: secondaryDirectory,
-            });
+            await fixture!.oc.readyDirectory(secondaryDirectory);
             directories.push(secondaryDirectory);
           }
           const options = {
@@ -990,31 +1128,22 @@ try {
           return { url: server.url, session };
         }
         case "writeProjectFiles":
-          for (const [name, text] of Object.entries(frame.params.files)) {
-            const target = resolve(lease!.directory, name);
-            const path = relative(lease!.directory, target);
-            if (!path || path.startsWith("..") || path.startsWith("/")) {
-              throw new Error("File outside project root");
-            }
-            // Refuse symlink parents; never follow fixture-created links out of root.
-            let parent = lease!.directory;
-            for (const part of path.split("/").slice(0, -1)) {
-              parent = join(parent, part);
-              await Deno.mkdir(parent, { recursive: true });
-              if ((await Deno.lstat(parent)).isSymlink) {
-                throw new Error("Symlink parent");
-              }
-            }
-            try {
-              if ((await Deno.lstat(target)).isSymlink) {
-                throw new Error("Symlink target");
-              }
-            } catch (error) {
-              if (!(error instanceof Deno.errors.NotFound)) throw error;
-            }
-            await Deno.writeTextFile(target, text);
-          }
+          await writeFixtureFiles(
+            lease!.directory,
+            frame.params.files,
+            Deno.writeTextFile,
+          );
           return null;
+        case "writeHomeFiles":
+          if (!privateHome || !lease) {
+            throw new Error("Fixture has no private HOME");
+          }
+          await writeFixtureFiles(
+            privateHome,
+            frame.params.files,
+            (target, data) => Deno.writeFile(target, decodeBase64(data)),
+          );
+          return { home: privateHome };
         case "restart":
           if (profile === "ordinary") {
             throw new Error("Restart requires isolated profile");
@@ -1054,6 +1183,119 @@ try {
           }
           return null;
         case "scenario":
+          if (
+            frame.params.target === "native-inventory" ||
+            frame.params.target === "native-digest"
+          ) {
+            const { action, target, sessionID } = frame.params;
+            if (!heldNative || (action !== "hold" && action !== "release")) {
+              throw new Error("Expected the isolated native-lane fixture");
+            }
+            if (action === "hold") heldNative.arm(target, sessionID);
+            else heldNative.release();
+            return null;
+          }
+          if (
+            frame.params.target === "delayed-native-read" ||
+            frame.params.target === "delayed-native-agents"
+          ) {
+            const { action } = frame.params;
+            if (
+              !delayedCatalog ||
+              (action !== "hold" && action !== "release" && action !== "fail" &&
+                action !== "succeed")
+            ) throw new Error("Expected delayed native catalog fixture");
+            delayedCatalog.control(
+              action,
+              frame.params.target === "delayed-native-read"
+                ? "models"
+                : "agents",
+            );
+            return null;
+          }
+          if (frame.params.target === "model-catalog") {
+            const native = fixture?.oc;
+            const { action } = frame.params;
+            if (
+              profile !== "composer-pickers" || !lease ||
+              !native?.holdModelCatalog ||
+              (action !== "hold" && action !== "release")
+            ) throw new Error("Expected the isolated model catalog fixture");
+            native.holdModelCatalog(action === "hold");
+            if (action === "hold") {
+              // The stdio control loop must stay available to release the hold.
+              const refresh = client!.rpc("catalogs.refresh", {
+                directory: lease.directory,
+                kinds: ["models"],
+              });
+              resources().defer("held catalog refresh", async () => {
+                native.holdModelCatalog(false);
+                await refresh;
+              });
+              void refresh.catch(() => {});
+            }
+            return null;
+          }
+          if (frame.params.action === "seed-orphaned-job") {
+            if (
+              profile !== "attention-orphaned-jobs" || !lease ||
+              fixture!.oc.kind !== "opencode-v2-server" ||
+              !frame.params.sessionID
+            ) {
+              throw new Error(
+                "Expected the isolated native orphan-job scenario",
+              );
+            }
+            const sessionID = frame.params.sessionID.replace(/^opcv2-/, "");
+            const { nativeID: childID } = await fixture!.oc.session<
+              { id: string }
+            >(
+              "/session",
+              {
+                method: "POST",
+                body: { title: "Orphaned native job", parentID: sessionID },
+                directory: lease.directory,
+              },
+            );
+            createdIDs.push(browserSessionID(childID));
+            const native = new DatabaseSync(fixture!.oc.db);
+            try {
+              const parent = native.prepare(
+                "SELECT directory FROM session_v2 WHERE id=?",
+              ).get(sessionID);
+              if (parent?.directory !== lease.directory) {
+                throw new Error("Foreign orphan-job parent");
+              }
+              // Reproduce a leftover durable record in the disposable stock DB,
+              // not a live executor entry, an inbox item, or an OTK publication.
+              const notification = `msg_${
+                crypto.randomUUID().replaceAll("-", "")
+              }`;
+              const created = Date.now() - 60_000;
+              native.prepare(
+                `INSERT INTO job(notification_id,id,session_id,child_session_id,kind,title,status,recovery,time_created,time_updated)
+                VALUES(?,?,?,?,'subagent','Orphaned native job','running',?,?,?)`,
+              )
+                .run(
+                  notification,
+                  childID,
+                  sessionID,
+                  childID,
+                  JSON.stringify({
+                    kind: "subagent",
+                    parentSessionID: sessionID,
+                    childSessionID: childID,
+                    agent: "explore",
+                    description: "Orphaned native job",
+                  }),
+                  created,
+                  created,
+                );
+            } finally {
+              native.close();
+            }
+            return { childID };
+          }
           if (
             profile === "composer-request-failure" &&
             frame.params.action === "fail"
@@ -1114,7 +1356,10 @@ try {
           if (!transport) throw new Error("No native transport scenario");
           if (frame.params.action === "disconnect") {
             if (
-              profile !== "transport-reconnect" || !("disconnect" in transport)
+              !["transport-reconnect", "transport-parked-send"].includes(
+                profile,
+              ) ||
+              !("disconnect" in transport)
             ) {
               throw new Error("Controlled disconnect requires its own profile");
             }
@@ -1288,6 +1533,7 @@ try {
       Deno.removeSignalListener("SIGTERM", terminate);
       Deno.removeSignalListener("SIGINT", terminate);
       transport?.release();
+      heldNative?.release();
       remote?.fake.releaseAll();
       lifecycle?.stop();
       fixture?.fake.releaseAll();

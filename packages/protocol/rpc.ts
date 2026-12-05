@@ -20,13 +20,21 @@ import type { DigestsRpcMethods } from "./capabilities/digests.ts";
 import type { RequestMetadata } from "./request-metadata.ts";
 import type { CatalogRpcMethods } from "./catalogs.ts";
 import type { FormsRpcMethods } from "./forms.ts";
+import type { SavedBranchesRpcMethods } from "./saved-branches.ts";
 import type { ProjectEditRpcMethods } from "./project-edit.ts";
+import type { ProviderRpcMethods } from "./providers.ts";
 import type { TerminalRpcMethods } from "./terminals.ts";
+import type { LocalFileRpcMethods } from "./local-files.ts";
 import type {
   HistoryAttachment,
   HistoryAttachmentRef,
 } from "./capabilities/history.ts";
 export const coreRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
+  "storage.reconcile": {
+    kind: "read",
+    pending: "Checking saved browser state",
+    presentation: "feature-owned",
+  },
   "session.get": { kind: "read", pending: "Loading conversation" },
   "session.children": { kind: "read", pending: "Loading sessions" },
   "sessions.list": { kind: "read", pending: "Loading sessions" },
@@ -34,7 +42,44 @@ export const coreRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
   "session.messages": { kind: "read", pending: "Loading messages" },
   "session.create": { kind: "mutation", pending: "Creating session" },
   "session.prompt": { kind: "mutation", pending: "Sending prompt" },
+  "session.outbox.enqueue": {
+    kind: "mutation",
+    pending: "Sending prompt",
+    presentation: "feature-owned",
+    reloadCustody: "feature",
+  },
+  "session.outbox.recall": {
+    kind: "mutation",
+    pending: "Recalling prompt",
+    presentation: "feature-owned",
+  },
+  "session.outbox.retry": {
+    kind: "mutation",
+    pending: "Sending prompt again",
+    presentation: "feature-owned",
+  },
+  "session.outbox.input": { kind: "read", pending: "Loading queued input" },
+  "session.outbox.status": {
+    kind: "read",
+    pending: "Checking prompt custody",
+    presentation: "feature-owned",
+  },
+  "session.outbox.check": {
+    kind: "read",
+    pending: "Checking send",
+    presentation: "feature-owned",
+  },
+  "session.outbox.consent": {
+    kind: "mutation",
+    pending: "Confirming Send anyway",
+    presentation: "feature-owned",
+  },
+  "session.outbox.stopped": {
+    kind: "read",
+    pending: "Loading stopped prompts",
+  },
   "session.shell": { kind: "mutation", pending: "Running command" },
+  "shell.terminate": { kind: "mutation", pending: "Terminating shell" },
   "session.command": { kind: "mutation", pending: "Running command" },
   "session.abort": { kind: "mutation", pending: "Stopping session" },
   "session.withdraw": { kind: "mutation", pending: "Stopping" },
@@ -44,7 +89,61 @@ export const coreRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
   "history.list": { kind: "read", pending: "Loading prompt history" },
   "history.prompt": { kind: "read", pending: "Saving an earlier prompt" },
   "history.messages": { kind: "read", pending: "Saving an earlier branch" },
+  "savedBranches.list": { kind: "read", pending: "Listing saved branches" },
+  "savedBranches.summary": { kind: "read", pending: "Checking saved branch" },
+  "savedBranches.read": { kind: "read", pending: "Reading saved branch" },
+  "savedBranches.importStatus": {
+    kind: "read",
+    pending: "Checking saved branch import",
+  },
+  "savedBranches.begin": {
+    kind: "mutation",
+    pending: "Preparing saved branch",
+    presentation: "feature-owned",
+  },
+  "savedBranches.draftChunk": {
+    kind: "mutation",
+    pending: "Saving branch draft",
+    presentation: "feature-owned",
+  },
+  "savedBranches.capture": {
+    kind: "mutation",
+    pending: "Saving earlier conversation",
+    presentation: "feature-owned",
+  },
+  "savedBranches.delete": {
+    kind: "mutation",
+    pending: "Deleting saved branch",
+    presentation: "feature-owned",
+    choiceCustody: true,
+  },
+  "savedBranches.cancel": {
+    kind: "mutation",
+    pending: "Cancelling copy",
+    presentation: "feature-owned",
+  },
+  "savedBranches.settle": {
+    kind: "mutation",
+    pending: "Updating saved branch",
+    presentation: "feature-owned",
+  },
+  "savedBranches.importBegin": {
+    kind: "mutation",
+    pending: "Preparing saved branch import",
+    presentation: "feature-owned",
+  },
+  "savedBranches.importChunk": {
+    kind: "mutation",
+    pending: "Importing saved branch",
+    presentation: "feature-owned",
+  },
+  "savedBranches.importFinish": {
+    kind: "mutation",
+    pending: "Confirming saved branch import",
+    presentation: "feature-owned",
+  },
   "history.attachments": { kind: "read", pending: "Preparing attachments" },
+  "images.list": { kind: "read", pending: "Finding images" },
   "find.files": { kind: "read", pending: "Finding files" },
   "agents.list": { kind: "read", pending: "Loading agents" },
   "resources.list": { kind: "read", pending: "Loading resources" },
@@ -124,12 +223,15 @@ export type PromptPart =
     }
   )
   & { mention?: { start: number; end: number; text: string } };
+export type PromptDelivery = "queue" | "steer";
 export interface PromptInput {
   sessionID: string;
   /** Caller-captured native identity correlates pending and committed input. */
   messageID?: string;
   parts: PromptPart[];
   mode: "normal" | "shell";
+  /** OTK drained a local send on idle; the native adapter rechecks that fence. */
+  delivery?: PromptDelivery | "idle";
   agent?: string;
   model?: ModelRef;
   variant?: string;
@@ -138,7 +240,13 @@ export interface PromptInput {
 export interface PromptReceipt {
   messageID: string;
   state: "accepted" | "queued" | "started";
+  /** Effective native delivery, after any native prompt hook. */
+  delivery?: PromptDelivery;
 }
+/** Evidence for one exact session/message pair, never a send instruction. */
+export type PromptEvidence =
+  | { state: "present"; receipt: PromptReceipt }
+  | { state: "absent" | "unsupported" | "unavailable" };
 export interface WithdrawReceipt {
   state: "withdrawn" | "started" | "absent" | "unconfirmed";
 }
@@ -220,12 +328,19 @@ export interface RpcMethods
     SourceRpcMethods,
     SessionActionsRpcMethods,
     ProjectEditRpcMethods,
+    ProviderRpcMethods,
     RestoreRpcMethods,
     DigestsRpcMethods,
     ApprovalRpcMethods,
     CatalogRpcMethods,
     TerminalRpcMethods,
-    FormsRpcMethods {
+    LocalFileRpcMethods,
+    FormsRpcMethods,
+    SavedBranchesRpcMethods {
+  "storage.reconcile": {
+    params: { probes: import("./storage-reconciliation.ts").StorageProbe[] };
+    result: import("./storage-reconciliation.ts").StorageReconcileState[];
+  };
   "session.get": {
     params: { sessionID: string; purpose?: "send" };
     result: ContentSession & { load: import("./session-list.ts").LoadCoverage };
@@ -258,7 +373,40 @@ export interface RpcMethods
     result: ContentSession;
   };
   "session.prompt": { params: PromptInput; result: PromptReceipt | null };
+  "session.outbox.enqueue": {
+    params: import("./prompt-outbox.ts").OutboxPrompt;
+    result: import("./prompt-outbox.ts").OutboxWriteReceipt;
+  };
+  "session.outbox.recall": {
+    params: import("./prompt-outbox.ts").OutboxID & { additional?: string[] };
+    result: { recalled: boolean };
+  };
+  "session.outbox.retry": {
+    params: import("./prompt-outbox.ts").OutboxID;
+    result: { queued: boolean };
+  };
+  "session.outbox.input": {
+    params: import("./prompt-outbox.ts").OutboxID;
+    result: import("./prompt-outbox.ts").OutboxPrompt | null;
+  };
+  "session.outbox.stopped": { params: { sessionID: string }; result: string[] };
+  "session.outbox.status": {
+    params: import("./prompt-outbox.ts").OutboxID;
+    result: import("./prompt-outbox.ts").OutboxStatus | null;
+  };
+  "session.outbox.check": {
+    params: import("./prompt-outbox.ts").OutboxID;
+    result: PromptEvidence;
+  };
+  "session.outbox.consent": {
+    params: import("./prompt-outbox.ts").OutboxID & { boundary: string };
+    result: { queued: boolean };
+  };
   "session.shell": { params: ShellInput; result: SubmissionReceipt };
+  "shell.terminate": {
+    params: { sessionID: string; shellID: string };
+    result: null;
+  };
   "session.command": {
     params: Omit<CommandInput, "arguments"> & { arguments?: string };
     result: SubmissionReceipt;
@@ -277,6 +425,15 @@ export interface RpcMethods
     params: { refs: HistoryAttachmentRef[] };
     result: { items: HistoryAttachment[] };
   };
+  "images.list": {
+    params: {
+      sessions: Pick<
+        import("./task-images.ts").TaskImagePageInput,
+        "id" | "before"
+      >[];
+    } & Omit<import("./task-images.ts").TaskImagePageInput, "id" | "before">;
+    result: import("./task-images.ts").TaskImagePage[];
+  };
   "find.files": {
     params: { sessionID: string; query?: string };
     result: FileMatch[];
@@ -294,7 +451,10 @@ export interface RpcMethods
     params: { sessionID: string; path: string };
     result: null;
   };
-  "session.abort": { params: { sessionID: string }; result: null };
+  "session.abort": {
+    params: { sessionID: string; recoverOutbox?: true };
+    result: null;
+  };
   "session.withdraw": {
     params: { sessionID: string; messageID: string };
     result: WithdrawReceipt;
@@ -343,6 +503,15 @@ export interface CoreRequestReceipts {
   "form-replied": { completed: true };
   "form-cancelled": { completed: true };
   "session-created": CreatedSessionReceipt;
+  "task-create-pending": import("./inbox.ts").TaskCreateCorrelation & {
+    directory: string;
+    name?: string;
+    confirmed?: CreatedSessionReceipt;
+  };
+  "task-session-created": {
+    task: import("./inbox.ts").TaskRecord;
+    session: CreatedSessionReceipt;
+  };
   "session-rename-intent": { sessionID: string; title: string };
   "session-boundary-intent": {
     sessionID: string;
@@ -357,6 +526,9 @@ export interface CoreRequestReceipts {
     after?: number;
   };
   "prompt-sent": { completed: true; submission?: PromptReceipt };
+  "prompt-outbox-enqueued": import("./prompt-outbox.ts").OutboxWriteReceipt;
+  "prompt-outbox-recalled": { recalled: boolean };
+  "prompt-outbox-retried": { queued: boolean };
   "prompt-selection": {
     sessionID: string;
     agent?: string;
@@ -364,6 +536,7 @@ export interface CoreRequestReceipts {
     variant?: string;
   };
   "shell-settled": { completed: true; submission?: SubmissionReceipt };
+  "shell-terminated": { completed: true };
   "command-settled": { completed: true; submission?: SubmissionReceipt };
   "interrupt-sent": { completed: true };
   "prompt-withdrawal": WithdrawReceipt;

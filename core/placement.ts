@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+
+export type PlacementScope = Readonly<{
+  directory: string;
+  projectID?: string;
+  waitFor?: Extract<
+    import("@otk/protocol").DesiredExecution,
+    { mode: "container" }
+  >;
+}>;
+
+/** During the singleton rollout, only registered targets can change routing.
+ * Unmaterialized policy does not activate a profile or select a lower scope. */
+export class PlacementResolver {
+  constructor(
+    readonly defaultInstance = "host",
+    readonly desiredInstance: (scope: PlacementScope) => string | undefined =
+      () => undefined,
+    readonly exists: (id: string) => boolean = (id) => id === defaultInstance,
+  ) {}
+
+  resolve(scope: PlacementScope): string {
+    const desired = this.desiredInstance(scope);
+    return desired !== undefined && this.exists(desired)
+      ? desired
+      : this.defaultInstance;
+  }
+}

@@ -119,7 +119,6 @@ function fixture() {
         parts: [],
       }],
     },
-    siblings: [],
     loading: false,
     paging: false,
     exhausted: true,
@@ -186,7 +185,7 @@ function fixture() {
   };
 }
 
-Deno.test("background archive: group and notice Retry share retained capture and publish the same outcome", async () => {
+Deno.test("background archive: copy Retry preserves the captured draft separately from native Retry", async () => {
   const f = fixture();
   f.quota();
   f.held.resolve();
@@ -204,6 +203,8 @@ Deno.test("background archive: group and notice Retry share retained capture and
     errorFeedback(f.history.state.error)?.diagnosticID,
   );
   await f.revertOwner.retry();
+  assertEquals(retries, 0, "Archive failure is not a native mutation failure");
+  await f.history.retryCopy().catch((cause) => f.history.fail(cause));
   assertEquals(retries, 1);
   assertEquals(f.revertOwner.state.phase, "failed");
   assertEquals(
@@ -298,7 +299,7 @@ Deno.test("background archive: quota failure is FP1-visible before a committing 
       });
     });
     const canceled = sending.then((outcome) =>
-      assertEquals(outcome.kind, "refused")
+      assertEquals(outcome, { kind: "canceled" })
     );
     await turns();
     assertEquals(sent, false);
@@ -439,7 +440,7 @@ Deno.test("background archive: background failure follows its target across sele
       });
     });
     const canceled = sending.then((outcome) =>
-      assertEquals(outcome.kind, "refused")
+      assertEquals(outcome, { kind: "canceled" })
     );
     await waitForPermanence(f.history);
     assertEquals(sent, false);

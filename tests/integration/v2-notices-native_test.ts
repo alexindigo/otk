@@ -26,7 +26,7 @@ import { resources, tempDir, withResources } from "../support/resources.ts";
 /** Match the client page consumer: the baseline and its sealed replay are one read. */
 function pageMessages(page: Pick<MessagePage, "items" | "catchup">): Message[] {
   const projection = createTranscriptProjection();
-  projection.replace(page.items);
+  projection.reset(page.items);
   for (const { event } of page.catchup) projection.apply(event);
   return projection.messages();
 }
@@ -66,7 +66,7 @@ async function observed(
     content: (_id, op) => projection.apply(op),
   });
   adapter.core.subscriptions(id, 1);
-  projection.replace(pageMessages(await adapter.core.listMessages(id, {})));
+  projection.reset(pageMessages(await adapter.core.listMessages(id, {})));
   return { adapter, projection, errors, removed, connections };
 }
 function record(message: Message) {
@@ -849,26 +849,26 @@ Deno.test({
           native,
           target.id,
         );
-      // Acquire a native page before the independent outcomes arrive, then join
-      // its read with live delivery. MessagePage carries new rows in catchup.
-      const readPage = adapter.transcript.reader.page.bind(
-        adapter.transcript.reader,
-      );
+      // Hold after both native and retained history are in the baseline, but
+      // before replay is sealed. Holding the native read alone still lets the
+      // retained read pick up the failed child's notice as a baseline row.
+      const reader = adapter.transcript.reader;
+      const readInbox = reader.inbox;
       const captured = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
       let hold = true;
-      adapter.transcript.reader.page = async (...args) => {
-        const page = await readPage(...args);
-        if (hold) {
+      reader.inbox = async (...args) => {
+        const result = await readInbox.apply(reader, args);
+        if (hold && args[0] === target.id) {
           hold = false;
           captured.resolve();
           await release.promise;
         }
-        return page;
+        return result;
       };
       resources().defer("release overlapping notice page", () => {
         release.resolve();
-        adapter.transcript.reader.page = readPage;
+        reader.inbox = readInbox;
       });
       const overlapping = adapter.core.listMessages(target.id, {});
       await captured.promise;
@@ -879,8 +879,11 @@ Deno.test({
         return p?.kind === "external" && p.activity?.title === "failed" &&
           p.activity.entity?.label === "Explore";
       };
+      const parentFailed = (m: Message) =>
+        m.role === "assistant" &&
+        !!m.error?.message.includes("The usage limit has been reached");
       const rows = await waitFor(() => projection.messages(), (rows) =>
-        rows.some(failed), 30000);
+        rows.some(failed) && rows.some(parentFailed));
       const notice = record(rows.find(failed)!);
       assert(notice?.kind === "external" && notice.activity?.tone === "error");
       assert(notice.activity.child?.sessionID);
@@ -897,17 +900,11 @@ Deno.test({
       );
       const replayed = pageMessages(concurrent);
       assert(replayed.some(failed));
-      assert(replayed.some((m) =>
-        m.role === "assistant" &&
-        m.error?.message.includes("The usage limit has been reached")
-      ));
+      assert(replayed.some(parentFailed));
       const snapshot = pageMessages(
         await adapter.core.listMessages(target.id, {}),
       );
-      assert(snapshot.some((m) =>
-        m.role === "assistant" &&
-        m.error?.message.includes("The usage limit has been reached")
-      ));
+      assert(snapshot.some(parentFailed));
       assert(snapshot.some(failed));
       native.proxy.freeze();
       try {

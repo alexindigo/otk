@@ -2,6 +2,7 @@
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
+import { expectOtkNotice } from "../../pages/otk-notice.ts";
 
 test.use({ profile: "contract-messages-pending-inventory" });
 test(
@@ -18,24 +19,42 @@ test(
       { form: string; permission: string; inboxReads: number }
     >();
     await openSession(state, page, values.form);
-    const notice = page.locator(".otk-session-notice");
+    const reason = "Queued messages aren't available on this server.";
+    const expectInboxNotice = () =>
+      expectOtkNotice(page, {
+        title: "Queued messages unavailable",
+        kind: "info",
+        lifetime: "timed",
+        reason,
+      });
+    await page.clock.install();
+    const { card: notice, trigger } = await expectInboxNotice();
     await expect(page.locator(".otk-messages")).toContainText(
       "The transcript is still available.",
     );
-    await expect(notice).toHaveCount(1);
-    await expect(notice).toHaveAccessibleName(
-      "Queued messages aren't available on this server.",
+    await expect(notice.getByRole("status")).toHaveAccessibleName(
+      new RegExp(
+        `^Queued messages unavailable: .*${reason.replaceAll(".", "\\.")}$`,
+      ),
     );
-    await expect(notice).toHaveAttribute("role", "status");
-    await expect(notice).toHaveClass(/is-info/);
-    await expect(notice).not.toHaveClass(/is-error/);
-    await expect(notice.getByRole("button", { name: "Details", exact: true }))
-      .toBeVisible();
+    await expect(notice.locator(":scope > .otk-surface")).toHaveAttribute(
+      "data-signal",
+      "info",
+    );
+    await expect(trigger).toBeVisible();
+    await expect(page.locator(".otk-session-notice")).toHaveCount(0);
+    const transcript = page.locator(".otk-messages");
+    const expectTranscript = async () => {
+      await expect(transcript).toContainText(
+        "The transcript is still available.",
+      );
+      await expect(transcript).not.toContainText(reason);
+      await expect(page.locator(".otk-session-notice")).toHaveCount(0);
+    };
+    await expectTranscript();
     await expect(notice.getByRole("button", { name: /Retry/ })).toHaveCount(0);
     await expect(
-      page.getByRole("alert").filter({
-        hasText: "Queued messages aren't available on this server.",
-      }),
+      page.getByRole("alert").filter({ hasText: reason }),
     ).toHaveCount(0);
     await expect(
       page.getByRole("button", { name: "Retry messages", exact: true }),
@@ -46,29 +65,26 @@ test(
         "data-otk-theme",
         theme,
       );
-      await expect(notice).toHaveCSS(
-        "color",
-        await page.locator(".otk-messages").evaluate((element) =>
-          getComputedStyle(element).color
-        ),
-      );
+      await expect(notice.locator(".otk-surface[data-signal=info]"))
+        .toBeVisible();
       await info.attach(`unsupported-inbox-${theme}`, {
         body: await page.screenshot({ fullPage: true }),
         contentType: "image/png",
       });
     }
+    await page.mouse.move(0, 0);
+    await trigger.blur();
+    await page.clock.runFor(6100);
+    await expect(notice).toHaveCount(0);
     await page.reload();
-    await expect(notice).toHaveCount(1);
-    await expect(page.locator(".otk-messages")).toContainText(
-      "The transcript is still available.",
-    );
+    await expectInboxNotice();
+    await expectTranscript();
     await openSession(state, page, values.permission);
-    await expect(notice).toHaveCount(1);
-    await expect(notice).toHaveAccessibleName(
-      "Queued messages aren't available on this server.",
-    );
+    await expectInboxNotice();
+    await expectTranscript();
     await openSession(state, page, values.form);
-    await expect(notice).toHaveCount(1);
+    await expectInboxNotice();
+    await expectTranscript();
     expect(
       (await state.observe<{ inboxReads: number }>()).inboxReads -
         values.inboxReads,

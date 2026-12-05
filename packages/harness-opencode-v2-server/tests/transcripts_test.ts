@@ -22,6 +22,7 @@ import {
 } from "@otk/protocol";
 const id = ids.encode("ses_fixture");
 const policy: MessagePolicy = {
+  bridgepages: 4,
   prefetchms: 1000,
   prefetchbytes: 100000,
   coolms: 1000,
@@ -573,7 +574,7 @@ Deno.test("V2 all native message kinds are context or controls, never fake real 
   });
   assertEquals(mapped.length, rows.length);
   const projection = createTranscriptProjection();
-  projection.replace(mapped);
+  projection.reset(mapped);
   projection.busy(true);
   assertEquals([...projection.state.queuedIDs], []);
   assertEquals(
@@ -611,7 +612,7 @@ Deno.test("V2 real-user anchors and selection follow seq, not copied clocks or f
   assertEquals(facts.contexts.msg_fork_14.replyTo, "msg_fork_13");
   assertEquals(facts.metadata.prompt?.agent, "plan");
   const projection = createTranscriptProjection();
-  projection.replace(
+  projection.reset(
     [...rows].reverse().flatMap((r) => {
       const m = mapMessage(r, id, facts.contexts[r.id]);
       return m ? [m] : [];
@@ -778,7 +779,7 @@ for (const kind of ["text", "reasoning"] as const) {
     });
     t.subscriptions(id, 1);
     try {
-      projection.replace((await t.page(id)).items);
+      projection.reset((await t.page(id)).items);
       await t.event({
         type: "session.step.started",
         created: 3,
@@ -999,6 +1000,131 @@ Deno.test("V2 untested cutoff scan uses bounded ordinary pages and preserves exa
     order: "desc",
   }, { sessionID: "ses_fixture", limit: 10, cursor: "exact-boundary" }]);
 });
+function boundaryFixture() {
+  const raw = user("msg_boundary"), updates: ContentOp[] = [];
+  const entered = Promise.withResolvers<AbortSignal>(),
+    resume = Promise.withResolvers<void>();
+  const reads = { headers: 0 };
+  const api = {
+    session: {
+      inbox: { list: () => Promise.resolve([]) },
+      message: { get: () => Promise.resolve(raw) },
+      get: () => {
+        reads.headers++;
+        return Promise.resolve({
+          id: "ses_fixture",
+          projectID: "project",
+          location: { directory: "/project" },
+          time: { created: 1, updated: 2 },
+        });
+      },
+    },
+    message: { list: () => Promise.resolve({ data: [raw], cursor: {} }) },
+  };
+  const client = {
+    service: { version: "2.2.6" },
+    read: <T>(run: (api: unknown) => Promise<T>) => run(api),
+  } as unknown as V2Client;
+  const t = new Transcript({
+    client: () => client,
+    policy,
+    facts: async (_input, signal) => {
+      entered.resolve(signal);
+      await resume.promise;
+      signal.throwIfAborted();
+      return factsFrom([scalarMessage(raw, 1)], [raw.id]);
+    },
+    content: (_id, op) => updates.push(op),
+    diagnostic() {},
+    invalidated() {},
+  });
+  t.subscriptions(id, 1);
+  return { t, raw, updates, entered, resume, reads };
+}
+
+for (const resubscribe of [false, true]) {
+  Deno.test(`V2 page crosses last unsubscribe (resubscribed: ${resubscribe})`, async () => {
+    const { t, raw, entered, resume, reads } = boundaryFixture();
+    const page = t.page(id);
+    void page.catch(() => {});
+    try {
+      const signal = await entered.promise;
+      t.subscriptions(id, 0);
+      if (resubscribe) t.subscriptions(id, 1);
+      assertEquals(signal.aborted, false);
+      resume.resolve();
+      const first = await page;
+      assertEquals(first.items.map(({ id }) => id), [raw.id]);
+      if (!resubscribe) t.subscriptions(id, 1);
+      const next = await t.page(id);
+      assertEquals(next.clock.epoch === first.clock.epoch, resubscribe);
+      assertEquals(reads.headers, resubscribe ? 1 : 2);
+    } finally {
+      resume.resolve();
+      await page.catch(() => {});
+      await t.stop();
+    }
+  });
+}
+
+for (const fence of ["invalidate", "disconnect", "stop"] as const) {
+  Deno.test(`V2 ${fence} still cancels a page across last unsubscribe`, async () => {
+    const { t, entered, resume } = boundaryFixture();
+    const page = t.page(id);
+    void page.catch(() => {});
+    let stopping: Promise<void> | undefined;
+    try {
+      const signal = await entered.promise;
+      t.subscriptions(id, 0);
+      assertEquals(signal.aborted, false);
+      if (fence === "invalidate") t.invalidate(id);
+      else if (fence === "disconnect") t.disconnect();
+      else stopping = t.stop();
+      resume.resolve();
+      await assertRejects(() => page, DOMException);
+    } finally {
+      resume.resolve();
+      await page.catch(() => {});
+      await (stopping ?? t.stop());
+    }
+  });
+}
+
+for (const fail of [false, true]) {
+  Deno.test(`V2 inbox delivery owns its projection across last unsubscribe (native error: ${fail})`, async () => {
+    const { t, raw, updates, entered, resume } = boundaryFixture();
+    const delivery = t.event({
+      type: "session.inbox.delivered",
+      data: { sessionID: "ses_fixture", inboxID: raw.id },
+    });
+    void delivery.catch(() => {});
+    const unavailable = new Error("Native delivery facts unavailable");
+    try {
+      const signal = await entered.promise;
+      t.subscriptions(id, 0);
+      assertEquals(signal.aborted, false);
+      if (fail) {
+        resume.reject(unavailable);
+        assert(await delivery.catch((error) => error) === unavailable);
+      } else {
+        t.subscriptions(id, 1);
+        resume.resolve();
+        await delivery;
+        assertEquals(
+          updates.flatMap((op) =>
+            op.op === "message.upsert" ? [op.message.id] : []
+          ),
+          [raw.id],
+        );
+      }
+    } finally {
+      resume.resolve();
+      await delivery.catch(() => {});
+      await t.stop();
+    }
+  });
+}
+
 Deno.test("V2 unsubscribe cancels and joins an in-flight reconnect body backfill", async () => {
   const entered = Promise.withResolvers<AbortSignal>(),
     outer = new AbortController();
@@ -1088,7 +1214,7 @@ Deno.test("V2 stale completed page cannot retire a newer retry or restore its fi
   });
   t.subscriptions(id, 1);
   try {
-    projection.replace((await t.page(id)).items);
+    projection.reset((await t.page(id)).items);
     block = true;
     const reading = t.page(id);
     await entered.promise;
@@ -1111,7 +1237,7 @@ Deno.test("V2 stale completed page cannot retire a newer retry or restore its fi
       ),
       false,
     );
-    projection.replace(page.items);
+    projection.reset(page.items);
     for (const { event } of page.catchup) projection.apply(event);
     assertEquals(
       projection.messages()[0].parts.some((p) =>
@@ -1423,6 +1549,17 @@ for (const failure of ["none", "hidden", "retained"] as const) {
       const controller = new AbortController();
       controller.abort();
       await assertRejects(() => t.snapshot(id, undefined, controller.signal));
+      if (failure === "none") {
+        const detached = await t.snapshot(id);
+        assert(detached.older);
+        const expected = await t.snapshot(id, detached.older);
+        t.subscriptions(id, 0);
+        assert(t.replay.clock(id).epoch !== live.clock.epoch);
+        const next = await t.snapshot(id, detached.older);
+        assertEquals(next.items, expected.items);
+        t.invalidate(id);
+        await assertRejects(() => t.snapshot(id, detached.older!));
+      }
     } finally {
       await t.stop();
     }

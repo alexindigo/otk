@@ -57,9 +57,9 @@ export function historyDraft(entry: HistoryEntry): Draft {
     if (
       part.kind === "file" &&
       (part.source === "upload" || part.source === "history") &&
-      part.mime.startsWith("image/") && !draft.input.includes(token)
+      part.mime.startsWith("image/")
     ) {
-      draft.chips.push({ id: randomID(), label: token, part });
+      draft.chips.push({ id: randomID(), label: `Image ${count}`, part });
       continue;
     }
     let start = draft.input.indexOf(token, cursor);

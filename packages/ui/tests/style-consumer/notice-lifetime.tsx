@@ -5,21 +5,27 @@ import {
   errorFeedback,
   type Feedback,
   type FeedbackOwner,
+  operationFailure,
   type RevertStrip,
   type SessionRevert,
   type SessionRevertState,
 } from "@otk/client";
 import { DEFAULT_PREFS } from "@otk/protocol";
 import SessionView from "../../components/SessionView.tsx";
+import { registerTextPart } from "../../components/parts/TextPart.tsx";
 import {
   type SessionPorts,
   SessionProvider,
 } from "../../registries/session.tsx";
 import { solidState } from "../../state/binding.ts";
+import { bindSessionPresentation } from "../../state/session-presentation.ts";
+import { useUiRegistries } from "../../registries/context.tsx";
 import { useCommandPorts } from "../../keyboard/context.tsx";
 import "./notice-lifetime.css" with { type: "text" };
 
 export default function NoticeLifetime(props: { structured?: boolean } = {}) {
+  const { commands, reportOperation } = useCommandPorts();
+  registerTextPart(useUiRegistries().parts);
   let value: Feedback | undefined;
   const listeners = new Set<() => void>();
   const feedback: FeedbackOwner = {
@@ -33,10 +39,14 @@ export default function NoticeLifetime(props: { structured?: boolean } = {}) {
     fail() {},
     clear() {},
   };
-  styleTest.feedback = (mode) => {
-    value = mode === "error" && props.structured
+  const publishFeedback = (
+    mode: "clear" | "pending" | "connection" | "error",
+  ) => {
+    value = mode === "error"
       ? errorFeedback(
-        "The requested change was refused. Your input is kept. Review the target and try again when it is available. END OF REASON",
+        props.structured
+          ? "The requested change was refused. Your input is kept. Review the target and try again when it is available. END OF REASON"
+          : "Could not finish this action. Try again",
         {
           actionLabel: "Sending prompt",
           target: {
@@ -52,14 +62,38 @@ export default function NoticeLifetime(props: { structured?: boolean } = {}) {
         kind: mode,
         text: mode === "pending"
           ? "Sending response"
+          : mode === "connection"
+          ? "Reconnecting. Your pending action is kept."
           : "Could not finish this action. Try again",
       };
     listeners.forEach((listener) => listener());
+    if (mode === "error" && value?.failure) {
+      reportOperation?.(operationFailure(value));
+    }
   };
+  styleTest.feedback = publishFeedback;
+  styleTest.reconnectNotice = () => publishFeedback("connection");
   const drafts = createDrafts(solidState), write = drafts.writer("notice");
   const operation = solidState<SessionRevertState>({
     pending: "undo",
     phase: "staging",
+    // Exercise the retained disclosure alongside 2.145's feedback. The
+    // shared 2.114 fold only renders a control when there is a body to open.
+    messages: [{
+      id: "prompt",
+      sessionID: "tstv1-notice",
+      role: "user",
+      time: { created: 1 },
+      parts: [{
+        id: "prompt-text",
+        kind: "text",
+        synthetic: false,
+        blocks: [{
+          b: "paragraph",
+          inline: [{ i: "text", text: "Captured prompt" }],
+        }],
+      }],
+    }],
     record: {
       boundaryID: "prompt",
       messageIDs: ["prompt"],
@@ -67,18 +101,21 @@ export default function NoticeLifetime(props: { structured?: boolean } = {}) {
       prompt: { input: "Captured prompt", mode: "normal", parts: [], time: 1 },
     },
   });
-  styleTest.failRollback = () =>
+  styleTest.failRollback = () => {
+    const error = errorFeedback(
+      "The requested change was refused. Your input is kept. Review the target and try again when it is available. END OF REASON",
+      {
+        actionLabel: "Restoring prompts",
+        target: { label: "Retained conversation" },
+      },
+    );
     operation.update((state) => {
       state.pending = undefined;
       state.phase = "failed";
-      state.error = errorFeedback(
-        "The requested change was refused. Your input is kept. Review the target and try again when it is available. END OF REASON",
-        {
-          actionLabel: "Restoring prompts",
-          target: { label: "Retained conversation" },
-        },
-      );
+      state.error = error;
     });
+    reportOperation?.(operationFailure(error));
+  };
   const rollback: SessionRevert = {
     state: operation.state,
     matches: () => true,
@@ -129,7 +166,6 @@ export default function NoticeLifetime(props: { structured?: boolean } = {}) {
       }
     });
   };
-  const { commands } = useCommandPorts();
   onSettled(() =>
     commands.register({
       id: "session.restore",
@@ -160,6 +196,15 @@ export default function NoticeLifetime(props: { structured?: boolean } = {}) {
     attachments: (parts) => Promise.resolve(parts),
     feedback,
   };
+  const presentation = bindSessionPresentation({
+    rollback,
+    feedback,
+    retry: () => Promise.resolve(),
+    failures: () => ({
+      target: { sidecarId: "local", sessionID: "tstv1-notice" },
+      transcript: { messageIDs: [] },
+    }),
+  });
   return (
     <div class="notice-lifetime-scene" data-restores={restores()}>
       <SessionProvider ports={ports}>
@@ -182,15 +227,13 @@ export default function NoticeLifetime(props: { structured?: boolean } = {}) {
           connected
           prefs={DEFAULT_PREFS}
           permissions={[]}
-          siblings={[]}
           onOpenChild={() => {}}
-          child={false}
           revert={null}
           busy={false}
           rollback={rollback}
+          presentation={presentation}
           strip={strip()}
           onOlder={() => Promise.resolve()}
-          onRetry={() => Promise.resolve()}
           onDraft={write}
           onPrompt={() => Promise.resolve()}
           activity={() => ({ running: false, unstarted: 0 })}

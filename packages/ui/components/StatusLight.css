@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: LGPL-3.0-only */
 .otk-status-light {
-  --lamp-size: calc(10 * var(--otk-unit));
+  --lamp-size: var(--status-light-size);
   /* Construction stays local; semantic gel paint comes from the active theme. */
   --lamp-color: var(--status-light-none);
   display: inline-grid;
@@ -10,6 +10,9 @@
   height: var(--lamp-size);
   flex: 0 0 var(--lamp-size);
   vertical-align: middle;
+}
+:root {
+  --status-light-size: calc(10 * var(--otk-unit));
 }
 .otk-status-light[data-small] {
   --lamp-size: calc(8 * var(--otk-unit));

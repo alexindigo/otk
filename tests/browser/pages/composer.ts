@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../support/prompt.ts";
 import { expect, type Page } from "@playwright/test";
 import type { TestState } from "../fixtures/test-state.ts";
 import type { wire } from "../fixtures/wire.ts";
+import { send } from "./primary-action.ts";
 
-export const prompt = (page: Page) => page.locator("textarea[name=prompt]");
-export const chips = (page: Page) => page.locator(".otk-prompt-chip");
+export const prompt = promptBox;
+export const chips = (page: Page) => page.locator(".otk-prompt-pill");
 export const pendingChips = (page: Page) =>
   chips(page).and(page.locator("[aria-busy=true]"));
 export const readyChips = (page: Page) =>
   chips(page).and(page.locator("[aria-busy=false]"));
 /** Submission readiness is separate from chip paint and native turn idle. */
 export async function sendPrompt(page: Page) {
-  await expect(page.locator(".otk-send-button:not(:disabled)")).toBeVisible();
+  await expect(send(page)).toBeVisible();
+  await expect(send(page)).toHaveAccessibleName("Send");
+  await expect(send(page)).toBeEnabled();
   await expect(prompt(page)).toBeFocused();
   await page.keyboard.press("Enter");
 }
@@ -91,7 +95,7 @@ export async function upload(
       );
     }
     document.querySelector(
-      kind === "paste" ? "textarea[name=prompt]" : ".otk-prompt",
+      kind === "paste" ? ".otk-prompt-input" : ".otk-prompt",
     )!.dispatchEvent(
       kind === "paste"
         ? new ClipboardEvent("paste", { bubbles: true, clipboardData: data })

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
-import { openWorkLogs } from "../../pages/transcript.ts";
+import { openLatestWork } from "../../pages/transcript.ts";
 
 test.describe("file-change preference", () => {
   test.use({ profile: "contract-messages-collapse" });
@@ -10,7 +11,7 @@ test.describe("file-change preference", () => {
   }, async ({ isolatedState: state, page }) => {
     await page.setViewportSize({ width: 1280, height: 900 });
     await page.goto(`${state.url}/#/local/tstv1-core`);
-    await openWorkLogs(page);
+    await openLatestWork(page);
     await expect(page.locator(".otk-tool-line")).toHaveCount(4);
     await expect(page.locator(".otk-turn-usage > button")).toBeAttached();
     const check = async (open: boolean) => {
@@ -41,11 +42,12 @@ test.describe("file-change preference", () => {
       true,
     );
     for (const tool of ["edit", "patch"]) {
-      await expect(page.locator(`[data-tool=${tool}] .otk-tool-target`))
+      const row = page.locator(`.otk-work-run:has([data-tool=${tool}])`);
+      await expect(row.locator(".otk-work-run-preview"))
         .toHaveText(`${tool}.ts`);
-      await expect(page.locator(`[data-tool=${tool}] .otk-tool-add`))
+      await expect(row.locator(".otk-work-add"))
         .toHaveText("+1");
-      await expect(page.locator(`[data-tool=${tool}] .otk-tool-del`))
+      await expect(row.locator(".otk-work-del"))
         .toHaveText("−1");
     }
     for (const tool of ["edit", "write", "patch"]) {
@@ -62,7 +64,7 @@ test.describe("file-change preference", () => {
       "const written = true;",
     );
     await page.reload();
-    await openWorkLogs(page);
+    await openLatestWork(page);
     await check(false);
     await page.locator(".otk-display-menu > button").click();
     await expect(page.locator("input[name=collapseFileChanges]")).not
@@ -74,7 +76,7 @@ test.describe("file-change preference", () => {
       false,
     );
     await page.reload();
-    await openWorkLogs(page);
+    await openLatestWork(page);
     await check(true);
     await page.locator("[data-tool=edit] .otk-tool-toggle").click();
     await state.product("prefs.set", {
@@ -94,7 +96,7 @@ test.describe("file-change preference", () => {
     await expect(page.locator("[data-tool=patch] .otk-tool-body"))
       .toBeVisible();
     await page.reload();
-    await openWorkLogs(page);
+    await openLatestWork(page);
     await check(true);
     await state.product("prefs.set", {
       key: "collapseFileChanges",
@@ -102,7 +104,7 @@ test.describe("file-change preference", () => {
     });
     await check(false);
     await page.reload();
-    await openWorkLogs(page);
+    await openLatestWork(page);
     await check(false);
   });
 });
@@ -127,29 +129,32 @@ for (const picker of [false, true]) {
       );
       await expect(page.locator(".otk-context-meter > span").first())
         .toHaveText("1 token");
+      // D102: the plain ModeControl face has its own slot in settings.
       await expect(
-        page.locator(
-          picker
-            ? ".otk-agent-picker .otk-composer-agent"
-            : ".otk-prompt-context > span",
-        ).first(),
+        picker
+          ? page.locator(".otk-agent-picker .otk-composer-agent").first()
+          : page.getByRole("group", {
+            name: "Next message settings",
+            exact: true,
+          }).locator(".otk-composer-mode-slot > .otk-prompt-setting"),
       ).toHaveText("Default agent");
-      await expect(page.locator(".otk-composer-model-name")).toHaveText(
-        "Default model",
-      );
+      await expect(page.locator(".otk-composer-model-name:not([inert] *)"))
+        .toHaveText(
+          "Default model",
+        );
       if (picker) {
         await expect(page.locator(".otk-agent-picker > button"))
           .toHaveAttribute("aria-label", "Agent: Default agent");
       } else {
-        await page.locator("textarea[name=prompt]").evaluate((element) => {
+        await promptBox(page).evaluate((element) => {
           const data = new DataTransfer();
           data.setData("text/plain", "long pasted line ".repeat(20));
           element.dispatchEvent(
             new ClipboardEvent("paste", { bubbles: true, clipboardData: data }),
           );
         });
-        await expect(page.locator(".otk-prompt-chip")).toContainText(
-          "[Pasted ~1 line]",
+        await expect(page.locator(".otk-prompt-pill")).toContainText(
+          "Pasted 339 chars",
         );
         await state.controller.call("scenario", {
           lease: state.lease.lease,

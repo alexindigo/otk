@@ -1,8 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Capabilities } from "@otk/harness";
-import type { PermissionReply, PromptInput } from "@otk/protocol";
+import type {
+  PermissionReply,
+  PermissionRequest,
+  PromptInput,
+} from "@otk/protocol";
 import { fixture } from "./config.ts";
-import { coreBackendFixture } from "./core-backend.ts";
+import {
+  coreBackendFixture,
+  publishFixturePermissions,
+} from "./core-backend.ts";
 import { inboxBrowserFixture } from "./inbox-browser.ts";
 import { consumerAssets } from "./consumer-builds.ts";
 import { publicUiScenario } from "./public-ui-scenario.ts";
@@ -36,10 +43,66 @@ export async function menusScenario(profile: Profile) {
     });
   };
   const capabilities: Capabilities = {};
+  const permission: PermissionRequest = {
+    id: "permission",
+    sessionID: "tstv1-core",
+    kind: "bash",
+    title: "Probe",
+    time: 1,
+    detail: { kind: "bash", command: "true" },
+    patterns: ["true"],
+    alwaysPatterns: ["true"],
+  };
+  const pendingPermissions = () => replies.length ? [] : [permission];
   if (profile === "contract-menus-hints") {
     capabilities.prompt = {
       prompt: (input) => {
         sends.push(input);
+        const part = input.parts[0];
+        if (!input.messageID || part?.kind !== "text") {
+          throw new Error("The shortcut fixture expects a text prompt");
+        }
+        // A successful response alone cannot settle the delivery queue.
+        const now = Date.now();
+        f.app.connections.content(input.sessionID, {
+          op: "message.upsert",
+          message: {
+            id: input.messageID,
+            sessionID: input.sessionID,
+            role: "user",
+            time: { created: now },
+            parts: [{
+              id: "shortcut-prompt",
+              kind: "text",
+              synthetic: false,
+              blocks: [{
+                b: "paragraph",
+                inline: [{ i: "text", text: part.text }],
+              }],
+            }],
+          },
+        });
+        f.app.connections.content(input.sessionID, {
+          op: "message.upsert",
+          message: {
+            id: `${input.messageID}-reply`,
+            sessionID: input.sessionID,
+            replyTo: input.messageID,
+            role: "assistant",
+            time: { created: now + 1, completed: now + 1 },
+            agent: input.agent ?? "build",
+            model: { provider: "fixture", model: "default" },
+            interrupted: false,
+            tokens: {
+              input: 0,
+              output: 0,
+              reasoning: 0,
+              cache: { read: 0, write: 0 },
+            },
+            cost: null,
+            parts: [],
+          },
+        });
         return Promise.resolve();
       },
       abort: () => {
@@ -51,19 +114,14 @@ export async function menusScenario(profile: Profile) {
   }
   if (profile === "contract-menus-permission") {
     capabilities.permissions = {
-      listPermissions: () =>
-        Promise.resolve([{
-          id: "permission",
-          sessionID: "tstv1-core",
-          kind: "bash",
-          title: "Probe",
-          time: 1,
-          detail: { kind: "bash", command: "true" },
-          patterns: ["true"],
-          alwaysPatterns: ["true"],
-        }]),
+      listPermissions: () => Promise.resolve(pendingPermissions()),
       replyPermission: (input) => {
         replies.push(input);
+        publishFixturePermissions(
+          f.app,
+          permission.sessionID,
+          pendingPermissions(),
+        );
         return Promise.resolve();
       },
     };
@@ -98,13 +156,23 @@ export async function menusScenario(profile: Profile) {
     : await inboxBrowserFixture(
       root,
       [],
-      profile === "contract-menus-content"
+      profile === "contract-menus-content" ||
+        profile === "contract-menus-work-reveal"
         ? { "tstv1-otk": menusMessages }
         : {},
       profile === "contract-menus-context"
         ? await consumerAssets("context")
+        : profile === "contract-menus-work-reveal"
+        ? await consumerAssets("panel")
         : undefined,
     );
+  if (capabilities.permissions) {
+    publishFixturePermissions(
+      f.app,
+      permission.sessionID,
+      pendingPermissions(),
+    );
+  }
   if ("add" in f) {
     f.add({ ...f.entries[0], id: "tstv1-second", title: "Second session" });
     for (let n = 1; n < 10; n++) {
@@ -177,6 +245,13 @@ export async function menusScenario(profile: Profile) {
               });
             }
             f.update("tstv1-otk", { parentID: "tstv1-r2-session-9" });
+            return null;
+          }
+          if (
+            "update" in f && frame.params.action === "release" &&
+            frame.params.sessionID === "tstv1-r2-session-2"
+          ) {
+            f.update(frame.params.sessionID, { status: "idle" });
             return null;
           }
           if (

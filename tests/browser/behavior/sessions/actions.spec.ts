@@ -1,20 +1,163 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { readFile } from "node:fs/promises";
 import type { Page } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
-import { openSession } from "../../fixtures/wire.ts";
+import { openSession, wire } from "../../fixtures/wire.ts";
 import {
   compactionBoundary,
   expectCompactionSummary,
   prompt,
   revealAcquired,
+  settledNativeReply,
   toolScript,
 } from "../../pages/transcript.ts";
-import { contextMenu, sessionContext } from "../../pages/sessions.ts";
+import {
+  contextMenu,
+  sessionContext,
+  viewByUrl,
+} from "../../pages/sessions.ts";
 import { nativeHistoryCount } from "../../pages/history.ts";
+import { taskCrumb } from "../../pages/crumbs.ts";
 
 test.use({ profile: "revert-native" });
+
+for (const placement of ["discovered", "assigned", "closed"] as const) {
+  test(`sessions.D103-fork-${placement}-places-and-opens`, {
+    tag: ["@sessions", "@isolated"],
+  }, async ({ isolatedState: state, page }) => {
+    const source = await state.native<{ id: string }>("/session", "POST", {
+      title: "Fork source",
+    });
+    const task = placement === "discovered"
+      ? undefined
+      : await state.product("tasks.create", {
+        directory: state.directory,
+        name: "Source task",
+        sessions: [source.id],
+      });
+    const frames = await wire(page);
+    await openSession(state, page, source.id);
+    if (placement === "closed") {
+      await state.product("tasks.close", { id: task!.id });
+      await expect(page.locator(`[data-tab="${task!.id}"]`)).toHaveCount(0);
+    }
+    frames.hold((frame, request) =>
+      frame.t === "request.result" && request?.method === "session.fork"
+    );
+    try {
+      await sessionContext(
+        page,
+        `[data-session="${source.id}"]`,
+        "session.fork",
+      );
+      await expect(
+        page.locator(`.otk-session-row[data-session="${source.id}"]`).first(),
+      ).toHaveAttribute("aria-busy", "true");
+      await expect.poll(() => frames.held.length).toBe(1);
+    } finally {
+      frames.release();
+    }
+    await expect(page).toHaveURL(/#\/local\//);
+    await expect(page).not.toHaveURL(new RegExp(`${source.id}$`));
+    const forkID = new URL(page.url()).hash.split("/").at(-1)!;
+    const fork = await state.product("session.get", { sessionID: forkID });
+    const records = await state.product("tasks.list", {
+      directory: state.directory,
+    });
+    const saved = records.find(({ sessions }) => sessions.includes(forkID));
+    expect(saved?.sessions).toEqual(task ? [source.id, forkID] : [forkID]);
+    expect(saved?.closed).not.toBe(true);
+    if (task) expect(saved?.id).toBe(task.id);
+    else {
+      expect(saved?.name).toBe(fork.title);
+      expect(records.some(({ sessions }) => sessions.includes(source.id))).toBe(
+        false,
+      );
+    }
+    await expect(taskCrumb(page, forkID)).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    await expect(page.locator(`[data-tab="${saved!.id}"]`)).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    // The fixture's inbox uses a separate view lease. Task selection checks
+    // the saved open marks directly, not just the current session's crumb.
+    expect(
+      (await state.product("tasks.select", {
+        id: saved!.id,
+        preferred: forkID,
+      }))?.sessionID,
+    )
+      .toBe(forkID);
+    if (task) {
+      await viewByUrl(state, page, source.id);
+      await expect(taskCrumb(page, source.id)).toHaveAttribute(
+        "aria-current",
+        "page",
+      );
+      await expect(taskCrumb(page, forkID)).toBeVisible();
+      await page.reload();
+      await expect(taskCrumb(page, forkID)).toBeVisible();
+    } else {
+      await viewByUrl(state, page, source.id);
+      expect(
+        (await state.product("tasks.destination", { sessionID: source.id }))
+          ?.hierarchy?.membership?.kind,
+      )
+        .toBe("unassigned");
+      await page.reload();
+      await page.locator(`[data-tab="${saved!.id}"]`).click();
+      await expect(taskCrumb(page, forkID)).toHaveAttribute(
+        "aria-current",
+        "page",
+      );
+    }
+    expect(frames.sent.some(({ frame }) =>
+      frame.method === "sessions.opened" &&
+      frame.params?.sessionID === forkID && frame.params.opened === true
+    )).toBe(false);
+  });
+}
+
+test("sessions.D103-fork-reopens-without-stealing-focus", {
+  tag: ["@sessions", "@isolated"],
+}, async ({ isolatedState: state, page }) => {
+  const source = await state.native<{ id: string }>("/session", "POST", {
+    title: "Closed source",
+  });
+  const other = await state.native<{ id: string }>("/session", "POST", {
+    title: "Other session",
+  });
+  const task = await state.product("tasks.create", {
+    directory: state.directory,
+    name: "Closed task",
+    sessions: [source.id],
+  });
+  const frames = await wire(page);
+  await openSession(state, page, source.id);
+  await state.product("tasks.close", { id: task.id });
+  await expect(page.locator(`[data-tab="${task.id}"]`)).toHaveCount(0);
+  frames.hold((frame, request) =>
+    frame.t === "request.result" && request?.method === "session.fork"
+  );
+  try {
+    await sessionContext(page, `[data-session="${source.id}"]`, "session.fork");
+    await expect.poll(() => frames.held.length).toBe(1);
+    await viewByUrl(state, page, other.id);
+    const result = await state.product("tasks.select", { id: task.id });
+    expect(result?.task.closed).not.toBe(true);
+    expect(result?.task.sessions).toEqual([source.id, expect.any(String)]);
+    expect(result?.sessionID).toBe(result?.task.sessions[1]);
+  } finally {
+    frames.release();
+  }
+  await expect(page.getByText(/Forked from "Closed source"/)).toBeVisible();
+  await expect(page).toHaveURL(new RegExp(`${other.id}$`));
+});
 interface Message {
   info: {
     id: string;
@@ -29,17 +172,15 @@ interface Message {
 async function deletedDetails(page: Page, id: string, title: string) {
   const row = page.locator(`[data-session="${id}"]`);
   await expect(row).toHaveClass(/is-deleted/);
-  await expect(row).toHaveAttribute(
-    "aria-label",
-    new RegExp("^Deleted session, "),
-  );
-  // Style7 shared ListRow label slot (style7fix note; decision 3).
-  await expect(row.locator(".otk-session-title")).toHaveText(title);
-  await expect(row.locator(".otk-session-title")).toHaveCSS(
+  // Issue 2.96: SidebarRow's action owns the accessible name, not its frame.
+  const action = row.getByRole("button");
+  await expect(action).toHaveAccessibleName(/^Deleted session, /);
+  await expect(row.locator(".otk-sidebar-title-text")).toHaveText(title);
+  await expect(row.locator(".otk-sidebar-title-text")).toHaveCSS(
     "text-decoration-line",
     /line-through/,
   );
-  await row.click();
+  await action.click();
   await expect(page).toHaveURL(new RegExp(`${id}$`));
   const details = page.locator(".otk-deleted-session");
   await expect(details).toContainText(title);
@@ -90,8 +231,12 @@ test("sessions.compact-real-duration-queued-behind-current-work", {
     "busy",
   );
   // A running compaction is active work with the one in-flow progress.
-  await expect(page.locator(".otk-response-progress")).toHaveCount(1);
-  await expect(page.locator(".otk-response-progress")).toBeVisible();
+  await expect(page.locator(".otk-response-progress")).toHaveCount(0);
+  await expect(
+    page.locator(
+      '.otk-boundary[data-phase="live"] .otk-status-light[data-state="working"]',
+    ),
+  ).toBeVisible();
   expect(
     await page.locator(compaction.selector).evaluate((e) =>
       !e.closest(".otk-user-bubble") &&
@@ -157,8 +302,10 @@ test("sessions.compact-real-duration-queued-behind-current-work", {
         hasText: new RegExp(`^${compaction.queuedLabel}$`),
       }),
   ).toBeVisible();
-  // One progress per active turn, even with the next compaction queued.
+  // This turn's unfinished reply still owns progress; a queued compaction
+  // cannot claim it. Live compaction itself is covered above (2.141).
   await expect(page.locator(".otk-response-progress")).toHaveCount(1);
+  await expect(page.locator('.otk-boundary[data-phase="live"]')).toHaveCount(0);
   const history = await state.native<Message[]>(`/session/${s.id}/message`);
   const v2 = state.controller.info!.version.startsWith("2.");
   const queued = v2
@@ -225,15 +372,17 @@ test("sessions.compact-native-http-failure-one-owned-feedback", {
     title: "Compact error",
   });
   await openSession(state, page, s.id);
-  await expect(page.locator(".otk-model-picker")).toBeVisible();
+  await expect(page.locator(".otk-model-picker:not([inert] *)")).toBeVisible();
   await state.controller.call("scenario", {
     lease: state.lease.lease,
     action: "freeze",
   });
   await sessionContext(page, `[data-session="${s.id}"]`, "session.compact");
-  await expect(page.locator(".otk-operation-feedback .otk-control-label"))
-    .toHaveText("Checking whether this finished");
-  await expect(page.locator(".otk-operation-feedback")).toHaveCount(1);
+  const primary = page.locator(".otk-prompt [data-primary-action]");
+  await expect(primary).toHaveAccessibleDescription(
+    /Checking whether this finished/,
+  );
+  await expect(page.locator(".otk-operation-feedback")).toHaveCount(0);
   await expect(page.locator(".otk-session-error")).toHaveCount(0);
   // ERR5 gives this view one full retained presentation, not a second transient
   // copy. A native failure cause remains visible even while outcome is unknown.
@@ -246,10 +395,9 @@ test("sessions.compact-native-http-failure-one-owned-feedback", {
   await expect(
     page.locator(".otk-failure-content").filter({ hasText: "Compact refused" }),
   ).toHaveCount(1);
-  await expect(page.locator(".otk-operation-feedback"))
-    .not.toContainText("Compact refused");
-  await expect(page.locator(".otk-operation-feedback"))
-    .not.toContainText("HTTP 500");
+  await expect(primary).not.toHaveAccessibleDescription(
+    /Compact refused|HTTP 500/,
+  );
   await expect(record.locator(".otk-failure-recovery")).toHaveCount(0);
 });
 
@@ -257,6 +405,16 @@ test(
   "sessions.inclusive-grouped-fork-shared-files-original-draft-and-full-fork",
   { tag: ["@sessions", "@isolated"] },
   async ({ isolatedState: state, page, context }, info) => {
+    const completeTurn = async (id: string, input: string, reply: string) => {
+      await prompt(page, input);
+      // Forking consumes completed history, not the intermediate tool turn.
+      await settledNativeReply(state, id, reply);
+      await expect(page.locator(".otk-messages")).toContainText(reply);
+      await expect(page.locator(`[data-session="${id}"]`)).toHaveAttribute(
+        "data-status",
+        "idle",
+      );
+    };
     const original = await state.native<{ id: string }>("/session", "POST", {
       title: "Fork source",
     });
@@ -265,17 +423,9 @@ test(
       command: "pwd",
       description: "Read shared directory",
     }, "First grouped reply.");
-    await prompt(page, "First prompt");
-    await expect(page.locator(".otk-messages")).toContainText(
-      "First grouped reply.",
-    );
-    await expect(page.locator(`[data-session="${original.id}"]`))
-      .toHaveAttribute("data-status", "idle");
+    await completeTurn(original.id, "First prompt", "First grouped reply.");
     await state.queue(["Second reply."]);
-    await prompt(page, "Second prompt");
-    await expect(page.locator(".otk-messages")).toContainText("Second reply.");
-    await expect(page.locator(`[data-session="${original.id}"]`))
-      .toHaveAttribute("data-status", "idle");
+    await completeTurn(original.id, "Second prompt", "Second reply.");
     await revealAcquired(page, "[data-role=assistant]");
     // WP2: reply identity is now the shared entity pill.
     await page.locator("[data-role=assistant] .otk-entity-pill").first()
@@ -284,13 +434,18 @@ test(
       '[data-role=assistant] [data-message-command="reply.fork"]',
     ).first().click();
     await expect(page).not.toHaveURL(new RegExp(`${original.id}$`));
-    await expect(page.locator(".otk-fork-note")).toContainText(
-      "Files are shared with the original.",
+    const forkToast = page.locator(".otk-toast").filter({
+      hasText: /Forked from/,
+    });
+    await expect(forkToast).toBeVisible();
+    await expect(forkToast.locator(".otk-toast-line")).toHaveAccessibleName(
+      /Files are shared with the original/,
     );
+    await forkToast.locator(".otk-toast-close").click();
     const fork = new URL(page.url()).hash.split("/").at(-1)!;
     await expect(page.locator("[data-role=user]")).toHaveCount(1);
     await expect(page.locator("[data-role=assistant]")).toHaveCount(1);
-    await expect(page.locator("textarea[name=prompt]")).toHaveValue("");
+    await expectPrompt(promptBox(page), "");
     expect(
       (await state.native<Message[]>(`/session/${fork}/message`)).map((m) =>
         m.info.role
@@ -310,15 +465,12 @@ test(
       command: "echo shared > fork-shared.txt",
       description: "Write shared file",
     }, "Shared file written.");
-    await prompt(page, "Fork writes a shared file");
-    await expect(page.locator(".otk-messages")).toContainText(
+    await completeTurn(
+      fork,
+      "Fork writes a shared file",
       "Shared file written.",
     );
-    await expect(page.locator(`[data-session="${fork}"]`)).toHaveAttribute(
-      "data-status",
-      "idle",
-    );
-    await expect(page.locator(".otk-fork-note")).toHaveCount(0);
+    await expect(forkToast).toHaveCount(0);
     expect(await readFile(state.directory + "/fork-shared.txt", "utf8")).toBe(
       "shared\n",
     );
@@ -335,14 +487,15 @@ test(
       "data-message-count",
       String(await nativeHistoryCount(state, original.id)),
     );
-    await page.locator("textarea[name=prompt]").fill("Keep original draft");
+    await promptBox(page).fill("Keep original draft");
     await sessionContext(
       page,
       `[data-session="${original.id}"]`,
       "session.fork",
     );
     await expect(page).not.toHaveURL(new RegExp(`${original.id}$`));
-    await expect(page.locator(".otk-fork-note")).toBeVisible();
+    await expect(forkToast).toBeVisible();
+    await forkToast.locator(".otk-toast-close").focus();
     const fullFork = new URL(page.url()).hash.split("/").at(-1)!;
     const history = await state.native<Message[]>(
       `/session/${fullFork}/message`,
@@ -354,18 +507,8 @@ test(
       "data-message-count",
       String(await nativeHistoryCount(state, fullFork)),
     );
-    await expect(page.locator("textarea[name=prompt]")).toHaveValue("");
-    // The viewport's scrollbar belongs below the independent dock feedback.
-    // Its local z-order must not intercept the notice's real pointer target.
-    const dismiss = page.getByRole("button", {
-      name: "Dismiss fork note",
-      exact: true,
-    });
-    const feedbackBox = await page.locator(".otk-composer-feedback")
-      .boundingBox();
-    const inputBox = await page.locator(".otk-composer-frame").boundingBox();
-    expect(feedbackBox!.x).toBe(inputBox!.x);
-    expect(feedbackBox!.width).toBe(inputBox!.width);
+    await expectPrompt(promptBox(page), "");
+    const dismiss = forkToast.locator(".otk-toast-close");
     for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
       await state.product("prefs.set", { key: "theme", value: theme });
       await expect(page.locator("html")).toHaveAttribute(
@@ -386,13 +529,10 @@ test(
         }),
       ).toBe(true);
     }
-    await page.getByRole("button", { name: "Dismiss fork note", exact: true })
-      .click();
-    await expect(page.locator(".otk-fork-note")).toHaveCount(0);
+    await dismiss.click();
+    await expect(forkToast).toHaveCount(0);
     await openSession(state, page, original.id);
-    await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-      "Keep original draft",
-    );
+    await expectPrompt(promptBox(page), "Keep original draft");
   },
 );
 
@@ -415,7 +555,7 @@ test(
       "busy",
     );
     for (
-      const [origin, selector] of [["tab", `[data-tab="${s.id}"]`], [
+      const [origin, selector] of [[
         "chip",
         `[data-crumb="${s.id}"]`,
       ], ["row", `[data-session="${s.id}"]`]]
@@ -435,15 +575,16 @@ test(
       await page.keyboard.insertText(`Renamed from ${origin}`);
       await page.keyboard.press("Enter");
       await expect(editor).toHaveCount(0);
-      await expect(page.locator(`[data-session="${s.id}"] .otk-session-title`))
-        .toHaveText(`Renamed from ${origin}`);
+      // Issue 2.122 closes the editor on submit, not on rename settlement.
+      await expect(page.locator(selector).locator(".otk-rename-pending"))
+        .toHaveCount(0);
+      const label = page.locator(
+        `[data-session="${s.id}"] .otk-sidebar-title-text`,
+      );
+      await expect(label).toHaveText(`Renamed from ${origin}`);
       expect((await state.native<{ title: string }>(`/session/${s.id}`)).title)
         .toBe(`Renamed from ${origin}`);
-      if (origin === "tab") {
-        const task =
-          (await state.product("tasks.list", { directory: state.directory }))
-            .find((task) => task.sessions.includes(s.id))!;
-        expect(task.name).toBe("Renamed from tab");
+      if (origin === "chip") {
         await state.release(finishing.gate);
         await expect(page.locator(`[data-session="${s.id}"]`)).toHaveAttribute(
           "data-status",
@@ -454,10 +595,14 @@ test(
           terminal: (await state.product("sessions.finishes", {}))[s.id] ?? 0,
         });
         await page.reload();
-        await expect(page.locator(`[data-tab="${task.id}"]`)).toBeVisible();
-        await expect(page.locator(`[data-tab="${task.id}"]`)).toContainText(
-          "Renamed from tab",
+        await expect(page.locator('[data-tab="discovered"]')).toHaveAttribute(
+          "aria-selected",
+          "true",
         );
+        expect(
+          (await state.product("tasks.list", { directory: state.directory }))
+            .some((task) => task.sessions.includes(s.id)),
+        ).toBe(false);
         await expect(page.locator(`[data-tab="${s.id}"]`)).toHaveCount(0);
       }
     }
@@ -471,13 +616,15 @@ test(
     await expect(page.locator(".otk-title-editor")).toHaveCount(0);
     await sessionContext(page, `[data-session="${s.id}"]`, "session.rename");
     await page.locator(".otk-title-editor input").fill("Committed on blur");
-    await page.locator("textarea[name=prompt]").click();
+    await promptBox(page).click();
     await expect(page.locator(".otk-title-editor")).toHaveCount(0);
-    await expect(page.locator(`[data-session="${s.id}"] .otk-session-title`))
-      .toHaveText("Committed on blur");
+    const rowTitle = page.locator(
+      `[data-session="${s.id}"] .otk-sidebar-title-text`,
+    );
+    await expect(rowTitle.locator(".otk-rename-pending")).toHaveCount(0);
+    await expect(rowTitle).toHaveText("Committed on blur");
     await page.reload();
-    await expect(page.locator(`[data-session="${s.id}"] .otk-session-title`))
-      .toHaveText("Committed on blur");
+    await expect(rowTitle).toHaveText("Committed on blur");
   },
 );
 
@@ -517,13 +664,13 @@ test(
     const item = page.locator(
       `${contextMenu} [data-context-command="session.delete"]`,
     );
-    await sessionContext(page, `[data-tab="${root.id}"]`);
+    await sessionContext(page, `[data-crumb="${root.id}"]`);
     await item.click();
     await expect(item).toHaveText(
       "Press again to stop and delete, including 1 helper",
     );
     await page.keyboard.press("Escape");
-    await sessionContext(page, `[data-tab="${root.id}"]`);
+    await sessionContext(page, `[data-crumb="${root.id}"]`);
     await item.click();
     await expect(item).toHaveClass(/is-armed/);
     await item.click();
@@ -564,20 +711,17 @@ test("sessions.delete-dirty-guard-pointer-keyboard-disarm-native-removal", {
     { title: "Draft to protect" },
   );
   await openSession(state, page, s.id);
-  await page.locator("textarea[name=prompt]").fill("Keep this unsent draft");
+  await promptBox(page).fill("Keep this unsent draft");
   const dialogs: string[] = [];
-  let accept = false;
   page.on("dialog", (d) => {
     dialogs.push(d.message());
-    void (accept ? d.accept() : d.dismiss());
+    void d.dismiss();
   });
-  await sessionContext(page, `[data-tab="${s.id}"]`, "session.close");
+  await sessionContext(page, `[data-crumb="${s.id}"]`, "session.close");
   await expect(page).toHaveURL(/#project\//);
   expect(dialogs).toEqual([]);
   await openSession(state, page, s.id);
-  await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-    "Keep this unsent draft",
-  );
+  await expectPrompt(promptBox(page), "Keep this unsent draft");
   const item = page.locator(
     `${contextMenu} [data-context-command="session.delete"]`,
   );
@@ -589,17 +733,20 @@ test("sessions.delete-dirty-guard-pointer-keyboard-disarm-native-removal", {
   await expect(item).toHaveText("Press again to delete");
   await item.click();
   await expect(page.locator(contextMenu)).toHaveCount(0);
+  const confirmation = page.getByRole("dialog", { name: "Confirm action" });
+  await expect(confirmation).toContainText("Discard your unsent input");
+  await confirmation.getByRole("button", { name: "Cancel", exact: true })
+    .click();
   expect((await state.native<{ id: string }>(`/session/${s.id}`)).id).toBe(
     s.nativeID,
   );
-  await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-    "Keep this unsent draft",
-  );
-  accept = true;
-  await sessionContext(page, `[data-tab="${s.id}"]`);
+  await expectPrompt(promptBox(page), "Keep this unsent draft");
+  await sessionContext(page, `[data-crumb="${s.id}"]`);
   await item.click();
   await expect(item).toHaveText("Press again to delete");
   await item.click();
+  await confirmation.getByRole("button", { name: "Continue", exact: true })
+    .click();
   await expect(page.locator(`[data-tab="${s.id}"]`)).toHaveCount(0);
   await expect(page).toHaveURL(/#project\//);
   await expect(state.native(`/session/${s.id}`)).rejects.toThrow("404");
@@ -608,7 +755,7 @@ test("sessions.delete-dirty-guard-pointer-keyboard-disarm-native-removal", {
     title: "Empty draft",
   });
   await openSession(state, page, empty.id);
-  await sessionContext(page, `[data-tab="${empty.id}"]`);
+  await sessionContext(page, `[data-crumb="${empty.id}"]`);
   await expect(
     page.locator(`${contextMenu} [data-context-command="session.compact"]`),
   ).toBeVisible();
@@ -626,14 +773,13 @@ test("sessions.delete-dirty-guard-pointer-keyboard-disarm-native-removal", {
   await expect(item).toHaveText("Press again to delete");
   await page.keyboard.press("Tab");
   await expect(page.locator(contextMenu)).toHaveCount(0);
-  await sessionContext(page, `[data-tab="${empty.id}"]`);
+  await sessionContext(page, `[data-crumb="${empty.id}"]`);
   await item.click();
   await expect(item).toHaveText("Press again to delete");
-  const before = dialogs.length;
   await item.click();
   await expect(page.locator(`[data-tab="${empty.id}"]`)).toHaveCount(0);
   await expect(page).toHaveURL(/#project\//);
-  expect(dialogs).toHaveLength(before);
+  expect(dialogs).toEqual([]);
   await expect(state.native(`/session/${empty.id}`)).rejects.toThrow("404");
   await deletedDetails(page, empty.id, "Empty draft");
 });

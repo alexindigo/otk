@@ -13,3 +13,57 @@
   max-height: calc(160 * var(--otk-unit));
   object-fit: contain;
 }
+.otk-image-dialog-context {
+  display: grid;
+  gap: var(--space-1);
+  margin-block-start: var(--space-2);
+  font-size: var(--text-meta);
+}
+.otk-image-dialog-context strong {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+.otk-image-dialog-facts {
+  font-size: var(--text-meta);
+  color: var(--otk-fg-2);
+}
+.otk-image-dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  inline-size: 100%;
+}
+.otk-image-dialog-action,
+.otk-image-dialog-add {
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-row);
+  white-space: nowrap;
+}
+.otk-image-dialog-step svg {
+  display: block;
+  inline-size: 1em;
+  block-size: 1em;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.3;
+}
+.otk-image-dialog-footer-tools {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: var(--space-2);
+  margin-inline-start: auto;
+}
+.otk-image-dialog-add {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+.otk-image-dialog-add[aria-disabled=true] {
+  background: transparent;
+  color: var(--otk-fg-3);
+  cursor: default;
+}

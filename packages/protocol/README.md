@@ -3,12 +3,22 @@
 `projectPlacement` is shared by server archive membership and client layout;
 client re-exports it. The pending C3 behavior is unchanged: working/blocked
 removed checkouts stay live, while unknown-repository checkouts have no
-fabricated live parent. `archiveEntityID` uses the native repository ID, or the
-shared unknown-repository sentinel for that disclosure. Archive state comes from
+fabricated live parent. `archiveEntityID` uses a recorded remote group, the
+instance-qualified native repository identity (legacy: native ID), or the shared
+unknown-repository sentinel for that disclosure. Archive state comes from
 EntityStates' checkout memberships and changes with their states, forms and
 repository identity; clients do not roll up archive rows.
 
 ## Compatibility and deployments
+
+Protocol 29 publishes root-owned task membership and reversible task visibility.
+It fences older clients that would interpret a closed saved task as an open tab
+or reconstruct membership using checkout scope. The `tasks.destination` read
+admits only the keyed session ancestry; `tasks.open` validates that destination
+and its close revision at the mutation boundary. Unassigned hierarchy nodes
+still emit `visibility: "legacy"` for early protocol 29 peers. Current
+Discovered consumers use the root membership verdict, not that compatibility
+marker.
 
 `PROTOCOL_VERSION` changes only for incompatible wire changes. New optional
 fields and ignorable additive messages do not require a bump while existing
@@ -16,16 +26,17 @@ consumers retain their contract. The optional entity map and ignored entity
 operations in 4b785f13 did not require its 20-to-21 bump; 21 remains unchanged.
 
 An incompatible hello receives
-`{t:"error",code:"protocol",reason:"client-outdated",
-protocol,build}` before a
-normal WebSocket close. `build` identifies the serving OTK release
-(`SIDECAR_VERSION`). The `error`/`protocol` discriminator remains stable for
-already-open older clients. They enter their existing protocol-mismatch path
-instead of network retry. New clients retain input custody and expose
-`OTK was updated` with an application-owned Reload action. Reload checkpoints
-feature-owned unsaved state in tab-local session storage before navigation;
-storage refusal leaves the page and work intact. Restored mutation identities
-resume their original receipt, never become a new send.
+`{t:"error",code:"protocol",reason:"client-outdated",protocol,build}` before a
+normal WebSocket close; the discriminator stays stable for already-open older
+clients. `build` is the served bundle identity (a hash of `index.html`), also
+provided in the page bootstrap and welcome as `sidecar.build`. The welcome's
+`sidecar.instance` changes per process start. The connection owner compares
+them: a different build of the page's server means its code is outdated; a new
+instance with the same build is a restart. Protocol 25 lets older tabs that
+check only the protocol receive the legacy error once and Reload through their
+existing path. Reload checkpoints feature-owned unsaved state, checks that the
+server is reachable, then navigates. Refusal leaves the page and work intact.
+Restored mutation identities resume their original receipt, never a new send.
 
 `ascendingID(prefix)` owns time-ordered record identities: twelve hexadecimal
 time/counter characters followed by fourteen base62 random characters. Browser
@@ -129,8 +140,8 @@ these helpers.
 
 ## Public API
 
-Supervision optionally carries `dependencies: { running: number }` independently
-of its unchanged own-session state and native completion token. Aggregate
+An inbox session entity optionally carries a running terminal owner count in
+`dependencies`, independently of its native supervision. Aggregate
 `ProjectStatus` adds `dependencies` between working and none; scalar project
 facts carry optional checkout-based `dependencies` counts. TerminalInfo may
 include `checkout` and `ownerSessionID`; existing session-targeted terminal RPCs
@@ -139,13 +150,22 @@ inbox envelopes and protocol 20 with the paired bundled client, not a claim of
 compatibility with an older lamp renderer. No seen or storage contract changes.
 
 `SessionHierarchyNode` separates global `familyID`/`rootID` and ancestry
-coverage from checkout-local `anchorID`/`projectDirectory`, nearest task
-ownership and mandatory visibility. Core publishes it on index metadata, session
-metadata and structural list rows. `projectSessionHierarchy` is the shared
-neutral projector for the application owner and standalone snapshot consumers.
-Task inheritance is checkout-local by default; `tasksFollowParent` is the opt-in
-Settings toggle. Parent-scoped list queries include children across checkout
-boundaries.
+coverage from checkout-local `anchorID`/`projectDirectory`, task membership and
+mandatory visibility. Core publishes it on index metadata, session metadata and
+structural list rows. Membership follows the proven root across checkouts;
+unknown ancestry stays pending. Stored `tasksFollowParent` preferences no longer
+change membership. `tasks.destination` resolves a session, and `tasks.select`
+resolves a task's current member. `tasks.close` changes visibility without
+removing membership; `tasks.open` uses the observed close revision.
+
+An unassigned membership carries the proven root ID. Readers use
+`discoveredRootID` / `isDiscoveredRoot`; the former `visibility` metadata is no
+longer needed. `rootDirectory` and task entities keyed `discovered/<checkout>`
+are additive scoped facts. These entities carry optional `discovered` root and
+member counts alongside the ordinary lamp and clock. A current paired client
+uses those counts for the project tab. `tasks.moveSession` atomically changes
+one proven root's anchor and returns its destination task, or null for
+Discovered.
 
 Import only `@otk/protocol`; `mod.ts` is the single public entry point.
 
@@ -199,6 +219,12 @@ token. Adapters contribute neutral `SupervisionEvidence` identities and
 inventory freshness; only the core supervision owner interprets them. Legacy
 lifecycle status is not a lamp input. `sessions.seen` requires the captured
 displayed terminal, so delayed acknowledgement cannot consume a newer finish.
+Protocol 25 adds `sessions.acknowledge`: the server captures published unseen
+terminals for a task's Finished helpers or the full session subtree across
+checkouts, then returns the acknowledged session IDs and terminals. The same
+per-user watermarks back both methods. `SessionEvidence.helper` replaces
+`awaitingDelivery`; the three helper dispositions are `running`, `needsYou`, and
+`finished`. Seen helpers leave the roster unless they are working or need input.
 
 `SupervisionEvidence.delivered` carries a proven parent receipt and exact
 covered terminal. The supervision owner's explicit `unseen` fact includes this
@@ -226,6 +252,11 @@ dispatch. Metadata snapshots expose preparing/ready/unavailable and last-good
 values. Contiguous `catalog.chunk` transfers stage one complete kind before
 publication; chunks never expose a partial usable list. Catalogs declare server
 path style and canonical file paths.
+
+An optional `catalog.chunk.state: "refreshing"` marks one complete last-good
+value restored from the server's per-instance, per-directory snapshot. Old
+clients can consume the same chunks as before. The new client shows the retained
+value during replacement without treating it as a completed native acquisition.
 
 The additive `project` and `repository` directory kinds carry harness-provided
 project identity/avatar and working-folder branch/change facts. They share the
@@ -312,10 +343,8 @@ presentations validate and freeze the same control contract. Toggles may declare
 `onValue`/`offValue` to preserve a legacy stored representation while checked
 means on; absent mappings use true/false. UI and command consumers share
 `preferenceToggleValue`, so neither surface coerces or rewrites saved values.
-The visual feature contributes `textSize` as one of `90`, `100`, `110`, `125` or
-`150` (percentage strings), default `100`. Its settings-only segmented control
-uses the same validated registry, storage and broadcast contract; it does not
-contribute a second Display command or browser-local preference. Theme IDs are
+The visual feature contributes `reducedColors` and `animationsOff`. Text size is
+browser-local and does not belong to the preference protocol. Theme IDs are
 bounded, nonempty identifier strings, independent of installed palettes; missing
 palettes resolve to the consumer's dark base at paint time, without changing the
 saved ID. System retains OS-mode base selection. The shipped contract uses
@@ -371,6 +400,15 @@ the original feature-owned legacy contributions; explicit empty/subset lists
 remain authoritative. New extensions are never implicitly available on legacy
 servers.
 
+The optional welcome `roster` names the default and declares each harness
+instance separately. Every declaration uses the same feature-owned capability
+names, without expressing readiness as support. A `harness.target` replacement
+updates just that declaration; the top-level state and terminal status still
+describe the default for older peers. `sidecar.instance` remains the OTK boot
+identity, not a harness ID. The roster is authenticated; public health and page
+bootstrap keep their existing default-harness identity. Old welcomes with no
+roster retain the original omitted/empty capability distinction.
+
 The optional `sessionActions` capability owns title and deletion mutations
 through `rename(sessionID, title)` / `session.rename` and `remove(sessionID)` /
 `session.delete`. It is explicitly advertised and never inferred from a legacy
@@ -386,6 +424,12 @@ sequential parts under an equal session digest revision. Metadata writes and
 digest writes have separate owners over the same identity. Optional `digests`
 contributes owner-scoped priority hints, never a catalog filter or a legacy
 capability promise.
+
+Optional session `owner` is the admitting instance, stable independently of
+which instance is placed at the session's directory now. Catalog watches, demand
+and refresh may name the captured instance; catalog publications carry that
+instance when needed to disambiguate equal directories. Model favorites continue
+to be portable provider/model references, not scoped catalog entries.
 
 `sessionActions.fork(sessionID, through?)` / `session.fork` creates a new
 session through the supplied message (inclusive). Without a boundary it copies
@@ -464,19 +508,33 @@ can use that source for both a thumbnail and the original image; unavailable
 sources remain absent rather than being inferred from backend filesystem paths.
 History entries remain metadata-only and resolve upload bytes separately.
 
-`ApprovalSnapshot` carries explicitly enabled session IDs and a
-server-generation revision. `autoApproveOwner` supplies the shared cycle-safe
-inheritance lookup; descendants inherit an enabled ancestor without creating
-another policy row. `permission.auto` changes one session's boolean, and
-`permission.activity` returns at most100 newest-first reply records with an
-exclusive earlier-page cursor. Records distinguish manual/auto source, requested
-action/target and started/confirmed/failed outcome. These server-owned contracts
-are independent of browser preferences and native permanent permission grants.
-`canAutoApprove` defines root-only explicit policy eligibility; the server
-applies it to authoritative backend session metadata, and clients reflect it.
-Policy revisions are separate from `approval.activity` invalidations, which name
-the affected stored session families without carrying transcript or journal
+`ApprovalSnapshot` publishes view-scoped decisions and a server-generation
+revision. Native allow and block do not enter OTK's pending inventory. For a
+native ask, the server resolves the root session's explicit choice first, then
+the asking session's own native project, then the default (ask).
+`permission.auto` sets the root session choice (`true`, `false`, or `null` to
+inherit); helpers do not get their own row. `permission.project.get` and
+`permission.project.set` read and write OTK's policy for a captured native
+project, without changing native configuration. `permission.activity` returns at
+most 100 newest-first reply records with an exclusive earlier-page cursor.
+Records distinguish manual/auto source, requested action/target, the deciding
+automatic rule and started/confirmed/failed outcome. A rule is omitted when the
+journal did not record one; a legacy owner is not a rule. These server-owned
+contracts are independent of browser preferences and native permanent permission
+grants. `canAutoApprove` defines root-only explicit policy eligibility; the
+server applies it to authoritative backend session metadata, and clients reflect
+it. Policy revisions are separate from `approval.activity` invalidations, which
+name the affected stored session families without carrying transcript or journal
 rows.
+
+With multiple instances, pending request IDs on the wire are opaque handles
+bound to the instance lifetime and the request kind. Reply, reject and cancel
+echo the handle; they never resolve a native ID across backends. The existing ID
+fields keep singleton frames and actions unchanged and avoid repeating owner
+selectors on every client action. A form's optional `questionID` links its
+deliberate compatibility projection without making the two reply handles
+interchangeable. `forms.pending` remains one complete snapshot. Project approval
+RPCs accept an optional `instance` selector; omission uses the default instance.
 
 ## Example
 

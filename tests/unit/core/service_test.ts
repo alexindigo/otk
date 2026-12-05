@@ -7,8 +7,15 @@ import { join } from "@std/path";
 // @deno-types="npm:@types/ws@8.18.1"
 import WebSocket from "ws";
 import type { Harness } from "@otk/harness";
-import { OtkDb, Prefs, prefsMigrations, requestsMigrations } from "@otk/store";
 import {
+  OtkDb,
+  Prefs,
+  prefsMigrations,
+  requestsMigrations,
+  sessionOwnersMigrations,
+} from "@otk/store";
+import {
+  InstanceRegistry,
   prefsOptions,
   registerPrefs,
   registerSessions,
@@ -66,6 +73,7 @@ test("core service with a composed backend/assets discovers HTTP routes and adve
   const db = new OtkDb(settings.state.path, [
       prefsMigrations,
       requestsMigrations,
+      sessionOwnersMigrations,
     ], { busyms: 5000 }),
     prefs = new Prefs(db, prefsOptions),
     rpc = new RpcRegistry(harness, db);
@@ -74,7 +82,7 @@ test("core service with a composed backend/assets discovers HTTP routes and adve
   const nativeStates: string[] = [];
   const app = await startCore({
     cfg: settings,
-    backend: harness,
+    instances: InstanceRegistry.standalone(harness),
     store: db,
     prefs,
     rpc,
@@ -101,7 +109,10 @@ test("core service with a composed backend/assets discovers HTTP routes and adve
     assertEquals(
       await spa.text(),
       '<head><base href="../"><script type="application/json" id="otk-bootstrap">' +
-        JSON.stringify({ policy: clientRequestPolicy(settings) }) +
+        JSON.stringify({
+          policy: clientRequestPolicy(settings),
+          build: "df3a787fb7808bfb",
+        }) +
         "</script></head><p>Caller assets</p>",
     );
     const missingApi = await fetch(base + "/api/missing");
@@ -166,7 +177,7 @@ test("core service with a composed backend/assets discovers HTTP routes and adve
     // Q5 adds boundary coverage beside the unchanged coordinated session fields.
     const { load, ...value } = result.outcome
       .result as import("@otk/protocol").RpcResult<"session.get">;
-    assertEquals(value, session);
+    assertEquals(value, { ...session, owner: "standalone" });
     assertEquals(load.id, owned.key);
     assertEquals(load.state, "complete");
     assertEquals(load.scope, {

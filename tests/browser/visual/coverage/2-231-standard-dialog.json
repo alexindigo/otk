@@ -1,0 +1,7 @@
+{
+  "issue": "2.231",
+  "frames": {
+    "display-dialog@1280": "The standard Display preferences dialog opens near the top with its title, close button and saved controls above the dimmed conversation.",
+    "display-dialog@600": "The same top-aligned dialog fits the narrow app frame and keeps its preference labels and controls visible."
+  }
+}

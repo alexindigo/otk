@@ -33,7 +33,8 @@ Deno.test("Activity demand releases reads, ignores hidden invalidations and fenc
   assertEquals(reads[0].signal?.aborted, false);
   second.release();
   assertEquals(reads[0].signal?.aborted, true);
-  assertEquals(model.state.activity.entries, []);
+  assertEquals(model.state.activity.tag, "loading");
+  assertEquals(model.state.activity.value, undefined);
   const replacement = model.retainActivity("other");
   await tick();
   second.release();
@@ -46,7 +47,7 @@ Deno.test("Activity demand releases reads, ignores hidden invalidations and fenc
   reads[1].resolve({ entries: [], before: 12 });
   await tick();
   assertEquals(model.state.activity.sessionID, "other");
-  assertEquals(model.state.activity.before, 12);
+  assertEquals(model.state.activity.value?.before, 12);
   replacement.release();
   model.receive({
     t: "welcome",
@@ -55,6 +56,8 @@ Deno.test("Activity demand releases reads, ignores hidden invalidations and fenc
     messages: fixtureMessagePolicy,
     sidecar: {
       version: "test",
+      build: "test",
+      instance: "test",
       harness: { kind: "test", version: "1", url: "http://127.0.0.1" },
     },
   });

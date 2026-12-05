@@ -59,16 +59,15 @@ for (const grouped of [true, false]) {
       tabs.update({ directory: "/p", entries, inbox });
     };
     update();
-    tabs.preview("open");
-    assertEquals(tabs.crumbs().map((c) => c.id), [
-      "root",
-      "open",
-    ]);
+    tabs.observeSelection("open");
+    // D103: the current session is visible; a closed parent is not a task crumb.
+    const visible = grouped ? ["open"] : ["root", "open"];
+    assertEquals(tabs.crumbs().map((c) => c.id), visible);
     assertEquals(tabs.path().map((c) => c.id), ["root", "open"]);
     inbox.supervision!.unseen = { state: "none", terminal: 2 };
     inbox.supervision!.blocked = { state: "none", terminal: 0 };
     update();
-    assertEquals(tabs.crumbs().map((c) => c.id), ["root", "open"]);
+    assertEquals(tabs.crumbs().map((c) => c.id), visible);
     assertEquals(tabs.trail().path.map((c) => c.id), ["root", "open"]);
     tabs.stop();
   });
@@ -84,7 +83,7 @@ Deno.test("path excludes nonexistent parents and repeated cycle identities", () 
     finishes: {},
   };
   tabs.update({ directory: "/p", entries: [entry("open", "missing")], inbox });
-  tabs.preview("open");
+  tabs.observeSelection("open");
   assertEquals(tabs.path().map((c) => c.id), ["open"]);
   tabs.update({
     directory: "/p",

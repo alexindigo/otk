@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../support/prompt.ts";
 import type { Locator, Page } from "@playwright/test";
 import { expect, test } from "@playwright/test";
 import type { TestState } from "../fixtures/test-state.ts";
@@ -8,10 +9,15 @@ import {
   taskMarkerGeometry,
 } from "../../support/control-geometry.ts";
 import { labels } from "./labels.ts";
-import { fixedContent } from "./content.ts";
+import { fixedContent, workReply } from "./content.ts";
+import { controlledRegion } from "../contracts/disclosure-contract.ts";
 import { readyMenuBox } from "../pages/menus.ts";
-import { expandedFailure } from "../pages/failure-geometry.ts";
-import { revealAcquired } from "../pages/transcript.ts";
+import {
+  expectBrowserOperationDiagnostic,
+  expectOtkNotice,
+} from "../pages/otk-notice.ts";
+import { composerSettings } from "../pages/prompt-footer.ts";
+import { openWork, revealAcquired } from "../pages/transcript.ts";
 interface Inputs {
   state: TestState;
   page: Page;
@@ -104,15 +110,30 @@ export async function remainder(
       expect(await bounds(page, ".otk-form")).toEqual(before);
       await shot(`public-form-pending-${theme.id}`);
       await page.evaluate("styleTest.feedback('error')");
-      await expect(page.locator("[role=alert]")).toHaveText(
-        /OTK has no further details/,
+      // D87: operation failures belong to Notifications; local constraint
+      // failures still belong to their field in the form.
+      const notice = await expectBrowserOperationDiagnostic(
+        page,
+        "Save task failed",
+        "/secret/path",
       );
-      await expandedFailure(page, ".otk-form", before);
+      await expect(page.locator(".otk-form [role=alert]")).toHaveCount(0);
+      expect(await bounds(page, ".otk-form")).toEqual(before);
       await expect(page.locator(".otk-form input").first()).toHaveJSProperty(
         "readOnly",
         false,
       );
       await shot(`public-form-error-${theme.id}`);
+      await notice.close.click();
+      const nameField = page.locator('.otk-form input[name="taskName"]');
+      await nameField.fill("");
+      await page.locator(".otk-form button[type=submit]").click();
+      await expect(nameField).toHaveAttribute("aria-invalid", "true");
+      await expect(nameField).toHaveAccessibleDescription(
+        "Fill in this field.",
+      );
+      await expect(page.locator(".otk-form").getByRole("alert")).toHaveCount(1);
+      await nameField.fill("perf");
       for (const name of ["notes", "kind"]) {
         await page.locator(".otk-form button[type=submit]").click();
         await expect(page.locator(".otk-form")).toHaveAttribute(
@@ -128,11 +149,18 @@ export async function remainder(
           "Alpha",
         );
         await page.evaluate(`styleTest.fieldFailure('${name}')`);
-        // Select keeps a hidden native value; the visible control owns validity.
+        const rejection = await expectOtkNotice(page, {
+          title: "Save task failed",
+          reason: "OTK has no further details",
+          kind: "error",
+          lifetime: "sticky",
+        });
+        // Form marks the named rejected field for accessibility; D87 keeps
+        // the operation reason in the toast, not in its field feedback.
         const field = page.locator(`[name=${name}]:not([type=hidden])`);
         await expect(field).toHaveAttribute("aria-invalid", "true");
         const description = await field.evaluate((el) => {
-          const ids = el.getAttribute("aria-describedby")!.split(" ");
+          const ids = el.getAttribute("aria-describedby")?.split(" ") ?? [];
           return {
             ids,
             errors: ids.map((id) =>
@@ -140,13 +168,14 @@ export async function remainder(
             ).filter((e) => e?.getAttribute("role") === "alert").length,
           };
         });
-        expect(description.errors).toBe(1);
+        expect(description.errors).toBe(0);
         if (name === "notes") expect(description.ids).toContain("notes-help");
-        await expandedFailure(page, ".otk-form", before);
+        expect(await bounds(page, ".otk-form")).toEqual(before);
         await expect(page.locator("textarea[name=notes]")).toHaveValue(
           "Keep this text",
         );
         await shot(`public-form-${name}-${theme.id}`);
+        await rejection.close.click();
       }
       await scene("preference-feedback");
       await page.locator(`[data-theme-choice="${theme.id}"]`).click();
@@ -165,18 +194,29 @@ export async function remainder(
           .toHaveCount(0);
         await shot(`public-${name}-pending-${theme.id}`);
         await page.evaluate("styleTest.settlePreference()");
-        await expect(surface.locator("[role=alert]")).not.toBeEmpty();
-        await expandedFailure(page, selector, rect);
+        const rejection = await expectBrowserOperationDiagnostic(
+          page,
+          name === "theme"
+            ? "Saving theme failed"
+            : "Saving keyboard shortcuts failed",
+          "/secret/path",
+        );
+        await expect(surface.getByRole("alert")).toHaveCount(0);
+        expect(await bounds(page, selector)).toEqual(rect);
         await shot(`public-${name}-error-${theme.id}`);
+        await rejection.close.click();
       }
       await scene("lists");
       await paint(theme);
       await page.evaluate("styleTest.holdMenu(true)");
-      await page.getByRole("button", {
+      const menuTrigger = page.getByRole("button", {
         name: "Reactive list menu",
         exact: true,
-      }).click();
-      const menu = page.locator(":popover-open");
+      });
+      await menuTrigger.click();
+      const menu = page.locator(":popover-open").filter({
+        has: page.getByRole("menu"),
+      });
       const box = await readyMenuBox(menu, ["one", "two", "delete"]);
       const size = [box.width, box.height];
       await menu.locator('[data-context-command="list.one"]').focus();
@@ -201,23 +241,28 @@ export async function remainder(
       ).toBe(0);
       await shot(`public-menu-pending-${theme.id}`);
       await page.evaluate("styleTest.settleMenu(true)");
-      await expect(menu.locator("[role=alert]")).toHaveText(
-        /OTK has no further details/,
-      );
-      const feedbackHeight = await menu.getByRole("alert").evaluate((el) =>
-        el.getBoundingClientRect().height +
-        parseFloat(getComputedStyle(el.parentElement!).rowGap)
-      );
-      expect(
-        await menu.evaluate((el) => {
-          const r = el.getBoundingClientRect();
-          return [r.width, r.height];
-        }),
-      ).toEqual([size[0], size[1] + feedbackHeight]);
+      // D87 restores the action and publishes the rejection to Notifications
+      // rather than growing the menu with an inline failure row.
       await expect(menu.locator('[data-context-command="list.one"]'))
         .toBeFocused();
+      await expect(menu.getByRole("alert")).toHaveCount(0);
+      await expect(menu.getByRole("menuitem")).toHaveCount(3);
+      expect(await menu.boundingBox()).toEqual(box);
+      const rejection = await expectBrowserOperationDiagnostic(
+        page,
+        "one failed",
+        /private SQL|\/secret\/path/,
+      );
+      // Inspecting the notification Details is an outside action. Reopen the
+      // menu for the paired frame after proving its original rejection state.
+      await expect(menu).toHaveCount(0);
+      await menuTrigger.click();
+      await readyMenuBox(menu, ["one", "two", "delete"]);
       await shot(`public-menu-error-${theme.id}`);
       await page.keyboard.press("Escape");
+      await expect(menu).toHaveCount(0);
+      await rejection.close.click();
+      await expect(rejection.card).toHaveCount(0);
     }
   });
   await test.step("8/public-dialog-identity-and-project-failure", async () => {
@@ -273,37 +318,43 @@ export async function remainder(
     for (const theme of themes) {
       await paint(theme);
       const trigger = page.locator("#project-probe .otk-project-menu > button");
+      const project = page.locator("#project-probe [data-project]");
+      const before = await project.boundingBox();
+      expect(before).not.toBeNull();
       await trigger.focus();
       await page.keyboard.press("Enter");
-      await page.locator(
-        ':popover-open [role=menu][aria-label="Project menu for probe"] button',
-      ).first().click();
-      await expect(page.locator("#project-probe .otk-project-error"))
-        .toBeVisible();
-      expect(
-        await page.locator("#project-probe .otk-project-error").evaluate(
-          (el) => {
-            const r = el.getBoundingClientRect(),
-              row = el.closest("[data-project]")!.getBoundingClientRect(),
-              action = el.closest("[data-project]")!.querySelector(
-                ".otk-project-open",
-              )!.getBoundingClientRect(),
-              track = el.closest(".otk-sidebar-row-feedback")!
-                .getBoundingClientRect(),
-              grid = el.closest(".otk-sidebar-row-grid")!
-                .getBoundingClientRect();
-            // SidebarRow owns one full-width feedback track below its action.
-            return track.top >= action.bottom && track.bottom <= row.bottom &&
-              Math.abs(track.left - grid.left) <= .5 &&
-              Math.abs(track.right - grid.right) <= .5 &&
-              r.top >= track.top && r.bottom <= track.bottom &&
-              r.left >= track.left && r.right <= track.right;
-          },
-        ),
-      ).toBe(true);
+      const menu = page.getByRole("menu", {
+        name: "Project menu for probe",
+        exact: true,
+      });
+      const action = menu.getByRole("menuitem", {
+        name: "Mark inactive",
+        exact: true,
+      });
+      const feedback = project.locator(".otk-sidebar-row-feedback");
+      await expect(feedback).toBeEmpty();
+      await action.click();
+      await expect(action).toBeFocused();
+      // D87 moved the operation failure out of the row's feedback track.
+      // Its owning alert must leave both the project frame and menu intact.
+      await expect(menu.getByRole("alert")).toHaveCount(0);
+      const notice = await expectBrowserOperationDiagnostic(
+        page,
+        "Mark inactive failed",
+        "Project update failed",
+      );
+      await expect(project.getByRole("alert")).toHaveCount(0);
+      await expect(feedback).toBeEmpty();
+      expect(await project.boundingBox()).toEqual(before);
+      await trigger.click();
+      await expect(action).toBeVisible();
       await shot(`public-project-error-${theme.id}`);
       await page.keyboard.press("Escape");
-      await expect(page.locator(":popover-open")).toHaveCount(0);
+      // The shared action tooltip may open when focus returns to its trigger.
+      await expect(menu).toHaveCount(0);
+      await expect(trigger).toBeFocused();
+      await notice.close.click();
+      await expect(notice.card).toHaveCount(0);
     }
   });
   await test.step("6/remaining-timestamp-type-and-window-contracts", async () => {
@@ -318,13 +369,21 @@ export async function remainder(
     const replyMessage = '[data-message="reading"]';
     await revealAcquired(page, replyMessage);
     await page.locator(
-      "[data-role=assistant] .otk-reply-agent .otk-entity-pill",
+      "[data-role=assistant] [data-reply-source] .otk-entity-pill",
     ).first()
       .scrollIntoViewIfNeeded();
     await revealAcquired(page, replyMessage + " .otk-message-footer");
     await page.mouse.move(1, 1);
-    const reply = page.locator("[data-role=assistant]").first();
-    await expect(reply.locator(".otk-message-actions")).toHaveCSS(
+    const reply = page.locator(replyMessage);
+    // Code blocks now have their own actions; hover continuity is a contract
+    // of the reply's footer, not of nested block controls.
+    const footer = reply.locator(".otk-message-footer").filter({
+      has: page.locator('[data-message-command="reply.copy"]'),
+    });
+    const actions = footer.locator(".otk-message-actions");
+    // The nested source-pill clock can yield; the outcome clock owns this row.
+    const outcome = ".otk-message-details > .otk-chrome-meta > time[title]";
+    await expect(actions).toHaveCSS(
       "opacity",
       "1",
     );
@@ -332,20 +391,21 @@ export async function remainder(
     // owning flow so that exact equality measures layout, not reader position.
     const replyBounds = () => ownedBounds(reply, ".otk-message-flow");
     const fixed = await replyBounds();
-    await reply.locator(".otk-message-footer").hover();
+    await footer.hover();
+    await expect(footer.locator(outcome)).toBeVisible();
     expect(
-      await reply.locator(".otk-message-footer").evaluate((footer) => {
+      await footer.evaluate((footer, outcome) => {
         const a = footer.querySelector('[data-message-command="reply.copy"]')!
             .getBoundingClientRect(),
-          b = footer.querySelector("time[title]")!.parentElement!
+          b = footer.querySelector(outcome)!.parentElement!
             .getBoundingClientRect();
         return b.right <= a.left &&
           Math.abs(b.y + b.height / 2 - a.y - a.height / 2) < .5;
-      }),
+      }, outcome),
     ).toBe(true);
     await page.mouse.move(1, 1);
     await expect(reply).not.toHaveClass(/is-revealed/);
-    await expect(reply.locator(".otk-message-actions")).toHaveCSS(
+    await expect(actions).toHaveCSS(
       "opacity",
       "1",
     );
@@ -354,10 +414,10 @@ export async function remainder(
       await paint(theme);
       const selectors = [
         "html",
-        ".otk-project-name",
+        ".otk-sidebar-title-text",
         replyMessage + " .otk-text p",
         replyMessage + " .otk-code pre",
-        ".otk-prompt textarea",
+        ".otk-prompt-input",
         // The visit label borrows ChromeMeta; connection frames aren't metadata.
         ".otk-project-visit",
       ];
@@ -420,11 +480,10 @@ export async function remainder(
         ].forEach((key) => (el as HTMLElement).style.removeProperty(key))
       );
       expect(await read()).toEqual(baseline);
-      await revealAcquired(
-        page,
-        replyMessage + " .otk-message-footer time[title]",
-      );
-      const clock = reply.locator(".otk-message-footer time[title]").first();
+      const footerClock =
+        ".otk-message-details > .otk-chrome-meta > time[title]";
+      await revealAcquired(page, `${replyMessage} ${footerClock}`);
+      const clock = footer.locator(footerClock);
       await clock.scrollIntoViewIfNeeded();
       await page.mouse.move(1, 1);
       await expect(clock).toHaveCSS("visibility", "visible");
@@ -453,15 +512,9 @@ export async function remainder(
       expect(Math.abs(g.width - rect!.width)).toBeLessThan(.5);
       await shot(`timestamps-hover-${theme.id}`);
       for (const role of ["user", "assistant"]) {
-        await revealAcquired(
-          page,
-          (role === "user" ? promptMessage : replyMessage) +
-            " .otk-message-footer time[title]",
-        );
-        const created = page.locator(
-          `[data-role=${role}] .otk-message-footer time[title]`,
-        )
-          .first();
+        const message = role === "user" ? promptMessage : replyMessage;
+        await revealAcquired(page, `${message} ${footerClock}`);
+        const created = page.locator(`${message} ${footerClock}`);
         await created.scrollIntoViewIfNeeded();
         await created.hover();
         await expect(created).toHaveCSS("visibility", "visible");
@@ -508,16 +561,14 @@ export async function remainder(
           );
         }
         if (action === "blur") {
-          await page.locator("textarea[name=prompt]").evaluate((el) =>
+          await promptBox(page).evaluate((el) =>
             (el as HTMLElement).focus({ preventScroll: true })
           );
         }
         if (action === "hover") await control.hover();
         if (action === "leave") await page.mouse.move(1, 1);
         await expect.poll(() =>
-          reply.locator(".otk-message-footer time[title]").evaluate((el) =>
-            getComputedStyle(el).visibility === "visible"
-          )
+          clock.evaluate((el) => getComputedStyle(el).visibility === "visible")
         ).toBe(true);
         expect(await ownedBounds(fork, ".otk-message-footer")).toEqual(forkBox);
       }
@@ -732,8 +783,29 @@ export async function remainder(
     }
   });
   await test.step("8/long-control-labels", async () => {
+    // The Sessions sheet is wider than the inline panel. Keep the task long
+    // enough to exercise real truncation in both layouts.
     const longName =
-      "Review the complete dependency graph and every affected consumer";
+      "Review the complete dependency graph and every affected consumer " +
+      "before applying the shared correction and validating the remaining changes";
+    const failures = [
+      {
+        id: "failed",
+        tool: "external",
+        reason: "The requested dependency is unavailable.",
+        label: "Inspect the complete dependency graph and every affected " +
+          "consumer before applying the shared correction",
+        preview: ".otk-work-tool-summary",
+      },
+      {
+        id: "failed-path",
+        tool: "read",
+        reason: "The requested file is unavailable.",
+        label:
+          "/workspace/dependencies/complete-graph-and-every-affected-consumer/inspection.ts",
+        preview: '.otk-work-run-preview > [title$="/inspection.ts"]',
+      },
+    ];
     await state.product("tasks.create", {
       directory: state.directory,
       name: longName,
@@ -742,6 +814,12 @@ export async function remainder(
     const select = async (name: string) => {
       await fixedContent(state, page, content.sessionID, name);
     };
+    const main = page.locator(".otk-main");
+    const rail = page.locator(".otk-right-rail");
+    const back = page.getByRole("button", {
+      name: "Back to conversation",
+      exact: true,
+    });
     for (const theme of themes) {
       for (const width of [1280, 800]) {
         await select("labels");
@@ -750,121 +828,202 @@ export async function remainder(
         await state.product("layout.patch", {
           rightCollapsed: true,
           leftCollapsed: false,
+          rightWidth: 320,
         });
-        await expect(
-          page.locator(".otk-tool-line.is-error .otk-failure-details").first(),
-        )
-          .toBeVisible();
-        expect(
-          await page.locator(".otk-tool-line.is-error .otk-failure-details")
-            .first().evaluate(
-              (action) => {
-                const row = action.closest(".otk-tool-line")!,
-                  header = row.querySelector(".otk-tool-state")!
-                    .getBoundingClientRect(),
-                  summary = row.querySelector(".otk-tool-brief")!,
-                  r = row.getBoundingClientRect(),
-                  a = action.getBoundingClientRect(),
-                  s = summary.getBoundingClientRect();
-                return a.right <= r.right + .5 &&
-                  s.right <= header.right + .5 && a.top >= header.bottom - .5 &&
-                  action.scrollWidth <= action.clientWidth &&
-                  summary.getAttribute("title")!.includes(
-                    "every affected consumer",
-                  ) && getComputedStyle(summary).textOverflow === "ellipsis" &&
-                  summary.scrollWidth > summary.clientWidth;
-              },
-            ),
-        ).toBe(true);
+        await expect(rail).toBeVisible();
+        await expect(main).not.toHaveAttribute("inert");
+        // D74 removed inline tool rows. The exact reply owns two compact
+        // alerts, not the tool labels or their Details controls.
+        const reply = await workReply(page, "labels");
+        const alerts = reply.getByRole("alert");
+        await expect(alerts).toHaveCount(failures.length);
+        for (const { reason } of failures) {
+          const alert = alerts.filter({ hasText: reason });
+          await expect(alert).toBeVisible();
+          const action = alert.getByRole("button", {
+            name: "Show in Work log",
+            exact: true,
+          });
+          await expect(action).toBeVisible();
+          expect(
+            await action.evaluate((el) => {
+              const row = el.closest(".otk-failure-content")!,
+                header = row.querySelector(".otk-failure-heading")!
+                  .getBoundingClientRect(),
+                r = row.getBoundingClientRect(),
+                a = el.getBoundingClientRect();
+              // The alert action is beside the heading; record Details go below.
+              return header.right <= a.left + .5 && a.right <= r.right + .5 &&
+                el.scrollWidth <= el.clientWidth;
+            }),
+            `compact alert action fits: ${reason}`,
+          ).toBe(true);
+        }
+        await expect(reply.locator(".otk-tool-line, .otk-failure-details"))
+          .toHaveCount(0);
         await labels(page);
         await shot(`labels-transcript-${width}-${theme.id}`);
-        for (const kind of ["agent", "model"]) {
-          await page.locator(`.otk-${kind}-picker > button`).click();
+        for (const name of ["Agent", "Model"]) {
+          // 2.113: earlier scenes can leave less width for the long task.
+          // Open the published full or folded settings, not its measuring copy.
+          const settings = await composerSettings(page, [name]);
+          const [trigger] = settings.pickers;
+          const picker = (await controlledRegion(trigger)).and(
+            page.locator(":popover-open"),
+          );
+          await trigger.click();
+          const kind = name.toLowerCase();
           await expect(
-            page.locator(`.otk-${kind}-picker :popover-open .otk-picker-option`)
-              .first(),
+            picker.locator(".otk-picker-option").first(),
           ).toBeVisible();
           await frames(page);
           await labels(page);
-          expect(
-            await page.locator(
-              kind === "agent"
-                ? ".otk-picker-option span[title]"
-                : ".otk-picker-groups h3",
-            ).evaluateAll((els) =>
-              els.some((el) =>
-                el.getAttribute("title") === el.textContent &&
+          if (kind === "agent") {
+            // Shared action help is on the option; its child owns clipping.
+            const name =
+              "Review The Complete Dependency Graph And Every Affected Consumer";
+            const option = picker.getByRole("button", { name, exact: true });
+            await expect(option).toHaveAccessibleDescription(
+              `Agent ${name} - use this agent for the next prompt.`,
+            );
+            const label = option.locator(".otk-picker-name > span");
+            await expect(label).toHaveText(name);
+            expect(
+              await label.evaluate((el) =>
                 el.scrollWidth > el.clientWidth &&
                 getComputedStyle(el).textOverflow === "ellipsis"
-              )
-            ),
-          ).toBe(true);
+              ),
+            ).toBe(true);
+          } else {
+            expect(
+              await picker.locator(".otk-picker-groups h3").evaluateAll(
+                (els) =>
+                  els.some((el) =>
+                    el.getAttribute("title") === el.textContent &&
+                    el.scrollWidth > el.clientWidth &&
+                    getComputedStyle(el).textOverflow === "ellipsis"
+                  ),
+              ),
+            ).toBe(true);
+          }
           await shot(`labels-${kind}-${width}-${theme.id}`);
           await page.keyboard.press("Escape");
+          await expect(picker).toHaveCount(0);
+          await settings.close();
         }
-        await page.locator(".otk-tool-line.is-error .otk-failure-details")
-          .first().click();
-        await expect(
-          page.locator(
-            ".otk-tool-line.is-error .otk-feedback-status[role=alert]",
-          ).first(),
-        )
+        // The real run previews own the long summary/path; each Work record
+        // still owns its failure alert and the Details track below its header.
+        const work = await openWork(await workReply(page, "labels"));
+        if (width === 800) {
+          await expect(back).toBeVisible();
+          await expect(main).toHaveAttribute("inert", "");
+        }
+        await expect(work.locator(".otk-tool-line.is-error")).toHaveCount(
+          failures.length,
+        );
+        for (const { id, tool, reason, label, preview } of failures) {
+          const run = work.locator(`[data-work-run="${id}"]`);
+          const record = run.locator(`[data-tool="${tool}"]`);
+          const summary = run.locator(preview);
+          const alert = record.getByRole("alert");
+          const details = alert.getByRole("button", {
+            name: "Details",
+            exact: true,
+          });
+          await expect(details).toBeVisible();
+          await expect(summary).toHaveAttribute("title", label);
+          await expect(summary).toHaveText(label);
+          expect(
+            await summary.evaluate((el) =>
+              el.getBoundingClientRect().right <=
+                el.parentElement!.getBoundingClientRect().right + .5 &&
+              el.scrollWidth > el.clientWidth &&
+              getComputedStyle(el).textOverflow === "ellipsis"
+            ),
+            `Work preview truncates: ${id}`,
+          ).toBe(true);
+          expect(
+            await record.evaluate((row) => {
+              const header = row.querySelector(".otk-tool-state")!
+                  .getBoundingClientRect(),
+                toggle = row.querySelector(".otk-tool-toggle")!,
+                action = row.querySelector(".otk-failure-details")!,
+                r = row.getBoundingClientRect(),
+                e = toggle.getBoundingClientRect(),
+                a = action.getBoundingClientRect();
+              return e.right <= header.right + .5 && e.right <= r.right + .5 &&
+                a.top >= e.bottom - .5 && a.right <= r.right + .5 &&
+                toggle.scrollWidth <= toggle.clientWidth &&
+                action.scrollWidth <= action.clientWidth;
+            }),
+            `Work Details fit below the trigger: ${id}`,
+          ).toBe(true);
+          const detail = await controlledRegion(details);
+          await expect(detail).toBeHidden();
+          await details.click();
+          await expect(alert).toBeVisible();
+          await expect(detail.locator(".otk-failure-detail-body"))
+            .toBeVisible();
+          await expect(detail).toContainText(reason);
+          await labels(page);
+          if (id === "failed") await shot(`labels-error-${width}-${theme.id}`);
+          await details.click();
+          await expect(detail).toBeHidden();
+        }
+        // Use the read record's real context target, not a transcript toggle.
+        await work.locator('[data-work-run="failed-path"] .otk-tool-toggle')
+          .click({ button: "right" });
+        const menu = page.locator(":popover-open [role=menu]");
+        await expect(menu).toBeVisible();
+        await expect(menu.getByRole("menuitem", { name: "Copy path" }))
           .toBeVisible();
-        await expect(
-          page.locator(".otk-tool-line.is-error .otk-failure-detail-body")
-            .first(),
-        ).toBeVisible();
-        await labels(page);
-        await shot(`labels-error-${width}-${theme.id}`);
-        await page.locator(".otk-tool-line.is-error .otk-failure-details")
-          .first().click();
-        await page.locator(".otk-tool-toggle").first().focus();
-        await page.keyboard.press("Shift+F10");
-        await expect(page.locator(":popover-open [role=menu]")).toBeVisible();
         await labels(page);
         await shot(`labels-menu-${width}-${theme.id}`);
         await page.keyboard.press("Escape");
-        await state.product("layout.patch", {
-          rightCollapsed: false,
-          rightWidth: 320,
+        await expect(menu).toHaveCount(0);
+        // Expanding the panel alone would keep Work selected. Select Sessions
+        // explicitly, then leave the narrow sheet through its Back action.
+        const sessions = page.getByRole("tab", {
+          name: "Sessions",
+          exact: true,
         });
+        await sessions.click();
+        await expect(sessions).toHaveAttribute("aria-selected", "true");
+        const panel = await controlledRegion(sessions);
+        await expect(panel).toHaveAccessibleName("Sessions");
+        const group = panel.getByRole("heading", {
+          name: longName,
+          exact: true,
+        });
+        // The disclosure owns the title; its nested row label owns clipping.
+        await expect(group.locator(".otk-disclosure-label")).toHaveAttribute(
+          "title",
+          longName,
+        );
+        const groupLabel = group.locator("[data-row-title]");
+        await expect(groupLabel).toBeVisible();
         await labels(page);
         expect(
-          await page.locator("h3[data-session-group] .otk-control-label")
-            .evaluateAll(
-              (els, longName) =>
-                els.some((el) =>
-                  el.getAttribute("title") === longName &&
-                  el.textContent === longName &&
-                  el.scrollWidth > el.clientWidth &&
-                  getComputedStyle(el).textOverflow === "ellipsis" &&
-                  el.getBoundingClientRect().right <=
-                    el.parentElement!.getBoundingClientRect().right + .5
-                ),
-              longName,
-            ),
+          await groupLabel.evaluate(
+            (el, longName) =>
+              el.textContent === longName &&
+              el.scrollWidth > el.clientWidth &&
+              getComputedStyle(el).textOverflow === "ellipsis" &&
+              el.getBoundingClientRect().right <=
+                el.parentElement!.getBoundingClientRect().right + .5,
+            longName,
+          ),
         ).toBe(true);
-        const crowded = await page.locator(".otk-tool-toggle").evaluateAll(
-          (els) =>
-            els.map((el) => {
-              const row = el.closest(".otk-tool-line")!,
-                action = row.querySelector(".otk-failure-details")!,
-                e = el.getBoundingClientRect(),
-                a = action.getBoundingClientRect(),
-                r = row.getBoundingClientRect(),
-                below = a.top >= e.bottom - .5;
-              return {
-                below,
-                fits: el.scrollWidth <= el.clientWidth &&
-                  e.right <= r.right + .5 && a.right <= r.right + .5 &&
-                  action.scrollWidth <= action.clientWidth,
-              };
-            }),
-        );
-        expect(crowded.every((r) => r.fits && r.below))
-          .toBe(true);
         await shot(`labels-panel-${width}-${theme.id}`);
-        await state.product("layout.patch", { rightCollapsed: true });
+        if (width === 800) await back.click();
+        else {
+          await page.getByRole("button", {
+            name: "Collapse right panel",
+            exact: true,
+          }).click();
+        }
+        await expect(rail).toBeVisible();
+        await expect(main).not.toHaveAttribute("inert");
         for (
           const [query, id, ready] of [
             ["Settings", "settings.open", ".otk-settings"],

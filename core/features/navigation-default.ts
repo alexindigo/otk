@@ -16,32 +16,36 @@ export class NavigationDefault {
       scopes(directory: string, repository?: boolean): readonly string[];
       entries(directory: string): readonly IndexMetadata[];
       status(id: string): ProjectStatus;
+      open?(id: string): boolean;
     },
   ) {}
   async resolve(
-    core: HarnessCore,
+    sessions: Pick<HarnessCore, "identities" | "listSessions">,
     input: { directory: string; preferred?: string; attention?: boolean },
     signal?: AbortSignal,
   ): Promise<string | null> {
     const { hierarchy } = this.source;
     const directory = hierarchy.project(input.directory);
     const checkout = hierarchy.repository(directory) !== directory;
-    const exact = checkout || input.attention === true;
+    const reveal = input.attention === true;
     const scopes = [...new Set(this.source.scopes(directory, input.attention))];
     const entries = () => scopes.flatMap((scope) => this.source.entries(scope));
     const belongs = (row: { id: string }) =>
       scopes.includes(hierarchy.node(row.id)?.projectDirectory ?? "");
     const current = <T extends { id: string }>(row: T) =>
       entries().find((entry) => entry.id === row.id) ?? row;
+    const available = (id: string) =>
+      reveal || this.source.open?.(id) !== false;
     const eligible = (row: { id: string; deleted?: unknown }) =>
-      belongs(row) && !current(row).deleted;
+      belongs(row) && available(row.id) && !current(row).deleted;
     const recent = (
       a: Pick<SessionMetadata, "id" | "timeUpdated">,
       b: Pick<SessionMetadata, "id" | "timeUpdated">,
     ) => b.timeUpdated - a.timeUpdated || b.id.localeCompare(a.id);
     const attention = () =>
       entries().filter((row) =>
-        !row.deleted && belongs(row) && this.source.status(row.id) !== "none"
+        !row.deleted && belongs(row) && available(row.id) &&
+        this.source.status(row.id) !== "none"
       ).sort((a, b) => {
         const x = this.source.status(a.id), y = this.source.status(b.id);
         return x === y ? recent(a, b) : urgentStatus(x, y) === x ? -1 : 1;
@@ -52,34 +56,35 @@ export class NavigationDefault {
       signal?.throwIfAborted();
       const node = hierarchy.node(id);
       if (
-        !node || !scopes.includes(node.projectDirectory) ||
+        !node || !scopes.includes(node.projectDirectory) || !available(id) ||
         entries().find((entry) => entry.id === id)?.deleted
       ) return null;
-      if (exact) return id;
+      if (reveal || checkout) return id;
       const root = node?.ancestry === "complete" ? node.rootID : undefined;
-      return root && !entries().find((entry) => entry.id === root)?.deleted
+      if (!root) return null;
+      return available(root) &&
+          !entries().find((entry) => entry.id === root)?.deleted
         ? root
-        : null;
+        : id;
     };
     const human = async (id: string) => {
       const root = proven(id);
       if (root) return root;
       await hierarchy.prepare(
-        await core.identities([id], signal),
-        (ids, signal) => core.identities(ids, signal),
+        await sessions.identities([id], signal),
+        (ids, signal) => sessions.identities(ids, signal),
         signal,
       );
       signal?.throwIfAborted();
       return proven(id);
     };
     signal?.throwIfAborted();
-    // Remembered selection is an explicit destination, not a default candidate.
-    // Attention, new helpers and recency must never replace it on project return.
+    // Remember the exact selection only while it is still open.
     if (input.preferred && !input.attention) {
-      const rows = await core.identities([input.preferred], signal);
+      const rows = await sessions.identities([input.preferred], signal);
       await hierarchy.prepare(
         rows,
-        (ids, signal) => core.identities(ids, signal),
+        (ids, signal) => sessions.identities(ids, signal),
         signal,
       );
       signal?.throwIfAborted();
@@ -92,16 +97,26 @@ export class NavigationDefault {
       const root = await human(urgent);
       if (root && proven(urgent) === root) return root;
     }
+    if (this.source.open) {
+      // The catalog includes the retained identities of persisted opens. A
+      // paged native recency query can miss the open session behind closed rows.
+      // The lamp is a D7 reveal, not a project-default fallback.
+      return reveal
+        ? null
+        : entries().filter((row) =>
+          eligible(row) && hierarchy.node(row.id)?.ancestry === "complete"
+        ).sort(recent)[0]?.id ?? null;
+    }
     const candidates: SessionMetadata[] = [];
     for (const scope of scopes) {
-      const page = await core.listSessions({
+      const page = await sessions.listSessions({
         directory: scope,
         ...(checkout ? {} : { parentID: null }),
         limit: 1,
       }, signal);
       await hierarchy.prepare(
         page.items,
-        (ids, signal) => core.identities(ids, signal),
+        (ids, signal) => sessions.identities(ids, signal),
         signal,
       );
       candidates.push(

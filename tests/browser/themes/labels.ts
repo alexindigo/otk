@@ -22,6 +22,21 @@ export async function labels(page: Page) {
         ) continue;
         const range = document.createRange();
         range.selectNodeContents(node);
+        // 2.66: the option body is answer prose, not a control label.
+        // It may wrap inside its own track; action labels still cannot wrap.
+        const prose = node.parentElement.closest(
+          ".otk-question-dock .otk-choice-body",
+        );
+        if (prose) {
+          const bounds = prose.getBoundingClientRect();
+          if (
+            Array.from(range.getClientRects()).some((r) =>
+              r.width > 0 &&
+              (r.left < bounds.left - .5 || r.right > bounds.right + .5)
+            )
+          ) labels.push({ text: node.textContent.trim(), lines: Infinity });
+          continue;
+        }
         const rects = Array.from(range.getClientRects()).filter((r) =>
             r.width && r.height
           ),

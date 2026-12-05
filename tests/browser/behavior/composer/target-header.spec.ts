@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { subagent } from "../../pages/crumbs.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -31,7 +32,7 @@ test("composer.task-target-header-shares-row-with-subagents-in-all-themes", {
   expect(title).toContain(taskName);
   const geometry = async () => {
     const box = await target.evaluate((label) => {
-      const row = label.parentElement!;
+      const row = label.closest(".otk-composer-activity-line")!;
       const work = row.querySelector(".otk-subagents-trigger")!;
       const l = label.getBoundingClientRect(), w = work.getBoundingClientRect();
       // Style7 finding 3: task and destination have separate label ownership.
@@ -60,14 +61,16 @@ test("composer.task-target-header-shares-row-with-subagents-in-all-themes", {
         truncated: labels[0].truncated,
       };
     });
-    expect(box.display).toBe("flex");
+    expect(box.display).toBe("grid");
     expect(box.right).toBeLessThanOrEqual(box.workLeft);
     expect(box.centerDrift).toBeLessThanOrEqual(0.5);
     expect(box.labels).toHaveLength(2);
     for (const label of box.labels) {
       expect(label.whiteSpace).toBe("nowrap");
       expect(label.overflow).toBe("ellipsis");
-      expect(label.centerDrift).toBeLessThanOrEqual(0.5);
+      expect(Math.abs(label.centerDrift - box.centerDrift)).toBeLessThanOrEqual(
+        0.5,
+      );
     }
     expect(box.labels[1].truncated).toBe(false);
     expect(box.title).toBe(box.text);
@@ -88,9 +91,12 @@ test("composer.task-target-header-shares-row-with-subagents-in-all-themes", {
       animations: "disabled",
     });
   }
+  // D74 / WL3: the open right panel becomes a sheet instead of constraining
+  // the conversation. Constrain the exposed conversation with the left pane.
+  await state.product("layout.patch", { leftWidth: 360, rightCollapsed: true });
   await page.setViewportSize({ width: 800, height: 800 });
-  await state.product("layout.patch", { leftWidth: 200, rightWidth: 280 });
-  await expect(page.locator(".otk-project-inbox")).toHaveCSS("width", "200px");
+  await expect(page.locator(".otk-project-inbox")).toHaveCSS("width", "360px");
+  await expect(page.locator(".otk-right-rail")).toBeVisible();
   expect((await geometry()).truncated).toBe(true);
   await activity(state, "tstv1-urgent-child", "release");
   // Ending execution is not delivery. The finished helper remains until its
@@ -137,7 +143,7 @@ test("composer.header-and-input-share-content-edges-at-every-size", {
       String(width === 760),
     );
     for (const scale of ["100", "125"]) {
-      await state.product("prefs.set", { key: "textSize", value: scale });
+      await setTextSize(state, page, scale);
       await expect(page.locator("html")).toHaveCSS(
         "--otk-scale",
         String(Number(scale) / 100),

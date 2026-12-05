@@ -17,6 +17,21 @@ import { ownedProcess } from "./process.ts";
 type DeepPartial<T> = {
   [K in keyof T]?: T[K] extends object ? DeepPartial<T[K]> : T[K];
 };
+
+export function sourceSidecarArgs(container?: boolean): string[] {
+  return [
+    "run",
+    "--allow-net",
+    "--allow-read",
+    "--allow-write",
+    "--allow-env",
+    // The Docker tier exercises production subprocesses, including the host PTY daemon.
+    container ? "--allow-run" : "--allow-run=git",
+    "--allow-sys=systemMemoryInfo",
+    "main.ts",
+  ];
+}
+
 export class SidecarTest {
   process!: ChildProcess;
   port!: number;
@@ -50,13 +65,18 @@ export class SidecarTest {
   static async start(
     oc:
       & Pick<NativeFixture, "root" | "directory" | "db" | "url">
-      & Partial<Pick<NativeFixture, "kind" | "discoveryEnv">>,
+      & Partial<Pick<NativeFixture, "kind" | "discoveryEnv" | "modelCatalog">>,
     overrides: DeepPartial<
       Omit<ServiceConfig, "server"> & {
         server: Omit<ServiceConfig["server"], "port">;
       }
     > = {},
-    options: { stableOrigin?: boolean } = {},
+    options: {
+      stableOrigin?: boolean;
+      home?: string;
+      container?: boolean;
+      beforeStart?(statePath: string): void;
+    } = {},
   ): Promise<SidecarTest> {
     return await acquire("sidecar fixture", async () => {
       const instance = new SidecarTest();
@@ -74,7 +94,14 @@ export class SidecarTest {
         state: { path: join(oc.root, `otk-${identity}`) },
         harness: oc.kind === "opencode-v2-server"
           ? { type: "opencode-v2-server", db: oc.db }
-          : { type: "opencode-v1", url: oc.url, db: oc.db },
+          : {
+            type: "opencode-v1",
+            url: oc.url,
+            db: oc.db,
+            ...(oc.modelCatalog
+              ? { modelcatalogurl: (await oc.modelCatalog()).url }
+              : {}),
+          },
       };
       // Overrides merge leaf-wise at every nesting level (the loader's own tree
       // merge), so naming one leaf keeps the fixture's other leaves.
@@ -88,31 +115,26 @@ export class SidecarTest {
         env: {},
       }).config;
       instance.statePath = config.state.path;
+      options.beforeStart?.(instance.statePath);
       const env: Record<string, string> = {};
       for (const [key, value] of Object.entries(Deno.env.toObject())) {
         if (!key.startsWith("OTK_")) env[key] = value;
       }
       env.OTK_CONFIG = file;
       Object.assign(env, oc.discoveryEnv ?? {});
+      if (options.home !== undefined) {
+        await Deno.mkdir(options.home, { recursive: true, mode: 0o700 });
+        env.HOME = options.home;
+      }
       env.TMPDIR = join(oc.root, "tmp");
       // The listener announcement is an info diagnostic (not a test API).
       if (config.log.level === "warn") env.OTK_LOG_LEVEL = "info";
       const binary = Deno.env.get("OTK_TEST_BINARY");
-      const args = [
-        "run",
-        "--allow-net",
-        "--allow-read",
-        "--allow-write",
-        "--allow-env",
-        "--allow-run=git",
-        "--allow-sys=systemMemoryInfo",
-        "main.ts",
-      ];
       const logDir = Deno.env.get("OTK_TEST_LOG_ROOT") ?? oc.root;
       instance.#launch = async () => {
         const owner = ownedProcess(
           binary ?? Deno.execPath(),
-          binary ? [] : args,
+          binary ? [] : sourceSidecarArgs(options.container),
           {
             cwd: root,
             env,

@@ -1,82 +1,88 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { attachmentFailure } from "@otk/client";
-import { onSettled } from "solid-js";
-import type { PromptRegistry } from "../../registries/prompt.ts";
+import { attachmentFailure, RequestFailure } from "@otk/client";
+import type {
+  ComposerBindings,
+  PromptRegistry,
+} from "../../registries/prompt.ts";
+import type { ImageDialogInput } from "../../components/parts/FilePart.tsx";
 import {
   attachChip,
   type Chip,
+  draftImageSource,
   insertChip,
-  removeChip,
 } from "../../components/prompt/model.ts";
 import { upload } from "../../components/prompt/attachments.ts";
-import Chips from "../../components/prompt/Chips.tsx";
-import { AttachIcon } from "../../components/ChromeIcons.tsx";
-import { ownedCommand } from "../../keyboard/context.tsx";
+
+export async function openAttachmentChip(
+  ctx: Pick<ComposerBindings, "commands" | "change" | "focus">,
+  chip: Chip,
+  remove: () => void,
+) {
+  if (chip.part.kind === "text") {
+    ctx.change((current) => {
+      const found = current.chips.find((value) => value.id === chip.id);
+      return found?.part.kind === "text"
+        ? {
+          ...current,
+          editor: { chipID: found.id, text: found.part.text },
+        }
+        : current;
+    });
+    return;
+  }
+  const source = draftImageSource(chip.part);
+  if (!source) {
+    ctx.focus("draft-edit");
+    return;
+  }
+  await ctx.commands.run("dialog.open", {
+    id: "image",
+    input: {
+      ...source,
+      facts: "In your draft",
+      removeFromPrompt(close) {
+        remove();
+        close();
+      },
+    } satisfies ImageDialogInput,
+  });
+}
+
 export function registerAttachmentsPrompt(prompt: PromptRegistry): void {
+  prompt.enableComposer("attach");
   prompt.register({
     id: "attachments",
+    ports: [
+      "mount",
+      "mountDraftImageComposer",
+      "composerTarget",
+      "sessionID",
+      "props",
+      "collapsed",
+      "change",
+      "settleDraft",
+      "focus",
+      "selection",
+      "fail",
+      "commands",
+    ],
     create: (ctx) => {
-      let picker!: HTMLInputElement;
-      const attach = ownedCommand(ctx, {
-        id: "prompt.attach",
-        title: "Attach files",
-        category: "Prompt",
-        context: { kind: "composer", order: 30 },
-        enabled: () => !ctx.props.suspended,
-        run: () => picker.click(),
-      });
-      onSettled(() => () => {
-        picker.value = "";
-      });
+      ctx.mount(() =>
+        ctx.mountDraftImageComposer?.({
+          title: () => ctx.composerTarget?.().session ?? ctx.sessionID(),
+          draft: () => ctx.props.value,
+          collapsed: ctx.collapsed,
+          suspended: () => !!ctx.props.suspended,
+          change: ctx.change,
+          settle: ctx.settleDraft,
+          focus: () => {
+            ctx.focus("draft-edit");
+            ctx.change((draft) => draft, (draft) => draft.input.length);
+          },
+        })
+      );
       return {
-        actions: () => (
-          <>
-            <input
-              ref={(element) => {
-                picker = element;
-              }}
-              type="file"
-              multiple
-              hidden
-              aria-label="Attachments"
-              onChange={(event) => {
-                const files = Array.from(event.currentTarget.files ?? []);
-                event.currentTarget.value = "";
-                void ctx.acceptFiles(files).catch(ctx.fail);
-              }}
-            />
-            <button
-              type="button"
-              aria-label="Attach files"
-              title="Attach files"
-              class="otk-icon-button"
-              onClick={() => void attach().catch(ctx.fail)}
-            >
-              <AttachIcon />
-            </button>
-          </>
-        ),
-        beforeInput: () => (
-          <Chips
-            chips={ctx.props.value.chips}
-            onOpen={(chip) =>
-              chip.part.kind === "text"
-                ? ctx.change((current) => {
-                  const found = current.chips.find((value) =>
-                    value.id === chip.id
-                  );
-                  return found?.part.kind === "text"
-                    ? {
-                      ...current,
-                      editor: { chipID: found.id, text: found.part.text },
-                    }
-                    : current;
-                })
-                : ctx.focus()}
-            onRemove={(chip) =>
-              ctx.change((current) => removeChip(current, chip.id))}
-          />
-        ),
+        openChip: (chip, remove) => openAttachmentChip(ctx, chip, remove),
         async drop(items) {
           if (!items.length) return;
           const uploads: { file: File; id: string }[] = [];
@@ -91,11 +97,12 @@ export function registerAttachmentsPrompt(prompt: PromptRegistry): void {
                 ? "Image"
                 : "File";
               const count = draft.chips.filter((chip) =>
-                chip.label.startsWith(`[${label} `)
+                chip.label.startsWith(
+                  label === "Image" ? "Image " : `[${label} `,
+                ) ||
+                label === "Image" && chip.label.startsWith("[Image ")
               ).length + 1;
-              const before = new Set(draft.chips.map((chip) =>
-                chip.id
-              ));
+              const before = new Set(draft.chips.map((chip) => chip.id));
               const part = {
                 kind: "file",
                 source: "upload",
@@ -104,7 +111,7 @@ export function registerAttachmentsPrompt(prompt: PromptRegistry): void {
                 dataBase64: "",
               } as const;
               draft = label === "Image"
-                ? attachChip(draft, `[${label} ${count}]`, part)
+                ? attachChip(draft, `Image ${count}`, part)
                 : insertChip(
                   draft,
                   caret,
@@ -123,11 +130,10 @@ export function registerAttachmentsPrompt(prompt: PromptRegistry): void {
               if (chip.end !== undefined) caret = chip.end + 1;
             }
             return draft;
-          });
-          ctx.change((current) => current, caret);
+          }, () => caret);
           for (const { file, id } of uploads) {
             const patch = (value: Partial<Chip>) =>
-              ctx.change((current) =>
+              ctx.settleDraft((current) =>
                 current.chips.some((chip) => chip.id === id)
                   ? {
                     ...current,
@@ -141,10 +147,19 @@ export function registerAttachmentsPrompt(prompt: PromptRegistry): void {
               const part = await upload(file);
               patch({ part, pending: false });
             } catch (error) {
+              if (
+                error instanceof RequestFailure &&
+                error.failure.code === "attachment.upload-size"
+              ) {
+                patch({ pending: false, validation: "upload-size" });
+                continue;
+              }
+              const failure = attachmentFailure(error, file.name);
               patch({
                 pending: false,
-                error: attachmentFailure(error, file.name),
+                error: failure,
               });
+              if (failure) ctx.fail(failure);
             }
           }
         },

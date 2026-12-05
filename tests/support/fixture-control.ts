@@ -25,12 +25,16 @@ export const profiles = {
   "contract-scale-sessions": "v1",
   "contract-scale-files": "v1",
   "contract-visual-inbox": "neutral",
+  "contract-visual-canon": "neutral",
+  "contract-visual-completion": "neutral",
+  "contract-visual-desktop": "neutral",
   "contract-themes": "v1",
   "contract-visual-styles": "neutral",
   "contract-visual-provider-ports": "neutral",
   "contract-visual-native-events": "neutral",
   "contract-menus-inbox": "neutral",
   "contract-menus-content": "neutral",
+  "contract-menus-work-reveal": "neutral",
   "contract-menus-session-actions": "neutral",
   "contract-menus-session-actions-no-history": "neutral",
   "contract-menus-context": "neutral",
@@ -45,10 +49,14 @@ export const profiles = {
   "contract-attention-native": "v1",
   "contract-attention-auto": "v1",
   "contract-attention-remote": "v1",
+  "contract-attention-permission-grace": "v1",
   "revert-native": "v1",
   "sessions-tasks": "v1",
+  "attention-failed-helper": "v1",
+  "attention-orphaned-jobs": "v1",
   "sessions-discovery": "v1",
   "contract-sessions-inbox": "neutral",
+  "contract-sessions-program-owners": "neutral",
   "contract-sessions-panel": "neutral",
   "contract-sessions-memory": "neutral",
   "contract-sessions-default": "neutral",
@@ -72,6 +80,7 @@ export const profiles = {
   "contract-sessions-tabs": "neutral",
   "contract-sessions-tab-groups": "neutral",
   "composer-pickers": "v1",
+  "delayed-native-read": "v1",
   "composer-applied": "v1",
   "composer-selection": "v1",
   "composer-plan": "v1",
@@ -96,6 +105,7 @@ export const profiles = {
   "messages-tools": "v1",
   "messages-cooling": "v1",
   "messages-files": "v1",
+  "messages-private-home": "v1",
   "messages-context": "v1",
   "messages-temperature": "v1",
   "messages-helper-pages": "v1",
@@ -105,6 +115,7 @@ export const profiles = {
   "messages-tool-states": "v1",
   "messages-priced": "v1",
   isolated: "v1",
+  "project-settings": "v1",
   "provider-hold": "v1",
   "transport-page": "v1",
   "transport-deleted-seen": "v1",
@@ -112,7 +123,10 @@ export const profiles = {
   "transport-freeze": "v1",
   "transport-stall": "v1",
   "transport-reconnect": "v1",
+  "transport-parked-send": "v1",
+  "transport-interrupted-prompt": "v1",
   "transport-bootstrap": "v1",
+  "held-native-lanes": "v1",
   "transport-errors-http": "v1",
   "transport-errors-late": "v1",
   "transport-enrichment": "v1",
@@ -155,6 +169,7 @@ export const profiles = {
   "contract-messages-running-layout": "neutral",
   "contract-reconnect": "neutral",
   "contract-initial-question": "neutral",
+  "contract-empty-question": "neutral",
   "contract-permission-feedback": "neutral",
   "contract-question-feedback": "neutral",
   "contract-task-pending": "neutral",
@@ -171,6 +186,8 @@ export interface Commands {
   queueScript: {
     lease: string;
     chunks: string[];
+    failHelper?: true;
+    failure?: { status: 503 | 403; message: string; retryAfter?: number };
     reasoning?: string[];
     gate?: "held" | "stepped";
     delay?: number;
@@ -204,14 +221,21 @@ export interface Commands {
       | "history-sibling";
   };
   writeProjectFiles: { lease: string; files: Record<string, string> };
+  writeHomeFiles: { lease: string; files: Record<string, string> };
   restart: { lease: string; target: "native" | "sidecar" };
   scenario: {
     lease: string;
     action:
+      | "seed-orphaned-job"
+      | "permission-grace-before"
+      | "permission-grace-settled"
+      | "permission-grace-persistent"
       | "hold"
       | "release"
       | "freeze"
       | "thaw"
+      | "seed-visual-discovered"
+      | "seed-visual-compaction"
       | "disconnect"
       | "fail"
       | "succeed"
@@ -223,9 +247,19 @@ export interface Commands {
       | "backgrounds"
       | "summarize"
       | "tabs-pin"
+      | "permission-read"
+      | "model-catalog"
+      | "question-answered-native"
+      | "delayed-native-read"
+      | "delayed-native-agents"
+      | "native-inventory"
+      | "native-digest"
       | "delivery-helpers"
+      | "foreign-helper-project"
       | "header-shells"
       | "helper-dispositions"
+      | "helper-review"
+      | "helper-review-unseen-failure"
       | "trail-decisions"
       | "trail-delivery"
       | "trail-overflow";
@@ -290,6 +324,8 @@ export function request(value: unknown): ControlRequest {
     queueScript: [
       "lease",
       "chunks",
+      "failHelper",
+      "failure",
       "reasoning",
       "gate",
       "delay",
@@ -303,6 +339,7 @@ export function request(value: unknown): ControlRequest {
     productRpc: ["lease", "method", "params"],
     auxiliary: ["lease", "kind"],
     writeProjectFiles: ["lease", "files"],
+    writeHomeFiles: ["lease", "files"],
     restart: ["lease", "target"],
     scenario: ["lease", "action", "sessionID", "target"],
     stop: [],
@@ -347,6 +384,25 @@ export function request(value: unknown): ControlRequest {
       text(p.identity);
       break;
     case "queueScript":
+      if (
+        p.failHelper !== undefined && (p.failHelper !== true || p.tool ||
+          p.gate !== "held" || p.target || !Array.isArray(p.chunks) ||
+          p.chunks.length)
+      ) throw new Error("Invalid failed-helper provider script");
+      if (p.failure !== undefined) {
+        const failure = object(p.failure);
+        keys(failure, ["status", "message", "retryAfter"]);
+        text(failure.message);
+        if (
+          (failure.status !== 503 && failure.status !== 403) ||
+          (failure.retryAfter !== undefined &&
+            (typeof failure.retryAfter !== "number" ||
+              !Number.isSafeInteger(failure.retryAfter) ||
+              failure.retryAfter < 0)) ||
+          p.failHelper || p.tool || p.gate || p.target ||
+          !Array.isArray(p.chunks) || p.chunks.length
+        ) throw new Error("Invalid run-status provider script");
+      }
       if (
         p.reasoning !== undefined &&
         (!Array.isArray(p.reasoning) ||
@@ -394,7 +450,12 @@ export function request(value: unknown): ControlRequest {
       text(p.path);
       if (
         !/^\/(session(?:\/[^?#]*)?|permission(?:\/[^?#]*)?|question(?:\/[^?#]*)?|provider|model|command|experimental\/tool\/ids)$/
-          .test(new URL(String(p.path), "http://fixture").pathname)
+          .test(new URL(String(p.path), "http://fixture").pathname) &&
+        !((p.method === undefined || p.method === "GET") &&
+          /^(?:\/config\/providers|\/shell|\/experimental\/job\?sessionID=ses_[a-zA-Z0-9]+)$/
+            .test(
+              String(p.path),
+            ))
       ) {
         throw new Error("Native path outside fixture vocabulary");
       }
@@ -423,8 +484,9 @@ export function request(value: unknown): ControlRequest {
       ) throw new Error("Unknown auxiliary composition");
       break;
     case "writeProjectFiles":
+    case "writeHomeFiles":
       if (!Object.values(object(p.files)).every((s) => typeof s === "string")) {
-        throw new Error("Invalid project files");
+        throw new Error("Invalid fixture files");
       }
       break;
     case "restart":
@@ -442,11 +504,21 @@ export function request(value: unknown): ControlRequest {
           "summarize",
           "tabs-pin",
           "delivery-helpers",
+          "foreign-helper-project",
           "header-shells",
           "helper-dispositions",
+          "helper-review",
+          "helper-review-unseen-failure",
           "trail-decisions",
           "trail-delivery",
           "trail-overflow",
+          "permission-read",
+          "model-catalog",
+          "question-answered-native",
+          "delayed-native-read",
+          "delayed-native-agents",
+          "native-inventory",
+          "native-digest",
         ]
           .includes(
             String(p.target),
@@ -455,9 +527,15 @@ export function request(value: unknown): ControlRequest {
       if (
         ![
           "hold",
+          "seed-orphaned-job",
+          "permission-grace-before",
+          "permission-grace-settled",
+          "permission-grace-persistent",
           "release",
           "freeze",
           "thaw",
+          "seed-visual-discovered",
+          "seed-visual-compaction",
           "disconnect",
           "fail",
           "succeed",

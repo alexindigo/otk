@@ -1,0 +1,55 @@
+{
+  "schema": 2,
+  "issue": "2.242",
+  "reason": "Anchor the same toast stack in the transcript so its notices do not cover the composer.",
+  "changes": [
+    {
+      "scene": "toast-update",
+      "width": 1280,
+      "region": "update-toast",
+      "expect": "The same update notice moves from the window corner into the transcript."
+    },
+    {
+      "scene": "toast-update",
+      "width": 1280,
+      "region": "composer-frame",
+      "expect": "Removing the old toast shadow reveals the unchanged composer frame."
+    },
+    {
+      "scene": "toast-update",
+      "width": 1280,
+      "region": "composer-toolbar",
+      "expect": "Removing the old toast shadow reveals the unchanged toolbar."
+    },
+    {
+      "scene": "toast-update",
+      "width": 1280,
+      "region": "right-rail",
+      "expect": "Only the adjacent toast shadow moves up the right rail."
+    },
+    {
+      "scene": "toast-update",
+      "width": 600,
+      "region": "update-toast",
+      "expect": "The same update notice moves from the window corner into the transcript."
+    },
+    {
+      "scene": "toast-update",
+      "width": 600,
+      "region": "composer-frame",
+      "expect": "Removing the old toast shadow reveals the unchanged composer frame."
+    },
+    {
+      "scene": "toast-update",
+      "width": 600,
+      "region": "composer-toolbar",
+      "expect": "Removing the old toast shadow reveals the unchanged toolbar."
+    },
+    {
+      "scene": "toast-update",
+      "width": 600,
+      "region": "right-rail",
+      "expect": "Only the adjacent toast shadow moves up the right rail."
+    }
+  ]
+}

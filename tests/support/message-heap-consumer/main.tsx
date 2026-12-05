@@ -13,6 +13,7 @@ import {
 } from "@otk/client";
 import { DEFAULT_PREFS } from "@otk/protocol";
 import {
+  bindSessionPresentation,
   browserThemeEnvironment,
   Code,
   CommandProvider,
@@ -50,7 +51,7 @@ const theme = new ThemeEngine(
 const stopTheme = theme.start();
 const ui = createUiRegistries();
 registerTextPart(ui.parts);
-registerToolPart(ui.parts);
+registerToolPart(ui.parts, ui.tools);
 registerGenericTool(ui.tools);
 registerTaskTool(ui.tools);
 registerEditTool(ui.tools);
@@ -181,7 +182,11 @@ function Consumer() {
   const remembered = () => {
     selected();
     interactionClock();
-    return owner.get(a)?.interaction.disclosure("heap-choice", "fixture")
+    return owner.get(a)?.interaction.disclosure(
+      "record",
+      "heap-choice",
+      "fixture",
+    )
       .value() ?? false;
   };
   connection.view({
@@ -245,6 +250,7 @@ function Consumer() {
             id="heap-choice"
             onClick={() => {
               const choice = owner.get(a)!.interaction.disclosure(
+                "record",
                 "heap-choice",
                 "fixture",
               );
@@ -304,6 +310,14 @@ function Consumer() {
               history: () => Promise.resolve([]),
               attachments: (parts) => Promise.resolve(parts),
             };
+            const presentation = bindSessionPresentation({
+              retry: () => current.refetch(),
+              failures: () => ({
+                target,
+                transcript: state(),
+                pageFailure: state().error,
+              }),
+            });
             return (
               <SessionProvider ports={ports}>
                 <SessionView
@@ -317,7 +331,7 @@ function Consumer() {
                   paging={state().paging}
                   exhausted={state().exhausted}
                   continuity={state().continuity}
-                  error={state().error}
+                  presentation={presentation}
                   draft={drafts.get(key)}
                   onDraft={(change) => {
                     owner.interact(scope(target));
@@ -326,13 +340,10 @@ function Consumer() {
                   connected
                   prefs={DEFAULT_PREFS}
                   permissions={[]}
-                  siblings={[]}
-                  child={false}
                   revert={null}
                   busy={false}
                   onOpenChild={() => {}}
                   onOlder={() => current.older()}
-                  onRetry={() => current.refetch()}
                   onPrompt={() => Promise.resolve()}
                   activity={() => ({ running: false, unstarted: 0 })}
                   onStop={() => Promise.resolve()}

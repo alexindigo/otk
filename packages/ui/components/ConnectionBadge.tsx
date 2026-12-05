@@ -1,67 +1,84 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./ConnectionBadge.css" with { type: "text" };
-import type { SidecarState } from "@otk/client";
-import { Show } from "solid-js";
+import { SERVER_RELOAD, type SidecarState } from "@otk/client";
+import { createMemo, Show } from "solid-js";
+import { useCommandPorts } from "../keyboard/context.tsx";
+import { useReloadPending } from "../state/reload.tsx";
 import ConnectionLight from "./ConnectionLight.tsx";
-import ConnectionStatus from "./ConnectionStatus.tsx";
-import { connectionLabel } from "./connection-light.ts";
-import { ControlIcon } from "./ControlValue.tsx";
+import {
+  connectionLabel,
+  connectionState,
+  serverReload,
+} from "./connection-light.ts";
+import ServerIdentity from "./ServerIdentity.tsx";
+import ServerReloadAction from "./ServerReloadAction.tsx";
 export default function ConnectionBadge(props: {
   sidecar: SidecarState;
   label?: boolean;
-  status?: boolean;
-  compact?: boolean;
   onSettings?(): void;
 }) {
-  const identity = () => (
-    <>
-      <ControlIcon>
-        <ConnectionLight small connection={props.sidecar} />
-      </ControlIcon>
-      <Show when={props.label !== false}>
-        <span class="otk-server-label">{props.sidecar.label}</span>
-      </Show>
-    </>
+  const { commands } = useCommandPorts();
+  const reloadPending = useReloadPending();
+  const offered = () =>
+    commands.has(SERVER_RELOAD) ? serverReload(props.sidecar) : undefined;
+  const collapsed = () => props.label === false;
+  const reload = createMemo(() => {
+    const { id, label } = props.sidecar;
+    const control = commands.control(SERVER_RELOAD, { sidecarId: id }, {
+      target: { sidecarId: id, label },
+      active: () => !!offered(),
+      shown: () => true,
+      unshown: "The server action was not run.",
+      recovery: "Check whether this server is available.",
+    });
+    // The offer's contextual help distinguishes checking from reloading.
+    return { ...control, command: undefined };
+  });
+  const heading = () => (
+    <ServerIdentity
+      variant="connection"
+      id={props.sidecar.id}
+      description={connectionLabel(props.sidecar)}
+      help={props.onSettings
+        ? `${props.sidecar.label} connection - open server settings. ${
+          connectionLabel(props.sidecar)
+        }.`
+        : undefined}
+      onOpen={props.onSettings}
+      leading={<ConnectionLight small connection={props.sidecar} />}
+      label={collapsed() ? undefined : props.sidecar.label}
+    />
   );
   return (
     <div
-      class={["otk-connection", {
-        "is-unlabelled": props.label === false,
-        "is-lamp-only": props.label === false && props.status === false,
-      }]}
+      class={["otk-connection", { "is-lamp-only": collapsed() }]}
       aria-live="polite"
     >
-      <Show
-        when={!!props.onSettings}
-        fallback={
-          <div
-            class="otk-connection-heading"
-            data-connection={props.sidecar.id}
-            title={connectionLabel(props.sidecar)}
-          >
-            {identity()}
-          </div>
-        }
-      >
-        <button
-          type="button"
-          class="otk-connection-heading otk-server-status"
-          data-connection={props.sidecar.id}
-          aria-label={connectionLabel(props.sidecar)}
-          title={connectionLabel(props.sidecar)}
-          onClick={() => props.onSettings?.()}
-        >
-          {identity()}
-        </button>
-      </Show>
-      <Show when={props.status !== false}>
-        <ConnectionStatus
-          connection={props.sidecar}
-          subgrid
-          unlabelled={props.label === false}
-          compact={props.compact}
-          onSettings={props.onSettings}
-        />
+      <Show when={!collapsed() || !offered()}>{heading()}</Show>
+      <Show when={offered()}>
+        {(offer) => (
+          <ServerReloadAction
+            kind={offer().ready ? "reload" : "check"}
+            face="icon"
+            pending={offer().ready
+              ? reloadPending()
+              : props.sidecar.continuity?.outage?.check.kind === "checking"}
+            class={[
+              "otk-icon-button otk-connection-reload",
+              collapsed() ? "otk-connection-color" : "",
+              offer().ready ? "is-ready" : "",
+            ].join(" ")}
+            attributes={{
+              "data-connection": collapsed() ? props.sidecar.id : undefined,
+              "data-connection-state": collapsed()
+                ? connectionState(props.sidecar)
+                : undefined,
+            }}
+            label={offer().label}
+            tooltip={offer().tooltip}
+            action={reload()}
+          />
+        )}
       </Show>
     </div>
   );

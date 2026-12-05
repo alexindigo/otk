@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertStrictEquals } from "@std/assert";
 import type { InboxBaseline, InboxSnapshot } from "@otk/protocol";
-import { entityKey, type EntityState } from "@otk/protocol";
+import {
+  entityKey,
+  type EntityState,
+  projectSessionHierarchy,
+  type ProjectSummary,
+} from "@otk/protocol";
 import { createInbox, type InboxChanges, type InboxRpc } from "../inbox.ts";
 import { createState, type StateFactory } from "../state.ts";
 import { createSessionTree } from "../session-tree.ts";
@@ -9,7 +14,6 @@ import { createSessionTree } from "../session-tree.ts";
 const snapshot = (): InboxSnapshot => ({
   projects: [{
     directory: "/p",
-    order: 0,
     added: true,
     inactive: false,
     lastVisit: 1,
@@ -18,6 +22,187 @@ const snapshot = (): InboxSnapshot => ({
   seen: {},
   finishes: {},
   pathTemplates: [],
+});
+
+Deno.test("a combined Open update settles both Close and Open by exact request tag", async () => {
+  const keys = ["close", "reopen"];
+  const saved = Promise.withResolvers<void>();
+  const model = createInbox({
+    call: (async (_method: unknown, params: { opened: boolean }) => {
+      await saved.promise;
+      return params.opened;
+    }) as InboxRpc["call"],
+    intent: () => ({ clientID: "ui", key: keys.shift()! }),
+  });
+  const changes: unknown[] = [];
+  model.observeChanges((change) => changes.push(change));
+  const sessionID = "tstv1-helper";
+  const value: EntityState = {
+    id: sessionID,
+    kind: "session",
+    state: "none",
+    previous: "none",
+    opened: true,
+    openedAt: 100,
+    counts: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+  };
+  const key = entityKey("session", sessionID);
+  model.receive({
+    t: "inbox.snapshot",
+    generation: "a",
+    revision: 0,
+    inbox: { ...snapshot(), entities: { [key]: value } },
+  });
+  const close = model.setOpened(sessionID, false);
+  assertEquals(model.openedMarks().has(sessionID), false);
+  const reopen = model.setOpened(sessionID, true);
+  assertEquals(model.openedMarks().get(sessionID), { pendingOrder: 2 });
+  model.receive({
+    t: "inbox.opened",
+    generation: "a",
+    echoes: [{ sessionID, request: { clientID: "other", key: "reopen" } }],
+  });
+  assertEquals(model.openedMarks().get(sessionID), { pendingOrder: 2 });
+
+  model.receive({
+    t: "inbox.patch",
+    generation: "a",
+    from: 0,
+    revision: 1,
+    ops: [{ op: "entity.upsert", value: { ...value, openedAt: 200 } }],
+  });
+  assertEquals(model.openedMarks().get(sessionID), { openedAt: 200 });
+  const echoes = [
+    { sessionID, request: { clientID: "ui", key: "close" } },
+    { sessionID, request: { clientID: "ui", key: "reopen" } },
+  ];
+  model.receive({
+    t: "inbox.opened",
+    generation: "a",
+    echoes,
+  });
+  assertEquals(model.openedMarks().get(sessionID), { openedAt: 200 });
+  assertEquals(changes.at(-1), {
+    baseline: false,
+    openedEchoes: echoes,
+    projects: [],
+    sessions: [],
+    tasks: false,
+    discovery: false,
+  });
+  saved.resolve();
+  assertEquals(await Promise.all([close, reopen]), [false, true]);
+  model.stop();
+});
+
+for (const recoveredFirst of [true, false]) {
+  Deno.test(`a lost Close echo cannot mask a server reopen (receipt ${recoveredFirst ? "before" : "after"} baseline)`, async () => {
+    const result = Promise.withResolvers<boolean>();
+    const model = createInbox({
+      call: (() => result.promise) as InboxRpc["call"],
+      intent: () => ({ clientID: "ui", key: "close" }),
+    });
+    const sessionID = "tstv1-helper";
+    const value: EntityState = {
+      id: sessionID,
+      kind: "session",
+      state: "none",
+      previous: "none",
+      opened: true,
+      openedAt: 100,
+      counts: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+    };
+    const key = entityKey("session", sessionID);
+    model.receive({
+      t: "inbox.snapshot",
+      generation: "a",
+      revision: 0,
+      inbox: { ...snapshot(), entities: { [key]: value } },
+    });
+    const close = model.setOpened(sessionID, false);
+    assertEquals(model.openedMarks().has(sessionID), false);
+    await Promise.resolve(); // dispatch the Close, but withhold its result and echo
+    model.receive({ t: "welcome" } as Parameters<typeof model.receive>[0]);
+    if (recoveredFirst) {
+      result.resolve(false);
+      assertEquals(await close, false);
+      assertEquals(model.openedMarks().has(sessionID), false);
+    }
+    model.receive({
+      t: "inbox.snapshot",
+      generation: "b",
+      revision: 0,
+      inbox: {
+        ...snapshot(),
+        entities: { [key]: { ...value, openedAt: 200 } },
+      },
+    });
+    assertEquals(model.openedMarks().get(sessionID), { openedAt: 200 });
+    result.resolve(false); // recovered Close receipt, not a fresh Close
+    assertEquals(await close, false);
+    assertEquals(model.openedMarks().get(sessionID), { openedAt: 200 });
+    model.stop();
+  });
+}
+
+Deno.test("a scoped task answer follows accepted snapshot and summary rekeys", () => {
+  const scope = "/checkout/subdir";
+  const summary = (directory: string): ProjectSummary => ({
+    directory,
+    scopes: [scope],
+    topology: {
+      repoID: "native",
+      leafDirectory: directory,
+      canonicalRoot: directory,
+    },
+    status: "none",
+    sessionCount: null,
+    unseenCount: 0,
+    lastActivity: 0,
+    authority: "current",
+  });
+  const model = createInbox(
+    { call: () => Promise.reject(new Error("unused")) },
+    undefined,
+    undefined,
+    () => 3,
+    undefined,
+    () => scope,
+  );
+  const task = { ...snapshot().tasks[0], directory: scope };
+  model.receive({
+    t: "inbox.snapshot",
+    epoch: 3,
+    generation: "a",
+    revision: 0,
+    inbox: {
+      ...snapshot(),
+      tasks: [task],
+      summaries: { "/checkout": summary("/checkout") },
+    },
+  });
+  assertEquals(model.projectTasks("/checkout"), [task]);
+  assertEquals(model.projectTasks(scope), undefined);
+  model.receive({
+    t: "inbox.summaries",
+    generation: "a",
+    from: 0,
+    revision: 2,
+    summaries: [summary("/moved")],
+    remove: ["/checkout"],
+  });
+  assertEquals(model.projectTasks("/checkout"), undefined);
+  assertEquals(model.projectTasks("/moved"), [task]);
+  const updated = { ...task, name: "Updated" };
+  model.receive({
+    t: "inbox.patch",
+    generation: "a",
+    from: 0,
+    revision: 1,
+    ops: [{ op: "task.upsert", task: updated }],
+  });
+  assertEquals(model.projectTasks("/moved"), [updated]);
+  model.stop();
 });
 
 Deno.test("entity patches use the existing inbox revision fence and preserve unrelated identities", () => {
@@ -266,37 +451,52 @@ Deno.test("retired inbox recovery releases its read and cannot publish after ser
   await new Promise((yes) => setTimeout(yes, 0));
   assertEquals(model.state.inbox.pathTemplates, []);
 });
-Deno.test("Sessions grouping follows accepted task upserts applied in place", () => {
-  const model = createInbox({
-    call: () => Promise.reject(new Error("unused")),
-  });
-  model.receive({
-    t: "inbox.snapshot",
-    generation: "a",
-    revision: 0,
-    inbox: snapshot(),
-  });
-  const tree = createSessionTree();
-  const entries = [{
-    id: "s",
-    directory: "/p",
-    title: "Session",
-    timeCreated: 1,
-  }];
-  const group = () =>
-    tree.rows(entries, model.state.inbox.tasks, "/p").find((row) =>
-      row.kind === "session"
-    )?.group;
-  assertEquals(group(), "");
-  model.receive({
-    t: "inbox.patch",
-    generation: "a",
-    from: 0,
-    revision: 1,
-    ops: [
-      { op: "task.upsert", task: { ...snapshot().tasks[0], sessions: ["s"] } },
-    ],
-  });
-  // The accepted tasks array is the same object, edited by the reducer.
-  assertEquals(group(), "t");
+Deno.test("Sessions grouping joins independent hierarchy and in-place task publication", () => {
+  for (const rowFirst of [false, true]) {
+    const model = createInbox({
+      call: () => Promise.reject(new Error("unused")),
+    });
+    const baseline = snapshot();
+    const task = { ...baseline.tasks[0], name: "Renamed", sessions: ["s"] };
+    if (rowFirst) baseline.tasks = [];
+    model.receive({
+      t: "inbox.snapshot",
+      generation: "a",
+      revision: 0,
+      inbox: baseline,
+    });
+    const tree = createSessionTree();
+    const entry = {
+      id: "s",
+      directory: "/p",
+      title: "Session",
+      timeCreated: 1,
+    };
+    const unassigned = projectSessionHierarchy([entry], []).get("s");
+    const assigned = projectSessionHierarchy([entry], [task]).get("s");
+    let entries = [{ ...entry, hierarchy: undefined as typeof assigned }];
+    const tasks = model.state.inbox.tasks;
+    const rows = () => tree.rows(entries, tasks, "/p");
+    const group = () => rows().find((row) => row.kind === "session")?.group;
+    assertEquals(group(), "membership-pending");
+    entries = [{ ...entry, hierarchy: rowFirst ? assigned : unassigned }];
+    assertEquals(group(), rowFirst ? "membership-pending" : "discovered");
+    model.receive({
+      t: "inbox.patch",
+      generation: "a",
+      from: 0,
+      revision: 1,
+      ops: [{ op: "task.upsert", task }],
+    });
+    assertStrictEquals(model.state.inbox.tasks, tasks);
+    assertEquals(tasks, [task]);
+    assertEquals(
+      rows().find((row) => row.kind === "heading" && row.group === "t")?.title,
+      "Renamed",
+    );
+    assertEquals(group(), rowFirst ? "t" : "discovered");
+    if (!rowFirst) entries = [{ ...entry, hierarchy: assigned }];
+    assertEquals(group(), "t");
+    model.stop();
+  }
 });

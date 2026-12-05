@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import type { Page } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -7,7 +8,9 @@ import { cssLength } from "../../pages/css-length.ts";
 
 const tags = { tag: ["@visual", "@menus", "@contracts"] };
 async function gutters(page: Page) {
-  const panel = page.locator(":popover-open.otk-popover-panel");
+  const panel = page.locator(
+    ":popover-open.otk-popover-panel:not(.otk-popover-tooltip)",
+  );
   await expect(panel).toBeVisible();
   await page.evaluate(() =>
     document.fonts.ready.then(() =>
@@ -42,7 +45,8 @@ async function gutters(page: Page) {
 }
 async function close(page: Page) {
   await page.keyboard.press("Escape");
-  await expect(page.locator(":popover-open")).toHaveCount(0);
+  await expect(page.locator(":popover-open:not(.otk-popover-tooltip)"))
+    .toHaveCount(0);
 }
 
 test.describe("usage gutter", () => {
@@ -54,7 +58,7 @@ test.describe("usage gutter", () => {
       await page.goto(state.url + "/#/local/tstv1-core");
       const trigger = page.locator(".otk-turn-usage > button");
       await expect(trigger).toContainText("120 model calls");
-      await page.locator("textarea[name=prompt]").click();
+      await promptBox(page).click();
       for (const [width, height, top] of [[800, 600, 396], [1280, 900, 591]]) {
         await page.setViewportSize({ width, height });
         // These valid anchor positions leave six pixels above a natural 65vh
@@ -74,7 +78,7 @@ test.describe("usage gutter", () => {
         );
         await gutters(page);
         await close(page);
-        await page.locator("textarea[name=prompt]").focus();
+        await promptBox(page).focus();
       }
     },
   );
@@ -87,6 +91,9 @@ test.describe("shared anchor gutters", () => {
     tags,
     async ({ isolatedState: state, page }) => {
       await openSession(state, page, "tstv1-otk");
+      // D74: keep conversation anchors exposed throughout the narrow probes.
+      await page.getByRole("button", { name: "Collapse right panel" }).click();
+      await expect(page.locator(".otk-right-rail")).toBeVisible();
       for (const [width, height] of [[300, 400], [800, 600], [1280, 900]]) {
         await page.setViewportSize({ width, height });
         for (
@@ -140,7 +147,9 @@ test.describe("shared anchor gutters", () => {
           await page.keyboard.press("Enter");
           const gutter = await gutters(page);
           const anchor = (await trigger.boundingBox())!;
-          const panel = (await page.locator(":popover-open.otk-popover-panel")
+          const panel = (await page.locator(
+            ":popover-open.otk-popover-panel:not(.otk-popover-tooltip)",
+          )
             .boundingBox())!;
           if (
             anchor.x + panel.width <= width - gutter ||

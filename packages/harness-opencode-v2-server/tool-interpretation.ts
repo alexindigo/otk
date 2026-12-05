@@ -4,7 +4,7 @@ import type { FileDiff, ToolBase, ToolCall } from "@otk/protocol";
 import { stripVTControlCharacters } from "node:util";
 import type { NativeMessage } from "./messages.ts";
 import { optionalSessionID } from "./ids.ts";
-import { fileLanguage } from "./language.ts";
+import { fileLanguage } from "@otk/content";
 import { toolContent } from "./tool-results.ts";
 import { nativeSource } from "./native-source.ts";
 
@@ -14,6 +14,10 @@ const record = (v: unknown): Record<string, unknown> =>
     : {};
 const text = (v: unknown): string | undefined =>
   typeof v === "string" ? v : undefined;
+export function toolChild(metadata: unknown): string | undefined {
+  const value = record(metadata);
+  return text(value.sessionID) ?? text(value.sessionId);
+}
 const failureText = (...values: unknown[]): string | undefined =>
   values.map(text).find((value) =>
     value !== undefined && value.trim().length > 0
@@ -94,7 +98,7 @@ export function interpretTool(
       sessionID: text(input.sessionID) ?? text(input.task_id),
     },
     metadata,
-    child: text(metadata.sessionID) ?? text(metadata.sessionId),
+    child: toolChild(metadata),
     title: text(metadata.title) ?? text(metadata.description) ??
       (sharedToolName(name) === "bash"
         ? text(input.command)?.slice(0, 200)
@@ -121,7 +125,7 @@ export function toolProgress(
     startedAt: millis(created),
   };
 }
-export function mapTool(tool: Tool): ToolCall {
+export function mapTool(tool: Tool, messageID?: string): ToolCall {
   const state = tool.state;
   const { name, input, metadata: meta, child, title } = interpretTool(
     tool.name,
@@ -211,6 +215,7 @@ export function mapTool(tool: Tool): ToolCall {
       "content" in state ? state.content : undefined,
       input,
       meta,
+      messageID === undefined ? undefined : { messageID, toolID: tool.id },
     ),
     ...(childSessionID ? { childSessionID } : {}),
   };

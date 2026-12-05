@@ -20,6 +20,7 @@ export interface FormState {
   drafts: Record<string, FormDraft>;
   review: boolean;
   step: number;
+  declineFeedback?: string;
 }
 export interface FormProjection {
   answer: FormAnswer;
@@ -32,6 +33,7 @@ export interface FormController {
   state: FormState;
   edit(key: string, change: (draft: FormDraft) => void): void;
   goTo(step: number, limit: number): void;
+  setDeclineFeedback(value: string): void;
   derive(): FormProjection;
   pick(key: string, value: string): void;
   customText(key: string, text: string): void;
@@ -224,6 +226,11 @@ export function createForm(
         s.step = Math.max(0, Math.min(limit, step));
       });
     },
+    setDeclineFeedback: (value) => {
+      store.update((state) => {
+        state.declineFeedback = value;
+      });
+    },
     derive: () => deriveForm(request.fields, store.state.drafts),
     pick: (key: string, value: string) =>
       edit(key, (d) => {
@@ -289,4 +296,12 @@ export function questionFields(request: QuestionRequest): FormField[] {
     custom: q.custom,
     options: q.options.map((o) => ({ ...o, value: o.label })),
   }));
+}
+
+/** Legacy form-backed questions used the form's own ID. A qualified form and
+ * its compatibility question have separate reply handles. */
+export function formQuestionID(form: FormRequest): string | undefined {
+  return form.presentation === "question" && form.owner.kind === "session"
+    ? form.questionID ?? form.id
+    : undefined;
 }

@@ -137,7 +137,11 @@ export async function failureOwnershipScenario() {
     const messages = mode === "mixed"
       ? [prompt, call, record("failure-tail", 40, "prompt")]
       : [
-        ...(mode === "reveal" ? [record("failure-old", 2)] : []),
+        // Either outcome must require an actual read past the resident tail.
+        // An absent failure record does not make the older page disappear.
+        mode === "reveal"
+          ? record("failure-old", 2)
+          : prose("older-without-failure", 2, "Earlier context, no failure."),
         ...Array.from({ length: 50 }, (_, i) =>
           prose(
             "history-" + i,

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { randomID } from "@otk/protocol";
+import { isProgressCode, randomID } from "@otk/protocol";
 import type {
   ClientRequestPolicy,
   IntentIdentity,
@@ -9,6 +9,32 @@ import type {
 import { RequestTracker } from "./requests.ts";
 import type { Operation, RequestOptions } from "./requests.ts";
 import type { RequestTrackerOptions } from "./requests.ts";
+
+/** Check the serving HTTP endpoint, without waiting for its body. */
+export function serverReachable(
+  base: URL,
+  fetcher: typeof fetch = fetch,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  return serverHealthResponse(base, fetcher, signal).then((r) => !!r?.ok);
+}
+
+function serverHealthResponse(
+  base: URL,
+  fetcher: typeof fetch,
+  signal?: AbortSignal,
+): Promise<Response | undefined> {
+  const timeout = AbortSignal.timeout(5000);
+  return fetcher(new URL("health", base), {
+    cache: "no-store",
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+  }).catch(() => undefined);
+}
+
+export type ServerHealth =
+  | { kind: "unreachable" }
+  | { kind: "reachable"; identity?: { build: string; protocol: number } };
+
 export interface HttpRequestsOptions {
   base: URL;
   fetcher?: typeof fetch;
@@ -120,15 +146,7 @@ function eventFrom(
     ["queued", "running", "waiting", "reconciling"].includes(
       event.progress.phase,
     ) &&
-    [
-      "queued",
-      "working",
-      "stopping",
-      "publishing",
-      "backend-unavailable",
-      "checking-outcome",
-      "input-required",
-    ].includes(event.progress.code)
+    isProgressCode(event.progress.code)
   ) return event;
   if (
     event.t === "request.result" && event.outcome &&
@@ -160,6 +178,27 @@ export class HttpRequests {
   }
   policy(value: NonNullable<HttpRequestsOptions["policy"]>): void {
     this.#policy = value;
+  }
+  async health(signal: AbortSignal, identify: boolean): Promise<ServerHealth> {
+    const response = await serverHealthResponse(
+      this.options.base,
+      this.options.fetcher ?? fetch,
+      signal,
+    );
+    if (!response?.ok) return { kind: "unreachable" };
+    if (identify) {
+      const value = await response.json().catch(() => undefined);
+      if (
+        value?.ok === true && typeof value.build === "string" && value.build &&
+        Number.isSafeInteger(value.protocol) && value.protocol > 0
+      ) {
+        return {
+          kind: "reachable",
+          identity: { build: value.build, protocol: value.protocol },
+        };
+      }
+    }
+    return { kind: "reachable" };
   }
   /** Read-only bootstrap observation ends on a reported transport failure.
    * Mutations keep their existing receipt/recovery semantics and never use this. */

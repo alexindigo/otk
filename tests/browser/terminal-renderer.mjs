@@ -52,6 +52,7 @@ try {
       "hidden",
       "links",
       "conceal",
+      "wrapped-readout",
       "tabs",
       "paste-hidden",
       "paste-native-first",
@@ -76,7 +77,18 @@ try {
       document.documentElement.dataset.ready === "true"
     );
     try {
-      if (test.startsWith("composition-")) {
+      if (test === "wrapped-readout") {
+        await page.evaluate(() => globalThis.terminalFixture.wrappedReadout());
+        const canvas = page.locator("#visible canvas");
+        await page.waitForFunction(() =>
+          document.querySelector("#visible canvas").getAttribute("aria-label")
+            .endsWith("shown")
+        );
+        assert.equal(
+          await canvas.getAttribute("aria-label"),
+          "1234567890A東123456789 hard\n      shown",
+        );
+      } else if (test.startsWith("composition-")) {
         await page.evaluate(() =>
           globalThis.terminalFixture.compositionStart("draft")
         );

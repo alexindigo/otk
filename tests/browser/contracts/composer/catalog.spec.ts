@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -24,22 +25,23 @@ for (
         const frames = await wire(page);
         const id = kind === "native-null" ? "opcv1-core" : "tstv1-core";
         await page.goto(`${state.url}/#/local/${id}`);
-        const picker = page.locator(".otk-model-picker");
+        const picker = page.locator(".otk-model-picker:not([inert] *)");
         const open = async () => {
           await picker.locator(":scope > button").click();
           await expect(picker.locator(".otk-popover-panel")).toBeVisible();
         };
         const observe = () =>
           state.observe<{ sent: PromptInput[]; calls: number }>();
-        const scenario = (action: "fail" | "release") =>
+        const scenario = (action: "fail" | "release" | "succeed") =>
           state.controller.call("scenario", {
             lease: state.lease.lease,
             action,
           });
         if (kind === "none") {
-          await expect(page.locator(".otk-prompt-context")).toContainText(
-            "Default model",
-          );
+          await expect(page.locator(".otk-prompt-context:not([inert] *)"))
+            .toContainText(
+              "Default model",
+            );
           await expect(picker).toHaveCount(0);
           expect(
             frames.sent.some(({ frame }) => frame.method === "models.list"),
@@ -47,8 +49,10 @@ for (
           return;
         }
         if (kind === "pending-choice") {
-          await expect(page.locator(".otk-agent-picker")).toBeVisible();
-          await expect(page.locator(".otk-composer-agent")).toHaveText("Build");
+          await expect(page.locator(".otk-agent-picker:not([inert] *)"))
+            .toBeVisible();
+          await expect(page.locator(".otk-composer-agent:not([inert] *)"))
+            .toHaveText("Build");
           await expect.poll(async () => (await observe()).calls).toBe(1);
           // Decision 34 and fx-green5's Send-latency requirement: only prompt
           // references join readiness. This plain text references no held model.
@@ -67,15 +71,17 @@ for (
           }]);
           // No native receipt: the pending entry owns the send under OTK's
           // supplied identity (2.39), so the composer releases the draft.
-          await expect(prompt(page)).toHaveValue("");
+          await expectPrompt(prompt(page), "");
           await page.locator(".otk-agent-picker > button").click();
           await page.locator('.otk-agent-picker [data-picker-key="review"]')
             .click();
-          await expect(page.locator(".otk-composer-agent")).toHaveText(
-            "Review",
-          );
+          await expect(page.locator(".otk-composer-agent:not([inert] *)"))
+            .toHaveText(
+              "Review",
+            );
           expect((await observe()).sent).toHaveLength(1);
           await scenario("release");
+          await scenario("succeed");
           await prompt(page).fill("Send the later explicit choice");
           await prompt(page).press("Enter");
           await expect.poll(async () => (await observe()).sent).toHaveLength(2);
@@ -94,15 +100,18 @@ for (
             text: "Send the later explicit choice",
           }]);
           expect((await observe()).sent[0]).toEqual(first);
-          await expect(prompt(page)).toHaveValue("");
+          await expectPrompt(prompt(page), "");
           return;
         }
         if (kind === "native-null") {
-          await expect(page.locator(".otk-composer-agent")).toHaveText("Build");
+          await expect(page.locator(".otk-composer-agent:not([inert] *)"))
+            .toHaveText("Build");
           await open();
           await expect(picker.locator("[role=status]")).toHaveText(
-            "Loading...",
+            "Loading models...",
           );
+          await expect(picker.getByRole("combobox")).toHaveCount(0);
+          await expect(picker.getByRole("listbox")).toHaveCount(0);
           await expect(
             page.locator(
               ".otk-variant-picker, .otk-prompt-context > span:not(.otk-popover)",
@@ -110,12 +119,14 @@ for (
           ).toHaveCount(0);
           await page.keyboard.press("Escape");
           await scenario("release");
-          await expect(page.locator(".otk-composer-provider")).toHaveText(
-            "Fixture provider",
-          );
-          await expect(page.locator(".otk-composer-model-name")).toHaveText(
-            "Plain model",
-          );
+          await expect(page.locator(".otk-composer-provider:not([inert] *)"))
+            .toHaveText(
+              "Fixture provider",
+            );
+          await expect(page.locator(".otk-composer-model-name:not([inert] *)"))
+            .toHaveText(
+              "Plain model",
+            );
           await prompt(page).fill("Send with native absence");
           await prompt(page).press("Enter");
           await expect.poll(async () => (await observe()).sent).toHaveLength(1);
@@ -126,17 +137,30 @@ for (
           return;
         }
         if (kind === "failed-variant") {
-          await expect(page.locator(".otk-prompt-context > span:last-child"))
+          await expect(
+            page.locator(
+              ".otk-prompt-context:not([inert] *) > span:last-child",
+            ),
+          )
             .toHaveText("High");
-          await expect(page.locator(".otk-composer-provider")).toHaveText(
-            "offline",
-          );
-        } else {await expect(page.locator(".otk-composer-model-name"))
-            .toHaveText("restored-model");}
+          await expect(page.locator(".otk-composer-provider:not([inert] *)"))
+            .toHaveText(
+              "offline",
+            );
+        } else {
+          await expect(
+            page.locator(".otk-composer-model-name:not([inert] *)"),
+          ).toHaveText("restored-model");
+        }
         await open();
         if (kind === "missing") {
           await expect(picker.locator("[role=status]")).toHaveText(
-            "Loading...",
+            "Loading models...",
+          );
+          await expect(picker.getByRole("combobox")).toHaveCount(0);
+          await expect(picker.getByRole("listbox")).toHaveCount(0);
+          await expect(picker.locator(":scope > button")).toHaveAccessibleName(
+            "Model: disconnected restored-model (Session choice)",
           );
           await expect(picker.locator(".otk-picker-empty")).toHaveCount(0);
           await expect(picker).not.toContainText("unavailable");
@@ -145,26 +169,50 @@ for (
           await expect.poll(async () => (await observe()).calls).toBe(1);
           await scenario("fail");
         }
-        await expect(picker.locator("[role=alert] .otk-failure-content"))
-          .toHaveText(
-            /OTK has no further details/,
-          );
+        const failure = page.locator(".otk-toast").filter({
+          has: page.getByText("Loading models failed", { exact: true }),
+        });
+        const expectCatalogFailure = async () => {
+          await expect(failure).toHaveCount(1);
+          await expect(failure).toBeVisible();
+          await expect(failure).toHaveAttribute("data-kind", "error");
+          const details = failure.getByRole("button", {
+            name: "Details",
+            exact: true,
+          });
+          await details.click();
+          // 2.188: Details shows the public server cause. These fixture errors
+          // are plain exceptions, so their raw messages stay diagnostic-only.
+          await expect(
+            failure.locator(".otk-toast-details").getByText(
+              "The server could not complete the operation (action.rejected).",
+              { exact: true },
+            ),
+          ).toBeVisible();
+          await page.keyboard.press("Escape");
+        };
+        await expect(picker).toContainText("Choices unavailable");
+        await expect(picker.getByRole("combobox")).toHaveCount(0);
+        await expect(picker.getByRole("listbox")).toHaveCount(0);
+        await expect(picker.locator("[role=alert]")).toHaveCount(0);
         await expect(picker).not.toContainText(
           kind === "missing"
             ? "Catalog temporarily unreachable"
             : "Catalog offline",
         );
         await expect(picker.locator(".otk-picker-empty")).toHaveCount(0);
+        await page.keyboard.press("Escape");
+        await expectCatalogFailure();
         if (kind === "missing") {
-          await expect(picker).not.toContainText("unavailable");
+          await open();
           await picker.getByRole("button", { name: "Retry", exact: true })
             .click();
           await expect(picker).toContainText(
             "disconnected/restored-model — unavailable",
           );
           await expect(picker.locator("[role=alert]")).toHaveCount(0);
+          await page.keyboard.press("Escape");
         }
-        await page.keyboard.press("Escape");
         await prompt(page).fill(
           kind === "missing"
             ? "Send with restored unavailable identity"
@@ -190,19 +238,27 @@ for (
             },
         );
         if (kind === "missing") {
+          await failure.getByRole("button", {
+            name: "Dismiss notification",
+            exact: true,
+          }).click();
+          await expect(failure).toHaveCount(0);
           await open();
           await picker.locator(".otk-picker-status > button").click();
-          await expect(picker.locator("[role=alert] .otk-failure-content"))
-            .toHaveText(
-              /OTK has no further details/,
-            );
+          await expect(failure).toHaveCount(1);
+          await expect(picker.locator("[role=alert]")).toHaveCount(0);
           await expect(picker).not.toContainText("Refresh failed");
-          await expect(picker.locator(".otk-picker-name > span").first())
-            .toHaveText("Available model");
+          await expect(picker.getByRole("combobox")).toHaveCount(0);
+          await expect(picker.getByRole("listbox")).toHaveCount(0);
+          await page.keyboard.press("Escape");
+          await expectCatalogFailure();
+          await open();
           await picker.getByRole("button", { name: "Retry", exact: true })
             .click();
           await expect(picker.locator("[role=alert], [role=status]"))
             .toHaveCount(0);
+          await expect(picker.locator(".otk-picker-name > span").first())
+            .toHaveText("Available model");
           expect((await observe()).calls).toBe(4);
         }
       },
@@ -234,8 +290,8 @@ test.describe("input-referenced catalog", () => {
         "aria-description",
         "Preparing or sending prompt...",
       );
-      await expectPrimaryBlocked(send(page), "Sending");
-      await expect(prompt(page)).toHaveValue(text);
+      await expectPrimaryBlocked(send(page), "Previous message still sending");
+      await expectPrompt(prompt(page), text);
       const submissions = () =>
         frames.sent.filter(({ frame }) =>
           ["session.prompt", "session.command", "session.shell"].includes(
@@ -247,11 +303,13 @@ test.describe("input-referenced catalog", () => {
       frames.release();
       await expect(page.locator("[data-role=assistant] .otk-text"))
         .toHaveText("Referenced command delivered.");
-      await expect(prompt(page)).toHaveValue("");
+      await expectPrompt(prompt(page), "");
       if (state.controller.info!.version.startsWith("2.")) {
-        await expect(page.locator(".otk-composer-notice")).toContainText(
-          "did not provide a way to confirm its message",
-        );
+        await expect(
+          page.locator(".otk-toast").filter({
+            hasText: "did not provide a way to confirm its message",
+          }),
+        ).toHaveCount(1);
         await expect(page.getByRole("button", { name: "Check send" }))
           .toBeVisible();
       }

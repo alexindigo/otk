@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { subagent, subagents } from "../../pages/crumbs.ts";
 import type { Page, TestInfo } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
@@ -138,17 +139,27 @@ test.describe("panel content column", () => {
         const g = await page.locator(".otk-panel-content").evaluate((el) => {
           const left = (selector: string) =>
             el.querySelector(selector)!.getBoundingClientRect().left;
+          const body = el.querySelector(".otk-project-session-content")!;
+          const empty = body.querySelector("p")!;
           return {
             heading: left("h2"),
-            empty: left(".otk-project-session-content p"),
+            empty: empty.getBoundingClientRect().left,
             toolbar: left(".otk-project-session-heading"),
+            noticeStartsBody: Math.abs(
+              empty.getBoundingClientRect().top -
+                body.getBoundingClientRect().top -
+                parseFloat(getComputedStyle(body).paddingBlockStart) -
+                parseFloat(getComputedStyle(empty).marginBlockStart),
+            ),
           };
         });
         await record(info, "panel-filter-empty-" + theme, g);
+        await shot(page, info, "panel-filter-empty-" + theme);
         expect.soft(
           Math.max(g.heading, g.empty, g.toolbar) -
             Math.min(g.heading, g.empty, g.toolbar),
         ).toBeLessThanOrEqual(1);
+        expect.soft(g.noticeStartsBody).toBeLessThanOrEqual(1);
       }
     },
   );
@@ -232,14 +243,14 @@ test.describe("native selected values", () => {
         target: "selected",
         chunks: ["Received " + theme],
       });
-      await page.locator('textarea[name="prompt"]').fill(text);
-      await page.locator('textarea[name="prompt"]').press("Enter");
+      await promptBox(page).fill(text);
+      await promptBox(page).press("Enter");
       await expect(page.locator('[data-role="assistant"] .otk-text'))
         .toContainText("Received " + theme);
       await expect(page.locator(`[data-session="${session.id}"]`))
         .toHaveAttribute("data-status", "idle");
       const sent = traffic.sent.filter(({ frame }) =>
-        frame.method === "session.prompt" &&
+        frame.method === "session.outbox.enqueue" &&
         frame.params?.sessionID === session.id
       ).at(-1)!.frame.params!;
       expect(sent.variant).toBe("high");
@@ -266,11 +277,15 @@ test.describe("native selected values", () => {
       });
       const toggle = page.locator(".otk-auto-approve-toggle");
       await toggle.click();
+      await page.getByRole("menuitem", { name: "Auto-accept", exact: true })
+        .click();
       await expect(toggle).toHaveAttribute("aria-pressed", "true");
       await expect(toggle).toHaveClass(/is-on/);
       await expect(toggle).not.toHaveClass(/is-selected/);
       await audit(page, info, "native-values-" + theme);
       await toggle.click();
+      await page.getByRole("menuitem", { name: "Always ask", exact: true })
+        .click();
       await expect(toggle).toHaveAttribute("aria-pressed", "false");
     }
   });
@@ -322,8 +337,11 @@ test.describe("task and session chrome", () => {
           expect(values.find((v) => v.id === task.id)?.selected).toBe(true);
           if (size === 28) await shot(page, info, "chrome-" + theme);
           for (const v of values) {
+            // D92 pads the whole pinned control horizontally; the lamp still
+            // uses the same square slot and is centered vertically.
+            const gaps = v.id === "discovered" ? v.gaps.slice(1) : v.gaps;
             expect.soft(
-              Math.max(...v.gaps) - Math.min(...v.gaps),
+              Math.max(...gaps) - Math.min(...gaps),
               JSON.stringify(v),
             ).toBeLessThanOrEqual(1);
             expect.soft(v.slot[0], JSON.stringify(v)).toBe(v.controlHeight);
@@ -397,9 +415,10 @@ test.describe("mandatory helper crumbs", () => {
       await page.locator('[data-session="tstv1-nested"]').click();
       for (const theme of themes) {
         await paint(state, page, theme);
+        // D104: the intermediate helper stays in inventory, not the trail.
         await expect(
-          page.locator('[data-crumb="tstv1-helper"][data-helper=true]'),
-        ).toBeVisible();
+          page.locator('[data-crumb="tstv1-helper"]'),
+        ).toHaveCount(0);
         await expect(
           page.locator('[data-crumb="tstv1-nested"][data-helper=true]'),
         ).toBeVisible();

@@ -7,6 +7,7 @@ export interface Session {
   projectID: string;
   directory: string;
   title: string;
+  metadata?: Record<string, unknown>;
   agent?: string | null;
   time: { created: number; updated: number; archived?: number };
   revert?: { messageID: string; diff?: string };
@@ -74,6 +75,7 @@ export interface RawPart {
     input: Record<string, unknown>;
     title?: string;
     output?: string;
+    attachments?: { filename?: string; mime: string; url: string }[];
     error?: string;
     time?: { start: number; end?: number };
     metadata?: Record<string, unknown>;

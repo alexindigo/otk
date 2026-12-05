@@ -38,6 +38,7 @@ test("V2 inventory resyncs keep durable delivery; only the store can change it",
   // a later covered parent has nothing new to page through.
   const store = new Map([[child, fact]]);
   let replay = true, joins = 0;
+  const witnesses: { parentID: string; witness: { id: string } }[] = [];
   const digest: DigestPort = {
     start: () => Promise.resolve(),
     stop: () => Promise.resolve(),
@@ -75,6 +76,8 @@ test("V2 inventory resyncs keep durable delivery; only the store can change it",
         );
       }
       if (kind === "supervision.deliveries") {
+        const receipt = input as typeof witnesses[number];
+        if (receipt.witness) witnesses.push(receipt);
         const updates = replay
           ? [...store].map(([id, delivered]) => ({ id, delivered }))
           : [];
@@ -177,6 +180,25 @@ test("V2 inventory resyncs keep durable delivery; only the store can change it",
       Boolean,
     );
     assertEquals(unseen(), false);
+    await adapter.stream.ports.event(
+      {
+        type: "session.inbox.delivered",
+        created: 399,
+        data: { sessionID: "ses_parent", inboxID: "msg_report" },
+      },
+      adapter.stream.client,
+      signal,
+      1,
+    );
+    await waitFor(() => Promise.resolve(witnesses.length), Boolean);
+    assertEquals(
+      witnesses,
+      [{
+        parentID: "opcv2-ses_parent",
+        witness: { id: "msg_report" },
+      }],
+      "the native delivery event must submit its exact receipt, not a rescan",
+    );
     // Permission, form and project events resync inventories without
     // reconnecting; none of them may erase the store's delivered fact.
     for (

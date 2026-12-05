@@ -1,7 +1,139 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects } from "@std/assert";
-import { RequestFailure, RequestTracker, Rpc } from "../mod.ts";
+import {
+  type ChoiceAdmission,
+  RequestFailure,
+  RequestTracker,
+  Rpc,
+} from "../mod.ts";
 import type { RequestControl } from "@otk/protocol";
+
+Deno.test("restored operation metadata never supplies a blocking operation without a receipt", () => {
+  const window = { id: crypto.randomUUID(), expiresAt: Date.now() + 10_000 };
+  const original = new RequestTracker({ send() {} });
+  original.connect(window, 2);
+  const prior = original.capture("session.compact", { sessionID: "tstv1-a" });
+  const saved = original.snapshot();
+  original.stop();
+  const sent: RequestControl[] = [];
+  const next = new RequestTracker({
+    reconcileStorage: true,
+    send: (frame) => sent.push(frame),
+  });
+  next.restore(saved);
+  next.connect(window, 2);
+  const owner = next.storageOwner("local");
+  assertEquals([...owner.records()].map(({ probe }) => probe.kind), ["intent"]);
+  assertEquals(next.operations(), []);
+  owner.reconcile(() => ({ state: "unavailable" }), "local");
+  assertEquals(next.operations(), []);
+  assertEquals(sent, []);
+  owner.reconcile(() => ({ state: "current" }), "local");
+  assertEquals(next.operations()[0]?.state.ref.key, prior.state.ref.key);
+  assertEquals(sent.map(({ t }) => t), ["request.resume"]);
+  next.stop();
+});
+
+for (const method of ["terminal.create", "terminal.close"] as const) {
+  Deno.test(`${method} captures its request window before dispatch and resumes the same intent once`, async () => {
+    const params = method === "terminal.create"
+      ? { sessionID: "tstv1-a", cols: 80, rows: 24 }
+      : { sessionID: "tstv1-a", terminalID: "42" };
+    const sent: RequestControl[] = [];
+    let admission: ChoiceAdmission | undefined;
+    const tracker = new RequestTracker({
+      principal: "principal",
+      send(frame) {
+        assertEquals(admission?.window, "original-window");
+        sent.push(frame);
+      },
+    });
+    tracker.connect({ id: "original-window", expiresAt: 10 }, 2);
+    const intent = tracker.intent();
+    const original = tracker.capture(method, params, {
+      intent,
+      presentation: "feature-owned",
+      choice: { dispatched: (value) => admission = value },
+    });
+    assertEquals(sent.map(({ t }) => t), ["request"]);
+    assertEquals(admission, {
+      window: "original-window",
+      principal: "principal",
+    });
+    assertEquals(
+      (tracker.snapshot() as { operations: unknown[] }).operations,
+      [],
+    );
+    tracker.stop();
+
+    const resumed: RequestControl[] = [];
+    const reload = new RequestTracker({
+      clientID: intent.clientID,
+      principal: "principal",
+      send: (frame) => resumed.push(frame),
+    });
+    reload.connect({ id: "replacement-window", expiresAt: 20 }, 2);
+    const options = {
+      intent,
+      presentation: "feature-owned" as const,
+      choice: {
+        admission,
+        dispatched() {
+          throw new Error("The original admission must be reused");
+        },
+      },
+    };
+    const restoring = reload.capture(method, params, options);
+    assertEquals(reload.capture(method, params, options), restoring);
+    assertEquals(restoring.state.ref.key, original.state.ref.key);
+    assertEquals(restoring.state.ref.window, original.state.ref.window);
+    assertEquals(resumed, [{
+      t: "request.resume",
+      items: [{ ref: restoring.state.ref, after: 0 }],
+    }]);
+    reload.receive({
+      t: "request.result",
+      ref: restoring.state.ref,
+      seq: 1,
+      outcome: { ok: true, result: null },
+    });
+    await restoring.result;
+    assertEquals(resumed.some(({ t }) => t === "request"), false);
+    reload.stop();
+  });
+
+  Deno.test(`${method} rejects a restored choice before sending controls under another principal`, async () => {
+    const params = method === "terminal.create"
+      ? { sessionID: "tstv1-a", cols: 80, rows: 24 }
+      : { sessionID: "tstv1-a", terminalID: "42" };
+    const sent: RequestControl[] = [];
+    const tracker = new RequestTracker({
+      principal: "replacement",
+      send: (frame) => sent.push(frame),
+    });
+    tracker.connect({ id: "replacement-window", expiresAt: 20 }, 2);
+    const restored = tracker.capture(method, params, {
+      presentation: "feature-owned",
+      choice: {
+        admission: { window: "original-window", principal: "original" },
+        dispatched() {
+          throw new Error("A mismatched choice cannot dispatch");
+        },
+      },
+    });
+    // Observe settlement without a timer or a server response.
+    const outcome = await Promise.race([
+      restored.result.then(() => "resolved", () => "rejected"),
+      Promise.resolve().then(() => "pending"),
+    ]);
+    assertEquals(outcome, "rejected");
+    restored.retry();
+    restored.release();
+    tracker.connect({ id: "original-window", expiresAt: 30 }, 2, "original");
+    assertEquals(sent, []);
+    tracker.stop();
+  });
+}
 
 Deno.test("tracker preserves captured intent across disconnect, replay and same-key retry", async () => {
   const sent: RequestControl[] = [];
@@ -209,6 +341,33 @@ Deno.test("principal replacement keeps another identity's pending actions authen
   tracker.stop();
 });
 
+Deno.test("principal replacement also settles in-flight and unsent feature saves locally", async () => {
+  const sent: RequestControl[] = [];
+  const tracker = new RequestTracker({ send: (frame) => sent.push(frame) });
+  tracker.connect({ id: "original-window", expiresAt: 10 }, 2, "original");
+  const save = () =>
+    tracker.capture("terminal.close", {
+      sessionID: "tstv1-a",
+      terminalID: "42",
+    }, {
+      presentation: "feature-owned",
+      choice: { dispatched() {} },
+    });
+  const submitted = save();
+  assertEquals(sent.map(({ t }) => t), ["request"]);
+  tracker.disconnect();
+  const unsent = save();
+  tracker.connect({ id: "replacement-window", expiresAt: 20 }, 2, "other");
+  for (const operation of [submitted, unsent]) {
+    assertEquals(operation.state.phase, "released");
+    await assertRejects(() => operation.result, Error, "another user");
+    operation.retry();
+    operation.release();
+  }
+  assertEquals(sent.map(({ t }) => t), ["request"]);
+  tracker.stop();
+});
+
 Deno.test("reload storage retains only identity metadata and never resubmits a missing payload", () => {
   let saved: unknown;
   const storage = {
@@ -256,4 +415,41 @@ Deno.test("reload storage retains only identity metadata and never resubmits a m
   assertEquals(resumed.state.phase, "waiting");
   assertEquals(sent.some((frame) => frame.t === "request"), false);
   restored.stop();
+});
+
+Deno.test("D117: an outbox enqueue is not in either generic request checkpoint", () => {
+  let saved: unknown;
+  const storage = {
+    load: () => saved,
+    save(value: unknown) {
+      saved = structuredClone(value);
+    },
+  };
+  const tracker = new RequestTracker({ send() {}, storage });
+  const window = { id: crypto.randomUUID(), expiresAt: Date.now() + 10_000 };
+  tracker.connect(window, 2);
+  const operation = tracker.capture("session.outbox.enqueue", {
+    sessionID: "opcv1-ses_test",
+    messageID: "msg_12345678901234567890",
+    mode: "normal",
+    parts: [{ kind: "text", text: "Feature owned input" }],
+  });
+  const snapshot = tracker.snapshot();
+  for (const record of [saved, snapshot]) {
+    assertEquals(
+      JSON.stringify(record).includes(operation.state.ref.key),
+      false,
+    );
+    assertEquals(JSON.stringify(record).includes("Feature owned input"), false);
+  }
+  const sent: RequestControl[] = [];
+  const resumed = new RequestTracker({
+    send: (frame) => sent.push(frame),
+    storage,
+  });
+  resumed.restore(snapshot);
+  resumed.connect(window, 2);
+  assertEquals(sent, []);
+  resumed.stop();
+  tracker.stop();
 });

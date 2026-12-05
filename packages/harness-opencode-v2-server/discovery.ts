@@ -18,16 +18,23 @@ export interface ProbeTarget {
     | { kind: "none"; fallback?: boolean };
   missingRegistration?: string;
 }
-export function serviceFile(env: Record<string, string | undefined>): string {
+export function serviceRegistrationPath(
+  env: Record<string, string | undefined>,
+): string | undefined {
   const state = env.XDG_STATE_HOME ??
     (env.HOME ? `${env.HOME}/.local/state` : undefined);
-  if (!state) {
+  return state ? `${state}/opencode/service.json` : undefined;
+}
+
+export function serviceFile(env: Record<string, string | undefined>): string {
+  const file = serviceRegistrationPath(env);
+  if (!file) {
     throw new HarnessError(
       "discovery",
       "Cannot locate opencode service registration: HOME is unset",
     );
   }
-  return `${state}/opencode/service.json`;
+  return file;
 }
 export function serviceHeaders(endpoint: Endpoint): Record<string, string> {
   return Service.headers(endpoint) ?? {};

@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { projectPlacement } from "../project-placement.ts";
+import {
+  placeProjectRow,
+  projectBranchPlacement,
+  projectPlacement,
+} from "../project-placement.ts";
 
 Deno.test("placement keeps unproven lifecycle live and respects manual inactivity", () => {
   for (const availability of ["present", "unknown"] as const) {
@@ -44,4 +48,43 @@ Deno.test("a checkout with an unknown repository is never placed as a live proje
       "archived",
     );
   }
+});
+
+Deno.test("D78: a yellow checkout with live work does not move into Archived", () => {
+  const placement = {
+    lifecycle: { archived: true },
+    status: "finished" as const,
+    inactive: true,
+    hasSessions: true,
+  };
+  assertEquals(projectPlacement(placement).section, "archived");
+  assertEquals(
+    projectPlacement({ ...placement, liveWork: true }).section,
+    "live",
+  );
+});
+
+Deno.test("branch placement preserves the manual mark and only live children lift the parent", () => {
+  const quiet = { status: "none", hasSessions: true } as const;
+  const parent = placeProjectRow({ ...quiet, inactive: true });
+  const archived = placeProjectRow({
+    ...quiet,
+    lifecycle: { archived: true },
+    inactive: false,
+  });
+  const live = placeProjectRow({ ...quiet, inactive: false });
+  assertEquals([parent.section, parent.group, parent.inactive], [
+    "inactive",
+    "inactive",
+    true,
+  ]);
+  assertEquals(projectBranchPlacement(parent, [archived]), undefined);
+  const lifted = projectBranchPlacement(parent, [archived, live]);
+  assertEquals(lifted, {
+    section: "live",
+    annotation: undefined,
+    group: "active",
+    inactive: false,
+    inactivePolicy: true,
+  });
 });

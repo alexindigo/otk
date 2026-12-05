@@ -11,6 +11,12 @@ export const permissionMigrations: FeatureMigrations = {
   }, {
     version: 2,
     sql: new URL("./migrations/permissions/002.sql", import.meta.url),
+  }, {
+    version: 3,
+    sql: new URL("./migrations/permissions/003.sql", import.meta.url),
+  }, {
+    version: 4,
+    sql: new URL("./migrations/permissions/004.sql", import.meta.url),
   }],
 };
 /** Scalars/JSON are injected by the application; storage knows no wire schema. */
@@ -22,6 +28,8 @@ export interface PermissionRecord {
   reply: "once" | "always" | "reject";
   source: "manual" | "auto";
   owner?: string;
+  /** Omitted when the journal did not capture a deciding rule. */
+  rule?: string;
   message?: string;
   time: number;
   outcome: "started" | "confirmed" | "failed";
@@ -31,7 +39,14 @@ export interface PermissionRecord {
 }
 export type PermissionChange = {
   kind: "policy";
-  session: string;
+  scope: "session";
+  id: string;
+  enabled: boolean | null;
+} | {
+  kind: "policy";
+  scope: "project";
+  instance: string;
+  id: string;
   enabled: boolean;
 } | {
   kind: "activity";
@@ -48,7 +63,12 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
   }
   protected override changeKey(change: PermissionChange): string {
     return change.kind === "policy"
-      ? JSON.stringify(["policy", change.session])
+      ? JSON.stringify([
+        "policy",
+        change.scope,
+        change.scope === "project" ? change.instance : null,
+        change.id,
+      ])
       : "activity";
   }
   protected override mergeChanges(
@@ -78,19 +98,70 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
       "SELECT session FROM permission_auto ORDER BY session",
     ).all().map((r) => String(r.session));
   }
-  setAuto(session: string, enabled: boolean, tx?: StoreWrite): void {
+  policies(): {
+    session: Map<string, boolean>;
+    project: Map<string, Map<string, boolean>>;
+  } {
+    const project = new Map<string, Map<string, boolean>>();
+    for (
+      const row of this.db.connection.prepare(
+        "SELECT instance, project, enabled FROM permission_project",
+      ).all()
+    ) {
+      const instance = String(row.instance);
+      let choices = project.get(instance);
+      if (!choices) project.set(instance, choices = new Map());
+      choices.set(String(row.project), !!row.enabled);
+    }
+    return {
+      session: new Map(
+        this.db.connection.prepare(
+          "SELECT session, 1 AS enabled FROM permission_auto UNION ALL SELECT session, 0 AS enabled FROM permission_ask",
+        ).all().map((row) => [String(row.session), !!row.enabled]),
+      ),
+      project,
+    };
+  }
+  setAuto(session: string, enabled: boolean | null, tx?: StoreWrite): void {
     this.db.write((scope) => {
       key(session);
-      if (typeof enabled !== "boolean") {
-        throw new Error("Expected enabled boolean");
+      let changed = false;
+      for (
+        const [table, choice] of [["permission_auto", true], [
+          "permission_ask",
+          false,
+        ]] as const
+      ) {
+        const result = this.db.connection.prepare(
+          enabled === choice
+            ? `INSERT OR IGNORE INTO ${table} VALUES(?)`
+            : `DELETE FROM ${table} WHERE session=?`,
+        ).run(session);
+        changed ||= !!result.changes;
       }
+      if (changed) {
+        this.changed(
+          { kind: "policy", scope: "session", id: session, enabled },
+          scope,
+        );
+      }
+    }, tx);
+  }
+  setProject(
+    instance: string,
+    project: string,
+    enabled: boolean,
+    tx?: StoreWrite,
+  ): void {
+    this.db.write((scope) => {
       const result = this.db.connection.prepare(
-        enabled
-          ? "INSERT OR IGNORE INTO permission_auto VALUES(?)"
-          : "DELETE FROM permission_auto WHERE session=?",
-      ).run(session);
+        "INSERT INTO permission_project(instance,project,enabled) VALUES(?,?,?) ON CONFLICT(instance,project) DO UPDATE SET enabled=excluded.enabled WHERE enabled<>excluded.enabled",
+      ).run(key(instance), key(project), Number(enabled));
       if (result.changes) {
-        this.changed({ kind: "policy", session, enabled }, scope);
+        this.changed(
+          { kind: "policy", scope: "project", instance, id: project, enabled },
+          scope,
+        );
       }
     }, tx);
   }
@@ -132,7 +203,7 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
     return this.db.write((scope) => {
       const family = [...new Set([key(input.session), ...ancestors.map(key)])];
       const result = this.db.connection.prepare(
-        "INSERT INTO permission_activity(session,request_id,request,reply,source,owner,message,time,outcome) VALUES(?,?,?,?,?,?,?,?,'started')",
+        "INSERT INTO permission_activity(session,request_id,request,reply,source,owner,message,time,outcome,rule) VALUES(?,?,?,?,?,?,?,?,'started',?)",
       ).run(
         key(input.session),
         key(input.requestID),
@@ -142,6 +213,7 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
         input.owner ?? null,
         input.message ?? null,
         this.now(),
+        input.rule ?? null,
       );
       const id = Number(result.lastInsertRowid);
       const link = this.db.connection.prepare(
@@ -217,6 +289,7 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
         reply: r.reply as PermissionRecord["reply"],
         source: r.source as PermissionRecord["source"],
         owner: r.owner === null ? undefined : String(r.owner),
+        ...(r.rule === null ? {} : { rule: String(r.rule) }),
         message: r.message === null ? undefined : String(r.message),
         time: Number(r.time),
         outcome: r.outcome as PermissionRecord["outcome"],

@@ -24,19 +24,23 @@ function parallelTrail(path: string, source: string): boolean {
       node.type === "ImportDeclaration" &&
       node.specifiers.some((s) =>
         s.type === "ImportSpecifier" &&
-        ["buildTrail", "taskBreadcrumbs"].includes(property(s.imported) ?? "")
+        ["buildTrail", "createTrail", "taskBreadcrumbs"].includes(
+          property(s.imported) ?? "",
+        )
       ) &&
       !path.endsWith("/client/tabs.ts")
     ) return true;
     if (
-      /\/components\/(?:ProjectTabs|TaskTrail|Subagents)\.tsx$/.test(path) &&
+      /\/components\/(?:ProjectTabs|CrumbRow|Crumb|Subagents)\.tsx$/.test(
+        path,
+      ) &&
       (node.type === "CallExpression" ||
         node.type === "OptionalCallExpression") &&
       ["family", "path", "working", "sessionAncestors", "runningDescendants"]
         .includes(property(node.callee) ?? "")
     ) return true;
   }
-  return /(?:function|const)\s+(?:buildTrail|groupBreadcrumbs|taskBreadcrumbs|runningDescendants)\b/
+  return /(?:function|const)\s+(?:buildTrail|createTrail|groupBreadcrumbs|taskBreadcrumbs|runningDescendants)\b/
     .test(source) ||
     /(?:cachedCrumbs|cachedPath|cachedFamily|cachedWorking)\s*=\s*\[/.test(
       source,
@@ -47,7 +51,7 @@ function parallelTrail(path: string, source: string): boolean {
       /\b(?:sessionAncestors|runningDescendants|groupBreadcrumbs)\s*\(/.test(
         source,
       ) ||
-    /\/components\/(?:ProjectTabs|TaskTrail|Subagents)\.tsx$/.test(path) &&
+    /\/components\/(?:ProjectTabs|CrumbRow|Crumb|Subagents)\.tsx$/.test(path) &&
       /\.family\(\)|\b(?:sessionAncestors|runningDescendants)\s*\(/.test(
         source,
       );
@@ -68,6 +72,12 @@ Deno.test("trail ownership guard rejects parallel builders and accepts borrowed 
     ),
   );
   assert(parallelTrail("packages/ui/other.ts", "function buildTrail() {}"));
+  assert(
+    parallelTrail(
+      "packages/ui/other.ts",
+      'import { createTrail as renamed } from "@otk/client"',
+    ),
+  );
   assert(
     parallelTrail(
       "packages/ui/other.ts",
@@ -99,7 +109,7 @@ Deno.test("trail ownership guard rejects parallel builders and accepts borrowed 
   );
   assert(
     parallelTrail(
-      "packages/ui/components/TaskTrail.tsx",
+      "packages/ui/components/CrumbRow.tsx",
       "model.family().filter(active)",
     ),
   );
@@ -119,21 +129,22 @@ Deno.test("D67 ancestry and D66 subagents have separate owners", async () => {
   }
   assertEquals(violations, []);
   const tabs = await Deno.readTextFile("packages/client/tabs.ts");
-  assert(tabs.includes("buildTrail("));
+  assert(tabs.includes("const publishTrail = createTrail()"));
   const ui = await Deno.readTextFile("packages/ui/components/ProjectTabs.tsx");
-  assert(ui.includes("props.model.trail()"));
+  assert(!ui.includes("props.model.trail()"));
   const renderer = await Deno.readTextFile(
-    "packages/ui/components/TaskTrail.tsx",
+    "packages/ui/components/CrumbRow.tsx",
   );
   assert(renderer.includes("singleLine"));
-  assert(renderer.includes("props.model.crumbs"));
+  assert(renderer.includes("items={props.items}"));
   assert(renderer.includes("compactMeasure"));
   assert(!renderer.includes("props.model.helpers"));
   const subagents = await Deno.readTextFile(
     "packages/ui/components/Subagents.tsx",
   );
   assert(subagents.includes("props.helpers"));
-  assert(subagents.includes("helperDisposition("));
+  assert(subagents.includes("helperRoster(helpers())"));
+  assert(!subagents.includes("helperDisposition("));
   const composer = await Deno.readTextFile(
     "packages/ui/components/ComposerTakeovers.tsx",
   );
@@ -142,6 +153,103 @@ Deno.test("D67 ancestry and D66 subagents have separate owners", async () => {
   assert(!subagents.includes("sessionAncestors"));
   const work = await Deno.readTextFile("packages/ui/components/LiveWork.tsx");
   assert(!work.includes('kind === "helper"'));
+});
+Deno.test("D85 task chrome renders one owned crumb projection", async () => {
+  const tabs = await Deno.readTextFile("packages/client/tabs.ts");
+  const resources = await Deno.readTextFile(
+    "packages/client/server-resources.ts",
+  );
+  const navigation = await Deno.readTextFile(
+    "packages/client/task-navigation.ts",
+  );
+  const chrome = await Deno.readTextFile(
+    "packages/ui/components/ProjectTabs.tsx",
+  );
+  assert(tabs.includes("const path = ancestry().path"));
+  assert(tabs.includes("sources?.taskNavigation?.(path)"));
+  assert(tabs.includes("standaloneRoute?.current(path)"));
+  assert(resources.includes("taskNavigation?.current(path)"));
+  assert(navigation.includes("new Set(path.map(({ id }) => id))"));
+  assert(navigation.includes("if (onPath.has(id)) continue"));
+  assert(chrome.includes("taskNavigation().crumbs.map(crumbFace)"));
+  assert(
+    chrome.includes("taskNavigation().visibleCrumbs(keys).map(crumbFace)"),
+  );
+  const components = [...nodes(parse(chrome, "ProjectTabs.tsx"))].filter((
+    node,
+  ) => node.type === "JSXOpeningElement" && property(node.name) === "CrumbRow");
+  assertEquals(components.length, 1);
+  assert(!/\b(?:TaskMembers|TaskTrail|currentTrail)\b/.test(chrome));
+});
+
+function clientValueImports(source: string, path: string): string[] {
+  const isClient = (specifier: string | undefined) =>
+    !!specifier &&
+    /^(?:@otk\/client)(?:\/|$)|(?:^|\/)client\//.test(specifier);
+  const imports: string[] = [];
+  for (const node of nodes(parse(source, path))) {
+    if (node.type === "ImportDeclaration") {
+      if (
+        isClient(node.source.value) && node.importKind !== "type" &&
+        (!node.specifiers.length ||
+          node.specifiers.some((binding) =>
+            binding.type !== "ImportSpecifier" || binding.importKind !== "type"
+          ))
+      ) imports.push(node.source.value);
+    } else if (
+      node.type === "CallExpression" &&
+      (node.callee.type === "Import" || property(node.callee) === "require")
+    ) {
+      const argument = node.arguments[0];
+      const specifier = literal(argument);
+      if (isClient(specifier)) imports.push(specifier!);
+    } else if (
+      (node.type === "ExportNamedDeclaration" ||
+        node.type === "ExportAllDeclaration") &&
+      node.source &&
+      isClient(node.source.value) && node.exportKind !== "type"
+    ) imports.push(node.source.value);
+  }
+  return imports;
+}
+
+Deno.test("D85 crumb template import guard distinguishes runtime and type bindings", () => {
+  const path = "packages/ui/components/Crumb.tsx";
+  assertEquals(
+    clientValueImports(
+      `
+    import type { CrumbRowItem } from "@otk/client";
+    import { type ActionControl } from "../../client/commands.ts";
+    import { Show } from "solid-js";
+  `,
+      path,
+    ),
+    [],
+  );
+  assertEquals(
+    clientValueImports(
+      `
+    import { type CrumbRowItem, lamp as paint } from "@otk/client";
+    import "../../client/tabs.ts";
+    const load = () => import("@otk/client/task-navigation.ts");
+    export { createTaskNavigation } from "../../client/mod.ts";
+  `,
+      path,
+    ),
+    [
+      "@otk/client",
+      "../../client/tabs.ts",
+      "@otk/client/task-navigation.ts",
+      "../../client/mod.ts",
+    ],
+  );
+});
+
+Deno.test("D85 both crumb templates only import client types", async () => {
+  for (const file of ["Crumb.tsx", "CrumbRow.tsx"]) {
+    const path = `packages/ui/components/${file}`;
+    assertEquals(clientValueImports(await Deno.readTextFile(path), path), []);
+  }
 });
 Deno.test("trail decision contract is selected by session, tab and crumb changes", async () => {
   const contract = await Deno.readTextFile(

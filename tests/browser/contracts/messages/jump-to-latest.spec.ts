@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
+import { promptBox } from "../../support/prompt.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession, throughDuration, wire } from "../../fixtures/wire.ts";
 import { cssLength } from "../../pages/css-length.ts";
@@ -14,7 +16,21 @@ test(
     tag: ["@messages", "@contracts", "@load"],
   },
   async ({ state, page }, info) => {
-    const frames = await wire(page);
+    // This journey holds an unproven reconnect's newest page. A retained
+    // producer can now resume without issuing that page at all (2.196).
+    const frames = await wire(
+      page,
+      (frame) =>
+        frame.t === "subscribe" && frame.from
+          ? {
+            ...frame,
+            from: {
+              clock: { epoch: "retired-fixture", seq: 0 },
+              version: { generation: 0, revision: 0 },
+            },
+          }
+          : frame,
+    );
     frames.hold((frame, request) =>
       request?.method === "sessions.seen" && frame.t === "request.result"
     );
@@ -47,14 +63,15 @@ test(
         request?.method === "sessions.seen" && frame.t === "request.result"
       )
     ).toBe(true);
-    await expect(page.locator(".otk-composer-notice")).toContainText(
+    const primary = page.locator(".otk-prompt [data-primary-action]");
+    const announcement = page.locator(".otk-prompt-announcement");
+    await expect(announcement).toHaveText("Saving viewed conversation");
+    await expect(primary).toHaveAttribute("aria-busy", "false");
+    // The viewed acknowledgement is session feedback, not Send progress.
+    frames.release();
+    await expect(announcement).not.toHaveText(
       "Saving viewed conversation",
     );
-    // Opening a session also saves its viewed terminal. A held receipt keeps
-    // that real notice in the composer even after transcript readiness. Compare
-    // jump visibility only after that operation and the composer have settled.
-    frames.release();
-    await expect(page.locator(".otk-composer-notice")).toBeHidden();
     await expect(page.getByRole("form", { name: "Composer", exact: true }))
       .toHaveAttribute("aria-busy", "false");
     const pane = page.getByRole("region", { name: "Transcript", exact: true });
@@ -244,7 +261,7 @@ test(
     await page.locator('[data-command="transcript.latest"]').click();
     await bottom();
     await up();
-    const prompt = page.locator("textarea[name=prompt]");
+    const prompt = promptBox(page);
     await prompt.fill("/latest");
     await expect(page.locator(".otk-autocomplete")).toContainText("/latest");
     await prompt.press("Enter");
@@ -305,7 +322,7 @@ test(
     });
     await jump.click();
     await bottom();
-    await state.product("prefs.set", { key: "textSize", value: "125" });
+    await setTextSize(state, page, "125");
     await expect(page.locator("html")).toHaveCSS("--otk-scale", "1.25");
     await bottom();
     await tailGap();
@@ -322,26 +339,43 @@ test("messages.jump-overlay-remains-at-bottom-without-a-composer", {
     title: "Read-only child",
     parentID: root.id,
   });
+  const sibling = await state.native<{ id: string }>("/session", "POST", {
+    title: "Unread sibling",
+    parentID: root.id,
+  });
   await state.queue(["Child source.\n\n".repeat(180)]);
   await state.native(`/session/${child.id}/prompt_async`, "POST", {
     parts: [{ type: "text", text: "Inspect the child" }],
   });
   // The common opener explicitly waits for an editable root composer.
   await page.goto(`${state.url}/#/local/${child.id}`);
-  await expect(page.locator("textarea[name=prompt]")).toHaveCount(0);
+  // D17: the child has a collapsed toolbar, not an editable composer.
+  await expect(page.getByRole("button", {
+    name: "Join the conversation",
+    exact: true,
+  })).toBeVisible();
+  await expect(promptBox(page)).toBeHidden();
   const pane = page.getByRole("region", { name: "Transcript", exact: true });
   await expect(pane).toHaveAttribute("aria-busy", "false");
   await expect(pane).toContainText("Child source.");
+  // D72 removes the selected helper after it is read. Keep the footer in the
+  // layout under test with an independent unread sibling, not a seen row.
+  await expect(subagents(page)).toHaveCount(0);
+  await state.queue(["Sibling source."]);
+  await state.native(`/session/${sibling.id}/prompt_async`, "POST", {
+    parts: [{ type: "text", text: "Inspect the sibling" }],
+  });
   await expect(subagents(page)).toHaveAccessibleName(
-    "Subagents: 1 not returned",
+    "Subagents: 1 finished",
   );
   const activity = page.locator(".otk-composer-activity-slot");
   await expect(activity).toBeVisible();
   const rect = await pane.boundingBox();
   const session = await page.locator(".otk-session-view").boundingBox();
   const header = await activity.boundingBox();
+  const dock = await page.locator(".otk-composer-dock").boundingBox();
   expect(Math.abs(rect!.y + rect!.height - header!.y)).toBeLessThanOrEqual(.5);
-  expect(Math.abs(header!.y + header!.height - session!.y - session!.height))
+  expect(Math.abs(dock!.y + dock!.height - session!.y - session!.height))
     .toBeLessThanOrEqual(.5);
   await page.mouse.move(rect!.x + 8, rect!.y + rect!.height / 2);
   for (let i = 0; i < 4; i++) {

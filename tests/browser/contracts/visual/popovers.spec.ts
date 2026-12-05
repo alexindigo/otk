@@ -94,7 +94,8 @@ function contained(g: Awaited<ReturnType<typeof geometry>>) {
 }
 async function close(page: Page) {
   await page.keyboard.press("Escape");
-  await expect(page.locator(":popover-open")).toHaveCount(0);
+  await expect(page.locator(":popover-open:not(.otk-popover-tooltip)"))
+    .toHaveCount(0);
 }
 test(
   "visual.popover-body-fallback-native-create-and-point-rect-corners",
@@ -166,6 +167,9 @@ test(
   tags,
   async ({ isolatedState: state, page }) => {
     await openSession(state, page, "tstv1-otk");
+    // D74: measure the Display trigger in the exposed conversation.
+    await page.getByRole("button", { name: "Collapse right panel" }).click();
+    await expect(page.locator(".otk-right-rail")).toBeVisible();
     await page.evaluate(() => document.fonts.ready.then(() => true));
     for (const [width, height] of [[1280, 657], [720, 360]]) {
       await page.setViewportSize({ width, height });

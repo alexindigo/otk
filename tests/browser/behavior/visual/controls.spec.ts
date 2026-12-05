@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import { prompt } from "../../pages/transcript.ts";
@@ -107,7 +108,7 @@ test(
         (item as HTMLElement).style.removeProperty("line-height");
       }
     });
-    await page.locator("textarea[name=prompt]").fill("Retain this draft");
+    await promptBox(page).fill("Retain this draft");
     await page.locator(".otk-display-menu > button").click();
     await expect(page.locator(".otk-display-menu fieldset")).toBeEnabled();
     const g = await page.evaluate<NativeGeometry>(
@@ -159,31 +160,46 @@ test(
     await expect(page.locator("input[name=timestamps]")).toHaveCount(0);
     await page.locator("input[name=thinking]").click();
     await expect(page.locator("input[name=thinking]")).toBeChecked();
-    await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-      "Retain this draft",
-    );
+    await expectPrompt(promptBox(page), "Retain this draft");
     await page.keyboard.press("Escape");
     await expect(
-      page.locator("[data-role=assistant] .otk-message-footer time[title]"),
+      page.locator(
+        "[data-role=assistant] .otk-message-details > .otk-chrome-meta > time[title]",
+      ),
     )
       .toBeVisible();
     await page.keyboard.press("Control+k");
     await page.locator("input[name=command-search]").fill("Settings");
     await page.locator('[data-command="settings.open"]').click();
-    await expect(page.locator(".otk-settings input[name=url]")).toBeVisible();
-    const fields = await page.locator(
-      ".otk-settings input",
-    ).evaluateAll((els) =>
+    const settings = page.getByRole("region", {
+      name: "Settings",
+      exact: true,
+    });
+    // Measure the template display and Add server fields at their owners,
+    // independently of other settings inputs such as the provider filter.
+    const template = settings.getByRole("region", { name: "Programs" })
+      .getByRole("textbox", { name: "Container template", exact: true });
+    const addServer = settings.getByRole("group", { name: "Add server" });
+    const fieldsUnderTest = addServer.locator("input").or(template);
+    const names = ["Container template", "Base URL", "Name (optional)"];
+    const textboxes = settings.getByRole("textbox").and(fieldsUnderTest);
+    for (const [index, name] of names.entries()) {
+      await expect(textboxes.nth(index)).toBeVisible();
+      await expect(textboxes.nth(index)).toHaveAccessibleName(name);
+    }
+    const fields = await fieldsUnderTest.evaluateAll((els) =>
       els.filter((el) =>
         ["text", "url"].includes((el as HTMLInputElement).type)
       ).map((el) => ({
-        name: (el as HTMLInputElement).name,
         width: el.getBoundingClientRect().width,
         parentWidth: el.parentElement!.getBoundingClientRect().width,
         padding: parseFloat(getComputedStyle(el).paddingLeft),
       }))
     );
-    expect(fields.map((f) => f.name)).toEqual(["url", "label"]);
+    expect(fields).toHaveLength(names.length);
+    await expect(textboxes.nth(0)).toHaveAttribute("readonly", "");
+    await expect(textboxes.nth(1)).toHaveAttribute("name", "url");
+    await expect(textboxes.nth(2)).toHaveAttribute("name", "label");
     for (const f of fields) {
       expect(f.width).toBe(f.parentWidth);
       expect(Math.abs(f.padding - 8)).toBeLessThan(.05);
@@ -268,7 +284,8 @@ test(
     await state.product("tasks.create", {
       directory: state.directory,
       name: "Native folding",
-      sessions: ids,
+      // D70 assigns the whole subtree through its unassigned root (D86).
+      sessions: [ids[0]],
     });
     await page.goto(`${state.url}/#/local/${ids[4]}`);
     await expect(page.locator(".otk-breadcrumb-row")).toBeVisible();
@@ -290,6 +307,7 @@ test(
       '.otk-context-menu [data-context-command="session.rename"]',
     ).click();
     await expect(page.locator(".otk-title-editor input")).toBeFocused();
+    await expect(page.locator(".otk-crumb-feedback")).toBeHidden();
     const more = page.getByRole("button", { name: /^Subagents:/ });
     await expect(more).toHaveAccessibleName("Subagents: 1 running");
     await expect(more).toHaveAttribute("aria-expanded", "false");

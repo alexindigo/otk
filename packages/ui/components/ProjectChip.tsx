@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import { createSignal, type Element, Show } from "solid-js";
-import {
-  errorFeedback,
-  type FailureValue,
-  failureValue,
-  projectName,
-} from "@otk/client";
+import { useOperationReporter } from "../keyboard/context.tsx";
 import type { CatalogProject, CatalogRepository } from "@otk/protocol";
 import { copyText } from "../clipboard.ts";
 import Menu from "./surface/Menu.tsx";
@@ -87,20 +83,20 @@ function ProjectMenuRow(
 /** Data-only location presentation. Native vocabulary is supplied by the harness. */
 export default function ProjectChip(props: {
   directory: string;
+  name: string;
   project?: CatalogProject;
   repository?: CatalogRepository;
   onOpen?(): void;
   onEdit?(ready: () => void): void;
-  feedback?: FailureValue;
+  pending?: boolean;
 }): Element {
-  const name = () =>
-    props.project?.name || projectName(props.project?.root ?? props.directory);
-  const [error, setError] = createSignal<FailureValue>("");
+  const name = () => props.name;
+  const report = useOperationReporter();
   let menu!: PopoverControl;
   const copy = (text: string) => {
-    setError("");
+    const target = { directory: props.directory, label: props.name };
     void copyText(text).then(() => menu.close()).catch((cause) =>
-      setError(failureValue(cause))
+      report(cause, { actionLabel: "Copying project information", target })
     );
   };
   const avatar = () => (
@@ -118,6 +114,9 @@ export default function ProjectChip(props: {
   ) => (
     <Menu
       label={label}
+      tooltip={action === "Copy path"
+        ? "Checkout path - show the action to copy this path."
+        : "Git branch - show the action to copy this branch name."}
       class="otk-project-chip-submenu"
       triggerClass="otk-project-chip-menu-row otk-project-chip-submenu-trigger"
       trigger={
@@ -127,6 +126,11 @@ export default function ProjectChip(props: {
       <button
         type="button"
         class="otk-project-chip-menu-row"
+        {...tooltip(
+          action === "Copy path"
+            ? "Checkout path - copy the full directory path to the clipboard."
+            : "Git branch - copy this branch name to the clipboard.",
+        )}
         onClick={() => copy(value)}
       >
         <ProjectMenuRow icon={CopyIcon} label={action} />
@@ -137,6 +141,7 @@ export default function ProjectChip(props: {
     <span class="otk-project-chip">
       <Menu
         label={`Project: ${name()}`}
+        tooltip="Current project - open the project details and actions."
         class="otk-project-chip-menu"
         triggerClass="otk-project-chip-trigger"
         trigger={
@@ -149,10 +154,13 @@ export default function ProjectChip(props: {
         dismissOnAction={false}
         onOpen={props.onOpen}
         status={
-          <Show when={error() || props.feedback}>
+          <Show when={props.pending}>
             <FeedbackStatus
               compact
-              feedback={errorFeedback(error() || props.feedback)}
+              feedback={{
+                kind: "pending",
+                text: "Loading project settings...",
+              }}
             />
           </Show>
         }
@@ -194,6 +202,9 @@ export default function ProjectChip(props: {
             <button
               type="button"
               class="otk-project-chip-menu-row"
+              {...tooltip(
+                "Project settings - open the editor for this project's appearance.",
+              )}
               onClick={() => {
                 props.onEdit?.(() => menu.close());
               }}

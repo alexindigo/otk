@@ -5,9 +5,58 @@ import {
   type ComposerConnection,
   createComposerSelection,
   createDrafts,
+  createModelCatalog,
   emptyDraft,
   type StateFactory,
 } from "../mod.ts";
+
+Deno.test("opening effort promotes the first catalog read without changing the draft", async () => {
+  const drafts = createDrafts(), key = "s";
+  const connection = { key: 1, connected: true, agents: false, models: true };
+  const catalogOwner = createModelCatalog({
+    connection: () => ({ ...connection, available: true }),
+    load: () => Promise.resolve(catalog),
+  });
+  let promotions = 0;
+  const owner = createComposerSelection({
+    draft: () => drafts.get(key),
+    change: drafts.writer(key),
+    context: () => undefined,
+    connection: () => connection,
+    load: {
+      agents: () => Promise.resolve([]),
+      models: () => Promise.resolve(catalog),
+    },
+    prefs: {
+      get: () => ({ "models.favourite": [], "models.recent": [] }),
+      set: () => Promise.resolve(),
+    },
+    modelCatalog: {
+      ...catalogOwner,
+      get state() {
+        return catalogOwner.state;
+      },
+      settle() {
+        promotions++;
+        return catalogOwner.settle();
+      },
+    },
+  });
+  try {
+    const before = drafts.get(key);
+    owner.connect();
+    assertEquals(owner.state.models.tag, "first-loading");
+    owner.openPicker("effort", "pointer");
+    assertEquals(owner.state.picker, { kind: "effort", reason: "pointer" });
+    assertEquals(promotions, 1);
+    assertEquals(drafts.get(key), before);
+    await catalogOwner.settle();
+    assertEquals(owner.state.models.tag, "ready");
+  } finally {
+    owner.dispose();
+    catalogOwner.dispose();
+  }
+});
 
 const first = { provider: "one", model: "first" },
   second = { provider: "two", model: "second" };
@@ -71,7 +120,9 @@ Deno.test("composer agent refresh reserves its work before synchronous loading p
     },
   });
   const release = owner.subscribe((state) => {
-    if (state.agents.loading && joins++ < 3) void owner.refreshAgents();
+    if (state.agents.tag === "first-loading" && joins++ < 3) {
+      void owner.refreshAgents();
+    }
   });
   try {
     owner.connect();
@@ -227,7 +278,8 @@ Deno.test("composer owns initial readiness, refresh coalescing, errors and last 
       return pending.promise;
     },
   });
-  assertEquals(f.owner.state.models.loading, true);
+  assertEquals(f.owner.state.models.tag, "first-loading");
+  assertEquals(f.owner.modelPicker(), { tag: "status" });
   const ready = f.owner.ready(), joined = f.owner.refreshModels();
   await Promise.resolve();
   assertEquals(calls, 1);
@@ -237,24 +289,28 @@ Deno.test("composer owns initial readiness, refresh coalescing, errors and last 
   pending = deferred<ModelCatalog>();
   const failed = f.owner.refreshModels();
   assertEquals(f.owner.state.models.value, catalog);
+  assertEquals(f.owner.modelPicker().tag, "choices");
   pending.reject(new Error("catalog offline"));
   await failed;
-  assertEquals(
-    f.owner.state.models.error && f.owner.state.models.error.failure?.reason,
-    "OTK has no further details",
-  );
+  const failure = f.owner.state.models;
+  assertEquals(failure.tag, "failed");
+  if (failure.tag === "failed") {
+    assertEquals(failure.cause.failure?.reason, "OTK has no further details");
+  }
   assertEquals(f.owner.state.models.value, catalog);
+  assertEquals(f.owner.modelPicker(), { tag: "status" });
   await f.owner.ready();
   assertEquals(calls, 2, "Readiness does not repeatedly retry a known failure");
   pending = deferred<ModelCatalog>();
   const retry = f.owner.refreshModels();
   pending.resolve({ providers: [], defaultState: "unknown" });
   await retry;
-  assertEquals(f.owner.state.models.error, "");
+  assertEquals(f.owner.state.models.tag, "ready");
   assertEquals(f.owner.state.models.value, {
     providers: [],
     defaultState: "unknown",
   });
+  assertEquals(f.owner.modelPicker(), { tag: "status" });
   f.owner.dispose();
 });
 
@@ -342,7 +398,7 @@ Deno.test("composer reconnect never joins or applies old connection work, even w
   await Promise.resolve();
   await Promise.resolve();
   assertEquals(f.owner.state.models.value, catalog);
-  assertEquals(f.owner.state.models.loading, false);
+  assertEquals(f.owner.state.models.tag, "ready");
   f.connection({
     key: "socket-3",
     connected: true,
@@ -363,7 +419,7 @@ Deno.test("composer reconnect never joins or applies old connection work, even w
   requests[2].reject(new Error("old connection failed"));
   await Promise.resolve();
   await Promise.resolve();
-  assertEquals(f.owner.state.models.error, "");
+  assertEquals(f.owner.state.models.tag, "ready");
   assertEquals(f.owner.selection().model.value, second);
   f.owner.dispose();
 });
@@ -413,8 +469,8 @@ Deno.test("composer disposal suppresses late loads and capability absence perfor
     },
   }, { key: "legacy", connected: true, agents: false, models: false });
   await g.owner.ready();
-  assertEquals(g.owner.state.models.available, false);
-  assertEquals(g.owner.state.agents.available, false);
+  assertEquals(g.owner.state.models.tag, "unsupported");
+  assertEquals(g.owner.state.agents.tag, "unsupported");
   assertEquals(g.owner.selection().model.value, undefined);
   assertEquals(calls, 0);
   g.owner.dispose();

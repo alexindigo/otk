@@ -6,20 +6,88 @@ export interface SessionHierarchyNode {
   familyID: string;
   /** Proven parentless human root; absent for unresolved or cyclic ancestry. */
   rootID?: string;
+  /** Native location of the proven root, not the helper's checkout. */
+  rootDirectory?: string;
   ancestry: "complete" | "unresolved" | "cyclic";
   anchorID: string;
   projectDirectory: string;
   taskID?: string;
+  /** One authoritative verdict shared by the whole proven subtree. */
+  membership?: TaskMembership;
   taskDirectory?: string;
+  /** Name of the owning task, even when the task's checkout is not leased. */
+  taskTitle?: string;
   mandatory: boolean;
   followParent: boolean;
+}
+export type TaskMembership = { kind: "pending" } | {
+  kind: "unassigned";
+  rootID: string;
+  /** Emitted for early protocol 29 consumers; not a current policy input. */
+  visibility?: "legacy";
+} | { kind: "assigned"; taskID: string; taskDirectory: string; rootID: string };
+
+/** An ordered task anchor is a destination only after the owner proves it. */
+export function isAssignedTaskRoot(
+  node: SessionHierarchyNode | undefined,
+  sessionID: string,
+  taskID: string,
+): boolean {
+  const member = node?.membership;
+  return node?.ancestry === "complete" && node.rootID === sessionID &&
+    member?.kind === "assigned" && member.taskID === taskID &&
+    member.rootID === sessionID;
+}
+
+/** The discovered family of a session, including helpers across checkouts. */
+export function discoveredRootID(
+  node?: SessionHierarchyNode,
+): string | undefined {
+  const member = node?.membership;
+  return node?.ancestry === "complete" && member?.kind === "unassigned" &&
+      member.rootID === node.rootID
+    ? node.rootID
+    : undefined;
+}
+
+export function isDiscoveredRoot(
+  node: SessionHierarchyNode | undefined,
+  id: string,
+): boolean {
+  return discoveredRootID(node) === id;
+}
+
+/** A missing parent, cycle or omitted node is never unassigned. */
+function membership(rootID?: string, task?: TaskRecord): TaskMembership {
+  return !rootID ? { kind: "pending" } : task
+    ? {
+      kind: "assigned",
+      taskID: task.id,
+      taskDirectory: task.directory,
+      rootID,
+    }
+    : { kind: "unassigned", rootID, visibility: "legacy" };
 }
 export interface HierarchySession {
   id: string;
   directory: string;
   parentID?: string;
   projectID?: string;
+  taskCreateMarker?: string;
   hierarchy?: SessionHierarchyNode;
+}
+
+/** Index the ordered task records once; the first explicit claim wins. */
+export function indexHierarchyTasks(
+  tasks: readonly TaskRecord[],
+): ReadonlyMap<string, TaskRecord> {
+  const explicit = new Map<string, TaskRecord>();
+  for (const task of tasks) {
+    for (const id of task.sessions) {
+      if (!explicit.has(id)) explicit.set(id, task);
+    }
+  }
+  return explicit;
 }
 
 /** Neutral projection machinery, also usable by standalone snapshot consumers.
@@ -27,29 +95,21 @@ export interface HierarchySession {
  * storage, UI state or second activity interpretation belongs here. */
 export function projectSessionHierarchy(
   entries: readonly HierarchySession[],
-  tasks: readonly TaskRecord[],
+  tasks: readonly TaskRecord[] | ReadonlyMap<string, TaskRecord>,
   options: {
-    project?(directory: string, repoID?: string): string;
+    project?(directory: string, repoID: string | undefined, id: string): string;
     followParent?: boolean;
     mandatory?(id: string): boolean;
+    pendingRoot?(root: HierarchySession): boolean;
   } = {},
 ): ReadonlyMap<string, SessionHierarchyNode> {
   const byID = new Map(entries.map((entry) => [entry.id, entry]));
   const projects = new Map(entries.map((entry) => [
     entry.id,
-    options.project?.(entry.directory, entry.projectID) ?? entry.directory,
+    options.project?.(entry.directory, entry.projectID, entry.id) ??
+      entry.directory,
   ]));
-  const explicit = new Map<string, TaskRecord>();
-  for (const task of tasks) {
-    for (const id of task.sessions) {
-      const project = options.project?.(task.directory) ?? task.directory;
-      if (
-        !options.followParent && projects.has(id) &&
-        projects.get(id) !== project
-      ) continue;
-      if (!explicit.has(id)) explicit.set(id, task);
-    }
-  }
+  const explicit = "get" in tasks ? tasks : indexHierarchyTasks(tasks);
   type Family = Pick<SessionHierarchyNode, "familyID" | "rootID" | "ancestry">;
   const families = new Map<string, Family>();
   for (const entry of entries) {
@@ -85,10 +145,8 @@ export function projectSessionHierarchy(
     }
     for (const id of path) families.set(id, family);
   }
-  // Local roots and nearest task owners are memoized separately from family
-  // identity. A checkout move cannot cut a native family edge.
+  // Checkout-local display anchors are not task ownership.
   const anchors = new Map<string, string>();
-  const owners = new Map<string, TaskRecord | undefined>();
   const walk = <T>(
     start: string,
     cache: Map<string, T>,
@@ -136,28 +194,28 @@ export function projectSessionHierarchy(
       localParent,
       (cycle) => cycle.sort()[0],
     );
-    const parent = (id: string) =>
-      options.followParent ? byID.get(id)?.parentID : localParent(id);
-    walk(
-      entry.id,
-      owners,
-      (id) => {
-        const task = explicit.get(id);
-        return task || !parent(id) || !byID.has(id)
-          ? { value: task }
-          : undefined;
-      },
-      parent,
-      () => undefined,
-    );
   }
   return new Map(entries.map((entry) => {
-    const owner = owners.get(entry.id);
+    const family = families.get(entry.id)!;
+    const owner = family.rootID ? explicit.get(family.rootID) : undefined;
     return [entry.id, {
-      ...families.get(entry.id)!,
+      ...family,
+      membership: !owner && family.rootID &&
+          options.pendingRoot?.(byID.get(family.rootID)!)
+        ? { kind: "pending" as const }
+        : membership(family.rootID, owner),
+      ...(family.rootID
+        ? { rootDirectory: byID.get(family.rootID)?.directory }
+        : {}),
       anchorID: anchors.get(entry.id)!,
       projectDirectory: projects.get(entry.id)!,
-      ...(owner ? { taskID: owner.id, taskDirectory: owner.directory } : {}),
+      ...(owner
+        ? {
+          taskID: owner.id,
+          taskDirectory: owner.directory,
+          taskTitle: owner.name,
+        }
+        : {}),
       mandatory: options.mandatory?.(entry.id) ?? false,
       followParent: options.followParent ?? false,
     }];

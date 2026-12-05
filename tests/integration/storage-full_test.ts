@@ -9,11 +9,13 @@ import {
   Prefs,
   prefsMigrations,
   requestsMigrations,
+  sessionOwnersMigrations,
   StorageAvailability,
   storageProblem,
 } from "@otk/store";
 import { RequestFailure } from "@otk/client";
 import {
+  InstanceRegistry,
   prefsOptions,
   registerPrefs,
   RpcRegistry,
@@ -52,6 +54,7 @@ if (!filesystem) {
     const db = new OtkDb(state, [
       prefsMigrations,
       requestsMigrations,
+      sessionOwnersMigrations,
       pluginStorageMigrations,
     ], { busyms: 0, availability: owner });
     const prefs = new Prefs(db, prefsOptions);
@@ -80,7 +83,7 @@ if (!filesystem) {
     registerPrefs(rpc, harness, prefs);
     const app = await startCore({
       cfg: settings,
-      backend: harness,
+      instances: InstanceRegistry.standalone(harness),
       store: db,
       prefs,
       rpc,

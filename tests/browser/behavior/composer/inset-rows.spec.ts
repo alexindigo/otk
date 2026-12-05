@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import { sessionContext } from "../../pages/sessions.ts";
 import { prompt, questions, reply, seed, tool } from "../../pages/attention.ts";
+import {
+  expectNoticeGeometry,
+  noticeGeometry,
+} from "../../pages/notice-geometry.ts";
 
 test.describe("composer notice inset", () => {
   test.use({ profile: "revert-native" });
@@ -20,7 +25,9 @@ test.describe("composer notice inset", () => {
       `[data-session="${session.id}"]`,
       "session.fork",
     );
-    await expect(page.locator(".otk-fork-note")).toBeVisible();
+    const toast = page.locator(".otk-toast").filter({ hasText: /Forked from/ });
+    await expect(toast).toBeVisible();
+    await toast.locator(".otk-toast-close").focus();
     for (const width of [1440, 760]) {
       await page.setViewportSize({ width, height: 900 });
       await state.product("layout.patch", {
@@ -32,24 +39,13 @@ test.describe("composer notice inset", () => {
         String(width === 760),
       );
       for (const scale of ["100", "125"]) {
-        await state.product("prefs.set", { key: "textSize", value: scale });
+        await setTextSize(state, page, scale);
         await expect(page.locator("html")).toHaveCSS(
           "--otk-scale",
           String(Number(scale) / 100),
         );
-        const edges = await page.locator(".otk-composer-dock").evaluate(
-          (dock) => {
-            const box = (selector: string) =>
-              dock.querySelector(selector)!.getBoundingClientRect();
-            const notice = box(".otk-composer-notice-row");
-            return {
-              left: Math.abs(notice.left - box(".otk-prompt-input").left),
-              right: Math.abs(notice.right - box(".otk-send-button").right),
-            };
-          },
-        );
-        expect(edges.left).toBeLessThanOrEqual(1);
-        expect(edges.right).toBeLessThanOrEqual(1);
+        await expect(page.locator(".otk-composer-notice-row")).toHaveCount(0);
+        await expect(toast).toBeVisible();
       }
     }
     await page.screenshot({
@@ -57,6 +53,25 @@ test.describe("composer notice inset", () => {
       fullPage: true,
       animations: "disabled",
     });
+    const before = await noticeGeometry(page, [
+      ".otk-project-tabs",
+      ".otk-messages",
+      ".otk-composer",
+      ".otk-send-button",
+    ]);
+    const field = page.locator(".otk-prompt-field"),
+      footer = page.locator(".otk-prompt-actions");
+    const mountedField = await field.elementHandle(),
+      mountedFooter = await footer.elementHandle();
+    await toast.locator(".otk-toast-close").click();
+    await expect(toast).toHaveCount(0);
+    await expectNoticeGeometry(page, before);
+    expect(
+      await field.evaluate((node, mounted) => node === mounted, mountedField),
+    ).toBe(true);
+    expect(
+      await footer.evaluate((node, mounted) => node === mounted, mountedFooter),
+    ).toBe(true);
   });
 });
 
@@ -67,6 +82,10 @@ test.describe("composer takeover inset", () => {
   }, async ({ isolatedState: state, page }, info) => {
     const session = await seed(state, "Composer inset");
     await openSession(state, page, session.id);
+    const field = page.locator(".otk-prompt-field"),
+      footer = page.locator(".otk-prompt-actions");
+    const mountedField = await field.elementHandle(),
+      mountedFooter = await footer.elementHandle();
     await tool(state, "read", { filePath: `${state.directory}/README.md` });
     await prompt(page, "Read the fixture");
     await expect(page.locator(".otk-permission-dock")).toBeVisible();
@@ -82,7 +101,7 @@ test.describe("composer takeover inset", () => {
             parseFloat(rowStyle.paddingRight) -
             parseFloat(rowStyle.borderRightWidth);
           const surface = dock.querySelector(
-            ".otk-composer-takeover-layer .otk-takeover > .otk-surface",
+            ".otk-composer-slot .otk-takeover > .otk-surface",
           )!;
           return [
             ".otk-surface-title",
@@ -118,7 +137,7 @@ test.describe("composer takeover inset", () => {
         String(width === 760),
       );
       for (const scale of ["100", "125"]) {
-        await state.product("prefs.set", { key: "textSize", value: scale });
+        await setTextSize(state, page, scale);
         await expect(page.locator("html")).toHaveCSS(
           "--otk-scale",
           String(Number(scale) / 100),
@@ -138,6 +157,12 @@ test.describe("composer takeover inset", () => {
     await tool(state, "question", { questions: [questions[0]] });
     await prompt(page, "Ask the fixture question");
     await expect(page.locator(".otk-question-dock")).toBeVisible();
+    expect(
+      await field.evaluate((node, mounted) => node === mounted, mountedField),
+    ).toBe(true);
+    expect(
+      await footer.evaluate((node, mounted) => node === mounted, mountedFooter),
+    ).toBe(true);
     await check();
     await page.screenshot({
       path: info.outputPath("composer-inset-question.png"),

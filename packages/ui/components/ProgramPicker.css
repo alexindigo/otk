@@ -1,0 +1,24 @@
+/* SPDX-License-Identifier: LGPL-3.0-only */
+.otk-program-picker {
+  /* The row is the anchor; there is no trigger or extra line in the list. */
+  display: contents;
+}
+.otk-program-picker-footer {
+  border-block-start: 1px solid var(--otk-border);
+  padding: var(--space-1) var(--space-2);
+}
+.otk-program-picker-footer button {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  inline-size: 100%;
+  padding: var(--space-1) var(--space-2);
+  color: var(--otk-fg-2);
+}
+.otk-program-picker-footer svg {
+  inline-size: var(--icon-compact);
+  block-size: var(--icon-compact);
+}
+.otk-program-picker-editor {
+  padding: var(--space-2);
+}

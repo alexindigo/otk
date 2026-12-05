@@ -26,14 +26,20 @@ export interface RequestRef extends IntentIdentity {
   id: string;
 }
 export type RequestPhase = "queued" | "running" | "waiting" | "reconciling";
-export type ProgressCode =
-  | "queued"
-  | "working"
-  | "stopping"
-  | "publishing"
-  | "backend-unavailable"
-  | "checking-outcome"
-  | "input-required";
+const progressCodes = [
+  "queued",
+  "working",
+  "stopping",
+  "publishing",
+  "backend-unavailable",
+  "checking-outcome",
+  "prompt-attempted",
+  "input-required",
+] as const;
+export type ProgressCode = typeof progressCodes[number];
+export function isProgressCode(value: unknown): value is ProgressCode {
+  return progressCodes.some((code) => code === value);
+}
 export interface RequestProgress {
   phase: RequestPhase;
   code: ProgressCode;
@@ -48,6 +54,8 @@ export interface FailureTarget {
 }
 /** Producer-selected public facts, never request bodies or raw exception data. */
 export interface FailureFacts {
+  /** This diagnostic belongs to the harness's terminal run verdict, not a request or read. */
+  runVerdict?: true;
   /** Opaque action identity, resolved through the selected description registry. */
   action?: string;
   /** Feature-authored public wording when no registered action description exists. */
@@ -98,6 +106,8 @@ export interface PublicFailure {
   retry: "same-intent" | "new-intent" | "none";
   field?: string;
   diagnosticID: string;
+  /** The serving operation owner has already logged this occurrence. */
+  diagnosticSource?: "server";
   facts?: FailureFacts;
 }
 export type RequestEvent<R = unknown> =
@@ -119,7 +129,13 @@ export type RequestEvent<R = unknown> =
     t: "request.result";
     ref: RequestRef;
     seq: number;
-    outcome: { ok: true; result: R } | { ok: false; error: PublicFailure };
+    outcome:
+      | {
+        ok: true;
+        result: R;
+        taskProjection?: import("./inbox.ts").TaskProjectionReceipt;
+      }
+      | { ok: false; error: PublicFailure };
   }
   | { t: "request.rejected"; ref: RequestRef; error: PublicFailure };
 export type RequestControl =
@@ -205,9 +221,26 @@ export interface OperationContext {
   readonly key: Readonly<IntentIdentity>;
   progress(value: RequestProgress): void;
   beforeEffect(): Promise<void>;
+  /** A prompt-only fence, after preparation and immediately before admission. */
+  beforePrompt?(): Promise<void>;
   checkpoint(kind: string, receipt: ReceiptData): Promise<void>;
   /** Yield execution/interactive pressure, then re-queue when readiness/I/O settles. */
   wait?<T>(readiness: Promise<T>): Promise<T>;
+}
+
+/** Decorate only the actual prompt POST; selection and preparation use the original context. */
+export function promptPost(
+  operation?: OperationContext,
+): OperationContext | undefined {
+  if (!operation) return;
+  return {
+    ...operation,
+    async beforeEffect() {
+      await operation.beforeEffect();
+      if (operation.beforePrompt) await operation.beforePrompt();
+      operation.progress({ phase: "running", code: "prompt-attempted" });
+    },
+  };
 }
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export function requestRef(value: unknown, bootstrap = false): RequestRef {

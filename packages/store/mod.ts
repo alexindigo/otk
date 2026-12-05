@@ -2,6 +2,18 @@
 /** SQLite storage and caller-composed feature migrations, without app policy. */
 export { OtkDb, type StoreWrite } from "./db.ts";
 export {
+  type OutboxRecord,
+  type OutboxState,
+  PromptOutbox,
+  promptOutboxMigrations,
+} from "./features/prompt-outbox.ts";
+export {
+  type BranchScope,
+  type BranchSummary,
+  SavedBranches,
+  savedBranchesMigrations,
+} from "./features/saved-branches.ts";
+export {
   processStorage,
   StorageAvailability,
   StorageFailure,
@@ -36,8 +48,14 @@ export type {
 } from "./digest.ts";
 export { sessionReferenceMigrations } from "./features/session-references.ts";
 export {
+  SessionOwners,
+  sessionOwnersMigrations,
+} from "./features/session-owners.ts";
+export {
   type CheckoutAuthority,
   type CheckoutRecord,
+  type CheckoutRemote,
+  type CheckoutRemoteAnchor,
   Checkouts,
   checkoutsMigrations,
 } from "./features/checkouts.ts";
@@ -71,7 +89,12 @@ export {
   projectTemplatesMigrations,
   type TemplateChange,
 } from "./features/project-templates.ts";
-export { Prefs, prefsMigrations, type PrefsOptions } from "./features/prefs.ts";
+export {
+  Prefs,
+  prefsMigrations,
+  type PrefsOptions,
+  readRetiredPreference,
+} from "./features/prefs.ts";
 export {
   Frecency,
   FRECENCY_RETENTION,
@@ -79,3 +102,7 @@ export {
   frecencyMigrations,
   type FrecencyOptions,
 } from "./features/frecency.ts";
+export { ProjectOrderStore } from "./features/project-order.ts";
+export { programsMigrations, ProgramStore } from "./features/programs.ts";
+export * from "./features/catalog-snapshots.ts";
+export * from "./features/held-transcripts.ts";

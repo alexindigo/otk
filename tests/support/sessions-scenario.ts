@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { knownDerived } from "@otk/protocol";
 import { join } from "@std/path";
+import { CheckoutRepositories } from "@otk/harness";
 import { inboxBrowserFixture } from "./inbox-browser.ts";
 import { fixture } from "./config.ts";
 import { resources } from "./resources.ts";
@@ -26,6 +27,63 @@ import type {
   TestLease,
 } from "./fixture-control.ts";
 
+async function seedProgramOwners(root: string): Promise<void> {
+  const projects = [
+    ["otk", "primary-owner"],
+    ["atmosphera", "foreign-owner"],
+  ];
+  for (const [name, owner] of projects) {
+    const directory = join(root, "projects", name);
+    await Deno.mkdir(directory, { recursive: true });
+    const repo = await new Deno.Command("git", {
+      args: ["init", "--quiet", directory],
+      stderr: "piped",
+      stdout: "null",
+    }).output();
+    if (!repo.success) throw new Error(new TextDecoder().decode(repo.stderr));
+    const remote = await new Deno.Command("git", {
+      args: [
+        "-C",
+        directory,
+        "remote",
+        "add",
+        "origin",
+        `https://github.com/${owner}/${name}.git`,
+      ],
+      stderr: "piped",
+      stdout: "null",
+    }).output();
+    if (!remote.success) {
+      throw new Error(new TextDecoder().decode(remote.stderr));
+    }
+  }
+}
+
+async function programOwnerSeeds(
+  entries: import("@otk/protocol").IndexEntry[],
+) {
+  const roots = entries.slice(0, 2);
+  const repositories = await CheckoutRepositories.discover(
+    roots.map(({ directory }) => directory),
+  );
+  return await repositories.seeds(
+    roots.map(({ directory, projectID }) => ({
+      directory,
+      authority: "current" as const,
+      sessionCount: 1,
+      lastActivity: 1,
+      presentation: { id: projectID!, name: projectID! },
+      identities: [{
+        source: "native",
+        repoID: projectID!,
+        recordedRoot: directory,
+        canonicalRoot: directory,
+      }],
+    })),
+    AbortSignal.timeout(5000),
+  );
+}
+
 /** Original external-backend compositions, with bounded scenario controls. */
 export async function sessionsScenario(profile: Profile) {
   if (
@@ -38,6 +96,9 @@ export async function sessionsScenario(profile: Profile) {
     ].includes(profile)
   ) return await sessionsCoreScenario(profile);
   const root = await fixture();
+  if (profile === "contract-sessions-program-owners") {
+    await seedProgramOwners(root);
+  }
   const messages: Record<string, Message[]> =
     profile === "contract-sessions-tabs"
       ? {
@@ -66,6 +127,14 @@ export async function sessionsScenario(profile: Profile) {
     messages,
     profile === "contract-sessions-panel"
       ? await consumerAssets("panel")
+      : undefined,
+    undefined,
+    profile === "contract-sessions-program-owners"
+      ? {
+        capabilities: {},
+        projectSeeds: programOwnerSeeds,
+        now: Date.now,
+      }
       : undefined,
   );
   const c = new WsClient(f.url);
@@ -298,6 +367,14 @@ export async function sessionsScenario(profile: Profile) {
       id: task.id,
       sessionID: "tstv1-worktree-task",
     });
+    if (profile === "contract-sessions-worktrees") {
+      // D103: the Nested task tab resumes an already-open member. The archive
+      // journey still proves that a later URL visit acknowledges the finish.
+      await c.rpc("sessions.opened", {
+        sessionID: "tstv1-worktree-task",
+        opened: true,
+      });
+    }
     await c.rpc("projects.inactive", { directory: archived, inactive: true });
     f.update("tstv1-worktree-0", { status: "busy" });
     if (profile === "contract-sessions-removed") {
@@ -641,6 +718,52 @@ export async function sessionsScenario(profile: Profile) {
           return null;
         case "scenario": {
           const { action, sessionID: id } = frame.params;
+          if (frame.params.target === "foreign-helper-project") {
+            if (profile !== "contract-sessions-family" || action !== "hold") {
+              throw new Error("Unsupported sessions scenario action");
+            }
+            const directory = join(root, "foreign-project");
+            await Deno.mkdir(directory);
+            const sessionID = "tstv1-foreign-helper";
+            const projectID = "foreign-project";
+            f.add({
+              ...base,
+              id: sessionID,
+              directory,
+              projectID,
+              parentID: base.id,
+              title: "Foreign helper",
+            });
+            f.app.index.projectSeeds([{
+              directory,
+              hasSessions: true,
+              sessionCount: 1,
+              lastActivity: 1,
+              authority: "current",
+              topology: {
+                repoID: projectID,
+                canonicalRoot: directory,
+                leafDirectory: directory,
+              },
+            }]);
+            f.update("tstv1-family-0", {
+              status: "idle",
+              activity: { work: { fresh: true, keys: [] } },
+            });
+            const shell = {
+              id: "sh-foreign-helper-monitor",
+              kind: "shell" as const,
+              label: "Shell",
+              title: "Monitor service memory",
+              startedAt: Date.now() - 90_000,
+            };
+            f.update(base.id, {
+              activity: {
+                work: { fresh: true, keys: [shell.id], items: [shell] },
+              },
+            });
+            return { directory, sessionID };
+          }
           if (
             frame.params.target === "trail-delivery" && id &&
             action === "release"
@@ -814,7 +937,11 @@ export async function sessionsScenario(profile: Profile) {
               f.add({
                 ...base,
                 id: `tstv1-delivery-helper-${n}`,
-                parentID: n === 3 ? "tstv1-delivery-helper-2" : base.id,
+                parentID: n === 2
+                  ? undefined
+                  : n === 3
+                  ? "tstv1-delivery-helper-2"
+                  : base.id,
                 directory: n >= 2
                   ? join(root, "helper-checkout")
                   : base.directory,
@@ -830,9 +957,16 @@ export async function sessionsScenario(profile: Profile) {
               name: "Split helper task",
               sessions: ["tstv1-delivery-helper-2"],
             });
+            // Preserve a real saved anchor that becomes a helper when the
+            // provider publishes new ancestry; new writes cannot assign one.
+            f.update("tstv1-delivery-helper-2", { parentID: base.id });
             return null;
           }
-          if (frame.params.target === "helper-dispositions") {
+          if (
+            frame.params.target === "helper-dispositions" ||
+            frame.params.target === "helper-review" ||
+            frame.params.target === "helper-review-unseen-failure"
+          ) {
             if (
               profile !== "contract-sessions-hierarchy" || action !== "hold"
             ) {
@@ -897,6 +1031,49 @@ export async function sessionsScenario(profile: Profile) {
                     terminal,
                     outcome: "succeeded",
                     ...(n === 5
+                      ? {
+                        delivered: {
+                          parentID,
+                          receipt: `result:${id}`,
+                          terminal,
+                        },
+                      }
+                      : {}),
+                  },
+                });
+              }
+            }
+            if (frame.params.target !== "helper-dispositions") {
+              const delivered = frame.params.target === "helper-review";
+              const reviewHelpers = [
+                ["tstv1-disp-7", base.id, base.directory, "failed", now + 1],
+                [
+                  "tstv1-disp-8",
+                  "tstv1-disp-6",
+                  join(root, "helper-checkout"),
+                  "succeeded",
+                  now + 2,
+                ],
+              ] as const;
+              for (
+                const [id, parentID, directory, outcome, terminal]
+                  of reviewHelpers
+              ) {
+                f.add({
+                  ...base,
+                  id,
+                  parentID,
+                  directory,
+                  title: outcome === "failed"
+                    ? "Reported helper failure"
+                    : "Finished helper in another checkout",
+                });
+                f.update(id, {
+                  status: "idle",
+                  activity: {
+                    terminal,
+                    outcome,
+                    ...(outcome === "failed" && delivered
                       ? {
                         delivered: {
                           parentID,

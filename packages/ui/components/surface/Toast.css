@@ -1,7 +1,16 @@
 /* SPDX-License-Identifier: LGPL-3.0-only */
-.otk-toast {
-  pointer-events: auto;
+:is(.otk-toast, .otk-toast-gap) {
   display: flex;
-  flex: 0 1 auto;
+  flex: 0 var(--toast-flex-shrink, 1) auto;
   min-height: 0;
+  inline-size: max-content;
+  max-inline-size: min(100%, 80rem);
+}
+.otk-toast-gap {
+  visibility: hidden;
+}
+/* Update and outage content share one stable, viewport-bounded card width. */
+:is(.otk-toast, .otk-toast-gap)[data-variant=system] {
+  display: grid;
+  grid-template-columns: minmax(0, var(--toast-system-width));
 }

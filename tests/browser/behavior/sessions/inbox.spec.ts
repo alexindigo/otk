@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -27,7 +28,7 @@ test.describe("inbox ownership", () => {
     )!;
     // S4 (decision 62): visit age never tints the name; only the neutral
     // visit clock moves.
-    const plain = await row.locator(".otk-project-name").evaluate((e) =>
+    const plain = await row.locator(".otk-sidebar-title-text").evaluate((e) =>
       getComputedStyle(e).color
     );
     for (
@@ -37,14 +38,17 @@ test.describe("inbox ownership", () => {
         `inboxNow=${project.lastVisit + Number(hours) * 3600000};inboxTick()`,
       );
       await expect(row.locator("time")).toHaveText(String(text));
-      await expect(row.locator(".otk-project-name")).toHaveCSS("color", plain);
+      await expect(row.locator(".otk-sidebar-title-text")).toHaveCSS(
+        "color",
+        plain,
+      );
     }
     await state.product("prefs.set", { key: "reducedColors", value: true });
     await expect(page.locator("html")).toHaveAttribute(
       "data-otk-reduced-colors",
       "",
     );
-    await expect(row.locator(".otk-project-name")).toHaveCSS(
+    await expect(row.locator(".otk-sidebar-title-text")).toHaveCSS(
       "text-decoration-line",
       "none",
     );
@@ -73,7 +77,7 @@ test.describe("inbox ownership", () => {
     await page.evaluate(`inboxNow=${visit + 3600000};inboxTick()`);
     await expect(row.locator("time")).toHaveText("1h");
     await prompt(page, "Reset the project visit");
-    await expect(page.locator("textarea[name=prompt]")).toHaveValue("");
+    await expectPrompt(promptBox(page), "");
     await expect.poll(async () =>
       (await state.product("inbox.get", {})).inbox.projects.find((p) =>
         p.directory === state.directory
@@ -84,7 +88,8 @@ test.describe("inbox ownership", () => {
     );
     await expect(row.locator("time")).toHaveText("now");
     await row.locator(".otk-project-menu > button").click();
-    await row.locator(".otk-menu-items button").click();
+    await page.getByRole("menuitem", { name: "Mark inactive", exact: true })
+      .click();
     await page.locator(".otk-inactive-toggle").click();
     await expect(row).toBeVisible();
     const paused = await row.locator("time").textContent();
@@ -122,6 +127,12 @@ test.describe("inbox ownership", () => {
         { entries: { id: string; directory: string }[] }
       >()).entries.find((e) => e.directory === empty)!;
       expect(created).toBeTruthy();
+      const [task] = await state.product("tasks.list", { directory: empty });
+      expect(task?.sessions).toEqual([created.id]);
+      await expect(page.locator(`[data-tab="${task.id}"]`)).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
       const separator = page.locator(".otk-inbox-resizer");
       await separator.click();
       await separator.press("End");
@@ -142,6 +153,8 @@ test.describe("inbox ownership", () => {
       ).toBe(200);
       await page.reload();
       await expect(page).toHaveURL(new RegExp(`${created.id}$`));
+      expect((await state.product("tasks.select", { id: task.id }))?.sessionID)
+        .toBe(created.id);
       await expect.poll(() =>
         page.locator(".otk-project-inbox").evaluate((e) =>
           e.getBoundingClientRect().width
@@ -152,8 +165,22 @@ test.describe("inbox ownership", () => {
         "position",
         "relative",
       );
-      await openSession(state, page, "tstv1-otk");
-      await page.locator("textarea[name=prompt]").fill("Keep this work");
+      // D74: switch projects with the conversation exposed, not via a sheet.
+      // D103: "I need to be able to close them, and open them." Project-name
+      // clicks resume only an open session; prepare both draft destinations.
+      for (const sessionID of ["tstv1-otk", "tstv1-atmosphera"]) {
+        await state.product("sessions.opened", { sessionID, opened: true });
+      }
+      await state.product("layout.patch", { rightCollapsed: true });
+      await expect(page.locator(".otk-right-rail")).toBeVisible();
+      const project = page.locator(
+        `[data-project=${
+          JSON.stringify(entries[0].directory)
+        }] .otk-project-open`,
+      );
+      await project.click();
+      await expect(page).toHaveURL(/tstv1-otk$/);
+      await promptBox(page).fill("Keep this work");
       const target = page.locator(
         `[data-project=${
           JSON.stringify(entries[1].directory)
@@ -161,13 +188,12 @@ test.describe("inbox ownership", () => {
       );
       await target.click();
       await expect(page).toHaveURL(/tstv1-atmosphera$/);
-      await openSession(state, page, "tstv1-otk");
-      await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-        "Keep this work",
-      );
+      await project.click();
+      await expect(page).toHaveURL(/tstv1-otk$/);
+      await expectPrompt(promptBox(page), "Keep this work");
       await target.click();
       await expect(page).toHaveURL(/tstv1-atmosphera$/);
-      await expect(page.locator("textarea[name=prompt]")).toHaveValue("");
+      await expectPrompt(promptBox(page), "");
     },
   );
   test(
@@ -189,7 +215,7 @@ test.describe("inbox ownership", () => {
         (await state.product("inbox.get", {})).inbox.projects.find((p) =>
           p.directory === state.directory
         )!.lastVisit;
-      await page.locator("textarea[name=prompt]").fill(
+      await promptBox(page).fill(
         "Keep this draft on the same session",
       );
       const url = page.url();
@@ -200,7 +226,8 @@ test.describe("inbox ownership", () => {
         )!.lastVisit
       ).toBeGreaterThan(before);
       await expect(page).toHaveURL(url);
-      await expect(page.locator("textarea[name=prompt]")).toHaveValue(
+      await expectPrompt(
+        promptBox(page),
         "Keep this draft on the same session",
       );
     },
@@ -229,7 +256,9 @@ test.describe("server merge", () => {
       await expect(page.locator(".otk-project-row")).toHaveCount(8);
       await page.locator(".otk-settings .otk-view-header button").click();
       await expect(page.locator(".otk-settings")).toHaveCount(0);
-      expect(await page.locator(".otk-project-machine").allTextContents())
+      expect(
+        await page.locator(".otk-sidebar-title-qualifier").allTextContents(),
+      )
         .toEqual([
           ...Array(4).fill("This server"),
           ...Array(4).fill("Build machine"),

@@ -1,24 +1,72 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectOtkNotice } from "../../pages/otk-notice.ts";
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
+import { send } from "../../pages/primary-action.ts";
+import { wheelViewport } from "../../pages/transcript.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 test.use({ profile: "contract-messages-public-ui" });
 
 test("messages.constrained-toasts-keep-detail-and-actions-reachable", {
   tag: ["@messages", "@contracts"],
-}, async ({ isolatedState: state, page }) => {
+}, async ({ isolatedState: state, page }, info) => {
   await page.setViewportSize({ width: 400, height: 220 });
-  await page.goto(`${state.url}/?action-toasts&tall`);
   const stack = page.getByRole("region", { name: "Notifications" });
-  const toast = stack.locator('[data-note="other"]');
-  const lastDetail = toast.getByText("Detail 14 for other", { exact: true });
-  const dismiss = toast.getByRole("button", { name: "Dismiss", exact: true });
-  await expect(toast.getByText("Target other", { exact: true }))
-    .toBeInViewport();
-  await lastDetail.scrollIntoViewIfNeeded();
-  await expect(lastDetail).toBeInViewport();
-  await dismiss.click();
-  await expect(toast).toHaveCount(0);
-  await expect(stack.locator('[data-note="refused"]')).toHaveCount(1);
+  for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
+    await page.goto(`${state.url}/?action-toasts&tall&theme=${theme}`);
+    await expect(page.locator("html")).toHaveAttribute("data-otk-theme", theme);
+    const { card: toast, trigger, close } = await expectOtkNotice(page, {
+      title: "Target other",
+      kind: "error",
+      lifetime: "sticky",
+    });
+    await expect(toast).toHaveAttribute("data-note", "other");
+    const heading = toast.getByText("Target other", { exact: true });
+    const open = toast.getByRole("button", {
+      name: "Open session",
+      exact: true,
+    });
+    const panel = toast.locator(".otk-popover-panel:popover-open");
+    const start = panel.getByText("Fixture · Other", { exact: true });
+    const firstDetail = panel.getByText("Detail 1 for other", { exact: true });
+    const lastDetail = panel.getByText("Detail 14 for other", { exact: true });
+    await expect(heading).toBeInViewport();
+    await expect(panel).toHaveCount(0);
+    const before = await toast.boundingBox();
+    await trigger.click();
+    await expect(panel).toBeVisible();
+    await expect(start).toBeInViewport();
+    await expect(lastDetail).not.toBeInViewport();
+    await start.hover();
+    await page.mouse.wheel(0, 2000);
+    await expect(lastDetail).toBeInViewport();
+    await expect(firstDetail).not.toBeInViewport();
+    expect(await toast.boundingBox()).toEqual(before);
+    await page.screenshot({
+      path: info.outputPath(`toast-constrained-${theme}.png`),
+    });
+    await page.mouse.wheel(0, -2000);
+    await expect(start).toBeInViewport();
+    await page.keyboard.press("Escape");
+    await expect(panel).toHaveCount(0);
+    await expect(trigger).toBeFocused();
+    await expect(heading).toBeInViewport();
+    const cardTrack = toast.getByRole("scrollbar", { name: "Vertical scroll" });
+    // The card body has its own scrollport at this height, separate from
+    // the Details panel. Reach the footer through that scrollport.
+    const cardBody = toast.locator(".otk-surface-body:has(> .otk-toast-row)");
+    await wheelViewport(cardBody, 400, trigger);
+    await expect(open).toBeInViewport();
+    await open.click();
+    await expect(page.locator("[data-toast-view]")).toHaveText("other");
+    // Opening the session removes the footer action but preserves the card's
+    // reader position. Wheel the card back to its header to dismiss it.
+    await wheelViewport(cardBody, -400, cardTrack);
+    await expect(close).toBeInViewport();
+    await close.click();
+    await expect(toast).toHaveCount(0);
+    await expect(stack.locator('[data-note="refused"]')).toHaveCount(1);
+  }
 });
 
 for (const scenario of ["lifetime", "source"] as const) {
@@ -142,15 +190,33 @@ test("messages.public-ui-action-controls-never-end-silently", {
   const action = (id: string) => page.locator(`[data-action="${id}"]`);
   const button = (id: string) =>
     action(id).getByRole("button", { name: id, exact: true });
-  // An owner-observed non-result is a refusal with its reason, in flow.
+  // D87: both outcomes go to the one notice owner, not the triggering control.
   await button("Open unobserved").click();
-  await expect(action("Open unobserved")).toContainText(
+  const unobserved = await expectOtkNotice(page, {
+    title: "Open unobserved failed",
+    reason: "The fixture view did not open.",
+    recovery: "Choose the fixture again",
+    lifetime: "sticky",
+    kind: "error",
+  });
+  await expect(action("Open unobserved").getByRole("alert")).toHaveCount(0);
+  await expect(action("Open unobserved")).not.toContainText(
     "The fixture view did not open.",
   );
-  // A thrown effect is a failure on the control, not a dropped promise.
+  await unobserved.close.click();
   await button("Open failing").click();
+  await expectOtkNotice(page, {
+    title: "Open failing failed",
+    reason: "A diagnostic ID is available.",
+    recovery: "Choose the fixture again",
+    lifetime: "sticky",
+    kind: "error",
+    inspectDetails: async (details) => {
+      await expect(details).not.toContainText("fixture rejection");
+    },
+  });
   await expect(action("Open failing").locator(".otk-feedback-status"))
-    .toBeVisible();
+    .toHaveCount(0);
   await expect(button("Open failing")).toBeEnabled();
   // Unavailable is disabled with its reason; a self-target is not offered.
   await expect(button("Open closed")).toBeDisabled();
@@ -171,47 +237,51 @@ test(
     const url = new URL(state.url);
     url.searchParams.set("action-toasts", "");
     await page.goto(url.href);
-    const toast = (id: string) => page.locator(`.otk-toast[data-note="${id}"]`);
-    await expect(
-      toast("current").getByRole("button", {
-        name: "Open session",
-        exact: true,
-      }),
-    ).toHaveCount(0);
-    await toast("refused").getByRole("button", {
-      name: "Open session",
-      exact: true,
-    }).click();
-    await expect(toast("refused")).toContainText(
-      "The requested view did not open.",
-    );
-    await expect(page.locator("[data-toast-view]")).toHaveText("current");
-    await toast("other").getByRole("button", {
-      name: "Open session",
-      exact: true,
-    }).click();
-    await expect(page.locator("[data-toast-view]")).toHaveText("other");
-    await expect(
-      toast("other").getByRole("button", { name: "Open session", exact: true }),
-    ).toHaveCount(0);
+    const stack = page.getByRole("region", { name: "Notifications" });
+    const toast = (id: string) => stack.locator(`[data-note="${id}"]`);
+    const view = page.locator("[data-toast-view]");
+    const name = { name: "Open session", exact: true };
+    const open = (id: string) => toast(id).getByRole("button", name);
+    const expectCurrent = async (id: string, label: string) => {
+      await expect(view).toHaveText(id);
+      await expect(toast(id).getByText(`Fixture · ${label}`, { exact: true }))
+        .toBeVisible();
+      await expect(open(id)).toHaveCount(0);
+      await expect(toast(id).getByRole("link", name)).toHaveCount(0);
+    };
+    const expectRefusal = async (id: string) => {
+      const failure = await expectOtkNotice(page, {
+        title: "Open session failed",
+        reason:
+          "The requested view did not open. Your current view and input were kept.",
+        kind: "error",
+        lifetime: "sticky",
+        inspectDetails: async (details) => {
+          await expect(details.getByText("Open session", { exact: true }))
+            .toBeVisible();
+        },
+      });
+      await expect(failure.card.getByRole("link", name))
+        .toHaveAttribute("href", `#/local/${id}`);
+      await expect(toast(id)).not.toContainText("did not open");
+      await failure.close.click();
+    };
+    await expectCurrent("current", "Current");
+    await open("refused").click();
+    await expectRefusal("refused");
+    await expect(view).toHaveText("current");
+    await open("other").click();
+    await expectCurrent("other", "Other");
     await page.getByRole("button", { name: "Hide session view", exact: true })
       .click();
     await expect(page.locator("[data-toast-settings]")).toBeVisible();
-    await toast("other").getByRole("button", {
-      name: "Open session",
-      exact: true,
-    }).click();
-    await expect(toast("other")).toContainText(
-      "The requested view did not open.",
-    );
-    await expect(page.locator("[data-toast-view]")).toHaveCount(0);
+    await open("other").click();
+    await expectRefusal("other");
+    await expect(view).toHaveCount(0);
     await page.getByRole("button", { name: "Allow session view", exact: true })
       .click();
-    await toast("other").getByRole("button", {
-      name: "Open session",
-      exact: true,
-    }).click();
-    await expect(page.locator("[data-toast-view]")).toHaveText("other");
+    await open("other").click();
+    await expectCurrent("other", "Other");
     await expect(page.locator("[data-toast-settings]")).toHaveCount(0);
   },
 );
@@ -243,10 +313,14 @@ test("messages.public-ui-external-tools-callbacks-isolation", {
     "aria-label",
     "No known activity",
   );
-  await expect(page.locator("#registered .otk-tool-toggle")).toHaveCount(2);
+  // 2.114/dx-2 gives inert unknown-part leaves the same lane styling as tools.
+  const registeredTools = page.locator("#registered button.otk-tool-toggle");
+  await expect(registeredTools).toHaveCount(2);
   await expect(page.locator("#registered [data-external-tool]")).toHaveCount(0);
-  await page.locator("#registered > .otk-tool-line .otk-tool-toggle").click();
-  await page.locator("#registered .otk-message .otk-tool-toggle").click();
+  await registeredTools.and(page.locator("#registered > .otk-tool-line button"))
+    .click();
+  await registeredTools.and(page.locator("#registered .otk-message button"))
+    .click();
   await expect(page.locator("#registered [data-external-tool]")).toHaveCount(2);
   await expect(page.locator("[data-library-code] .otk-token").first())
     .toBeAttached();
@@ -280,7 +354,9 @@ test("messages.public-ui-external-tools-callbacks-isolation", {
   await expect(page.locator("#isolated .otk-tool-brief")).toHaveText(
     "Initial result",
   );
-  await page.locator("#isolated .otk-tool-toggle").click();
+  const isolatedTool = page.locator("#isolated button.otk-tool-toggle");
+  await expect(isolatedTool).toHaveAttribute("aria-expanded", "false");
+  await isolatedTool.click();
   await expect(page.locator("#isolated .otk-tool-body")).toBeVisible();
   await expect(page.locator("#isolated .otk-tool-output")).toHaveText(
     "Reusable output",
@@ -288,10 +364,8 @@ test("messages.public-ui-external-tools-callbacks-isolation", {
   await expect(page.locator("#isolated .otk-tool-body .otk-tool-summary"))
     .toHaveCount(0);
   await page.locator("[data-update]").click();
-  await expect(page.locator("#registered .otk-tool-toggle").first())
-    .toContainText("Inspect");
-  await expect(page.locator("#registered .otk-tool-toggle").first())
-    .toContainText("external target");
+  await expect(registeredTools.first()).toContainText("Inspect");
+  await expect(registeredTools.first()).toContainText("external target");
   await expect(page.locator("#registered .otk-tool-body").first())
     .toBeVisible();
   await expect.poll(() =>
@@ -310,26 +384,26 @@ test("messages.public-ui-external-tools-callbacks-isolation", {
   await expect(page.locator("#registered")).toContainText(
     "Unsupported part: future.card",
   );
-  await page.locator("[data-inject]").click();
-  await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-    "Injected draft",
-  );
-  await expect(page.locator(".otk-prompt-context > span").first()).toHaveText(
+  await page.getByRole("button", { name: "Inject draft" }).click();
+  await expectPrompt(promptBox(page), "Injected draft");
+  // D102: the plain ModeControl face has its own slot in settings.
+  await expect(
+    page.getByRole("group", { name: "Next message settings", exact: true })
+      .locator(".otk-composer-mode-slot > .otk-prompt-setting"),
+  ).toHaveText(
     "External-Agent",
   );
-  await page.locator("textarea[name=prompt]").click();
-  await expect(page.locator("textarea[name=prompt]")).toBeFocused();
+  await promptBox(page).click();
+  await expect(promptBox(page)).toBeFocused();
   expect(
-    await page.locator("textarea[name=prompt]").evaluate((e) =>
-      e.closest(".otk-composer") === null
-    ),
+    await promptBox(page).evaluate((e) => e.closest(".otk-composer") === null),
   ).toBe(true);
-  await expect(page.locator("textarea[name=prompt]")).toHaveCSS(
+  await expect(promptBox(page)).toHaveCSS(
     "outline-style",
     "solid",
   );
-  await page.locator(".otk-prompt button[type=submit]").click();
-  await expect(page.locator("textarea[name=prompt]")).toHaveValue("");
+  await send(page).click();
+  await expectPrompt(promptBox(page), "");
   await expect.poll(() =>
     page.locator("#submitted").textContent().then((s) => JSON.parse(s!))
   ).toEqual([{ kind: "text", text: "Injected draft" }, {

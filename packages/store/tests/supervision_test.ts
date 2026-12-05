@@ -22,6 +22,7 @@ test("terminal acknowledgements are per-user, monotone, transactional and indepe
     assertEquals(seen.tokens().map((row) => row.time), [0]);
     assertEquals(finishes.tokens(), {});
     finishes.observe("s", 100);
+    seen.setOpened("alice", "s", true);
     seen.acknowledge("alice", "s", 100);
     finishes.observe("s", 200);
     // Delayed viewing of the old terminal cannot acknowledge the new one.
@@ -41,13 +42,32 @@ test("terminal acknowledgements are per-user, monotone, transactional and indepe
       })
     );
     assertEquals(seen.tokens().length, 1);
+    seen.acknowledge("alice", "s", 200, undefined, "run-a");
+    assertEquals(seen.runTerminal("alice", "s", "run-a"), 200);
+    assertEquals(seen.runTerminal("alice", "s", "run-b"), 0);
+    assertEquals(seen.runTerminal("bob", "s", "run-a"), 0);
     assertThrows(() => seen.acknowledge("alice", "s", -1));
     db.close();
     db = new OtkDb(path, [seenMigrations, finishesMigrations], {
       busyms: 5000,
     });
     assertEquals(new Finishes(db).tokens(), { s: 200 });
-    assertEquals(new Seen(db).tokens().map((row) => row.time), [100]);
+    const restored = new Seen(db);
+    assertEquals(restored.runTerminal("alice", "s", "run-a"), 200);
+    assertEquals(restored.runTerminal("alice", "s", "run-b"), 0);
+    assertEquals(restored.tokens(), [{
+      user: "alice",
+      session: "s",
+      time: 100,
+      opened: true,
+      openedAt: 999999,
+    }]);
+    restored.setOpened("alice", "s", false);
+    assertEquals(restored.tokens(), [{
+      user: "alice",
+      session: "s",
+      time: 100,
+    }]);
   } finally {
     db.close();
   }
@@ -75,6 +95,57 @@ test("v1 seen/finish upgrades preserve observation clocks without inventing ackn
     assertEquals(new Finishes(db).list(), { s: 1000 });
     assertEquals(new Seen(db).tokens().map((row) => row.time), [0]);
     assertEquals(new Finishes(db).tokens(), {});
+  } finally {
+    db.close();
+  }
+});
+
+test("seen v5 upgrade retains untimed Open marks and persists distinct Open clocks", async () => {
+  const path = await tempDir("seen-open-upgrade-");
+  const old = new OtkDb(path, [{
+    ...seenMigrations,
+    migrations: seenMigrations.migrations.slice(0, 5),
+  }], { busyms: 5000 });
+  old.connection.exec(
+    "INSERT INTO session_seen(user,session,time,opened,open_generation) VALUES('alice','legacy',37,1,1)",
+  );
+  old.close();
+
+  const openDb = () => new OtkDb(path, [seenMigrations], { busyms: 5000 });
+  let now = 100;
+  let db = openDb();
+  try {
+    let seen = new Seen(db, () => now);
+    assertEquals(seen.tokens(), [{
+      user: "alice",
+      session: "legacy",
+      time: 0,
+      opened: true,
+    }]);
+    seen.setOpened("alice", "new", true);
+    seen.acknowledge("alice", "new", 900);
+    db.close();
+
+    db = openDb();
+    seen = new Seen(db, () => now);
+    const current = () => seen.tokens().find((row) => row.session === "new");
+    const firstOpen = {
+      user: "alice",
+      session: "new",
+      time: 900,
+      opened: true,
+      openedAt: 100,
+    };
+    assertEquals(current(), firstOpen);
+    now = 150;
+    seen.setOpened("alice", "new", true);
+    assertEquals(current(), firstOpen);
+    now = 200;
+    seen.setOpened("alice", "new", false);
+    assertEquals(current(), { user: "alice", session: "new", time: 900 });
+    seen.setOpened("alice", "new", true);
+    const reopened = { ...firstOpen, openedAt: 200 };
+    assertEquals(current(), reopened);
   } finally {
     db.close();
   }

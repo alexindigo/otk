@@ -45,10 +45,10 @@ for (const supported of [true, false]) {
           });
           if (!supported) {
             await prompt(page).press("Enter");
-            await expect(page.locator(".otk-prompt-chips")).toContainText(
+            await expect(page.locator(".otk-prompt-input")).toContainText(
               "@specification.md",
             );
-            await expect(page.locator(".otk-prompt-chips")).not.toContainText(
+            await expect(page.locator(".otk-prompt-input")).not.toContainText(
               "otk-fixture://",
             );
           }

@@ -1,20 +1,33 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { fromFileUrl, join } from "@std/path";
-import type { Harness, HarnessSink } from "@otk/harness";
+import type { Capabilities, Harness, HarnessSink } from "@otk/harness";
 import type { ContentSession, IndexEntry, Message } from "@otk/protocol";
 import type { OtkDb } from "@otk/store";
 import { startApplication } from "../../application.ts";
+import { InstanceRegistry } from "../../core/instances.ts";
 import { cfg } from "./config.ts";
 import { resources } from "./resources.ts";
 import { fixturePage } from "./message-pages.ts";
+import { copyTree } from "./snapshots.ts";
 
 /** Deterministic external backend through the real shipped core and inbox stores. */
 export async function inboxBrowserFixture(
   root: string,
   origins: string[] = [],
   messages: Record<string, Message[]> = {},
-  assets = fromFileUrl(new URL("../../web/dist/", import.meta.url)),
+  assets?: string,
   initialize?: (store: OtkDb, entries: IndexEntry[]) => void,
+  setup?: {
+    capabilities: Capabilities;
+    seed?(entries: IndexEntry[]): void;
+    projectSeeds?(
+      entries: IndexEntry[],
+    ): Promise<readonly import("@otk/harness").ProjectSeed[]>;
+    now(): number;
+    environment?: Readonly<Record<string, string>>;
+    programContainers?:
+      import("../../core/features/program-container-runtime.ts").ProgramContainerRuntime;
+  },
 ) {
   const scope = resources();
   const names = ["otk", "atmosphera", "globnotes", "luch"],
@@ -45,6 +58,9 @@ export async function inboxBrowserFixture(
     id: "tstv1-other-finished",
     title: "Other session",
   });
+  setup?.seed?.(entries);
+  const projectSeeds = await setup?.projectSeeds?.(entries);
+  const newSessionTemplate = entries[0];
   let sink!: HarnessSink;
   const content = (entry: IndexEntry): ContentSession => ({
     id: entry.id,
@@ -61,9 +77,10 @@ export async function inboxBrowserFixture(
   const evidence = (
     entry: IndexEntry,
     previous?: IndexEntry,
+    requests?: { permissions: string[]; inputs: string[] },
   ): IndexEntry["activity"] => ({
     terminal: entry.status === "idle" && previous?.activity?.work?.keys.length
-      ? Date.now()
+      ? (setup?.now() ?? Date.now())
       : previous?.activity?.terminal,
     terminalOrigin:
       entry.status === "idle" && previous?.activity?.work?.keys.length
@@ -74,28 +91,39 @@ export async function inboxBrowserFixture(
       fresh: true,
     },
     inputs: {
-      keys: Array.from(
+      keys: requests?.inputs ?? Array.from(
         { length: entry.attention.questions },
         (_, n) => `question:${entry.id}:${n}`,
       ),
       fresh: true,
     },
     permissions: {
-      keys: Array.from(
+      keys: requests?.permissions ?? Array.from(
         { length: entry.attention.permissions },
         (_, n) => `permission:${entry.id}:${n}`,
       ),
       fresh: true,
     },
   });
-  const update = (id: string, patch: Partial<IndexEntry>) => {
+  const update = (
+    id: string,
+    patch: Partial<IndexEntry>,
+    requests?: { permissions: string[]; inputs: string[] },
+  ) => {
     const at = entries.findIndex((e) => e.id === id), previous = entries[at];
     const entry: IndexEntry = {
       ...previous,
       ...patch,
       timeUpdated: previous.timeUpdated + 1,
     };
-    entry.activity = patch.activity ?? evidence(entry, previous);
+    if (requests) {
+      entry.attention = {
+        ...entry.attention,
+        permissions: requests.permissions.length,
+        questions: requests.inputs.length,
+      };
+    }
+    entry.activity = patch.activity ?? evidence(entry, previous, requests);
     entries[at] = entry;
     sink.indexUpsert(entry);
   };
@@ -107,6 +135,7 @@ export async function inboxBrowserFixture(
         sink = value;
         sink.connection("connected");
         sink.indexReset(entries);
+        if (projectSeeds) sink.projectSeeds?.(projectSeeds);
         return Promise.resolve();
       },
       stop: () => Promise.resolve(),
@@ -151,7 +180,11 @@ export async function inboxBrowserFixture(
               id: `${id.slice(6)}-message`,
               sessionID: id,
               role: "user",
-              time: { created: 1 },
+              time: {
+                created: setup
+                  ? entries.find((entry) => entry.id === id)!.timeCreated
+                  : 1,
+              },
               parts: [{
                 id: `${id.slice(6)}-text`,
                 kind: "text",
@@ -171,10 +204,11 @@ export async function inboxBrowserFixture(
         ),
       createSession(input) {
         const entry = {
-          ...entries[0],
+          ...newSessionTemplate,
           id: `tstv1-${crypto.randomUUID()}`,
           directory: input.directory,
-          title: "New session",
+          title: input.title ?? "New session",
+          parentID: input.parentID,
         };
         entries.push(entry);
         sink.indexUpsert(entry);
@@ -186,6 +220,7 @@ export async function inboxBrowserFixture(
         prompt: () => Promise.resolve(),
         abort: () => Promise.resolve(),
       },
+      ...setup?.capabilities,
     },
   };
   const settings = cfg();
@@ -193,11 +228,33 @@ export async function inboxBrowserFixture(
   settings.server.port = 0;
   settings.server.origins = origins;
   settings.state.path = join(root, "state");
+  let staticRoot = fromFileUrl(new URL("../../web/dist/", import.meta.url));
+  if (assets !== undefined) {
+    // Prepared consumer builds can be retired independently of a live
+    // fixture. Keep its document and lazy assets together until it stops.
+    staticRoot = await scope.tempDir("inbox-assets-");
+    await copyTree(assets, staticRoot);
+    if (!(await Deno.stat(join(staticRoot, "index.html"))).isFile) {
+      throw new Error(`Expected a built consumer index in ${assets}`);
+    }
+  }
+  const id = "standalone", kind = backend.core.kind;
   const app = await startApplication(
     settings,
-    backend,
-    assets,
-    { upgrade: (store) => initialize?.(store, entries) },
+    new InstanceRegistry(
+      { id, kind, pluginNamespace: kind, upgradeOwner: id },
+      backend,
+    ),
+    staticRoot,
+    {
+      environment: setup?.environment,
+      programContainers: setup?.programContainers,
+      upgrades: [{
+        owner: id,
+        kind,
+        run: (store) => initialize?.(store, entries),
+      }],
+    },
   );
   const stop = app.stop.bind(app);
   app.stop = scope.defer("inbox application", stop);
@@ -205,6 +262,12 @@ export async function inboxBrowserFixture(
     app,
     entries,
     update,
+    publish(
+      sessionID: string,
+      operation: Parameters<HarnessSink["content"]>[1],
+    ) {
+      sink.content(sessionID, operation);
+    },
     add(entry: IndexEntry) {
       // A new native session has no earlier facts; copied activity is not its own.
       entry = { ...entry, activity: evidence(entry) };

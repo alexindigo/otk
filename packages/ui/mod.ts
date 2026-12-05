@@ -44,8 +44,12 @@ export {
 } from "./components/tools/GenericTool.tsx";
 export { default as Prompt } from "./components/Prompt.tsx";
 export { default as SessionView } from "./components/SessionView.tsx";
+export {
+  bindSessionPresentation,
+  type SessionPresentation,
+} from "./state/session-presentation.ts";
 export { default as Shell } from "./shell/Shell.tsx";
-export { default as ProjectSessions } from "./components/ProjectSessions.tsx";
+export { SessionList as ProjectSessions } from "./features/sessions.tsx";
 export {
   default as VirtualList,
   LIST_OVERSCAN,
@@ -56,6 +60,8 @@ export { default as ListRow } from "./components/ListRow.tsx";
 export { default as RightPanel } from "./components/RightPanel.tsx";
 export { registerSessionsPanel } from "./features/sessions.tsx";
 export { registerTimelinePanel } from "./features/timeline.tsx";
+export { registerWorkPanel } from "./features/work-panel.tsx";
+export { registerImagesPanel } from "./features/images.tsx";
 export { default as Timeline } from "./components/Timeline.tsx";
 export { registerActivityPanel } from "./features/approvals.tsx";
 export {
@@ -63,7 +69,7 @@ export {
   registerTerminalDock,
 } from "./features/terminal/Terminal.tsx";
 export { registerTerminalPrompt } from "./features/prompt/terminal.tsx";
-export { registerAutoApprovePrompt } from "./features/prompt/approvals.tsx";
+export { registerAutoApprovePrompt } from "./features/prompt/register-approvals.ts";
 export { default as ProjectTabs } from "./components/ProjectTabs.tsx";
 export {
   default as ProjectChip,
@@ -113,7 +119,6 @@ export {
   ComposerNoticeRow,
   default as ComposerNotice,
 } from "./components/ComposerNotice.tsx";
-export { ForkFact } from "./components/ForkNote.tsx";
 export {
   default as RevertGroup,
   RevertConfirmation,
@@ -138,6 +143,7 @@ export { solidState } from "./state/binding.ts";
 export { selection } from "./components/selection.ts";
 export { contextTarget } from "./components/context-target.ts";
 export { default as ContextMenu } from "./components/ContextMenu.tsx";
+export { DisclosuresProvider } from "./components/Disclosure.tsx";
 export {
   type ContentIdentity,
   ContentIdentityProvider,
@@ -221,15 +227,17 @@ export {
   registerOsChannel,
 } from "./features/notify/os.ts";
 export { registerSoundChannel } from "./features/notify/sound.ts";
-export { registerBadgeChannel } from "./features/notify/badge.ts";
+export { attentionBadge } from "./features/notify/badge.ts";
 export { default as Toasts } from "./components/Toasts.tsx";
 export {
   default as NotificationSettings,
   type NotificationPreference,
 } from "./components/NotificationSettings.tsx";
 export { registerCompactPrompt } from "./features/prompt/compact.ts";
+export { default as FormDock } from "./components/FormDock.tsx";
 export {
-  default as FormDock,
   registerFormTakeover,
   registerGlobalForms,
-} from "./components/FormDock.tsx";
+} from "./features/forms.tsx";
+export { registerFilePreviewDialog } from "./components/FilePreview.tsx";
+export { registerProviderDialogs } from "./features/provider-settings.tsx";

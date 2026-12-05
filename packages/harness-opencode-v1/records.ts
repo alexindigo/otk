@@ -116,6 +116,14 @@ export function recordPart(part: RawPart): ExternalPart {
     kind: "external" as const,
     id: part.id,
     name: `opencode-v1/${part.type}`,
+    ...(part.type === "retry"
+      ? {
+        runAttempt: retryAttempt(
+          part.attempt,
+          nativeError(Reflect.get(part, "error")),
+        ),
+      }
+      : {}),
     data: source.preview,
     source,
     // Native text is the record's message content; other kinds are bookkeeping.
@@ -227,9 +235,10 @@ export function recordPart(part: RawPart): ExternalPart {
       activity.body = markdown(part.prompt ?? "");
       break;
     case "compaction":
-      activity.title = "Session compaction";
+      activity.title = "Compacting context";
       activity.layout = "boundary";
       activity.category = "compaction";
+      activity.boundary = { key: part.messageID };
       break;
     case "step-start":
       activity.title = "Step started";
@@ -302,6 +311,17 @@ function requestSummary(
 }
 
 /** V1 event records remain plugin-owned, including outcome keys and copy. */
+function retryAttempt(
+  number: unknown,
+  cause: unknown,
+): ExternalPart["runAttempt"] {
+  return typeof number === "number" && Number.isSafeInteger(number) &&
+      number > 0 &&
+      typeof cause === "string"
+    ? { number, cause }
+    : true;
+}
+
 export function eventRecord(
   sessionID: string,
   id: string,
@@ -309,6 +329,7 @@ export function eventRecord(
   type: string,
   data: Record<string, unknown>,
   request?: Record<string, unknown>,
+  turnID?: string,
 ): ContextMessage {
   const permission = type.startsWith("permission.");
   const retry = type === "session.retry";
@@ -353,11 +374,27 @@ export function eventRecord(
     sessionID: ids.encode(sessionID),
     role: "context",
     time: { created },
+    ...(retry && turnID &&
+        Number.isSafeInteger(data.attempt) && typeof data.message === "string"
+      ? {
+        runStatus: {
+          turnID,
+          at: created,
+          state: "retrying",
+          // Native V1 reports retry number, not the total attempt ordinal.
+          attempt: Number(data.attempt) + 1,
+          cause: data.message,
+        },
+      }
+      : {}),
     source,
     parts: [{
       kind: "external",
       id: `${id}:record`,
       name: `opencode-v1/${type}`,
+      ...(retry
+        ? { runAttempt: retryAttempt(data.attempt, data.message) }
+        : {}),
       source,
       activity: {
         kindLabel: retry ? "retry" : permission ? "permission" : "question",

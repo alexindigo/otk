@@ -1,0 +1,36 @@
+/* SPDX-License-Identifier: LGPL-3.0-only */
+.otk-composer-submit {
+  display: grid;
+  padding-inline-start: var(--space-1);
+}
+.otk-prompt-send-slot {
+  display: grid;
+  place-items: center;
+  inline-size: var(--send-button-size);
+  min-block-size: var(--send-button-size);
+}
+.otk-prompt-send-slot.is-join {
+  inline-size: auto;
+  min-block-size: 0;
+}
+.otk-join-conversation {
+  white-space: nowrap;
+}
+.otk-stop-button[data-interrupt-confirmation] {
+  box-shadow: inset 0 0 0 2px currentColor;
+}
+.otk-send-button[aria-busy=true] > svg,
+.otk-stop-button[aria-busy=true] > svg {
+  opacity: .65;
+}
+.otk-stop-button {
+  inline-size: var(--send-button-size);
+  block-size: var(--send-button-size);
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+}
+.otk-stop-button[aria-disabled=true] {
+  opacity: .5;
+  cursor: default;
+}

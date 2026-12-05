@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { projectPresentation } from "./project-presentation.ts";
+import {
+  nativeProjectMetadata,
+  projectPresentation,
+} from "./project-presentation.ts";
 import { CheckoutRepositories } from "@otk/harness";
 import type { DatabaseSync } from "node:sqlite";
 import {
@@ -20,6 +23,7 @@ import {
   arrayReadCodec,
   type DigestBudget,
   type DigestExecution,
+  DigestImages,
   type DigestJob,
   type DigestPolicy,
   type DigestPublication,
@@ -27,6 +31,8 @@ import {
   HarnessError,
   historyAttachmentCodec,
   identityReadCodec,
+  imageAttachmentCodec,
+  imageListCodec,
   NativeReadiness,
   type ProjectSeed,
   type ProviderReaders,
@@ -50,6 +56,7 @@ import { upgradeReadCodec } from "./upgrade-read.ts";
 import { scalarSessionReadCodec } from "./index-reads.ts";
 import { catalogReadCodecs, catalogReaders } from "./catalog-readers.ts";
 import { HistoryReader } from "./history.ts";
+import { apiImageAttachment, sqlImageAttachment } from "./task-images.ts";
 import { Messages, type NativeSession, SCAN_ROWS } from "./messages.ts";
 import { millis, record, reported, text, tokens } from "./map.ts";
 import { toolProgress } from "./tool-interpretation.ts";
@@ -98,6 +105,7 @@ export interface V2DigestStorage {
   diagnostic(id: string | undefined, error: unknown): void;
 }
 export interface V2DigestReadiness {
+  requestTranscript?(id: string): void;
   demanded?(metadata: SessionMetadata): void;
   work?(ms: number): void;
   wait?<T>(value: Promise<T>, join?: boolean): Promise<T>;
@@ -118,6 +126,8 @@ export const opencodeV2ReadCodecs: import("@otk/harness").ProviderReadCodecs = {
   "history.list": arrayReadCodec<HistoryEntry>(),
   "history.entries": arrayReadCodec<HistoryEntry>(),
   "history.attachments": historyAttachmentCodec,
+  "images.list": imageListCodec,
+  "images.attachment": imageAttachmentCodec,
   "opcv2.sessions": scalarSessionReadCodec,
   "opcv2.upgrade": upgradeReadCodec,
   "identity.batch": identityReadCodec,
@@ -198,9 +208,9 @@ export class OpencodeV2DigestSink implements DigestSink {
       () => this.#wait(new Promise<void>((resolve) => setTimeout(resolve, 0))),
     );
     this.readers = {
-      "supervision.delivered": ({ ids }, signal) => {
+      "supervision.delivered": ({ ids, targets }, signal) => {
         signal.throwIfAborted();
-        return Promise.resolve(this.delivered(ids));
+        return Promise.resolve(this.delivered(ids, targets));
       },
       ...this.#preparedReaders({
         ...catalogReaders(() => {
@@ -208,6 +218,21 @@ export class OpencodeV2DigestSink implements DigestSink {
           return this.#client;
         }, this.#wait),
         ...history.readers(),
+        "images.attachment": (input, signal) => {
+          signal.throwIfAborted();
+          if (this.#native) {
+            return Promise.resolve(sqlImageAttachment(this.#native.db, input));
+          }
+          const client = this.#client;
+          if (!client) throw new Error("V2 worker is not connected");
+          return apiImageAttachment(
+            new Messages(() => client),
+            client.service.version,
+            input,
+            config.attachments.maxbytes,
+            signal,
+          );
+        },
       }),
       ...this.#transcripts.readers,
       "supervision.deliveries": async (input, signal) => {
@@ -225,6 +250,14 @@ export class OpencodeV2DigestSink implements DigestSink {
           (run) => storage.transaction(run),
           policy.publishrows,
         );
+        if (input.witness) {
+          return index.record(
+            input.parentID,
+            native.identity,
+            Number(parent.time_updated),
+            scanDeliveries(native.db, input.parentID, "", 1, input.witness),
+          );
+        }
         return index.step(
           input,
           native.identity,
@@ -322,13 +355,16 @@ export class OpencodeV2DigestSink implements DigestSink {
       },
     };
   }
-  delivered(keys: readonly string[]): import("@otk/harness").DeliveryScalar[] {
+  delivered(
+    keys: readonly string[],
+    targets?: Record<string, { parentID: string; runID: string }>,
+  ): import("@otk/harness").DeliveryScalar[] {
     return new DeliveryIndex(
       this.storage.sql,
       "opcv2_delivery",
       (run) => this.storage.transaction(run),
       this.policy.publishrows,
-    ).facts(keys);
+    ).facts(keys, targets);
   }
   connection(value: number): void {
     if (value < this.#connection) return;
@@ -649,7 +685,19 @@ export class OpencodeV2DigestSink implements DigestSink {
           : undefined;
         if (!owner) return row;
         const { id, name, color } = projectPresentation(owner);
-        return { ...row, presentation: { id, name, color } };
+        const native = nativeProjectMetadata({ ...owner });
+        return {
+          ...row,
+          presentation: { id, name, color },
+          ...(native
+            ? {
+              nativeProject: {
+                updated: native.updated,
+                topology: native.topology,
+              },
+            }
+            : {}),
+        };
       });
       for (const row of rows) this.#projectDirectories.add(row.directory);
       projects.push(...rows);
@@ -921,6 +969,7 @@ interface Scan {
 }
 /** Selected by the application's one worker: no serving-isolate SQLite owner. */
 export class OpencodeV2TranscriptDigestSink implements DigestSink {
+  readonly #images: DigestImages;
   readonly identity = "opencode-v2-server";
   readonly readers: ProviderReaders;
   readonly messages: Messages;
@@ -959,6 +1008,7 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
     readonly readiness: V2DigestReadiness,
     readonly source: V2DigestSource,
   ) {
+    this.#images = new DigestImages(storage.sql, "opcv2_transcript_image");
     this.messages = new Messages(() => {
       if (!this.#client) throw new Error("V2 worker is not connected");
       return this.#client;
@@ -971,6 +1021,14 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
       (operation) => this.source.native()?.observe?.(operation),
     );
     this.readers = {
+      "images.list": (input, signal) => {
+        signal.throwIfAborted();
+        ids.decode(input.id);
+        const complete = !!this.storage.read(input.id)?.deleted ||
+          !this.pending(input.id);
+        if (!complete) this.readiness.requestTranscript?.(input.id);
+        return Promise.resolve(this.#images.page(input, complete));
+      },
       "opcv2.helper.progress": async (input, signal) => {
         const raw = await this.#ensure(input.sessionID, signal);
         const source = this.#source, connection = this.#connection;
@@ -1036,7 +1094,11 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
           this.#source =
             `sql:${native.identity}:${client.service.pid}:connection:${this.#connection}`;
         } else await this.#ensure(input.sessionID, signal, false);
-        return this.transcript.head(input.sessionID, input.cutoff);
+        return this.transcript.head(
+          input.sessionID,
+          input.cutoff,
+          input.messageID,
+        );
       },
       "opcv2.message.prefetch": async (input, signal) => {
         await this.#ensure(input.sessionID, signal);
@@ -1201,20 +1263,21 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
     const rows: SessionMetadata[] = [];
     for (const id of new Set(keys)) {
       const raw = await this.#ensure(id, signal), entry = metadata(raw);
-      const previous = this.storage.read(id);
-      if (!previous) {
-        this.storage.transaction(() =>
-          this.storage.write(entry, {
-            summary: { state: "digesting", revision: 0 },
-            turns: { upsert: {}, remove: [] },
-            deleted: null,
-          })
-        );
-      }
+      this.#seed(entry);
       rows.push(entry);
       await this.#yield(signal);
     }
     return rows;
+  }
+  #seed(entry: SessionMetadata): void {
+    if (this.storage.read(entry.id)) return;
+    this.storage.transaction(() =>
+      this.storage.write(entry, {
+        summary: { state: "digesting", revision: 0 },
+        turns: { upsert: {}, remove: [] },
+        deleted: null,
+      })
+    );
   }
   // Transcript work never enumerates the session population. V1 contributes the
   // keyed index/list provider; these compatibility ports leave it unacquired.
@@ -1499,7 +1562,9 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
       this.storage.sql.prepare(
         "DELETE FROM opcv2_transcript_header WHERE session_id=? AND message_id IN (SELECT value FROM json_each(?))",
       ).run(job.sessionID, JSON.stringify(selected));
+      this.#images.remove(job.sessionID, selected);
     }
+    this.#images.replace(job.sessionID, admitted.generation, rows);
     for (const row of rows) {
       if (row.usage && native) turns.add(row.usage.turnID);
       put.run(
@@ -1508,7 +1573,7 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
         row.seq,
         row.type,
         native ? row.usage?.turnID ?? null : null,
-        JSON.stringify(row),
+        JSON.stringify({ ...row, images: undefined }),
         admitted.generation,
       );
     }
@@ -1556,6 +1621,10 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
       this.storage.sql.prepare(
         "DELETE FROM opcv2_transcript_header WHERE session_id=? AND message_id IN (SELECT value FROM json_each(?))",
       ).run(job.sessionID, JSON.stringify(stale.map((r) => r.message_id)));
+      this.#images.remove(
+        job.sessionID,
+        stale.map((r) => String(r.message_id)),
+      );
       complete = stale.length < budget.rows;
       this.storage.sql.prepare(
         "UPDATE opcv2_transcript_scan SET complete=? WHERE session_id=?",
@@ -1849,43 +1918,27 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
   }
   async transcriptMetadata(
     id: string,
-    _turns: readonly string[],
+    turns: readonly string[],
     signal: AbortSignal,
     cutoff?: string,
     boundary?: import("@otk/harness").DigestBoundary,
   ): Promise<TranscriptMetadata> {
-    const raw = await this.#ensure(id, signal);
-    if (boundary) {
-      if (!this.storage.read(id)) await this.hydrate([id], signal);
-      const facts = await this.transcript.facts({
-          sessionID: id,
-          messages: [boundary.messageID],
-          cutoff,
-        }, signal),
-        target = facts.contexts[boundary.messageID]?.order;
-      while (
-        this.pending(id) &&
-        (this.#scan(id)?.after_seq == null || target === undefined ||
-          this.#scan(id)!.after_seq! > target)
-      ) {
-        await this.step({
-          sessionID: id,
-          provider: this.identity,
-          updated: millis(raw.time.updated),
-          revision: 0,
-        }, {
-          rows: this.policy.batch,
-          until: performance.now() + this.policy.slicems,
-        }, signal);
-        await this.#yield(signal);
-      }
-      this.readiness.demanded?.(metadata(raw));
-    }
-    return (await this.transcript.facts({
+    const raw = await this.#ensure(id, signal, false);
+    // Native facts certify the requested page. The rebuildable usage scan's
+    // publication credits and lifetime belong to the digest scheduler, not
+    // to the read that owns the transcript cursor.
+    const { metadata: result } = await this.transcript.facts({
       sessionID: id,
-      messages: [..._turns],
+      messages: boundary ? [...turns, boundary.messageID] : [...turns],
       cutoff,
-    }, signal)).metadata;
+    }, signal);
+    signal.throwIfAborted();
+    if (boundary) {
+      const entry = metadata(raw);
+      this.#seed(entry);
+      this.readiness.demanded?.(entry);
+    }
+    return result;
   }
   async #helperStep(
     job: DigestJob,
@@ -2041,6 +2094,7 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
     };
     this.storage.transaction(() => {
       this.invalidate(id, revision);
+      this.#images.remove(id);
       if (intent) {
         this.storage.sql.prepare(
           "UPDATE opcv2_delete_intents SET confirmed=1 WHERE session_id=? AND connection_generation=?",

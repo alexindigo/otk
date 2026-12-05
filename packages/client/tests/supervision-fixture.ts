@@ -8,8 +8,11 @@ import type {
   Supervision,
 } from "@otk/protocol";
 import {
+  discoveredRoot,
+  discoveredRootID,
   entityKey,
-  projectTabGroups,
+  projectSessionHierarchy,
+  publishedTaskGroups,
   rollupStatus,
   taskEntityID,
 } from "@otk/protocol";
@@ -52,7 +55,7 @@ export function entitySnapshot(
           terminalOrigin: verdict.terminalOrigin,
           evidence: {
             failure: verdict.terminalFailure,
-            awaitingDelivery: verdict.state === "finishedUnseen",
+            helper: verdict.state === "finishedUnseen" ? "finished" : undefined,
             work: activity
               ? activity.fresh && activity.keys.length > 0
               : verdict.state === "working",
@@ -156,17 +159,37 @@ export const inboxProjects: typeof inbox.inboxProjects = (
   }
   return inbox.inboxProjects(entries, { ...value, ...replica }, ...args);
 };
-export const createTabs: typeof tabs = (...args) => {
-  const model = tabs(...args);
+export function fixtureEntries<T extends IndexMetadata>(
+  rows: readonly T[],
+  tasks: readonly import("@otk/protocol").TaskRecord[],
+  context: readonly IndexMetadata[] = rows,
+): T[] {
+  const nodes = projectSessionHierarchy(context, tasks);
+  return rows.map((row) => ({
+    ...row,
+    hierarchy: row.hierarchy?.membership ? row.hierarchy : nodes.get(row.id),
+  }));
+}
+
+export const createTabs: typeof tabs = (promote, factory, sources) => {
+  const publish = (input: TabInput): TabInput => {
+    const all = input.context ?? input.entries;
+    return {
+      ...input,
+      entries: fixtureEntries(input.entries, input.inbox.tasks, all),
+      context: fixtureEntries(all, input.inbox.tasks),
+      inbox: fixtureSnapshot(all, input.inbox, [input]),
+    };
+  };
+  const model = tabs(
+    promote,
+    factory,
+    sources && { ...sources, input: () => publish(sources.input()) },
+  );
   return {
     ...model,
     update(input: TabInput) {
-      model.update({
-        ...input,
-        inbox: fixtureSnapshot(input.context ?? input.entries, input.inbox, [
-          input,
-        ]),
-      });
+      model.update(publish(input));
     },
   };
 };
@@ -177,10 +200,43 @@ export function fixtureSnapshot(
   value: InboxSnapshot,
   projections?: readonly Pick<
     TabInput,
-    "directory" | "directories" | "followParent"
+    "directory" | "directories"
   >[],
 ): InboxSnapshot {
   const projection = projected(entries, value);
+  const hierarchy = projectSessionHierarchy(entries, value.tasks);
+  const discovered = new Map<
+    string,
+    { roster: ReturnType<typeof discoveredRoot>[]; members: EntityState[] }
+  >();
+  for (const entry of entries) {
+    const node = hierarchy.get(entry.id),
+      entity = projection.entities[entityKey("session", entry.id)];
+    const root = discoveredRootID(node);
+    if (!root || !node?.rootDirectory || !entity || entry.deleted) continue;
+    const id = taskEntityID("discovered", node.rootDirectory);
+    const group = discovered.get(id) ?? { roster: [], members: [] };
+    if (root === entry.id) group.roster.push(discoveredRoot(entry));
+    group.members.push(entity);
+    discovered.set(id, group);
+  }
+  for (const [id, { roster, members }] of discovered) {
+    const state = rollupStatus(...members.map((entity) => entity.state));
+    const dependencies = members.reduce(
+      (sum, entity) => sum + (entity.dependencies ?? 0),
+      0,
+    );
+    projection.entities[entityKey("task", id)] =
+      value.entities?.[entityKey("task", id)] ?? {
+        kind: "task",
+        id,
+        state,
+        previous: state,
+        dependencies,
+        discovered: { roots: roster.length, members: members.length, roster },
+        counts: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+      };
+  }
   const directories = new Set([
     ...entries.map((e) => e.directory),
     ...value.tasks.map((t) => t.directory),
@@ -188,15 +244,18 @@ export function fixtureSnapshot(
   ]);
   for (
     const input of projections ??
-      [...directories].flatMap((directory) =>
-        [false, true].map((followParent) => ({
-          directory,
-          directories: value.summaries?.[directory]?.scopes,
-          followParent,
-        }))
-      )
+      [...directories].map((directory) => ({
+        directory,
+        directories: value.summaries?.[directory]?.scopes,
+      }))
   ) {
-    const partition = projectTabGroups(entries, value.tasks, input);
+    const scopes = new Set(input.directories ?? [input.directory]);
+    const nodes = projectSessionHierarchy(entries, value.tasks);
+    const partition = publishedTaskGroups(
+      entries,
+      value.tasks.filter((task) => scopes.has(task.directory)),
+      nodes,
+    );
     for (const group of partition.groups) {
       const id = taskEntityID(group.kind, group.id);
       const members = group.members.map((id) =>
@@ -239,5 +298,10 @@ export const taskBreadcrumbs: typeof crumbs = (
     indexed,
     projected(entries, value),
     followParent,
-    projection,
+    projection ??
+      projectSessionHierarchy(entries, [...tasks ?? [], {
+        ...task,
+        name: "",
+        order: 0,
+      }]),
   );

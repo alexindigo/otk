@@ -73,6 +73,118 @@ and `--keep-going` to run every tier and fail at the end. PRs to `master` run
 the full house: every `test:full` tier on both versions, through
 `.github/workflows/pr-checks.yml`.
 
+The `ride` merge gate runs changed and directly covered specs, not whole area
+cohorts. Declare cross-layer browser dependencies in `browserOwners` in
+`tests/browser/areas.json`: each row connects production owner paths to exact
+consumer specs in one registered area. The per-commit selector adds that area;
+the merge gate adds only the listed specs. Changing those edges checks the
+affected specs, not the whole area. The architecture suite checks live paths and
+requires composer coverage for the catalog readers, connection and roster.
+
+The architecture suite also checks statically named RPCs in test calls, request
+frames, and wire intercepts against server registrations. It catches removed
+names even when a fixture uses an untyped frame. A method still registered for
+other callers is not a registry error: owner-to-spec edges select the browser
+witnesses that verify which intent the UI actually sends.
+
+### Canonical visual check
+
+The pre-commit hook compares the staged UI with the approved PNGs in `HEAD`. It
+uses Dark at 1280x800 (and keeps the original 600x800 coverage), one managed
+Chromium worker, the real web app and a deterministic external harness. The
+`ride` gate repeats the comparison for each selected commit against its first
+parent and compares the exact merge result against its approved PNGs. These
+checks do not replace the native behavior witnesses or three-theme sweep.
+
+Run `scripts/install-hooks.sh --visual-image` to prepare the warm rootless
+Podman image. Re-run it when a pinned toolchain or lock changes. To check only
+the visual step against the current index, run
+`.githooks/pre-commit --visual-only`. The hook also follows the capture's local
+imports in the staged tree. It skips the browser only when neither those imports
+nor the existing visual, UI, client or theme paths changed. Coverage and
+renderer changes are independently reviewed test infrastructure. Commit a
+`coverage/<id>.json` declaration with the issue and expected paint of each new
+frame alongside its scene and first PNG. First captures have no prior pixels to
+diff; all previous PNGs must stay byte-for-byte unchanged. This does not replace
+a product commit's declaration.
+
+For an intentional UI change, add one new
+`tests/browser/visual/intents/<id>.json` before capture. Example:
+
+```json
+{
+  "schema": 2,
+  "issue": "2.214",
+  "reason": "Keep the composer controls available while loading",
+  "changes": [
+    {
+      "scene": "composer-idle",
+      "width": 1280,
+      "region": "composer-toolbar",
+      "expect": "Attach stays at the right of the control row."
+    }
+  ]
+}
+```
+
+Use only listed scene/width/region entries in `scenes.json`. Historical intents
+are not permissions. An unused declaration, a single undeclared pixel, an
+undeclared PNG rewrite or a candidate PNG not matching its capture fails the
+gate. The frame remainder is always checked and cannot be declared.
+
+Each `scene@width` is its own Playwright test with the same 65 s timeout. The
+project runs with one worker at a time and no retries. Workers reuse Chromium,
+but each frame gets a fresh browser context, controller, harness and database.
+The ordinary full-frame comparison therefore catches a missing fixture seed even
+when no worker restarts. See the [scene fixture inventory](visual-fixtures.md)
+for the shared starting facts and the state each scene prepares. `outcomes.json`
+records per-test timings, and `visual.json` accounts for the full frame
+inventory in one receipt. A missing, duplicate or failed frame blocks the run.
+
+In the assigned DigitalOcean guest, sync the draft with unchanged `ride` goldens
+and run
+`OTK_VISUAL_DRAFT_INTENT=tests/browser/visual/intents/<id>.json
+deno task test:visual --export-only`
+in the disk-backed guest tree. This writes proposed frames and diagnostics only
+under `.test-state/runs/`; it does not qualify a merge. Review the whole
+before/after frame first, then each changed region's crops and diff. Fix any
+spill. Copy only the reviewed replacement files to `baselines/dark-<width>/` and
+each corresponding full diff to `diffs/<id>/<scene>@<width>.png`, beside the
+declarations and baselines under `tests/browser/visual/`. Include all three in
+that same product commit. The declared issue and expected paint are included in
+`visual.json` beside the actual diff paths. The exact pixels of the committed
+diff must match the generated diff. The exact check-only merge repeats the pixel
+comparison and exports `visual.json` and changed-frame evidence. Neither mode
+rewrites baselines. Geometry, scenes and renderer changes are separate reviewed
+test-infrastructure work, not part of a product intent.
+
+### Install the state ownership hook
+
+On Ark or a Linux laptop, from a checkout that contains the hook, run
+`scripts/install-hooks.sh` once with Git 2.43+ and rootless Podman (no `sudo`).
+Setup pulls the digest-pinned Deno 2.9.6 image if missing, seeds its isolated
+lockfile-pinned cache, verifies the offline command, then sets `core.hooksPath`
+in this repository only. It refuses to replace a different existing hook path or
+executable default hooks; integrate them deliberately if you use those. Git's
+repository-local setting is shared across linked worktrees. Each worktree uses
+its own `.githooks` and staged tree. Repeat setup on a different machine or when
+the image/lockfile has new dependencies. An older branch without the tracked
+hook still requires G0.
+
+On commit, the hook scans all production browser sources from a private archive
+of the index, not the working copy. It rejects archive omissions and
+substitutions. Podman mounts the archived source read-only and runs offline,
+without the host home directory, credentials or on-demand image pulls. Keep
+`TMPDIR` on disk (otherwise the hook uses the user's cache directory). Only this
+pre-commit workload may run locally; other tests remain in the project guest. G0
+runs the same scanner with or without a local hook.
+
+During rollout, S1-S7 findings are informational. S8 (operation error sinks), S9
+(hand-rolled disclosures), S11 (editable placeholders) and S12 (split collection
+summaries) block in report mode as well as fail mode. Parse, read and setup
+errors also stop the commit. In the test guest, `deno task lint:state` prints
+diagnostics; append `--json` for the same findings grouped by rule and area.
+
 ## First attempts and quarantine
 
 The four smoke IDs are native metadata tags, retained in each outcome row:

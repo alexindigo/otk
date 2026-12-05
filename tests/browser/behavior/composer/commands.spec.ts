@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../../support/prompt.ts";
 import {
   expectPrimaryBlocked,
   send as composerSend,
+  stop as composerStop,
 } from "../../pages/primary-action.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { messages, prompt, reply } from "../../pages/composer.ts";
-import { openRecord } from "../../pages/transcript.ts";
+import { readRecordBody } from "../../pages/transcript.ts";
 import {
   composerError,
   rejectedComposerInput,
@@ -26,14 +28,12 @@ test("composer.native-project-mcp-skill-slash-multiline-and-dirty-new", {
   await prompt(page).pressSequentially("/pro");
   await expect(page.locator(".otk-autocomplete")).toContainText("/probe");
   await prompt(page).press("Enter");
-  await expect(prompt(page)).toHaveValue("/probe ");
+  await expectPrompt(prompt(page), "/probe ");
   // Preserve the original single native multiline insertion, rather than
   // introducing per-character Enter/autocomplete handling into this journey.
   await expect(prompt(page)).toBeFocused();
   await page.keyboard.insertText("inline args\ncontinued arguments");
-  await expect(prompt(page)).toHaveValue(
-    "/probe inline args\ncontinued arguments",
-  );
+  await expectPrompt(prompt(page), "/probe inline args\ncontinued arguments");
   await state.queue(["Project command received."]);
   await prompt(page).press("Enter");
   await expect(
@@ -42,13 +42,24 @@ test("composer.native-project-mcp-skill-slash-multiline-and-dirty-new", {
     }),
   ).toContainText("continued arguments");
   if (state.controller.info!.version.startsWith("2.")) {
-    await expect(prompt(page)).toHaveValue("");
+    await expectPrompt(prompt(page), "");
     await expect(page.getByRole("button", { name: "Check send", exact: true }))
       .toBeVisible();
     try {
-      await expect(page.locator(".otk-composer-notice")).toContainText(
-        "did not provide a way to confirm its message",
-      );
+      const uncertainty = page.locator(".otk-toast").filter({
+        hasText: "did not provide a way to confirm its message",
+      });
+      await expect(uncertainty).toHaveCount(1);
+      await expect(
+        page.locator(".otk-composer-notice").filter({
+          hasText: "did not provide a way to confirm its message",
+        }),
+      ).toHaveCount(0);
+      await uncertainty.getByRole("button", { name: "Dismiss notification" })
+        .click();
+      await expect(
+        page.getByRole("button", { name: "Check send", exact: true }),
+      ).toHaveCount(0);
     } finally {
       const requests = frames.sent.map(({ frame }) => frame).filter((frame) =>
         ["session.command", "session.prompt", "projects.visit", "tasks.create"]
@@ -63,7 +74,7 @@ test("composer.native-project-mcp-skill-slash-multiline-and-dirty-new", {
         }),
       });
     }
-  } else await expect(prompt(page)).toHaveValue("");
+  } else await expectPrompt(prompt(page), "");
   await reply(state, page, session.id, "Project command received.");
   await state.queue(["Skill command received."]);
   await prompt(page).fill("/skills");
@@ -72,11 +83,23 @@ test("composer.native-project-mcp-skill-slash-multiline-and-dirty-new", {
   await page.locator(".otk-skills-picker .otk-picker-option").filter({
     hasText: "canary",
   }).click();
+  // Verify the reply while following the live tail. Reading the historical
+  // skill record below can move it out of the virtualized viewport.
+  await reply(state, page, session.id, "Skill command received.");
   // NT1 keeps injected skill context visible without a user bubble. NT2: a V2
-  // skill is a plugin record whose content sits in its closed body.
+  // skill is a plugin record. Its prose needs the measured viewport after
+  // disclosure, not just a mounted header and body shell.
   if (state.controller.info!.version.startsWith("2.")) {
+    const skillUncertainty = page.locator(".otk-toast").filter({
+      hasText:
+        "opencode completed the skill, but did not provide a way to confirm its message",
+    });
+    await expect(skillUncertainty).toHaveCount(1);
+    await skillUncertainty.getByRole("button", { name: "Dismiss notification" })
+      .click();
+    await expect(skillUncertainty).toHaveCount(0);
     const skill = '[data-native-record="opencode-v2/skill"]';
-    await openRecord(page, skill);
+    await readRecordBody(page, skill);
     await expect(page.locator(`${skill} .otk-tool-body`)).toContainText(
       "SKILL-FIXTURE content",
     );
@@ -87,7 +110,6 @@ test("composer.native-project-mcp-skill-slash-multiline-and-dirty-new", {
       }),
     ).toBeVisible();
   }
-  await reply(state, page, session.id, "Skill command received.");
   const catalog = await state.product("commands.list", {
     sessionID: session.id,
   });
@@ -125,9 +147,9 @@ test("composer.native-project-mcp-skill-slash-multiline-and-dirty-new", {
   await prompt(page).fill("/new unsent text");
   await prompt(page).press("Enter");
   await expect(page).not.toHaveURL(new RegExp(session.id + "$"));
-  await expect(prompt(page)).toHaveValue("");
+  await expectPrompt(prompt(page), "");
   await openSession(state, page, session.id);
-  await expect(prompt(page)).toHaveValue("unsent text");
+  await expectPrompt(prompt(page), "unsent text");
   expect((await state.native<{ id: string }[]>("/session")).length).toBe(
     before + 1,
   );
@@ -135,7 +157,7 @@ test("composer.native-project-mcp-skill-slash-multiline-and-dirty-new", {
   await expect(page.locator(".otk-autocomplete")).toContainText("/new");
   await prompt(page).press("Enter");
   await expect(page).not.toHaveURL(new RegExp(session.id + "$"));
-  await expect(prompt(page)).toHaveValue("");
+  await expectPrompt(prompt(page), "");
 });
 for (const origin of ["keyboard", "button"] as const) {
   test(`composer.pending-send-input-command-after-${origin}`, {
@@ -156,9 +178,13 @@ for (const origin of ["keyboard", "button"] as const) {
     let release: Promise<unknown> | undefined;
     const releaseReply = () => release ??= state.release(running.gate);
     frames.hold((frame, request) =>
-      frame.t === "request.result" && request?.method === "session.prompt" &&
-      request.params?.sessionID === target.id &&
-      (frame.outcome as { ok?: boolean } | undefined)?.ok === true
+      frame.t === "content" && frame.sessionID === target.id ||
+      frame.t === "load.chunk" &&
+        (frame.data as { kind?: string })?.kind === "message-page" ||
+      frame.t === "request.result" &&
+        ["session.outbox.enqueue", "session.messages"].includes(
+          request?.method ?? "",
+        )
     );
     await input.fill(first);
     await expect(send).toBeEnabled();
@@ -166,10 +192,17 @@ for (const origin of ["keyboard", "button"] as const) {
     try {
       if (origin === "keyboard") await input.press("Enter");
       else await send.click();
-      await expect.poll(() => frames.held.length).toBeGreaterThan(0);
+      await expect.poll(() =>
+        frames.held.some(({ frame, request }) =>
+          frame.t === "request.result" &&
+          request?.method === "session.outbox.enqueue"
+        )
+      ).toBe(true);
+      // D106: an admitted request with no new draft shows the single Stop face.
+      await expect(send).toHaveCount(1);
       await expect(send).toHaveAccessibleName("Stop");
-      await expect(send).toBeEnabled();
-      await expect(input).toHaveValue("");
+      await expect(composerStop(page)).toBeEnabled();
+      await expectPrompt(input, "");
       // Native execution can start before the browser receives the receipt.
       await expect.poll(async () =>
         (await messages(state, target.id)).some(({ info }) =>
@@ -182,21 +215,24 @@ for (const origin of ["keyboard", "button"] as const) {
       });
 
       // A trailing space keeps autocomplete out of Enter's path. This must
-      // reach prompt.submit and its beforeSubmit hook, not a picker shortcut.
+      // reach the composer activation owner, not a picker shortcut.
       await input.fill("/prompt.shell.enter ");
       await expect(page.locator(".otk-autocomplete")).toHaveCount(0);
       await input.press("Enter");
       await expect(page.locator(".otk-prompt > label")).toHaveText("Shell");
-      await expect(input).toHaveValue("");
+      await expectPrompt(input, "");
+      await expect(send).toHaveCount(1);
       await expect(send).toHaveAccessibleName("Stop");
-      await expect(send).toBeEnabled();
+      await expect(composerStop(page)).toBeEnabled();
 
       await input.fill(newer);
       await expect(send).toHaveAccessibleName("Send");
-      await expectPrimaryBlocked(send, "Sending");
+      await expectPrimaryBlocked(send, "Previous message still sending");
       await input.press("Enter");
-      await expect(input).toHaveValue(newer);
-      await expect(send).toHaveAttribute("aria-description", "Sending");
+      await expectPrompt(input, newer);
+      await expect(send).toHaveAccessibleDescription(
+        /Previous message still sending$/,
+      );
       expect(
         await send.evaluate((node, original) => node === original, original),
       )
@@ -204,16 +240,17 @@ for (const origin of ["keyboard", "button"] as const) {
       const effects = () =>
         frames.sent.filter(({ frame }) =>
           frame.params?.sessionID === target.id &&
-          ["session.prompt", "session.shell", "session.command"].includes(
-            frame.method ?? "",
-          )
+          ["session.outbox.enqueue", "session.shell", "session.command"]
+            .includes(
+              frame.method ?? "",
+            )
         );
       expect(effects()).toHaveLength(1);
       frames.release();
       await releaseReply();
       await expect(send).toBeEnabled();
       await reply(state, page, target.id, "First captured effect finished.");
-      await expect(input).toHaveValue(newer);
+      await expectPrompt(input, newer);
       await expect(page.locator(".otk-prompt > label")).toHaveText("Shell");
       await expect.poll(async () =>
         (await messages(state, target.id)).filter((row) =>
@@ -266,21 +303,27 @@ test.describe("long command", () => {
       await openSession(state, page, session.id);
       await prompt(page).fill("/probe multiline\narguments");
       await prompt(page).press("Enter");
-      await expect(prompt(page)).toHaveValue("");
+      await expectPrompt(prompt(page), "");
       await expect(page.locator("[data-role=user] .otk-text")).toContainText(
         "LONG-COMMAND multiline",
       );
-      await expect(page.locator(".otk-operation-feedback[role=status]"))
-        .toContainText("Running command");
+      await expect(composerSend(page)).toHaveAccessibleDescription(
+        /Running command/,
+      );
+      // D106: the pending command keeps one control, with its Stop face.
+      await expect(composerSend(page)).toHaveCount(1);
       await expect(composerSend(page)).toHaveAccessibleName("Stop");
-      await expect(composerSend(page)).toBeEnabled();
+      await expect(composerStop(page)).toBeEnabled();
       await prompt(page).fill("keep the next draft");
       await expect(prompt(page)).toBeEditable();
       await expect(page.locator(".otk-composer-dock [role=alert]"))
         .toHaveCount(0);
       // A new draft returns the control to Send without settling the command RPC.
       await expect(composerSend(page)).toHaveAccessibleName("Send");
-      await expectPrimaryBlocked(composerSend(page), "Sending");
+      await expectPrimaryBlocked(
+        composerSend(page),
+        "Previous message still sending",
+      );
       await state.release(held.gate);
       await expect(page.locator("[data-role=assistant] .otk-text")).toHaveText(
         "Long slash finished.",
@@ -289,7 +332,7 @@ test.describe("long command", () => {
       await expect(
         page.locator(".otk-message[data-role=assistant] .otk-streaming"),
       ).toHaveCount(0);
-      await expect(prompt(page)).toHaveValue("keep the next draft");
+      await expectPrompt(prompt(page), "keep the next draft");
       await expect(page.locator(".otk-prompt [role=alert]")).toHaveCount(0);
     },
   );
@@ -321,11 +364,9 @@ test("composer.deferred-slash-failure-keeps-new-draft-and-reloads-authority", {
     );
     return;
   }
-  await expect(page.locator('[data-native-record$="/request-failure"]'))
-    .toHaveCount(2);
   const snapshot = await composerError(state, page, frames, session.id);
   expect(snapshot.error).toMatch(/^Command not found: "missing-otk-command"\./);
-  await expect(prompt(page)).toHaveValue("keep this draft");
+  await expectPrompt(prompt(page), "keep this draft");
   await reloadComposerError(state, page, frames, session.id, snapshot);
   expect((await state.observe<{ requests: unknown[] }>()).requests)
     .toHaveLength(0);

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import { type Element, For, Show } from "solid-js";
 import OverflowRow from "./OverflowRow.tsx";
+import { MoreIcon } from "./ChromeIcons.tsx";
 import Menu from "./surface/Menu.tsx";
 import "./FittedActions.css" with { type: "text" };
 
@@ -14,6 +16,7 @@ export interface FittedAction {
   title?: string;
   run(): void;
 }
+
 /** Action labels fit in full or move to the shared More surface. */
 export default function FittedActions(
   props: { items: readonly FittedAction[]; inline?: boolean },
@@ -24,6 +27,7 @@ export default function FittedActions(
         items={props.items}
         required={[]}
         intrinsic={props.inline}
+        singleLine={props.inline}
         measure={(item) => (
           <span class={item.icon ? "otk-icon-button" : "otk-pill"}>
             <Show when={item.icon} fallback={item.label}>
@@ -35,8 +39,9 @@ export default function FittedActions(
         more={(keys) => (
           <Menu
             label="More actions"
-            trigger="..."
-            triggerClass="otk-overflow-trigger"
+            tooltip="More actions - open the actions that do not fit in this row."
+            trigger={<MoreIcon />}
+            triggerClass="otk-icon-button"
           >
             <For
               each={props.items.filter((item) => keys().includes(item.key))}
@@ -47,7 +52,7 @@ export default function FittedActions(
                 <button
                   type="button"
                   disabled={item().disabled}
-                  title={item().title}
+                  {...tooltip(item().title)}
                   aria-label={item().ariaLabel}
                   class={item().class}
                   onClick={() => item().run()}
@@ -66,7 +71,7 @@ export default function FittedActions(
               .filter(Boolean).join(" ")}
             aria-label={item().ariaLabel ?? item().label}
             disabled={item().disabled}
-            title={item().title}
+            {...tooltip(item().title)}
             onClick={() => item().run()}
           >
             <Show when={item().icon} fallback={item().label}>

@@ -9,12 +9,17 @@ import {
   OtkDb,
   Prefs,
   prefsMigrations,
+  programsMigrations,
+  ProgramStore,
   Projects,
   projectsMigrations,
   ProjectTemplates,
   projectTemplatesMigrations,
+  promptOutboxMigrations,
   Requests,
   requestsMigrations,
+  SavedBranches,
+  savedBranchesMigrations,
   Seen,
   seenMigrations,
   Tasks,
@@ -39,6 +44,7 @@ import {
 } from "../../../core/mod.ts";
 import { InboxFeature } from "../../../core/features/inbox.ts";
 import { NavigationDefault } from "../../../core/features/navigation-default.ts";
+import { InlineImages } from "../../../core/files/inline-images.ts";
 import { test } from "../../support/resources.ts";
 import { registerCatalogs } from "../../../core/features/catalogs.ts";
 import { createCatalogCodecs } from "@otk/protocol";
@@ -46,10 +52,25 @@ import * as Core from "../../../core/mod.ts";
 import { PermissionFeature } from "../../../core/features/approvals.ts";
 import { registerDigests } from "../../../core/features/digests.ts";
 import { registerProjectEdit } from "../../../core/features/project-edit.ts";
+import { registerProviders } from "../../../core/features/providers.ts";
+import { ProgramContainerRuntime } from "../../../core/features/program-container-runtime.ts";
+import { registerSavedBranches } from "../../../core/features/saved-branches.ts";
 import { permissionMigrations, PermissionStore } from "@otk/store";
 import { cfg, fixture } from "./support.ts";
 import { registerTerminals } from "../../../core/features/terminals.ts";
 import { TerminalHost } from "../../../core/terminals/host.ts";
+import { registerTaskImages } from "../../../core/features/task-images.ts";
+
+const programMethods = [
+  "programs.create",
+  "programs.rename",
+  "programs.delete",
+  "programs.move",
+  "programs.assign",
+  "programs.auto",
+  "programs.container",
+  "execution.set",
+] as const;
 
 function navigation(inbox: InboxFeature): NavigationDefault {
   return new NavigationDefault({
@@ -61,14 +82,17 @@ function navigation(inbox: InboxFeature): NavigationDefault {
   });
 }
 
-async function composition() {
+async function composition(withContainerLifecycle = false) {
   const db = new OtkDb(await fixture(), [
     projectsMigrations,
+    programsMigrations,
     tasksMigrations,
     seenMigrations,
     finishesMigrations,
     projectTemplatesMigrations,
     requestsMigrations,
+    promptOutboxMigrations,
+    savedBranchesMigrations,
     prefsMigrations,
     frecencyMigrations,
     permissionMigrations,
@@ -76,6 +100,7 @@ async function composition() {
   let now = 100;
   const stores = {
     projects: new Projects(db, () => ++now),
+    programs: new ProgramStore(db),
     tasks: new Tasks(db),
     seen: new Seen(db, () => ++now),
     finishes: new Finishes(db),
@@ -90,11 +115,29 @@ async function composition() {
     capabilities: {},
   } as unknown as Harness;
   const registry = new RpcRegistry(harness, db);
+  const container = new ProgramContainerRuntime(
+    "opencode-debian",
+    [],
+    withContainerLifecycle ? "opencode-debian" : undefined,
+  );
+  if (withContainerLifecycle) {
+    container.bindLifecycle({
+      startContainer: () => Promise.resolve(),
+      stopContainer: () => Promise.resolve(),
+    });
+  }
   const inbox = new InboxFeature(
     stores,
     new IndexStore(),
     "local",
     () => Promise.resolve([]),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    container,
   );
   inbox.register(registry);
   const prefs = new Prefs(db, prefsOptions),
@@ -128,28 +171,39 @@ test("metadata feature registrations declare local atomic recovery and volatile 
     "tasks.rename",
     "tasks.reorder",
     "tasks.close",
+    "tasks.open",
     "tasks.removeSession",
     "projects.inactive",
+    "projects.move",
     "projects.visit",
     "projects.templates",
+    ...programMethods,
     "prefs.set",
     "layout.patch",
     "layout.location",
     "layout.project",
+    "layout.tree",
   ];
   const prepared = [
     "tasks.create",
+    "tasks.promote",
     "tasks.addSession",
+    "tasks.moveSession",
     "tasks.sessions",
     "sessions.seen",
+    "sessions.opened",
+    "sessions.acknowledge",
     "frecency.bump",
   ];
   const reads = [
+    "execution.get",
     "navigation.default",
     "inbox.get",
     "projects.list",
     "projects.scan",
     "tasks.list",
+    "tasks.destination",
+    "tasks.select",
     "sessions.finishes",
     "prefs.get",
     "frecency.list",
@@ -164,6 +218,7 @@ test("metadata feature registrations declare local atomic recovery and volatile 
     for (
       const method of [
         "tasks.addSession",
+        "tasks.moveSession",
         "tasks.removeSession",
         "tasks.sessions",
       ]
@@ -177,7 +232,13 @@ test("metadata feature registrations declare local atomic recovery and volatile 
       assertEquals(policy?.receipt({}), undefined, method);
     }
     assertEquals(
-      new Set([...local, ...prepared, ...reads, "projects.add"]),
+      new Set([
+        ...local,
+        ...prepared,
+        ...reads,
+        "projects.add",
+        "tasks.createSession",
+      ]),
       new Set(f.registry.methods()),
     );
   } finally {
@@ -248,14 +309,21 @@ for (const history of [false, true]) {
 }
 
 test("the shipped registry inventory matches all feature conformance rows and every method declares recovery", async () => {
-  const f = await composition();
+  const f = await composition(true);
   const harness = {
     ...f.registry.context.harness,
+    core: {
+      ...f.registry.context.harness.core,
+      snapshotMessages: () => {
+        throw new Error("Inventory does not read history");
+      },
+    },
     capabilities: Object.fromEntries([
       "prompt",
       "sessionActions",
       "sessionArchive",
       "shell",
+      "shell.terminate",
       "commands",
       "history",
       "files",
@@ -273,11 +341,14 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       "digests",
       "catalogs",
       "projectEdit",
+      "providers",
     ].map((
       name,
     ) => [name, name === "history" ? { entry: () => undefined } : {}])),
   } as unknown as Harness;
   const rpc = new RpcRegistry(harness, f.db), index = new IndexStore();
+  const outbox = new Core.PromptDeliveryOutbox(rpc, index);
+  Core.registerStorageReconciliation(rpc, outbox.storageEvidence);
   const approvals = new PermissionFeature(
     new PermissionStore(f.db),
     index,
@@ -314,8 +385,10 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       Core.registerRevert,
       registerDigests,
       registerProjectEdit,
+      registerProviders,
     ]
   ) register(rpc, harness);
+  registerSavedBranches(rpc, harness, new SavedBranches(f.db));
   const terminalRoot = await fixture();
   const terminals = await TerminalHost.start({
     statePath: terminalRoot,
@@ -324,12 +397,37 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     signal: new AbortController().signal,
   });
   registerTerminals(rpc, terminals);
+  const localFiles = new Core.LocalFiles({
+    home: terminalRoot,
+    deny: [],
+    roots: { roots: () => [terminalRoot] },
+  });
+  const images = cfg().images;
+  Core.registerLocalFiles(
+    rpc,
+    localFiles,
+    new InlineImages({
+      files: localFiles,
+      limits: images,
+      concurrency: images.concurrency,
+      directory: async (id, signal) =>
+        (await rpc.context.sessionDirectories([id], signal))[id],
+    }),
+  );
+  registerTaskImages(rpc);
   const rows = [
+    "storage.reconcile",
     "tasks.create",
+    "tasks.createSession",
+    "tasks.promote",
+    "tasks.open",
+    "tasks.destination",
+    "tasks.select",
     "tasks.rename",
     "tasks.reorder",
     "tasks.close",
     "tasks.addSession",
+    "tasks.moveSession",
     "tasks.removeSession",
     "tasks.sessions",
     "tasks.list",
@@ -343,7 +441,16 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "session.revertCode",
     "session.restore",
     "session.prompt",
+    "session.outbox.enqueue",
+    "session.outbox.consent",
+    "session.outbox.input",
+    "session.outbox.recall",
+    "session.outbox.retry",
+    "session.outbox.stopped",
+    "session.outbox.status",
+    "session.outbox.check",
     "session.shell",
+    "shell.terminate",
     "session.command",
     "session.abort",
     "session.withdraw",
@@ -354,6 +461,8 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "session.messages",
     "permission.reply",
     "permission.auto",
+    "permission.project.get",
+    "permission.project.set",
     "permission.list",
     "permission.activity",
     "question.reply",
@@ -373,6 +482,20 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "history.prompt",
     "history.messages",
     "history.attachments",
+    "images.list",
+    "savedBranches.list",
+    "savedBranches.summary",
+    "savedBranches.read",
+    "savedBranches.begin",
+    "savedBranches.draftChunk",
+    "savedBranches.capture",
+    "savedBranches.delete",
+    "savedBranches.cancel",
+    "savedBranches.settle",
+    "savedBranches.importStatus",
+    "savedBranches.importBegin",
+    "savedBranches.importChunk",
+    "savedBranches.importFinish",
     "catalogs.watch",
     "catalogs.demand",
     "catalogs.refresh",
@@ -383,22 +506,40 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "layout.patch",
     "layout.location",
     "layout.project",
+    "layout.tree",
     "navigation.default",
     "inbox.get",
     "projects.list",
     "projects.add",
     "project.settings",
     "project.update",
+    "providers.list",
+    "providers.watch",
+    "providers.start",
+    "providers.status",
+    "providers.complete",
+    "providers.cancel",
+    "providers.account",
     "projects.inactive",
+    "projects.move",
     "projects.visit",
     "projects.scan",
     "projects.templates",
+    ...programMethods,
+    "execution.get",
+    "programs.container.start",
+    "programs.container.stop",
     "sessions.seen",
+    "sessions.opened",
+    "sessions.acknowledge",
     "sessions.finishes",
     "digests.scope",
     "terminal.list",
     "terminal.create",
     "terminal.close",
+    "file.stat",
+    "file.preview",
+    "file.images",
   ];
   try {
     assertEquals(rows.length, new Set(rows).size);
@@ -412,7 +553,13 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       assertEquals(typeof policy.recover, "function", method);
       assertEquals(typeof policy.receipt, "function", method);
       assertEquals(typeof policy.scope, "function", method);
-      counts[policy.kind] = (counts[policy.kind] ?? 0) + 1;
+      if (method === "tasks.moveSession") {
+        // Verify the new receipt policy by name, without changing the count
+        // for the existing registry inventory.
+        assertEquals(policy.kind, "prepared-local", method);
+      } else {
+        counts[policy.kind] = (counts[policy.kind] ?? 0) + 1;
+      }
       assertEquals(
         descriptions.get(method)?.kind,
         policy.kind === "local" || policy.kind === "prepared-local" ||
@@ -423,15 +570,16 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       );
     }
     assertEquals(counts, {
-      read: 32, // Retained archive pages and terminal inventory are separate reads.
-      native: 23, // Terminal create/close and Send-to-Stop each add a native policy.
-      local: 11,
-      "prepared-local": 6,
-      lease: 2,
+      read: 51,
+      native: 31,
+      local: 32,
+      "prepared-local": 13,
+      lease: 3,
     });
   } finally {
     await terminals.stop();
     approvals.close();
+    outbox.close();
     f.inbox.close();
     f.db.close();
   }
@@ -654,6 +802,7 @@ test("real metadata actions settle with their writes and replay original results
   async function execute<M extends RpcMethod>(
     method: M,
     params: RpcParams<M>,
+    projection?: (facts: import("@otk/protocol").TaskProjectionReceipt) => void,
   ): Promise<RpcResult<M>> {
     const ref = {
       id: crypto.randomUUID(),
@@ -699,6 +848,10 @@ test("real metadata actions settle with their writes and replay original results
       });
     }
     const original = result.outcome.result;
+    if (projection) {
+      assert(result.outcome.taskProjection);
+      projection(result.outcome.taskProjection);
+    }
     await coordinator.stop();
     coordinator = f.coordinator();
     await coordinator.start();
@@ -711,6 +864,10 @@ test("real metadata actions settle with their writes and replay original results
     const replay = events.at(-1);
     assert(replay?.t === "request.result" && replay.outcome.ok, method);
     assertEquals(replay.outcome.result, original, method);
+    if (projection) {
+      assert(replay.outcome.taskProjection);
+      projection(replay.outcome.taskProjection);
+    }
     active = undefined;
     return original as RpcResult<M>;
   }
@@ -728,11 +885,73 @@ test("real metadata actions settle with their writes and replay original results
     });
     await execute("tasks.sessions", { id: task.id, sessions: ["tstv1-two"] });
     await execute("tasks.reorder", { directory: "/p", ids: [task.id] });
-    await execute("tasks.close", { id: task.id });
+    const destination = await execute("tasks.create", {
+      directory: "/p",
+      name: "Destination",
+    });
+    let movedRevision = -1;
+    const moved = await execute("tasks.moveSession", {
+      id: task.id,
+      sessionID: "tstv1-two",
+      destination: { kind: "task", id: destination.id },
+    }, ({ inbox, index }) => {
+      assert(inbox.generation);
+      assert(inbox.revision > 0);
+      movedRevision = inbox.revision;
+      assertEquals(inbox.tasks, [
+        f.stores.tasks.get(task.id),
+        f.stores.tasks.get(destination.id),
+      ]);
+      assertEquals(inbox.tasks.map(({ sessions }) => sessions), [[], [
+        "tstv1-two",
+      ]]);
+      assert(index.revision > 0);
+      assert(inbox.entityRevision >= 0);
+      assertEquals(
+        inbox.entities.find(({ key }) => key === "task:discovered//p")?.value,
+        null,
+      );
+      assertEquals(
+        index.families.map(({ id, hierarchy }) => [id, hierarchy.membership]),
+        [
+          ["tstv1-two", {
+            kind: "assigned",
+            rootID: "tstv1-two",
+            taskID: destination.id,
+            taskDirectory: "/p",
+          }],
+        ],
+      );
+    });
+    assertEquals(moved?.id, destination.id);
+    const closed = await execute(
+      "tasks.close",
+      { id: destination.id },
+      ({ inbox, index }) => {
+        assert(inbox.revision > movedRevision);
+        assertEquals(inbox.tasks, [f.stores.tasks.get(destination.id)]);
+        assertEquals(inbox.tasks[0]?.closed, true);
+        assertEquals(index.families.map(({ id }) => id), ["tstv1-two"]);
+      },
+    );
+    assertEquals(closed, null);
     await execute("projects.inactive", { directory: "/p", inactive: true });
     await execute("projects.visit", { directory: "/p", active: true });
     await execute("projects.templates", { templates: ["/p/{project}"] });
     await execute("sessions.seen", { sessionID: "tstv1-two", terminal: 0 });
+    await execute("sessions.opened", { sessionID: "tstv1-two", opened: true });
+    assertEquals(
+      await execute("sessions.acknowledge", {
+        scope: "subtree",
+        sessionID: "tstv1-two",
+      }),
+      { sessions: [] },
+    );
+    assert(
+      f.stores.seen.tokens().some(({ session, opened }) =>
+        session === "tstv1-two" && opened
+      ),
+    );
     await execute("prefs.set", { key: "showCost", value: false });
     await execute("layout.patch", { rightCollapsed: false });
     await execute("layout.location", {
@@ -744,7 +963,13 @@ test("real metadata actions settle with their writes and replay original results
     assertEquals(f.frecency.list("/p")[0].score, 1);
     assert(observations.length > 10);
     assertEquals(new Set(observations), new Set(["succeeded"]));
-    assertEquals(f.stores.tasks.list(), []);
+    assertEquals(
+      f.stores.tasks.list().map((row) => [row.id, row.sessions, row.closed]),
+      [
+        [task.id, [], undefined],
+        [destination.id, ["tstv1-two"], true],
+      ],
+    );
   } finally {
     for (const stop of stops) stop();
     await coordinator.stop();

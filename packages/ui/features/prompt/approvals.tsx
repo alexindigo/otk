@@ -1,35 +1,82 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { Show } from "solid-js";
-import type { PromptRegistry } from "../../registries/prompt.ts";
-import { toggle } from "../../components/selection.ts";
+import { For } from "solid-js";
 import { ShieldCheckIcon } from "../../components/ChromeIcons.tsx";
+import SelectionContent from "../../components/SelectionContent.tsx";
+import { selection } from "../../components/selection.ts";
+import Menu from "../../components/surface/Menu.tsx";
+import { tooltip } from "../../components/tooltip.ts";
 import "./approvals.css" with { type: "text" };
 
-export function registerAutoApprovePrompt(prompt: PromptRegistry): void {
-  prompt.register({
-    id: "session-auto-approve",
-    create(ctx) {
-      return {
-        settings: () => (
-          <Show when={ctx.approvals?.state.ready}>
-            <button
-              type="button"
-              {...toggle({
-                class: "otk-auto-approve-toggle otk-icon-button",
-                on: !!ctx.approvals?.owner(ctx.sessionID()),
-              })}
-              aria-label="Auto-approve"
-              title={`Auto-approve ${
-                ctx.approvals?.owner(ctx.sessionID()) ? "on" : "off"
-              }: allow every permission request once for this session and its helpers, including with no browser open`}
-              onClick={() =>
-                void ctx.commands.run("permission.auto").catch(ctx.fail)}
-            >
-              <ShieldCheckIcon />
-            </button>
-          </Show>
-        ),
-      };
-    },
-  });
+const choices = [
+  {
+    value: "project",
+    label: "Use project setting",
+    enabled: null,
+    help: "Let the requesting session's project decide.",
+  },
+  {
+    value: "auto",
+    label: "Auto-accept",
+    enabled: true,
+    help: "Allow each pending request once.",
+  },
+  {
+    value: "ask",
+    label: "Always ask",
+    enabled: false,
+    help: "Leave pending requests for you to answer.",
+  },
+] as const;
+
+export default function PermissionsToggle(props: {
+  on: boolean;
+  selected: boolean | null;
+  requested?: { choice: boolean | null; on: boolean };
+  scope: string;
+  onChoose(choice: boolean | null): void;
+}) {
+  const on = () => props.on;
+  const paint = () =>
+    props.requested && approvalPaint(props.on, props.requested.on);
+  return (
+    <Menu
+      label="Session permissions"
+      triggerLabel="Auto-approve"
+      trigger={<ShieldCheckIcon />}
+      triggerClass="otk-auto-approve-toggle otk-icon-button"
+      triggerOn={on()}
+      triggerUnsettled={paint()}
+      tooltip={`Auto-approve is ${
+        on() ? "on" : "off"
+      }. Choose whether to allow each permission request once for ${props.scope}. Native rules apply first.`}
+    >
+      <For each={choices}>
+        {(choice) => (
+          <button
+            type="button"
+            data-otk-selection="vertical"
+            {...tooltip(`${choice.label} - ${choice.help}`)}
+            {...selection({
+              kind: "pressed",
+              selected:
+                (props.requested ? props.requested.choice : props.selected) ===
+                  choice.enabled,
+            })}
+            aria-busy={props.requested?.choice === choice.enabled
+              ? "true"
+              : undefined}
+            onClick={() => props.onChoose(choice.enabled)}
+          >
+            <SelectionContent>{choice.label}</SelectionContent>
+          </button>
+        )}
+      </For>
+    </Menu>
+  );
+}
+
+export function approvalPaint(settled: boolean, requested: boolean) {
+  const color = (on: boolean) =>
+    on ? "var(--otk-action-text)" : "var(--otk-fg-3)";
+  return { settled: color(settled), requested: color(requested) };
 }

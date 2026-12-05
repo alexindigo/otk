@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { EmptyState } from "./View.tsx";
+import { tooltip } from "./tooltip.ts";
+import PaneState from "./PaneState.tsx";
 import "./Sidebar.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
 import { selection } from "./selection.ts";
 import SelectionContent from "./SelectionContent.tsx";
-import { createSignal, For, onSettled, Show } from "solid-js";
+import { For, Show } from "solid-js";
+import { sidebarTime } from "../state/sidebar-time.ts";
 import {
   age,
   createEntityStateStore,
@@ -41,7 +43,7 @@ export default function Sidebar(
     actions?: import("solid-js").Element;
   },
 ): import("solid-js").Element {
-  const [now, setNow] = createSignal(Date.now());
+  const now = sidebarTime(60_000);
   const absent = createEntityStateStore({ read: () => undefined });
   onCleanup(() => absent.stop());
   const entities = (server: string) => props.entities?.(server) ?? absent;
@@ -67,10 +69,6 @@ export default function Sidebar(
     },
   );
   const settings = ownedAction("sidebar.settings", () => props.onSettings());
-  onSettled(() => {
-    const timer = setInterval(() => setNow(Date.now()), 60_000);
-    return () => clearInterval(timer);
-  });
   return (
     <aside class="otk-sidebar" aria-label="Sessions">
       <header class="otk-brand">
@@ -90,7 +88,6 @@ export default function Sidebar(
               <ConnectionBadge
                 sidecar={sidecar()}
                 label={false}
-                compact
                 onSettings={props.onSettings}
               />
               <Show
@@ -98,6 +95,9 @@ export default function Sidebar(
                   sidecar().status === "setup required"}
               >
                 <button
+                  {...tooltip(
+                    "Directory grouping - switch between grouped and flat session lists.",
+                  )}
                   type="button"
                   onClick={() =>
                     void settings()}
@@ -117,6 +117,9 @@ export default function Sidebar(
                         {shortDirectory(group().directory)}
                       </h3>
                       <button
+                        {...tooltip(
+                          "New session - start a conversation in this directory.",
+                        )}
                         type="button"
                         class="otk-legacy-new-session"
                         aria-label={`New session in ${group().directory}`}
@@ -137,6 +140,9 @@ export default function Sidebar(
                     >
                       {(entry) => (
                         <button
+                          {...tooltip(
+                            `Session ${entry().title} - open this conversation.`,
+                          )}
                           type="button"
                           {...selection({
                             class: "otk-legacy-session-row",
@@ -165,7 +171,6 @@ export default function Sidebar(
                                   entities(entry().sidecarId),
                                   entityKey("session", entry().id),
                                 )}
-                                event={entry().timeUpdated}
                               />
                               {stateLabel(
                                 lamp(
@@ -191,12 +196,14 @@ export default function Sidebar(
           )}
         </For>
         <Show when={!props.entries.some((entry) => !entry.parentID)}>
-          <EmptyState>
-            No sessions yet. Start a session from a project.
-          </EmptyState>
+          <PaneState
+            class="otk-muted otk-empty"
+            message="No sessions yet. Start a session from a project."
+          />
         </Show>
       </ScrollRegion>
       <button
+        {...tooltip("Server settings - open connection and session settings.")}
         type="button"
         class="otk-settings-entry"
         onClick={() => void settings()}

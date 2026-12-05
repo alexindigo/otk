@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import "./SavedBranches.css" with { type: "text" };
 import { clockTitle } from "./Clock.tsx";
 import { createMemo, For, Show } from "solid-js";
@@ -6,25 +7,26 @@ import {
   age,
   branchDraftLabels,
   type BranchHistory,
-  errorFeedback,
+  type Feedback,
   isReplaced,
   savedBranchProjection,
   savedPromptDraft,
 } from "@otk/client";
 import type { Preferences } from "@otk/protocol";
-import { ComposerNoticeRow } from "./ComposerNotice.tsx";
+import { NoticeRow } from "./NoticeFrame.tsx";
+import { renderNoticeRecord } from "./notice-record-layout.tsx";
 import { RevertIcon } from "./ChromeIcons.tsx";
-import OperationFeedback from "./OperationFeedback.tsx";
 import Message from "./Message.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
 import VirtualList from "./VirtualList.tsx";
 import { selection } from "./selection.ts";
 import SelectionContent from "./SelectionContent.tsx";
-import FittedActions from "./FittedActions.tsx";
+import FittedActions, { type FittedAction } from "./FittedActions.tsx";
 import TimeText from "./TimeText.tsx";
+import { unsettled } from "./Unsettled.tsx";
 import { TranscriptSnapshot } from "../features/transcript-context.tsx";
 export function RevertSendChoice(
-  props: { owner: BranchHistory },
+  props: { owner: BranchHistory; feedback?: Feedback },
 ): import("solid-js").Element {
   const choice = () => props.owner.state.permanence;
   const perform = (action: () => Promise<void>) => {
@@ -34,8 +36,10 @@ export function RevertSendChoice(
     <Show when={choice()}>
       {(pending) => (
         <div class="otk-permanence-choice">
-          <OperationFeedback feedback={errorFeedback(pending().error)!} />
-          <ComposerNoticeRow>
+          <NoticeRow>
+            Sending makes the revert permanent
+          </NoticeRow>
+          <NoticeRow>
             <FittedActions
               items={[
                 {
@@ -43,23 +47,29 @@ export function RevertSendChoice(
                   label: pending().saving ? "Saving copy..." : "Save copy",
                   disabled: pending().saving ||
                     !!props.owner.preservationWarning(),
-                  title: props.owner.preservationWarning(),
+                  title: [
+                    "Earlier branch - save a copy before sending.",
+                    props.owner.preservationWarning(),
+                  ].filter(Boolean).join(" "),
                   run: () => perform(() => props.owner.saveCopy()),
                 },
                 {
                   key: "send",
                   label: "Send anyway",
+                  title:
+                    "Earlier branch - continue without saving a separate copy.",
                   disabled: pending().saving,
                   run: () => perform(() => props.owner.sendAnyway()),
                 },
                 {
                   key: "cancel",
                   label: "Cancel",
+                  title: "Pending message - cancel sending and keep the draft.",
                   run: () => props.owner.cancelSend(),
                 },
               ]}
             />
-          </ComposerNoticeRow>
+          </NoticeRow>
         </div>
       )}
     </Show>
@@ -69,7 +79,7 @@ export function RevertSendChoice(
 export function SavedBranchNotice(
   props: {
     owner: BranchHistory;
-    failureVisible?: boolean;
+    feedback?: Feedback;
     recoveryVisible?: boolean;
     statusVisible?: boolean;
   },
@@ -84,21 +94,22 @@ export function SavedBranchNotice(
   };
   return (
     <>
-      <Show when={props.failureVisible !== false && state().error}>
-        <OperationFeedback feedback={errorFeedback(state().error)!} />
-      </Show>
       <Show
         when={props.recoveryVisible !== false && state().recovery &&
           !state().permanence}
       >
-        <ComposerNoticeRow>
+        <NoticeRow>
           <BranchCopyRecovery owner={props.owner} />
-        </ComposerNoticeRow>
+        </NoticeRow>
       </Show>
       <Show when={props.statusVisible !== false && state().pending}>
-        <ComposerNoticeRow icon={RevertIcon} role="status">
+        <NoticeRow
+          icon={RevertIcon}
+          recordLayout={renderNoticeRecord}
+          role="status"
+        >
           Saving the earlier conversation...
-        </ComposerNoticeRow>
+        </NoticeRow>
       </Show>
       <Show when={state().choice}>
         {(choice) => (
@@ -109,6 +120,9 @@ export function SavedBranchNotice(
             </p>
             <div class="otk-control-row">
               <button
+                {...tooltip(
+                  "Saved branch review - apply the change described above.",
+                )}
                 type="button"
                 class="otk-pill"
                 onClick={() => perform(() => props.owner.choose(true))}
@@ -116,6 +130,9 @@ export function SavedBranchNotice(
                 Use {choice().label.toLowerCase()}
               </button>
               <button
+                {...tooltip(
+                  "Saved branch review - close without making the change.",
+                )}
                 type="button"
                 class="otk-pill"
                 onClick={() => props.owner.choose(false)}
@@ -130,30 +147,30 @@ export function SavedBranchNotice(
   );
 }
 export function BranchCopyRecovery(props: { owner: BranchHistory }) {
-  return (
-    <FittedActions
-      items={[
-        {
-          key: "retry",
-          label: props.owner.state.pending ? "Saving copy..." : "Retry",
-          disabled: props.owner.state.pending,
-          run: () => {
-            void props.owner.retryCopy().catch((cause) =>
-              props.owner.fail(cause)
-            );
-          },
-        },
-        {
-          key: "keep",
-          label: "Keep without a saved copy",
-          disabled: props.owner.state.pending,
-          title:
-            "Keep the live conversation and current draft without saving the earlier conversation",
-          run: () => props.owner.keepWithoutCopy(),
-        },
-      ]}
-    />
-  );
+  return <FittedActions items={branchCopyRecoveryActions(props.owner)} />;
+}
+
+export function branchCopyRecoveryActions(
+  owner: BranchHistory,
+): FittedAction[] {
+  return [
+    {
+      key: "retry",
+      label: owner.state.pending ? "Saving copy..." : "Retry",
+      title: "Earlier branch - retry saving a separate copy.",
+      disabled: owner.state.pending,
+      run: () => {
+        void owner.retryCopy().catch((cause) => owner.fail(cause));
+      },
+    },
+    {
+      key: "keep",
+      label: "Keep without a saved copy",
+      disabled: owner.state.pending,
+      title: "Earlier branch - continue without saving a separate copy.",
+      run: () => owner.keepWithoutCopy(),
+    },
+  ];
 }
 export default function SavedBranches(
   props: {
@@ -164,6 +181,17 @@ export default function SavedBranches(
 ) {
   const branch = () =>
     props.owner.state.branches.find((b) => b.id === props.owner.state.opened);
+  const deleting = () =>
+    props.owner.state.deleting?.includes(branch()?.id ?? "") ?? false;
+  const deletePaint = () =>
+    unsettled(
+      deleting()
+        ? {
+          settled: "var(--otk-muted, currentColor)",
+          requested: "currentColor",
+        }
+        : undefined,
+    );
   const committed = createMemo(() => {
     const saved = branch();
     return saved && isReplaced(saved)
@@ -196,6 +224,9 @@ export default function SavedBranches(
                   Saved earlier branch
                 </h2>
                 <button
+                  {...tooltip(
+                    "Live conversation - return from this saved branch.",
+                  )}
                   type="button"
                   class="otk-pill"
                   onClick={() => props.owner.open()}
@@ -203,8 +234,14 @@ export default function SavedBranches(
                   Back to live conversation
                 </button>
                 <button
+                  {...tooltip(
+                    "Saved branch - start the review to delete this copy.",
+                  )}
                   type="button"
-                  class="otk-pill"
+                  class={["otk-pill", deletePaint()?.class]}
+                  aria-busy={deletePaint()?.["aria-busy"]}
+                  style={deletePaint()?.style}
+                  disabled={deleting()}
                   onClick={() => perform(() => props.owner.delete(saved().id))}
                 >
                   Delete saved branch
@@ -238,7 +275,7 @@ export default function SavedBranches(
                   restored.
                 </p>
                 <p>
-                  Saved in this browser {clockTitle(saved().created)}{" "}
+                  Saved on this server {clockTitle(saved().created)}{" "}
                   ({saved().bytes.toLocaleString()}{" "}
                   bytes). Kept until you delete it.
                 </p>
@@ -251,6 +288,9 @@ export default function SavedBranches(
                     <For each={props.owner.state.branches} keyed={(b) => b.id}>
                       {(b) => (
                         <button
+                          {...tooltip(
+                            "Saved branch - open its retained conversation.",
+                          )}
                           type="button"
                           data-otk-selection="horizontal"
                           {...selection({
@@ -284,6 +324,9 @@ export default function SavedBranches(
                           : "Empty draft")}
                       </span>
                       <button
+                        {...tooltip(
+                          "Saved draft - load this text back into the composer.",
+                        )}
                         type="button"
                         class="otk-pill"
                         onClick={() =>
@@ -329,12 +372,16 @@ export default function SavedBranches(
                             onOpenChild={props.onOpenChild}
                             queued={false}
                             readOnly
+                            inlineWork
                             presentation={projection().presentations[id]}
                           />
                           <Show when={prompt()}>
                             {(p) => (
                               <div class="otk-saved-reuse">
                                 <button
+                                  {...tooltip(
+                                    "Saved message - restore this text to the composer.",
+                                  )}
                                   type="button"
                                   class="otk-pill"
                                   onClick={() =>

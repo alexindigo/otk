@@ -14,20 +14,16 @@ function observedOpen(
   target: Selection,
   label: string,
   active?: () => boolean,
+  observation?: { unshown: string; recovery: string },
 ): ActionControl {
   return commands.control(command, args, {
     target: { ...target, label },
     active,
-    shown: () => {
-      const context = commands.context();
-      return context.viewing !== false &&
-        context.sidecar === target.sidecarId &&
-        context.session === target.sessionID;
-    },
     unshown:
       "The requested view did not open. Your current view and input were kept.",
     recovery:
       "Open Sessions and choose the session after resolving any unsaved input",
+    ...observation,
   });
 }
 
@@ -37,13 +33,22 @@ export function sessionOpenControl(
   id: string,
   label: string,
   onOpenChild?: (id: string) => void,
+  observation?: Parameters<typeof observedOpen>[6],
 ): ActionControl {
   const command = "session.child";
   const target = {
     sidecarId: commands.context().sidecar ?? "",
     sessionID: id,
   };
-  const action = observedOpen(commands, command, id, target, label);
+  const action = observedOpen(
+    commands,
+    command,
+    id,
+    target,
+    label,
+    undefined,
+    observation,
+  );
   if (!onOpenChild) return action;
   return {
     availability: () =>
@@ -76,8 +81,9 @@ export function sessionSelectionControl(
   commands: CommandHub,
   target: Selection,
   label: string,
+  active?: () => boolean,
 ): ActionControl {
-  return observedOpen(commands, "session.open", target, target, label);
+  return observedOpen(commands, "session.open", target, target, label, active);
 }
 
 /** Explicit cross-server Open offers, distinct from ordinary row re-selection. */
@@ -89,7 +95,7 @@ export function sessionTargetOpenControl(
 ): ActionControl {
   return observedOpen(
     commands,
-    "session.preview",
+    "session.open-target",
     target,
     target,
     label,

@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createSignal, onSettled } from "solid-js";
-import { createSessionRename, createTabs } from "@otk/client";
+import {
+  type CreateSessionIntent,
+  createSessionRename,
+  createTabs,
+  type MergedEntry,
+  sessionCreationOffer,
+} from "@otk/client";
 import {
   type ContentSession,
   entityKey,
   type InboxSnapshot,
+  projectSessionHierarchy,
+  taskEntityID,
 } from "@otk/protocol";
 import ProjectTabs from "../../components/ProjectTabs.tsx";
 import CommandMenu from "../../components/CommandMenu.tsx";
@@ -13,7 +21,6 @@ import { useCommandPorts } from "../../keyboard/context.tsx";
 import { solidState } from "../../state/binding.ts";
 
 export default function Scene() {
-  const directory = "/project";
   const tabs = createTabs(
     () => Promise.reject(new Error("No promotion expected")),
     solidState,
@@ -22,37 +29,44 @@ export default function Scene() {
     rename: () => Promise.resolve(),
     factory: solidState,
   });
-  const [members, setMembers] = createSignal<string[]>([]),
-    [session, setSession] = createSignal<ContentSession>();
-  const inbox = (ids = members()): InboxSnapshot => ({
-    projects: [],
-    tasks: [{
-      id: "task",
-      directory,
-      name: "Task",
-      sessions: ids,
-      order: 0,
-    }],
-    seen: {},
-    finishes: {},
-    pathTemplates: [],
-    entities: Object.fromEntries(
-      ids.map((
-        id,
-      ) => [entityKey("session", id), {
-        kind: "session",
-        id,
-        state: "working",
-        previous: "none",
-        counts: { working: 1, blocked: 0, finished: 0, unseen: 0 },
-      }]),
-    ),
-  });
-  const entry = (id: string, index: number, ids: string[]) => ({
+  const [directory, setDirectory] = createSignal("/project"),
+    [entries, setEntries] = createSignal<MergedEntry[]>([]),
+    [session, setSession] = createSignal<ContentSession>(),
+    [inbox, setInbox] = createSignal<InboxSnapshot>(localTask([]));
+  function localTask(
+    ids: string[],
+    opened: readonly string[] = [],
+  ): InboxSnapshot {
+    return {
+      projects: [],
+      tasks: [{
+        id: "task",
+        directory: "/project",
+        name: "Task",
+        sessions: ids,
+        order: 0,
+      }],
+      seen: {},
+      finishes: {},
+      pathTemplates: [],
+      entities: Object.fromEntries(opened.map((id) => [
+        entityKey("session", id),
+        {
+          kind: "session",
+          id,
+          state: "none",
+          previous: "none",
+          counts: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+          opened: true,
+        },
+      ])),
+    };
+  }
+  const entry = (id: string, index: number, ids: string[]): MergedEntry => ({
     id,
     parentID: index ? ids[index - 1] : undefined,
     sidecarId: "local",
-    directory,
+    directory: "/project",
     projectID: "p",
     title: id,
     timeCreated: 1,
@@ -67,33 +81,34 @@ export default function Scene() {
       childQuestions: 0,
     },
   });
-  const entries = () => members().map(entry);
-  let createdSessions = 0;
+  const createdSessions: CreateSessionIntent[] = [];
   styleTest.createdSessions = () => createdSessions;
-  styleTest.lists = (ids, selected = ids[0], editing) => {
-    setMembers(ids);
+  styleTest.lists = (ids, selected = ids[0], editing, publication, opened) => {
+    const snapshot = publication?.inbox ?? localTask(ids, opened);
+    const task = snapshot.tasks[0];
+    const rows = publication
+      ? publication.entries.map((row) => ({ ...row, sidecarId: "local" }))
+      : ids.map(entry);
+    if (!publication) {
+      const hierarchy = projectSessionHierarchy(rows, snapshot.tasks);
+      for (const row of rows) row.hierarchy = hierarchy.get(row.id);
+    }
+    setDirectory(task.directory);
+    setEntries(rows);
+    setInbox(snapshot);
     tabs.update({
-      directory,
-      entries: ids.map(entry),
-      inbox: {
-        ...inbox(ids),
-        tasks: [{
-          id: "task",
-          directory,
-          name: "Task",
-          sessions: ids,
-          order: 0,
-        }],
-      },
+      directory: task.directory,
+      entries: rows,
+      inbox: snapshot,
     });
-    tabs.select({ kind: "task", id: "task" }, selected);
+    if (selected) tabs.observeSelection(selected);
     setSession(
       selected
         ? {
           id: selected,
-          directory,
+          directory: task.directory,
           projectID: "p",
-          title: selected,
+          title: rows.find((row) => row.id === selected)?.title ?? selected,
           time: { created: 1, updated: 1 },
           archived: false,
         }
@@ -101,7 +116,11 @@ export default function Scene() {
     );
     if (editing) {
       rename.start(
-        { sidecarId: "local", sessionID: editing, title: editing },
+        {
+          sidecarId: "local",
+          sessionID: editing,
+          title: rows.find((row) => row.id === editing)?.title ?? editing,
+        },
         "chip",
       );
     } else rename.cancel();
@@ -141,10 +160,17 @@ export default function Scene() {
     }));
     return () => releases.forEach((release) => release());
   });
+  let home!: HTMLDivElement;
+  // The fixture receives the server-owned task and helper evidence together.
+  // The composer inventory uses that task, not the separately tested crumbs.
+  const helperTask = () => {
+    const task = inbox().tasks[0];
+    return task && entityKey("task", taskEntityID("task", task.id));
+  };
   return (
     <>
       <ProjectTabs
-        project={{ sidecarId: "local", directory }}
+        project={{ sidecarId: "local", directory: directory() }}
         model={tabs}
         entries={entries()}
         inbox={inbox()}
@@ -153,8 +179,21 @@ export default function Scene() {
         rename={rename}
         onOpen={() => true}
         onEmpty={() => true}
-        onCreateSession={() => {
-          createdSessions++;
+        onSelectTask={(id) =>
+          Promise.resolve(tabs.select({ kind: "task", id }))}
+        createOffer={() => {
+          // Supply this scene's assigned task to the same T1 offer projection
+          // as the shell; D94's control remains a consumer of that offer.
+          const task = inbox().tasks[0];
+          return sessionCreationOffer({
+            kind: "task",
+            sidecarId: "local",
+            directory: task.directory,
+            taskID: task.id,
+          });
+        }}
+        onCreateSession={(intent) => {
+          createdSessions.push(intent);
           return Promise.resolve();
         }}
         actions={{
@@ -163,27 +202,31 @@ export default function Scene() {
           close: () => Promise.resolve(),
           reorder: () => Promise.resolve(),
           add: () => Promise.resolve(),
-          remove: () => Promise.resolve(),
         }}
       />
-      <Subagents
-        entities={tabs.entities()}
-        helpers={(() => {
-          void tabs.state.revision;
-          const store = tabs.entities(), key = tabs.trail().task;
-          return key && !store.isStale ? store.get(key)?.helpers : undefined;
-        })()}
-        current={session()?.id ?? ""}
-        title={(id) => id}
-        agent={() => undefined}
-        openAction={(id) =>
-          commands.control("list.open-helper", undefined, {
-            target: { label: id },
-            shown: () => true,
-            unshown: "The subagent did not open.",
-            recovery: "Choose the subagent again",
-          })}
-      />
+      <div tabindex={-1} ref={(region) => home = region}>
+        <Subagents
+          focusHome={() => home.focus()}
+          entities={tabs.entities()}
+          // 2.152 distinguishes unknown task evidence from an empty roster.
+          task={helperTask()}
+          helpers={(() => {
+            void tabs.state.revision;
+            const store = tabs.entities(), key = helperTask();
+            return key && !store.isStale ? store.get(key)?.helpers : undefined;
+          })()}
+          current={session()?.id ?? ""}
+          title={(id) => entries().find((row) => row.id === id)?.title ?? id}
+          agent={() => undefined}
+          openAction={(id) =>
+            commands.control("list.open-helper", undefined, {
+              target: { label: id },
+              shown: () => true,
+              unshown: "The subagent did not open.",
+              recovery: "Choose the subagent again",
+            })}
+        />
+      </div>
       <CommandMenu
         label="Reactive list menu"
         trigger="Actions"

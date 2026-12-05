@@ -7,35 +7,60 @@ import {
   Show,
 } from "solid-js";
 import { dynamic } from "@solidjs/web";
-import type { ActionControl, ActionOutcome, Feedback } from "@otk/client";
-import FeedbackStatus from "./FeedbackStatus.tsx";
+import type { ActionControl, ActionOutcome } from "@otk/client";
+import { useOperationReporter } from "../keyboard/context.tsx";
 import ChromeMeta from "./ChromeMeta.tsx";
 import { nativeAttributes } from "./native-attributes.ts";
 import type { location, selection } from "./selection.ts";
+import { commandHints, useCommandPorts } from "../keyboard/context.tsx";
+import { tooltip } from "./tooltip.ts";
 
 /** Availability and execution are one input; callers cannot replace the handler. */
 export default function ActionButton(props: {
   action: ActionControl;
+  /** A composite hit target may choose among the same owner's actions. */
+  hitAction?(event: MouseEvent | KeyboardEvent): ActionControl;
   class?: string;
   label?: string;
   title?: string;
-  expanded?: boolean;
+  autofocus?: boolean;
+  tabindex?: number;
+  descriptionID?: string;
+  tooltip?: string;
+  statusDescription?: string;
+  /** Keep an unavailable action in the tab order so its reason can be read. */
+  focusableUnavailable?: boolean;
+  id?: string;
+  inline?: { popup?: "dialog" | "menu"; description?: string };
   href?: string;
   ref?(element: HTMLElement): void;
   selection?: ReturnType<typeof selection>;
   location?: ReturnType<typeof location>;
+  "data-action"?: string;
   attributes?: {
     [attribute: `data-${string}`]: string | number | undefined;
   };
   pendingLabel?: string;
   busy?: boolean;
+  /** Keep unavailable controls focusable and show owner-managed status in help. */
+  status?: "owner-tooltip";
+  unoffered?: Element;
   children: Element;
   onShown?(): void;
   /** Compact surfaces can place feedback in their existing feedback region. */
   onFeedback?(outcome: Exclude<ActionOutcome, { kind: "shown" }>): void;
 }): Element {
+  const hints = commandHints(useCommandPorts());
+  const help = () =>
+    [
+      props.action.command
+        ? hints.tooltip(props.action.command)
+        : props.tooltip ?? props.inline?.description ?? props.title,
+      props.statusDescription,
+    ]
+      .filter(Boolean).join(" ") || undefined;
   const [pending, setPending] = createSignal(false);
-  const [feedback, setFeedback] = createSignal<Feedback>();
+  const report = useOperationReporter();
   const [revision, setRevision] = createSignal(0);
   createEffect(() => props.action, (action) => {
     const update = () => setRevision((value) => value + 1);
@@ -51,73 +76,112 @@ export default function ActionButton(props: {
     const value = availability();
     return value.available ? undefined : value;
   };
+  const ownerStatus = () => props.status === "owner-tooltip";
   const busy = () => pending() || !!props.busy;
-  const disabled = () => busy() || !availability().available;
+  // Reject repeated activation without blurring the invoking control while
+  // the action opens a panel or dialog that needs to remember focus.
+  const unavailableOrBusy = () =>
+    (!ownerStatus() && !!props.busy) || !availability().available;
+  const disabled = () => pending() || unavailableOrBusy();
+  const disablesNatively = () =>
+    !ownerStatus() && !props.focusableUnavailable && !props.inline &&
+    props.href === undefined;
   const described = () =>
-    !props.onFeedback && (!!unavailable() || busy() || !!feedback());
-  const activate = (event: MouseEvent) => {
+    !ownerStatus() && !props.onFeedback && (!!unavailable() || busy());
+  const activate = (event: MouseEvent | KeyboardEvent) => {
+    if (disabled()) {
+      event.preventDefault();
+      return;
+    }
     if (props.href !== undefined) {
-      if (disabled()) {
-        event.preventDefault();
-        return;
-      }
       if (
-        event.button !== 0 || event.ctrlKey || event.metaKey ||
+        !(event instanceof MouseEvent) || event.button !== 0 || event.ctrlKey ||
+        event.metaKey ||
         event.shiftKey ||
         event.altKey
       ) return;
       event.preventDefault();
     }
+    if (props.inline && event.currentTarget instanceof HTMLElement) {
+      event.currentTarget.focus({ preventScroll: true });
+    }
     event.stopPropagation();
-    setPending(true);
-    setFeedback(undefined);
-    void props.action.run().then((result) => {
+    const trackPending = !ownerStatus();
+    if (trackPending) setPending(true);
+    const action = props.hitAction?.(event);
+    const result = action ? action.run() : props.action.run();
+    void result.then((result) => {
       if (result.kind === "shown") props.onShown?.();
       else if (props.onFeedback) props.onFeedback(result);
-      else setFeedback(result.feedback);
-    }).finally(() => setPending(false));
+      else report(result.feedback);
+    }, report).finally(() => {
+      if (trackPending) setPending(false);
+    });
   };
   const native = nativeAttributes(() => ({
     ...props.attributes,
+    "data-action": props["data-action"] ?? props.attributes?.["data-action"],
     ...props.selection,
     ...props.location,
     class: props.location?.class ?? props.selection?.class ?? props.class,
+    autofocus: props.autofocus || undefined,
     onClick: activate,
+    onKeyDown: props.inline
+      ? (event: KeyboardEvent) => {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        if (!event.repeat) activate(event);
+      }
+      : undefined,
   }));
-  const Control = dynamic(() => props.href === undefined ? "button" : "a");
+  // Text-flow actions need a non-atomic inline box; activation stays here.
+  const Control = dynamic(() =>
+    props.inline ? "span" : props.href === undefined ? "button" : "a"
+  );
   return (
-    <Show when={!unavailable()?.hidden || busy() || !!feedback()}>
+    <Show
+      when={!unavailable()?.hidden || busy()}
+      fallback={props.unoffered}
+    >
       <Control
-        type={props.href === undefined ? "button" : undefined}
+        id={props.id}
+        type={!props.inline && props.href === undefined ? "button" : undefined}
         href={props.href}
-        ref={[(element: HTMLElement) => props.ref?.(element), native.ref]}
+        role={props.inline ? "button" : undefined}
+        tabindex={props.tabindex ?? (props.inline ? 0 : undefined)}
+        data-inline-action={props.inline ? "true" : undefined}
+        aria-haspopup={props.inline?.popup}
+        {...tooltip(
+          ownerStatus()
+            ? [help(), unavailable()?.reason].filter(Boolean).join(" ")
+            : help(),
+        )}
+        ref={(element: HTMLElement) => {
+          native.ref(element);
+          props.ref?.(element);
+        }}
         {...native.attributes}
         aria-label={props.label}
-        aria-expanded={props.expanded === undefined
-          ? undefined
-          : props.expanded
-          ? "true"
-          : "false"}
-        title={unavailable()?.reason ?? props.title}
-        disabled={props.href === undefined ? disabled() : undefined}
-        aria-disabled={props.href !== undefined && disabled()
-          ? "true"
+        disabled={disablesNatively() ? unavailableOrBusy() : undefined}
+        aria-disabled={!disablesNatively() || pending()
+          ? disabled() ? "true" : ownerStatus() ? "false" : undefined
           : undefined}
         aria-busy={busy() ? "true" : "false"}
-        aria-describedby={described() ? description : undefined}
+        aria-describedby={[
+          props.descriptionID,
+          described() ? description : undefined,
+        ].filter(Boolean).join(" ") || undefined}
       >
         {props.children}
       </Control>
       <Show when={described()}>
         <span id={description}>
+          <span hidden>{help()}</span>
           <Show when={!availability().available}>
             <ChromeMeta>{unavailable()?.reason}</ChromeMeta>
           </Show>
           <Show when={busy()}>
             <span role="status">{props.pendingLabel ?? "Working..."}</span>
-          </Show>
-          <Show when={feedback()}>
-            {(value) => <FeedbackStatus feedback={value()} />}
           </Show>
         </span>
       </Show>

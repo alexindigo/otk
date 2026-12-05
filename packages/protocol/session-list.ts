@@ -67,6 +67,8 @@ export interface LoadChunk {
   } | {
     kind: "message-page";
     page: import("./transcript.ts").MessagePage | null;
+    /** A held paint seed, not authoritative native page coverage. */
+    held?: import("./transcript.ts").HeldMessageWindow;
   };
 }
 /** Current-project row discovery has no status, marks, digests or history. */
@@ -75,13 +77,20 @@ export type SessionStructure = Pick<
   "id" | "directory" | "parentID" | "title" | "hierarchy" | "timeCreated"
 >;
 export type SessionListRow =
-  | { key: string; kind: "heading"; group: string; title: string }
+  | {
+    key: string;
+    kind: "heading";
+    group: string;
+    title: string;
+    count?: number;
+  }
   | {
     key: string;
     kind: "session";
     group: string;
     title: string;
     id: string;
+    unsettled?: true;
     depth: number;
     parentID?: string;
     position: number;

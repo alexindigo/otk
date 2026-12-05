@@ -1,9 +1,28 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-export { createReload, type Reload, type ReloadOwner } from "./reload.ts";
+export type { TranscriptInsertion } from "./transcript-projection.ts";
+export {
+  createReload,
+  keyedReload,
+  type Reload,
+  type ReloadOwner,
+  ReloadRefused,
+} from "./reload.ts";
+export {
+  createPromptReloadReconciliation,
+  createReloadSends,
+} from "./reload-sends.ts";
+export { connectStorageReconciliation } from "./storage-reconciliation.ts";
 export * from "./project-editor.ts";
 export * from "./record-folds.ts";
-export * from "./project-disclosure.ts";
+export * from "./disclosure.ts";
 export * from "./project-placement.ts";
+export { ActivityPresence } from "./activity-presence.ts";
+export {
+  createWorkClock,
+  type WorkChoice,
+  WorkPanel,
+  type WorkShown,
+} from "./work-panel.ts";
 export {
   type EntityFact,
   type EntityFacts,
@@ -12,30 +31,51 @@ export {
   type EntityIdentity,
 } from "./entity-facts.ts";
 export {
-  type ComposerLinkState,
-  composerLinkState,
   createLiveWork,
   helperClock,
   helperCountParts,
   helperCountsLabel,
+  helperRoster,
   type LiveWorkOwner,
   type RunningWork,
-  runningWorkLabel,
 } from "./live-work.ts";
 export {
   releaseTerminalBoxes,
   TerminalBox,
   terminalBoxFor,
   type TerminalBoxMode,
+  terminalRunFailureOwned,
+  TERMINALS_UNAVAILABLE,
 } from "./terminal-boxes.ts";
+export {
+  eraseCount,
+  normalizeRunText,
+  runLabel,
+  runnableText,
+  TERMINAL_RUN_LABEL,
+  TERMINAL_SEND_LABEL,
+  terminalMenuIntent,
+  terminalPasteText,
+  type TerminalRun,
+  type TerminalRunMode,
+  type TerminalRunPhase,
+  TerminalRuns,
+  type TerminalRunTarget,
+} from "./terminal-runs.ts";
+export * from "./code-blocks.ts";
 export {
   createNativeSources,
   type NativeSourceOwner,
   type NativeSources,
   type NativeSourceState,
 } from "./native-sources.ts";
-export { fitOverflow, overflowPreference } from "./overflow.ts";
+export {
+  compactOverflowTitle,
+  fitOverflow,
+  overflowPreference,
+} from "./overflow.ts";
 export * from "./directory-catalogs.ts";
+export { type CatalogOwner, catalogReadFeedback } from "./catalog-resource.ts";
 export * from "./harness-commands.ts";
 export * from "./attachment-batches.ts";
 export * from "./frecency-catalogs.ts";
@@ -45,6 +85,7 @@ export * from "./format.ts";
 export * from "./progress.ts";
 export * from "./paths.ts";
 export * from "./project-navigation.ts";
+export * from "./project-names.ts";
 export * from "./project-picker.ts";
 /** Framework-free OTK transport, observable state and navigation models. */
 export * from "./auth.ts";
@@ -52,7 +93,9 @@ export * from "./discovery.ts";
 export * from "./public-defaults.ts";
 export * from "./connection.ts";
 export * from "./rpc.ts";
+export * from "./task-images.ts";
 export * from "./state.ts";
+export * from "./providers.ts";
 export * from "./reduce.ts";
 export * from "./index.ts";
 export * from "./session.ts";
@@ -67,12 +110,21 @@ export {
 export * from "./transcripts.ts";
 export * from "./transcript-projection.ts";
 export * from "./activity-spans.ts";
+export * from "./boundaries.ts";
 export * from "./transcript-interaction.ts";
 export * from "./tool-failure.ts";
 export * from "./message-policy.ts";
 export * from "./transcript-scopes.ts";
 export * from "./sidecars.ts";
-export * from "./browser-storage.ts";
+export * from "./server-continuity.ts";
+export * from "./server-notes.ts";
+export {
+  browserStorage,
+  browserStorageNotice,
+  onBrowserStorageUnavailable,
+  tryStorageOperation,
+} from "./browser-storage.ts";
+export * from "./text-size.ts";
 export * from "./server-resources.ts";
 export type { ProjectProjectionRow } from "./project-projection.ts";
 export * from "./messages.ts";
@@ -88,6 +140,7 @@ export { sendDiagnostic } from "./diagnostics.ts";
 export * from "./branch-history.ts";
 export * from "./branch-draft-labels.ts";
 export * from "./message-presentation.ts";
+export { createPresentationDeadline } from "./presentation-deadline.ts";
 export * from "./saved-branch-projection.ts";
 export type {
   DraftRevertCapture,
@@ -95,6 +148,8 @@ export type {
   RevertDraft,
 } from "./draft-revert.ts";
 export * from "./draft-content.ts";
+export * from "./draft-edits.ts";
+export * from "./draft-images.ts";
 export * from "./prompt-history.ts";
 export * from "./prompt-selection.ts";
 export * from "./composer-selection.ts";
@@ -127,12 +182,15 @@ export * from "./navigation.ts";
 export * from "./current.ts";
 export * from "./commands.ts";
 export * from "./notifications.ts";
+export * from "./notification-presentation.ts";
 export * from "./notification-policy.ts";
 export * from "./notification-triggers.ts";
 export * from "./inbox.ts";
+export { createLiveClock, observeLiveSeconds, observeTime } from "./clock.ts";
+export { sidebarTimer, type SidebarTiming } from "./sidebar-timer.ts";
 export * from "./tabs.ts";
 export {
-  projectTabGroups,
+  publishedTaskGroups,
   type TabGroup,
   type TabGroups,
 } from "./tab-groups.ts";
@@ -140,16 +198,23 @@ export * from "./session-submission.ts";
 export * from "./session-actions.ts";
 export * from "./session-revert.ts";
 export * from "./session-rename.ts";
+export * from "./inline-rename.ts";
+export * from "./project-rename.ts";
 export * from "./session-title.ts";
 export * from "./input-guard.ts";
 export * from "./shell-navigation.ts";
+export * from "./task-navigation.ts";
 export {
   belongsToSession,
   isAttentionOp,
   welcomeCapabilities,
 } from "@otk/protocol";
 export { contextMeter } from "./context-meter.ts";
-export { createTaskActions, type TaskActions } from "./task-actions.ts";
+export {
+  createTaskActions,
+  createTaskPickerIntent,
+  type TaskActions,
+} from "./task-actions.ts";
 export {
   taskBreadcrumbs,
   type TaskCrumb,
@@ -158,25 +223,26 @@ export {
 } from "./task-breadcrumbs.ts";
 export {
   familySelection,
-  familyTask,
   sessionFamily,
   sessionTree,
   type SessionTreeGroup,
   type SessionTreeRow,
 } from "./session-tree.ts";
-export {
-  createForkNotes,
-  type ForkNote,
-  type ForkNotes,
-} from "./fork-notes.ts";
 export * from "./session-summary.ts";
 export * from "./window.ts";
 export * from "./list-scopes.ts";
 export * from "./requests.ts";
 export * from "./failures.ts";
+export { reportOperationDiagnostic } from "./diagnostics.ts";
 export * from "./failure-features.ts";
 export * from "./http-requests.ts";
-export { createSessionTree, type SessionListRow } from "./session-tree.ts";
+export {
+  createSessionTree,
+  type SessionListRow,
+  type SessionTreeItem,
+  sessionTreeView,
+  snapshotSessionContents,
+} from "./session-tree.ts";
 export * from "./forms.ts";
 export * from "./request-lifetime.ts";
 export {
@@ -185,5 +251,44 @@ export {
   projectTree,
   projectTreeKey,
 } from "./project-tree.ts";
-export { treePaths } from "./tree-paths.ts";
+export {
+  createProjectOrderAnnouncement,
+  projectRepository,
+  projectRepositoryKey,
+  projectSections,
+} from "./project-tree.ts";
+export {
+  type AncestorLane,
+  type JunctionLane,
+  laneStates,
+  type NodeLane,
+  type TreeLaneStates,
+  treePaths,
+} from "./tree-paths.ts";
 export * from "./terminals.ts";
+export * from "./file-paths.ts";
+export * from "./file-facts.ts";
+export * from "./inline-images.ts";
+export * from "./collection-state.ts";
+export {
+  operationFailure,
+  operationFailureNote,
+  operationNotice,
+  type OperationReport,
+  type OperationReportPort,
+  trackedOperationReport,
+} from "./failure-features.ts";
+export {
+  otherExecutionScope,
+  type ProgramsReplica,
+  templateLabel,
+} from "./programs.ts";
+export {
+  createExecutionEditor,
+  type ExecutionEditor,
+} from "./execution-editor.ts";
+export type { ExecutionIndicator } from "./execution-owner.ts";
+export type {
+  PendingCreationTarget,
+  PendingTaskMember,
+} from "./task-navigation.ts";

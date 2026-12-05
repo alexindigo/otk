@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../support/prompt.ts";
 import type { CDPSession, Page } from "@playwright/test";
 import { expect, test } from "@playwright/test";
 import type { TestState } from "../fixtures/test-state.ts";
 import { accessoryGeometry } from "../../support/control-geometry.ts";
 import { selectionGeometry } from "../../support/selection-geometry.ts";
-import { fixedContent } from "./content.ts";
-import { revealAcquired as reveal } from "../pages/transcript.ts";
+import { fixedContent, workReply } from "./content.ts";
+import { openWork, revealAcquired as reveal } from "../pages/transcript.ts";
 import { restoreViewport } from "./capture.ts";
 import { diffHunk, expectDiffHunk } from "../pages/diff.ts";
 import { clipboard, copied, pick } from "../pages/menus.ts";
 import { cssLength } from "../pages/css-length.ts";
+import { taskTab, taskTabIdentity, taskTabList } from "../pages/task-strip.ts";
 
 interface Inputs {
   state: TestState;
@@ -21,6 +23,7 @@ interface Inputs {
   paint(theme: { id: string }): Promise<void>;
   shot(name: string): Promise<void>;
 }
+const openPopup = ':popover-open:not([role="tooltip"])';
 async function frames(page: Page) {
   await page.evaluate(() =>
     document.fonts.ready.then(() =>
@@ -32,7 +35,9 @@ async function frames(page: Page) {
 }
 async function close(page: Page) {
   await page.keyboard.press("Escape");
-  await expect(page.locator("dialog[open],:popover-open")).toHaveCount(0);
+  // Restored focus can show shared action help; it is not a live surface.
+  await expect(page.locator(`dialog[open],${openPopup}`))
+    .toHaveCount(0);
 }
 async function command(page: Page, id: string, query: string) {
   await page.keyboard.press("Control+k");
@@ -43,7 +48,7 @@ export async function surface(page: Page) {
   // An open overlay owns its direct surface. Closed pickers nested in that
   // surface keep their own panels in the DOM and are not open surfaces.
   const owner = page.locator(
-    "dialog[open] > .otk-surface,:popover-open > .otk-surface",
+    `dialog[open] > .otk-surface,${openPopup} > .otk-surface`,
   );
   await expect(owner).toHaveCount(1);
   await frames(page);
@@ -99,7 +104,7 @@ export async function surface(page: Page) {
 }
 async function positioned(page: Page, anchor?: string) {
   await frames(page);
-  const g = await page.locator(":popover-open > .otk-surface").evaluate(
+  const g = await page.locator(`${openPopup} > .otk-surface`).evaluate(
     (el, anchor) => {
       const r = el.getBoundingClientRect(),
         p = el.closest(".otk-popover-panel")!.getBoundingClientRect(),
@@ -147,8 +152,10 @@ export async function menuGeometry(page: Page) {
   const g = await page.locator(":popover-open [role=menu]").evaluate((menu) => {
     const panel = menu.closest(".otk-surface")!,
       r = panel.getBoundingClientRect(),
-      first = menu.parentElement!.firstElementChild!.getBoundingClientRect(),
-      last = menu.parentElement!.lastElementChild!.getBoundingClientRect();
+      // A named menu includes the title in its chrome, outside the body.
+      // Measure both insets at the surface slots, not at the menu rows.
+      first = panel.firstElementChild!.getBoundingClientRect(),
+      last = panel.lastElementChild!.getBoundingClientRect();
     return {
       inside: r.width > 0 && r.height > 0 && r.left >= 0 && r.top >= 0 &&
         r.right <= innerWidth + .5 && r.bottom <= innerHeight + .5,
@@ -179,6 +186,7 @@ async function allMarks(
       expect([item.w, item.h, item.start]).toEqual([
         3,
         14,
+        // Style7 finding 5: Tree reserves the mark before the row tracks.
         item.external ? 0 : 3,
       ]);
       expect(item.centred).toBeLessThanOrEqual(.5);
@@ -234,36 +242,63 @@ export async function usage(
         for (const width of [320, 280]) {
           await state.product("layout.patch", { rightWidth: width });
           await state.product("prefs.set", { key: "showCost", value: true });
+          await expect(page.locator(".otk-right-panel")).toHaveCSS(
+            "width",
+            `${width}px`,
+          );
           await expect(page.locator(".otk-session-cost")).toHaveCount(
             name === "unknown" || name === "unreported" ? 2 : 3,
           );
+          await frames(page);
           const boxes = await page.locator(
             ".otk-session-row:has(.otk-session-cost)",
           ).evaluateAll((rows) =>
             rows.map((row) => {
-              const c = row.querySelector(".otk-session-cost")!
-                  .getBoundingClientRect(),
-                t = row.querySelector(".otk-session-title")!
+              const cost = row.querySelector(".otk-session-cost")!,
+                c = cost.getClientRects().length
+                  ? cost.getBoundingClientRect()
+                  : null,
+                t = row.querySelector(".otk-sidebar-title-text")!
                   .getBoundingClientRect(),
                 l = row.querySelector(".otk-status-light")!
-                  .getBoundingClientRect();
+                  .getBoundingClientRect(),
+                bounds = row.getBoundingClientRect();
               return {
-                right: c.right,
-                centre: c.y + c.height / 2,
+                cost: c && { right: c.right, centre: c.y + c.height / 2 },
+                edge: bounds.right,
                 title: t.y + t.height / 2,
                 light: l.y + l.height / 2,
-                height: row.getBoundingClientRect().height,
+                height: bounds.height,
                 overflow: row.scrollWidth > row.clientWidth,
               };
             })
           );
+          const rowHeight = await cssLength(
+            page.locator(".otk-session-row:has(.otk-session-cost)").first(),
+            "--row-project",
+          );
+          const inset = await cssLength(
+            page.locator(".otk-right-panel"),
+            "--space-2",
+          );
+          const painted = boxes.flatMap((box) => box.cost ? [box.cost] : []);
+          expect(painted.length).toBeGreaterThan(0);
+          if (width === 320) expect(painted).toHaveLength(boxes.length);
           for (const box of boxes) {
-            expect(Math.abs(box.right - boxes[0].right)).toBeLessThanOrEqual(
-              .5,
-            );
-            expect(Math.abs(box.centre - box.title)).toBeLessThanOrEqual(.5);
-            expect(Math.abs(box.centre - box.light)).toBeLessThanOrEqual(.5);
-            expect(box.height).toBe(30);
+            // 2.109 yields whole facts before squeezing the title. A yielded
+            // cost still exists in the DOM but has no painted geometry.
+            if (box.cost) {
+              expect(Math.abs(box.cost.right - painted[0].right))
+                .toBeLessThanOrEqual(.5);
+              expect(Math.abs(box.cost.right - (box.edge - inset)))
+                .toBeLessThanOrEqual(.5);
+              expect(Math.abs(box.cost.centre - box.title))
+                .toBeLessThanOrEqual(.5);
+              expect(Math.abs(box.cost.centre - box.light))
+                .toBeLessThanOrEqual(.5);
+            }
+            expect(Math.abs(box.title - box.light)).toBeLessThanOrEqual(.5);
+            expect(box.height).toBe(rowHeight);
             expect(box.overflow).toBe(false);
           }
           await shot(`usage-rows-${name}-${width}-${theme.id}`);
@@ -272,14 +307,41 @@ export async function usage(
           await prefs("showCost", cost);
           for (const [width, height] of [[1280, 720], [800, 600]]) {
             await page.setViewportSize({ width, height });
-            await page.locator("textarea[name=prompt]").click();
+            // D74: a narrow right-panel sheet owns focus and makes the
+            // conversation inert. Enter the conversation before testing usage.
+            const back = page.getByRole("button", {
+              name: "Back to conversation",
+              exact: true,
+            });
+            if (width === 800) {
+              await expect(back).toBeVisible();
+              await back.click();
+            }
             const trigger = page.locator(".otk-turn-usage > button");
-            await trigger.focus();
-            await expect(page.locator(".otk-usage-breakdown tbody tr"))
-              .toHaveCount(count);
+            const preview = page.locator(".otk-turn-usage :popover-open");
+            const ledger = page.getByRole("region", {
+              name: "Model calls",
+              exact: true,
+            });
+            const openLedger = async () => {
+              if (await preview.isVisible()) {
+                await page.keyboard.press("Escape");
+              }
+              await expect(preview).toHaveCount(0);
+              await promptBox(page).click();
+              await trigger.focus();
+              await expect(preview).toBeVisible();
+              await expect(ledger.locator("tbody tr")).toHaveCount(count);
+            };
+            await openLedger();
             await expect.poll(() =>
               page.locator(".otk-usage-breakdown tbody tr").evaluateAll(
-                (rows) => rows.map((r) => r.children.length),
+                (rows) =>
+                  rows.map((row) =>
+                    row.querySelectorAll(
+                      ":scope > .otk-usage-identity > *, :scope > td:not(.otk-usage-identity)",
+                    ).length
+                  ),
               )
             ).toEqual(Array(count).fill(cost ? 10 : 9));
             if (!cost) {
@@ -329,8 +391,8 @@ export async function usage(
                 ),
               ).toBe(true);
             }
-            for (const position of ["initial", "middle", "end"]) {
-              await page.locator(".otk-usage-scroll").evaluate(
+            const scrollTo = async (position: string) => {
+              await ledger.evaluate(
                 (el, position) => {
                   el.scrollTop = position === "initial"
                     ? 0
@@ -343,7 +405,7 @@ export async function usage(
               );
               await frames(page);
               expect(
-                await page.locator(".otk-usage-scroll").evaluate(
+                await ledger.evaluate(
                   (el, position) => {
                     const r = el.getBoundingClientRect();
                     return [
@@ -358,17 +420,38 @@ export async function usage(
                   position,
                 ),
               ).toBe(true);
+            };
+            // Prove the uninterrupted movement before any CDP capture. Each
+            // frame then acquires its own preview: capture can change the
+            // lifetime of the focus-owned preview, not the scroll contract.
+            for (const position of ["initial", "middle", "end"]) {
+              await scrollTo(position);
+            }
+            for (const position of ["initial", "middle", "end"]) {
+              await openLedger();
+              await scrollTo(position);
               await shot(
                 `usage-${name}-${cost}-${width}-${position}-${theme.id}`,
               );
             }
             await page.keyboard.press("Escape");
             await page.keyboard.press("Tab");
+            if (width === 800) {
+              await page.setViewportSize({ width: 1280, height: 720 });
+              await state.product("layout.patch", { rightCollapsed: false });
+              await expect(
+                page.getByRole("tab", { name: "Sessions", exact: true }),
+              )
+                .toHaveAttribute("aria-selected", "true");
+            }
           }
         }
       }
     }
     await prefs("showCost", true);
+    // The exact-cost witness includes the context meter. Give this collection
+    // its own viewport instead of inheriting the preceding narrow ledger case.
+    await page.setViewportSize({ width: 1280, height: 720 });
     for (
       const [i, label, exact] of [
         [0, "$0.00", "$0"],
@@ -393,8 +476,17 @@ export async function usage(
         ).toHaveText(label);
         await expect(page.locator(".otk-context-meter .otk-usage-cost"))
           .toHaveText(label);
-        await expect(page.locator(`[data-session="${content.sessionID}"]`))
-          .toHaveAttribute("aria-description", `Exact session cost: ${exact}`);
+        await expect(page.locator(".otk-context-meter .otk-usage-cost"))
+          .toBeVisible();
+        // The shared action tooltip appends the opening intent to the cost.
+        const description =
+          `Exact session cost: ${exact}. Session Public content contract - open this conversation.`;
+        await expect(
+          page.locator(
+            `[data-session="${content.sessionID}"] .otk-session-open`,
+          ),
+        )
+          .toHaveAttribute("aria-description", description);
         await expect(page.locator(".otk-turn-usage > button")).toHaveAttribute(
           "aria-label",
           `Turn usage: 1 model call \u00b7 100 tokens \u00b7 ${label}; exact cost ${exact}`,
@@ -432,7 +524,7 @@ export async function usage(
         expect(
           tree.nodes.some((n) =>
             n.role?.value === "button" &&
-            n.description?.value === `Exact session cost: ${exact}`
+            n.description?.value === description
           ),
         ).toBe(true);
         expect(
@@ -470,7 +562,18 @@ export async function surfaces(
     rightView: "sessions",
   });
   await page.goto(state.url + "/#/local/tstv1-otk");
-  await page.locator("textarea[name=prompt]").fill("Keep this prompt");
+  await promptBox(page).fill("Keep this prompt");
+  // D92 folds unassigned sessions into one Discovered tab. Seed a second
+  // real task to keep the three distinct tab-mark witnesses in this scene.
+  const selected = taskTabList(page).getByRole("tab", { selected: true });
+  await expect(selected).toHaveAttribute("data-tab", /^(?!discovered$).+/);
+  const active = (await selected.getAttribute("data-tab"))!;
+  const comparison = await state.product("tasks.create", {
+    directory: state.directory,
+    name: "Selection comparison",
+    sessions: [],
+  });
+  const tabIDs = [active, comparison.id, "discovered"];
   await test.step("8/registered-surfaces", async () => {
     for (const theme of themes) {
       await paint(theme);
@@ -478,7 +581,18 @@ export async function surfaces(
         await prefs("reducedColors", reduced);
         await allMarks(cdp, ".otk-project-inbox [data-otk-selection]", 4);
         await allMarks(cdp, ".otk-project-sessions [data-otk-selection]", 10);
-        await allMarks(cdp, ".otk-project-tabs [data-otk-selection]", 3);
+        for (const id of tabIDs) {
+          await expect(taskTab(page, id)).toHaveAttribute(
+            "aria-selected",
+            String(id === active),
+          );
+        }
+        await allMarks(
+          cdp,
+          tabIDs.map((id) => `${taskTabIdentity(id)}[data-otk-selection]`)
+            .join(","),
+          tabIDs.length,
+        );
         await allMarks(cdp, ".otk-panel-icons [data-otk-selection]", 1);
         await state.controller.call("scenario", {
           lease: state.lease.lease,
@@ -486,6 +600,12 @@ export async function surfaces(
           sessionID: "tstv1-crumb-path",
         });
         await page.setViewportSize({ width: 800, height: 900 });
+        // D74: the narrow Sessions sheet makes the conversation inert until
+        // Back to conversation. Subagents still open at the same narrow width.
+        await page.getByRole("button", {
+          name: "Back to conversation",
+          exact: true,
+        }).click();
         await page.locator(".otk-subagents > button").click();
         await surface(page);
         await menuGeometry(page);
@@ -502,6 +622,9 @@ export async function surfaces(
           sessionID: "tstv1-crumb-path",
         });
         await page.setViewportSize({ width: 1280, height: 900 });
+        await state.product("layout.patch", { rightCollapsed: false });
+        await expect(page.getByRole("tab", { name: "Sessions", exact: true }))
+          .toHaveAttribute("aria-selected", "true");
         await page.keyboard.press("Control+k");
         await allMarks(cdp, ".otk-palette-list [data-otk-selection]", 5);
         await page.locator("input[name=command-search]").fill("Choose theme");
@@ -550,8 +673,10 @@ export async function surfaces(
           await expect(page.locator(".otk-editor p")).toHaveText(
             "Save to keep changes",
           );
-          await expect(page.locator("dialog[open] .otk-surface-title button"))
-            .toHaveText("Close");
+          const close = page.locator("dialog[open] .otk-surface-title")
+            .getByRole("button", { name: "Close Edit prompt", exact: true });
+          await expect(close.locator("svg")).toBeVisible();
+          await expect(close).toHaveText("");
         }
         if (name !== "Display") {
           if (name === "Editor" || name === "New task") {
@@ -703,7 +828,7 @@ export async function surfaces(
       await menuGeometry(page);
       await shot(`menu-modal-${theme.id}`);
       await page.keyboard.press("Escape");
-      await expect(page.locator(":popover-open")).toHaveCount(0);
+      await expect(page.locator(openPopup)).toHaveCount(0);
       await close(page);
       for (
         const selector of [
@@ -775,6 +900,12 @@ export async function surfaces(
       );
       for (const [width, height] of [[1280, 657], [720, 360]]) {
         await page.setViewportSize({ width, height });
+        if (width === 720) {
+          await page.getByRole("button", {
+            name: "Back to conversation",
+            exact: true,
+          }).click();
+        }
         for (
           const [i, position] of [{ top: "50%", bottom: "auto" }, {
             top: "0",
@@ -821,6 +952,7 @@ export async function surfaces(
         }
       });
       await page.setViewportSize({ width: 1280, height: 900 });
+      await state.product("layout.patch", { rightCollapsed: false });
     }
     await fixedContent(state, page, content.sessionID, "menus");
     await state.product("prefs.set", {
@@ -844,6 +976,9 @@ export async function surfaces(
           ],
         ]
       ) {
+        if (["bash", "patch", "diff", "hunk"].includes(name)) {
+          await openWork(await workReply(page, "reply"));
+        }
         await reveal(page, selector);
         if (name === "hunk") {
           await expectDiffHunk(
@@ -857,7 +992,7 @@ export async function surfaces(
         await menuGeometry(page);
         await shot(`menu-source-${name}-${theme.id}`);
         if (name === "hunk") {
-          await pick(page, "Copy code");
+          await pick(page, "Copy");
           await copied(page, "const current = true;");
         }
         await close(page);
@@ -1030,7 +1165,11 @@ export async function lights(
           els.map((el) => {
             const state = el.getAttribute("data-connection-state")!,
               s = getComputedStyle(el),
-              slot = state === "reconnecting" ? "connecting" : state;
+              slot = state === "reachable"
+                ? "connected"
+                : state === "reconnecting" || state === "updated"
+                ? "connecting"
+                : state;
             return {
               state,
               color: s.getPropertyValue("--connection-color").trim(),
@@ -1058,7 +1197,8 @@ export async function lights(
           "connected",
           "connecting",
           "reconnecting",
-          "disconnected",
+          "reachable",
+          "updated",
           "error",
         ]);
         expect(connections.map((c) => c.text)).toEqual(
@@ -1066,16 +1206,22 @@ export async function lights(
         );
         expect(
           connections.map((c) => c.figure.map((part) => part.slice(0, 4))),
-        ).toEqual([["path"], ["circ"], ["path"], ["circ"], ["path"]]);
-        expect(new Set(connections.map((c) => c.figure.join("|"))).size)
-          .toBe(5);
+        ).toEqual([["path"], ["circ"], ["path"], ["circ", "path"], ["path"], [
+          "path",
+        ]]);
+        const connectionFigures = Object.fromEntries(
+          connections.map((c) => [c.state, c.figure.join("|")]),
+        );
+        expect(connectionFigures.updated).toBe(connectionFigures.reconnecting);
+        expect(new Set(Object.values(connectionFigures)).size).toBe(5);
         for (const connection of connections) {
           expect(connection.color).toBe(connection.token);
           expect(connection.token).toMatch(/^#[\da-f]{6}$/i);
           expect(connection.size).toBe(10);
           expect(connection.label).toBeTruthy();
-          expect(connection.dot).toBe(reduced ? "none" : "block");
-          expect(connection.shape).toBe(reduced ? "block" : "none");
+          const shaped = reduced || connection.state === "reachable";
+          expect(connection.dot).toBe(shaped ? "none" : "block");
+          expect(connection.shape).toBe(shaped ? "block" : "none");
         }
         await shot(`lights-${reduced}-${theme.id}`);
         if (reduced) {

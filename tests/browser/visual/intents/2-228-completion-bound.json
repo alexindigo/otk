@@ -1,0 +1,13 @@
+{
+  "schema": 2,
+  "issue": "2.228",
+  "reason": "Keep up to fifty matches of each kind in the scrollable completion list.",
+  "changes": [
+    {
+      "scene": "completion-slash",
+      "width": 600,
+      "region": "completion-menu",
+      "expect": "The longer scrollable list repaints six rounding pixels at the first row's selected corners. The visible rows and menu bounds stay in place."
+    }
+  ]
+}

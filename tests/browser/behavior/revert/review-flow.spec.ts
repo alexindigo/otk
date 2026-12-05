@@ -1,16 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 // Real-app coverage of the complete revert journey, with spatial evidence.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
-import { openSession, wire } from "../../fixtures/wire.ts";
-import {
-  prompt,
-  revealAcquired,
-  scrollTranscript,
-} from "../../pages/transcript.ts";
-import { messages } from "../../pages/composer.ts";
+import { openSession } from "../../fixtures/wire.ts";
+import { revealAcquired, scrollTranscript } from "../../pages/transcript.ts";
+import { messages, prompt as promptInput } from "../../pages/composer.ts";
+import { send } from "../../pages/primary-action.ts";
 import { pick, rightClick } from "../../pages/menus.ts";
+import { archiveFault, heldSend } from "./archive-fixture.ts";
 
 const THEMES = [["dark", "otk-dark"], ["linen", "otk-light"], [
   "stone",
@@ -34,7 +33,8 @@ test("revert.review-flow", {
   const OUT = test.info().outputPath("review");
   mkdirSync(OUT, { recursive: true });
   test.setTimeout(420_000);
-  const frames = await wire(page);
+  const archive = await archiveFault(page);
+  const frames = archive.trace;
   const source = await state.native<{ id: string }>("/session", "POST", {
     title: "Revert style review",
   });
@@ -45,7 +45,11 @@ test("revert.review-flow", {
       "Full reply to " + text.slice(0, 30) +
       ".\n\nThe complete earlier record stays readable after reverting.",
     ]);
-    await prompt(page, text);
+    // Issue 2.143 guards Enter immediately after apostrophe input. This
+    // journey needs the exact prompt bytes, not the keyboard admission path.
+    await promptInput(page).fill(text);
+    await expect(send(page)).toHaveAccessibleName("Send");
+    await send(page).click();
     await expect(page.locator(".otk-messages")).toContainText(
       "Full reply to " + text.slice(0, 30),
     );
@@ -58,7 +62,7 @@ test("revert.review-flow", {
       m.info.role === "user" &&
       m.parts.some((p: { text?: string }) => p.text?.startsWith(start))
     )!.info.id;
-  const input = page.locator("textarea[name=prompt]");
+  const input = promptBox(page);
   const group = page.locator(".otk-revert-group");
   const confirmRegion = page.getByRole("region", {
     name: "Confirm revert",
@@ -152,9 +156,8 @@ test("revert.review-flow", {
             ".otk-permanence-choice button, .otk-permanence-choice strong, .otk-permanence-choice p",
           ),
         ).map(describe),
-        input: (document.querySelector("textarea[name=prompt]") as
-          | HTMLTextAreaElement
-          | null)?.value,
+        input: document.querySelector(".otk-prompt-input")?.textContent
+          ?.replaceAll("\u200b", ""),
       };
     });
   const capture = async (name: string) => {
@@ -186,8 +189,9 @@ test("revert.review-flow", {
   await expect(group).toContainText("Reverting");
   frames.release();
   frames.hold((frame, req) =>
-    frame.t === "request.result" && req?.method === "history.messages"
+    frame.t === "request.result" && req?.method === "savedBranches.capture"
   );
+  await expect.poll(() => frames.held.length).toBeGreaterThan(0);
   await expect(group).toContainText("Saving copy");
   await capture("saving");
   frames.release();
@@ -239,18 +243,7 @@ test("revert.review-flow", {
   await expect(group).toHaveCount(0);
 
   // Failed capture and failed send, on the third (long) prompt.
-  await page.evaluate(() => {
-    const original = Storage.prototype.setItem;
-    Reflect.set(globalThis, "restoreRevertStorage", () => {
-      Storage.prototype.setItem = original;
-    });
-    Storage.prototype.setItem = function (key, value) {
-      if (key.startsWith("otk.branch-history")) {
-        throw new DOMException("full", "QuotaExceededError");
-      }
-      original.call(this, key, value);
-    };
-  });
+  archive.fail();
   await request(idOf("Oof, looks like"));
   await page.getByRole("button", { name: "Confirm revert", exact: true })
     .click();
@@ -263,11 +256,13 @@ test("revert.review-flow", {
   await capture("failed");
   await input.fill("Replacement after a failed copy");
   await input.press("Enter");
-  const choice = page.locator(".otk-permanence-choice");
-  await expect(choice).toContainText("Sending makes the revert permanent");
+  const choice = heldSend(page);
+  await expect(choice).toContainText(
+    "Replacement not sent; your draft is still here.",
+  );
   await capture("failed-send");
   await choice.getByRole("button", { name: "Cancel", exact: true }).click();
-  await page.evaluate(() => Reflect.get(globalThis, "restoreRevertStorage")());
+  archive.recover();
   await group.getByRole("button", { name: "Restore conversation", exact: true })
     .click();
   await expect(group).toHaveCount(0);

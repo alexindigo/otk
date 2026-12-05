@@ -20,6 +20,7 @@ export function registerTaskDialogs(dialogs: DialogRegistry): void {
 function TaskName(props: DialogProps) {
   const input = props.input as TaskNameInput;
   const [name, setName] = createSignal(input.name ?? "");
+  props.guard({ dirty: () => name() !== (input.name ?? "") });
   if (input.key) {
     retainForReload(`task-name:${input.key}`, {
       snapshot: name,
@@ -32,6 +33,7 @@ function TaskName(props: DialogProps) {
     <Form
       title="Task name"
       submitLabel="Save task"
+      tooltip="Task name - create the task or save the renamed task."
       pendingLabel={input.name === undefined
         ? "Creating task..."
         : "Renaming task..."}

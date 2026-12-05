@@ -1,56 +1,54 @@
 /* SPDX-License-Identifier: LGPL-3.0-only */
 .otk-prompt {
-  --prompt-input-min-height: calc(48 * var(--otk-unit));
-  --prompt-input-max-height: calc(240 * var(--otk-unit));
-  padding-block: var(--space-3) var(--space-2);
+  padding-block: var(--composer-content-inset, var(--space-4)) var(--space-2);
   padding-inline: var(--composer-content-inset, var(--space-4));
 }
 .otk-prompt > label {
-  position: absolute;
-  width: 1px;
-  height: 1px;
+  display: block;
+  block-size: 0;
+  overflow: hidden;
+}
+.otk-prompt-announcement {
+  display: block;
+  inline-size: 0;
+  block-size: 0;
   overflow: hidden;
   clip-path: inset(50%);
+  white-space: nowrap;
 }
-textarea.otk-prompt-input {
-  min-height: var(--prompt-input-min-height);
-  max-height: var(--prompt-input-max-height);
-  line-height: var(--line-prose);
-  font: 400 var(--text-prose)/var(--line-prose) var(--font-ui);
-  background: transparent;
-  border: 0;
-  padding: 0;
-  border-radius: 0;
-  box-shadow: none;
-}
-textarea.otk-prompt-input:focus-visible {
-  outline: var(--prompt-input-outline, 2px solid var(--control-focus));
-}
-.otk-prompt-actions {
-  display: flex;
-  align-items: center;
-  flex-wrap: nowrap;
-  gap: var(--space-1);
-  padding-top: var(--space-1);
-}
-.otk-prompt-context {
-  flex: 1 1 0;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  flex-wrap: nowrap;
-  gap: var(--space-1);
-  color: var(--otk-fg-2);
-  font-size: var(--text-meta);
-  margin-right: auto;
-}
-.otk-prompt-actions > button {
-  flex: none;
-}
-.otk-prompt-send-slot {
+.otk-prompt-field {
   display: grid;
-  place-items: center;
-  flex: none;
-  inline-size: var(--send-button-size);
-  min-block-size: var(--send-button-size);
+  grid-template-columns: [text] minmax(0, 1fr);
+  align-items: start;
+}
+.otk-prompt-field.has-corner {
+  grid-template-columns: [text] minmax(0, 1fr) [corner] var(--control-size);
+  column-gap: var(--space-2);
+}
+.otk-prompt-body {
+  grid-column: text;
+  min-inline-size: 0;
+}
+.otk-prompt-corner {
+  grid-column: corner;
+  grid-row: 1;
+  display: grid;
+}
+.otk-prompt-reveal {
+  display: grid;
+  grid-template-rows: 1fr;
+  transition: grid-template-rows 150ms ease;
+}
+.otk-prompt-reveal > .otk-prompt-field {
+  min-block-size: 0;
+}
+.otk-prompt.is-collapsed {
+  padding-block: var(--space-2);
+}
+.otk-prompt.is-collapsed .otk-prompt-reveal {
+  grid-template-rows: 0fr;
+}
+.otk-prompt.is-collapsed .otk-prompt-field {
+  overflow: clip;
+  visibility: hidden;
 }
