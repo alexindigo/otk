@@ -19,19 +19,11 @@ import Popover, {
 } from "./surface/Popover.tsx";
 import { selection } from "./selection.ts";
 import SelectionContent from "./SelectionContent.tsx";
-import ControlValue from "./ControlValue.tsx";
-import { ChevronDownIcon, SearchIcon } from "./ChromeIcons.tsx";
+import PickerTrigger from "./PickerTrigger.tsx";
+import SearchField from "./SearchField.tsx";
 
 const pickerClass = (extra?: string) => `otk-list-picker ${extra ?? ""}`;
 const triggerClass = (extra?: string) => `otk-control-trigger ${extra ?? ""}`;
-
-function PickerValue(props: { children: Element }): Element {
-  return (
-    <ControlValue accessory={<ChevronDownIcon />}>
-      {props.children}
-    </ControlValue>
-  );
-}
 
 /** The trigger's intrinsic geometry without its interactive lifetime. */
 export function ListPickerFace(props: {
@@ -44,7 +36,7 @@ export function ListPickerFace(props: {
       class={pickerClass(props.class)}
       triggerClass={triggerClass(props.triggerClass)}
     >
-      <PickerValue>{props.children}</PickerValue>
+      <PickerTrigger kind="list">{props.children}</PickerTrigger>
     </PopoverFace>
   );
 }
@@ -226,25 +218,10 @@ export default function ListPicker<T = string>(props: {
       : (at + (key === "ArrowUp" ? -1 : 1) + items.length) % items.length;
     setHighlighted(items[next]);
   };
-  const searchField = () => (
-    <input
-      ref={(el) => search = el}
-      type="search"
-      aria-label={props.search}
-      title={props.compact ? props.search : undefined}
-      placeholder={props.search}
-      value={query()}
-      aria-controls={id}
-      aria-activedescendant={activeDescendant()}
-      role="combobox"
-      aria-expanded={opened() ? "true" : "false"}
-      aria-autocomplete="list"
-      onInput={(event) => {
-        setQuery(event.currentTarget.value);
-        setHighlighted(undefined);
-      }}
-    />
-  );
+  const searchFor = (value: string) => {
+    setQuery(value);
+    setHighlighted(undefined);
+  };
   return (
     <Popover
       label={props.label}
@@ -255,7 +232,7 @@ export default function ListPicker<T = string>(props: {
       triggerColor={props.triggerColor}
       trigger={props.trigger === undefined
         ? undefined
-        : <PickerValue>{props.trigger}</PickerValue>}
+        : <PickerTrigger kind="list">{props.trigger}</PickerTrigger>}
       triggerClass={triggerClass(props.triggerClass)}
       triggerAttributes={props.triggerAttributes}
       class={pickerClass(props.class)}
@@ -314,14 +291,22 @@ export default function ListPicker<T = string>(props: {
             >
               {props.header}
               <Show when={props.search}>
-                <Show when={props.compact} fallback={searchField()}>
-                  <div class="otk-picker-search">
-                    <span class="otk-picker-search-icon">
-                      <SearchIcon />
-                    </span>
-                    {searchField()}
-                  </div>
-                </Show>
+                {(label) => (
+                  <SearchField
+                    frame={props.compact ? "picker" : undefined}
+                    inputRef={(element) => search = element}
+                    label={label()}
+                    title={props.compact ? label() : undefined}
+                    placeholder={label()}
+                    value={query()}
+                    combobox={{
+                      controls: id,
+                      active: activeDescendant(),
+                      expanded: opened(),
+                    }}
+                    onQuery={searchFor}
+                  />
+                )}
               </Show>
               {props.status}
               <VirtualList

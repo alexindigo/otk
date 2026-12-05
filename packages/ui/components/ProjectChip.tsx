@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { tooltip } from "./tooltip.ts";
 import { createSignal, type Element, Show } from "solid-js";
-import { useOperationReporter } from "../keyboard/context.tsx";
+import type { ActionControl } from "@otk/client";
+import { errorFeedback, failureValue } from "@otk/client";
 import type { CatalogProject, CatalogRepository } from "@otk/protocol";
 import { copyText } from "../clipboard.ts";
 import Menu from "./surface/Menu.tsx";
+import MenuItem from "./surface/MenuItem.tsx";
+import PickerTrigger from "./PickerTrigger.tsx";
 import type { PopoverControl } from "./surface/Popover.tsx";
 import FeedbackStatus from "./FeedbackStatus.tsx";
-import { ChevronIcon, CopyIcon, SettingsIcon } from "./ChromeIcons.tsx";
+import { CopyIcon, SettingsIcon } from "./ChromeIcons.tsx";
 import Icon from "./Icon.tsx";
-import ControlValue, { ControlIcon } from "./ControlValue.tsx";
 import "./ProjectChip.css" with { type: "text" };
 
 export function ProjectAvatar(
@@ -66,18 +67,10 @@ const ChangesIcon = () => (
   </Icon>
 );
 
-/** Every fact/action has the same leading icon and text tracks. */
-function ProjectMenuRow(
-  props: { icon: () => Element; label: string; accessory?: Element },
-): Element {
-  return (
-    <>
-      <ControlIcon>{props.icon()}</ControlIcon>
-      <ControlValue accessory={props.accessory}>
-        <span class="otk-control-label" title={props.label}>{props.label}</span>
-      </ControlValue>
-    </>
-  );
+interface ProjectDetailEntry {
+  value: string;
+  icon: () => Element;
+  copyLabel: "Copy path" | "Copy branch";
 }
 
 /** Data-only location presentation. Native vocabulary is supplied by the harness. */
@@ -91,13 +84,35 @@ export default function ProjectChip(props: {
   pending?: boolean;
 }): Element {
   const name = () => props.name;
-  const report = useOperationReporter();
   let menu!: PopoverControl;
-  const copy = (text: string) => {
-    const target = { directory: props.directory, label: props.name };
-    void copyText(text).then(() => menu.close()).catch((cause) =>
-      report(cause, { actionLabel: "Copying project information", target })
-    );
+  const copyAction = (text: string): ActionControl => ({
+    availability: () => ({ available: true }),
+    subscribe: () => () => {},
+    async run() {
+      const target = { directory: props.directory, label: props.name };
+      try {
+        await copyText(text);
+        menu.close();
+        return { kind: "shown" };
+      } catch (cause) {
+        const facts = { actionLabel: "Copying project information", target };
+        return {
+          kind: "failed",
+          feedback: failureValue(cause, facts) ||
+            errorFeedback("The project information was not copied.", facts)!,
+        };
+      }
+    },
+  });
+  const editAction: ActionControl = {
+    availability: () => ({ available: true }),
+    subscribe: () => () => {},
+    run() {
+      return new Promise((resolve) => {
+        props.onEdit?.(() => menu.close());
+        resolve({ kind: "shown" });
+      });
+    },
   };
   const avatar = () => (
     <ProjectAvatar
@@ -106,36 +121,25 @@ export default function ProjectChip(props: {
       color={props.project?.color}
     />
   );
-  const submenu = (
-    label: string,
-    icon: () => Element,
-    action: string,
-    value: string,
-  ) => (
-    <Menu
-      label={label}
-      tooltip={action === "Copy path"
+  const submenu = (entry: ProjectDetailEntry) => (
+    <MenuItem
+      kind="submenu"
+      label={entry.value}
+      icon={entry.icon}
+      tooltip={entry.copyLabel === "Copy path"
         ? "Checkout path - show the action to copy this path."
         : "Git branch - show the action to copy this branch name."}
-      class="otk-project-chip-submenu"
-      triggerClass="otk-project-chip-menu-row otk-project-chip-submenu-trigger"
-      trigger={
-        <ProjectMenuRow icon={icon} label={label} accessory={<ChevronIcon />} />
-      }
     >
-      <button
-        type="button"
-        class="otk-project-chip-menu-row"
-        {...tooltip(
-          action === "Copy path"
-            ? "Checkout path - copy the full directory path to the clipboard."
-            : "Git branch - copy this branch name to the clipboard.",
-        )}
-        onClick={() => copy(value)}
-      >
-        <ProjectMenuRow icon={CopyIcon} label={action} />
-      </button>
-    </Menu>
+      <MenuItem
+        kind="detail"
+        icon={CopyIcon}
+        label={entry.copyLabel}
+        tooltip={entry.copyLabel === "Copy path"
+          ? "Checkout path - copy the full directory path to the clipboard."
+          : "Git branch - copy this branch name to the clipboard."}
+        action={copyAction(entry.value)}
+      />
+    </MenuItem>
   );
   return (
     <span class="otk-project-chip">
@@ -145,10 +149,7 @@ export default function ProjectChip(props: {
         class="otk-project-chip-menu"
         triggerClass="otk-project-chip-trigger"
         trigger={
-          <>
-            {avatar()}
-            <span class="otk-control-label">{name()}</span>
-          </>
+          <PickerTrigger kind="menu" leading={avatar()} label={name()} />
         }
         control={(control) => menu = control}
         dismissOnAction={false}
@@ -172,45 +173,43 @@ export default function ProjectChip(props: {
           </h2>
           <Show when={props.project?.repository}>
             {(label) => (
-              <div class="otk-project-chip-menu-row">
-                <ProjectMenuRow icon={FolderIcon} label={label()} />
-              </div>
+              <MenuItem kind="fact" icon={FolderIcon} label={label()} />
             )}
           </Show>
           <Show when={props.repository?.branch}>
-            {(branch) => submenu(branch(), BranchIcon, "Copy branch", branch())}
+            {(branch) =>
+              submenu({
+                value: branch(),
+                icon: BranchIcon,
+                copyLabel: "Copy branch",
+              })}
           </Show>
           <Show when={props.repository?.changes}>
             {(changes) => (
-              <div class="otk-project-chip-menu-row">
-                <ProjectMenuRow icon={ChangesIcon} label={changes()} />
-              </div>
+              <MenuItem kind="fact" icon={ChangesIcon} label={changes()} />
             )}
           </Show>
           <Show when={props.project?.machine}>
             {(label) => (
-              <div class="otk-project-chip-menu-row">
-                <ProjectMenuRow icon={MachineIcon} label={label()} />
-              </div>
+              <MenuItem kind="fact" icon={MachineIcon} label={label()} />
             )}
           </Show>
           <Show when={props.directory}>
             {(directory) =>
-              submenu(directory(), FolderIcon, "Copy path", directory())}
+              submenu({
+                value: directory(),
+                icon: FolderIcon,
+                copyLabel: "Copy path",
+              })}
           </Show>
           <Show when={props.onEdit}>
-            <button
-              type="button"
-              class="otk-project-chip-menu-row"
-              {...tooltip(
-                "Project settings - open the editor for this project's appearance.",
-              )}
-              onClick={() => {
-                props.onEdit?.(() => menu.close());
-              }}
-            >
-              <ProjectMenuRow icon={SettingsIcon} label="Edit project" />
-            </button>
+            <MenuItem
+              kind="detail"
+              icon={SettingsIcon}
+              label="Edit project"
+              tooltip="Project settings - open the editor for this project's appearance."
+              action={editAction}
+            />
           </Show>
         </div>
       </Menu>

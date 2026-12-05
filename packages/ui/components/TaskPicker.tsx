@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { Show } from "solid-js";
 import { type ActionControl, type InboxTab, lamp } from "@otk/client";
-import ActionButton from "./ActionButton.tsx";
+import MenuItem from "./surface/MenuItem.tsx";
 import ListPicker, { type ListPickerControl } from "./ListPicker.tsx";
 import StatusLight from "./StatusLight.tsx";
 import { PlusIcon } from "./ChromeIcons.tsx";
@@ -87,27 +87,25 @@ export default function TaskPicker(props: {
       footer={
         <div class="otk-program-picker-footer">
           <Show when={props.sourceTask}>
-            <ActionButton
+            <MenuItem
+              kind="action"
+              label="Discovered"
               tooltip="Discovered - move this session out of its task."
               action={choiceAction({ kind: "discovered" })}
-            >
-              <span aria-hidden="true">
-                <StatusLight
-                  small
-                  state={lamp(
-                    props.discovered?.lamp,
-                  )}
-                />
-              </span>
-              Discovered
-            </ActionButton>
+              statusIndicator={
+                <span aria-hidden="true">
+                  <StatusLight small state={lamp(props.discovered?.lamp)} />
+                </span>
+              }
+            />
           </Show>
-          <ActionButton
+          <MenuItem
+            kind="action"
+            label="New task..."
             tooltip="New task - create a task for this session."
             action={choiceAction({ kind: "new" })}
-          >
-            <PlusIcon /> New task...
-          </ActionButton>
+            icon={PlusIcon}
+          />
         </div>
       }
     />

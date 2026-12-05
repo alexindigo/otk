@@ -15,41 +15,57 @@ import type { location, selection } from "./selection.ts";
 import { commandHints, useCommandPorts } from "../keyboard/context.tsx";
 import { tooltip } from "./tooltip.ts";
 
-/** Availability and execution are one input; callers cannot replace the handler. */
-export default function ActionButton(props: {
-  action: ActionControl;
-  /** A composite hit target may choose among the same owner's actions. */
-  hitAction?(event: MouseEvent | KeyboardEvent): ActionControl;
-  class?: string;
-  label?: string;
-  title?: string;
-  autofocus?: boolean;
-  tabindex?: number;
-  descriptionID?: string;
-  tooltip?: string;
-  statusDescription?: string;
-  /** Keep an unavailable action in the tab order so its reason can be read. */
-  focusableUnavailable?: boolean;
-  id?: string;
-  inline?: { popup?: "dialog" | "menu"; description?: string };
-  href?: string;
-  ref?(element: HTMLElement): void;
-  selection?: ReturnType<typeof selection>;
-  location?: ReturnType<typeof location>;
-  "data-action"?: string;
-  attributes?: {
-    [attribute: `data-${string}`]: string | number | undefined;
+type ActionPresentation =
+  | {
+    menu?: never;
+    /** Keep an unavailable action in the tab order so its reason can be read. */
+    focusableUnavailable?: boolean;
+    inline?: { popup?: "dialog" | "menu"; description?: string };
+    href?: string;
+    busy?: boolean;
+    /** Keep unavailable controls focusable and show owner-managed status in help. */
+    status?: "owner-tooltip";
+  }
+  | {
+    /** Menu rows leave dismissal to the surface and status to their owner. */
+    menu: { kind: "row" } | { kind: "command"; busy: boolean };
+    focusableUnavailable?: never;
+    inline?: never;
+    href?: never;
+    busy?: never;
+    status?: never;
   };
-  pendingLabel?: string;
-  busy?: boolean;
-  /** Keep unavailable controls focusable and show owner-managed status in help. */
-  status?: "owner-tooltip";
-  unoffered?: Element;
-  children: Element;
-  onShown?(): void;
-  /** Compact surfaces can place feedback in their existing feedback region. */
-  onFeedback?(outcome: Exclude<ActionOutcome, { kind: "shown" }>): void;
-}): Element {
+
+/** Availability and execution are one input; callers cannot replace the handler. */
+export default function ActionButton(
+  props: ActionPresentation & {
+    action: ActionControl;
+    /** A composite hit target may choose among the same owner's actions. */
+    hitAction?(event: MouseEvent | KeyboardEvent): ActionControl;
+    class?: string;
+    label?: string;
+    title?: string;
+    autofocus?: boolean;
+    tabindex?: number;
+    descriptionID?: string;
+    tooltip?: string;
+    statusDescription?: string;
+    id?: string;
+    ref?(element: HTMLElement): void;
+    selection?: ReturnType<typeof selection>;
+    location?: ReturnType<typeof location>;
+    "data-action"?: string;
+    attributes?: {
+      [attribute: `data-${string}`]: string | number | undefined;
+    };
+    pendingLabel?: string;
+    unoffered?: Element;
+    children: Element;
+    onShown?(): void;
+    /** Compact surfaces can place feedback in their existing feedback region. */
+    onFeedback?(outcome: Exclude<ActionOutcome, { kind: "shown" }>): void;
+  },
+): Element {
   const hints = commandHints(useCommandPorts());
   const help = () =>
     [
@@ -77,17 +93,21 @@ export default function ActionButton(props: {
     return value.available ? undefined : value;
   };
   const ownerStatus = () => props.status === "owner-tooltip";
-  const busy = () => pending() || !!props.busy;
+  const busy = () =>
+    props.menu?.kind === "command"
+      ? props.menu.busy
+      : pending() || !!props.busy;
   // Reject repeated activation without blurring the invoking control while
   // the action opens a panel or dialog that needs to remember focus.
   const unavailableOrBusy = () =>
     (!ownerStatus() && !!props.busy) || !availability().available;
   const disabled = () => pending() || unavailableOrBusy();
   const disablesNatively = () =>
-    !ownerStatus() && !props.focusableUnavailable && !props.inline &&
-    props.href === undefined;
+    props.menu?.kind !== "command" && !ownerStatus() &&
+    !props.focusableUnavailable && !props.inline && props.href === undefined;
   const described = () =>
-    !ownerStatus() && !props.onFeedback && (!!unavailable() || busy());
+    !props.menu && !ownerStatus() && !props.onFeedback &&
+    (!!unavailable() || busy());
   const activate = (event: MouseEvent | KeyboardEvent) => {
     if (disabled()) {
       event.preventDefault();
@@ -105,8 +125,8 @@ export default function ActionButton(props: {
     if (props.inline && event.currentTarget instanceof HTMLElement) {
       event.currentTarget.focus({ preventScroll: true });
     }
-    event.stopPropagation();
-    const trackPending = !ownerStatus();
+    if (!props.menu) event.stopPropagation();
+    const trackPending = !props.menu && !ownerStatus();
     if (trackPending) setPending(true);
     const action = props.hitAction?.(event);
     const result = action ? action.run() : props.action.run();
@@ -147,12 +167,18 @@ export default function ActionButton(props: {
         id={props.id}
         type={!props.inline && props.href === undefined ? "button" : undefined}
         href={props.href}
-        role={props.inline ? "button" : undefined}
+        role={props.menu?.kind === "command"
+          ? "menuitem"
+          : props.inline
+          ? "button"
+          : undefined}
         tabindex={props.tabindex ?? (props.inline ? 0 : undefined)}
         data-inline-action={props.inline ? "true" : undefined}
         aria-haspopup={props.inline?.popup}
         {...tooltip(
-          ownerStatus()
+          props.menu
+            ? props.tooltip ?? help()
+            : ownerStatus()
             ? [help(), unavailable()?.reason].filter(Boolean).join(" ")
             : help(),
         )}
@@ -166,7 +192,7 @@ export default function ActionButton(props: {
         aria-disabled={!disablesNatively() || pending()
           ? disabled() ? "true" : ownerStatus() ? "false" : undefined
           : undefined}
-        aria-busy={busy() ? "true" : "false"}
+        aria-busy={busy() ? "true" : props.menu ? undefined : "false"}
         aria-describedby={[
           props.descriptionID,
           described() ? description : undefined,
