@@ -1,12 +1,21 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { createState, type NotificationHub } from "@otk/client";
+import {
+  createState,
+  notificationBody,
+  type NotificationHub,
+  operationFailure,
+  type OperationReportPort,
+} from "@otk/client";
 export type BrowserNotificationStatus =
   | "granted"
   | "default"
   | "denied"
   | "unavailable";
 /** Browser permission is independent from the host's requested preference. */
-export function registerOsChannel(hub: NotificationHub): {
+export function registerOsChannel(
+  hub: NotificationHub,
+  report?: OperationReportPort,
+): {
   state: { status: BrowserNotificationStatus };
   subscribe(
     listener: (state: { status: BrowserNotificationStatus }) => void,
@@ -27,6 +36,18 @@ export function registerOsChannel(hub: NotificationHub): {
     store.update((draft) => {
       draft.status = status();
     });
+  const fail = (cause: unknown) => {
+    if (failed || stopped) return;
+    failed = true;
+    refresh();
+    report?.(operationFailure(cause, {
+      severity: "quiet",
+      facts: {
+        actionLabel: "Showing desktop notifications",
+        reason: "The browser could not deliver desktop notifications.",
+      },
+    }));
+  };
   const active = new Map<string, Notification>();
   const retract = (id: string) => {
     const n = active.get(id);
@@ -41,7 +62,7 @@ export function registerOsChannel(hub: NotificationHub): {
       retract(note.id);
       try {
         const n = new Notification(note.title, {
-          body: note.body,
+          body: notificationBody(note),
           tag: note.id,
           silent: true,
         });
@@ -54,15 +75,13 @@ export function registerOsChannel(hub: NotificationHub): {
           void delivery.invokeDefault();
           globalThis.focus();
         });
-        n.addEventListener("error", () => {
+        n.addEventListener("error", (cause) => {
           if (!delivery.current() || active.get(note.id) !== n) return;
-          failed = true;
-          refresh();
+          fail(cause);
           delivery.unavailable();
         });
-      } catch {
-        failed = true;
-        refresh();
+      } catch (cause) {
+        fail(cause);
         delivery.unavailable();
       }
     },
@@ -78,8 +97,8 @@ export function registerOsChannel(hub: NotificationHub): {
       }
       try {
         await Notification.requestPermission();
-      } catch {
-        failed = true;
+      } catch (cause) {
+        fail(cause);
       }
       if (!stopped) {
         refresh();

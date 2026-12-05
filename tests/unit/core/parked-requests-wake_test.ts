@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { assert, assertEquals } from "@std/assert";
+import type { Harness } from "@otk/harness";
+import {
+  ascendingID,
+  OperationFailure,
+  type RequestEvent,
+} from "@otk/protocol";
+import { OtkDb, Requests, requestsMigrations } from "@otk/store";
+import { register as registerPrompt } from "../../../core/features/prompt.ts";
+import { RequestCoordinator } from "../../../core/requests/coordinator.ts";
+import { withHarnessFailure } from "../../../core/requests/harness-failure.ts";
+import { readExecution } from "../../../core/requests/policies.ts";
+import { RpcRegistry } from "../../../core/ws/registry.ts";
+import { test } from "../../support/resources.ts";
+import { stub } from "./rpc_test.ts";
+import { fixture } from "./support.ts";
+
+declare module "@otk/protocol" {
+  interface RpcMethods {
+    "test.parked": { params: { owner: string }; result: string };
+  }
+}
+
+async function setup(harness: Harness = {} as Harness) {
+  const db = new OtkDb(await fixture(), [requestsMigrations], { busyms: 5000 });
+  const registry = new RpcRegistry(harness, db);
+  const coordinator = new RequestCoordinator({
+    registry,
+    receipts: new Requests(db),
+    policy: {
+      windowms: 10000,
+      retentionms: 10000,
+      maxpending: 8,
+      inputbytes: 10000,
+      resultbytes: 10000,
+      resumebatch: 8,
+      sweepbatch: 8,
+      livenessms: 1000,
+      stoppingms: 1000,
+    },
+  });
+  const events: RequestEvent[] = [];
+  const recipient = {
+    send: (event: RequestEvent) => {
+      events.push(event);
+    },
+    lease: { id: "socket", signal: new AbortController().signal, defer() {} },
+  };
+  await coordinator.start();
+  const window = coordinator.window().id;
+  return {
+    registry,
+    coordinator,
+    events,
+    async request(method: string, params: Record<string, unknown>) {
+      const ref = {
+        id: crypto.randomUUID(),
+        key: crypto.randomUUID(),
+        clientID: crypto.randomUUID(),
+        window,
+      };
+      await coordinator.accept(
+        "local",
+        { t: "request", ref, method, params },
+        recipient,
+      );
+      return ref;
+    },
+    resume(ref: RequestEvent["ref"]) {
+      return coordinator.accept("local", {
+        t: "request.resume",
+        items: [{ ref, after: 0 }],
+      }, recipient);
+    },
+    async close() {
+      await coordinator.stop();
+      db.close();
+    },
+  };
+}
+
+test("an unavailable read without a harness route stays pending for explicit resume", async () => {
+  const { registry, coordinator, request, resume, events, close } =
+    await setup();
+  let reads = 0;
+  registry.register("test.parked", {
+    params: (p) => ({ owner: String(p.owner) }),
+    execution: readExecution(() => ({})),
+    handler: () => {
+      if (++reads === 1) {
+        throw new OperationFailure(
+          "unavailable",
+          "native.unavailable",
+          undefined,
+        );
+      }
+      return "recovered";
+    },
+  });
+  try {
+    const ref = await request("test.parked", { owner: "" });
+    await coordinator.idle();
+    const waiting = events.at(-1);
+    assert(waiting?.t === "request.progress");
+    assertEquals(waiting.progress, { phase: "waiting", code: "working" });
+    coordinator.wake("unrelated", "next-generation");
+    await coordinator.idle();
+    assertEquals(reads, 1);
+    await resume(ref);
+    await coordinator.idle();
+    assertEquals(reads, 2);
+    const result = events.at(-1);
+    assert(result?.t === "request.result");
+    assertEquals(result.outcome, { ok: true, result: "recovered" });
+  } finally {
+    await close();
+  }
+});
+
+test("wake replays all parked reads only on the failed harness's next generation", async () => {
+  const { registry, coordinator, request, events, close } = await setup();
+  let ready = false, attempts = 0;
+  registry.register("test.parked", {
+    params: (p) => ({ owner: String(p.owner) }),
+    execution: readExecution(() => ({})),
+    handler: (_ctx, { owner }) =>
+      withHarnessFailure(owner, () => {
+        attempts++;
+        if (!ready) {
+          throw new OperationFailure(
+            "unavailable",
+            "native.unavailable",
+            undefined,
+          );
+        }
+        return owner;
+      }),
+  });
+  try {
+    coordinator.wake("second", "generation-one");
+    await request("test.parked", { owner: "second" });
+    await request("test.parked", { owner: "second" });
+    await coordinator.idle();
+    assertEquals(
+      events.filter((e) =>
+        e.t === "request.progress" && e.progress.code === "backend-unavailable"
+      ).length,
+      2,
+    );
+    ready = true;
+    coordinator.wake("first", "other-generation");
+    coordinator.wake("second", "generation-one");
+    await coordinator.idle();
+    assertEquals(attempts, 2);
+    coordinator.wake("second", "generation-two");
+    await coordinator.idle();
+    assertEquals(attempts, 4);
+    assertEquals(
+      events.filter((e) => e.t === "request.result" && e.outcome.ok).length,
+      2,
+    );
+  } finally {
+    await close();
+  }
+});
+
+test("wake remembers a reconnect edge before an unavailable attempt unwinds", async () => {
+  const { registry, coordinator, request, events, close } = await setup();
+  let attempts = 0;
+  registry.register("test.parked", {
+    params: (p) => ({ owner: String(p.owner) }),
+    execution: readExecution(() => ({})),
+    handler: (_ctx, { owner }) =>
+      withHarnessFailure(owner, () => {
+        if (++attempts === 1) {
+          coordinator.wake(owner, "next-generation");
+          throw new OperationFailure(
+            "unavailable",
+            "native.unavailable",
+            undefined,
+          );
+        }
+        return owner;
+      }),
+  });
+  try {
+    await request("test.parked", { owner: "second" });
+    await coordinator.idle();
+    assertEquals(attempts, 2);
+    assertEquals(events.at(-1)?.t, "request.result");
+  } finally {
+    await close();
+  }
+});
+
+for (const proof of ["queued", "started", "missing", "failed-read"] as const) {
+  test(`recoverPrompt ${proof} settles the fenced effect without resending`, async () => {
+    let sent = 0, reads = 0;
+    const messageID = ascendingID("msg");
+    const harness = stub({
+      prompt: {
+        prompt: () =>
+          withHarnessFailure("second", () => {
+            sent++;
+            throw new OperationFailure(
+              "unknown",
+              "native.unknown",
+              undefined,
+            );
+          }),
+        abort: () => Promise.resolve(),
+        findSubmission: (session: string, id: string) => {
+          reads++;
+          assertEquals([session, id], ["tstv1-session", messageID]);
+          if (proof === "failed-read") throw new Error("History read failed");
+          return Promise.resolve(
+            proof === "missing" ? undefined : { messageID, state: proof },
+          );
+        },
+      },
+    });
+    const { registry, coordinator, request, events, close } = await setup(
+      harness,
+    );
+    registerPrompt(registry);
+    try {
+      await request("session.prompt", {
+        sessionID: "tstv1-session",
+        messageID,
+        mode: "normal",
+        parts: [{ kind: "text", text: "once" }],
+      });
+      await coordinator.idle();
+      assertEquals(reads, 0);
+      assert(
+        events.some((e) =>
+          e.t === "request.progress" &&
+          e.progress.code === "backend-unavailable"
+        ),
+      );
+      coordinator.wake("second", "next-generation");
+      await coordinator.idle();
+      assertEquals([sent, reads], [1, 1]);
+      const result = events.at(-1);
+      assert(result?.t === "request.result");
+      if (proof === "queued" || proof === "started") {
+        assertEquals(result.outcome, {
+          ok: true,
+          result: { messageID, state: proof },
+        });
+      } else {
+        assert(!result.outcome.ok);
+        assertEquals(result.outcome.error.facts?.outcome, "unknown");
+        assertEquals(result.outcome.error.retry, "none");
+      }
+    } finally {
+      await close();
+    }
+  });
+}

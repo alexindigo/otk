@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
+import { newSessionInTask, seedSessionTask } from "../../pages/crumbs.ts";
+import { taskTab } from "../../pages/task-strip.ts";
+import type { ContentSession } from "@otk/protocol";
 import type { Request } from "@playwright/test";
 
 test.describe("creation ownership", () => {
@@ -21,43 +25,68 @@ test.describe("creation ownership", () => {
           : undefined;
         const frames = await wire(page);
         await openSession(state, page, a.id);
-        await state.controller.call("scenario", {
-          lease: state.lease.lease,
-          action: "freeze",
-        });
-        await page.locator(".otk-project-tabs .otk-new-session").click();
-        await expect.poll(() =>
-          frames.sent.some(({ frame }) => frame.method === "session.create")
-        ).toBe(true);
+        // Establish the native root through normal session admission before
+        // assigning it. The freeze below targets the subsequent creation.
+        const task = await seedSessionTask(state, a.id, "Original task");
+        await expect(taskTab(page, task.id))
+          .toHaveAttribute("aria-selected", "true");
+        // B must be published before the freeze can stall native discovery.
         if (b) {
-          await page.locator(`[data-session="${b.id}"]`).click();
-          await expect(page).toHaveURL(new RegExp(`${b.id}$`));
-          await expect(page.locator(`[data-session="${b.id}"]`))
-            .toHaveAttribute("aria-current", "page");
+          await expect(page.locator(`[data-session="${b.id}"]`)).toBeVisible();
         }
-        await page.locator("textarea[name=prompt]").fill(
-          b ? "Belongs to B" : "Work typed during creation",
+        // Hold the real creation receipt at the owning browser boundary.
+        // Freezing all native traffic also stalls discovery, independently of
+        // whether the creation receipt can still replace the current route.
+        frames.hold((frame, request) =>
+          frame.t === "request.result" &&
+          request?.method === "tasks.createSession"
         );
-        await state.controller.call("scenario", {
-          lease: state.lease.lease,
-          action: "thaw",
-        });
+        let created: ContentSession;
+        try {
+          await newSessionInTask(page).click();
+          const creates = () =>
+            frames.sent.filter(({ frame }) =>
+              frame.method === "tasks.createSession"
+            );
+          await expect.poll(() => creates().length).toBe(1);
+          if (b) {
+            await page.locator(`[data-session="${b.id}"]`).click();
+            await expect(page).toHaveURL(new RegExp(`${b.id}$`));
+            await expect(page.locator(`[data-session="${b.id}"]`))
+              .toHaveAttribute("aria-current", "page");
+          }
+          await promptBox(page).fill(
+            b ? "Belongs to B" : "Work typed during creation",
+          );
+          await expect.poll(() => frames.held.length).toBeGreaterThan(0);
+          const key = creates()[0].frame.ref!.key;
+          // The transport may replay the same terminal result before its ack.
+          expect(new Set(frames.held.map(({ frame }) => frame.ref?.key)))
+            .toEqual(new Set([key]));
+          const outcome = frames.held[0].frame.outcome as {
+            ok: boolean;
+            result: { session: ContentSession };
+          };
+          expect(outcome.ok).toBe(true);
+          created = outcome.result.session;
+          expect(created.directory).toBe(state.directory);
+        } finally {
+          frames.release();
+        }
         if (b) {
+          await expect(page.locator(`[data-session="${created.id}"]`))
+            .toBeVisible();
           await expect(page.locator("[data-session]")).toHaveCount(3);
           await expect(
             page.locator(".otk-session-crumb[aria-current] .otk-crumb-title"),
           ).toHaveText("Newer selection B");
           await expect(page).toHaveURL(`${state.url}/#/local/${b.id}`);
-          await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-            "Belongs to B",
-          );
+          await expectPrompt(promptBox(page), "Belongs to B");
         } else {
-          await expect(page).not.toHaveURL(new RegExp(`${a.id}$`));
-          await expect(page.locator("textarea[name=prompt]")).toHaveValue("");
+          await expect(page).toHaveURL(new RegExp(`${created.id}$`));
+          await expectPrompt(promptBox(page), "");
           await openSession(state, page, a.id);
-          await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-            "Work typed during creation",
-          );
+          await expectPrompt(promptBox(page), "Work typed during creation");
           await expect(
             page.locator(".otk-session-crumb[aria-current] .otk-crumb-title"),
           ).toHaveText("Original A");

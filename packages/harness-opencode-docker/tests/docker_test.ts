@@ -1,0 +1,1036 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
+import { join, relative } from "@std/path";
+import type { Harness, HarnessSink } from "@otk/harness";
+import { OperationFailure } from "@otk/protocol";
+import { dockerConfig } from "../config.ts";
+import {
+  type ContainerTemplate,
+  validateContainerTemplate,
+} from "../template.ts";
+import { SHIPPED_TEMPLATE } from "../templates.ts";
+import { createDockerHarness } from "../harness.ts";
+import { DockerInstance, dockerPaths } from "../instance.ts";
+import type { PodmanRunner } from "../podman.ts";
+import { launchFingerprint, saveSnapshot } from "../snapshot.ts";
+
+const newID = "a".repeat(64);
+const oldID = "b".repeat(64);
+const ok = (stdout = "") => ({ code: 0, stdout, stderr: "" });
+const failed = (stderr = "", code = 125) => ({ code, stdout: "", stderr });
+const info = (version = "2.2.6") => Response.json({ version, pid: 1 });
+const sink = {} as HarnessSink;
+const binaries = { opencode: "/verified/opencode", claude: "/verified/claude" };
+const releases = () => Promise.resolve(binaries);
+const published = (port = 41414) => ok(`127.0.0.1:${port}`);
+
+Deno.test("docker detaches and reattaches without another run", () =>
+  withFixture(async ({ config, paths }) => {
+    const calls: string[] = [];
+    let launched = false;
+    let labels: Record<string, string> = {};
+    let env: string[] = [];
+    const ports = {
+      releases,
+      fetcher: () => Promise.resolve(info()),
+      runner: (async (args) => {
+        calls.push(args[0]);
+        if (args[0] === "port") return published();
+        if (args[1] === "exists") return launched ? ok() : failed("", 1);
+        if (args[1] === "inspect") {
+          return ok(JSON.stringify([{
+            Id: newID,
+            Config: { Labels: labels, Env: env },
+            State: { Status: "running", Running: true },
+            Mounts: [{
+              Type: "bind",
+              Source: paths.home,
+              Destination: config.home,
+              RW: true,
+            }],
+          }]));
+        }
+        if (args[0] === "run") {
+          assert(!args.includes("--rm"));
+          launched = true;
+          labels = Object.fromEntries(
+            args.flatMap((arg, i) =>
+              arg === "--label" ? [args[i + 1].split("=")] : []
+            ),
+          );
+          env = (await Deno.readTextFile(paths.env)).trim().split("\n");
+          return ok(newID);
+        }
+        throw new Error(`Unexpected Podman call: ${args[0]}`);
+      }) satisfies PodmanRunner,
+    };
+    const signal = new AbortController().signal;
+    const first = new DockerInstance(config, ports);
+    await first.start(signal);
+    const before = await Deno.readTextFile(paths.serviceFile);
+    await first.stop();
+    const second = new DockerInstance(config, ports);
+    await second.start(signal);
+    assert(second.running);
+    assertEquals(await Deno.readTextFile(paths.serviceFile), before);
+    assertEquals(calls, [
+      "container",
+      "run",
+      "port",
+      "container",
+      "container",
+      "port",
+    ]);
+    await second.stop();
+  }));
+
+Deno.test("legacy Other reattaches to its original single-port launch without Podman relaunch", () =>
+  withFixture(async ({ resolve }) => {
+    const config = await resolve({}, "other");
+    const paths = dockerPaths(config);
+    const snapshot = {
+      config,
+      id: oldID,
+      port: 41414,
+      password: "b".repeat(64),
+      stopped: false,
+    };
+    const url = "http://127.0.0.1:41414";
+    await Deno.mkdir(paths.home, { recursive: true });
+    await Deno.mkdir(paths.control, { recursive: true });
+    await saveSnapshot(snapshot);
+    await Deno.writeTextFile(
+      paths.serviceFile,
+      JSON.stringify({
+        id: crypto.randomUUID(),
+        url,
+        version: "2.2.6",
+        password: snapshot.password,
+        pid: 1,
+      }),
+      { mode: 0o600 },
+    );
+    const instance = new DockerInstance(config, {
+      fetcher: (input) => {
+        assertEquals(input, `${url}/api/info`);
+        return Promise.resolve(info());
+      },
+      runner: async (args) => {
+        assertEquals(args[0], "container");
+        assertEquals(args[2], "otk-oc-other");
+        if (args[1] === "exists") return ok();
+        assertEquals(args[1], "inspect");
+        return ok(JSON.stringify([{
+          Id: oldID,
+          Config: {
+            Labels: {
+              "otk.instance": "other",
+              "otk.data": config.data,
+              "otk.launch": await launchFingerprint(snapshot),
+            },
+            Env: [
+              `OPENCODE_PASSWORD=${snapshot.password}`,
+              `OTK_OPENCODE_SERVER=${url}`,
+            ],
+          },
+          State: { Status: "running", Running: true },
+          Mounts: [{
+            Type: "bind",
+            Source: paths.home,
+            Destination: config.home,
+            RW: true,
+          }],
+        }]));
+      },
+    });
+    await instance.start(new AbortController().signal);
+    assert(instance.running);
+    assertEquals((await Deno.stat(paths.activeServiceFile)).isFile, true);
+    await instance.stop();
+  }));
+
+Deno.test("docker will not launch a second writer when the recorded ID was renamed", () =>
+  withFixture(async ({ config }) => {
+    const { runner, calls } = fakeContainer(config);
+    const signal = new AbortController().signal;
+    const opts = { releases, runner, fetcher: () => Promise.resolve(info()) };
+    const first = new DockerInstance(config, opts);
+    await first.start(signal);
+    await first.stop();
+    const second = new DockerInstance(config, {
+      ...opts,
+      runner: (args, options) =>
+        args[1] === "exists" && args[2] === "otk-oc-work"
+          ? Promise.resolve(failed("", 1))
+          : runner(args, options),
+    });
+    await assertRejects(() => second.start(signal), Error, "different name");
+    assertEquals(
+      calls.filter((args) => args[0] !== "container").map((args) => args[0]),
+      ["run", "port"],
+    );
+    assertEquals(calls.at(-1), ["container", "exists", newID]);
+  }));
+
+Deno.test("docker login hint augments only structured provider-auth prompt rejection", () =>
+  withFixture(async ({ root, config }) => {
+    let failure: OperationFailure;
+    const backend = inner();
+    const harness = createDockerHarness({
+      config,
+      releases,
+      statePath: root,
+      fetcher: () => Promise.resolve(info()),
+      makeInner: () => ({
+        ...backend,
+        capabilities: {
+          prompt: {
+            prompt: () => Promise.reject(failure),
+            abort: () => Promise.resolve(),
+          },
+        },
+      }),
+      runner: (args, opts) => {
+        if (args[0] === "container") return Promise.resolve(failed("", 1));
+        if (args[0] === "run") return Promise.resolve(ok(newID));
+        if (args[0] === "port") return Promise.resolve(published());
+        if (args[0] === "wait") return whenAborted(opts?.signal);
+        return Promise.resolve(ok());
+      },
+    });
+    const prompt = () =>
+      harness.capabilities.prompt!.prompt({
+        sessionID: "x",
+        parts: [],
+        mode: "normal",
+      });
+    await harness.core.start(sink);
+    try {
+      const shape = { detail: { kind: "ProviderAuthError" } };
+      failure = new OperationFailure("rejected", "native.rejected", shape, {
+        reason: "Connect provider",
+        status: 403,
+      });
+      const hinted = await assertRejects(prompt, OperationFailure);
+      assertEquals(hinted.diagnosticID, failure.diagnosticID);
+      assertEquals(hinted.cause, shape);
+      assertEquals(hinted.facts?.status, 403);
+      assertEquals(
+        hinted.facts?.reason,
+        "Connect provider\nLog in: podman exec -it otk-oc-work opencode auth login; podman exec -it otk-oc-work claude auth login --claudeai",
+      );
+      failure = new OperationFailure("rejected", "native.rejected", {
+        detail: { kind: "UnauthorizedError" },
+      }, { reason: "ProviderAuthError" });
+      assertEquals(await assertRejects(prompt, OperationFailure), failure);
+      failure = new OperationFailure("unknown", "native.unknown", shape);
+      assertEquals(await assertRejects(prompt, OperationFailure), failure);
+    } finally {
+      await harness.core.stop();
+    }
+  }));
+
+async function withFixture(
+  run: (value: Awaited<ReturnType<typeof fixture>>) => Promise<void>,
+) {
+  const root = await Deno.makeTempDir();
+  try {
+    await run(await fixture(root));
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+}
+
+async function fixture(root: string) {
+  const env = { HOME: root, XDG_DATA_HOME: join(root, "xdg-data") };
+  const settings: ContainerTemplate = {
+    ...SHIPPED_TEMPLATE,
+    name: "fixture",
+    image: "localhost/custom",
+    mounts: ["~/project"],
+    readonly: ["~/assets"],
+    opencode_config: "~/.config/opencode/overlay.json",
+    env: ["KEY=dont-log-this"],
+  };
+  await Deno.mkdir(join(root, "project"));
+  await Deno.mkdir(join(root, "assets"));
+  await Deno.mkdir(join(root, ".config/opencode"), { recursive: true });
+  await Deno.writeTextFile(
+    join(root, ".config/opencode/AGENTS.md"),
+    "shared docs",
+  );
+  await Deno.writeTextFile(join(root, ".config/opencode/overlay.json"), "{}");
+  const resolve = async (overrides = {}, instance = "work") =>
+    await dockerConfig(
+      validateContainerTemplate({ ...settings, ...overrides }, "fixture"),
+      instance,
+      env,
+    );
+  const config = await resolve();
+  return { root, config, resolve, paths: dockerPaths(config) };
+}
+
+const whenAborted = (signal?: AbortSignal) =>
+  new Promise<ReturnType<typeof ok>>((resolve) => {
+    if (signal?.aborted) resolve(ok());
+    else signal?.addEventListener("abort", () => resolve(ok()), { once: true });
+  });
+
+function inner(core: Partial<Harness["core"]> = {}): Harness {
+  return {
+    capabilities: {},
+    storage() {},
+    core: {
+      kind: "stock",
+      version: "2.2.6",
+      start: () => Promise.resolve(),
+      stop: () => Promise.resolve(),
+      ...core,
+    } as Harness["core"],
+  };
+}
+
+Deno.test("docker config validation and XDG paths", () =>
+  withFixture(async ({ root, config, resolve }) => {
+    assertEquals(config.data, join(root, "xdg-data/otk/instances/work"));
+    assertEquals(config.label, SHIPPED_TEMPLATE.label);
+    assertEquals(config.mounts, [join(root, "project")]);
+    assertEquals(config.releases, join(root, "xdg-data/otk/releases"));
+    assertEquals(
+      dockerPaths(config).db,
+      join(config.data, "home/.local/share/opencode/opencode.db"),
+    );
+    for (const id of ["", "UPPER", "a".repeat(25)]) {
+      await assertRejects(() => resolve({}, id), Error, "instance:");
+    }
+    const invalid = [
+      { network: "bridge" },
+      { mounts: [] },
+      { mounts: ["~/missing"] },
+      { mounts: ["~/../outside"] },
+      { mounts: [`${root}/../outside`] },
+      { mounts: ["relative"] },
+      { mounts: ["~/.config/opencode/overlay.json"] },
+      { readonly: ["~/missing"] },
+      { readonly: ["~/.config/opencode"] },
+      { shared: ["~/xdg-data"] },
+      { opencode_config: "~/missing" },
+      { env: ["MISSING_EQUALS"] },
+      { env: ["HOME=/wrong"] },
+      { env: ["KEY=multiline\nVALUE=2"] },
+      { env: ["KEY=a", "KEY=b"] },
+      { image: "--privileged" },
+    ];
+    for (const value of invalid) {
+      await assertRejects(() => resolve(value), Error, Object.keys(value)[0]);
+    }
+  }));
+
+Deno.test("docker prepares the complete private home directory set before Podman runs", () =>
+  withFixture(async ({ root, resolve, paths }) => {
+    const destinations = [
+      ".local/state/opencode-v2/overlays",
+      ".local/share/opencode-v2-plugins/extensions",
+    ];
+    for (const dest of destinations) {
+      await Deno.mkdir(join(root, dest), { recursive: true });
+    }
+    await Deno.writeTextFile(join(root, destinations[0], "overlay.json"), "{}");
+    // Outside HOME (a sibling of this fixture's HOME), so no private mkdir.
+    const outside = await Deno.makeTempDir();
+    try {
+      const config = await resolve({
+        shared: ["~/.config/opencode", ...destinations.map((p) => `~/${p}`)],
+        readonly: ["~/assets", outside],
+        opencode_config: `~/${destinations[0]}/overlay.json`,
+      });
+      const harness = createDockerHarness({
+        config,
+        releases,
+        statePath: root,
+        fetcher: () => Promise.resolve(info()),
+        makeInner: () => inner(),
+        runner: async (args, opts) => {
+          if (args[0] === "container") return failed("", 1);
+          if (args[0] === "port") return published();
+          if (args[0] === "wait") return await whenAborted(opts?.signal);
+          if (args[0] !== "run") return ok();
+          const dirs: string[] = [];
+          async function collect(parent: string) {
+            for await (const child of Deno.readDir(parent)) {
+              const path = join(parent, child.name);
+              assert(child.isDirectory, path);
+              dirs.push(relative(paths.home, path));
+              await collect(path);
+            }
+          }
+          await collect(paths.home);
+          assertEquals(dirs.sort(), [
+            ".cache",
+            ".cache/opencode",
+            ".cache/opencode/tmp",
+            ".config",
+            ".config/opencode",
+            ".local",
+            ".local/share",
+            ".local/share/opencode",
+            ".local/share/opencode-v2-plugins",
+            ".local/share/opencode-v2-plugins/extensions",
+            ".local/state",
+            ".local/state/opencode",
+            ".local/state/opencode-v2",
+            ".local/state/opencode-v2/overlays",
+            "assets",
+            "project",
+          ]);
+          return ok(newID);
+        },
+      });
+      try {
+        await harness.core.start(sink);
+      } finally {
+        await harness.core.stop();
+      }
+    } finally {
+      await Deno.remove(outside);
+    }
+  }));
+
+Deno.test("docker refuses private home symlinks before launching a container", () =>
+  withFixture(async ({ root, config, paths }) => {
+    const outside = join(root, "outside");
+    await Deno.mkdir(outside);
+    await Deno.mkdir(paths.home, { recursive: true });
+    await Deno.symlink(outside, join(paths.home, ".local"));
+    const harness = createDockerHarness({
+      config,
+      releases,
+      statePath: root,
+      makeInner: () => inner(),
+      runner: (args) => {
+        assertEquals(args, ["container", "exists", "otk-oc-work"]);
+        return Promise.resolve(failed("", 1));
+      },
+    });
+    await assertRejects(
+      () => harness.core.start(sink),
+      Error,
+      "Docker private home path is not a real directory",
+    );
+    for await (const entry of Deno.readDir(outside)) {
+      throw new Error(
+        `unexpected directory outside private home: ${entry.name}`,
+      );
+    }
+  }));
+
+for (const network of ["host", "pasta"] as const) {
+  Deno.test(`docker ${network} argv and registration/inner lifecycle ordering`, () =>
+    withFixture(async ({ root, resolve, paths }) => {
+      const config = await resolve({ network });
+      const trace: string[] = [];
+      const logs: string[] = [];
+      const runner: PodmanRunner = async (args, opts) => {
+        trace.push(args[0]);
+        switch (args[0]) {
+          case "container":
+            return failed("", 1);
+          case "port":
+            assertEquals(args, ["port", newID, "4096/tcp"]);
+            return ok("127.0.0.1:41414");
+          case "run": {
+            const env = await Deno.readTextFile(paths.env);
+            assertStringIncludes(env, `HOME=${root}\n`);
+            assertStringIncludes(
+              env,
+              `OPENCODE_DB=${root}/.local/share/opencode/opencode.db\n`,
+            );
+            assertStringIncludes(
+              env,
+              `OPENCODE_CONFIG=${root}/.config/opencode/overlay.json\n`,
+            );
+            assertStringIncludes(env, "KEY=dont-log-this\n");
+            assertStringIncludes(
+              env,
+              `OTK_OPENCODE_SERVER=http://127.0.0.1:${
+                network === "pasta" ? 4096 : 41414
+              }\n`,
+            );
+            assertStringIncludes(
+              await Deno.readTextFile(paths.cli),
+              'exec /usr/local/lib/otk/opencode --server "$OTK_OPENCODE_SERVER" "$@"',
+            );
+            assertEquals((await Deno.stat(paths.cli)).mode! & 0o777, 0o700);
+            assertEquals((await Deno.stat(paths.env)).mode! & 0o777, 0o600);
+            assertEquals((await Deno.stat(paths.control)).mode! & 0o777, 0o700);
+            const zip = args.indexOf("--cidfile") + 1;
+            assertStringIncludes(args[zip], `${paths.control}/run-`);
+            const launchLabel = args.find((arg) =>
+              /^otk\.launch=[0-9a-f]{64}$/.test(arg)
+            );
+            assert(launchLabel);
+            assertEquals(args, [
+              "run",
+              "-d",
+              "--init",
+              "--name",
+              "otk-oc-work",
+              "--hostname",
+              "otk-oc-work",
+              "--label",
+              "otk.instance=work",
+              "--label",
+              `otk.data=${config.data}`,
+              "--label",
+              launchLabel,
+              "--userns=keep-id",
+              network === "pasta"
+                ? "--network=pasta:-a,10.0.2.15,-n,24,-g,10.0.2.2"
+                : "--network=host",
+              "--env-file",
+              paths.env,
+              "--cidfile",
+              args[zip],
+              "--workdir",
+              `${root}/project`,
+              ...(network === "pasta" ? ["-p", "127.0.0.1::4096"] : []),
+              "-v",
+              `${paths.home}:${root}:rw`,
+              "-v",
+              `${root}/.config/opencode:${root}/.config/opencode:rw`,
+              "-v",
+              `${root}/assets:${root}/assets:ro`,
+              "-v",
+              `${root}/project:${root}/project:rw`,
+              "-v",
+              `${binaries.opencode}:/usr/local/lib/otk/opencode:ro`,
+              "-v",
+              `${paths.cli}:/usr/local/bin/opencode:ro`,
+              "-v",
+              `${binaries.claude}:/usr/local/bin/claude:ro`,
+              "--entrypoint",
+              "/usr/local/lib/otk/opencode",
+              config.image,
+              "serve",
+              "--hostname",
+              network === "host" ? "127.0.0.1" : "0.0.0.0",
+              "--port",
+              network === "pasta" ? "4096" : "41414",
+            ]);
+            return ok(newID);
+          }
+          case "wait":
+            return await whenAborted(opts?.signal);
+          case "stop":
+            assertEquals(args, ["stop", "-t", "10", "--ignore", newID]);
+            assert((await Deno.stat(paths.serviceFile)).isFile);
+            return ok();
+          default:
+            throw new Error(`unexpected ${args[0]}`);
+        }
+      };
+      let password = "";
+      const stock = inner({
+        start: async (received) => {
+          assertEquals(received, sink);
+          trace.push("inner.start");
+          const record = JSON.parse(await Deno.readTextFile(paths.serviceFile));
+          assertEquals(record.url, "http://127.0.0.1:41414");
+          assertEquals(record.version, "2.2.6");
+          assertEquals(record.pid, 1);
+          assertEquals(record.password, password);
+          assert(record.id.length > 20);
+          assertEquals(
+            (await Deno.stat(paths.serviceFile)).mode! & 0o777,
+            0o600,
+          );
+        },
+        stop: () => {
+          trace.push("inner.stop");
+          return Promise.resolve();
+        },
+      });
+      const harness = createDockerHarness({
+        config,
+        releases: () => {
+          trace.push("releases");
+          return releases();
+        },
+        statePath: root,
+        runner,
+        makeInner: (value) => {
+          assertEquals(value, {
+            serviceFile: paths.activeServiceFile,
+            db: paths.db,
+            statePath: root,
+          });
+          return stock;
+        },
+        choosePort: () => 41414,
+        fetcher: (input, init) => {
+          trace.push("ready");
+          assertEquals(input, "http://127.0.0.1:41414/api/info");
+          password = atob(
+            new Headers(init?.headers).get("authorization")!.slice(6),
+          ).slice(9);
+          assert(/^[a-f0-9]{64}$/.test(password));
+          return Promise.resolve(info());
+        },
+        log: (_level, message) => logs.push(message),
+      });
+      const { containerTerminal, callbacks, ...delegated } =
+        harness.capabilities;
+      assertEquals(delegated, stock.capabilities);
+      assert(callbacks);
+      assertEquals(containerTerminal!.status().available, false);
+      await harness.core.start(sink);
+      assertEquals(containerTerminal!.status(), { available: true });
+      assertEquals(
+        containerTerminal!.launch("/Some Project", "xterm-256color"),
+        {
+          argv: [
+            "podman",
+            "exec",
+            "-it",
+            "-w",
+            "/Some Project",
+            "-e",
+            "TERM=xterm-256color",
+            "otk-oc-work",
+            "bash",
+            "-l",
+          ],
+        },
+      );
+      await harness.core.stop();
+      assertEquals(containerTerminal!.status().available, false);
+      await harness.core.stop();
+      assertEquals(trace, [
+        "container",
+        "releases",
+        "run",
+        ...(network === "pasta" ? ["port"] : []),
+        "ready",
+        "inner.start",
+        "wait",
+        "inner.stop",
+      ]);
+      assertStringIncludes(
+        logs.join("\n"),
+        "podman exec -it otk-oc-work opencode auth login;",
+      );
+      assertStringIncludes(
+        logs.join("\n"),
+        "Attach: podman exec -it otk-oc-work opencode",
+      );
+      assertStringIncludes(
+        logs.join("\n"),
+        "podman exec -it otk-oc-work claude auth login --claudeai",
+      );
+      assert(
+        !logs.some((line) =>
+          line.includes(password) || line.includes("dont-log-this")
+        ),
+      );
+      await assertRejects(
+        () => Deno.stat(paths.activeServiceFile),
+        Deno.errors.NotFound,
+      );
+      for (const path of [paths.serviceFile, paths.env, paths.cli]) {
+        assert((await Deno.stat(path)).isFile);
+      }
+    }));
+}
+
+function fakeContainer(config: Awaited<ReturnType<typeof dockerConfig>>) {
+  const paths = dockerPaths(config);
+  const calls: Array<readonly string[]> = [];
+  const container = {
+    Id: newID,
+    Config: { Labels: {} as Record<string, string>, Env: [] as string[] },
+    State: { Status: "running", Running: true },
+    Mounts: [{
+      Type: "bind",
+      Source: paths.home,
+      Destination: config.home,
+      RW: true,
+    }],
+  };
+  let present = false;
+  const runner: PodmanRunner = async (args, opts) => {
+    calls.push(args);
+    if (args[1] === "exists") return present ? ok() : failed("", 1);
+    if (args[1] === "inspect") return ok(JSON.stringify([container]));
+    if (args[0] === "port") return published();
+    if (args[0] === "run") {
+      present = true;
+      container.Config = {
+        Labels: Object.fromEntries(
+          args.flatMap((arg, i) =>
+            arg === "--label" ? [args[i + 1].split("=")] : []
+          ),
+        ),
+        Env: (await Deno.readTextFile(paths.env)).trim().split("\n"),
+      };
+      container.State = { Status: "running", Running: true };
+      return ok(newID);
+    }
+    if (args[0] === "wait") return await whenAborted(opts?.signal);
+    assertEquals(args.at(-1), container.Id);
+    if (args[0] === "stop") {
+      container.State = { Status: "exited", Running: false };
+    } else if (args[0] === "start") {
+      container.State = { Status: "running", Running: true };
+    } else if (args[0] === "rm") {
+      assert(!container.State.Running);
+      assertEquals(args, ["rm", container.Id]);
+      present = false;
+    } else throw new Error(`Unexpected Podman call: ${args[0]}`);
+    return ok();
+  };
+  return { container, runner, calls };
+}
+
+for (
+  const mismatch of [
+    "instance",
+    "data",
+    "install",
+    "ID",
+    "bind",
+    "registration",
+    "port",
+    "auth",
+    "version",
+  ] as const
+) {
+  Deno.test(`docker needs recovery on wrong ${mismatch} without touching live work`, () =>
+    withFixture(async ({ root, config, paths }) => {
+      const { container, runner, calls } = fakeContainer(config);
+      const statuses: string[] = [];
+      let innerStarts = 0;
+      let probes = 0;
+      let wrongPort = false;
+      const opts = {
+        config,
+        releases,
+        runner: ((args, options) =>
+          wrongPort && args[0] === "port"
+            ? Promise.resolve(published(41415))
+            : runner(args, options)) satisfies PodmanRunner,
+        statePath: root,
+        makeInner: () =>
+          inner({
+            start: () => {
+              ++innerStarts;
+              return Promise.resolve();
+            },
+          }),
+        status: (status: string) =>
+          statuses.push(status),
+      };
+      const first = createDockerHarness({
+        ...opts,
+        fetcher: () => Promise.resolve(info()),
+      });
+      await first.core.start(sink);
+      await first.core.stop();
+      wrongPort = mismatch === "port";
+      if (
+        mismatch === "instance" || mismatch === "data" || mismatch === "install"
+      ) {
+        container.Config.Labels[`otk.${mismatch}`] = "wrong";
+      }
+      if (mismatch === "ID") container.Id = oldID;
+      if (mismatch === "bind") container.Mounts[0].Source = root;
+      if (mismatch === "registration") {
+        const record = JSON.parse(await Deno.readTextFile(paths.serviceFile));
+        await Deno.writeTextFile(
+          paths.serviceFile,
+          JSON.stringify({ ...record, password: "wrong" }),
+        );
+      }
+      const before = await Deno.readTextFile(paths.serviceFile);
+      const offset = calls.length;
+      const second = createDockerHarness({
+        ...opts,
+        fetcher: () => {
+          ++probes;
+          return Promise.resolve(
+            mismatch === "auth"
+              ? new Response(null, { status: 401 })
+              : info("2.3.0"),
+          );
+        },
+      });
+      await second.core.start(sink);
+      assertEquals(statuses.at(-1), "needs-recovery");
+      assertEquals(innerStarts, 1);
+      assertEquals(
+        probes,
+        mismatch === "auth" || mismatch === "version" ? 1 : 0,
+      );
+      await second.core.stop();
+      assertEquals(
+        calls.slice(offset).filter((args) => args[0] !== "port").map((args) =>
+          args[1]
+        ),
+        [
+          "exists",
+          "inspect",
+        ],
+      );
+      assertEquals(await Deno.readTextFile(paths.serviceFile), before);
+      await assertRejects(
+        () => Deno.stat(paths.activeServiceFile),
+        Deno.errors.NotFound,
+      );
+    }));
+}
+
+for (const matches of [true, false]) {
+  Deno.test(`docker explicit Stop persists and Start ${matches ? "reuses" : "recreates"} the stopped launch`, () =>
+    withFixture(async ({ config, resolve, paths }) => {
+      const { container, runner, calls } = fakeContainer(config);
+      const ports = {
+        releases,
+        runner,
+        fetcher: () => Promise.resolve(info()),
+      };
+      const signal = new AbortController().signal;
+      const first = new DockerInstance(config, ports);
+      await first.start(signal);
+      await first.halt(signal);
+      assertEquals(calls.at(-1), ["stop", "-t", "10", newID]);
+      const edited = await resolve({
+        image: "localhost/edited",
+        network: "host",
+      });
+      const second = new DockerInstance(edited, ports);
+      const offset = calls.length;
+      await second.start(signal);
+      assert(!second.running);
+      assertEquals(calls.slice(offset).map((args) => args[0]), [
+        "container",
+        "container",
+      ]);
+      if (!matches) container.Config.Labels["otk.launch"] = "wrong";
+      await second.start(signal, true);
+      assert(second.running);
+      const effects = calls.slice(offset).filter((args) =>
+        args[0] !== "container"
+      );
+      if (matches) {
+        assertEquals(effects, [["start", newID], ["port", newID, "4096/tcp"]]);
+      } else {
+        assertEquals(effects.map((args) => args[0]), ["rm", "run", "port"]);
+        assert(
+          effects[1].includes(config.image) &&
+            !effects[1].includes(edited.image),
+        );
+      }
+      assertEquals(
+        (await Deno.stat(join(paths.control, "launch.json"))).mode! & 0o777,
+        0o600,
+      );
+      await second.stop();
+    }));
+}
+
+Deno.test("docker partial startup detaches, preserves a launched ID, and redacts errors", () =>
+  withFixture(async ({ root, resolve, paths }) => {
+    for (
+      const stage of [
+        "validation",
+        "releases",
+        "container",
+        "run",
+        "version",
+        "timeout",
+        "registration",
+        "inner",
+      ] as const
+    ) {
+      const config = await resolve();
+      const trace: string[] = [], logs: string[] = [];
+      let password = "";
+      const harness = createDockerHarness({
+        config,
+        releases: () => {
+          if (stage !== "releases") return releases();
+          trace.push("releases");
+          return Promise.reject(new Error("RELEASES"));
+        },
+        statePath: root,
+        log: (_level, line) => logs.push(line),
+        readyTimeout: stage === "timeout" ? 5 : 1000,
+        makeInner: () =>
+          inner({
+            start: () => {
+              trace.push("inner.start");
+              return Promise.reject(new Error("INNER"));
+            },
+            stop: () => {
+              trace.push("inner.stop");
+              return Promise.resolve();
+            },
+          }),
+        fetcher: async () => {
+          if (stage === "registration") await Deno.mkdir(paths.serviceFile);
+          return stage === "timeout"
+            ? new Response(null, { status: 401 })
+            : info(stage === "version" ? "2.3.0" : undefined);
+        },
+        runner: async (args) => {
+          const [verb] = args;
+          trace.push(verb);
+          if (verb === "container") {
+            return failed("", stage === "container" ? 125 : 1);
+          }
+          if (verb === "run") {
+            password = /^OPENCODE_PASSWORD=(.+)$/m.exec(
+              await Deno.readTextFile(paths.env),
+            )![1];
+            if (stage === "run") {
+              await Deno.writeTextFile(
+                args[args.indexOf("--cidfile") + 1],
+                newID,
+              );
+              return failed(`RUN: ${password} dont-log-this`);
+            }
+            return ok(newID);
+          }
+          if (verb === "logs") {
+            return ok(
+              `SECRET LOG: ${password} ${
+                btoa(`opencode:${password}`)
+              } dont-log-this`,
+            );
+          }
+          if (verb === "port") return published();
+          if (verb === "stop") {
+            assertEquals(args.at(-1), newID);
+            return ok();
+          }
+          throw new Error(`unexpected ${verb}`);
+        },
+      });
+      if (stage === "validation") await Deno.remove(config.mounts[0]);
+      const recovery = ["version", "timeout", "registration"].includes(stage);
+      const error = recovery
+        ? (await harness.core.start(sink), logs.join("\n"))
+        : await assertRejects(() => harness.core.start(sink));
+      await harness.core.stop();
+      if (stage === "validation") {
+        assertEquals(trace, ["container"]);
+        await Deno.mkdir(config.mounts[0]);
+      }
+      if (stage === "releases") assertEquals(trace, ["container", "releases"]);
+      if (stage === "container") assertEquals(trace, ["container"]);
+      if (stage === "run") {
+        assertEquals(trace, ["container", "run"]);
+        assertStringIncludes(String(error), "RUN:");
+      }
+      if (recovery) {
+        assertEquals(trace, ["container", "run", "port", "logs"]);
+        assertStringIncludes(
+          String(error),
+          "SECRET LOG: [redacted] [redacted] [redacted]",
+        );
+      }
+      if (stage === "inner") {
+        assertEquals(trace, [
+          "container",
+          "run",
+          "port",
+          "inner.start",
+          "inner.stop",
+        ]);
+      }
+      assert(!String(error).includes("dont-log-this"));
+      if (password) assert(!String(error).includes(password));
+      await assertRejects(
+        () => Deno.stat(paths.activeServiceFile),
+        Deno.errors.NotFound,
+      );
+      if (trace.includes("run")) {
+        const launch = join(paths.control, "launch.json");
+        assertEquals(JSON.parse(await Deno.readTextFile(launch)).id, newID);
+        assert((await Deno.stat(paths.env)).isFile);
+        await Deno.remove(launch);
+      }
+      if (stage === "registration") await Deno.remove(paths.serviceFile);
+    }
+  }));
+
+Deno.test("docker watcher retries with capped backoff, rotates registration, and joins on stop", () =>
+  withFixture(async ({ root, config, paths }) => {
+    const sleeps: number[] = [];
+    const initialExit = Promise.withResolvers<ReturnType<typeof ok>>();
+    const restarted = Promise.withResolvers<void>();
+    let runs = 0, innerStarts = 0;
+    const harness = createDockerHarness({
+      config,
+      releases,
+      statePath: root,
+      makeInner: () =>
+        inner({
+          start: () => {
+            ++innerStarts;
+            return Promise.resolve();
+          },
+        }),
+      fetcher: () => Promise.resolve(info()),
+      sleep: (ms) => {
+        sleeps.push(ms);
+        return Promise.resolve();
+      },
+      runner: (args, opts) => {
+        if (args[0] === "container") return Promise.resolve(failed("", 1));
+        if (args[0] === "run") {
+          ++runs;
+          return Promise.resolve(
+            runs === 1 ? ok(oldID) : runs < 9 ? failed() : ok(newID),
+          );
+        }
+        if (args[0] === "port") return Promise.resolve(published(39999 + runs));
+        if (args[0] === "wait") {
+          if (args[1] === oldID) return initialExit.promise;
+          restarted.resolve();
+          return whenAborted(opts?.signal);
+        }
+        return Promise.resolve(ok());
+      },
+    });
+    await harness.core.start(sink);
+    const before = JSON.parse(await Deno.readTextFile(paths.serviceFile));
+    initialExit.resolve(ok("137"));
+    try {
+      await restarted.promise;
+      const after = JSON.parse(await Deno.readTextFile(paths.serviceFile));
+      assertEquals(sleeps, [
+        1000,
+        2000,
+        4000,
+        8000,
+        16000,
+        30000,
+        30000,
+        30000,
+      ]);
+      assertEquals(innerStarts, 1);
+      assertEquals(after.url, "http://127.0.0.1:40008");
+      assert(after.password !== before.password && after.id !== before.id);
+    } finally {
+      await harness.core.stop();
+    }
+    await assertRejects(
+      () => Deno.stat(paths.activeServiceFile),
+      Deno.errors.NotFound,
+    );
+  }));

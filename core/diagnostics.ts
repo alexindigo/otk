@@ -4,6 +4,10 @@ import type { DigestPressure } from "./digest/protocol.ts";
 export type SectionObserver = (name: string, elapsedMs: number) => void;
 export interface ServingDiagnostics {
   section: SectionObserver;
-  admission?(): void;
-  pressure?(value: DigestPressure): void;
+  dispatch?(
+    value: import("@otk/harness").EventDispatchPressure,
+    instance: string,
+  ): void;
+  admission?(instance: string): void;
+  pressure?(value: DigestPressure, instance: string): void;
 }

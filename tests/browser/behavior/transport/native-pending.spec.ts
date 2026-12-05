@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import {
   expectPrimaryBlocked,
   send as composerSend,
@@ -6,7 +9,7 @@ import {
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, throughDuration, wire } from "../../fixtures/wire.ts";
-import { revealTool } from "../../pages/transcript.ts";
+import { revealAcquired, revealTool } from "../../pages/transcript.ts";
 
 test.describe("native page", () => {
   test.use({ profile: "transport-page" });
@@ -14,6 +17,30 @@ test.describe("native page", () => {
     tag: ["@transport", "@duration", "@isolated"],
   }, async ({ isolatedState: state, page }, info) => {
     test.setTimeout(120_000);
+    const controller = state.controller;
+    const stack = controller.info!;
+    if (stack.version.startsWith("1.")) {
+      const log = await readFile(join(controller.root, "native-startup.jsonl"));
+      const records = log.toString().trim().split("\n").map((row) =>
+        JSON.parse(row)
+      );
+      const lease = records.filter((row) => row.directory === state.directory);
+      await info.attach("held-page-native-startup", {
+        body: JSON.stringify({ directory: state.directory, records }),
+        contentType: "application/json",
+      });
+      expect(lease).toContainEqual(expect.objectContaining({
+        phase: "tools",
+        status: "ok",
+      }));
+      expect(records).toContainEqual(expect.objectContaining({
+        directory: join(stack.root, "project"),
+        phase: "location",
+        status: "ok",
+      }));
+      expect(lease, "held-page lease must not prewarm its native location")
+        .not.toContainEqual(expect.objectContaining({ phase: "location" }));
+    }
     const session = await state.native<{ id: string; nativeID: string }>(
       "/session",
       "POST",
@@ -41,9 +68,10 @@ test.describe("native page", () => {
       await expect(
         page.getByRole("region", { name: "Transcript", exact: true }),
       ).toHaveAttribute("aria-busy", "true");
-      await expect(page.locator(".otk-messages")).toContainText(
-        "Loading messages",
-      );
+      await expect(
+        page.locator('.otk-pane-hero[data-signal="loading"]')
+          .getByRole("status"),
+      ).toContainText("Loading messages");
       await expect(
         page.locator("[role=alert],.otk-error").filter({
           hasText: /timed out|timeout|operation was aborted|could not load/i,
@@ -76,6 +104,25 @@ test.describe("native page", () => {
     await expect(page.locator('.otk-messages [data-role="user"]')).toHaveCount(
       2,
     );
+    await info.attach("held-page-authority", {
+      body: JSON.stringify({
+        observation: await state.observe(),
+        requests: frames.sent.filter(({ frame }) =>
+          frame.method === "session.messages"
+        ),
+        received: frames.received.filter((frame) =>
+          [
+            "transcript.invalidated",
+            "content",
+            "load.chunk",
+            "request.result",
+            "request.rejected",
+          ]
+            .includes(frame.t)
+        ),
+      }),
+      contentType: "application/json",
+    });
     expect(
       (await state.observe<{ transport: { reads: number } }>()).transport.reads,
     ).toBe(1);
@@ -105,7 +152,7 @@ test.describe("native shell", () => {
       lease: state.lease.lease,
       action: "hold",
     });
-    const input = page.locator("textarea[name=prompt]");
+    const input = promptBox(page);
     await input.press("!");
     await input.fill("printf request-native-once");
     await input.press("Enter");
@@ -113,26 +160,33 @@ test.describe("native shell", () => {
       (await state.observe<{ transport: { entered: boolean } }>()).transport
         .entered
     ).toBe(true);
-    // NT2: a V2 user shell is a plugin-owned shell record, not a bash tool call.
-    const shell = state.controller.info!.version.startsWith("2.")
+    // D74: V2's background shell stays in the transcript; V1's bash is Work.
+    const v2 = state.controller.info!.version.startsWith("2.");
+    const shell = v2
       ? '[data-native-record="opencode-v2/shell"]'
       : "[data-tool=bash]";
-    await revealTool(page, shell);
+    if (v2) await revealAcquired(page, shell);
+    else await revealTool(page, shell);
     await expect(page.locator(shell)).toContainText(
       "request-native-once",
     );
-    await expect(page.locator(".otk-operation-feedback.is-pending"))
-      .toBeVisible();
+    await expect(composerSend(page)).toHaveAttribute("aria-busy", "true");
+    await expect(composerSend(page)).toHaveAccessibleDescription(
+      /Running command/,
+    );
     await input.fill("New draft survives the old receipt");
     frames.close();
     await expect.poll(() =>
       frames.sent.some(({ frame }) => frame.t === "request.resume")
     ).toBe(true);
-    await expect(input).toHaveValue("New draft survives the old receipt");
+    await expectPrompt(input, "New draft survives the old receipt");
     await expect(page.locator(".otk-composer-dock [role=alert]"))
       .toHaveCount(0);
     // The resumed receipt still owns the send; the new draft cannot add one.
-    await expectPrimaryBlocked(composerSend(page), "Sending");
+    await expectPrimaryBlocked(
+      composerSend(page),
+      "Previous message still sending",
+    );
     expect(
       (await state.observe<{ transport: { effects: number } }>()).transport
         .effects,
@@ -141,18 +195,16 @@ test.describe("native shell", () => {
       lease: state.lease.lease,
       action: "release",
     });
-    await expect(page.locator(".otk-operation-feedback.is-pending"))
-      .toHaveCount(0);
+    await expect(composerSend(page)).toHaveAttribute("aria-busy", "false");
     try {
-      await expect(page.locator(".otk-prompt button[type=submit]"))
-        .toBeVisible();
+      await expect(composerSend(page)).toBeEnabled();
     } finally {
       await info.attach("shell-wire", {
         body: JSON.stringify({ sent: frames.sent, received: frames.received }),
         contentType: "application/json",
       });
     }
-    await expect(input).toHaveValue("New draft survives the old receipt");
+    await expectPrompt(input, "New draft survives the old receipt");
     expect(
       (await state.observe<{ transport: { effects: number } }>()).transport
         .effects,

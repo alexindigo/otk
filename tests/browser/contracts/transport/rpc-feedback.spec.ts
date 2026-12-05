@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { wire } from "../../fixtures/wire.ts";
+import {
+  expectNoticeGeometry,
+  noticeGeometry,
+} from "../../pages/notice-geometry.ts";
 
 test.use({ profile: "contract-rpc" });
 test("transport.rpc-feedback-ownership", {
@@ -28,21 +33,52 @@ test("transport.rpc-feedback-ownership", {
   corrupt = true;
   await page.getByRole("button", { name: "Collapse projects", exact: true })
     .click();
-  await expect(page.locator(".otk-toast-message")).toHaveCount(1);
+  const layout = await expectOtkNotice(page, {
+    title: "Saving layout failed",
+    kind: "error",
+    lifetime: "sticky",
+  });
   await page.getByRole("button", { name: "Display options", exact: true })
     .click();
-  await page.locator('.otk-display-menu input[name="timestamps"]').click();
-  await expect(page.locator(".otk-display-menu [role=alert]")).toBeVisible();
-  await expect(page.locator(".otk-toast-message")).toHaveCount(1);
+  // D21 removed the clock toggle; D87 moves rejected writes to notifications.
+  await expect(page.locator('.otk-display-menu input[name="timestamps"]'))
+    .toHaveCount(0);
+  const thinking = page.locator('.otk-display-menu input[name="thinking"]');
+  await expect(thinking).toBeInViewport();
+  await thinking.scrollIntoViewIfNeeded();
+  const before = await noticeGeometry(page, [
+    ".otk-display-menu :popover-open .otk-display-preferences",
+    ".otk-project-tabs",
+    ".otk-messages",
+    ".otk-composer",
+  ]);
+  await thinking.click();
+  await expect(
+    page.locator(".otk-toast-title").filter({ hasText: "Saving failed" }),
+  ).toBeVisible();
+  await expectNoticeGeometry(page, before);
+  const preference = await expectOtkNotice(page, {
+    title: "Saving failed",
+    kind: "error",
+    lifetime: "sticky",
+    reason: /OTK has no further details|invalid/i,
+  });
+  await expect(page.locator(".otk-display-menu [role=alert]")).toHaveCount(0);
+  await expect(
+    page.getByText("Display preferences unavailable", { exact: true }),
+  ).toHaveCount(0);
+  await expect(layout.card).toBeVisible();
+  await expect(preference.card).toBeVisible();
   frames.fault({
     t: "error",
     code: "fixture",
     message: "Unsolicited protocol failure",
   });
-  await expect(page.locator(".otk-toast-message")).toHaveCount(2);
-  await expect(
-    page.locator(".otk-toast-message").filter({
-      hasText: "Unsolicited protocol failure",
-    }),
-  ).toBeVisible();
+  await expectOtkNotice(page, {
+    title: /failed$/,
+    kind: "error",
+    lifetime: "sticky",
+    text: "Unsolicited protocol failure",
+    reason: "Unsolicited protocol failure",
+  });
 });

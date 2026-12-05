@@ -14,6 +14,7 @@ export function registerNotificationPreferences(
     default: true,
     validate: booleanPreference,
     label: "In-page messages",
+    description: "Show notifications in OTK's on-screen stack.",
     settings: { group: "notifications", order: 0, control: { kind: "toggle" } },
   });
   registry.register({
@@ -21,6 +22,7 @@ export function registerNotificationPreferences(
     default: false,
     validate: booleanPreference,
     label: "Browser notifications",
+    description: "Allow notifications outside the OTK tab.",
     settings: { group: "notifications", order: 1, control: { kind: "toggle" } },
   });
   registry.register({
@@ -28,6 +30,7 @@ export function registerNotificationPreferences(
     default: false,
     validate: booleanPreference,
     label: "Sound",
+    description: "Play a sound when a notification needs your attention.",
     settings: { group: "notifications", order: 2, control: { kind: "toggle" } },
   });
   registry.register({
@@ -35,6 +38,7 @@ export function registerNotificationPreferences(
     default: true,
     validate: booleanPreference,
     label: "Favicon attention badge",
+    description: "Mark the browser tab icon when OTK needs your attention.",
     settings: { group: "notifications", order: 3, control: { kind: "toggle" } },
   });
 }

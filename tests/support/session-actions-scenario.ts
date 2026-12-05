@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type Capabilities, ContentReplay } from "@otk/harness";
+import {
+  type Capabilities,
+  ContentReplay,
+  type HarnessCore,
+} from "@otk/harness";
 import type { ContentSession, HistoryEntry, Message } from "@otk/protocol";
 import { coreBackendFixture } from "./core-backend.ts";
 import { fixture } from "./config.ts";
@@ -38,16 +42,17 @@ export async function sessionActionsScenario(history = true) {
       ...session,
       revert: messageID
         ? {
-          messageID,
-          messageCount: 1,
+          boundaryID: messageID,
+          messageIDs: [messageID],
           files: code
             ? [{ path: "src/session.ts", additions: 2, deletions: 1 }]
             : [],
-          prompts: [{
-            messageID,
-            preview: input,
+          prompt: {
+            input,
+            mode: "normal",
+            parts: [{ kind: "text", text: input }],
             time: 1,
-          }],
+          },
         }
         : undefined,
     };
@@ -119,9 +124,6 @@ export async function sessionActionsScenario(history = true) {
       },
     },
   };
-  const f = await coreBackendFixture(root, capabilities);
-  session = { ...f.session, title: "Session actions review" };
-  changed();
   const messages: Message[] = [{
     id: "prompt-v4",
     sessionID: id,
@@ -164,11 +166,45 @@ export async function sessionActionsScenario(history = true) {
         inline: [{
           i: "text",
           text:
-            "Revert to here changes the conversation. Revert code changes also rolls back the edited files. Restore remains available until the next prompt.",
+            "Revert from here changes the conversation. Revert code changes also rolls back the edited files. Restore remains available until the next prompt.",
         }],
       }],
     }],
   }];
+  const snapshotMessages: HarnessCore["snapshotMessages"] = history
+    ? (target, options, signal) => {
+      signal?.throwIfAborted();
+      if (target !== id) {
+        return Promise.reject(new Error("Unknown scene session"));
+      }
+      calls.push(["history.messages", target, options.before]);
+      return Promise.resolve({
+        ...fixturePage(
+          id,
+          options.scope?.validate || options.before
+            ? []
+            : options.scope
+            ? messages.filter((message) =>
+              options.scope!.messageIDs.includes(message.id)
+            )
+            : messages,
+          undefined,
+          session,
+          replay.clock(id),
+        ),
+        version: replay.version(id),
+        ...(options.scope
+          ? { revisions: replay.revisions(id, options.scope.messageIDs) }
+          : {}),
+      });
+    }
+    : undefined;
+  // Saved-branch RPC registration observes backend capabilities at startup.
+  const f = await coreBackendFixture(root, capabilities, id, {
+    snapshotMessages,
+  });
+  session = { ...f.session, title: "Session actions review" };
+  changed();
   f.app.backend.core.getSession = () => Promise.resolve(session);
   f.app.backend.core.listMessages = () =>
     Promise.resolve({
@@ -181,25 +217,6 @@ export async function sessionActionsScenario(history = true) {
       ),
       version: replay.version(id),
     });
-  if (history) {
-    f.app.backend.core.snapshotMessages = (target, options, signal) => {
-      signal?.throwIfAborted();
-      if (target !== id) {
-        return Promise.reject(new Error("Unknown scene session"));
-      }
-      calls.push(["history.messages", target, options.before]);
-      return Promise.resolve({
-        ...fixturePage(
-          id,
-          options.before ? [] : messages,
-          undefined,
-          session,
-          replay.clock(id),
-        ),
-        version: replay.version(id),
-      });
-    };
-  }
   const client = new WsClient(f.url);
   await client.connect(root, id);
   resources().defer("V4 menu client", () => client.close());

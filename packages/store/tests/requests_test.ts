@@ -16,6 +16,45 @@ import { fixture } from "./support.ts";
 import { prefsOptions } from "./support.ts";
 import { record } from "./request-fixture.ts";
 
+test("receipt instance migration preserves pre-placement rows and pins once", async () => {
+  const path = await fixture();
+  const old = new OtkDb(path, [{
+    ...requestsMigrations,
+    migrations: requestsMigrations.migrations.slice(0, 3),
+  }], { busyms: 0 });
+  const window = new Requests(old).window(0, 100);
+  const input = record(window.id);
+  const columns = Object.keys(input);
+  try {
+    old.connection.prepare(
+      `INSERT INTO request_receipts (${columns.join(",")}) VALUES (${
+        columns.map(() => "?").join(",")
+      })`,
+    ).run(...Object.values(input));
+  } finally {
+    old.close();
+  }
+  const db = new OtkDb(path, [requestsMigrations], { busyms: 0 });
+  try {
+    const receipts = new Requests(db);
+    assertEquals(receipts.get(input), {
+      ...input,
+      error_facts: null,
+      scope_instance: null,
+    });
+    const next = receipts.transition(input, 1, { scope_instance: "other" });
+    assertEquals(next.scope_instance, "other");
+    assertThrows(() =>
+      receipts.transition(input, next.seq, { scope_instance: "host" })
+    );
+    assertThrows(() =>
+      receipts.transition(input, next.seq, { scope_instance: null })
+    );
+  } finally {
+    db.close();
+  }
+});
+
 test("scope conflict witnesses outlive retention while an older native outcome is unknown", async () => {
   const db = new OtkDb(await fixture(), [requestsMigrations], { busyms: 5000 });
   const receipts = new Requests(db), window = receipts.window(0, 100);
@@ -45,6 +84,51 @@ test("scope conflict witnesses outlive retention while an older native outcome i
     assertEquals(receipts.sweep(303, 64), 2);
   } finally {
     db.close();
+  }
+});
+
+test("a failed receipt with unknown effect remains a durable conflict witness", async () => {
+  const path = await fixture();
+  const db = new OtkDb(path, [requestsMigrations], { busyms: 0 });
+  const receipts = new Requests(db), window = receipts.window(0, 100);
+  const old = {
+    ...record(window.id, "old"),
+    execution: "native" as const,
+    scope_session: "tstv1-root",
+    scope_resource: "title",
+  };
+  try {
+    const failed = { ...old, intent_key: "rejected" };
+    const unknown = { ...old, intent_key: "unknown" };
+    receipts.admit(old);
+    receipts.admit(failed);
+    receipts.transition(failed, 1, { dispatched_at: 20 });
+    receipts.transition(failed, 2, {
+      state: "failed",
+      error_code: "action.rejected",
+      error_facts: '{"outcome":"rejected"}',
+    });
+    assertEquals(receipts.superseded(old), false);
+    receipts.admit(unknown);
+    receipts.transition(unknown, 1, { dispatched_at: 20 });
+    receipts.transition(unknown, 2, {
+      state: "failed",
+      error_code: "request.superseded",
+      error_facts: '{"outcome":"unknown"}',
+    });
+  } finally {
+    db.close();
+  }
+  const reopened = new OtkDb(path, [requestsMigrations], { busyms: 0 });
+  try {
+    const rest = new Requests(reopened);
+    assertEquals(rest.superseded(old), true);
+    assertEquals(rest.sweep(301, 64), 1);
+    assertEquals(rest.superseded(old), true);
+    rest.transition(old, 1, { state: "released" });
+    assertEquals(rest.sweep(302, 64), 2);
+  } finally {
+    reopened.close();
   }
 });
 

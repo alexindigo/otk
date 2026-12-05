@@ -1,92 +1,123 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
+import { TreeNode } from "./Tree.tsx";
+import ChromeMeta, { MetaItem, SectionHeader } from "./ChromeMeta.tsx";
+import { BoundDisclosure } from "./Disclosure.tsx";
 import { sessionSummary } from "@otk/client";
-import { errorFeedback, type FailureValue, failureValue } from "@otk/client";
-import FeedbackStatus from "./FeedbackStatus.tsx";
+import { useOperationReporter } from "../keyboard/context.tsx";
 import "./ProjectSessions.css" with { type: "text" };
-import ListRow from "./ListRow.tsx";
+import ActionButton from "./ActionButton.tsx";
+import SidebarRow, { SidebarFeedback, SidebarFrame } from "./SidebarRow.tsx";
+import OwnerIndicator from "./OwnerIndicator.tsx";
 import { ControlIcon } from "./ControlValue.tsx";
 import ProgressStatus from "./ProgressStatus.tsx";
-import {
-  createMemo,
-  createSignal,
-  createUniqueId,
-  onCleanup,
-  Show,
-} from "solid-js";
+import PaneState from "./PaneState.tsx";
+import { createMemo, createUniqueId, onCleanup, Show } from "solid-js";
 import VirtualList from "./VirtualList.tsx";
 import TitleEditor, { TitleFeedback } from "./TitleEditor.tsx";
-import type { InboxSnapshot, IndexEntry } from "@otk/protocol";
+import type {
+  InboxSnapshot,
+  IndexEntry,
+  SessionTreeTarget,
+} from "@otk/protocol";
 import {
-  createSessionTree,
-  inboxStatus,
-  type ListInteraction,
+  type Disclosures,
+  type DisclosureState,
+  type EntityStateStore,
+  lamp,
   type MergedEntry,
   type MergedMetadata,
   type ProjectSelection,
+  type ReadState,
   type Selection,
+  SESSION_TREE_DISCLOSURES,
   type SessionListRow,
   type SessionRename,
+  type SessionTreeItem,
+  sessionTreeView,
+  sessionWorkStatus,
+  sidebarTimer,
   usageCost,
 } from "@otk/client";
 import StatusLight from "./StatusLight.tsx";
+import SidebarTimer from "./SidebarTimer.tsx";
+import SessionStateMeta from "./SessionStateMeta.tsx";
+import { entityKey, MAX_SESSION_TITLE, taskEntityID } from "@otk/protocol";
 import UsageCost from "./UsageCost.tsx";
-import { ChevronIcon, PlusIcon, SearchIcon } from "./ChromeIcons.tsx";
+import { PlusIcon, SearchIcon, SessionsIcon } from "./ChromeIcons.tsx";
 import {
   ownedAction,
   ownedCommand,
+  selectionFocus,
   useCommandPorts,
 } from "../keyboard/context.tsx";
+import { canFocus, focusControl } from "../keyboard/focus.ts";
 import { contextTarget } from "./context-target.ts";
 import { sessionState } from "./selection.ts";
 import { digestLabel, digestProgress } from "@otk/client";
+import { orderInteraction } from "./order-interaction.ts";
+import { ADD_TO_TASK, AddToTaskIcon } from "./TaskPicker.tsx";
 
 /** Reusable presentation of the client-owned task/session hierarchy. */
-export default function ProjectSessions(props: {
+export interface ProjectSessionsProps {
+  disclosure: Disclosures;
   entries?: readonly MergedEntry[];
-  rows?(query: string): SessionListRow[];
+  rows: SessionListRow[];
   onRows?(keys: readonly string[], query: string): void;
   progress?: { busy: boolean; announcement: string };
   metadata?(id: string): MergedMetadata | undefined;
+  executionOwner?(
+    entry: Pick<
+      import("@otk/protocol").SessionMetadata,
+      "directory" | "owner" | "ownerKind" | "ownerSource"
+    >,
+  ): import("@otk/client").ExecutionIndicator | undefined;
   entry?(id: string): IndexEntry | undefined;
-  interaction?: ListInteraction;
+  query: string;
+  onSearch(value: string): void;
+  position?: { scrollTop: number; anchor?: import("@otk/client").WindowAnchor };
+  onPosition?(position: NonNullable<ProjectSessionsProps["position"]>): void;
+  holdOrder?(): () => void;
   project?: ProjectSelection;
-  ready?: boolean;
-  loading?: boolean;
+  now?: number;
+  state: ReadState<SessionListRow[]>;
   loadingText?: string;
+  discoveredLamp?: import("@otk/protocol").EntityLamp;
   selected?: Selection;
   rename?: SessionRename;
   showCost?: boolean;
   cost?(sessionID: string): number | undefined;
   connected(id: string): boolean;
   inbox(id: string): InboxSnapshot;
-  onOpen(entry: MergedEntry): void | Promise<unknown>;
-  onPin?(entry: MergedEntry): void | Promise<unknown>;
+  entities(id: string): EntityStateStore;
+  onOpen(entry: Pick<MergedEntry, "id" | "sidecarId">): void | Promise<unknown>;
   onCreate(project: ProjectSelection): void | Promise<unknown>;
-}): import("solid-js").Element {
-  const [query, setQuery] = createSignal(props.interaction?.query ?? "");
-  const [error, setError] = createSignal<FailureValue>("");
+  page?: boolean;
+  canAdd?(id: string): boolean;
+}
+export default function ProjectSessions(
+  props: ProjectSessionsProps,
+): import("solid-js").Element {
+  const query = () => props.query;
+  const entities = () => props.entities(props.project!.sidecarId);
+  const orderInput = orderInteraction(() => props.holdOrder?.() ?? (() => {}));
+  const report = useOperationReporter();
   let visibleKeys: readonly string[] = [];
   onCleanup(() => props.onRows?.([], query()));
   let search!: HTMLInputElement;
   ownedCommand(useCommandPorts(), {
-    id: "session.find",
+    id: props.page ? "session.find-discovered" : "session.find",
     title: "Find a session",
     category: "Session",
     context: { kind: "panel", order: 10 },
-    enabled: () =>
-      !!props.project && search?.isConnected &&
-      !!search.getClientRects().length,
-    run: () => search.focus(),
-  });
-  const open = ownedAction("project.session.open", props.onOpen, {
-    arguments: {
-      type: "object",
-      properties: { id: { type: "string" }, sidecarId: { type: "string" } },
+    enabled: () => !!props.project && canFocus(search),
+    run: () => {
+      focusControl(search);
     },
   });
-  const pin = ownedAction(
-    "project.session.pin",
-    (entry: MergedEntry) => props.onPin?.(entry),
+  const open = ownedAction(
+    props.page ? "discovered.session.open" : "project.session.open",
+    props.onOpen,
     {
       arguments: {
         type: "object",
@@ -94,32 +125,49 @@ export default function ProjectSessions(props: {
       },
     },
   );
-  const create = ownedAction("project.session.new", props.onCreate, {
-    arguments: {
-      type: "object",
-      properties: {
-        sidecarId: { type: "string" },
-        directory: { type: "string" },
+  const commands = useCommandPorts().commands;
+  const create = ownedAction(
+    props.page ? "discovered.session.new" : "project.session.new",
+    props.onCreate,
+    {
+      arguments: {
+        type: "object",
+        properties: {
+          sidecarId: { type: "string" },
+          directory: { type: "string" },
+        },
       },
     },
-  });
-  const run = (promise: Promise<unknown>) =>
-    void promise.catch((e) =>
-      setError(failureValue(e, { actionLabel: "Opening session" }))
+  );
+  const run = (promise: Promise<unknown>) => {
+    const target = props.project;
+    void promise.catch((cause) =>
+      report(cause, { actionLabel: "Opening session", target })
     );
-  const hierarchy = createSessionTree();
-  const rows = createMemo(() => {
-    const project = props.project;
-    return project && props.ready !== false
-      ? props.rows?.(query()) ?? hierarchy.rows(
-        (props.entries ?? []).filter((e) => e.sidecarId === project.sidecarId),
-        props.inbox(project.sidecarId).tasks,
-        project.directory,
-        query(),
-      )
+  };
+  const state = () => props.state.tag;
+  const busy = () => state() === "loading";
+  const failed = () => {
+    const read = props.state;
+    return read.tag === "failed" ? read.cause : undefined;
+  };
+  const bind = ({ kind, sidecarId: scope, id }: SessionTreeTarget) =>
+    props.disclosure.bind(SESSION_TREE_DISCLOSURES[kind], { scope, id });
+  const tree = createMemo(() => {
+    const bindings = new Map<string, DisclosureState>();
+    const rows = props.project
+      ? sessionTreeView(props.rows, props.project, (item) => {
+        const disclosure = bind(item.target);
+        bindings.set(item.key, disclosure);
+        return disclosure.open();
+      })
       : [];
+    return { rows, bindings };
   });
-  const byKey = createMemo(() => new Map(rows().map((row) => [row.key, row])));
+  const rows = () => tree().rows;
+  const byKey = createMemo(() =>
+    new Map(rows().map((item) => [item.key, item]))
+  );
   const keys = createMemo(() => rows().map((row) => row.key));
   const merged = (id: string): MergedEntry => {
     const raw = props.entry?.(id),
@@ -131,10 +179,20 @@ export default function ProjectSessions(props: {
       ? {
         ...raw,
         sidecarId: props.project!.sidecarId,
-        attention: projected?.attention ?? raw.attention,
-        operationStatus: projected?.operationStatus,
       }
       : projected as MergedEntry;
+  };
+  const renameKey = () => {
+    const project = props.project, rename = props.rename;
+    const sessionID = rename?.state.editing?.sessionID;
+    if (
+      !project || !rename || !sessionID || !rename.matches({
+        sidecarId: project.sidecarId,
+        projectDirectory: project.directory,
+        sessionID,
+      }, "row")
+    ) return;
+    return merged(sessionID)?.deleted ? undefined : sessionID;
   };
   const cost = (id: string) => {
     if (props.cost) return props.cost(id);
@@ -161,17 +219,256 @@ export default function ProjectSessions(props: {
       ),
     )
   );
+
+  function SessionBranch(propsRow: { item: SessionTreeItem }) {
+    const item = () => propsRow.item;
+    const row = () => item().row;
+    const key = item().key;
+    const entry = () => merged(key);
+    // Membership is sufficient to navigate; opening owns native resolution.
+    const destination = () =>
+      entry() ??
+        (props.page
+          ? { id: key, sidecarId: props.project!.sidecarId }
+          : undefined);
+    const target = () => ({
+      sidecarId: props.project!.sidecarId,
+      sessionID: key,
+    });
+    const title = () =>
+      props.rename?.requestedTitle?.(target()) ?? entry()?.title ?? row().title;
+    const parent = () => {
+      const value = row();
+      return value.kind === "session" ? value.parentID : undefined;
+    };
+    const stateKey = entityKey("session", key);
+    const disclosure = () => tree().bindings.get(key);
+    const selected = () =>
+      props.selected?.sidecarId === props.project!.sidecarId &&
+      props.selected.sessionID === key;
+    const renaming = () => renameKey() === key;
+    const editing = () => renaming() && props.rename!.editing;
+    let control: HTMLButtonElement | undefined;
+    const bindFocus = selectionFocus("session", selected, () => control);
+    const feedbackID = createUniqueId();
+    const openRow = () => {
+      const session = destination();
+      if (session && !editing()) run(open(session));
+    };
+    const ref = contextTarget(() => ({
+      kind: "session",
+      data: {
+        sidecarId: props.project!.sidecarId,
+        projectDirectory: props.project!.directory,
+        directory: entry()?.directory ?? props.project!.directory,
+        sessionID: key,
+        title: title(),
+        origin: "row" as const,
+      },
+    }));
+    const description = () =>
+      `${entry()?.deleted ? "Deleted session, " : ""}${title()}${
+        parent() ? `, child of ${merged(parent()!)?.title ?? parent()}` : ""
+      }${
+        costLabel(key) === undefined ? "" : `, session cost ${costLabel(key)}`
+      }`;
+    return (
+      <div
+        role="group"
+        aria-label={row().title}
+        data-depth={item().depth - 1}
+        data-parent={parent()}
+      >
+        <BoundDisclosure
+          kind="sessionBranch"
+          binding={disclosure()}
+          flat
+          variant="compact"
+          hasContent={() => item().hasChildren}
+          label={`Child sessions of ${title()}`}
+          tooltip={`Child sessions - ${
+            disclosure()?.open() ? "hide" : "show"
+          } sub-sessions of ${title()}.`}
+          focusHome={() => focusControl(control, { preventScroll: true })}
+          layout={({ trigger, open, frame, titleKeys }) => (
+            <TreeNode
+              path={item().path}
+              class="otk-session-tree otk-sidebar-tree"
+              selected={selected()}
+              ref={frame}
+              branch={item().hasChildren
+                ? open() ? "open" : "closed"
+                : undefined}
+              trigger={{
+                variant: "cell",
+                element: trigger,
+                hasBox: () => item().hasChildren,
+              }}
+              frame={({ class: surface, children }) => (
+                <SidebarFrame
+                  frame={{
+                    unsettled:
+                      (row().kind === "session" && "unsettled" in row() ||
+                          props.rename?.pendingWrites?.(target()).length)
+                        ? {
+                          settled: "var(--otk-muted, currentColor)",
+                          requested: "currentColor",
+                        }
+                        : undefined,
+                    selected: selected(),
+                    class: `${surface} otk-session-row ${
+                      entry() ? sessionState(entry()!) : ""
+                    }${editing() ? " is-editing" : ""}`,
+                    ref: (element) => {
+                      ref(element);
+                      bindFocus(element);
+                    },
+                    attributes: {
+                      "data-session": destination() ? key : undefined,
+                      "data-status": entry()
+                        ? sessionWorkStatus(entities(), stateKey)
+                        : undefined,
+                      title: title(),
+                      onClick: openRow,
+                    },
+                  }}
+                >
+                  {children}
+                </SidebarFrame>
+              )}
+              node={() => (
+                <Show when={entry()} fallback={<SessionsIcon />}>
+                  <StatusLight state={lamp(entities(), stateKey)} />
+                </Show>
+              )}
+              feedback={() => (
+                <Show
+                  when={renaming() && props.rename!.state.invalid}
+                >
+                  <SidebarFeedback>
+                    <TitleFeedback owner={props.rename!} id={feedbackID} />
+                  </SidebarFeedback>
+                </Show>
+              )}
+              header={() => (
+                <SidebarRow
+                  tooltip={[
+                    costDescription(key),
+                    `Session ${title()} - open this conversation.`,
+                  ].filter(Boolean).join(". ")}
+                  mainRef={(element) => control = element}
+                  action={destination() && !editing()
+                    ? {
+                      class: "otk-session-open",
+                      "aria-label": description(),
+                      onKeyDown: titleKeys,
+                    }
+                    : undefined}
+                  title={{
+                    text: title(),
+                    pending: renaming()
+                      ? props.rename!.state.pendingTitle
+                      : undefined,
+                    struck: !!entry()?.deleted,
+                  }}
+                  editor={editing()
+                    ? (
+                      <TitleEditor
+                        owner={props.rename!}
+                        feedbackID={feedbackID}
+                        label="Rename session"
+                        maxLength={MAX_SESSION_TITLE}
+                      />
+                    )
+                    : undefined}
+                  controlSize={props.page ? "text" : undefined}
+                  control={props.page && props.canAdd?.(key)
+                    ? (
+                      <ActionButton
+                        class="otk-discovered-add"
+                        tooltip="Add to task - move this session and its helpers into a task."
+                        action={{
+                          availability: () => ({ available: true }),
+                          subscribe: () => () => {},
+                          async run() {
+                            await commands.run("task.add", {
+                              sidecarId: props.project!.sidecarId,
+                              directory: entry()?.directory ??
+                                props.project!.directory,
+                              sessionID: key,
+                              title: title(),
+                              origin: "row",
+                            });
+                            return { kind: "shown" };
+                          },
+                        }}
+                      >
+                        <AddToTaskIcon />{" "}
+                        <span class="otk-control-label">{ADD_TO_TASK}</span>
+                      </ActionButton>
+                    )
+                    : undefined}
+                  meta={
+                    <Show when={entry()}>
+                      {(session) => (
+                        <>
+                          <Show when={props.executionOwner?.(session())}>
+                            {(owner) => (
+                              <MetaItem rank={1}>
+                                <OwnerIndicator small owner={owner()} />
+                              </MetaItem>
+                            )}
+                          </Show>
+                          <SessionStateMeta
+                            entities={entities()}
+                            entityKey={stateKey}
+                          />
+                          <Show when={costLabel(key)}>
+                            <MetaItem rank={6}>
+                              <ChromeMeta
+                                class="otk-session-cost"
+                                aria-hidden="true"
+                                title="Session cost"
+                              >
+                                <UsageCost value={cost(key)!} />
+                              </ChromeMeta>
+                            </MetaItem>
+                          </Show>
+                          <Show
+                            when={session().digest?.total?.state !== "known" ||
+                              (props.showCost && costLabel(key) === undefined)}
+                          >
+                            <MetaItem rank={7}>
+                              <ChromeMeta class="otk-session-digest-state">
+                                {digestLabel(session())}
+                              </ChromeMeta>
+                            </MetaItem>
+                          </Show>
+                        </>
+                      )}
+                    </Show>
+                  }
+                />
+              )}
+            />
+          )}
+        />
+      </div>
+    );
+  }
   return (
     <nav
-      class="otk-project-sessions"
-      aria-label="Project sessions"
+      ref={orderInput}
+      class={props.page
+        ? "otk-project-sessions otk-discovered-page"
+        : "otk-project-sessions"}
+      data-panel-span="full"
+      aria-label={props.page ? "Discovered sessions" : "Project sessions"}
       data-session-project={props.project?.directory}
-      aria-busy={props.ready === false || props.loading || progress().busy
-        ? "true"
-        : "false"}
+      aria-busy={busy() || progress().busy ? "true" : "false"}
     >
       <Show
-        when={props.ready !== false && !props.loading &&
+        when={!busy() &&
           progress().announcement}
       >
         <span
@@ -182,15 +479,18 @@ export default function ProjectSessions(props: {
           {progress().announcement}
         </span>
       </Show>
-      <Show when={error()}>
-        <FeedbackStatus feedback={errorFeedback(error())} />
-      </Show>
       <Show
         when={props.project}
         fallback={
-          <p class="otk-muted">Choose a project to browse its sessions.</p>
+          <PaneState message="Choose a project to browse its sessions." />
         }
       >
+        <Show when={props.page}>
+          <p class="otk-discovered-help">
+            Sessions on this server that aren't in a task: older ones, and ones
+            started outside OTK. Add one to a task to keep working on it there.
+          </p>
+        </Show>
         <div class="otk-project-session-heading">
           <label class="otk-session-search">
             <ControlIcon>
@@ -206,17 +506,18 @@ export default function ProjectSessions(props: {
               value={query()}
               onInput={(event) => {
                 const value = event.currentTarget.value;
-                if (props.interaction) props.interaction.query = value;
-                setQuery(value);
+                props.onSearch(value);
                 props.onRows?.(visibleKeys, value);
               }}
             />
           </label>
-          <Show when={props.connected(props.project!.sidecarId)}>
+          <Show when={!props.page && props.connected(props.project!.sidecarId)}>
             <button
               type="button"
               class="otk-icon-button otk-panel-new-session"
-              title="New session"
+              {...tooltip(
+                "New session - start a conversation in this project.",
+              )}
               aria-label={`New session in ${props.project!.directory}`}
               onClick={() => run(create(props.project!))}
             >
@@ -225,257 +526,129 @@ export default function ProjectSessions(props: {
           </Show>
         </div>
         <div class="otk-project-session-content">
-          <Show when={props.ready !== false}>
+          <Show
+            when={!busy() || keys().length > 0 || renameKey() !== undefined}
+          >
             <VirtualList
-              class="otk-project-session-tree"
+              class="otk-project-session-tree otk-sidebar-list"
               label="Task groups and sessions"
               keys={keys()}
               onRange={(keys) => {
                 visibleKeys = keys;
                 props.onRows?.(keys, query());
               }}
-              samples={[{ role: "session", class: "otk-list-row" }, {
+              samples={[{ role: "session", class: "otk-sidebar-row-grid" }, {
                 role: "heading",
-                class: "otk-session-group-heading",
+                class: "otk-sidebar-row-grid",
               }]}
-              role={(key) => byKey().get(key)?.kind ?? "session"}
-              position={props.interaction}
+              role={(key) => byKey().get(key)?.row.kind ?? "session"}
+              position={props.position}
               itemAttributes={(key) => {
-                const row = byKey().get(key);
+                const row = byKey().get(key)?.row;
                 return row?.kind === "session"
                   ? { "aria-posinset": row.position, "aria-setsize": row.size }
                   : { role: "presentation" };
               }}
               onPosition={(position) => {
-                if (props.interaction) {
-                  Object.assign(props.interaction, position);
-                }
+                props.onPosition?.(position);
               }}
-              pinned={props.rename?.state.editing?.origin === "row" &&
-                  props.rename.state.editing.sidecarId ===
-                    props.project?.sidecarId
-                ? [props.rename.state.editing.sessionID]
-                : []}
+              pinned={renameKey() === undefined ? [] : [renameKey()!]}
               render={(key) => {
                 const initial = byKey().get(key)!;
                 const item = () => byKey().get(key) ?? initial;
-                if (initial.kind === "heading") {
+                if (initial.row.kind === "heading") {
+                  const group = initial.row.group;
+                  const found = group === "discovered";
+                  const disclosure = () => tree().bindings.get(key);
+                  const taskKey = group
+                    ? entityKey("task", taskEntityID("task", group))
+                    : undefined;
+                  const status = () => lamp(entities(), taskKey);
+                  const foundLamp = () => props.discoveredLamp;
+                  const timer = () =>
+                    taskKey && props.now !== undefined
+                      ? sidebarTimer(
+                        status(),
+                        entities().get(taskKey)?.runStartedAt,
+                        props.now,
+                      )
+                      : undefined;
                   return (
                     <h3
-                      class="otk-session-group otk-session-group-heading"
-                      data-session-group={initial.group}
-                      aria-label={item().title}
+                      class={found
+                        ? "otk-session-group otk-discovered-section"
+                        : "otk-session-group"}
+                      data-session-group={group}
+                      aria-label={item().row.title}
                     >
-                      <ChevronIcon class="otk-session-group-chevron" />
-                      <span class="otk-control-label" title={item().title}>
-                        {item().title}
-                      </span>
-                      <span class="otk-session-group-rule" />
+                      <SectionHeader
+                        sidebar
+                        class="otk-session-tree"
+                        path={item().path}
+                        hasChildren={item().hasChildren}
+                        label={item().row.title}
+                        count={(() => {
+                          const row = item().row;
+                          return row.kind === "heading" ? row.count ?? 0 : 0;
+                        })()}
+                        kind={found
+                          ? "discovered"
+                          : group
+                          ? "taskHeading"
+                          : "noTask"}
+                        binding={disclosure()}
+                        focusHome={() =>
+                          focusControl(search, { preventScroll: true })}
+                        leading={() => (
+                          <Show when={group} fallback={<SessionsIcon />}>
+                            <Show
+                              when={found}
+                              fallback={<StatusLight state={status()} />}
+                            >
+                              <StatusLight
+                                state={lamp(foundLamp())}
+                              />
+                            </Show>
+                          </Show>
+                        )}
+                        sidebarMeta={() => <SidebarTimer value={timer()} />}
+                      />
                     </h3>
                   );
                 }
-                const original = merged(key);
-                const row = () => {
-                  const value = item();
-                  return {
-                    session: merged(key) ?? original,
-                    depth: value.kind === "session" ? value.depth : 0,
-                    parentID: value.kind === "session"
-                      ? value.parentID
-                      : undefined,
-                  };
-                };
-                const editing = () =>
-                  props.rename?.matches({
-                    sidecarId: props.project!.sidecarId,
-                    sessionID: row().session.id,
-                  }, "row");
-                const feedbackID = createUniqueId();
-                return (
-                  <Show
-                    when={!!merged(key)}
-                    fallback={
-                      <ListRow as="div" selected={false}>
-                        {item().title}
-                      </ListRow>
-                    }
-                  >
-                    <div
-                      role="group"
-                      aria-label={item().title}
-                      data-depth={row().depth}
-                      data-parent={row().parentID}
-                    >
-                      <ListRow
-                        editing={editing()}
-                        feedback={
-                          <Show when={editing()}>
-                            <TitleFeedback
-                              owner={props.rename!}
-                              id={feedbackID}
-                            />
-                          </Show>
-                        }
-                        ref={contextTarget(() => ({
-                          kind: "session",
-                          data: {
-                            ...props.project!,
-                            directory: row().session.directory,
-                            sessionID: row().session.id,
-                            title: row().session.title,
-                            origin: "row" as const,
-                          },
-                        }))}
-                        class={`otk-session-row ${sessionState(row().session)}`}
-                        selected={props.selected?.sidecarId ===
-                            props.project!.sidecarId &&
-                          props.selected.sessionID === row().session.id}
-                        attributes={{
-                          "data-session": row().session.id,
-                          "data-status": row().session.status,
-                          style: { "--session-depth": row().depth },
-                          title: row().session.title,
-                          "aria-description": costDescription(
-                            row().session.id,
-                          ),
-                          "aria-label": `${
-                            row().session.deleted ? "Deleted session, " : ""
-                          }${row().session.title}${
-                            row().parentID
-                              ? `, child of ${
-                                merged(row().parentID!)?.title ?? row().parentID
-                              }`
-                              : ""
-                          }${
-                            costLabel(row().session.id) === undefined
-                              ? ""
-                              : `, session cost ${costLabel(row().session.id)}`
-                          }`,
-                          onClick: () => run(open(merged(row().session.id))),
-                          onDblClick: () => {
-                            if (!row().session.deleted) {
-                              run(
-                                pin(merged(row().session.id)),
-                              );
-                            }
-                          },
-                        }}
-                        leading={
-                          <span class="otk-session-leading">
-                            <Show when={row().depth > 0}>
-                              <span
-                                class="otk-session-indent"
-                                aria-hidden="true"
-                              >
-                                <svg
-                                  class="otk-session-branch"
-                                  viewBox="0 0 20 30"
-                                  fill="none"
-                                  stroke="currentColor"
-                                >
-                                  <path d="M4 0v10a5 5 0 0 0 5 5h7" />
-                                </svg>
-                              </span>
-                            </Show>
-                            <StatusLight
-                              small
-                              attention={{
-                                server: props.project!.sidecarId,
-                                session: row().session.id,
-                              }}
-                              state={inboxStatus(
-                                row().session,
-                                props.inbox(props.project!.sidecarId),
-                              )}
-                              event={row().session.timeUpdated}
-                            />
-                          </span>
-                        }
-                        labelClass="otk-row-title"
-                        trailing={
-                          <>
-                            <Show when={row().session.status === "retry"}>
-                              <span>
-                                retry {row().session.retry?.attempt}
-                              </span>
-                            </Show>
-                            <Show
-                              when={row().session.attention.permissions +
-                                row().session.attention.childPermissions}
-                            >
-                              <span title="Pending permissions">
-                                P {row().session.attention.permissions +
-                                  row().session.attention.childPermissions}
-                              </span>
-                            </Show>
-                            <Show
-                              when={row().session.attention.questions +
-                                row().session.attention.childQuestions}
-                            >
-                              <span title="Pending questions">
-                                Q {row().session.attention.questions +
-                                  row().session.attention.childQuestions}
-                              </span>
-                            </Show>
-                            <Show when={row().session.attention.error}>
-                              <span
-                                title="The agent reported a session failure"
-                                aria-label="Session error"
-                              >
-                                Error
-                              </span>
-                            </Show>
-                            <Show when={costLabel(row().session.id)}>
-                              <span
-                                class="otk-session-cost"
-                                aria-hidden="true"
-                                title="Session cost"
-                              >
-                                <UsageCost
-                                  value={cost(row().session.id)!}
-                                />
-                              </span>
-                            </Show>
-                            <Show
-                              when={row().session.digest.total?.state !==
-                                  "known" ||
-                                (props.showCost &&
-                                  costLabel(row().session.id) ===
-                                    undefined)}
-                            >
-                              <span class="otk-session-digest-state">
-                                {digestLabel(row().session)}
-                              </span>
-                            </Show>
-                          </>
-                        }
-                      >
-                        <Show
-                          when={editing()}
-                          fallback={row().session.title}
-                        >
-                          <TitleEditor
-                            owner={props.rename!}
-                            feedbackID={feedbackID}
-                          />
-                        </Show>
-                      </ListRow>
-                    </div>
-                  </Show>
-                );
+                return <SessionBranch item={item()} />;
               }}
             />
-            <Show when={!props.loading && !rows().length}>
-              <p class="otk-muted">No matching sessions</p>
-            </Show>
+          </Show>
+          <Show when={failed()}>
+            {(feedback) => (
+              <PaneState
+                placement="flow"
+                class="otk-project-session-empty"
+                feedback={feedback()}
+              />
+            )}
+          </Show>
+          <Show when={state() === "empty" || state() === "unsupported"}>
+            <PaneState placement="flow" class="otk-project-session-empty">
+              <p class="otk-muted">
+                {state() === "unsupported"
+                  ? "This server can't list sessions"
+                  : query().trim()
+                  ? "No matching sessions"
+                  : "No sessions yet"}
+              </p>
+            </PaneState>
           </Show>
         </div>
         <div class="otk-session-loading-slot">
-          <Show when={props.ready === false || props.loading}>
-            <ProgressStatus
-              class="otk-session-loading-row"
-              text={props.loadingText || "Loading sessions..."}
-            />
+          <Show when={busy()}>
+            <PaneState placement="flow">
+              <ProgressStatus
+                class="otk-session-loading-row"
+                text={props.loadingText || "Loading sessions..."}
+              />
+            </PaneState>
           </Show>
         </div>
       </Show>

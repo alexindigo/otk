@@ -6,9 +6,14 @@ import {
   comboFromEvent,
   type KeyBinding,
   makeKeymap,
+  menuKeyAllowed,
+  optionHeld,
 } from "../keyboard/keys.ts";
 import { createKeyboard } from "../keyboard/dispatcher.ts";
+import { commandHints } from "../keyboard/command-hints.ts";
+import { bindNewSessionShortcut } from "../shell/commands/sessions.ts";
 import { CommandHub } from "@otk/client";
+import { createRoot } from "solid-js";
 const ev = (
   key: string,
   mods: { shift?: boolean; ctrl?: boolean; alt?: boolean; meta?: boolean } = {},
@@ -20,6 +25,62 @@ const ev = (
   metaKey: !!mods.meta,
 });
 const make = () => makeKeymap({ describe: (id) => id, request: () => true });
+Deno.test("New Session dispatches its configured chord from the composer", () => {
+  const commands: string[] = [];
+  const km = makeKeymap({
+    describe: (id) => id,
+    request(binding) {
+      commands.push(binding.command);
+      return true;
+    },
+  });
+  bindNewSessionShortcut(km);
+  assertEquals(km.keys("session.new"), [""]);
+  km.setKeymap({ "session.new": "Ctrl+Alt+N" });
+  const target = Object.assign(new EventTarget(), {
+    closest: (selector: string) =>
+      selector.includes("[role=textbox]") ? {} : null,
+  });
+  let prevented = false;
+  assert(km.dispatch({
+    ...ev("n", { ctrl: true, alt: true }),
+    target,
+    getModifierState: () => false,
+    preventDefault: () => prevented = true,
+  }));
+  assert(prevented);
+  assertEquals(commands, ["session.new"]);
+});
+
+Deno.test("a composer shortcut does not consume AltGr text input", () => {
+  const km = makeKeymap({
+    describe: (id) => id,
+    request: () => {
+      throw new Error("AltGr must not call a command");
+    },
+  });
+  km.bind({
+    id: "opted-in",
+    command: "example",
+    key: "Ctrl+Alt+N",
+    inPrompt: true,
+  });
+  const target = Object.assign(new EventTarget(), {
+    closest: (selector: string) =>
+      selector.includes("[role=textbox]") ? {} : null,
+  });
+  assert(
+    !km.dispatch({
+      ...ev("n", { ctrl: true, alt: true }),
+      target,
+      getModifierState: (modifier: string) => modifier === "AltGraph",
+      preventDefault: () => {
+        throw new Error("AltGr must not be prevented");
+      },
+    }),
+  );
+});
+
 Deno.test("keys port: bare letters ignore Shift and require no Ctrl/Alt/Meta", () => {
   assert(bindingMatches("h", ev("h")));
   assert(bindingMatches("h", ev("H", { shift: true })));
@@ -171,6 +232,54 @@ Deno.test("keys: Mod alias and global overlap conflicts match the actual dispatc
   assertEquals(km.findConflict("b", "Ctrl+k"), "a");
   assertEquals(km.rebind("missing", "x").error, "Unknown binding: missing");
 });
+Deno.test("command hint keys and tooltips share the current platform shortcut", () => {
+  for (const mac of [false, true]) {
+    createRoot((dispose) => {
+      try {
+        const commands = new CommandHub(() => ({}), () => ["Ctrl+f"]);
+        const id = "probe.search", description = "Search open commands.";
+        commands.register({
+          id,
+          title: "Search",
+          description,
+          category: "Commands",
+          run: () => {},
+        });
+        const fallback = commandHints({ commands });
+        assertEquals(fallback.keys(id), "Ctrl+F");
+        assertEquals(fallback.tooltip(id), `${description} (Ctrl+F)`);
+        const keyboard = createKeyboard(commands, () => {}, mac);
+        const { keymap } = keyboard;
+        keymap.bind({ id, command: id, key: "Mod+k" });
+        const hints = commandHints({ commands, keyboard });
+        const check = (key: string) => {
+          assertEquals(hints.keys(id), key);
+          assertEquals(
+            hints.tooltip(id),
+            key ? `${description} (${key})` : description,
+          );
+        };
+        check(mac ? "⌘K" : "Ctrl+K");
+        for (
+          const [raw, display] of [
+            ["Ctrl+j", "Ctrl+J"],
+            ["Mod+'", mac ? "⌘'" : "Ctrl+'"],
+            ["Mod++", mac ? "⌘+" : "Ctrl++"],
+            ["+", "+"],
+            ["Escape", "Esc"],
+            ["", ""],
+          ]
+        ) {
+          assertEquals(keymap.rebind(id, raw), { ok: true });
+          check(display);
+          assertEquals(keymap.overrides(), { [id]: raw });
+        }
+      } finally {
+        dispose();
+      }
+    });
+  }
+});
 Deno.test("keys: opt-in typing, predicate, unregister, composition and repeat lifetimes", () => {
   let calls = 0, enabled = true;
   const km = makeKeymap({
@@ -196,6 +305,41 @@ Deno.test("keys: opt-in typing, predicate, unregister, composition and repeat li
   assert(!km.dispatch({ ...ev("Tab"), isComposing: true }));
   assert(!km.dispatch({ ...ev("Tab"), repeat: true }));
   assertEquals(calls, 2);
+});
+Deno.test("keymap leaves typed Space to text even for an in-prompt override", () => {
+  const km = make();
+  km.bind({ id: "insert", command: "insert", key: "Enter", inPrompt: true });
+  km.bind({ id: "palette", command: "palette", key: "Ctrl+k", inPrompt: true });
+  const target = {
+    closest: (selector: string) =>
+      selector.includes("[role=textbox]") ? {} : null,
+  } as unknown as EventTarget;
+  km.setKeymap({ insert: " ", palette: "Ctrl+ " });
+  assert(!km.dispatch({ ...ev(" "), target }));
+  assert(!km.dispatch({ ...ev(" "), target, shiftKey: true }));
+  assert(km.dispatch({ ...ev(" "), target, ctrlKey: true }));
+  assert(km.dispatch(ev(" ")));
+});
+Deno.test("keymap publishes indexed shortcuts only on binding changes", () => {
+  const km = make();
+  const id = "action";
+  const first = km.bind({ id: "first", command: id, key: "Mod+a" });
+  const second = km.bind({ id: "second", command: id, key: "Mod+a" });
+  km.bind({ id: "third", command: id, key: "Alt+a" });
+  assertEquals(km.shortcut(id), "Ctrl+A or Alt+A");
+  km.setKeymap({ first: "", second: "Ctrl+k" });
+  assertEquals(km.keys(id), ["", "Ctrl+k", "Alt+a"]);
+  const keys = km.keys(id);
+  let publications = 0;
+  const stop = km.subscribe(() => publications++);
+  km.setKeymap({ second: "Ctrl+k", first: "" });
+  assert(km.keys(id) === keys);
+  assertEquals(publications, 0);
+  assertEquals(km.shortcut(id), "Ctrl+K or Alt+A");
+  first();
+  second();
+  assertEquals(km.shortcut(id), "Alt+A");
+  stop();
 });
 Deno.test("keys: ordered layer closure invokes registered IDs and disposes independently", async () => {
   const hub = new CommandHub(), calls: string[] = [];
@@ -290,4 +434,20 @@ Deno.test("keyboard availability and invocation both receive the binding's data 
   await Promise.resolve();
   assertEquals(observed, "bound");
   release();
+});
+Deno.test("menu Option activates only opted-in actions and not AltGraph text", () => {
+  const option = { key: "Enter", altKey: true };
+  assertEquals(optionHeld(option), true);
+  assertEquals(menuKeyAllowed(option, true), true);
+  assertEquals(menuKeyAllowed({ ...option, key: " " }, true), true);
+  assertEquals(menuKeyAllowed(option), false);
+  assertEquals(menuKeyAllowed({ ...option, key: "a" }, true), false);
+  assertEquals(menuKeyAllowed({ ...option, ctrlKey: true }, true), false);
+  assertEquals(menuKeyAllowed({ key: "Enter" }), true);
+  const altGraph = {
+    ...option,
+    getModifierState: (key: string) => key === "AltGraph",
+  };
+  assertEquals(optionHeld(altGraph), false);
+  assertEquals(menuKeyAllowed(altGraph, true), false);
 });

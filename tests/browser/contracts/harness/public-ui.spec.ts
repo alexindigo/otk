@@ -1,4 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import {
+  expectBrowserOperationDiagnostic,
+  expectOtkNotice,
+} from "../../pages/otk-notice.ts";
+import { expectPrompt } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 
@@ -9,16 +14,20 @@ test("harness.public-ui-unregistered-extension-fallbacks", {
   await page.goto(`${state.url}/?interaction-failures`);
   // NT1 presents unknown parts as native-record rows, not muted paragraphs.
   await expect(
-    page.locator('[data-native-record="consumer.unregistered"] .otk-tool-verb'),
-  ).toHaveText(
-    "Unsupported part: consumer.unregistered",
-  );
-  // UX1 also folds this standalone consumer's work before its lazy tool body.
-  await page.getByRole("button", { name: "Work log", exact: true }).click();
-  await page.locator('.otk-tool-toggle[aria-expanded="false"]').click();
-  await expect(page.locator(".otk-tool-body")).toBeVisible();
+    page.locator('[data-native-record="consumer.unregistered"]').getByText(
+      "Unsupported part: consumer.unregistered",
+      { exact: true },
+    ),
+  ).toBeVisible();
+  // D74 leaves standalone native records in flow with their own lazy body.
+  const record = page.locator('[data-tool="consumer.unregistered"]');
+  const toggle = record.getByRole("button", { name: "consumer.unregistered" });
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect(record.locator(".otk-tool-body")).toHaveCount(0);
+  await toggle.click();
+  await expect(record.locator(".otk-tool-body")).toBeVisible();
   await expect(page.locator("body")).not.toContainText("Output truncated.");
-  await expect(page.locator(".otk-tool-body")).toContainText(
+  await expect(record.locator(".otk-tool-body")).toContainText(
     "Common output survives an unregistered extension.",
   );
 });
@@ -43,24 +52,24 @@ for (const draft of [false, true]) {
       });
       await page.locator("[data-dark]").click();
       if (draft) {
-        await page.locator(".otk-prompt textarea").fill(
+        await page.locator(".otk-prompt-input").fill(
           "Retain this unsent input",
         );
       }
       await page.locator(".otk-copy-message").click();
-      await expect(page.locator(".otk-message [role=alert]")).toHaveText(
-        /The browser refused access to the clipboard/,
-      );
-      await expect(page.locator(".otk-message [role=alert]")).toContainText(
-        "Ctrl+C",
-      );
+      await expectOtkNotice(page, {
+        title: /Copy.*failed/,
+        reason: "The browser refused access to the clipboard.",
+        recovery: /Ctrl\+C/,
+        kind: "error",
+        lifetime: "sticky",
+      });
+      await expect(page.locator(".otk-message [role=alert]")).toHaveCount(0);
       await expect(page.locator("body")).toContainText(
         "Keep this reply available",
       );
       if (draft) {
-        await expect(page.locator(".otk-prompt textarea")).toHaveValue(
-          "Retain this unsent input",
-        );
+        await expectPrompt(page, "Retain this unsent input");
       }
     },
   );
@@ -76,16 +85,35 @@ test("harness.public-ui-unknown-failure-owned-feedback", {
   for (const kind of ["null", "string"]) {
     await page.locator(`[data-${kind}]`).click();
     for (
-      const [control, region] of [
-        ["[data-login] button[type=submit]", "data-login"],
-        ["[data-preferences] input[name=reducedColors]", "data-preferences"],
-        ['[data-command="consumer.failure"]', "data-palette"],
-      ]
+      const [control, region, title] of [
+        ["[data-login] button[type=submit]", "data-login", /Log.*failed/],
+        [
+          "[data-preferences] input[name=reducedColors]",
+          "data-preferences",
+          /Saving .*failed/,
+        ],
+        [
+          '[data-command="consumer.failure"]',
+          "data-palette",
+          "Run failing action failed",
+        ],
+      ] as const
     ) {
       await page.locator(control).click();
-      await expect(page.locator(`[${region}] [role=alert]`)).toHaveText(
-        /OTK has no further details/,
-      );
+      const { close } = kind === "string"
+        ? await expectBrowserOperationDiagnostic(
+          page,
+          title,
+          "Injected failure",
+        )
+        : await expectOtkNotice(page, {
+          title,
+          reason: "OTK has no further details",
+          kind: "error",
+          lifetime: "sticky",
+        });
+      await expect(page.locator(`[${region}] [role=alert]`)).toHaveCount(0);
+      await close.click();
     }
     await expect(page.locator("[data-login] input[name=username]")).toHaveValue(
       "consumer",

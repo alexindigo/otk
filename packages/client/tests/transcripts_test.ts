@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStrictEquals,
+} from "@std/assert";
 import type {
   ClientFrame,
   ContentOp,
+  FormRequest,
   Message,
   MessagePolicy,
   PermissionRequest,
@@ -12,10 +18,25 @@ import { createTranscripts, type TranscriptClock } from "../transcripts.ts";
 import { SidecarConnection } from "../connection.ts";
 import { RequestReleased } from "../failures.ts";
 import {
+  notificationFailure,
+  operationFailureNote,
+  type OperationReportPort,
+  sessionFailurePlacement,
+} from "../failure-features.ts";
+import {
   connectRequests,
+  fixtureFailure,
+  type FixtureRequest,
   replyRequest,
 } from "../../../tests/support/request-wire.ts";
 import { createState, type StateFactory } from "../state.ts";
+import { createEntityStateStore, presentedEntity } from "../entity-state.ts";
+import {
+  entityKey,
+  type EntityState,
+  type LoadCoverage,
+  MESSAGE_PAGE_SIZE,
+} from "@otk/protocol";
 import {
   fixtureMessagePolicy,
   fixturePage,
@@ -56,7 +77,13 @@ const scope = (directory = "/a") => ({ sidecarId: "server", directory });
 const turns = async () => {
   for (let i = 0; i < 15; i++) await Promise.resolve();
 };
-function fixture(policy?: MessagePolicy) {
+function fixture(
+  policy?: MessagePolicy,
+  entry: (id: string) => import("@otk/protocol").IndexEntry | undefined = () =>
+    undefined,
+  entities?: ReturnType<typeof createEntityStateStore>,
+  reportOperation?: OperationReportPort,
+) {
   const time = clock();
   const requests: Extract<ClientFrame, { t: "request" }>[] = [];
   const subscriptions = new Set<string>();
@@ -78,8 +105,10 @@ function fixture(policy?: MessagePolicy) {
   };
   const owner = createTranscripts({
     connection: () => connection,
-    entry: () => undefined,
+    entry: (_sidecar, id) => entry(id),
     clock: time.value,
+    entities: entities ? () => entities : undefined,
+    reportOperation,
   });
   const messages = (id: string, count = 80): Message[] =>
     Array.from({ length: count }, (_, i) => ({
@@ -126,6 +155,865 @@ const policy = {
   preloadms: 30,
   concurrency: 4,
 };
+
+Deno.test("out-of-view canonical retention warms before selection and survives cooling and stale evidence", async () => {
+  const states: Record<string, EntityState> = {};
+  const entities = createEntityStateStore({ read: () => states });
+  const f = fixture(policy, undefined, entities);
+  f.owner.attachServer("server");
+  const session = target("away"), k = entityKey("session", session.sessionID);
+  const verdict = (state: EntityState["state"]) => {
+    states[k] = presentedEntity("session", session.sessionID, state);
+    entities.observe([k], "live");
+  };
+  try {
+    verdict("finished");
+    await turns();
+    const transcript = f.owner.get(session);
+    assert(transcript, "eligible session outside the view must start warming");
+    while (f.requests.length) await f.reply();
+    const tail = f.messages("away").slice(-50).map((m) => m.id);
+    assertEquals(transcript.state.messageIDs, tail);
+    const retained = transcript.state.messagesByID[tail[0]];
+    entities.stale(true);
+    verdict("none");
+    f.time.advance(200);
+    await turns();
+    assertEquals(transcript.state.temperature, "warm");
+    assertEquals(transcript.state.messageIDs, tail);
+    verdict("finished");
+    entities.stale(false);
+    f.owner.setDemand({ selected: session, sessions: [session] });
+    verdict("none");
+    await turns();
+    assertEquals(transcript.state.temperature, "screen");
+    assertStrictEquals(transcript.state.messagesByID[tail[0]], retained);
+    assertEquals(f.requests.length, 0);
+    f.owner.setDemand({ sessions: [] });
+    await turns();
+    assertEquals(transcript.state.temperature, "cold");
+    assertEquals(transcript.state.messageIDs, []);
+    assertEquals(f.subscriptions.size, 0);
+  } finally {
+    f.stop();
+    entities.stop();
+  }
+});
+
+Deno.test("canonical blocked and failed sessions stay warm outside the selected project", async () => {
+  const states: Record<string, EntityState> = {};
+  const entities = createEntityStateStore({ read: () => states });
+  const f = fixture(policy, undefined, entities);
+  const current = target("open"), remote = target("other-project");
+  const key = entityKey("session", remote.sessionID);
+  const publish = async (state: EntityState["state"], failed = false) => {
+    states[key] = {
+      ...presentedEntity("session", remote.sessionID, state),
+      ...(failed ? { terminal: 123, outcome: "failed" } : {}),
+    };
+    entities.observe([key], "live");
+    await turns();
+  };
+  try {
+    f.owner.attachServer("server");
+    f.owner.setDemand({ selected: current, sessions: [current] });
+    while (f.requests.length) await f.reply();
+    await publish("blocked");
+    const transcript = f.owner.get(remote);
+    assert(transcript, "blocked verdict warms an identity outside view demand");
+    assert(f.owner.get(current));
+    while (f.requests.length) await f.reply();
+    const tail = f.messages(remote.sessionID).slice(-50).map(({ id }) => id);
+    assertEquals(transcript.state.temperature, "warm");
+    assertEquals(transcript.state.messageIDs, tail);
+    // An unseen terminal failure is a canonical blocked verdict, not a new
+    // retention verdict. Resolving the native input cannot release its body.
+    await publish("blocked", true);
+    assertStrictEquals(f.owner.get(remote), transcript);
+    assertEquals(f.requests.length, 0);
+    assertEquals(transcript.state.messageIDs, tail);
+    await publish("none", true);
+    f.time.advance(200);
+    await turns();
+    assertEquals(transcript.state.messageIDs, []);
+    assertEquals(f.subscriptions.has(remote.sessionID), false);
+    assertEquals(f.owner.get(current)?.state.temperature, "screen");
+  } finally {
+    f.stop();
+    entities.stop();
+  }
+});
+
+Deno.test("a retained transcript keeps its last reading range after viewport detach", async () => {
+  const active = target("reading"),
+    key = entityKey("session", active.sessionID);
+  const entities = createEntityStateStore({
+    read: () => ({
+      [key]: presentedEntity("session", active.sessionID, "working"),
+    }),
+  });
+  const f = fixture(policy, undefined, entities);
+  try {
+    f.owner.attachServer("server");
+    f.owner.setDemand({ selected: active, sessions: [active] });
+    await turns();
+    while (f.requests.length) await f.reply(0, 100);
+    const transcript = f.owner.get(active)!;
+    // Acquire older source through the same history path as the viewport.
+    while (!transcript.state.exhausted) {
+      const history = transcript.older();
+      while (f.requests.length) await f.reply(0, 100);
+      await history;
+    }
+    const drift = "reading-013";
+    const first = "reading-011", last = "reading-015";
+    const saved = transcript.state.messagesByID[drift];
+    assert(saved);
+    transcript.viewport({ first, last });
+    transcript.interaction.anchor({ key: first, offset: 21, messageID: first });
+    transcript.viewport(undefined);
+    f.owner.setDemand({ sessions: [] });
+    while (f.requests.length) await f.reply(0, 100);
+    f.time.advance(200);
+    assertEquals(transcript.state.temperature, "warm");
+    assertStrictEquals(transcript.state.messagesByID[drift], saved);
+    assertEquals(transcript.state.messagesByID["reading-019"], undefined);
+    f.owner.setDemand({ selected: active, sessions: [active] });
+    assertStrictEquals(transcript.state.messagesByID[drift], saved);
+    assertEquals(f.requests.length, 0);
+  } finally {
+    f.stop();
+    entities.stop();
+  }
+});
+
+const replayCases = {
+  crossLifetime:
+    "fences retired epoch before current marker and reserves older history",
+  afterMarker: "rejects retired epoch after current marker",
+  resultOnly: "rejects retired epoch with result only",
+  staleMarker: "rejects retired epoch before a stale request's marker",
+  gap: "rejects a same-epoch gap before current marker",
+};
+for (const [scenario, name] of Object.entries(replayCases)) {
+  Deno.test(`out-of-view newest replay ${name}`, async () => {
+    const states: Record<string, EntityState> = {};
+    const entities = createEntityStateStore({ read: () => states });
+    const f = fixture(policy, undefined, entities);
+    const session = target("away"), { sidecarId, sessionID } = session;
+    const key = entityKey("session", sessionID);
+    const verdict = async (state: EntityState["state"]) => {
+      states[key] = presentedEntity("session", sessionID, state);
+      entities.observe([key], "live");
+      await turns();
+    };
+    const takeRead = (before?: string) => {
+      assertEquals(f.requests.length, 1);
+      const request = f.requests.shift()!;
+      assertEquals(request.method, "session.messages");
+      assertEquals(
+        request.params,
+        before === undefined ? { sessionID } : { sessionID, before },
+      );
+      return request;
+    };
+    const history = f.messages(sessionID, MESSAGE_PAGE_SIZE + 2);
+    const latest = history.at(-1)!;
+    const fresh = {
+      ...latest,
+      id: "fresh-live",
+      time: { created: latest.time.created + 1 },
+    };
+    const retired = { ...fresh, id: "retired-live" };
+    const page = fixturePage(sessionID, history, undefined, undefined, {
+      epoch: "fresh",
+      seq: 1,
+    });
+    const liveClock = { ...page.clock, seq: page.clock.seq + 1 };
+    const pendingLoad = (request: FixtureRequest): LoadCoverage => ({
+      id: request.ref.key,
+      scope: { kind: "session-messages", sessionID },
+      boundary: { kind: "page", limit: MESSAGE_PAGE_SIZE },
+      generation: "pending",
+      revision: 0,
+      state: "loading",
+    });
+    const chunk = (
+      request: FixtureRequest,
+      load: LoadCoverage,
+      body: typeof page | null,
+    ) =>
+      f.owner.receive(sidecarId, {
+        t: "load.chunk",
+        request: request.ref,
+        epoch: f.connection.viewEpoch,
+        load,
+        data: { kind: "message-page", page: body },
+      }, true);
+    const marker = (request: FixtureRequest) =>
+      chunk(request, pendingLoad(request), null);
+    const content = (clock: typeof page.clock, message: Message) =>
+      f.owner.receive(sidecarId, {
+        t: "content",
+        sessionID,
+        clock,
+        event: { op: "message.upsert", message },
+      }, true);
+    const retiredContent = () => content({ epoch: "retired", seq: 1 }, retired);
+    try {
+      f.owner.attachServer(sidecarId);
+      await verdict("working");
+      const transcript = f.owner.get(session);
+      assert(transcript);
+      assertEquals(transcript.state.temperature, "warm");
+      assert(f.subscriptions.has(sessionID));
+      const first = takeRead();
+      await verdict("none");
+      assertEquals(transcript.state.temperature, "cold");
+      assert(!f.subscriptions.has(sessionID));
+      await verdict("working");
+      assertEquals(transcript.state.temperature, "warm");
+      assert(f.subscriptions.has(sessionID));
+      const newest = takeRead();
+      assert(first.ref.key !== newest.ref.key);
+
+      // The sidecar emits rev 0 before reading the page. Frames already sent
+      // for the retired subscription may arrive before that matching marker.
+      switch (scenario) {
+        case "crossLifetime":
+          marker(first);
+          retiredContent();
+          marker(newest);
+          content(liveClock, fresh);
+          break;
+        case "afterMarker":
+          marker(newest);
+          retiredContent();
+          break;
+        case "resultOnly":
+          retiredContent();
+          break;
+        case "staleMarker":
+          retiredContent();
+          marker(first);
+          break;
+        case "gap":
+          // Even before the marker, matching-epoch events must be contiguous.
+          content({ ...liveClock, seq: liveClock.seq + 1 }, fresh);
+          marker(newest);
+          break;
+      }
+      const load: LoadCoverage = {
+        ...pendingLoad(newest),
+        generation:
+          `${page.version.generation}:${page.version.revision}:${page.clock.epoch}`,
+        revision: 1,
+      };
+      if (scenario !== "resultOnly") {
+        chunk(newest, load, page);
+        await turns();
+        assertEquals(transcript.state.loading, false);
+        assertEquals(f.requests.length, 0, "coverage is not complete yet");
+      }
+      replyRequest(f.connection.rpc, newest, {
+        ...page,
+        load: { ...load, revision: 2, state: "complete" },
+      });
+      await turns();
+
+      if (scenario !== "crossLifetime") {
+        assertEquals(transcript.state.continuity, "missing");
+        assert(transcript.state.pageError);
+        assertEquals(transcript.state.messageIDs, []);
+        assertEquals(f.requests.length, 0);
+        return;
+      }
+      assertEquals(transcript.state.continuity, "ready");
+      assertEquals(transcript.state.load?.state, "complete");
+      assertEquals(transcript.state.clock, liveClock);
+      assertEquals(
+        transcript.state.messageIDs,
+        [...page.items, fresh].map(({ id }) => id),
+      );
+      assertEquals(transcript.state.messagesByID[fresh.id], fresh);
+      assertEquals(transcript.state.messagesByID[retired.id], undefined);
+      assert(page.older);
+      const older = takeRead(page.older);
+      replyRequest(
+        f.connection.rpc,
+        older,
+        fixturePage(sessionID, history, page.older, undefined, page.clock),
+      );
+      await turns();
+      assertEquals(transcript.state.exhausted, true);
+      assertEquals(
+        transcript.state.messageIDs,
+        [...history, fresh].map(({ id }) => id),
+      );
+      assertEquals(f.requests.length, 0);
+    } finally {
+      f.stop();
+      entities.stop();
+    }
+  });
+}
+
+Deno.test("response recovery reports one unavailable episode per message", async () => {
+  const reports: string[] = [], retired: string[] = [];
+  const f = fixture(policy, undefined, undefined, (report) => {
+    const note = operationFailureNote(report);
+    assert(note);
+    assertEquals(note.operation?.sessionID, "a");
+    assertEquals(
+      notificationFailure(note)?.heading,
+      "Refreshing response failed",
+    );
+    reports.push(note.id);
+    return () => {
+      retired.push(note.id);
+    };
+  });
+  try {
+    f.owner.setDemand({
+      scope: scope(),
+      sessions: [target("a")],
+      selected: target("a"),
+    });
+    await f.reply(0, 1);
+    const transcript = f.owner.get(target("a"))!;
+    const messageID = "a-000";
+    let seq = 0;
+    const receive = (
+      partID: string,
+      generation: number,
+      state: "recovering" | "unavailable" | "ready",
+    ) =>
+      f.owner.receive("server", {
+        t: "content",
+        sessionID: "a",
+        clock: { epoch: "fixture", seq: ++seq },
+        event: { op: "stream.recovery", messageID, partID, generation, state },
+      }, true);
+    const snapshot = async (generation: number) => {
+      const pending = transcript.refetch();
+      const request = f.requests.shift();
+      assert(request);
+      const page = fixturePage("a", f.messages("a", 1));
+      page.from = page.clock = { epoch: "fixture", seq };
+      page.recovering = ["text", "reasoning"].map((partID) => ({
+        messageID,
+        partID,
+        generation,
+        state: "unavailable" as const,
+      }));
+      replyRequest(f.connection.rpc, request, page);
+      await pending;
+    };
+
+    receive("text", 1, "recovering");
+    assertEquals(reports.length, 0);
+    receive("text", 1, "unavailable");
+    receive("reasoning", 1, "unavailable");
+    receive("text", 1, "unavailable");
+    await snapshot(1);
+    assertEquals(reports.length, 1);
+    assertEquals(retired, []);
+
+    receive("text", 2, "recovering");
+    receive("text", 1, "unavailable");
+    assertEquals(retired, [reports[0]]);
+    assertEquals(reports.length, 1);
+    receive("reasoning", 2, "recovering");
+    receive("text", 2, "unavailable");
+    receive("reasoning", 2, "unavailable");
+    assertEquals(reports.length, 2);
+    receive("text", 2, "ready");
+    assertEquals(retired, [reports[0]]);
+    receive("reasoning", 2, "ready");
+    assertEquals(retired, reports);
+
+    await snapshot(3);
+    assertEquals(reports.length, 3);
+    assertEquals(new Set(reports).size, 3);
+    f.owner.stop();
+    assertEquals(retired, reports);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("activity disclosure intent outlives step removal but not deletion of the reply", async () => {
+  const f = fixture(policy);
+  try {
+    f.owner.setDemand({
+      scope: scope(),
+      sessions: [target("a")],
+      selected: target("a"),
+    });
+    await f.reply();
+    await f.reply();
+    let seq = 0;
+    const apply = (event: ContentOp) =>
+      f.owner.receive("server", {
+        t: "content",
+        sessionID: "a",
+        clock: { epoch: "fixture", seq: ++seq },
+        event,
+      }, true);
+    const step: Message = {
+      id: "first",
+      sessionID: "a",
+      role: "assistant",
+      replyTo: "a-079",
+      model: { provider: "test", model: "test" },
+      agent: "build",
+      tokens: {
+        input: 0,
+        output: 0,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      },
+      cost: 0,
+      interrupted: false,
+      time: { created: 80 },
+      parts: [],
+    };
+    apply({ op: "message.upsert", message: step });
+    apply({ op: "message.upsert", message: { ...step, id: "last" } });
+    const transcript = f.owner.get(target("a"))!;
+    const key = transcript.projection.entry(step.id)!.key;
+    const disclosure = transcript.interaction.disclosure(
+      "activity",
+      key,
+      transcript.interaction.generation(key),
+    );
+    disclosure.set(true);
+    apply({ op: "message.remove", messageID: step.id });
+    assertEquals(disclosure.value(), true);
+    apply({ op: "message.remove", messageID: "last" });
+    assertEquals(disclosure.value(), undefined);
+    apply({ op: "message.upsert", message: step });
+    disclosure.set(true);
+    assertEquals(
+      transcript.interaction.disclosure(
+        "activity",
+        key,
+        transcript.interaction.generation(key),
+      ).value(),
+      undefined,
+    );
+  } finally {
+    f.stop();
+  }
+});
+
+for (
+  const replacement of [
+    "same",
+    "epoch",
+    "generation",
+    "revision",
+    "complete",
+  ] as const
+) {
+  Deno.test(`newest page reconciles acquired history under ${replacement} authority`, async () => {
+    const f = fixture(policy);
+    try {
+      f.owner.setDemand({
+        scope: scope(),
+        sessions: [target("a")],
+        selected: target("a"),
+      });
+      await f.reply();
+      await f.reply();
+      const transcript = f.owner.get(target("a"))!;
+      const visible = transcript.state.messagesByID["a-060"];
+      assert(visible);
+      const boundary = {
+        turnID: visible.id,
+        firstID: visible.id,
+        lastID: visible.id,
+        complete: true,
+      };
+      transcript.projection.boundaries([boundary]);
+      const recovery = {
+        messageID: visible.id,
+        partID: "source",
+        generation: 1,
+        state: "unavailable" as const,
+      };
+      f.owner.receive("server", {
+        t: "content",
+        sessionID: "a",
+        clock: { epoch: "fixture", seq: 1 },
+        event: { op: "stream.recovery", ...recovery },
+      }, true);
+      assertEquals(transcript.state.recovering, [recovery]);
+      const publications: boolean[] = [];
+      const release = transcript.subscribe((state) =>
+        publications.push(!!state.messagesByID[visible.id])
+      );
+      const work = transcript.refetch();
+      const request = f.requests.shift()!;
+      const messages = replacement === "complete"
+        ? f.messages("a", 5)
+        : f.messages("a");
+      const page = fixturePage("a", messages);
+      page.from = page.clock = { epoch: "fixture", seq: 1 };
+      if (replacement === "same") {
+        page.items = page.items.filter((message) => message.id !== "a-075");
+      }
+      if (replacement === "epoch") {
+        page.from = page.clock = { epoch: "new", seq: 0 };
+      }
+      if (replacement === "revision") page.version.revision++;
+      if (replacement === "generation") page.version.generation++;
+      replyRequest(f.connection.rpc, request, page);
+      await work;
+      await turns();
+      release();
+      if (replacement === "same") {
+        assert(publications.length > 0);
+        assert(
+          publications.every(Boolean),
+          "no accepted publication may drop materialized history outside page coverage",
+        );
+        assertEquals(transcript.state.messagesByID[visible.id], visible);
+        assertEquals(transcript.projection.boundary(visible.id), boundary);
+        assertEquals(transcript.state.recovering, [recovery]);
+        assertEquals(
+          transcript.state.messagesByID["a-075"],
+          undefined,
+          "absence inside the replacement's covered suffix is authoritative",
+        );
+        f.owner.receive("server", {
+          t: "content",
+          sessionID: "a",
+          clock: { epoch: "fixture", seq: 2 },
+          event: { op: "message.remove", messageID: visible.id },
+        }, true);
+        assertEquals(transcript.state.messagesByID[visible.id], undefined);
+      } else if (replacement === "complete") {
+        assertEquals(transcript.state.messagesByID[visible.id], undefined);
+      } else {
+        assert(publications.length > 0 && publications.every(Boolean));
+        assertStrictEquals(transcript.state.messagesByID[visible.id], visible);
+      }
+    } finally {
+      f.stop();
+    }
+  });
+}
+
+Deno.test("reload retains removed-server sends without creating a transcript or blocking another server", () => {
+  const f = fixture(policy);
+  const send = {
+    intent: { clientID: "tab", key: "send" },
+    message: f.messages("a", 1)[0],
+    phase: "pending" as const,
+    dispatched: true,
+  };
+  const removed = {
+    target: { sidecarId: "removed", sessionID: "a" },
+    sends: [send],
+  };
+  try {
+    const resumed: string[] = [];
+    assertEquals(
+      f.owner.restore(
+        [removed, { target: target("a"), sends: [send] }],
+        (target) => {
+          resumed.push(target.sidecarId);
+        },
+        (id) => id === "server",
+      ),
+      1,
+    );
+    assertEquals(resumed, ["server"]);
+    assertEquals(f.owner.get(removed.target), undefined);
+    assert(
+      (f.owner.snapshot() as typeof removed[]).some(({ target }) =>
+        target.sidecarId === "removed"
+      ),
+    );
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("refetch reacquires older source after a same-version clock gap", async () => {
+  const f = fixture(policy);
+  try {
+    f.owner.setDemand({
+      scope: scope(),
+      sessions: [target("a")],
+      selected: target("a"),
+    });
+    await f.reply();
+    await f.reply();
+    const a = f.owner.get(target("a"))!;
+    const visible = a.state.messagesByID["a-060"];
+    assert(visible);
+    const messages = f.messages("a");
+    messages[60].parts = [{
+      id: "edited",
+      kind: "text",
+      synthetic: false,
+      blocks: [{ b: "paragraph", inline: [{ i: "text", text: "edited" }] }],
+    }];
+    const page = (before?: string) =>
+      fixturePage("a", messages, before, undefined, {
+        epoch: "fixture",
+        seq: 40,
+      });
+    const refetch = a.refetch();
+    replyRequest(f.connection.rpc, f.requests.shift()!, page());
+    await refetch;
+    assertStrictEquals(a.state.messagesByID["a-060"], visible);
+
+    const source = a.source("a-060", (part) => part.id);
+    const older = f.requests.shift()!;
+    assertEquals((older.params as { before?: string }).before, "fixture:70");
+    replyRequest(f.connection.rpc, older, page("fixture:70"));
+    assertEquals(await source, "edited");
+    assertEquals(a.state.messagesByID["a-060"].parts[0].id, "edited");
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("older-page Retry reads the same cursor without refreshing the head", async () => {
+  const f = fixture(policy);
+  try {
+    f.owner.setDemand({
+      scope: scope(),
+      sessions: [target("a")],
+      selected: target("a"),
+    });
+    await f.reply();
+    await f.reply();
+    const a = f.owner.get(target("a"))!;
+    const retained = [...a.state.messageIDs];
+    const cursor = a.state.olderCursor;
+    assert(cursor);
+    const read = a.older();
+    const failed = f.requests.shift()!;
+    assertEquals(failed.params, { sessionID: "a", before: cursor });
+    replyRequest(
+      f.connection.rpc,
+      failed,
+      undefined,
+      fixtureFailure("unavailable"),
+    );
+    await read;
+    assertEquals(a.state.messageIDs, retained);
+    const feedback = sessionFailurePlacement({
+      target: target("a"),
+      transcript: a.state,
+      pageFailure: a.state.pageError,
+      retry: () => void a.refetch(),
+    }).earlierPage;
+    const retry = feedback?.action;
+    assert(retry);
+    void retry.run();
+    assertEquals(f.requests.map((r) => r.params), [failed.params]);
+    await f.reply();
+    assert(a.state.messageIDs.length > retained.length);
+    assertEquals(a.state.pageError, undefined);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("refetch reads every missing page before joining a disjoint range", async () => {
+  const f = fixture(policy);
+  try {
+    f.owner.setDemand({
+      scope: scope(),
+      sessions: [target("a")],
+      selected: target("a"),
+    });
+    await f.reply();
+    const a = f.owner.get(target("a"))!;
+    while (f.requests.length) await f.reply();
+    assert(a.state.messagesByID["a-060"]);
+    const seen: string[][] = [];
+    const release = a.subscribe((state) => seen.push([...state.messageIDs]));
+    const refetch = a.refetch();
+    await f.reply(0, 110);
+    await refetch;
+    const ids = f.messages("a", 110).map((m) => m.id);
+    assertEquals(seen.find((rows) => rows.includes("a-109")), [
+      ...ids.slice(60, 80),
+      ...ids.slice(100),
+    ]);
+    for (const before of [100, 90, 80]) {
+      assertEquals(
+        (f.requests[0]?.params as { before?: string })?.before,
+        `fixture:${before}`,
+      );
+      await f.reply(0, 110);
+    }
+    release();
+    assertEquals(a.state.messageIDs, ids.slice(60));
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("native overlap preserves the acquired frontier when the head cursor shifts", async () => {
+  const f = fixture(policy);
+  try {
+    f.owner.setDemand({
+      scope: scope(),
+      sessions: [target("a")],
+      selected: target("a"),
+    });
+    await f.reply();
+    await f.reply();
+    const a = f.owner.get(target("a"))!;
+    const work = a.refetch();
+    // Newest 75..84 overlaps 70..79 without repeating its cursor (70).
+    await f.reply(0, 85);
+    await work;
+    assertEquals(
+      a.state.messageIDs,
+      f.messages("a", 85).slice(60).map((m) => m.id),
+    );
+    assertEquals(a.state.olderCursor, "fixture:60");
+    assertEquals(f.requests.length, 0);
+  } finally {
+    f.stop();
+  }
+});
+
+for (const boundary of ["baseline", "projection"]) {
+  Deno.test(`content ${boundary} exceptions preserve their reason and reacquire canonical authority`, async () => {
+    const f = fixture(policy);
+    try {
+      f.owner.setDemand({
+        scope: scope(),
+        sessions: [target("a")],
+        selected: target("a"),
+      });
+      await f.reply();
+      await f.reply();
+      const transcript = f.owner.get(target("a"))!;
+      const message = {
+        ...f.messages("a")[79],
+        id: "new",
+        time: { created: 80 },
+      };
+      const reason = `deliberate ${boundary} failure`;
+      if (boundary === "baseline") {
+        Object.defineProperty(message, "parts", {
+          get() {
+            throw new Error(reason);
+          },
+        });
+      } else {
+        transcript.projection.apply = () => {
+          throw new Error(reason);
+        };
+      }
+      f.owner.receive("server", {
+        t: "content",
+        sessionID: "a",
+        event: { op: "message.upsert", message },
+        clock: { epoch: "fixture", seq: 1 },
+      }, true);
+      assertEquals(transcript.state.continuity, "missing");
+      assertEquals(
+        transcript.deliveryDiagnostics?.get("a").last?.reason,
+        reason,
+      );
+      assertEquals(
+        transcript.deliveryDiagnostics?.get("a").last?.state,
+        "projection-error",
+      );
+      assertEquals(transcript.deliveryDiagnostics?.get("a").accepted?.seq, 0);
+    } finally {
+      f.stop();
+    }
+  });
+}
+
+Deno.test("failed reconnect inventory retains authority and local dismissal", async () => {
+  const f = fixture(policy);
+  f.connection.supports = (capability) => capability === "questions";
+  try {
+    f.owner.setDemand({
+      scope: scope(),
+      sessions: [target("a")],
+      selected: target("a"),
+    });
+    const question = { id: "retained", sessionID: "a", questions: [] };
+    replyRequest(f.connection.rpc, f.requests.shift()!, [question]);
+    await turns();
+    await f.reply(0, 1);
+    const parent = f.owner.get(target("a"))!;
+    f.connection.attention.dismiss("question", question.id);
+    f.owner.receive("server", { t: "harness", state: "reconnecting" }, true);
+    f.owner.receive("server", { t: "harness", state: "connected" }, true);
+    f.owner.receive("server", { t: "bootstrap.complete" }, true);
+    const inventory = f.requests.shift()!;
+    assertEquals(inventory.method, "question.list");
+    replyRequest(
+      f.connection.rpc,
+      inventory,
+      undefined,
+      fixtureFailure("unavailable"),
+    );
+    await turns();
+    assertEquals(parent.state.content.questions, [question]);
+    assertEquals(f.connection.attention.questions("a", undefined, true), []);
+    assert(parent.state.error);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("child retirement updates the open parent without reacquiring its body", async () => {
+  const entries = new Map<string, import("@otk/protocol").IndexEntry>([
+    ["a", { id: "a", status: "idle" } as import("@otk/protocol").IndexEntry],
+    [
+      "child",
+      {
+        id: "child",
+        parentID: "a",
+        status: "idle",
+      } as import("@otk/protocol").IndexEntry,
+    ],
+  ]);
+  const f = fixture(policy, (id) => entries.get(id));
+  try {
+    f.owner.setDemand({
+      scope: scope(),
+      sessions: [target("a")],
+      selected: target("a"),
+    });
+    await f.reply();
+    await f.reply();
+    const parent = f.owner.get(target("a"))!;
+    f.owner.receive("server", {
+      t: "content",
+      sessionID: "child",
+      event: {
+        op: "question.upsert",
+        request: { id: "orphan", sessionID: "child", questions: [] },
+      },
+    }, true);
+    assertEquals(parent.state.content.questions.length, 1);
+    entries.set("child", {
+      ...entries.get("child")!,
+      deleted: { at: 2, how: "provider" },
+    });
+    f.owner.receive("server", { t: "index.patch" } as never, true);
+    assertEquals(parent.state.content.questions, []);
+  } finally {
+    f.stop();
+  }
+});
 
 Deno.test("archive pages share canonical body admission without changing live paging or projection", async () => {
   const f = fixture({ ...policy, concurrency: 1 });
@@ -302,6 +1190,11 @@ Deno.test("cancelling a tail waiter retires it without cancelling canonical reco
     await f.reply();
     await f.reply();
     const a = f.owner.get(target("a"))!;
+    const before = [...a.state.messageIDs];
+    const publications: string[][] = [];
+    const release = a.subscribe((state) =>
+      publications.push([...state.messageIDs])
+    );
     f.owner.receive(
       "server",
       { t: "welcome", messages: policy } as never,
@@ -321,7 +1214,15 @@ Deno.test("cancelling a tail waiter retires it without cancelling canonical reco
     assertEquals(a.state.loading, true);
     await f.reply();
     await shared;
-    await f.reply();
+    while (f.requests.length) await f.reply();
+    release();
+    assert(publications.length > 0);
+    assert(publications.every((ids) => before.every((id) => ids.includes(id))));
+    assertEquals(
+      a.state.messageIDs.length,
+      20,
+      "same-source recovery retains the acquired reserve",
+    );
     assertEquals(a.state.continuity, "ready");
     assertEquals(f.requests, []);
   } finally {
@@ -385,7 +1286,9 @@ Deno.test("tail readiness waits through the disconnected interval before reconne
     assertEquals(ready, false, "welcome still requires the new baseline");
     await f.reply();
     await pending;
-    await f.reply();
+    while (f.requests.length) await f.reply();
+    assertEquals(a.state.messageIDs.length, 20);
+    assertEquals(f.requests, []);
   } finally {
     f.stop();
   }
@@ -421,7 +1324,9 @@ Deno.test("tail readiness also waits for native link recovery and its current ba
     );
     await f.reply();
     await pending;
-    await f.reply();
+    while (f.requests.length) await f.reply();
+    assertEquals(a.state.messageIDs.length, 20);
+    assertEquals(f.requests, []);
   } finally {
     f.stop();
   }
@@ -573,6 +1478,47 @@ Deno.test("warm transcripts reduce permission and question replacement before re
   }
 });
 
+Deno.test("form publication leaves the transcript clock and live reply intact", async () => {
+  const f = fixture(policy);
+  try {
+    f.owner.setDemand({
+      scope: scope(),
+      sessions: [target("a")],
+      selected: target("a"),
+    });
+    while (f.requests.length) await f.reply();
+    const transcript = f.owner.get(target("a"))!;
+    const form: FormRequest = {
+      id: "form",
+      owner: { kind: "session", sessionID: "a" },
+      directory: "/a",
+      title: "Plan approval",
+      fields: [],
+    };
+    const receive = (event: ContentOp, seq?: number) =>
+      f.owner.receive("server", {
+        t: "content",
+        sessionID: "a",
+        event,
+        ...(seq === undefined ? {} : { clock: { epoch: "fixture", seq } }),
+      }, true);
+    receive({ op: "form.upsert", request: form });
+    assertEquals(transcript.state.content.forms, [form]);
+    receive({ op: "form.remove", requestID: form.id });
+    assertEquals(transcript.state.content.forms, []);
+    const message = {
+      ...f.messages("a")[79],
+      id: "a-080",
+      time: { created: 80 },
+    };
+    receive({ op: "message.upsert", message }, 1);
+    assertEquals(transcript.state.messagesByID[message.id], message);
+    assertEquals(f.requests, []);
+  } finally {
+    f.stop();
+  }
+});
+
 Deno.test("screen attention arriving before scoped ancestry reacquires the authoritative family list", async () => {
   const f = fixture(policy);
   f.connection.supports = (capability) => capability === "permissions";
@@ -649,6 +1595,23 @@ Deno.test("transcript state publication never returns replacement state to a fra
     assertEquals(returned.every((value) => value === undefined), true);
   } finally {
     owner.stop();
+    f.stop();
+  }
+});
+
+Deno.test("selection alone opens a standalone transcript without supervision or scope", async () => {
+  const f = fixture(policy);
+  try {
+    const selected = target("standalone");
+    f.owner.setDemand({ sessions: [], selected });
+    assertEquals([...f.subscriptions], [selected.sessionID]);
+    await f.reply(0, 1);
+    const t = f.owner.get(selected)!;
+    assertEquals(t.state.temperature, "screen");
+    assertEquals(t.state.messageIDs, ["standalone-000"]);
+    f.owner.setDemand({ sessions: [] });
+    assertEquals(t.state.temperature, "cold");
+  } finally {
     f.stop();
   }
 });
@@ -871,6 +1834,11 @@ Deno.test("warm live tails stay bounded, visited pages survive until cooling and
       "only visited identities plus the live tail survive",
     );
     assert(a.state.messagesByID["a-070"]);
+    assertEquals(
+      a.state.messageIDs,
+      f.messages("a", 180).slice(160).map((message) => message.id),
+      "warm custody does not join visited bodies across an evicted interval",
+    );
     f.time.advance(100);
     assertEquals(a.state.messageIDs, []);
     assertEquals(Object.keys(a.state.messagesByID), []);
@@ -1009,3 +1977,47 @@ Deno.test("a warm tail admits a newly observed message within its retained chron
     f.stop();
   }
 });
+
+for (const warm of [false, true]) {
+  Deno.test(`native source order admits a new identity with a copied old timestamp: warm=${warm}`, async () => {
+    const f = fixture(policy);
+    try {
+      f.owner.setDemand({
+        scope: scope(),
+        sessions: [target("a")],
+        selected: target("a"),
+      });
+      const messages = f.messages("a").map((message, sourceOrder) => ({
+        ...message,
+        sourceOrder,
+      }));
+      for (let i = 0; i < 2; i++) {
+        const request = f.requests.shift()!;
+        replyRequest(
+          f.connection.rpc,
+          request,
+          fixturePage(
+            "a",
+            messages,
+            (request.params as { before?: string }).before,
+          ),
+        );
+        await turns();
+      }
+      if (warm) f.owner.setDemand({ scope: scope("/b"), sessions: [] });
+      const message = { ...messages[0], id: "native-new", sourceOrder: 80 };
+      f.owner.receive("server", {
+        t: "content",
+        sessionID: "a",
+        clock: { epoch: "fixture", seq: 1 },
+        event: { op: "message.upsert", message },
+      }, true);
+      assertEquals(
+        f.owner.get(target("a"))?.state.messageIDs.at(-1),
+        "native-new",
+      );
+    } finally {
+      f.stop();
+    }
+  });
+}

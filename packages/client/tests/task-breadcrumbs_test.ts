@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import { taskBreadcrumbs } from "./supervision-fixture.ts";
-import type { IndexEntry } from "@otk/protocol";
-Deno.test("breadcrumbs keep member order, include active nested helpers and cannot duplicate grouped children or cycles", () => {
+import {
+  type IndexEntry,
+  projectSessionHierarchy,
+  publishedTaskGroups,
+} from "@otk/protocol";
+Deno.test("D67 breadcrumbs keep only the selected root without siblings or cycles", () => {
   const make = (id: string, parentID?: string): IndexEntry => ({
     id,
     parentID,
@@ -36,17 +40,23 @@ Deno.test("breadcrumbs keep member order, include active nested helpers and cann
   ];
   assertEquals(
     taskBreadcrumbs(task, entries).map((c) => [c.id, c.depth]),
-    [["a", 0], ["helper", 1], ["nested", 2], ["b", 0]],
+    [["a", 0]],
   );
   assertEquals(taskBreadcrumbs(task, entries).map((c) => c.id), [
     "a",
-    "helper",
-    "nested",
-    "b",
   ]);
   entries[0].parentID = "nested";
+  // A cycle remains in Sessions but cannot establish a human task identity.
+  const nodes = projectSessionHierarchy(entries, [task]);
+  assertEquals(nodes.get("a")?.membership, { kind: "pending" });
+  const groups = publishedTaskGroups(entries, [task], nodes);
+  assertEquals(groups.owners.size, 0);
+  assertEquals(groups.groups[0].roots, []);
   assertEquals(
-    new Set(taskBreadcrumbs(task, entries).map((c) => c.id)).size,
-    4,
+    new Set(
+      taskBreadcrumbs(task, entries, [task], undefined, undefined, false, nodes)
+        .map((c) => c.id),
+    ).size,
+    0,
   );
 });

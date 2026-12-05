@@ -4,7 +4,14 @@
     "load": [
       "first-page_test.ts",
       "background-viewers_test.ts",
-      "view-lease_test.ts"
+      "view-lease_test.ts",
+      "browser-native_test.ts",
+      "demand-loading_test.ts",
+      "latest-native-authority_test.ts",
+      "v2-discovery_test.ts",
+      "v2-index_test.ts",
+      "worktree-topology_test.ts",
+      "storage-full_test.ts"
     ],
     "composer": [
       "attachment-mime_test.ts",
@@ -15,16 +22,31 @@
       "native-selection_test.ts",
       "shell_test.ts",
       "catalog-file-policy_test.ts",
-      "directory-catalogs_test.ts"
+      "directory-catalogs_test.ts",
+      "browser-native_test.ts",
+      "picker-scale_test.ts",
+      "v2-boundaries-native_test.ts",
+      "v2-catalogs_test.ts",
+      "send-delivery_test.ts"
     ],
     "messages": [
       "bounded_history_test.ts",
       "helper-pages_test.ts",
+      "inline-image-route_test.ts",
       "tool-results_test.ts",
       "session-digest_test.ts",
       "enrichment-order_test.ts",
       "frame_budget_test.ts",
-      "passive-safety_test.ts"
+      "passive-safety_test.ts",
+      "demand-loading_test.ts",
+      "disclosure-failures-native_test.ts",
+      "migrated-history-native_test.ts",
+      "request-failures-native_test.ts",
+      "v1-records-native_test.ts",
+      "v2-boundaries-native_test.ts",
+      "v2-helper-scalars_test.ts",
+      "v2-transcripts_test.ts",
+      "send-delivery_test.ts"
     ],
     "sessions": [
       "supervision-native_test.ts",
@@ -32,20 +54,48 @@
       "inbox_test.ts",
       "local-session-effects_test.ts",
       "project-location_test.ts",
+      "remote-grouping-upgrade_test.ts",
       "session_actions_test.ts",
       "task-membership_test.ts",
-      "identity-batch_test.ts"
+      "identity-batch_test.ts",
+      "demand-loading_test.ts",
+      "project-identity-native_test.ts",
+      "session-hierarchy-native_test.ts",
+      "v2-delete-independent_test.ts",
+      "v2-discovery_test.ts",
+      "v2-index_test.ts",
+      "v2-notices-native_test.ts",
+      "v2-session-actions_test.ts",
+      "v2-session-create_test.ts",
+      "v2-shell-activity_test.ts",
+      "worktree-topology_test.ts",
+      "helper-delivery_test.ts"
     ],
-    "revert": ["session_actions_test.ts", "history_test.ts"],
+    "revert": [
+      "session_actions_test.ts",
+      "history_test.ts",
+      "revert-roundtrip-native_test.ts",
+      "v2-session-actions_test.ts"
+    ],
     "attention": [
       "approval-startup_test.ts",
       "supervision-native_test.ts",
       "permissions_test.ts",
       "questions_test.ts",
       "session_auto_test.ts",
-      "children_test.ts"
+      "children_test.ts",
+      "browser-native_test.ts",
+      "v2-actions_test.ts",
+      "v2-notices-native_test.ts",
+      "v2-shell-activity_test.ts",
+      "helper-delivery_test.ts"
     ],
-    "menus": ["commands_test.ts", "prefs_test.ts"],
+    "menus": [
+      "commands_test.ts",
+      "prefs_test.ts",
+      "picker-scale_test.ts",
+      "v2-catalogs_test.ts"
+    ],
     "visual": ["prefs_test.ts", "compiled-static_test.ts"],
     "transport": [
       "approval-startup_test.ts",
@@ -53,6 +103,7 @@
       "background-viewers_test.ts",
       "view-lease_test.ts",
       "view-epoch_test.ts",
+      "version-skew_test.ts",
       "beta2-upgrade_test.ts",
       "bootstrap-cost_test.ts",
       "catalog-native_test.ts",
@@ -70,14 +121,37 @@
       "request-contract_test.ts",
       "request-restart_test.ts",
       "request-wire_test.ts",
-      "sidecar_test.ts"
+      "sidecar_test.ts",
+      "demand-loading_test.ts",
+      "failure-contract-native_test.ts",
+      "latest-native-authority_test.ts",
+      "request-failures-native_test.ts",
+      "v2-foundation_test.ts",
+      "storage-full_test.ts"
     ],
     "harness": [
       "fixture_providers_test.ts",
       "fixture-boundaries_test.ts",
       "fixture-lifetime_test.ts",
       "fixture-readiness_test.ts",
-      "provider-cache_test.ts"
+      "provider-cache_test.ts",
+      "fixture-ownership_test.ts",
+      "harness-probe_test.ts",
+      "migrated-history-native_test.ts",
+      "v1-records-native_test.ts",
+      "v2-actions_test.ts",
+      "v2-catalogs_test.ts",
+      "v2-delete-independent_test.ts",
+      "v2-discovery_test.ts",
+      "v2-fixture-readiness_test.ts",
+      "v2-foundation_test.ts",
+      "v2-helper-scalars_test.ts",
+      "v2-index_test.ts",
+      "v2-session-actions_test.ts",
+      "v2-session-create_test.ts",
+      "v2-shell-activity_test.ts",
+      "v2-transcripts_test.ts",
+      "helper-delivery_test.ts"
     ],
     "terminal": [
       "terminals_daemon_test.ts",
@@ -97,6 +171,204 @@
     "transport",
     "harness",
     "terminal"
+  ],
+  "browserOwners": [
+    {
+      "area": "composer",
+      "owners": [
+        "core/features/agents.ts",
+        "core/features/catalogs.ts",
+        "core/features/models.ts",
+        "packages/client/catalog-resource.ts",
+        "packages/client/composer-selection.ts",
+        "packages/client/connection.ts",
+        "packages/client/directory-catalogs.ts",
+        "packages/client/harnesses.ts",
+        "packages/client/model-catalog.ts",
+        "packages/client/prompt-selection.ts",
+        "packages/client/server-resources.ts",
+        "packages/harness-opencode-v1/catalog-executor.ts",
+        "packages/harness-opencode-v1/catalog-files.ts",
+        "packages/harness-opencode-v1/catalog-reads.ts",
+        "packages/harness-opencode-v1/catalogs.ts",
+        "packages/harness-opencode-v2-server/catalog-readers.ts",
+        "packages/harness-opencode-v2-server/catalogs.ts",
+        "packages/harness/catalog-file-watch.ts",
+        "packages/harness/catalog-files.ts",
+        "packages/harness/catalog-reads.ts",
+        "packages/harness/directory-catalogs.ts",
+        "packages/protocol/catalogs.ts"
+      ],
+      "specs": [
+        "tests/browser/behavior/composer/model-picker.spec.ts",
+        "tests/browser/behavior/composer/prompt-toolbar.spec.ts",
+        "tests/browser/behavior/composer/send-queue.spec.ts"
+      ]
+    },
+    {
+      "area": "composer",
+      "owners": [
+        "core/features/catalogs.ts",
+        "packages/client/directory-catalogs.ts",
+        "packages/harness-opencode-v1/catalog-files.ts",
+        "packages/harness-opencode-v2-server/catalog-readers.ts",
+        "packages/harness/catalog-file-watch.ts",
+        "packages/harness/catalog-files.ts",
+        "packages/harness/directory-catalogs.ts"
+      ],
+      "specs": [
+        "tests/browser/behavior/composer/catalog.spec.ts",
+        "tests/browser/behavior/composer/mentions.spec.ts"
+      ]
+    },
+    {
+      "area": "composer",
+      "owners": [
+        "packages/client/failure-features.ts",
+        "packages/client/failures.ts",
+        "packages/ui/shell/notifications.ts"
+      ],
+      "specs": ["tests/browser/contracts/composer/public-ui.spec.ts"]
+    },
+    {
+      "area": "harness",
+      "owners": [
+        "packages/client/failure-features.ts",
+        "packages/client/failures.ts",
+        "packages/ui/shell/notifications.ts"
+      ],
+      "specs": ["tests/browser/contracts/harness/public-ui.spec.ts"]
+    },
+    {
+      "area": "menus",
+      "owners": [
+        "packages/client/failure-features.ts",
+        "packages/client/failures.ts",
+        "packages/ui/shell/notifications.ts"
+      ],
+      "specs": [
+        "tests/browser/contracts/menus/command-failure-labels.spec.ts",
+        "tests/browser/contracts/menus/context-binding.spec.ts",
+        "tests/browser/contracts/menus/dialog-feedback.spec.ts"
+      ]
+    },
+    {
+      "area": "menus",
+      "owners": [
+        "packages/client/task-navigation.ts",
+        "packages/ui/components/OverflowRow.tsx",
+        "packages/ui/components/CrumbRow.css",
+        "packages/ui/components/CrumbRow.tsx"
+      ],
+      "specs": ["tests/browser/contracts/menus/overflow-intrinsic.spec.ts"]
+    },
+    {
+      "area": "visual",
+      "owners": [
+        "packages/client/failure-features.ts",
+        "packages/client/failures.ts",
+        "packages/ui/shell/notifications.ts"
+      ],
+      "specs": ["tests/browser/contracts/visual/shared-controls.spec.ts"]
+    },
+    {
+      "area": "visual",
+      "owners": [
+        "packages/ui/components/ChromeMeta.css",
+        "packages/ui/components/MetaRow.tsx",
+        "packages/ui/components/Subagents.css",
+        "packages/ui/components/Subagents.tsx",
+        "packages/ui/components/TimeValue.tsx"
+      ],
+      "specs": ["tests/browser/contracts/visual/time-units.spec.ts"]
+    },
+    {
+      "area": "visual",
+      "owners": [
+        "packages/ui/components/ActionButton.tsx",
+        "packages/ui/components/Blocks.css",
+        "packages/ui/components/Blocks.tsx",
+        "packages/ui/components/Message.css",
+        "packages/ui/components/PathLink.css",
+        "packages/ui/components/PathLink.tsx",
+        "packages/ui/shell/Shell.css",
+        "packages/ui/theme.css"
+      ],
+      "specs": ["tests/browser/contracts/visual/file-paths.spec.ts"]
+    },
+    {
+      "area": "sessions",
+      "owners": [
+        "packages/client/commands.ts",
+        "packages/client/session-actions.ts",
+        "packages/ui/components/Palette.tsx",
+        "packages/ui/components/ScrollRegion.tsx",
+        "packages/ui/components/viewport.ts",
+        "packages/ui/features/prompt/compact.ts"
+      ],
+      "specs": ["tests/browser/behavior/sessions/compaction-latency.spec.ts"]
+    },
+    {
+      "area": "sessions",
+      "owners": [
+        "packages/ui/components/RightPanel.css",
+        "packages/ui/components/RightPanel.tsx",
+        "packages/ui/features/images.tsx",
+        "web/src/features.ts"
+      ],
+      "specs": ["tests/browser/contracts/sessions/panels.spec.ts"]
+    },
+    {
+      "area": "sessions",
+      "owners": [
+        "core/features/inbox.ts",
+        "core/features/task-create.ts",
+        "packages/client/task-actions.ts",
+        "packages/client/task-navigation.ts"
+      ],
+      "specs": [
+        "tests/browser/behavior/sessions/task-create.spec.ts",
+        "tests/browser/behavior/sessions/task-members.spec.ts"
+      ]
+    },
+    {
+      "area": "sessions",
+      "owners": [
+        "packages/client/draft-revert.ts",
+        "packages/client/drafts.ts",
+        "packages/client/input-guard.ts",
+        "packages/client/shell-navigation.ts"
+      ],
+      "specs": [
+        "tests/browser/behavior/sessions/actions.spec.ts",
+        "tests/browser/behavior/sessions/task-tabs-cleanup.spec.ts"
+      ]
+    },
+    {
+      "area": "transport",
+      "owners": [
+        "packages/client/draft-revert.ts",
+        "packages/client/drafts.ts",
+        "packages/client/input-guard.ts",
+        "packages/client/shell-navigation.ts"
+      ],
+      "specs": ["tests/browser/contracts/transport/capabilities.spec.ts"]
+    },
+    {
+      "area": "transport",
+      "owners": [
+        "core/features/inbox.ts",
+        "core/features/task-create.ts",
+        "packages/client/task-actions.ts",
+        "packages/client/task-navigation.ts"
+      ],
+      "specs": [
+        "tests/browser/behavior/transport/operation-error-toasts.spec.ts",
+        "tests/browser/behavior/transport/ownership.spec.ts",
+        "tests/browser/behavior/transport/readiness.spec.ts",
+        "tests/browser/contracts/transport/feedback.spec.ts"
+      ]
+    }
   ],
   "rules": [
     {
@@ -139,13 +411,6 @@
       "themes": "always"
     },
     {
-      "id": 7,
-      "pattern": "^packages/(native|opencode|harness|harness-opencode-v1|store|protocol)/|^core/|^(main|application)\\.ts$|^defaults/",
-      "broad": true,
-      "themes": "always",
-      "milestone": true
-    },
-    {
       "id": 8,
       "pattern": "^scripts/|^tests/(support|browser/(fixtures|pages))/|(^|/)(deno\\.(json|lock)|package(-lock)?\\.json|.*config\\.[^/]+)$|^tests/browser/(areas|quarantine)\\.json$",
       "broad": true,
@@ -159,7 +424,7 @@
     },
     {
       "id": 10,
-      "pattern": "^(docs/.*\\.md|[^/]+\\.md|LICENSE)$",
+      "pattern": "(^|/)[^/]*\\.md$|^LICENSE$",
       "areas": []
     },
     {
@@ -171,6 +436,94 @@
       "id": 12,
       "pattern": "^packages/client/(index|server-resources)\\.ts$",
       "broad": true
+    },
+    {
+      "id": 13,
+      "pattern": "^core/features/(prompt|prompt-parts|history|files|agents|models|catalogs|commands|frecency|forms)\\.ts$",
+      "areas": ["composer", "menus"]
+    },
+    {
+      "id": 14,
+      "pattern": "^core/features/(approvals|permissions|questions|request-attention|inbox|inbox-receipts)\\.ts$",
+      "areas": ["attention", "sessions"]
+    },
+    {
+      "id": 15,
+      "pattern": "^core/features/(sessions|session-actions|session-ids|session-receipts|navigation-default|project-edit|project-scan|layout|shell)\\.ts$",
+      "areas": ["sessions", "transport"]
+    },
+    {
+      "id": 16,
+      "pattern": "^core/features/revert\\.ts$",
+      "areas": ["revert", "messages"]
+    },
+    {
+      "id": 17,
+      "pattern": "^core/features/(prefs|storage|usage)\\.ts$",
+      "areas": ["visual", "menus", "sessions"]
+    },
+    {
+      "id": 18,
+      "pattern": "^core/features/(digests|digest-progress|source|resources|opencode-v2-upgrade)\\.ts$",
+      "areas": ["load", "messages", "harness"]
+    },
+    {
+      "id": 19,
+      "pattern": "^core/(index|digest)/",
+      "areas": ["load", "attention", "sessions"],
+      "milestone": true
+    },
+    {
+      "id": 20,
+      "pattern": "^core/(ws|http|requests|auth|config|static)/|^core/(service|mod|diagnostics|diagnostics-log)\\.ts$|^(main|application|harness-selection)\\.ts$",
+      "areas": ["transport", "load"],
+      "milestone": true
+    },
+    {
+      "id": 21,
+      "pattern": "^packages/store/",
+      "areas": ["sessions", "messages", "load"],
+      "milestone": true
+    },
+    {
+      "id": 22,
+      "pattern": "^packages/harness(-opencode-v1|-opencode-v2-server|-opencode-docker)?/",
+      "areas": ["harness", "messages", "sessions", "transport"],
+      "milestone": true
+    },
+    {
+      "id": 23,
+      "pattern": "^packages/protocol/(content|messages)",
+      "areas": ["messages"],
+      "milestone": true
+    },
+    {
+      "id": 24,
+      "pattern": "^packages/protocol/inbox",
+      "areas": ["attention", "sessions"],
+      "milestone": true
+    },
+    {
+      "id": 25,
+      "pattern": "^packages/protocol/requests",
+      "areas": ["transport", "composer"],
+      "milestone": true
+    },
+    {
+      "id": 26,
+      "pattern": "^packages/protocol/(preferences|catalogs|capabilities)/",
+      "areas": ["menus", "composer", "visual"],
+      "milestone": true
+    },
+    {
+      "id": 27,
+      "pattern": "^defaults/",
+      "areas": ["visual", "menus", "composer"]
+    },
+    {
+      "id": 28,
+      "pattern": "^tests/(unit|arch)/",
+      "areas": []
     }
   ]
 }

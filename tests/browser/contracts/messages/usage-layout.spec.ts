@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { Page } from "@playwright/test";
@@ -30,7 +31,8 @@ for (const count of [3, 120] as const) {
         await expect(page.locator(trigger)).toHaveText(
           new RegExp(`^${count} model calls`),
         );
-        await expect(page.locator(".otk-composer-model-name")).toBeAttached();
+        await expect(page.locator(".otk-composer-model-name:not([inert] *)"))
+          .toBeAttached();
         await expect(
           page.getByRole("region", { name: "Transcript", exact: true }),
         ).toHaveAttribute("aria-busy", "false");
@@ -41,12 +43,25 @@ for (const count of [3, 120] as const) {
         await page.evaluate(() => document.fonts.ready);
         // Activate the fresh headless page through native input before exercising
         // focus/hover (the original 500-call control characterizes this boundary).
-        await page.locator("textarea[name=prompt]").click();
+        await promptBox(page).click();
         const closedRows = await page.locator(".otk-usage-breakdown tbody tr")
           .count();
         for (const [width, height] of [[1280, 720], [800, 600]]) {
           await page.setViewportSize({ width, height });
-          await page.locator(trigger).evaluate((element) =>
+          const usage = page.getByRole("button", {
+            name: new RegExp(`^Turn usage: ${count} model calls`),
+          });
+          await expect(usage).toBeVisible();
+          expect(
+            await usage.evaluate((element) => {
+              const button = element.getBoundingClientRect();
+              const track = element.closest(".otk-message-details")!
+                .getBoundingClientRect();
+              return button.left >= track.left && button.right <= track.right &&
+                element.scrollWidth === element.clientWidth;
+            }),
+          ).toBe(true);
+          await usage.evaluate((element) =>
             element.scrollIntoView({ block: "center" })
           );
           await page.locator(trigger).hover();
@@ -83,7 +98,7 @@ for (const count of [3, 120] as const) {
             await page.locator(".otk-usage-breakdown tbody tr").evaluateAll(
               (rows) =>
                 rows.map((row) =>
-                  Array.from(row.children).slice(2, 8).map((cell) =>
+                  Array.from(row.children).slice(1, 7).map((cell) =>
                     cell.textContent
                   )
                 ),
@@ -99,7 +114,7 @@ for (const count of [3, 120] as const) {
             ].map((value) => value.toLocaleString("en-US"))));
           expect(
             await page.locator(".otk-usage-breakdown tbody tr").evaluateAll(
-              (rows) => rows.map((row) => row.children[8].textContent),
+              (rows) => rows.map((row) => row.children[7].textContent),
             ),
           ).toEqual(Array(count).fill("$0.01"));
           const n = count * (count + 1) / 2;
@@ -169,7 +184,7 @@ for (const count of [3, 120] as const) {
           await expect(page.locator(panel)).toBeVisible();
           const pinned = () =>
             page.evaluate(() =>
-              [".otk-usage-summary", "thead th", "tfoot th"].map((selector) =>
+              [".otk-usage-summary", "thead", "tfoot"].map((selector) =>
                 document.querySelector(selector)!.getBoundingClientRect().y
               )
             );
@@ -185,7 +200,7 @@ for (const count of [3, 120] as const) {
           expect(
             await page.locator(scroll).evaluate((element) => {
               const rect = element.getBoundingClientRect();
-              return ["thead th", "tfoot th", "tbody tr:last-child"].every(
+              return ["thead", "tfoot", "tbody tr:last-child"].every(
                 (selector) => {
                   const box = element.querySelector(selector)!
                     .getBoundingClientRect();
@@ -196,7 +211,7 @@ for (const count of [3, 120] as const) {
           ).toBe(true);
           if (width === 800) {
             const columns = page.locator(
-              "tbody tr:first-child > :nth-child(-n+2)",
+              "tbody tr:first-child > .otk-usage-identity > *",
             );
             const left = await columns.evaluateAll((elements) =>
               elements.map((element) => element.getBoundingClientRect().x)
@@ -210,14 +225,21 @@ for (const count of [3, 120] as const) {
                 elements.map((element) => element.getBoundingClientRect().x)
               ),
             ).toEqual(left);
-            expect(
-              await page.locator(scroll).evaluate((element) => {
-                const rect = element.getBoundingClientRect(),
-                  cost = element.querySelector("thead th:last-child")!
-                    .getBoundingClientRect();
-                return cost.right <= rect.right && cost.left >= rect.left;
-              }),
-            ).toBe(true);
+            const chart = await page.locator(scroll).evaluate((element) => {
+              const rect = element.getBoundingClientRect(),
+                last = element.querySelector("thead th:last-child")!
+                  .getBoundingClientRect();
+              return {
+                startClearance: last.left - rect.left,
+                endClearance: rect.right - last.right,
+                x: element.scrollLeft,
+                extent: element.scrollWidth - element.clientWidth,
+              };
+            });
+            expect(chart.startClearance, JSON.stringify(chart))
+              .toBeGreaterThanOrEqual(0);
+            expect(chart.endClearance, JSON.stringify(chart))
+              .toBeGreaterThanOrEqual(0);
           }
           await page.keyboard.press("Escape");
           await expect(page.locator(panel)).toHaveCount(0);
@@ -265,7 +287,7 @@ test.describe("real hover intent", () => {
     await page.goto(`${state.url}/#/local/tstv1-core`);
     await expect(page.locator(trigger)).toBeAttached();
     await page.evaluate(() => document.fonts.ready);
-    await page.locator("textarea[name=prompt]").click();
+    await promptBox(page).click();
     await page.evaluate(({ trigger }) => {
       const button = document.querySelector(trigger)!,
         surface = document.getElementById(
@@ -302,7 +324,7 @@ test.describe("real hover intent", () => {
       "hoverTimes.open-hoverTimes.move",
     );
     expect(opened).toBeGreaterThanOrEqual(500);
-    await expect(page.locator("textarea[name=prompt]")).toBeFocused();
+    await expect(promptBox(page)).toBeFocused();
     await page.locator(scroll).hover();
     await hoverInterval(page, 200, true);
     // Resolve the re-entry point before leaving. Locator actionability checks

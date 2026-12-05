@@ -2,7 +2,10 @@
 import type { ContextTarget } from "@otk/client";
 import { onCleanup } from "solid-js";
 
-const targets = new WeakMap<HTMLElement, () => ContextTarget>();
+const targets = new WeakMap<
+  HTMLElement,
+  () => ContextTarget
+>();
 
 /** Declare identity/data, never event handling. Data is read at invocation. */
 export function contextTarget<T>(
@@ -24,7 +27,9 @@ export function contextTarget<T>(
 }
 
 /** Only the app-wide owner resolves the composed ancestor path. */
-export function contextTargets(path: readonly EventTarget[]): ContextTarget[] {
+export function contextTargets(
+  path: readonly EventTarget[],
+): ContextTarget[] {
   return path.flatMap((node) => {
     const target = node instanceof HTMLElement ? targets.get(node) : undefined;
     return target ? [target()] : [];

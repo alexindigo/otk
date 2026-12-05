@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { InboxSnapshot, IndexEntry } from "@otk/protocol";
 import type { CDPSession, Page } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import { expect } from "../fixtures/evidence.ts";
 import { isolatedTest as test } from "../fixtures/isolated.ts";
 import type { TestState } from "../fixtures/test-state.ts";
-import { wire } from "../fixtures/wire.ts";
+import { themePublications } from "./publications.ts";
 import { selectionGeometry } from "../../support/selection-geometry.ts";
 import { collections456 } from "./collections.ts";
 import { collections789 } from "./overlays.ts";
@@ -12,7 +13,20 @@ import { remainder } from "./remainder.ts";
 import { nativeStates } from "./native-states.ts";
 import { supplemental } from "./supplemental.ts";
 import { capture, restoreViewport } from "./capture.ts";
-import { stripGeometry } from "../pages/task-strip.ts";
+import {
+  stripGeometry,
+  taskTab,
+  taskTabIdentity,
+} from "../pages/task-strip.ts";
+import {
+  assertCrumbCoverage,
+  assertCrumbGeometry,
+  crumbContextMeter,
+  newSessionInTask,
+  taskCrumb,
+} from "../pages/crumbs.ts";
+import { cssLength } from "../pages/css-length.ts";
+import { expectCollapsedRightRail } from "../pages/right-rail.ts";
 
 test.use({ profile: "contract-themes" });
 interface Theme {
@@ -20,10 +34,68 @@ interface Theme {
   mode: string;
   colors: Record<string, string>;
 }
-const ids = Array.from(
-  { length: 12 },
-  (_, i) => i ? `tstv1-visual-${i}` : "tstv1-otk",
+
+test(
+  "themes.step-17-execution-primitives",
+  { tag: ["@themes", "@visual"] },
+  async ({ isolatedState: state, page, context }, info) => {
+    const facts = await state.observe<{ scenes: string }>();
+    const { themes } =
+      await (await page.request.get(facts.scenes + "/manifest.json"))
+        .json() as { themes: Theme[] };
+    await page.goto(
+      facts.scenes + "/styles/?scene=execution&server=" +
+        encodeURIComponent(state.url),
+    );
+    await expect(page.locator("html")).toHaveAttribute("data-ready", "true");
+    const samples = page.getByRole("region", {
+      name: "Execution status samples",
+    });
+    const owners = page.getByRole("region", { name: "Owner samples" });
+    const waiting = page.getByRole("region", { name: "Waiting samples" });
+    const cdp = await context.newCDPSession(page);
+    for (const theme of themes) {
+      await test.step(theme.id, async () => {
+        await state.product("prefs.set", { key: "theme", value: theme.id });
+        await tokens(page, theme);
+        await expect(samples.locator("[data-status]")).toHaveCount(9);
+        await expect(samples.locator("[data-state=running]")).toHaveCount(3);
+        await expect(samples.locator("[data-state=found]")).toHaveCount(1);
+        await expect(samples.locator("[data-state=idle]")).toHaveCount(0);
+        await expect(owners.locator("[data-owner-kind=container-default]"))
+          .toHaveCount(4);
+        await expect(owners.locator("[data-owner-kind=container-custom]"))
+          .toHaveCount(4);
+        await expect(
+          owners.locator(
+            "[data-owner-kind=host-custom] [data-connection-state]",
+          ),
+        ).toHaveCount(0);
+        for (const kind of ["container-default", "container-custom"]) {
+          for (
+            const status of ["connected", "disconnected", "connecting", "error"]
+          ) {
+            await expect(
+              owners.locator(
+                `[data-owner-kind=${kind}] [data-connection-state=${status}]`,
+              ),
+            ).toBeVisible();
+          }
+        }
+        await expect(
+          waiting.getByRole("button", { name: "Cancel", exact: true }),
+        ).toHaveCount(2);
+        await expect(
+          waiting.getByRole("button", { name: "Retry", exact: true }),
+        ).toBeVisible();
+        await expect(waiting.locator("[data-state=found]")).toHaveCount(1);
+        await capture(page, cdp, info, `mh17-execution-primitives-${theme.id}`);
+      });
+    }
+  },
 );
+const ids = Array.from({ length: 11 }, (_, i) => `tstv1-visual-${i + 1}`)
+  .concat("tstv1-otk");
 async function settled(page: Page) {
   await page.evaluate(() =>
     document.fonts.ready.then(() =>
@@ -39,20 +111,17 @@ async function tokens(page: Page, theme: Theme) {
     theme.id,
   );
   await expect.poll(() =>
-    page.locator("html").evaluate((el) => {
+    page.locator("html").evaluate((el, names) => {
       const css = getComputedStyle(el);
-      return Object.fromEntries(
-        Array.from(css).filter((key) => key.startsWith("--otk-")).map((
-          key,
-        ) => [key.slice(6), css.getPropertyValue(key).trim()]),
-      );
-    })
-  ).toMatchObject(theme.colors);
-  expect(
-    await page.locator("html").evaluate((el) =>
-      getComputedStyle(el).colorScheme
-    ),
-  ).toBe(theme.mode);
+      return {
+        colors: Object.fromEntries(names.map((name) => [
+          name,
+          css.getPropertyValue(`--otk-${name}`).trim(),
+        ])),
+        mode: css.colorScheme,
+      };
+    }, Object.keys(theme.colors))
+  ).toEqual({ colors: theme.colors, mode: theme.mode });
 }
 async function layout(
   state: TestState,
@@ -72,10 +141,10 @@ async function layout(
     "data-collapsed",
     String(left),
   );
-  await expect(page.locator(".otk-right-panel")).toHaveJSProperty(
-    "hidden",
-    right,
-  );
+  const panel = page.locator('aside.otk-sidebar-rail[data-side="right"]');
+  await expect(panel).toHaveCount(1);
+  await expect(panel).toHaveAttribute("data-collapsed", String(right));
+  await expect(panel).toBeVisible();
   await settled(page);
 }
 async function centers(page: Page, selector: string, a: string, b: string) {
@@ -94,14 +163,16 @@ async function centers(page: Page, selector: string, a: string, b: string) {
 async function marks(
   page: Page,
   cdp: CDPSession,
-  selector: string,
-  minimum: number,
+  targets: readonly string[],
 ) {
+  for (const target of targets) {
+    await expect(page.locator(target)).toBeVisible();
+  }
   const items = await selectionGeometry({
     send: (method, params = {}) =>
       cdp.send(method as Parameters<CDPSession["send"]>[0], params),
-  }, selector);
-  expect(items.length).toBeGreaterThanOrEqual(minimum);
+  }, targets.join(","));
+  expect(items).toHaveLength(targets.length);
   for (const item of items) {
     expect(item.shift).toBe(0);
     expect(item.position).toBe("static");
@@ -155,6 +226,8 @@ test(
           automaticID: string;
         };
         entries: { id: string; directory: string }[];
+        emptyProject: string;
+        lists: { entries: IndexEntry[]; inbox: InboxSnapshot };
         content: { sessionID: string };
       }
     >();
@@ -172,7 +245,7 @@ test(
     );
     expect(checked.collections).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
     const witnessed = new Set<string>();
-    const traffic = await wire(page);
+    const traffic = themePublications(page);
     await page.addInitScript(() => {
       // Keep fixture dates reproducible without freezing elapsed-time deadlines
       // (including the code renderer's worker capture admission).
@@ -187,17 +260,13 @@ test(
       name: "Geometry task",
       sessions: ids,
     });
-    const empty = await state.product("tasks.create", {
-      directory: state.directory,
-      name: "Empty task",
-    });
     async function paint(theme: Theme) {
       const before = traffic.received.length;
       await state.product("prefs.set", { key: "theme", value: theme.id });
       await expect.poll(() =>
         traffic.received.slice(before).some((event) =>
           event.t === "prefs" &&
-          (event.prefs as { theme: string }).theme === theme.id
+          event.prefs.theme === theme.id
         )
       ).toBe(true);
       await tokens(page, theme);
@@ -226,24 +295,24 @@ test(
       });
       await test.step("1/native-empty-and-deleted", async () => {
         await page.goto(facts.native.url + "/#/local/" + facts.native.emptyID);
-        const empty = page.locator(".otk-messages p.otk-muted");
-        await expect(empty).toHaveText("Start a conversation below.");
+        const empty = page.locator(".otk-session-view.is-empty");
+        await expect(empty).toBeVisible();
         for (const theme of manifest.themes) {
           await test.step("empty/" + theme.id, async () => {
             await paint(theme);
             const delta = await empty.evaluate((el) => {
-              const a = el.closest(".otk-messages")!.getBoundingClientRect(),
-                r = document.createRange();
-              r.selectNodeContents(el);
-              const b = r.getBoundingClientRect();
+              const a = el.getBoundingClientRect(),
+                b = el.querySelector(".otk-composer-dock")!
+                  .getBoundingClientRect();
               return [
                 Math.abs((a.left + a.right - b.left - b.right) / 2),
-                Math.abs((a.top + a.bottom - b.top - b.bottom) / 2),
+                Math.abs(b.top - a.top - (a.bottom - b.bottom)),
               ];
             });
             for (const d of delta) {
               expect(d).toBeLessThanOrEqual(1);
             }
+            await expect(empty.locator(".otk-empty")).toHaveCount(0);
             await shot(`native-empty-${theme.id}-1280`);
           });
         }
@@ -259,7 +328,7 @@ test(
           await test.step("deleted/" + theme.id, async () => {
             await paint(theme);
             const contrast = await page.locator(
-              `[data-session="${facts.native.sessionID}"] .otk-row-title`,
+              `[data-session="${facts.native.sessionID}"] .otk-sidebar-title-text`,
             ).evaluate((title) => {
               const css = getComputedStyle(document.documentElement),
                 canvas = document.createElement("canvas");
@@ -297,8 +366,20 @@ test(
       await page.goto(state.url + "/#/local/tstv1-otk");
       await expect(page.locator(".otk-session-view")).toBeVisible();
       await test.step("1/empty-project-session-panes", async () => {
-        await page.locator(`[data-tab="${empty.id}"]`).click();
-        await expect(page.locator(".otk-welcome h1")).toBeVisible();
+        // D86: a task is not an empty project. Exercise the hero against an
+        // actually empty checkout, not an owner with existing sessions.
+        await state.product("projects.visit", {
+          directory: facts.emptyProject,
+          active: true,
+        });
+        await page.goto(
+          `${state.url}/#project/local/${
+            encodeURIComponent(facts.emptyProject)
+          }`,
+        );
+        const welcome = page.locator(".otk-welcome");
+        await expect(welcome.getByRole("heading", { level: 1 })).toBeVisible();
+        await expect(welcome).toContainText("No sessions yet.");
         for (const theme of manifest.themes) {
           await test.step(theme.id, async () => {
             await paint(theme);
@@ -374,7 +455,11 @@ test(
               const status = pane.getByRole(
                 id === "error" ? "alert" : "status",
               );
-              await expect(status).toHaveText(
+              // Errors use the shared structured presenter. Its reason remains
+              // exact, alongside the action, target and Details disclosure.
+              await expect(
+                id === "error" ? status.locator(".otk-failure-reason") : status,
+              ).toHaveText(
                 id === "loading"
                   ? "Loading messages"
                   : id === "error"
@@ -463,14 +548,24 @@ test(
                         .toBeLessThanOrEqual(.5)
                     )
                   );
-                  const ys = await page.locator(
-                    ".otk-project-row[data-inactive=false] .otk-status-light,.otk-inbox-search",
-                  ).evaluateAll((els) =>
-                    els.map((el) => {
-                      const r = el.getBoundingClientRect();
-                      return r.y + r.height / 2;
-                    })
-                  );
+                  const ys = await page.locator(".otk-project-inbox")
+                    .evaluate((inbox) => {
+                      const centre = (el: Element) => {
+                        const r = el.getBoundingClientRect();
+                        return r.y + r.height / 2;
+                      };
+                      // D71 stacks history ahead of the search control in the
+                      // narrow rail. That moves the section, not its row grid.
+                      const origin = centre(
+                        inbox.querySelector(".otk-inbox-search")!,
+                      );
+                      return Array.from(
+                        inbox.querySelectorAll(
+                          ".otk-project-row[data-inactive=false] .otk-status-light",
+                        ),
+                        (lamp) => centre(lamp) - origin,
+                      );
+                    });
                   lights ??= ys;
                   expect(ys).toEqual(lights);
                   expect(
@@ -492,14 +587,18 @@ test(
                       ),
                     ).toBeVisible();
                   }
-                  await expect(page.locator('[data-tab="tstv1-blocked"]'))
-                    .toBeVisible();
-                  for (const id of ["working", "finished"]) {
-                    await expect(page.locator(`[data-tab="tstv1-${id}"]`))
-                      .toBeVisible();
+                  const discovered = taskTab(page, "discovered");
+                  await expect(discovered).toBeVisible();
+                  await expect(discovered).toHaveCSS("font-style", "normal");
+                  await expect(discovered.locator(".otk-status-light"))
+                    .toHaveAttribute("data-state", "blocked");
+                  if (!right) {
+                    for (const status of ["blocked", "working", "finished"]) {
+                      await expect(page.locator(
+                        `.otk-project-sessions [data-session="tstv1-${status}"] .otk-status-light`,
+                      )).toHaveAttribute("data-state", status);
+                    }
                   }
-                  await expect(page.locator('[data-tab="tstv1-blocked"]'))
-                    .toHaveCSS("font-style", "italic");
                   if (left && right) {
                     expect(
                       await page.locator(
@@ -520,7 +619,9 @@ test(
                     ).toBe(true);
                   }
                   if (!left) {
-                    const labels = await page.locator(".otk-project-name-line")
+                    const labels = await page.locator(
+                      ".otk-project-row .otk-sidebar-label",
+                    )
                       .evaluateAll((els) =>
                         els.map((el) => el.getBoundingClientRect().left)
                       );
@@ -565,22 +666,35 @@ test(
                     ).toHaveCSS("display", "block");
                   }
                   expect(
-                    await page.locator(
-                      '[data-tab="tstv1-blocked"] .otk-lamp-body',
-                    ).evaluate((el) => {
-                      let opacity = 1;
-                      for (let e: Element | null = el; e; e = e.parentElement) {
-                        opacity *= Number(getComputedStyle(e).opacity);
-                      }
-                      return opacity;
-                    }),
+                    await discovered.locator(".otk-lamp-body").evaluate(
+                      (el) => {
+                        let opacity = 1;
+                        for (
+                          let e: Element | null = el;
+                          e;
+                          e = e.parentElement
+                        ) {
+                          opacity *= Number(getComputedStyle(e).opacity);
+                        }
+                        return opacity;
+                      },
+                    ),
                   ).toBe(1);
-                  await marks(
-                    page,
-                    cdp,
-                    "[data-otk-selection].is-selected",
-                    right ? 3 : 5,
-                  );
+                  // The selected session is marked in the Sessions panel,
+                  // not a second time in its ancestry trail or closed menu.
+                  await expect(taskCrumb(page, "tstv1-child"))
+                    .toHaveAttribute("aria-current", "page");
+                  const activeMark = "[data-otk-selection].is-selected";
+                  await marks(page, cdp, [
+                    `.otk-project-row[data-project$="/projects/otk"]${activeMark}`,
+                    `${taskTabIdentity(task.id)}${activeMark}`,
+                    `${
+                      right ? ".otk-right-rail" : ".otk-panel-icons"
+                    } [data-panel-view="sessions"]${activeMark}`,
+                    ...(right ? [] : [
+                      `.otk-project-sessions [data-session="tstv1-child"]${activeMark}`,
+                    ]),
+                  ]);
                   expect(
                     await page.evaluate(() =>
                       !!document.querySelector(
@@ -596,24 +710,7 @@ test(
                       )
                     ),
                   ).toBe(false);
-                  if (right) {
-                    expect(
-                      await page.locator(".otk-right-rail [data-panel-view]")
-                        .evaluateAll((els) =>
-                          els.map((el) => el.getAttribute("data-panel-view"))
-                        ),
-                    ).toEqual(["sessions", "timeline", "external-view"]);
-                    expect(
-                      await page.locator(".otk-right-rail [data-panel-view]")
-                        .evaluateAll((els) => {
-                          const r = els.map((el) => el.getBoundingClientRect());
-                          return r[0].y >= 52 &&
-                            r.slice(1).every((a, i) =>
-                              a.y >= r[i].bottom && Math.abs(a.x - r[i].x) < .5
-                            );
-                        }),
-                    ).toBe(true);
-                  }
+                  if (right) await expectCollapsedRightRail(page);
                   await shot(
                     `chrome-${left ? "left-rail" : "left-full"}-${
                       right ? "right-rail" : "right-full"
@@ -645,10 +742,7 @@ test(
                   r(".otk-corner-left").height,
                   r(".otk-display-trigger").width,
                   r(".otk-server-status").height,
-                  parseFloat(
-                    getComputedStyle(document.querySelector(".otk-task-strip")!)
-                      .paddingRight,
-                  ),
+                  r(".otk-corner-left").top + r(".otk-corner-left").height / 2,
                   r(".otk-corner-left").x,
                   innerWidth - r(".otk-corner-right").right,
                 ];
@@ -663,7 +757,7 @@ test(
               28,
               28,
               28,
-              48,
+              26,
               12,
               12,
             ]);
@@ -683,7 +777,7 @@ test(
               36,
               36,
               36,
-              56,
+              34,
               12,
               12,
             ]);
@@ -706,9 +800,11 @@ test(
                 el,
               ) => [
                 el.getBoundingClientRect().height,
-                parseFloat(getComputedStyle(el).paddingRight),
+                document.querySelector(".otk-corner-right")!
+                  .getBoundingClientRect().left -
+                el.getBoundingClientRect().right,
               ]),
-            ).toEqual([68, 56]);
+            ).toEqual([68, 8]);
             await page.locator("html").evaluate((el) =>
               ["--rail-width", "--chrome-header-height", "--control-size"]
                 .forEach((k) => (el as HTMLElement).style.removeProperty(k))
@@ -779,19 +875,24 @@ test(
           .toBeVisible();
         expect((await page.locator(".otk-task-strip").boundingBox())!.height)
           .toBe(52);
-        expect(
-          (await page.locator(".otk-project-row").first().boundingBox())!
-            .height,
-        ).toBe(32);
-        expect(
-          (await page.locator(".otk-session-row").first().boundingBox())!
-            .height,
-        ).toBe(30);
-        await expect(page.locator(".otk-session-branch").first()).toHaveText(
+        for (const kind of ["project", "session"]) {
+          const row = page.locator(`.otk-${kind}-row`).first();
+          expect((await row.boundingBox())!.height).toBe(
+            await cssLength(row, "--row-project"),
+          );
+        }
+        await expect(
+          page.locator(".otk-session-tree .otk-tree-junction").first(),
+        ).toHaveText(
           "",
         );
-        await expect(page.locator(".otk-session-crumb[aria-current]"))
-          .toHaveAttribute("title", `Explore callers · ${state.directory}`);
+        const crumb = page.getByRole("link", { name: "Explore callers" });
+        await expect(crumb).toHaveAttribute("aria-current", "page");
+        await expect(crumb).toHaveAttribute("href", "#/local/tstv1-child");
+        // 2.170 uses shared action tooltip text instead of native title.
+        await expect(crumb).toHaveAccessibleDescription(
+          "Session breadcrumb - open this session in the conversation ancestry.",
+        );
         const handle = page.locator(".otk-inbox-resizer"),
           r = await handle.boundingBox();
         await page.mouse.move(r!.x + r!.width / 2, r!.y + 200);
@@ -810,7 +911,7 @@ test(
         const hover = page.locator('[data-project$="/projects/atmosphera"]');
         await hover.hover();
         await expect.poll(() =>
-          hover.locator(".otk-project-menu").evaluate((el) =>
+          hover.locator(".otk-sidebar-control").evaluate((el) =>
             getComputedStyle(el).opacity
           )
         ).toBe("1");
@@ -862,7 +963,7 @@ test(
               page,
               ".otk-session-row",
               ".otk-status-light",
-              ".otk-row-title",
+              ".otk-sidebar-title-text",
             );
             for (const width of [280, 480]) {
               await state.product("layout.patch", { rightWidth: width });
@@ -874,17 +975,17 @@ test(
               await centers(
                 page,
                 ".otk-session-row",
-                ".otk-list-row-leading",
-                ".otk-list-row-label",
+                ".otk-tree-node-lane",
+                ".otk-sidebar-label",
               );
               await centers(
                 page,
                 ".otk-session-row",
-                ".otk-list-row-leading",
-                ".otk-list-row-trailing",
+                ".otk-tree-node-lane",
+                ".otk-sidebar-meta",
               );
               expect(
-                await page.locator(".otk-session-row .otk-row-title")
+                await page.locator(".otk-session-row .otk-sidebar-title-text")
                   .evaluateAll((els) =>
                     els.every((el) =>
                       getComputedStyle(el).whiteSpace === "nowrap"
@@ -908,29 +1009,52 @@ test(
             }
             await state.product("layout.patch", { rightWidth: 320 });
             for (
-              const [origin, selector] of [
-                ["tab", '[data-tab="tstv1-working"]'],
-                ["chip", '[data-crumb="tstv1-otk"]'],
-                ["row", '[data-session="tstv1-otk"]'],
-              ]
+              const [origin, trigger, command] of [
+                ["tab", taskTab(page, task.id), "Rename task"],
+                ["chip", taskCrumb(page, "tstv1-otk"), "Rename"],
+                [
+                  "row",
+                  page.locator('[data-session="tstv1-otk"]'),
+                  "Rename",
+                ],
+              ] as const
             ) {
-              await page.locator(selector).click({ button: "right" });
-              await page.locator(
-                ':popover-open [data-context-command="session.rename"]',
-              ).click();
-              await expect(page.locator(".otk-title-editor")).toHaveCount(1);
-              await expect(page.locator(".otk-title-editor")).toHaveAttribute(
-                "data-origin",
-                origin,
-              );
-              expect(
-                await page.locator(".otk-title-editor input").evaluate((el) => {
-                  const input = el as HTMLInputElement;
-                  return document.activeElement === input &&
-                    input.selectionStart === 0 &&
-                    input.selectionEnd === input.value.length;
-                }),
-              ).toBe(true);
+              await trigger.click({ button: "right" });
+              await page.getByRole("menuitem", { name: command, exact: true })
+                .click();
+              if (origin === "tab") {
+                const dialog = page.getByRole("dialog", {
+                  name: "Rename task",
+                  exact: true,
+                });
+                await expect(dialog).toBeVisible();
+                await expect(
+                  dialog.getByRole("textbox", { name: "Name", exact: true }),
+                )
+                  .toHaveValue(task.name);
+                await expect(
+                  dialog.getByRole("button", {
+                    name: "Close Rename task",
+                    exact: true,
+                  }),
+                ).toBeFocused();
+              } else {
+                await expect(page.locator(".otk-title-editor")).toHaveCount(1);
+                await expect(page.locator(".otk-title-editor")).toHaveAttribute(
+                  "data-origin",
+                  origin,
+                );
+                expect(
+                  await page.locator(".otk-title-editor input").evaluate(
+                    (el) => {
+                      const input = el as HTMLInputElement;
+                      return document.activeElement === input &&
+                        input.selectionStart === 0 &&
+                        input.selectionEnd === input.value.length;
+                    },
+                  ),
+                ).toBe(true);
+              }
               await shot(`rename-${origin}-${theme.id}-1280`);
               await page.keyboard.press("Escape");
             }
@@ -940,13 +1064,11 @@ test(
             await page.locator(
               ':popover-open [data-context-command="session.rename"]',
             ).click();
-            await page.getByRole("textbox", {
+            const editor = page.getByRole("textbox", {
               name: "Rename session",
               exact: true,
-            }).fill("Retained editor");
-            await page.keyboard.press("Enter");
-            await expect(page.locator(".otk-list-row-feedback [role=alert]"))
-              .toBeVisible();
+            });
+            await editor.fill("Retained editor");
             await centers(
               page,
               ".otk-session-row.is-editing",
@@ -957,7 +1079,7 @@ test(
               page,
               ".otk-session-row.is-editing",
               "input",
-              ".otk-list-row-trailing",
+              ".otk-sidebar-meta",
             );
             expect(
               await page.locator(".otk-project-session-tree").evaluate((el) =>
@@ -965,12 +1087,35 @@ test(
               ),
             ).toBe(true);
             await shot(`row-editing-${theme.id}-1280`);
+            await editor.press("Enter");
+            // D87 reports the failure in Notifications; 2.122 restores the
+            // confirmed title, including when the user opens the editor again.
+            const alert = page.getByRole("alert", {
+              name: /^Renaming session failed/,
+            });
+            const failure = page.locator(".otk-toast").filter({ has: alert });
+            await expect(alert).toBeVisible();
+            await failure.getByRole("button", {
+              name: "Dismiss notification",
+              exact: true,
+            }).click();
+            await expect(failure).toHaveCount(0);
+            await expect(editor).toHaveCount(0);
+            await page.locator('[data-session="tstv1-visual-1"]').click({
+              button: "right",
+            });
+            await page.locator(
+              ':popover-open [data-context-command="session.rename"]',
+            ).click();
+            await expect(editor).toHaveValue(
+              "Session 1 with a deliberately long name",
+            );
             await page.keyboard.press("Escape");
             await centers(
               page,
               ".otk-project-row:has(time)",
               ".otk-status-light",
-              ".otk-project-name-line",
+              ".otk-sidebar-label",
             );
             await centers(
               page,
@@ -979,10 +1124,10 @@ test(
               "time",
             );
             const row = page.locator('[data-project$="/projects/otk"]'),
-              menu = row.locator(".otk-project-menu");
+              menu = row.locator(".otk-sidebar-control");
             const geometry = () =>
               row.evaluate((row) => {
-                const cell = row.querySelector(".otk-project-trailing")!,
+                const cell = row.querySelector(".otk-sidebar-meta")!,
                   time = cell.querySelector("time")!,
                   trigger = cell.querySelector(".otk-popover-trigger")!,
                   r = cell.getBoundingClientRect(),
@@ -1023,8 +1168,14 @@ test(
               menu.evaluate((el) => getComputedStyle(el).opacity)
             ).toBe("1");
             await expect.poll(() =>
-              row.locator("time").evaluate((el) => getComputedStyle(el).opacity)
+              row.locator(".otk-sidebar-meta-track").evaluate((el) =>
+                getComputedStyle(el).opacity
+              )
             ).toBe("0");
+            await expect(row.locator(".otk-project-visit")).toHaveCSS(
+              "visibility",
+              "hidden",
+            );
             expect(await geometry()).toEqual(before);
             await page.mouse.move(600, 500);
             await row.locator(".otk-project-open").focus();
@@ -1034,13 +1185,9 @@ test(
             expect(await geometry()).toEqual(before);
             await page.goto(state.url + "/#/local/tstv1-otk");
             await layout(state, page, false, false);
-            const session = await page.locator('[data-session="tstv1-otk"]')
-              .evaluate((el) => {
-                const r = el.getBoundingClientRect(),
-                  t = el.querySelector(".otk-row-title")!
-                    .getBoundingClientRect();
-                return { left: r.left, text: t.left, height: r.height };
-              });
+            const sessionHeight = await page.locator(
+              '[data-session="tstv1-otk"]',
+            ).evaluate((el) => el.getBoundingClientRect().height);
             await page.locator("[data-panel-view=timeline]").click();
             await expect(page.locator("[data-timeline-prompt]")).toHaveCount(3);
             const first = page.locator('[data-timeline-prompt="prompt-0"]');
@@ -1049,9 +1196,13 @@ test(
                 const r = el.getBoundingClientRect(),
                   t = el.querySelector(".otk-timeline-preview")!
                     .getBoundingClientRect();
-                return { left: r.left, text: t.left, height: r.height };
+                return { gutter: t.left - r.left, height: r.height };
               }),
-            ).toEqual(session);
+            ).toEqual({
+              // Timeline is flat: keep row padding without the session tree slots.
+              gutter: await cssLength(first, "--space-2"),
+              height: sessionHeight,
+            });
             const actions = () =>
               first.locator("[data-message-command]").evaluateAll((els) =>
                 els.map((el) => {
@@ -1071,7 +1222,7 @@ test(
             await first.locator(".otk-timeline-reveal").hover();
             await expect(first.locator("time")).toHaveCSS(
               "visibility",
-              "hidden",
+              "visible",
             );
             expect(await actions()).toEqual(fixed);
             await expect(first.locator(".otk-timeline-reveal")).toHaveCSS(
@@ -1087,7 +1238,7 @@ test(
             await first.locator(".otk-timeline-reveal").focus();
             await expect(first.locator("time")).toHaveCSS(
               "visibility",
-              "hidden",
+              "visible",
             );
             expect(await actions()).toEqual(fixed);
             await centers(
@@ -1097,6 +1248,11 @@ test(
               "time",
             );
             await shot(`timeline-${theme.id}-1280`);
+            await state.controller.call("scenario", {
+              lease: state.lease.lease,
+              action: "hold",
+              sessionID: "tstv1-crumb-path",
+            });
             await state.product("layout.patch", { rightView: "sessions" });
             await layout(state, page, true, true);
             for (const zoom of [1, 2]) {
@@ -1109,53 +1265,33 @@ test(
                     mobile: false,
                   });
                   await settled(page);
-                  const g = await page.locator(".otk-breadcrumb-row").evaluate(
-                    (row) => {
-                      const r = row.getBoundingClientRect(),
-                        chips = Array.from(
-                          row.querySelectorAll<HTMLElement>("[data-crumb]"),
-                        ).filter((el) =>
-                          el.getBoundingClientRect().width &&
-                          getComputedStyle(el).visibility !== "hidden"
-                        ),
-                        meter = row.querySelector("output")!
-                          .getBoundingClientRect(),
-                        more = row.querySelector(".otk-folded-crumbs")
-                          ?.getBoundingClientRect(),
-                        action = document.querySelector(".otk-new-session")!
-                          .getBoundingClientRect();
-                      return {
-                        height: r.height,
-                        centres: chips.map((el) => {
-                          const b = el.getBoundingClientRect();
-                          return b.y + b.height / 2;
-                        }),
-                        selected: chips.some((el) =>
-                          el.dataset.crumb === "tstv1-otk"
-                        ),
-                        menus:
-                          row.querySelectorAll(".otk-folded-crumbs").length,
-                        bounds: chips.every((el) => {
-                          const b = el.getBoundingClientRect(),
-                            label = el.querySelector(".otk-crumb-title")!,
-                            range = document.createRange();
-                          range.selectNodeContents(label);
-                          return b.right <= meter.left + 1 &&
-                            b.right <= action.left + 1 &&
-                            b.right <= (more?.left ?? r.right) + 1 &&
-                            range.getBoundingClientRect().height <=
-                              parseFloat(getComputedStyle(label).lineHeight) +
-                                1;
-                        }),
-                      };
-                    },
+                  // 2.191 (AXIOM 4): without tokens or visible cost the
+                  // meter doesn't exist, but the breadcrumb row still does.
+                  const meter = crumbContextMeter(page);
+                  await expect(meter).toHaveCount(0);
+                  const withoutMeter = await assertCrumbGeometry(
+                    page,
+                    "tstv1-otk",
                   );
-                  expect(g.height).toBeLessThanOrEqual(32);
-                  expect(g.selected && g.bounds).toBe(true);
-                  expect(Math.max(...g.centres) - Math.min(...g.centres))
-                    .toBeLessThanOrEqual(1);
-                  expect(g.menus).toBeLessThanOrEqual(1);
+                  await state.controller.call("scenario", {
+                    lease: state.lease.lease,
+                    action: "hold",
+                    sessionID: "tstv1-crumb-context",
+                  });
+                  await expect(meter).toHaveAttribute("data-tokens", "240");
+                  if (physical === 1280 && zoom === 1) {
+                    await expect(meter).toBeVisible();
+                  }
+                  await settled(page);
+                  expect(await assertCrumbGeometry(page, "tstv1-otk"))
+                    .toEqual(withoutMeter);
                   await shot(`breadcrumbs-${theme.id}-${physical}-zoom${zoom}`);
+                  await state.controller.call("scenario", {
+                    lease: state.lease.lease,
+                    action: "release",
+                    sessionID: "tstv1-crumb-context",
+                  });
+                  await expect(meter).toHaveCount(0);
                 });
               }
             }
@@ -1163,9 +1299,12 @@ test(
             await page.setViewportSize({ width: 1280, height: 900 });
             await page.setViewportSize({ width: 800, height: 800 });
             await settled(page);
-            await page.locator(".otk-folded-crumbs > button").click();
+            await page.getByRole("button", { name: /^Subagents:/ }).click();
+            const inventoryRows = page.locator(
+              ".otk-subagents .otk-subagent-row[data-subagent]",
+            );
             await expect(
-              page.locator(".otk-folded-crumbs [data-overflow-target]").first(),
+              inventoryRows.first(),
             ).toBeVisible();
             const shown = await page.locator("[data-crumb]").evaluateAll((
               els,
@@ -1174,14 +1313,24 @@ test(
                 el.getAttribute("data-crumb")!
               )
             );
-            const omitted = await page.locator(
-              ".otk-folded-crumbs [data-overflow-target]",
-            ).evaluateAll((els) =>
-              els.map((el) => el.getAttribute("data-overflow-target")!)
+            const omitted = await inventoryRows.evaluateAll((els) =>
+              els.map((el) => el.getAttribute("data-subagent")!)
             );
-            expect(omitted).toEqual(ids.filter((id) => !shown.includes(id)));
+            assertCrumbCoverage(
+              ids,
+              shown,
+              omitted.sort(),
+              // D67 checks coverage here, not ancestry order in a menu that
+              // groups sessions by disposition. A duplicate still fails.
+              [...ids.slice(1), "tstv1-child"].sort(),
+            );
             await shot(`more-${theme.id}-800`);
             await page.keyboard.press("Escape");
+            await state.controller.call("scenario", {
+              lease: state.lease.lease,
+              action: "release",
+              sessionID: "tstv1-crumb-path",
+            });
             await page.setViewportSize({ width: 1280, height: 900 });
           });
         }
@@ -1201,26 +1350,28 @@ test(
             await page.evaluate(
               "styleTest.reserve(false);styleTest.collapse(false)",
             );
-            const padding = () =>
-              page.locator(".otk-task-strip").evaluate((el) =>
-                getComputedStyle(el).paddingRight
-              );
-            const normal = await padding();
+            const width = async () =>
+              (await page.locator(".otk-task-list").boundingBox())!.width;
+            const normal = await width();
             await page.evaluate(
               "document.body.className='otk-app';document.body.dataset.rightCollapsed='true'",
             );
-            expect(await padding()).toBe(normal);
+            expect(await width()).toBe(normal);
             await page.evaluate(
               "document.body.className='';styleTest.reserve(true)",
             );
-            await expect.poll(padding).not.toBe(normal);
+            await expect(page.getByRole("button", { name: "Trailing action" }))
+              .toBeVisible();
+            await expect.poll(width).toBeLessThan(normal);
             await page.evaluate("styleTest.collapse(true)");
             await expect(page.locator(".otk-project-inbox")).toHaveAttribute(
               "data-collapsed",
               "true",
             );
-            await expect(page.locator(".otk-server-status > span:last-child"))
-              .toHaveCSS("display", "none");
+            // ConnectionBadge omits its label in the compact rail; the
+            // remaining span is ControlIcon's visible lamp slot.
+            await expect(page.locator(".otk-server-status .otk-server-label"))
+              .toHaveCount(0);
             expect(
               (await page.locator(".otk-server-status [role=img]")
                 .boundingBox())!.width,
@@ -1241,17 +1392,22 @@ test(
           "data-ready",
           "true",
         );
-        const members = Array.from({ length: 10 }, (_, i) => `session-${i}`);
+        const members = facts.lists.entries.map(({ id }) => id);
         for (const theme of manifest.themes) {
           await test.step(theme.id, async () => {
             await paint(theme);
             await page.setViewportSize({ width: 600, height: 800 });
             await page.evaluate(
-              `styleTest.lists(${
-                JSON.stringify(members)
-              },'session-4','session-7')`,
+              `styleTest.lists(...${
+                JSON.stringify([
+                  members,
+                  members[9],
+                  members[7],
+                  facts.lists,
+                ])
+              })`,
             );
-            const edit = page.locator('[data-crumb="session-7"] input');
+            const edit = page.locator(`[data-crumb="${members[7]}"] input`);
             await expect(edit).toHaveValue("session-7");
             await expect(edit).toBeFocused();
             const visible = () =>
@@ -1261,9 +1417,9 @@ test(
                 )
               );
             const shown = await visible();
-            expect(shown).toContain("session-4");
-            expect(shown).toContain("session-7");
-            expect(shown.length).toBeLessThan(members.length);
+            expect(shown).toContain(members[9]);
+            expect(shown).toContain(members[7]);
+            expect(shown).toEqual(members);
             expect(
               await edit.evaluate((el) => {
                 const a = el.getBoundingClientRect(),
@@ -1271,12 +1427,36 @@ test(
                 return a.width > 0 && a.left >= b.left && a.right <= b.right;
               }),
             ).toBe(true);
-            const more = page.locator(".otk-folded-crumbs > button"),
-              before = await more.boundingBox();
             await shot(`editing-${theme.id}-600`);
+            // D67 moved Subagents out of the trail. Keep the editor-blur
+            // press proof on D94's same-row action and verify the T1 intent.
+            const sessionAction = newSessionInTask(page),
+              actionBefore = await sessionAction.boundingBox(),
+              createdBefore = await page.evaluate<number>(
+                "styleTest.createdSessions().length",
+              );
+            await sessionAction.click();
+            const task = facts.lists.inbox.tasks[0];
+            await expect.poll(() =>
+              page.evaluate(
+                `styleTest.createdSessions().slice(${createdBefore})`,
+              )
+            ).toEqual([{
+              kind: "task",
+              sidecarId: "local",
+              directory: task.directory,
+              taskID: task.id,
+            }]);
+            const actionAfter = await sessionAction.boundingBox();
+            for (const key of ["x", "y", "width", "height"] as const) {
+              expect(Math.abs(actionAfter![key] - actionBefore![key]))
+                .toBeLessThanOrEqual(1);
+            }
+            const more = page.getByRole("button", { name: /^Subagents:/ }),
+              before = await more.boundingBox();
             await more.click();
             await expect(
-              page.locator(".otk-folded-crumbs [role=menuitem]").first(),
+              page.locator(".otk-subagents [role=menuitem]").first(),
             ).toBeVisible();
             const after = await more.boundingBox();
             for (const key of ["x", "y", "width", "height"] as const) {
@@ -1284,16 +1464,16 @@ test(
                 1,
               );
             }
-            const omitted = await page.locator("[data-overflow-target]")
+            const omitted = await page.locator(
+              ".otk-subagents .otk-subagent-row[data-subagent]",
+            )
               .evaluateAll((els) =>
-                els.map((el) => el.getAttribute("data-overflow-target")!)
+                els.map((el) => el.getAttribute("data-subagent")!)
               );
-            const current = await visible();
-            expect(omitted).toEqual(
-              members.filter((id) => !current.includes(id)),
-            );
+            expect(await visible()).toEqual(members);
+            expect(omitted).toEqual(members.slice(1));
             expect(
-              await page.locator("[data-overflow-target]").evaluateAll((els) =>
+              await page.locator("[data-subagent]").evaluateAll((els) =>
                 els.every((el) => !el.closest("[data-overflow-key]"))
               ),
             ).toBe(true);
@@ -1355,13 +1535,23 @@ test(
           await test.step("required/" + theme.id, async () => {
             await paint(theme);
             await settled(page);
+            const selected = corpus.tasks[250];
+            await expect(taskTab(page, selected)).toHaveAttribute(
+              "aria-selected",
+              "true",
+            );
+            await expect.poll(async () => (await geometry()).full)
+              .toContain(selected);
             const g = await geometry();
             expect(g.height).toBe(g.expected);
-            expect(g.full).toContain(corpus.tasks[250]);
-            expect(g.tabs.slice(0, 23).map((tab) => tab.id)).toContain(
-              corpus.tasks[241],
-            );
+            // Activity never reorders task identities. The scrolling strip
+            // retains every task in its saved/source order while revealing
+            // the selected task through its ordinary scroll owner.
+            expect(g.tabs.map((tab) => tab.id)).toEqual(corpus.tasks);
             await shot(`task-required-${theme.id}-800`);
+            const after = await geometry();
+            expect(after.left).toBe(g.left);
+            expect(after.full).toContain(selected);
           });
         }
       });
@@ -1435,6 +1625,7 @@ test(
         ).sort(),
       );
       const proofMap: Record<string, string[]> = {};
+      const missingWitnesses: string[] = [];
       // Check fixed-state evidence independently of historical assertion groups.
       for (
         const id of [
@@ -1477,7 +1668,7 @@ test(
             );
           }
           for (const name of names) {
-            expect(witnessed.has(name), id + ": " + name).toBe(true);
+            if (!witnessed.has(name)) missingWitnesses.push(id + ": " + name);
           }
         }
       }
@@ -1510,8 +1701,9 @@ test(
                       "{zoom}",
                       String(zoom),
                     ).replaceAll("{reduced}", String(reduced));
-                  expect(witnessed.has(name), assertion.legacy + ": " + name)
-                    .toBe(true);
+                  if (!witnessed.has(name)) {
+                    missingWitnesses.push(assertion.legacy + ": " + name);
+                  }
                   names.push(name);
                 }
               }
@@ -1520,6 +1712,7 @@ test(
         }
         proofMap[assertion.legacy] = names;
       }
+      expect(missingWitnesses, "Missing theme captures").toEqual([]);
       await info.attach("checked-state-manifest", {
         body: JSON.stringify({
           ...checked,

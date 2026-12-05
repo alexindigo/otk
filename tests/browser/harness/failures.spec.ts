@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { expect, test } from "../fixtures/evidence.ts";
 import { stopUnit, unitInventory } from "../fixtures/protocol.ts";
+import { releasedPort } from "../../support/listener-ownership.ts";
 
 const exec = promisify(execFile);
 for (
@@ -157,11 +158,7 @@ for (
         expect(() => process.kill(pid, 0)).toThrow();
       }
       for (const port of ownership.ports) {
-        await expect(
-          fetch(`http://127.0.0.1:${port}`, {
-            signal: AbortSignal.timeout(1000),
-          }),
-        ).rejects.toThrow();
+        await releasedPort(port, owned.unit);
       }
     }
     const { stdout: group } = await exec("systemctl", [

@@ -8,6 +8,13 @@ import type { RequestRecord, StoreWrite } from "@otk/store";
 import type { RpcContext } from "../ws/registry.ts";
 
 export interface RequestExecution extends OperationContext {
+  readonly principal?: string;
+  readonly instanceID?: string;
+  readonly resourceID?: string;
+  /** Whether the original admission window still accepts missing input. */
+  hasLiveWindow?(id: string): boolean;
+  /** Persist the selected owner before native preparation or dispatch. */
+  pinInstance?(instanceID: string): void;
   local<T>(run: (tx: StoreWrite) => T, receipt: (result: T) => ReceiptData): T;
 }
 export type RequestRecovery<R> =
@@ -20,12 +27,18 @@ export interface RpcExecutionPolicy<P, R> {
   kind: "read" | "local" | "prepared-local" | "native" | "lease";
   /** Feature-owned semantic ordering through readiness; independent intents omit it. */
   ordering?: "target";
+  /** The feature can resolve a lost effect response by native identity. */
+  reconcileUnknown?: boolean;
   /** A settled watch can retain an explicitly releasable operation lifetime. */
   lifetime?: "request";
   scope(
     params: P,
   ): { sessionID?: string; directory?: string; resource?: string };
-  receipt(result: R): ReceiptData | undefined;
+  receipt(result: R, record?: Readonly<RequestRecord>): ReceiptData | undefined;
+  /** Optional owner-current paint witness, reconstructed on durable replay. */
+  taskProjection?(
+    record: Readonly<RequestRecord>,
+  ): import("@otk/protocol").TaskProjectionReceipt | undefined;
   /** Explicit runtime encoder for safe intermediate witnesses. */
   checkpoint?(receipt: ReceiptData): ReceiptData;
   /** Completion validation is independent of the handler's internal write result. */

@@ -11,6 +11,7 @@ import {
   digestMigrations,
   DigestStore,
   digestTurnCursor,
+  processStorage,
 } from "@otk/store";
 import { selectDigestProvider, type WorkerDigestSink } from "./providers.ts";
 import type { ProviderReadCodecs } from "@otk/harness";
@@ -33,10 +34,14 @@ import {
 } from "./publication-order.ts";
 import { DigestBatch } from "./batch.ts";
 import { DigestProgress } from "./progress.ts";
+import { diagnosticsLog } from "../diagnostics-log.ts";
 
 let progress: DigestProgress | undefined;
 let diagnostics = false;
 let progressTimer: ReturnType<typeof setInterval> | undefined;
+let storageTimer: ReturnType<typeof setInterval> | undefined;
+let storageProbePending = false;
+let stopStorage: (() => void) | undefined;
 let nativeWaiting = 0;
 let nativeUnavailable = false;
 const nativeReads: Record<string, number> = {};
@@ -49,6 +54,7 @@ let scheduler: DigestScheduler | undefined,
   sink: WorkerDigestSink | undefined;
 let policy: Extract<ToWorker, { t: "start" }>["policy"];
 let readCodecs: ProviderReadCodecs = {};
+let isolatedReads: ReadonlySet<keyof ProviderReadKinds> | undefined;
 const lifetime = new AbortController();
 let credits = 1,
   wake: (() => void) | undefined,
@@ -58,6 +64,7 @@ const waitingCredit = new Set<() => void>();
 const execution = new AsyncLocalStorage<{
   signal: AbortSignal;
   turn: DigestExecution;
+  promotion?: AbortSignal;
   catalogPublications?: Map<string, DigestPublicationReservation>;
   nativeReads?: Record<string, number>;
   headerRows?: { limit: number; rows: number }[];
@@ -174,6 +181,19 @@ async function sendRaw(
   }
   signal.throwIfAborted();
   credits--;
+  if (value.t === "catalog" && sink?.delivered) {
+    const facts = new Map(
+      sink.delivered(value.entries.map((entry) => entry.id))
+        .map((fact) => [fact.id, fact.delivered]),
+    );
+    value = {
+      ...value,
+      entries: value.entries.map((entry) => ({
+        ...entry,
+        activity: { ...entry.activity, delivered: facts.get(entry.id) },
+      })),
+    };
+  }
   post(value);
   // A completed publication is one bounded chunk, even when more credit is ready.
   await yieldChunk(signal);
@@ -308,10 +328,15 @@ async function publishAll(
 async function publishStored(
   sessionID: string,
   cached = false,
-  reserved = publicationOrder.reserve(sessionID, "background", true),
+  reserved?: DigestPublicationReservation,
 ): Promise<void> {
   const signal = execution.getStore()?.signal ?? lifetime.signal;
-  await reserved.run(signal, async () => {
+  const reservation = reserved ?? publicationOrder.reserve(
+    sessionID,
+    "background",
+    true,
+  );
+  await reservation.run(signal, async () => {
     for (;;) {
       signal.throwIfAborted();
       const row = store!.summary([sessionID])[0];
@@ -356,7 +381,16 @@ async function publishStored(
       }
       if (changed) continue;
       if (revision < (publishedRevisions.get(sessionID) ?? -1)) return;
-      for (const value of parts) await send(value, signal);
+      if (reserved) {
+        for (const value of parts) await send(value, signal);
+      } else {
+        // Earlier committed packets may still be buffered after their ordering
+        // reservation retires. Drain that prefix before sending replay directly.
+        await batches!.settle(signal);
+        // The batch drain is essential. Keep replay out of it so every credit
+        // wait resumes under this reservation's optional/donated eligibility.
+        for (const value of parts) await sendRaw(value, signal);
+      }
       publishedRevisions.set(sessionID, revision);
       return;
     }
@@ -532,6 +566,7 @@ async function start(
   try {
     const selected = selectDigestProvider(message.provider, message.native);
     readCodecs = selected.reads;
+    isolatedReads = selected.isolatedReads;
     const create = () =>
       selected.create(
         policy,
@@ -555,7 +590,7 @@ async function start(
             let after = "";
             while (true) {
               const rows = store!.catalog(
-                message.provider,
+                selected.key,
                 after,
                 policy.batch,
               );
@@ -565,7 +600,7 @@ async function start(
             }
           },
           write: (metadata, delta, checkpoint) =>
-            write(store!, message.provider, metadata, delta, checkpoint),
+            write(store!, selected.key, metadata, delta, checkpoint),
           publish,
           publishAll,
           diagnostic: (sessionID, error) =>
@@ -580,6 +615,16 @@ async function start(
         },
         {
           wait,
+          requestTranscript: (id) => {
+            const row = store!.summary([id])[0];
+            if (row?.deleted_at) return;
+            scheduler!.enqueue({
+              provider: selected.key,
+              sessionID: id,
+              updated: row?.time_updated ?? 0,
+            }, "background");
+            kick();
+          },
           listed: (entries, signal) =>
             admitCatalog(entries, signal, {
               invalidate: false,
@@ -593,7 +638,7 @@ async function start(
             const row = store!.summary([entry.id])[0];
             if (row && sink!.pending(entry.id) && !row.deleted_at) {
               const identity = {
-                provider: message.provider,
+                provider: selected.key,
                 sessionID: entry.id,
                 directory: entry.directory,
                 updated: entry.timeUpdated,
@@ -606,12 +651,14 @@ async function start(
           },
           ioWait: nativeWait,
           retryable: sqliteBusy,
-          admission: (signal) =>
+          admission: (signal, lane) =>
             nativeReadsGate.acquire(
               signal,
               execution.getStore()?.turn.priority === "interactive",
               () =>
                 scheduler!.interruptIO(signal),
+              lane,
+              execution.getStore()?.promotion,
             ),
           work: (ms) => execution.getStore()?.turn.charge(ms),
         },
@@ -632,12 +679,28 @@ async function start(
         new DigestDb(message.statePath, [
           digestMigrations,
           selected.migrations,
-        ], { busyms: 0 }),
+        ], {
+          busyms: 0,
+          diagnostic: (text) =>
+            diagnosticsLog("info")(
+              "info",
+              message.instance === undefined
+                ? text
+                : `digest (${message.instance}): ${text}`,
+            ),
+        }),
       lifetime.signal,
       policy,
       wait,
     );
     store = new DigestStore(db);
+    // A prior owner reported failed storage. Opening an existing database is a
+    // read, so do not publish healthy until this replacement commits a probe.
+    if (message.storageRecovery) db.probe();
+    stopStorage = processStorage.listen((state) =>
+      post({ t: "storage", run: run!, id: 0, state })
+    );
+    post({ t: "storage", run: run!, id: 0, state: processStorage.status() });
     sink = create();
     connection = message.connection ?? 0;
     sink.connection(connection);
@@ -664,6 +727,22 @@ async function start(
         }),
     });
     scheduler.viewers(false);
+    storageTimer = setInterval(() => {
+      if (
+        !processStorage.status().degraded || lifetime.signal.aborted ||
+        storageProbePending
+      ) return;
+      storageProbePending = true;
+      void scheduler!.execute(
+        () => Promise.resolve(processStorage.probe()),
+        lifetime.signal,
+        "interactive",
+      ).catch((error) => {
+        if (!isCancellation(error)) console.error("Storage recovery", error);
+      }).finally(() => {
+        storageProbePending = false;
+      });
+    }, policy.retryms);
     batches = new DigestBatch({
       rows: policy.publishrows,
       signal: lifetime.signal,
@@ -811,6 +890,8 @@ async function start(
     // Retained sessions are hydrated by key, never replayed as a startup catalog.
     post({ t: "accepted", run, id: message.id });
   } catch (error) {
+    clearInterval(storageTimer);
+    stopStorage?.();
     await scheduler?.stop();
     sink?.close();
     db?.close();
@@ -820,6 +901,8 @@ async function start(
   }
 }
 async function stop(message: ToWorker): Promise<void> {
+  clearInterval(storageTimer);
+  stopStorage?.();
   clearInterval(progressTimer);
   lifetime.abort();
   for (const id of servingReads.keys()) releaseServing(id);
@@ -879,7 +962,12 @@ function handle(message: ToWorker): void {
         release?: () => void;
       };
     servingReads.set(message.id, value);
-    void nativeReadsGate.acquire(controller.signal, true).then((release) => {
+    void nativeReadsGate.acquire(
+      controller.signal,
+      true,
+      undefined,
+      message.lane,
+    ).then((release) => {
       if (controller.signal.aborted) {
         release();
         return;
@@ -891,6 +979,10 @@ function handle(message: ToWorker): void {
   }
   if (message.t === "native.release") {
     releaseServing(message.request);
+    return;
+  }
+  if (message.t === "read.promote") {
+    requests.promote(message.run, message.id);
     return;
   }
   if (message.t === "cancel" || message.t === "read.cancel") {
@@ -1031,9 +1123,9 @@ function handle(message: ToWorker): void {
   const task = requests.run(
     run!,
     message.id,
-    (signal, turn) =>
+    (signal, turn, promotion) =>
       execution.run(
-        { signal, turn, publishing: () => publishing = true },
+        { signal, turn, promotion, publishing: () => publishing = true },
         () =>
           sqliteRetry(
             async () => {
@@ -1368,8 +1460,11 @@ function handle(message: ToWorker): void {
       ? message.priority
       : "interactive",
     message.t === "read",
-    message.t === "read" && message.optional === true,
+    // A read with its own native capacity does not borrow an idle batch slot.
+    message.t === "read" && message.optional === true &&
+      !isolatedReads?.has(message.kind),
     () => publishing,
+    message.t === "read" && message.promotable === true,
   );
   observeTask(task, message);
   kick();

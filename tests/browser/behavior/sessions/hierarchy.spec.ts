@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -32,12 +33,12 @@ test("sessions.task-hierarchy-filter-preview-draft-promotion-and-reload", {
     title: "Execution",
     ids: ["tstv1-otk", "tstv1-helper", "tstv1-nested"],
   }, {
-    title: "Not in a task",
+    title: "Discovered",
     ids: ["tstv1-finished", "tstv1-preview", "tstv1-blocked"],
   }]);
   await expect(
     page.locator("[data-session=tstv1-nested]").locator(
-      "xpath=ancestor::*[@data-depth][1]",
+      "xpath=ancestor::*[@data-parent and @data-depth][1]",
     ),
   ).toHaveAttribute("data-depth", "2");
   for (
@@ -46,37 +47,41 @@ test("sessions.task-hierarchy-filter-preview-draft-promotion-and-reload", {
       "blocked",
     ], ["tstv1-finished", "finished"]]
   ) {
-    await expect(page.locator(`[data-session=${id}] .otk-status-light`))
+    await expect(
+      page.locator(
+        `.otk-project-sessions .otk-session-row[data-session=${id}] .otk-tree-node-slot .otk-status-light`,
+      ),
+    )
       .toHaveAttribute("data-state", status);
   }
   const search = page.locator("input[type=search]");
   await search.fill("references");
-  await expect(page.locator("[data-session]")).toHaveCount(3);
-  await expect(page.locator("[data-session=tstv1-nested]")).toBeVisible();
+  await expect(page.locator(".otk-session-row[data-session]")).toHaveCount(3);
+  await expect(page.locator(".otk-session-row[data-session=tstv1-nested]"))
+    .toBeVisible();
   await search.fill("no such title");
   await expect(page.locator(".otk-project-sessions")).toContainText(
     "No matching sessions",
   );
   await search.fill("");
   await page.locator("[data-session=tstv1-preview]").click();
-  await expect(
-    page.locator("[data-tab=tstv1-preview]").locator(
-      "xpath=ancestor::*[contains(@class,'otk-tab')][1]",
-    ),
-  ).toHaveAttribute("data-preview", "true");
+  await expect(page.locator("[data-tab=discovered]")).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
   await expect(page.locator(".otk-messages")).toContainText(
     "Transcript for preview",
   );
-  await page.locator("textarea[name=prompt]").fill("Keep this draft");
+  await promptBox(page).fill("Keep this draft");
   await page.locator("[data-session=tstv1-blocked]").click();
   await expect(page).toHaveURL(/tstv1-blocked$/);
   await page.locator("[data-session=tstv1-preview]").click();
   await expect(page).toHaveURL(/#\/local\/tstv1-preview$/);
-  await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-    "Keep this draft",
-  );
-  await page.locator("textarea[name=prompt]").fill("");
-  await page.locator("[data-session=tstv1-preview]").dblclick();
+  await expectPrompt(promptBox(page), "Keep this draft");
+  await promptBox(page).fill("");
+  await page.getByRole("button", { name: "Add to task", exact: true }).click();
+  await page.getByRole("button", { name: "New task...", exact: true }).click();
+  await page.locator(".otk-tab input").press("Enter");
   await expect(
     page.locator(".otk-tab[data-kind=task]").filter({
       hasText: "Idle preview",

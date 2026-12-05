@@ -1,4 +1,24 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+export function ContainerIcon() {
+  return (
+    <Icon>
+      <path
+        stroke-linejoin="round"
+        d="M12 3 21 8v8l-9 5-9-5V8l9-5Zm0 10 9-5M12 13 3 8m9 5v8"
+      />
+    </Icon>
+  );
+}
+
+export function ServerIcon() {
+  return (
+    <Icon>
+      <rect x="4" y="4" width="16" height="7" rx="2" />
+      <rect x="4" y="13" width="16" height="7" rx="2" />
+      <path d="M8 7.5h.1M8 16.5h.1m4 0h4m-4-9h4" />
+    </Icon>
+  );
+}
 import type { Element } from "solid-js";
 import { Show } from "solid-js";
 import SvgIcon from "./Icon.tsx";
@@ -11,6 +31,41 @@ function Icon(props: { children: Element; class?: string }): Element {
     </SvgIcon>
   );
 }
+export const GapIcon = () => (
+  <Icon>
+    <g fill="currentColor" stroke="none">
+      <circle cx="12" cy="5" r="1.85" />
+      <circle cx="12" cy="12" r="1.85" />
+      <circle cx="12" cy="19" r="1.85" />
+    </g>
+  </Icon>
+);
+export const ImagesIcon = () => (
+  <Icon>
+    <rect x="3" y="5" width="18" height="14" rx="2" />
+    <circle cx="9" cy="10" r="1.5" />
+    <path d="m21 15-4.5-4.5L8 19" />
+  </Icon>
+);
+export const MoreIcon = () => (
+  <Icon>
+    <g fill="currentColor" stroke="none">
+      <circle cx="5" cy="12" r="1.6" />
+      <circle cx="12" cy="12" r="1.6" />
+      <circle cx="19" cy="12" r="1.6" />
+    </g>
+  </Icon>
+);
+export const ArrowLeftIcon = () => (
+  <Icon>
+    <path d="m11 18-6-6 6-6M19 12H5" />
+  </Icon>
+);
+export const ArrowRightIcon = () => (
+  <Icon>
+    <path d="m13 6 6 6-6 6M5 12h14" />
+  </Icon>
+);
 export const PanelLeftIcon = () => (
   <Icon>
     <rect x="3" y="3" width="18" height="18" rx="2" />
@@ -28,10 +83,30 @@ export const PlusIcon = () => (
     <path d="M5 12h14M12 5v14" />
   </Icon>
 );
+export const ReloadIcon = () => (
+  <Icon>
+    <path d="M20 5v5h-5m5 0a8 8 0 1 0-.9 7" />
+  </Icon>
+);
 export const TerminalIcon = () => (
   <Icon>
     <rect x="3" y="4" width="18" height="16" rx="2" />
     <path d="m7 9 3 3-3 3M13 15h4" />
+  </Icon>
+);
+export const ReconnectIcon = () => (
+  <Icon>
+    <path d="M20 7v5h-5M4.9 10a7.5 7.5 0 0 1 13-3L20 12m-1 3a7.5 7.5 0 0 1-13.7 1" />
+  </Icon>
+);
+export const RobotIcon = () => (
+  <Icon>
+    <rect x="4" y="7" width="16" height="13" rx="3" />
+    <path d="M12 7V3m-2 0h4M2 12v3m20-3v3M9 16h6" />
+    <g fill="currentColor" stroke="none">
+      <circle cx="9" cy="12" r="1.25" />
+      <circle cx="15" cy="12" r="1.25" />
+    </g>
   </Icon>
 );
 export const ExpandIcon = () => (
@@ -63,9 +138,9 @@ export const KeyboardIcon = () => (
     <path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10" />
   </Icon>
 );
-export const ChevronIcon = (props: { class?: string } = {}) => (
+export const ChevronIcon = (props: { class?: string; left?: boolean } = {}) => (
   <Icon class={props.class}>
-    <path d="m9 18 6-6-6-6" />
+    <path d={props.left ? "m15 6-6 6 6 6" : "m9 18 6-6-6-6"} />
   </Icon>
 );
 export const ChevronDownIcon = (props: { class?: string } = {}) => (
@@ -92,6 +167,12 @@ export const ActivityIcon = () => (
     <path d="M12 7v5l3 2" />
   </Icon>
 );
+export const WorkLogIcon = () => (
+  <Icon>
+    <rect x="5" y="3" width="14" height="18" rx="2" />
+    <path d="M9 8h6m-6 4h6m-6 4h6" />
+  </Icon>
+);
 export const TimelineIcon = () => (
   <Icon>
     <path d="M6 3v18M11 5h10M11 12h10M11 19h10" />
@@ -104,6 +185,14 @@ export const ShieldCheckIcon = () => (
   <Icon>
     <path d="m12 3 8 3v6c0 4-4 7-8 9-4-2-8-5-8-9V6l8-3Z" />
     <path d="m8 12 3 3 5-6" />
+  </Icon>
+);
+export const RadioMarkIcon = (props: { checked: boolean; class?: string }) => (
+  <Icon class={props.class}>
+    <circle cx="12" cy="12" r="9.45" />
+    <Show when={props.checked}>
+      <circle cx="12" cy="12" r="5.1" fill="currentColor" stroke="none" />
+    </Show>
   </Icon>
 );
 export const TaskStatusIcon = (props: { checked: boolean; class?: string }) => (
@@ -120,14 +209,61 @@ export const CopyIcon = () => (
     <path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1" />
   </Icon>
 );
+export const ClipboardIcon = () => (
+  <Icon>
+    <rect x="8" y="3" width="8" height="4" rx="1" />
+    <path d="M8 5H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2M8 12h8m-8 4h6" />
+  </Icon>
+);
+export const FileIcon = () => (
+  <Icon>
+    <path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10l-7-7Zm0 0v7h7" />
+  </Icon>
+);
+export const PersonIcon = () => (
+  <Icon>
+    <circle cx="12" cy="7" r="3" />
+    <path d="M5 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2" />
+  </Icon>
+);
 export const AttachIcon = () => (
   <Icon>
     <path d="m21 11-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6L15 6.5" />
   </Icon>
 );
+export const CheckIcon = () => (
+  <Icon>
+    <path d="m5 12 4 4L19 6" />
+  </Icon>
+);
+export const AlertIcon = () => (
+  <Icon>
+    <circle cx="12" cy="12" r="9" />
+    <path d="M12 8v4m0 4h.01" />
+  </Icon>
+);
 export const SendIcon = () => (
   <Icon>
     <path d="m6 11 6-6 6 6M12 19V5" />
+  </Icon>
+);
+export const CheckAllIcon = () => (
+  <Icon>
+    <path d="M18 6 7 17l-5-5" />
+    <path d="m22 10-7.5 7.5L13 16" />
+  </Icon>
+);
+export const StopIcon = () => (
+  <Icon class="otk-stop-icon">
+    <rect
+      x="6"
+      y="6"
+      width="12"
+      height="12"
+      rx="2"
+      fill="currentColor"
+      stroke="none"
+    />
   </Icon>
 );
 export const PencilIcon = () => (
@@ -148,6 +284,38 @@ export const CloseIcon = () => (
     <path d="m6 6 12 12M18 6 6 18" />
   </Icon>
 );
+export const ToolIcon = () => (
+  <Icon>
+    <path d="m12 3 9 9-9 9-9-9Z" />
+  </Icon>
+);
+export const FetchIcon = () => (
+  <Icon>
+    <path d="M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4" />
+  </Icon>
+);
+export const QuestionIcon = () => (
+  <Icon>
+    <circle cx="12" cy="12" r="9" />
+    <path d="M9 9a3 3 0 0 1 6 0c0 2-3 2-3 4M12 17h.01" />
+  </Icon>
+);
+export const SkillIcon = () => (
+  <Icon>
+    <path d="m12 3 9 9-9 9-9-9ZM12 7v10M7 12h10" />
+  </Icon>
+);
+export const DelegateIcon = () => (
+  <Icon>
+    <path d="M5 3v8a4 4 0 0 0 4 4h11m-5-5 5 5-5 5" />
+  </Icon>
+);
+export const TasksIcon = () => (
+  <Icon>
+    <rect x="3" y="3" width="18" height="18" rx="2" />
+    <path d="m7 12 3 3 7-7" />
+  </Icon>
+);
 export const RevertIcon = () => (
   <Icon>
     <path
@@ -156,3 +324,17 @@ export const RevertIcon = () => (
     />
   </Icon>
 );
+// Tabler Icons, outline/cube-plus.svg (MIT): https://tabler.io/icons/icon/cube-plus
+export function CubePlusIcon(props: { marker?: boolean }) {
+  return (
+    <Icon>
+      <path
+        d={props.marker
+          ? "M21 8v8a2 2 0 0 1 -1 1.7l-7 4a2 2 0 0 1 -2 0l-7 -4a2 2 0 0 1 -1 -1.7v-8a2 2 0 0 1 1 -1.7l7 -4a2 2 0 0 1 2 0l7 4a2 2 0 0 1 1 1.7"
+          : "M21 12.5v-4.509a1.98 1.98 0 0 0 -1 -1.717l-7 -4.008a2.016 2.016 0 0 0 -2 0l-7 4.007c-.619 .355 -1 1.01 -1 1.718v8.018c0 .709 .381 1.363 1 1.717l7 4.008a2.016 2.016 0 0 0 2 0"}
+      />
+      <path d="M12 22v-10M12 12l8.73 -5.04M3.27 6.96l8.73 5.04" />
+      {!props.marker && <path d="M16 19h6M19 16v6" />}
+    </Icon>
+  );
+}

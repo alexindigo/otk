@@ -1,4 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { RequestAgeText } from "./format.ts";
+import type { FailureTarget } from "@otk/protocol";
+export interface NotificationLocation {
+  readonly project: { readonly name: string; readonly color?: string };
+  readonly task?: string;
+  readonly session?: string;
+}
+export interface NoteSession {
+  readonly sidecar: string;
+  readonly session: string;
+}
 export interface NoteAction {
   readonly label: string;
   readonly description?: string;
@@ -8,18 +19,41 @@ export interface NoteAction {
 }
 export interface Note {
   readonly id: string;
-  readonly kind: "done" | "permission" | "question" | "error" | "info";
-  readonly sessionRef?: { readonly sidecar: string; readonly session: string };
+  readonly kind:
+    | "done"
+    | "permission"
+    | "question"
+    | "error"
+    | "conflict"
+    | "warning"
+    | "info"
+    | "server";
+  readonly sessionRef?: NoteSession;
+  /** App operations never use attention channel or viewed-session policy. */
+  readonly operation?: Readonly<
+    FailureTarget & {
+      taskID?: string;
+      pendingID?: string;
+    }
+  >;
+  readonly lifetime?: "sticky" | "timed";
+  readonly createdAt?: number;
+  /** A delivery snapshot borrowed from the target's project and task owners. */
+  readonly location?: NotificationLocation;
   readonly title: string;
   readonly body?: string;
-  readonly context?: string;
+  /** The linked record, not this notification, supplies disclosure. */
+  readonly referenceOnly?: boolean;
+  readonly context?: RequestAgeText;
   /** Native request identity, distinct from the replaceable root note ID. */
   readonly dismissalKey?: string;
   /** Feature-owned, structured-cloneable detail; channels may ignore it. */
   readonly detail?: unknown;
   /** Some deliveries remain until explicit dismissal, even while their target is viewed. */
   readonly dismissOnView?: boolean;
+  /** Informational notes carrying user actions must not expire. */
   readonly actions: readonly NoteAction[];
+  readonly dismissAction?: NoteAction;
 }
 /** A port belongs to this delivery, not just to a replaceable string key. */
 export interface NoteDelivery {
@@ -32,6 +66,8 @@ export interface NoteDelivery {
 }
 export interface NotificationChannel {
   readonly id: string;
+  /** This channel can replace a live delivery without remounting its surface. */
+  readonly updateInPlace?: boolean;
   available(): boolean;
   deliver(note: Note, delivery: NoteDelivery): void;
   retract(id: string): void;
@@ -60,6 +96,10 @@ export class NotificationHub {
     readonly policy: NotificationPolicy,
     readonly run: (command: string, args?: unknown) => Promise<unknown>,
     readonly error: (error: unknown, note?: Note, action?: NoteAction) => void,
+    readonly locate?: (
+      target: NoteSession,
+      operation?: Note["operation"],
+    ) => NotificationLocation | undefined,
   ) {}
   registerChannel(channel: NotificationChannel): () => void {
     if (!channel.id || this.#channels.has(channel.id)) {
@@ -79,16 +119,35 @@ export class NotificationHub {
     return this.#notes.get(note.id)?.note === note;
   }
   publish(input: Note): Note {
-    return this.#publish(input, true);
+    // A new episode can occupy the same presentation slot. Keep the channel
+    // mounted without inheriting the previous episode's dismissal or actions.
+    const previous = input.dismissalKey ? this.#notes.get(input.id) : undefined;
+    return this.#publish(input, true, undefined, previous);
   }
-  #publish(input: Note, fresh: boolean): Note {
-    this.retract(input.id);
+  #publish(
+    input: Note,
+    fresh: boolean,
+    dismissed?: ReadonlySet<string>,
+    previous?: ActiveNote,
+  ): Note {
+    if (!previous) this.retract(input.id);
+    const location = input.location ??
+      (input.sessionRef && this.locate?.(input.sessionRef, input.operation));
     const note: Note = Object.freeze({
       ...input,
+      createdAt: input.createdAt ?? Date.now(),
+      operation: input.operation && Object.freeze({ ...input.operation }),
       detail: input.detail === undefined
         ? undefined
         : structuredClone(input.detail),
       sessionRef: input.sessionRef && Object.freeze({ ...input.sessionRef }),
+      ...(location &&
+        {
+          location: Object.freeze({
+            ...location,
+            project: Object.freeze({ ...location.project }),
+          }),
+        }),
       actions: Object.freeze(input.actions.map((action) =>
         Object.freeze({
           ...action,
@@ -102,17 +161,41 @@ export class NotificationHub {
       note,
       deliveries: new Map(),
       dismissed: new Set(
-        input.dismissalKey
-          ? this.#dismissed.get(input.id)?.get(input.dismissalKey)
-          : [],
+        dismissed ??
+          (input.dismissalKey
+            ? this.#dismissed.get(input.id)?.get(input.dismissalKey)
+            : []),
       ),
     };
     this.#notes.set(note.id, active);
+    const preserved = [];
+    if (previous) {
+      for (const id of previous.deliveries.keys()) {
+        const channel = this.#channels.get(id);
+        if (channel?.updateInPlace) preserved.push(channel);
+        else channel?.retract(note.id);
+      }
+    }
     this.#route(active, fresh);
+    for (const channel of preserved) {
+      if (!active.deliveries.has(channel.id)) channel.retract(note.id);
+    }
     return note;
   }
   replace(previous: Note, input: Note): Note | undefined {
-    return this.current(previous) ? this.#publish(input, false) : undefined;
+    const active = this.#notes.get(previous.id);
+    return active?.note === previous
+      ? this.#publish(
+        input,
+        false,
+        previous.id === input.id && previous.dismissalKey === input.dismissalKey
+          ? active.dismissed
+          : undefined,
+        input.id === previous.id && input.dismissalKey === previous.dismissalKey
+          ? active
+          : undefined,
+      )
+      : undefined;
   }
   retract(id: string): void {
     const active = this.#notes.get(id);
@@ -137,7 +220,9 @@ export class NotificationHub {
   removeSidecar(sidecar: string, preserve?: (note: Note) => boolean): void {
     for (const active of this.#notes.values()) {
       if (
-        active.note.sessionRef?.sidecar === sidecar && !preserve?.(active.note)
+        (active.note.sessionRef?.sidecar === sidecar ||
+          active.note.operation?.sidecarId === sidecar) &&
+        !preserve?.(active.note)
       ) {
         this.retract(active.note.id);
       }
@@ -216,6 +301,12 @@ export class NotificationHub {
             this.#dismissed.set(active.note.id, requests);
           }
           this.#dismiss(active, id);
+          const action = active.note.dismissAction;
+          if (action) {
+            void Promise.resolve(this.run(action.command, action.args)).catch((
+              cause,
+            ) => this.error(cause, active.note, action));
+          }
         }
       },
       invoke: (action) => invoke(action),

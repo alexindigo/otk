@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import type { Element } from "solid-js";
 import Icon from "./Icon.tsx";
 import "./JumpToLatest.css" with { type: "text" };
@@ -7,15 +8,20 @@ import "./JumpToLatest.css" with { type: "text" };
 export default function JumpToLatest(props: {
   visible: boolean;
   title: string;
+  newMessages?: boolean;
   onJump(): void;
 }): Element {
   return (
     <div class={["otk-jump-slot", { "is-visible": props.visible }]}>
       <button
+        {...tooltip(
+          props.newMessages ? `New messages - ${props.title}` : props.title,
+        )}
         type="button"
         class="otk-icon-button"
-        aria-label="Jump to latest"
-        title={props.title}
+        aria-label={props.newMessages
+          ? "New messages - Jump to latest"
+          : "Jump to latest"}
         inert={!props.visible}
         aria-hidden={!props.visible ? "true" : undefined}
         onClick={() => props.onJump()}

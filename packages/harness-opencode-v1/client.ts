@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { OpencodeV1Config } from "./config.ts";
-import { HarnessError } from "@otk/harness";
+import { boundImageResponse, HarnessError } from "@otk/harness";
 import {
   errorMessage,
   type FailureCause,
@@ -22,6 +22,7 @@ export interface NativeRequestOptions {
   signal?: AbortSignal;
   classification?: "read" | "effect" | "stream";
   operation?: OperationContext;
+  maxResponseBytes?: number;
 }
 export class NativeRequestFailure extends OperationFailure {
   readonly failure: PublicFailure;
@@ -51,8 +52,8 @@ export class NativeRequestFailure extends OperationFailure {
 function classifyNative(
   cause: unknown,
   classification: NativeRequestOptions["classification"],
-): NativeRequestFailure {
-  if (cause instanceof NativeRequestFailure) return cause;
+): OperationFailure {
+  if (cause instanceof OperationFailure) return cause;
   if (
     cause instanceof HttpFailure &&
     (cause.status >= 400 && cause.status < 500 ||
@@ -232,7 +233,13 @@ export class Client {
           : JSON.stringify(options.body),
         signal,
       }).then((value) =>
-        options.classification !== "stream" ? finiteResponse(value) : value
+        options.classification !== "stream"
+          ? finiteResponse(
+            options.maxResponseBytes === undefined
+              ? value
+              : boundImageResponse(value, options.maxResponseBytes),
+          )
+          : value
       );
     };
     const exchange = options.classification === "stream"

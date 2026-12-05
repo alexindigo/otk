@@ -1,19 +1,41 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { decodeBase64, encodeBase64 } from "@std/encoding/base64";
 import { isAbsolute } from "@std/path";
-import { isSessionID } from "@otk/protocol";
+import { isSessionID, type TerminalTarget } from "@otk/protocol";
 import type { ProcessInfo } from "./frames.ts";
 
 export interface TerminalOwner {
   dir: string;
   session: string;
+  target?: TerminalTarget;
+  instance?: string;
+}
+export interface TerminalScope {
+  directory: string;
+  instance?: string;
+}
+
+/** Host shells are shared per checkout. Only the original Other profile
+ * could launch an unqualified container shell; placement never inherits it. */
+export function terminalInScope(
+  owner: TerminalOwner | undefined,
+  scope: TerminalScope,
+): boolean {
+  return owner?.dir === scope.directory &&
+    (owner.target !== "container" ||
+      (owner.instance ?? "other") === scope.instance);
 }
 function valid(value: unknown): value is TerminalOwner {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const owner = value as TerminalOwner;
   return typeof owner.dir === "string" && isAbsolute(owner.dir) &&
     !owner.dir.includes("\0") && typeof owner.session === "string" &&
-    isSessionID(owner.session);
+    isSessionID(owner.session) &&
+    (owner.instance === undefined ||
+      typeof owner.instance === "string" && owner.instance.length > 0 &&
+        (owner.target === "container" || owner.instance === "host")) &&
+    (owner.target === undefined || owner.target === "container" ||
+      owner.target === "host");
 }
 export function terminalGroup(owner: TerminalOwner): string {
   if (!valid(owner)) throw new Error("Invalid terminal ownership");

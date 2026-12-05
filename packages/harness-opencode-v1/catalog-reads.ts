@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ProviderReaders } from "@otk/harness";
+import type { DigestPort, ProviderReaders } from "@otk/harness";
 import type { SkillOption } from "@otk/protocol";
 import type { Client } from "./client.ts";
 import { type Agent, mapAgents } from "./agents.ts";
 import { mapCommands } from "./commands.ts";
-import { mapModels, type Providers } from "./models.ts";
+import { readModelCatalog } from "./models.ts";
 import { mapResources, type NativeResource } from "./resources.ts";
 import { mapQuestion } from "./questions.ts";
 import type { RawPermission, RawQuestion } from "./types.ts";
@@ -13,14 +13,22 @@ import { opencodeV1SessionID as ids } from "./ids.ts";
 import type { SessionMetadata } from "@otk/protocol";
 import { readCatalogFiles } from "./catalog-files.ts";
 import { NativeReadiness } from "./readiness.ts";
+import { readProject, readRepository } from "./project-presentation.ts";
 
 /** Native endpoint knowledge stays with the contributing feature. No retained worker catalog. */
 export function catalogReaders(
   client: Client,
+  admission: DigestPort["admission"],
   metadataAdmission = client.admission,
 ): ProviderReaders {
   const metadata = new NativeReadiness(client.wait, metadataAdmission);
+  const modelAdmission = admission &&
+    ((signal: AbortSignal) => admission(signal, "isolated"));
   return {
+    "catalog.project": ({ directory }, signal) =>
+      readProject(client, directory, signal),
+    "catalog.repository": ({ directory }, signal) =>
+      readRepository(client, directory, signal),
     "activity.status": async ({ directory }, signal) => {
       const statuses = await client.json<
         Record<
@@ -69,18 +77,8 @@ export function catalogReaders(
         query: { directory },
         signal,
       })).map(({ name, description }) => ({ name, description })),
-    "catalog.models": async ({ directory }, signal) => {
-      // Sequential native reads share the worker's I/O permission and scheduler turns.
-      const native = await client.json<Providers>("/config/providers", {
-        query: { directory },
-        signal,
-      });
-      const config = await client.json<{ model?: string }>("/config", {
-        query: { directory },
-        signal,
-      });
-      return mapModels(native, config);
-    },
+    "catalog.models": ({ directory }, signal) =>
+      readModelCatalog(client, directory, signal, modelAdmission),
     "catalog.resources": async ({ directory }, signal) =>
       mapResources(
         await client.json<Record<string, NativeResource>>(

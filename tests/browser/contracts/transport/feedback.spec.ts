@@ -28,7 +28,7 @@ for (const kind of ["permission", "question"] as const) {
       }
       const submit = kind === "permission"
         ? page.locator(".otk-permission-actions button").first()
-        : page.locator(".otk-question-submit");
+        : dock.getByRole("button", { name: "Send answer", exact: true });
       await submit.click();
       const pending = page.locator(
         ".otk-takeover-notice .otk-operation-feedback.is-pending",
@@ -44,7 +44,7 @@ for (const kind of ["permission", "question"] as const) {
       await expect(dock.locator(".otk-field-feedback")).toHaveCount(0);
       expect(
         await dock.locator(
-          ".otk-permission-actions button:not([data-primary-action]),.otk-question-actions button:not([data-primary-action]),.otk-question-options button,textarea",
+          ".otk-permission-actions button:not([data-primary-action]):not([data-request-dismiss]),.otk-question-actions button:not([data-primary-action]):not([data-request-dismiss]),.otk-question-options button,textarea",
         ).evaluateAll((elements) =>
           elements.filter((el) =>
             el.getClientRects().length &&
@@ -54,6 +54,9 @@ for (const kind of ["permission", "question"] as const) {
         ),
       ).toBe(0);
       await expect(
+        dock.getByRole("button", { name: "Dismiss locally", exact: true }),
+      ).toBeVisible();
+      await expect(
         dock.getByRole("status").filter({
           hasText: /Sending (response|answer)/,
         }),
@@ -62,9 +65,11 @@ for (const kind of ["permission", "question"] as const) {
         lease: state.lease.lease,
         action: "release",
       });
+      const failure = page.locator('.otk-toast[data-kind="error"]');
+      await expect(failure).toHaveCount(1);
+      await expect(failure).toBeVisible();
       await expect(page.locator(".otk-takeover-notice [role=alert]"))
-        .toBeVisible();
-      await expect(page.locator("[role=alert]:visible")).toHaveCount(1);
+        .toHaveCount(0);
       if (kind === "question") {
         await expect(page.locator("textarea[name=question-answer]"))
           .toHaveValue("Keep my own answer");
@@ -73,7 +78,14 @@ for (const kind of ["permission", "question"] as const) {
         lease: state.lease.lease,
         action: "succeed",
       });
-      await submit.click();
+      if (kind === "question") {
+        const recover = dock.getByRole("button", {
+          name: "Retry response",
+          exact: true,
+        });
+        await expect(recover).toHaveCount(1);
+        await recover.click();
+      } else await submit.click();
       await expect(pending).toBeVisible();
       await state.controller.call("scenario", {
         lease: state.lease.lease,
@@ -147,7 +159,7 @@ test.describe("long task", () => {
     expect((await state.observe<{ calls: number }>()).calls).toBe(1);
     expect(
       frames.sent.filter(({ frame }) =>
-        frame.t === "request" && frame.method === "tasks.create"
+        frame.t === "request" && frame.method === "tasks.createSession"
       ),
     ).toHaveLength(1);
     await info.attach("elapsed-task-contract", {

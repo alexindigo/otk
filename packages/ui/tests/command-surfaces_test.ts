@@ -3,7 +3,10 @@ import { assertEquals } from "@std/assert";
 import { CommandHub } from "@otk/client";
 import { registerCompactCommand } from "../features/prompt/compact.ts";
 import { registerSlashPrompt } from "../features/prompt/slash.ts";
-import { type PromptContext, PromptRegistry } from "../registries/prompt.ts";
+import {
+  type ComposerBindings as PromptContext,
+  PromptRegistry,
+} from "../registries/prompt.ts";
 
 Deno.test("an available compact action appears in the slash source", async () => {
   const commands = new CommandHub(() => ({ sidecar: "one", session: "root" }));
@@ -56,13 +59,15 @@ Deno.test("slash parses registered arguments and retains the command draft on re
     mode: "normal",
     chips: [],
   };
+  const writeDraft = (update: (value: typeof draft) => typeof draft) =>
+    draft = update(draft);
   const ctx = {
     commands,
     props: { connected: false },
     active: () => true,
     fail: (error: unknown) => errors.push(error),
-    change: (update: (value: typeof draft) => typeof draft) =>
-      draft = update(draft),
+    change: writeDraft,
+    settleDraft: writeDraft,
     own: (release: () => void) => releases.push(release),
     mount: (setup: () => void | (() => void)) => {
       const release = setup();
@@ -84,21 +89,15 @@ Deno.test("slash parses registered arguments and retains the command draft on re
   });
   try {
     assertEquals(feature.source!.revision!() !== before, true);
-    assertEquals(
-      await feature.beforeSubmit!(
-        draft as Parameters<NonNullable<typeof feature.beforeSubmit>>[0],
-      ),
-      true,
-    );
+    await feature.localCommand!(
+      draft as Parameters<NonNullable<typeof feature.localCommand>>[0],
+    )!();
     assertEquals(calls, ["a quoted phrase"]);
     draft = { ...draft, input: "/fixture.echo" };
     const original = draft;
-    assertEquals(
-      await feature.beforeSubmit!(
-        draft as Parameters<NonNullable<typeof feature.beforeSubmit>>[0],
-      ),
-      true,
-    );
+    await feature.localCommand!(
+      draft as Parameters<NonNullable<typeof feature.localCommand>>[0],
+    )!();
     assertEquals(draft, original);
     assertEquals(errors.length, 1);
     assertEquals(calls, ["a quoted phrase"]);

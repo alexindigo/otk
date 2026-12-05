@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -20,7 +21,8 @@ test(
       title: "Command registry",
     });
     await openSession(state, page, session.id);
-    await expect(page.locator(".otk-composer-model-name")).not.toHaveText("");
+    await expect(page.locator(".otk-composer-model-name:not([inert] *)")).not
+      .toHaveText("");
     await page.evaluate(() => document.fonts.ready);
     for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
       await state.product("prefs.set", { key: "theme", value: theme });
@@ -44,7 +46,7 @@ test(
         .toBeVisible();
       await page.screenshot({ path: info.outputPath(`${theme}-palette.png`) });
       await page.keyboard.press("Escape");
-      await expect(prompt(page)).toHaveValue("Keep this draft");
+      await expectPrompt(prompt(page), "Keep this draft");
     }
   },
 );
@@ -56,7 +58,8 @@ test("composer.skills-picker-retains-native-identities-and-name-conflicts", {
     title: "Skill picker",
   });
   await openSession(state, page, session.id);
-  await expect(page.locator(".otk-composer-model-name")).toHaveText("scripted");
+  await expect(page.locator(".otk-composer-model-name:not([inert] *)"))
+    .toHaveText("scripted");
   for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     await state.product("prefs.set", { key: "theme", value: theme });
     await expect(page.locator("html")).toHaveAttribute("data-otk-theme", theme);
@@ -141,7 +144,7 @@ test("composer.skills-picker-retains-native-identities-and-name-conflicts", {
   await expect(page.locator("[data-role=assistant] .otk-text")).toContainText(
     v2 ? "Independent skill activated." : "Skill activated.",
   );
-  await expect(prompt(page)).toHaveValue("");
+  await expectPrompt(prompt(page), "");
 });
 
 test("composer.skills-refresh-retains-native-button-keyboard-activation", {
@@ -152,7 +155,8 @@ test("composer.skills-refresh-retains-native-button-keyboard-activation", {
     title: "Skill refresh keyboard ownership",
   });
   await openSession(state, page, session.id);
-  await expect(page.locator(".otk-composer-model-name")).toHaveText("scripted");
+  await expect(page.locator(".otk-composer-model-name:not([inert] *)"))
+    .toHaveText("scripted");
   await prompt(page).fill("/skills");
   await prompt(page).press("Enter");
   const search = page.getByRole("combobox", { name: "Search skills" });
@@ -192,9 +196,10 @@ test(
       messages: [{ parts: [{ type: "text", text: "Context to summarize" }] }],
     });
     await openSession(state, page, session.id);
-    await expect(page.locator(".otk-composer-model-name")).toHaveText(
-      "scripted",
-    );
+    await expect(page.locator(".otk-composer-model-name:not([inert] *)"))
+      .toHaveText(
+        "scripted",
+      );
     await state.queue(["## Objective\n\nA registry command summary."]);
     await prompt(page).fill("/compact");
     await prompt(page).press("Enter");
@@ -217,10 +222,27 @@ test(
       model: "scripted",
     });
     const before = frames.sent.length;
-    await prompt(page).fill("/terminal");
+    // /probe's fixture description matches "export" despite its unrelated name.
+    const completions = page.getByRole("listbox", {
+      name: "Prompt completions",
+    });
+    await prompt(page).fill("/expor");
+    const probe = completions.getByRole("option", {
+      name: /^\/probe\b.*Export fixture data/,
+    });
+    await expect(probe).toBeVisible();
+    await probe.click();
+    await expectPrompt(prompt(page), "/probe ");
+    await prompt(page).fill("/export");
     await prompt(page).press("Enter");
-    await expect(page.locator(".otk-composer-dock [role=alert]")).toBeVisible();
-    await expect(prompt(page)).toHaveValue("/terminal");
+    const failure = page.locator('.otk-toast[data-kind="error"]');
+    await expect(failure).toHaveCount(1);
+    await expect(failure).toBeVisible();
+    await expect(page.locator(".otk-composer-dock [role=alert]")).toHaveCount(
+      0,
+    );
+    await expect(completions).toHaveCount(0);
+    await expectPrompt(prompt(page), "/export");
     expect(
       frames.sent.slice(before).filter(({ frame }) =>
         ["session.prompt", "session.command", "session.shell"].includes(

@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createEffect, type Element, Show } from "solid-js";
 import { createPromptCompletion } from "@otk/client";
-import type { PromptContext, PromptFeature } from "../../registries/prompt.ts";
+import type {
+  ComposerBindings,
+  PromptFeature,
+} from "../../registries/prompt.ts";
 import Autocomplete from "./Autocomplete.tsx";
 import { ownedCommand } from "../../keyboard/context.tsx";
 import { solidState } from "../../state/binding.ts";
 
 /** Coordinate injected sources without knowing any concrete trigger or feature. */
 export function createCompletion(
-  ctx: PromptContext,
+  ctx: ComposerBindings,
   features: PromptFeature[],
 ): PromptFeature {
   const owner = createPromptCompletion({
@@ -42,6 +45,7 @@ export function createCompletion(
     id: "prompt.complete.move",
     title: "Move completion",
     category: "Prompt",
+    enabled: () => !ctx.props.suspended,
     arguments: { type: "number" },
     run: (_context, delta: number) => owner.move(delta),
   });
@@ -49,6 +53,7 @@ export function createCompletion(
     id: "prompt.complete.choose",
     title: "Choose completion",
     category: "Prompt",
+    enabled: () => !ctx.props.suspended,
     arguments: {
       type: "object",
       properties: {
@@ -70,6 +75,7 @@ export function createCompletion(
     key(event) {
       if (
         !owner.state.visible ||
+        (event.key !== "Escape" && !owner.state.options.length) ||
         !["ArrowUp", "ArrowDown", "Enter", "Tab", "Escape"].includes(event.key)
       ) return false;
       event.preventDefault();
@@ -90,6 +96,7 @@ export function createCompletion(
           <Autocomplete
             options={owner.state.options}
             selected={owner.state.choice}
+            feedback={owner.state.feedback}
             onSelect={(index) => void choose({ index }).catch(ctx.fail)}
           />
         </Show>

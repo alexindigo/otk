@@ -10,6 +10,29 @@ test.beforeEach(async ({ isolatedState: state, page }) => {
 });
 const events = (page: Page) => page.evaluate<string[]>("dialogTest.events");
 const input = (page: Page) => page.locator("dialog[open] input[name=taskName]");
+test("menus.dialog-frame-outlives-its-invocations", {
+  tag: ["@menus", "@isolated"],
+}, async ({ page }) => {
+  await page.evaluate("dialogTest.task('First task')");
+  await expect(input(page)).toHaveValue("First task");
+  const frame = (await page.locator("dialog[open]").elementHandle())!;
+  await page.keyboard.press("Escape");
+  await expect(page.locator("dialog[open]")).toHaveCount(0);
+  expect(await frame.evaluate((el) => el.isConnected)).toBe(true);
+  await page.evaluate("dialogTest.probe('Second dialog')");
+  await expect(page.getByRole("dialog", { name: "Second dialog" }))
+    .toBeVisible();
+  expect(
+    await frame.evaluate((el) => el === document.querySelector("dialog[open]")),
+  ).toBe(true);
+  await page.evaluate("dialogTest.task('Third dialog')");
+  await expect(input(page)).toHaveValue("Third dialog");
+  expect(
+    await frame.evaluate((el) => el === document.querySelector("dialog[open]")),
+  ).toBe(true);
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#origin")).toBeFocused();
+});
 for (const close of ["escape", "command", "handle"]) {
   test(`menus.dialog-returns-focus-to-replaced-origin-${close}`, {
     tag: ["@menus", "@isolated"],

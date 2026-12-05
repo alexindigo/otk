@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertThrows } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertObjectMatch,
+  assertThrows,
+} from "@std/assert";
 import { isRealPrompt, sourceAt } from "@otk/protocol";
 import { deriveMessage, derivePart, mapMessage, mapPart } from "../map.ts";
 import { reachable } from "./source-support.ts";
@@ -61,6 +66,23 @@ Deno.test("V1 content establishes prompt identity; synthetic-only and empty head
     assert(isRealPrompt(mapMessage(info, [{ ...text(true), type }])));
   }
 });
+Deno.test("V1 helper results supply neutral interval nouns and retain their child action", () => {
+  const part = mapPart({
+    ...text(true),
+    text:
+      '<task id="child" state="completed">\n<task_result>\nDone\n</task_result>\n</task>',
+  });
+  assert(part.kind === "external");
+  assertEquals(part.activity?.summary, {
+    kind: "subagent",
+    noun: "helper finished",
+    plural: "helpers finished",
+  });
+  assertEquals(part.activity?.child, {
+    sessionID: "opcv1-child",
+    label: "Open task",
+  });
+});
 Deno.test("V1 maps every native bookkeeping, delegation, retry and unknown identity visibly with source", () => {
   for (
     const type of [
@@ -115,6 +137,12 @@ Deno.test("V1 summary and interruption remain source-linked context boundaries",
     agent: "compaction",
     parentID: "marker",
     summary: true,
+    tokens: {
+      input: 400000,
+      output: 2800,
+      reasoning: 100,
+      cache: { read: 39000, write: 700 },
+    },
     time: { created: 2, completed: 3 },
   };
   const summary = mapMessage(assistant, [text(false)]);
@@ -122,7 +150,8 @@ Deno.test("V1 summary and interruption remain source-linked context boundaries",
   const boundary = summary.parts.find((part) => part.kind === "external");
   assert(boundary?.kind === "external");
   assertEquals(boundary.activity?.layout, "boundary");
-  assertEquals(boundary.activity?.title, "Session compacted");
+  assertEquals(boundary.activity?.title, "Context compacted");
+  assertEquals(boundary.activity?.detail, "439.7K to 2.9K tokens");
   assert(boundary.activity?.body?.length);
   assert(boundary.activity?.parameters?.some((p) => p.value === "marker"));
   // A finished summary is terminal; a running one is active work.
@@ -134,8 +163,17 @@ Deno.test("V1 summary and interruption remain source-linked context boundaries",
     text(false),
   ]).parts.find((part) => part.kind === "external");
   assert(running?.kind === "external");
+  assertEquals(running.activity?.title, "Compacting context");
+  assertEquals(running.activity?.detail, undefined);
   assertEquals(running.activity?.state?.key, "running");
   assertEquals(running.activity?.state?.facts.active, true);
+  const failed = mapMessage({
+    ...assistant,
+    error: { name: "ProviderError", data: { message: "Usage limit reached" } },
+  }, [text(false)]).parts.find((part) => part.kind === "external");
+  assert(failed?.kind === "external");
+  assertEquals(failed.activity?.title, "Compaction failed");
+  assertEquals(failed.activity?.detail, "Usage limit reached");
   const aborted = mapMessage({
     ...assistant,
     summary: false,
@@ -149,6 +187,29 @@ Deno.test("V1 summary and interruption remain source-linked context boundaries",
       part.kind === "external" && part.activity?.title === "Interrupted"
     ),
   );
+});
+
+Deno.test("V1 compaction marker and summary declare the same boundary key", () => {
+  const marker = mapPart({ ...text(false), type: "compaction" });
+  assert(marker.kind === "external");
+  assertEquals(marker.activity?.title, "Compacting context");
+  const summaryInfo: Info = {
+    ...info,
+    id: "summary",
+    role: "assistant",
+    parentID: info.id,
+    agent: "compaction",
+    summary: true,
+  };
+  const summary = mapMessage(summaryInfo).parts[0];
+  const unlinked = mapMessage({ ...summaryInfo, parentID: undefined }).parts[0];
+  assert(marker.kind === "external" && summary.kind === "external");
+  assert(unlinked.kind === "external");
+  assertObjectMatch({ ...marker.activity }, { boundary: { key: info.id } });
+  assertObjectMatch({ ...summary.activity }, { boundary: { key: info.id } });
+  assertObjectMatch({ ...unlinked.activity }, {
+    boundary: { key: summaryInfo.id },
+  });
 });
 
 Deno.test("V1 request outcomes summarize native or inventory request facts, never internal identities", () => {

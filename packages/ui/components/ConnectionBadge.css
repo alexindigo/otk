@@ -1,12 +1,44 @@
 /* SPDX-License-Identifier: LGPL-3.0-only */
 .otk-connection {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto var(--control-size) minmax(0, auto);
   align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+  min-inline-size: 0;
   font-size: var(--text-meta);
-  color: var(--secondary);
+  color: var(--otk-fg-3);
 }
-.otk-connection small {
-  flex-basis: 100%;
+.otk-connection-heading {
+  grid-area: 1 / 2 / 2 / 4;
+  align-self: start;
+  display: grid;
+  grid-template-columns: subgrid;
+  align-items: center;
+  min-block-size: var(--control-size);
+  min-inline-size: 0;
+  padding: 0;
+  color: inherit;
+  text-align: start;
+}
+.otk-connection-reload {
+  grid-area: 1 / 1;
+}
+.otk-connection-reload.is-ready {
+  color: var(--otk-accent-text);
+}
+.otk-connection.is-lamp-only > .otk-connection-heading {
+  grid-area: 1 / 1;
+  grid-template-columns: 1fr;
+}
+.otk-connection.is-lamp-only {
+  grid-template-columns: var(--control-size);
+  column-gap: 0;
+}
+.otk-connection.is-lamp-only > .otk-connection-reload {
+  color: var(--connection-color, var(--connection-light-disconnected));
+}
+.otk-server-label {
+  padding-inline-start: var(--space-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

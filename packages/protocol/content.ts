@@ -3,6 +3,7 @@ import type { SessionErrorState } from "./errors.ts";
 import type { PublicFailure } from "./requests.ts";
 import type { HistoryEntry } from "./history.ts";
 import type { StreamStamp } from "./transcript.ts";
+import type { TaskImageRef } from "./task-images.ts";
 /** A concrete hex colour or a semantic role, resolved by the consumer's theme. */
 export type AgentColor = `#${string}` | "accent" | "secondary";
 export interface ModelRef {
@@ -36,7 +37,7 @@ export type Inline =
   | { i: "strong" | "em" | "del"; inline: Inline[] }
   | { i: "code"; text: string }
   | { i: "link"; href: string; inline: Inline[] }
-  | { i: "image"; src: string; alt: string }
+  | { i: "image"; src: string; alt: string; picture?: TaskImageRef }
   | { i: "break" };
 export type Block =
   | { b: "paragraph"; inline: Inline[] }
@@ -56,6 +57,12 @@ export type Block =
     rows: Inline[][][];
   }
   | { b: "rule" };
+
+/** Prompt text is literal in every transcript; never reparse it as Markdown. */
+export function promptTextBlocks(text: string): Block[] {
+  return text ? [{ b: "paragraph", inline: [{ i: "text", text }] }] : [];
+}
+
 export interface Hunk {
   oldStart: number;
   oldLines: number;
@@ -261,6 +268,8 @@ export interface PartKinds {
     mime: string;
     /** Original display source, when supplied by the backend. */
     url?: string;
+    /** The attachment the originating session's image reader can resolve. */
+    picture?: TaskImageRef;
     path?: string;
     range?: { start: number; end: number };
   };
@@ -302,6 +311,7 @@ export interface ActivityParameter {
   label: string;
   value: string;
   child?: ChildRef;
+  entity?: { label: string; sessionID?: string };
 }
 export type DisclosureCategory =
   | "work"
@@ -313,6 +323,8 @@ export type DisclosureCategory =
   | "outgoing"
   | "compaction"
   | "record"
+  | "stepMarkers"
+  | "snapshots"
   | "source";
 /** A loaded item's native source: an opaque plugin-owned reference that a
  * Source fold reads on demand, plus exact text only for declared content (Copy).
@@ -320,6 +332,8 @@ export type DisclosureCategory =
 export interface NativeSource {
   kind: string;
   ref?: string;
+  /** Producer-owned exact-source witness, independent of neutral presentation. */
+  revision?: string;
   preview?: string;
   bytes?: number;
   truncated?: boolean;
@@ -334,12 +348,27 @@ export interface NativeSourceView {
 }
 export interface Activity {
   kindLabel: string;
+  /** Low-signal bookkeeping folds into its enclosing frame's category count.
+   * Canonical records and their source references are always retained. */
+  fold?: boolean;
+  /** Producer-owned neutral count wording; kind is opaque to consumers. */
+  summary?: { kind: string; noun: string; plural: string };
+  /** Producer-owned normal completion; the reply footer owns its presentation.
+   * Original facts remain inspectable in the background interval. */
+  completion?: { placement: "footer" };
+  /** Neutral live-work identity supplied by the harness, never inferred from wording. */
+  work?: { kind: "shell" };
   layout: "row" | "boundary";
+  /** Records sharing a key form one session boundary (e.g. a marker and its
+   * summary). If unset, use the part ID; never infer the key from wording. */
+  boundary?: { key: string };
   direction?: "outgoing";
   category: DisclosureCategory;
   state?: ActivityState;
   tone: "normal" | "error";
   title: string;
+  /** Independent agent control; title contains only the remaining heading. */
+  entity?: { label: string; sessionID?: string };
   detail?: string;
   parameters?: ActivityParameter[];
   body?: Block[];
@@ -353,6 +382,12 @@ export interface ExternalPart {
   name: string;
   data?: string;
   activity?: Activity;
+  /** Run retry evidence is inspected in Work log, not a transcript record. */
+  runAttempt?: true | {
+    /** The failed attempt that caused the retry, not the next attempt. */
+    number: number;
+    cause: string;
+  };
   /** Producer-selected failure facts, rendered by the shared failure owner. */
   failure?: PublicFailure;
   source?: NativeSource;
@@ -366,6 +401,8 @@ export interface UserMessage {
   sessionID: string;
   role: "user";
   source?: NativeSource;
+  /** An inbox item is durable input, not yet a committed transcript prompt. */
+  inbox?: { delivery: import("./rpc.ts").PromptDelivery };
   /** Provider chronology; IDs and copied timestamps need not be ordered. */
   sourceOrder?: number;
   /** Context is visible, but never a user prompt or composer-selection anchor. */
@@ -383,14 +420,28 @@ export interface UserMessage {
   variant?: string;
   parts: Part[];
 }
+/** A verdict from the harness, attached to a causal turn, not a tool verdict. */
+export type RunStatus =
+  & {
+    turnID: string;
+    at: number;
+  }
+  & (
+    | { state: "running" | "done" }
+    | { state: "retrying"; attempt: number; cause: string }
+    | { state: "failed"; cause: string; failure?: PublicFailure }
+  );
+
 export interface AssistantMessage {
   /** Native settlement is a fact even when its exact clock was lost. */
   terminal?: boolean;
+  outcomeTime?: import("./outcome-time.ts").OutcomeTime;
   id: string;
   sessionID: string;
   role: "assistant";
   source?: NativeSource;
   sourceOrder?: number;
+  runStatus?: RunStatus;
   time: { created: number; completed?: number; lastOutput?: number };
   agent: string;
   agentColor?: AgentColor;
@@ -405,15 +456,16 @@ export interface AssistantMessage {
 /** A native action boundary, independent of prompt/recall/queue identity. */
 export interface RevertBoundary {
   messageID: string;
-  affected: { messages: number; prompts: number };
 }
 export interface ContextMessage {
   id: string;
   sessionID: string;
   role: "context";
+  outcomeTime?: import("./outcome-time.ts").OutcomeTime;
   /** Native turn association, without making a context record a prompt anchor. */
   replyTo?: string;
   sourceOrder?: number;
+  runStatus?: RunStatus;
   source?: NativeSource;
   time: { created: number };
   parts: Part[];
@@ -436,6 +488,9 @@ export function compareMessages(a: Message, b: Message): number {
 export interface ContentSession {
   hierarchy?: import("./session-hierarchy.ts").SessionHierarchyNode;
   id: string;
+  owner?: string;
+  ownerKind?: import("./programs.ts").ExecutionOwnerKind;
+  ownerSource?: string;
   directory: string;
   title: string;
   parentID?: string;
@@ -444,10 +499,16 @@ export interface ContentSession {
   archived: boolean;
   selection?: PromptSelection;
   revert?: RevertInfo;
+  revertCommitted?: RevertCommit;
   error?: string;
   errorState?: SessionErrorState;
   /** Optional read failures that do not invalidate the session or transcript. */
   notices?: import("./requests.ts").PublicFailure[];
+}
+/** Native confirmation, not a deduction from a missing stage or message. */
+export interface RevertCommit {
+  boundaryID: string;
+  at: number;
 }
 export interface RevertedPrompt {
   messageID: string;
@@ -455,11 +516,10 @@ export interface RevertedPrompt {
   preview: string;
 }
 export interface RevertInfo {
-  messageID: string;
-  messageCount: number;
+  boundaryID: string;
+  /** Fixed in native order when the boundary is staged. Never a live tail scan. */
+  messageIDs: string[];
   files: { path?: string; additions: number; deletions: number }[];
-  /** Oldest first, at most 50, whitespace collapsed and at most 200 characters. */
-  prompts?: RevertedPrompt[];
   /** Boundary prompt content; attachments retain metadata-only history refs. */
   prompt?: HistoryEntry;
 }
@@ -508,12 +568,12 @@ export type ContentOp =
   | { op: "form.remove"; requestID: string }
   | {
     op: "session.revert";
-    messageID?: string;
-    messageCount: number;
+    boundaryID?: string;
+    messageIDs: string[];
     files: RevertInfo["files"];
-    prompts?: RevertedPrompt[];
     prompt?: HistoryEntry;
   }
+  | ({ op: "session.revert.committed" } & RevertCommit)
   | {
     op: "message.upsert";
     message:
@@ -571,5 +631,6 @@ export interface QuestionRequest {
 }
 export function isAttentionOp(op: ContentOp): boolean {
   return isPermissionOp(op) || op.op === "question.upsert" ||
-    op.op === "question.remove";
+    op.op === "question.remove" || op.op === "form.upsert" ||
+    op.op === "form.remove";
 }

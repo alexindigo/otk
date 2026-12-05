@@ -1,17 +1,27 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   type ClientSession,
+  type ClientTabs,
+  createLiveWork,
+  entityFacts,
+  lamp,
+  liveWork as entityLiveWork,
   loadHistory,
+  permissionVisible,
   type Selection,
   type ServerResources,
   type SessionActions,
+  sessionShells,
+  terminalBoxFor,
 } from "@otk/client";
 import {
   belongsToSession,
-  type PermissionRequest,
+  derivedValue,
+  entityKey,
   type Preferences,
 } from "@otk/protocol";
 import type { SessionPorts } from "../registries/session.tsx";
+import { solidState } from "../state/binding.ts";
 
 /** Plain binding: capture identity once, delegate every live read and intent. */
 export function sessionPorts(o: {
@@ -21,39 +31,163 @@ export function sessionPorts(o: {
   session: ClientSession;
   guard: { mark(owner: string, dirty: boolean, input?: string): void };
   prefs(): Preferences;
-  permissionVisible?(sidecar: string, request: PermissionRequest): boolean;
+  liveClock?: SessionPorts["liveClock"];
+  tabs?(): ClientTabs | undefined;
+  mountDraftImageComposer?: SessionPorts["mountDraftImageComposer"];
 }): SessionPorts {
   const target = { ...o.target }, { resources, actions, session } = o;
   const connection = resources.sidecars.connection(target.sidecarId);
+  const entities = () => resources.inbox(target.sidecarId).entities;
+  const sessionKey = entityKey("session", target.sessionID);
+  const shells = () => sessionShells(entities(), sessionKey);
+  const rpc = actions.rpc(target);
+  const liveWork = createLiveWork({
+    items: () => [
+      ...(entityLiveWork(entities(), sessionKey) ?? []).flatMap((item) =>
+        item.kind === "helper"
+          ? [{
+            ...item,
+            kind: item.kind,
+            sessionID: item.id,
+            label: derivedValue(
+              resources.entry(target.sidecarId, item.id)?.digest.last,
+            )?.agent ?? item.label,
+          }]
+          : []
+      ),
+      ...(shells()?.items ?? []).map((item) => ({
+        ...item,
+        kind: "shell" as const,
+        sessionID: target.sessionID,
+      })),
+    ],
+    stopHelper: () =>
+      resources.advertised(target.sidecarId, "prompt", target.sessionID)
+        ? (id) => actions.abort({ ...target, sessionID: id })
+        : undefined,
+    stopShell: () =>
+      resources.advertised(
+          target.sidecarId,
+          "shell.terminate",
+          target.sessionID,
+        )
+        ? async (shellID) => {
+          await rpc("shell.terminate", {
+            sessionID: target.sessionID,
+            shellID,
+          });
+        }
+        : undefined,
+  });
   return {
+    liveClock: o.liveClock,
     supports: (c) =>
       c === "history"
         ? resources.anyAdvertised(c)
-        : resources.declares(target.sidecarId, c),
-    rpc: actions.rpc(target),
+        : resources.declares(target.sidecarId, c, target.sessionID),
+    rpc,
     connectionKey: () => resources.connectionKey(target.sidecarId),
-    connected: () => resources.linked(target.sidecarId),
+    connected: () => resources.linked(target.sidecarId, target.sessionID),
     onToolCompleted: (listener) => session.onToolCompleted(target, listener),
     modelCatalog: session.models,
     directoryCatalog: session.directoryCatalog,
     frecencyCatalog: session.frecencyCatalog,
     approvals: resources.approvals(target.sidecarId),
+    approvalTarget: () => {
+      const family = actions.family(target);
+      const sessionID = family.rootID ?? family.sessionID;
+      return {
+        sidecarId: target.sidecarId,
+        sessionID,
+        title: resources.entry(target.sidecarId, sessionID)?.title,
+      };
+    },
     feedback: connection.rpc.feedback(target.sessionID),
     sessionID: () => target.sessionID,
+    mountDraftImageComposer: o.mountDraftImageComposer,
+    composerTarget: () => {
+      const title =
+        resources.entry(target.sidecarId, target.sessionID)?.title ??
+          (session.state.info?.id === target.sessionID
+            ? session.state.info.title
+            : target.sessionID);
+      const task = o.tabs?.()?.taskFor(target.sessionID);
+      return {
+        task: task && task.name !== title ? task.name : undefined,
+        session: title,
+      };
+    },
     failureTarget: () => ({
       ...target,
       label: resources.entry(target.sidecarId, target.sessionID)?.title,
     }),
     directory: () => actions.directory(target),
     entry: (id) => resources.entry(target.sidecarId, id),
+    entities,
+    entityFacts: (identity) =>
+      entityFacts(identity, {
+        entities: entities(),
+        session: (id) => ({
+          title: resources.entry(target.sidecarId, id)?.title,
+        }),
+      }),
+    status: (id) => lamp(entities(), entityKey("session", id)),
     location: (id) => actions.location(target, id),
-    permissions: () => session.state.content.permissions,
-    permissionVisible: o.permissionVisible
-      ? (request) => o.permissionVisible!(target.sidecarId, request)
-      : undefined,
-    questions: () => session.state.content.questions,
+    liveWork,
+    delivery: actions.delivery(target),
+    shells,
+    terminalBox: () => terminalBoxFor(connection, target.sessionID, solidState),
+    trail: () => o.tabs?.()?.trail(),
+    stopHelper: (id) => actions.abort({ ...target, sessionID: id }),
+    clearFinished: (task) =>
+      resources.inbox(target.sidecarId).clearAttention({
+        scope: "helpers",
+        task,
+      }),
+    requests: connection.attention,
+    questionResponse: (id) =>
+      connection.rpc.questionResponse(id, connection.attention),
+    observeQuestionResponse(listener) {
+      const operation = connection.requests.subscribe(listener);
+      const native = connection.attention.subscribe(listener);
+      return () => {
+        operation();
+        native();
+      };
+    },
+    permissions: () => {
+      void session.state.content;
+      return connection.attention.permissions(
+        target.sessionID,
+        (id) => resources.entry(target.sidecarId, id),
+        true,
+      );
+    },
+    permissionRecovery: () => {
+      void session.state.content;
+      return connection.attention.permissionRecovery(target.sessionID);
+    },
+    permissionVisible: (request) =>
+      permissionVisible(
+        entities(),
+        request.sessionID,
+        request.id,
+        !resources.linked(target.sidecarId, request.sessionID) &&
+          connection.attention.draft("permission", request.id)
+          ? "cached-draft"
+          : "fresh",
+      ),
+    questions: () => {
+      void session.state.content;
+      return connection.attention.questions(
+        target.sessionID,
+        (id) => resources.entry(target.sidecarId, id),
+        true,
+      );
+    },
     forms: () =>
       resources.forms(target.sidecarId).filter((f) =>
+        !connection.attention.get("form", f.id)?.dismissed &&
         f.owner.kind === "session" &&
         f.presentation !== "question" &&
         !session.state.content.questions.some((question) =>

@@ -8,7 +8,11 @@ import type {
 import type { Draft, DraftChange } from "./drafts.ts";
 import type { ToolCompletionSource } from "./session.ts";
 import { createState, type StateFactory } from "./state.ts";
-import { createCatalogResource } from "./catalog-resource.ts";
+import {
+  catalogChoices,
+  catalogPending,
+  createCatalogResource,
+} from "./catalog-resource.ts";
 import type { DirectoryCatalogLease } from "./directory-catalogs.ts";
 import {
   type CatalogState,
@@ -43,8 +47,23 @@ export interface ComposerConnection {
   models: boolean;
 }
 export type ComposerCatalog<T> = CatalogState<T>;
+export type ComposerPickerKind = "mode" | "model" | "effort";
+export type ComposerPickerRequest = {
+  kind: ComposerPickerKind;
+  reason: "pointer" | "keyboard";
+};
+type NonEmpty<T> = readonly [T, ...T[]];
+export type ComposerPicker<T> =
+  | { tag: "choices"; rows: NonEmpty<T> }
+  | { tag: "status"; rows?: never };
+function picker<T>(rows: readonly T[]): ComposerPicker<T> {
+  return rows.length
+    ? { tag: "choices", rows: rows as NonEmpty<T> }
+    : { tag: "status" };
+}
 export interface ComposerSelectionState {
   connected: boolean;
+  picker?: ComposerPickerRequest;
   readonly pending: boolean;
   agents: ComposerCatalog<AgentOption[]>;
   models: ComposerCatalog<ModelCatalog>;
@@ -77,14 +96,23 @@ export interface ComposerSelection {
   connect(connection?: ComposerConnection): void;
   dispose(): void;
   ready(): Promise<void>;
+  openPicker(
+    kind: ComposerPickerKind,
+    reason: ComposerPickerRequest["reason"],
+  ): void;
+  closePicker(kind: ComposerPickerKind): void;
+  openAgents(): void;
+  openModels(): void;
   refreshAgents(): Promise<void>;
   refreshModels(): Promise<void>;
   selection(draft?: Draft): PromptSelection;
-  groups(): ModelPickerGroup[];
+  agentPicker(): ComposerPicker<AgentOption>;
+  modelPicker(): ComposerPicker<ModelPickerGroup>;
   selectedModelKey(): string | undefined;
   catalogKnown(): boolean;
   chooseAgent(name: string): void;
   chooseModel(model: ModelRef): void;
+  pickModel(model: ModelRef): void;
   chooseVariant(variant: string | undefined): void;
   cycleAgent(delta: number): Promise<void>;
   cycleVariant(): void;
@@ -100,7 +128,12 @@ export interface ComposerSelection {
 export function createComposerSelection(
   options: ComposerSelectionOptions,
 ): ComposerSelection {
-  const models = options.modelCatalog ?? createModelCatalog({
+  // For a scoped composer both kinds borrow the same lease. The session model
+  // binding may temporarily retire during bootstrap even while the lease has
+  // published its replacement generation.
+  const borrowedModels = options.directoryCatalog?.view("models") ??
+    options.modelCatalog;
+  const models = borrowedModels ?? createModelCatalog({
     connection: () => {
       const c = options.connection();
       return { key: c.key, connected: c.connected, available: c.models };
@@ -117,19 +150,26 @@ export function createComposerSelection(
     },
     load: options.load.agents,
   });
-  const current = { connected: false };
+  const current: Pick<ComposerSelectionState, "connected" | "picker"> = {
+    connected: false,
+  };
   // Like createDrafts, owner data is invocation-current even when a framework
   // publishes its notification later. The factory stores only invalidation.
   const store = (options.factory ?? createState)({ revision: 0 });
   const state: ComposerSelectionState = {
     get pending() {
-      return state.agents.loading || state.models.loading ||
-        (state.connected && !!options.directoryCatalog &&
-          !options.directoryCatalog.state.catalog);
+      const directory = options.directoryCatalog?.state;
+      return catalogPending(state.agents) || catalogPending(state.models) ||
+        (state.connected && !!directory && !directory.catalog &&
+          !directory.watchFailure);
     },
     get connected() {
       void store.state.revision;
       return current.connected;
+    },
+    get picker() {
+      void store.state.revision;
+      return current.picker;
     },
     get agents() {
       void store.state.revision;
@@ -179,32 +219,39 @@ export function createComposerSelection(
       available: next.agents,
     });
     models.connect(
-      options.modelCatalog
+      borrowedModels
         ? undefined
         : { key: next.key, connected: next.connected, available: next.models },
     );
   };
   const context = (): PromptSelectionContext => ({
     context: options.context(),
-    agents: state.agents.available ? state.agents.value ?? [] : [],
-    catalog: state.models.available ? state.models.value : undefined,
+    agents: state.agents.value ?? [],
+    catalog: state.models.value,
   });
   const selection = (draft = options.draft()) =>
     effectiveSelection(draft, context());
-  const currentDraft = () => options.change((draft) => draft);
+  const agentPicker = () => picker(catalogChoices(state.agents) ?? []);
+  const modelPicker = () =>
+    picker(modelGroups(
+      catalogChoices(state.models),
+      options.prefs.get()["models.favourite"],
+      options.prefs.get()["models.recent"],
+      selection().model.value,
+    ));
   const ready = async () => {
     while (alive) {
       connect();
       if (!state.connected) return;
       const at = generation;
       await Promise.race([
-        Promise.all([agents.ready(), models.ready()]),
+        Promise.all([agents.settle(), models.settle()]),
         invalidated,
       ]);
       connect();
       if (
-        at === generation && !state.agents.loading &&
-        !state.models.loading
+        at === generation && !catalogPending(state.agents) &&
+        !catalogPending(state.models)
       ) return;
     }
   };
@@ -223,12 +270,33 @@ export function createComposerSelection(
       stopAgents();
       agents.dispose();
       stopModels();
-      if (!options.modelCatalog) models.dispose();
+      if (!borrowedModels) models.dispose();
       stopTools?.();
       generation++;
       changed();
     },
     ready,
+    openPicker(kind, reason) {
+      if (!alive) return;
+      update((value) => value.picker = { kind, reason });
+      if (kind === "mode") owner.openAgents();
+      if (kind === "model" || kind === "effort") owner.openModels();
+    },
+    closePicker(kind) {
+      if (alive && current.picker?.kind === kind) {
+        update((value) => value.picker = undefined);
+      }
+    },
+    openAgents() {
+      connect();
+      if (state.agents.tag === "first-loading") void agents.settle();
+    },
+    openModels() {
+      connect();
+      // A complete publication is usable throughout its refresh. Only the
+      // first publication needs consumer promotion; opening never joins I/O.
+      if (state.models.tag === "first-loading") void models.settle();
+    },
     refreshAgents() {
       connect();
       return agents.refresh();
@@ -238,24 +306,34 @@ export function createComposerSelection(
       return models.refresh();
     },
     selection,
-    catalogKnown: () => context().catalog !== undefined,
-    groups: () =>
-      modelGroups(
-        context().catalog,
-        options.prefs.get()["models.favourite"],
-        options.prefs.get()["models.recent"],
-        selection().model.value,
-      ),
+    agentPicker,
+    modelPicker,
+    catalogKnown: () => catalogChoices(state.models) !== undefined,
     selectedModelKey: () => {
       const model = selection().model.value;
       return model && modelKey(model);
     },
     chooseAgent(name) {
-      if (alive) options.change((draft) => chooseAgent(draft, name, context()));
+      if (
+        alive &&
+        agentPicker().rows?.some((agent) => agentIdentity(agent) === name)
+      ) {
+        options.change((draft) => chooseAgent(draft, name, context()));
+      }
     },
     chooseModel(model) {
       if (alive) {
         options.change((draft) => chooseModel(draft, model, context()));
+      }
+    },
+    pickModel(model) {
+      const key = modelKey(model);
+      if (
+        modelPicker().rows?.some((group) =>
+          group.items.some((item) => item.key === key)
+        )
+      ) {
+        owner.chooseModel(model);
       }
     },
     chooseVariant(variant) {
@@ -264,19 +342,14 @@ export function createComposerSelection(
       }
     },
     cycleAgent(delta) {
-      const task = cycles.then(async () => {
+      const task = cycles.then(() => {
         connect();
-        if (!alive || !state.connected || !state.agents.available) {
+        if (!alive || !state.connected || agentPicker().tag !== "choices") {
           return;
         }
-        const before = currentDraft(), at = generation;
-        await agents.ready();
-        connect();
-        if (!alive || at !== generation) return;
         options.change((draft) => {
-          if (draft.agent !== before.agent) return draft;
-          const input = context(), items = input.agents;
-          if (!items.length) return draft;
+          const input = context(), items = agentPicker().rows;
+          if (!items) return draft;
           const index = Math.max(
             0,
             items.findIndex((agent) =>
@@ -297,7 +370,7 @@ export function createComposerSelection(
       if (!alive) return;
       options.change((draft) => {
         const current = selection(draft);
-        if (!current.applies.variant || !current.model.variants.length) {
+        if (!current.variantSelectable || !owner.catalogKnown()) {
           return draft;
         }
         const variants = [undefined, ...current.model.variants];

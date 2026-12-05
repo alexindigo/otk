@@ -1,26 +1,42 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { type Harness, HarnessError } from "@otk/harness";
-import type { PromptInput } from "@otk/protocol";
+import { ascendingID, type PromptInput } from "@otk/protocol";
 import type { RpcRegistry } from "../ws/registry.ts";
 import { object, sessionID, text } from "../ws/params.ts";
 import { promptParts } from "./prompt-parts.ts";
-import { nativeEffect, nativeExecution } from "../requests/policies.ts";
+import { recoverPrompt } from "./prompt-recovery.ts";
+import {
+  capability,
+  sessionEffect,
+  unsupported,
+} from "./session-capability.ts";
+import { metadataReceipt, nativeExecution } from "../requests/policies.ts";
 import {
   completionReceipt,
   promptSelectionReceipt,
+  sentPromptReceipt,
 } from "./session-receipts.ts";
 
-export function register(rpc: RpcRegistry, harness: Harness): void {
-  const capability = harness.capabilities.prompt;
-  if (!capability) return;
-  const sent = completionReceipt("prompt-sent"),
+export function register(
+  rpc: RpcRegistry,
+  standalone?: Harness,
+  stopOutbox?: (sessionID: string) => void,
+): void {
+  if (standalone && !standalone.capabilities.prompt) return;
+  const sent = sentPromptReceipt,
     interrupted = completionReceipt("interrupt-sent");
   rpc.register("session.prompt", {
+    legacyCapability: "prompt",
     execution: {
       ...nativeExecution(
-        (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
+        (p: PromptInput) => ({
+          sessionID: p.sessionID,
+          resource: p.messageID ?? ascendingID("msg"),
+        }),
         sent,
       ),
+      recover: recoverPrompt,
+      reconcileUnknown: true,
       checkpoint: (receipt) =>
         receipt.kind === promptSelectionReceipt.kind
           ? promptSelectionReceipt.validate(receipt)
@@ -33,11 +49,26 @@ export function register(rpc: RpcRegistry, harness: Harness): void {
       }
       const input: PromptInput = {
         sessionID: sessionID(p)!,
+        messageID: text(p, "messageID", true),
         parts,
         mode: "normal",
         agent: text(p, "agent", true),
         variant: text(p, "variant", true),
       };
+      if (p.delivery !== undefined) {
+        if (
+          p.delivery !== "queue" && p.delivery !== "steer" &&
+          p.delivery !== "idle"
+        ) {
+          throw new HarnessError("params", "Invalid prompt delivery mode");
+        }
+        input.delivery = p.delivery;
+      }
+      if (
+        input.messageID && !/^msg_[a-zA-Z0-9]{20,40}$/.test(input.messageID)
+      ) {
+        throw new HarnessError("params", "Invalid prompt message identity");
+      }
       if (p.model !== undefined) {
         const model = object(p.model);
         input.model = {
@@ -47,22 +78,77 @@ export function register(rpc: RpcRegistry, harness: Harness): void {
       }
       return input;
     },
-    handler: (ctx, input) =>
-      nativeEffect(ctx, async (operation) => {
-        await capability.prompt(input, operation);
-        return null;
-      }, sent),
+    handler: async (ctx, input) => {
+      const target = ctx.prepareSessionTarget
+        ? await ctx.prepareSessionTarget(input.sessionID, ctx.execution)
+        : ctx.sessionTarget(input.sessionID);
+      const port = capability(target, "prompt");
+      const owner = target.sessionAdmission?.instanceID;
+      if (owner) ctx.execution?.pinInstance?.(owner);
+      const messageID = ctx.execution?.resourceID ?? input.messageID;
+      return sessionEffect(ctx, target, input.sessionID, async (operation) => {
+        return await port.prompt({ ...input, messageID }, operation) ?? null;
+      }, sent);
+    },
   });
   rpc.register("session.abort", {
+    legacyCapability: "prompt",
     execution: {
-      ...nativeExecution((id: string) => ({ sessionID: id }), interrupted),
+      ...nativeExecution(
+        (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
+        interrupted,
+      ),
       priority: "interrupt",
     },
-    params: (p) => sessionID(p)!,
-    handler: (ctx, id) =>
-      nativeEffect(ctx, async (operation) => {
-        await capability.abort(id, operation);
+    params: (p) => ({
+      sessionID: sessionID(p)!,
+      recoverOutbox: p.recoverOutbox === true,
+    }),
+    handler: (ctx, { sessionID: id, recoverOutbox }) => {
+      const target = ctx.sessionTarget(id);
+      const port = capability(target, "prompt");
+      return sessionEffect(ctx, target, id, async (operation) => {
+        if (recoverOutbox) stopOutbox?.(id);
+        await port.abort(id, operation);
         return null;
-      }, interrupted),
+      }, interrupted);
+    },
+  });
+  const withdrawal = metadataReceipt("prompt-withdrawal", (value) => {
+    const { state } = object(value);
+    if (
+      state !== "withdrawn" && state !== "started" && state !== "absent" &&
+      state !== "unconfirmed"
+    ) {
+      throw new TypeError("Invalid withdrawal receipt");
+    }
+    return { state };
+  });
+  rpc.register("session.withdraw", {
+    legacyCapability: "prompt",
+    execution: {
+      ...nativeExecution(
+        (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
+        withdrawal,
+      ),
+      priority: "interrupt",
+    },
+    params: (p) => ({
+      sessionID: sessionID(p)!,
+      messageID: text(p, "messageID")!,
+    }),
+    handler: (ctx, input) => {
+      const target = ctx.sessionTarget(input.sessionID);
+      const port = capability(target, "prompt");
+      const withdraw = port.withdraw?.bind(port) ??
+        unsupported("session.withdraw");
+      return sessionEffect(
+        ctx,
+        target,
+        input.sessionID,
+        (operation) => withdraw(input.sessionID, input.messageID, operation),
+        withdrawal,
+      );
+    },
   });
 }

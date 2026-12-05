@@ -1,0 +1,163 @@
+{
+  "schema": 2,
+  "issue": "D121 / 2.235",
+  "reason": "Render Discovered as a regular task tab in the same scrolling lane instead of a muted control at the side.",
+  "changes": [
+    {
+      "scene": "composer-agent",
+      "width": 1280,
+      "region": "task-strip",
+      "expect": "Discovered uses the regular last tab face in the scrolling task strip, with the same tab styling and its session count."
+    },
+    {
+      "scene": "composer-draft",
+      "width": 1280,
+      "region": "task-strip",
+      "expect": "Discovered uses the regular last tab face in the scrolling task strip, with the same tab styling and its session count."
+    },
+    {
+      "scene": "composer-model",
+      "width": 1280,
+      "region": "task-strip",
+      "expect": "Discovered uses the regular last tab face in the scrolling task strip, with the same tab styling and its session count."
+    },
+    {
+      "scene": "composer-variant",
+      "width": 1280,
+      "region": "task-strip",
+      "expect": "Discovered uses the regular last tab face in the scrolling task strip, with the same tab styling and its session count."
+    },
+    {
+      "scene": "discovered-working",
+      "width": 1280,
+      "region": "task-strip",
+      "expect": "The same tab face follows the task tabs, with its Working lamp and count."
+    },
+    {
+      "scene": "discovered-working",
+      "width": 600,
+      "region": "task-strip",
+      "expect": "Discovered joins the scrolling lane as the final tab, with its Working lamp and count."
+    },
+    {
+      "scene": "form-dock",
+      "width": 1280,
+      "region": "task-strip",
+      "expect": "Discovered uses the regular last tab face in the scrolling task strip, with the same tab styling and its session count."
+    },
+    {
+      "scene": "image-dialog",
+      "width": 1280,
+      "region": "image-dialog",
+      "expect": "At the top of the registered dialog region, the changed tab strip is visible above the actual frame through rgba(0, 0, 0, 0.6). The backdrop has no blur (0 px), and the dialog frame and its 24 px shadow blur are unchanged."
+    },
+    {
+      "scene": "image-dialog",
+      "width": 1280,
+      "region": "task-strip",
+      "expect": "The exposed task-strip pixels behind the image dialog show the new tab layout through the unchanged translucent backdrop."
+    },
+    {
+      "scene": "panel-activity",
+      "width": 1280,
+      "region": "task-strip",
+      "expect": "Discovered uses the regular last tab face in the scrolling task strip, with the same tab styling and its session count."
+    },
+    {
+      "scene": "panel-images-agent",
+      "width": 1280,
+      "region": "task-strip",
+      "expect": "Discovered uses the regular last tab face in the scrolling task strip, with the same tab styling and its session count."
+    },
+    {
+      "scene": "panel-images-yours",
+      "width": 1280,
+      "region": "task-strip",
+      "expect": "Discovered uses the regular last tab face in the scrolling task strip, with the same tab styling and its session count."
+    },
+    {
+      "scene": "panel-sessions",
+      "width": 1280,
+      "region": "task-strip",
+      "expect": "Discovered uses the regular last tab face in the scrolling task strip, with the same tab styling and its session count."
+    },
+    {
+      "scene": "panel-timeline",
+      "width": 1280,
+      "region": "task-strip",
+      "expect": "Discovered uses the regular last tab face in the scrolling task strip, with the same tab styling and its session count."
+    },
+    {
+      "scene": "panel-work-collapsed",
+      "width": 1280,
+      "region": "task-strip",
+      "expect": "Discovered uses the regular last tab face in the scrolling task strip, with the same tab styling and its session count."
+    },
+    {
+      "scene": "panel-work-expanded",
+      "width": 1280,
+      "region": "task-strip",
+      "expect": "Discovered uses the regular last tab face in the scrolling task strip, with the same tab styling and its session count."
+    },
+    {
+      "scene": "permission-dock",
+      "width": 1280,
+      "region": "task-strip",
+      "expect": "Discovered uses the regular last tab face in the scrolling task strip, with the same tab styling and its session count."
+    },
+    {
+      "scene": "permission-hidden",
+      "width": 1280,
+      "region": "task-strip",
+      "expect": "Discovered uses the regular last tab face in the scrolling task strip, with the same tab styling and its session count."
+    },
+    {
+      "scene": "permission-hidden",
+      "width": 600,
+      "region": "task-strip",
+      "expect": "Discovered uses the regular last tab face in the scrolling task strip, with the same tab styling and its session count."
+    },
+    {
+      "scene": "settings-execution",
+      "width": 1280,
+      "region": "settings-dialog",
+      "expect": "Only the changed task strip shows through the unchanged 60%-black backdrop above the project settings frame (0 px blur); the dialog does not move."
+    },
+    {
+      "scene": "settings-project-execution-held",
+      "width": 1280,
+      "region": "task-strip",
+      "expect": "Only the changed task strip shows through the unchanged 60%-black backdrop above the project settings frame (0 px blur); the dialog does not move."
+    },
+    {
+      "scene": "settings-project-execution-held",
+      "width": 600,
+      "region": "task-strip",
+      "expect": "Only the changed task strip shows through the unchanged 60%-black backdrop above the project settings frame (0 px blur); the dialog does not move."
+    },
+    {
+      "scene": "terminal-dock",
+      "width": 1280,
+      "region": "task-strip",
+      "expect": "Discovered uses the regular last tab face in the scrolling task strip, with the same tab styling and its session count."
+    },
+    {
+      "scene": "transcript-error",
+      "width": 1280,
+      "region": "task-strip",
+      "expect": "Discovered uses the regular last tab face in the scrolling task strip, with the same tab styling and its session count."
+    },
+    {
+      "scene": "transcript-reply",
+      "width": 1280,
+      "region": "task-strip",
+      "expect": "Discovered uses the regular last tab face in the scrolling task strip, with the same tab styling and its session count."
+    },
+    {
+      "scene": "transcript-running",
+      "width": 1280,
+      "region": "task-strip",
+      "expect": "Discovered uses the regular last tab face in the scrolling task strip, with the same tab styling and its session count."
+    }
+  ]
+}

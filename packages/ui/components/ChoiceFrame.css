@@ -1,0 +1,91 @@
+/* SPDX-License-Identifier: LGPL-3.0-only */
+.otk-choice-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  min-width: 0;
+}
+.otk-choice-row + .otk-choice-row {
+  border-block-start: 1px solid var(--otk-border);
+}
+.otk-choice-frame[data-otk-selection] {
+  border: 0;
+  border-radius: 0;
+  padding: var(--choice-row-block) var(--space-3);
+  text-align: left;
+  min-width: 0;
+  cursor: pointer;
+  white-space: normal;
+}
+.otk-choice-frame .otk-choice-content {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: start;
+  column-gap: calc(10 * var(--otk-unit));
+}
+.otk-choice-mark-slot {
+  display: grid;
+  place-items: center;
+  min-block-size: var(--line-ui);
+  color: var(--otk-fg-2);
+}
+.otk-choice-body {
+  display: block;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.otk-choice-label {
+  color: var(--otk-fg);
+  font-weight: 600;
+}
+.otk-choice-detail {
+  color: var(--otk-fg-2);
+}
+.otk-choice-editor {
+  display: block;
+  min-block-size: var(--control-size);
+  width: 100%;
+  box-sizing: border-box;
+  font: inherit;
+  color: var(--otk-fg);
+  background: var(--otk-bg);
+  border: 1px solid var(--otk-border);
+  border-radius: calc(6 * var(--otk-unit));
+  padding: calc(3 * var(--otk-unit)) var(--space-2);
+}
+.otk-choice-frame:has(.otk-choice-editor) .otk-choice-content {
+  align-items: center;
+}
+.otk-choice-frame:hover {
+  background: var(--otk-hover);
+}
+.otk-choice-frame:focus-visible {
+  outline-offset: calc(-2 * var(--otk-unit));
+}
+.otk-choice-accessory {
+  display: grid;
+  place-items: center;
+}
+.otk-choice-frame.is-selected[data-otk-selection] {
+  background: color-mix(in srgb, var(--otk-accent) 9%, transparent);
+  box-shadow: inset calc(2 * var(--otk-unit)) 0 var(--otk-accent);
+}
+.otk-choice-frame.is-selected .otk-choice-label {
+  color: var(--otk-accent-text);
+}
+.otk-choice-frame.is-selected .otk-choice-mark-slot {
+  color: var(--otk-accent);
+}
+.otk-choice-frame.is-selected .otk-choice-mark > rect {
+  fill: currentColor;
+}
+.otk-choice-frame.is-selected .otk-choice-mark > path {
+  stroke: var(--otk-accent-on);
+}
+.otk-choice-frame.is-selected .otk-choice-editor,
+.otk-choice-editor:focus {
+  border-color: var(--otk-focus);
+}
+.otk-choice-editor:focus-visible {
+  outline-offset: calc(-2 * var(--otk-unit));
+}

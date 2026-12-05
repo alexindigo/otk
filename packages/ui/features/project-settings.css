@@ -1,0 +1,68 @@
+/* SPDX-License-Identifier: LGPL-3.0-only */
+.otk-native-project-settings {
+  width: 100%;
+  max-width: var(--lane-width);
+  margin-inline: auto;
+}
+.otk-project-icon-field {
+  display: grid;
+  gap: var(--space-2);
+}
+.otk-project-colors legend {
+  margin-block-end: var(--space-2);
+}
+.otk-project-color {
+  --selection-padding: 0;
+  display: grid;
+  place-items: center;
+  width: var(--form-control-size);
+  height: var(--form-control-size);
+  padding: 0;
+}
+.otk-project-color-swatch {
+  width: calc(18 * var(--otk-unit));
+  height: calc(18 * var(--otk-unit));
+  border-radius: var(--radius-inline-code);
+  background: var(--project-swatch);
+}
+.otk-project-startup-hints p {
+  margin: 0;
+}
+.otk-project-conflict {
+  display: grid;
+  gap: var(--space-2);
+  border-inline-start: 2px solid var(--otk-warning);
+  padding-inline: var(--space-3);
+}
+.otk-project-conflict strong {
+  color: var(--otk-warning);
+}
+.otk-project-availability {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  block-size: calc(2 * var(--form-control-size));
+  margin-block: 0 var(--space-3);
+}
+.otk-project-availability p {
+  margin: 0;
+}
+.otk-project-execution {
+  display: grid;
+  gap: var(--space-3);
+  margin-block-start: var(--space-5);
+  padding-block-start: var(--space-4);
+  border-block-start: 1px solid var(--otk-border);
+}
+.otk-project-execution :is(h2, p) {
+  margin: 0;
+}
+.otk-project-execution header p {
+  color: var(--otk-fg-3);
+}
+.otk-execution-unsaved {
+  color: var(--otk-attention);
+}
+.otk-project-execution-feedback {
+  color: var(--otk-fg-3);
+  font-size: var(--text-meta);
+}

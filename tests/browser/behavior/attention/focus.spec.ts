@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
-import { openSession } from "../../fixtures/wire.ts";
-import { openWorkLogs } from "../../pages/transcript.ts";
+import { openSession, wire } from "../../fixtures/wire.ts";
+import {
+  openLatestWork,
+  revealAcquired,
+  sessionStatus,
+  showSessions,
+} from "../../pages/transcript.ts";
 import {
   panel,
   primary,
@@ -20,15 +26,18 @@ test(
   async ({ isolatedState: state, page }, info) => {
     await page.setViewportSize({ width: 1600, height: 900 });
     const session = await seed(state, "Focus ownership");
+    const frames = await wire(page);
     await openSession(state, page, session.id);
     await tool(state, "question", { questions });
     await state.queue(["Answers recorded."]);
     // Keyboard submission preserves the original question-arrival focus precondition.
-    await page.locator("textarea[name=prompt]").fill(
+    await promptBox(page).fill(
       "Ask the interaction questions",
     );
-    await page.locator("textarea[name=prompt]").press("Enter");
+    await promptBox(page).press("Enter");
     const active = page.locator(panel), action = page.locator(primary);
+    await expect(page.locator(".otk-question-dock .otk-takeover-collapse"))
+      .toBeFocused();
     await active.locator("textarea").fill("My own output");
     await page.keyboard.press("Enter");
     await expect(action).toBeFocused();
@@ -85,7 +94,9 @@ test(
       "true",
     );
     await collapse.click();
-    await expect(action).toBeFocused();
+    // Reopening a disclosure retains the trigger; selecting a step enters it.
+    await expect(collapse).toBeFocused();
+    await expect(action).toBeVisible();
     await tabs.first().click();
     await expect(active.locator("button").first()).toBeFocused();
     await page.keyboard.press("ArrowRight");
@@ -93,9 +104,13 @@ test(
     await expect(active.locator("button").first()).toBeFocused();
     await page.locator(".otk-question-submit").click();
     await expect(page.locator(".otk-question-dock")).toHaveCount(0);
-    await expect(page.locator("textarea[name=prompt]")).toBeFocused();
+    await expect(promptBox(page)).toBeFocused();
     await reply(page, session.id, "Answers recorded.");
-    await openWorkLogs(page);
+    expect(
+      frames.sent.find(({ frame }) => frame.method === "question.reply")
+        ?.frame.params?.answers,
+    ).toEqual([["My own output"], ["My own details"]]);
+    await openLatestWork(page);
     await page.locator("[data-tool=question] .otk-tool-toggle").click();
     await expect(page.locator(".otk-questions")).toContainText(
       "My own details",
@@ -104,27 +119,30 @@ test(
     for (
       const selector of [
         ".otk-user-bubble",
-        ".otk-message-agent",
-        ".otk-last-output-time",
+        ".otk-reply-start .otk-entity-pill", // WP2 reply identity.
+        ".otk-turn-usage > button", // Reply clock is now noninteractive text.
       ]
     ) {
+      // WP1: focus only an acquired row; opening answers can move the window.
+      await revealAcquired(page, selector);
       await page.locator(selector).first().focus();
       await expect(page.locator(selector).first()).toHaveCSS(
         "outline-style",
         "solid",
       );
+      await page.keyboard.press("Escape");
     }
     await tool(state, "question", { questions: [questions[0]] });
     await prompt(page, "Ask to skip");
     await expect(page.locator(".otk-question-dock")).toBeVisible();
-    await page.locator(".otk-question-actions button").nth(1).click();
+    await page.getByRole("button", { name: "Skip", exact: true }).click();
     await expect(page.locator(".otk-question-dock")).toHaveCount(0);
-    await expect(page.locator("textarea[name=prompt]")).toBeFocused();
-    await expect(page.locator(`[data-session="${session.id}"]`))
-      .toHaveAttribute("data-status", "idle");
+    await expect(promptBox(page)).toBeFocused();
+    await sessionStatus(page, session.id, "idle");
     await tool(state, "question", { questions: [questions[0]] });
     await prompt(page, "Ask while I use the sidebar");
     await expect(page.locator(".otk-question-dock")).toBeVisible();
+    await showSessions(page);
     const search = page.locator('.otk-project-sessions input[type="search"]');
     await search.click();
     const [pending] = await state.product("question.list", {

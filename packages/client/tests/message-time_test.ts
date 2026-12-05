@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { assertEquals } from "@std/assert";
+import {
+  messagePresentation,
+  replyAgents,
+  replyAgentSummary,
+  turnUsageLabel,
+} from "../message-presentation.ts";
+import {
+  type AssistantMessage,
+  knownDerived,
+  type UsageSummary,
+} from "@otk/protocol";
+
+const reply: AssistantMessage = {
+  id: "a",
+  sessionID: "s",
+  role: "assistant",
+  replyTo: "p",
+  time: { created: 1, completed: 2 },
+  agent: "build",
+  model: { provider: "fixture", model: "model" },
+  tokens: {
+    input: null,
+    output: null,
+    reasoning: null,
+    cache: { read: null, write: null },
+  },
+  cost: null,
+  interrupted: false,
+  parts: [],
+};
+Deno.test("message timing separates unfinished digestion from unknown evidence", () => {
+  for (const summary of [undefined, { state: "pending" } as const]) {
+    const time = messagePresentation(reply, summary).time;
+    assertEquals(time?.fallback, "counting...");
+  }
+  const timing = {
+    state: "unknown" as const,
+    terminal: true,
+    start: 1,
+    reason: "migration" as const,
+  };
+  const summary: UsageSummary = {
+    calls: 1,
+    tokens: reply.tokens,
+    cost: null,
+    contextPeak: null,
+    timing,
+  };
+  assertEquals(
+    messagePresentation(reply, knownDerived(summary, "fixture", 1)).time
+      ?.timing,
+    timing,
+  );
+});
+Deno.test("a measured duration keeps its unfinished finality until digestion settles", () => {
+  const summary: UsageSummary = {
+    calls: 1,
+    tokens: reply.tokens,
+    cost: null,
+    contextPeak: null,
+    timing: { state: "known", start: 1, end: 2, workingMs: 1 },
+  };
+  assertEquals(
+    Reflect.get(
+      messagePresentation(reply, knownDerived(summary, "fixture", 1, false))
+        .time!,
+      "counting",
+    ),
+    true,
+  );
+  assertEquals(
+    Reflect.get(
+      messagePresentation(reply, knownDerived(summary, "fixture", 1, true))
+        .time!,
+      "counting",
+    ),
+    undefined,
+  );
+});
+
+Deno.test("reply metadata carries one fact per agent, including tool-only calls", () => {
+  const calls = [...Array<string>(20).fill("build"), "plan", "build"].map(
+    (agent, i) => ({
+      messageID: `call-${i}`,
+      agent,
+      time: { created: i },
+      parts: [{ kind: "meta" as const, id: `part-${i}` }],
+    }),
+  );
+  const facts = replyAgents(calls);
+  assertEquals(
+    facts.map(({ agent, messageID }) => [agent, messageID]),
+    [
+      ["build", "call-0"],
+      ["plan", "call-20"],
+    ],
+  );
+  const expected = { leading: facts[0], additional: [facts[1]] };
+  for (const mode of ["live", "saved"] as const) {
+    const view = messagePresentation(reply, undefined, mode, false, {
+      segments: calls,
+    });
+    assertEquals(view.agentSummary, expected);
+  }
+  assertEquals(replyAgentSummary(reply, calls), expected);
+});
+
+Deno.test("live usage and a saved footer share reported facts, not placeholders", () => {
+  const result = knownDerived(
+    {
+      calls: 2,
+      tokens: {
+        input: 12,
+        output: 3,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      },
+      cost: 0.01234,
+      contextPeak: null,
+    } satisfies UsageSummary,
+    "fixture",
+    1,
+  );
+  const live = messagePresentation(reply, result).usage!;
+  const saved = messagePresentation(reply, result, "saved", false, {
+    segments: [],
+    showCost: true,
+  });
+  assertEquals(saved.facts, ["2 model calls", "15 tokens", "$0.01"]);
+  assertEquals(turnUsageLabel(live, true).summary, saved.facts.join(" · "));
+  assertEquals(messagePresentation(reply, undefined, "saved").facts, []);
+  assertEquals(
+    turnUsageLabel(messagePresentation(reply).usage!, false).summary,
+    "Digesting...",
+  );
+});

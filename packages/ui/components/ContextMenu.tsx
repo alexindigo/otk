@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { onCleanup, onSettled } from "solid-js";
+import { createSignal, onCleanup, onSettled } from "solid-js";
 import type { ContextTarget } from "@otk/client";
 import { useCommandPorts } from "../keyboard/context.tsx";
+import { focusControl } from "../keyboard/focus.ts";
 import { localKeyboard } from "../keyboard/ownership.ts";
+import { optionHeld } from "../keyboard/keys.ts";
 import {
   browserContextTargets,
   nativeTextContext,
@@ -10,14 +12,39 @@ import {
 } from "../features/context-menu.ts";
 import { contextTargets } from "./context-target.ts";
 import CommandMenu from "./CommandMenu.tsx";
-import type { PopoverControl, PopoverOpenReason } from "./surface/Popover.tsx";
+import {
+  anchorBounds,
+  type PointAnchor,
+  type PopoverControl,
+  type PopoverOpenReason,
+} from "./surface/Popover.tsx";
+
+/** Translate a completed long press into the same mouse-context intent. */
+export function contextMenuAtCenter(origin: HTMLElement) {
+  const { left, top, width, height } = anchorBounds(origin);
+  origin.dispatchEvent(
+    new MouseEvent("contextmenu", {
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+      button: 2,
+      clientX: left + width / 2,
+      clientY: top + height / 2,
+    }),
+  );
+}
 
 /** One listener owner per shell. Targets declare data; commands own behavior. */
 export default function ContextMenu(
-  props: { root: HTMLElement },
+  props: {
+    root: HTMLElement;
+    control?(openFor: (element: HTMLElement) => void): void;
+  },
 ): import("solid-js").Element {
-  const { commands } = useCommandPorts();
+  const { commands, keyboard: dispatcher } = useCommandPorts();
   let targets: ContextTarget[] = [];
+  const [option, setOption] = createSignal(false);
+  const updateOption = (event: KeyboardEvent) => setOption(optionHeld(event));
   let menu!: PopoverControl, returnFocus = () => {};
   let retained: (() => void)[] = [];
   const releaseOrigin = () => {
@@ -28,38 +55,63 @@ export default function ContextMenu(
   onCleanup(registerBrowserContextCommands(commands));
   const open = (
     path: EventTarget[],
-    x: number,
-    y: number,
-    focused: HTMLElement | null,
     reason: PopoverOpenReason,
-    width = 0,
-    height = 0,
+    anchor: PointAnchor,
   ) => {
-    menu.close(() => {});
+    menu.close(false);
     releaseOrigin();
+    const { origin, returnTo: focused } = anchor;
     targets = focused === document.body && reason === "keyboard"
       ? []
       : browserContextTargets(
         path,
         (node) => contextTargets([node]),
-        reason === "pointer" ? { x, y } : undefined,
+        reason === "pointer" ? anchor : undefined,
       );
     returnFocus = () => {
-      if (focused?.isConnected) focused.focus();
+      const options = {
+        focusVisible:
+          (dispatcher?.focusOwner.modality() ?? reason) === "keyboard",
+      };
+      if (dispatcher) {
+        dispatcher.focusOwner.surfaceClosed(focused, false, options);
+      } else focusControl(focused, options);
     };
-    const origin =
-      path.find((node): node is HTMLElement => node instanceof HTMLElement) ??
-        props.root;
     origin.dispatchEvent(
       new CustomEvent("otk-context-retain", {
         bubbles: true,
         detail: { release: retained },
       }),
     );
-    menu.open({ x, y, width, height, origin, focus: returnFocus }, reason);
+    menu.open(anchor, reason);
+  };
+  const openFor = (
+    origin: HTMLElement,
+    focused: HTMLElement | null = origin,
+  ) => {
+    if (!props.root.contains(origin)) return;
+    const path: HTMLElement[] = [];
+    for (
+      let node: HTMLElement | null = origin;
+      node;
+      node = node.parentElement
+    ) {
+      path.push(node);
+      if (node === props.root) break;
+    }
+    const { left, top, width, height } = anchorBounds(origin);
+    open(path, "keyboard", {
+      x: left,
+      y: top,
+      origin,
+      returnTo: focused,
+      width: origin === props.root ? 0 : width,
+      height: origin === props.root ? 0 : height,
+    });
   };
   onSettled(() => {
     const root = props.root;
+    props.control?.(openFor);
     let rightPressed = false, pending: (() => void) | undefined;
     let opening: ReturnType<typeof setTimeout> | undefined;
     const finish = () => {
@@ -84,10 +136,27 @@ export default function ContextMenu(
     };
     const pointer = (event: MouseEvent) => {
       if (event.shiftKey) return;
+      setOption(optionHeld(event));
+      // A registered touch gesture may own the long press, not the menu.
+      // Its completion may request this same menu with a plain MouseEvent.
+      const { sourceCapabilities } = event as MouseEvent & {
+        sourceCapabilities?: { firesTouchEvents: boolean } | null;
+      };
+      if (
+        (event instanceof PointerEvent && event.pointerType === "touch" ||
+          sourceCapabilities?.firesTouchEvents) &&
+        event.composedPath().some((node) =>
+          node instanceof HTMLElement &&
+          node.hasAttribute("data-defer-touch-menu")
+        )
+      ) {
+        event.preventDefault();
+        return;
+      }
       if (nativeTextContext(event.composedPath())) {
         pending = undefined;
         clearTimeout(opening);
-        menu.close(() => {});
+        menu.close(false);
         return;
       }
       event.preventDefault();
@@ -96,10 +165,15 @@ export default function ContextMenu(
         ? document.activeElement
         : null;
       const path = event.composedPath(), x = event.clientX, y = event.clientY;
-      pending = () => open(path, x, y, focused, "pointer");
+      const origin = path.find((node): node is HTMLElement =>
+        node instanceof HTMLElement
+      ) ?? props.root;
+      pending = () =>
+        open(path, "pointer", { x, y, origin, returnTo: focused });
       if (!rightPressed) finish();
     };
     const keyboard = (event: KeyboardEvent) => {
+      updateOption(event);
       if (
         event.isComposing || event.repeat || event.defaultPrevented ||
         localKeyboard(event.target)
@@ -118,7 +192,7 @@ export default function ContextMenu(
       if (nativeTextContext(event.composedPath())) {
         pending = undefined;
         clearTimeout(opening);
-        menu.close(() => {});
+        menu.close(false);
         return;
       }
       event.preventDefault();
@@ -126,16 +200,7 @@ export default function ContextMenu(
       pending = undefined;
       clearTimeout(opening);
       const origin = focused && focused !== document.body ? focused : root;
-      const rect = origin.getBoundingClientRect();
-      open(
-        origin === root ? [root] : event.composedPath(),
-        rect.left,
-        rect.top,
-        focused,
-        "keyboard",
-        origin === root ? 0 : rect.width,
-        origin === root ? 0 : rect.height,
-      );
+      openFor(origin, focused);
     };
     const cancel = () => {
       rightPressed = false;
@@ -159,8 +224,12 @@ export default function ContextMenu(
   return (
     <CommandMenu
       label="Context menu"
+      size="fit"
       class="otk-context-menu"
       targets={() => targets}
+      optionHeld={option}
+      onKeyUp={updateOption}
+      onFocusExit={() => setOption(false)}
       beforeRun={() => returnFocus()}
       control={(control) => {
         menu = control;

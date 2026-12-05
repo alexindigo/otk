@@ -41,10 +41,11 @@ test("messages.exact-money-accessibility-all-consumers", {
       `Turn usage: 1 model call · 100 tokens · ${label}; exact cost ${exact}`;
     await expect(trigger).toHaveText(`1 model call · 100 tokens · ${label}`);
     await expect(trigger).toHaveAttribute("aria-label", triggerName);
-    await expect(page.locator(".otk-session-row")).toHaveAttribute(
-      "aria-description",
-      `Exact session cost: ${exact}`,
-    );
+    // Issue 2.96: the shared row's action owns the accessible cost.
+    const sessionDescription =
+      `Exact session cost: ${exact}. Session Core-only backend - open this conversation.`;
+    await expect(page.locator(".otk-session-row").getByRole("button"))
+      .toHaveAccessibleDescription(sessionDescription);
     await trigger.evaluate((element) =>
       element.scrollIntoView({ block: "center" })
     );
@@ -83,7 +84,7 @@ test("messages.exact-money-accessibility-all-consumers", {
     expect(
       tree.nodes.some((node) =>
         node.role?.value === "button" &&
-        node.description?.value === `Exact session cost: ${exact}`
+        node.description?.value === sessionDescription
       ),
     ).toBe(true);
     expect(

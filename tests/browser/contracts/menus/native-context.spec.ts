@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -9,7 +10,7 @@ test("menus.native-text-context-trusted-pointer-and-keyboard-passthrough", {
   tag: ["@menus", "@isolated"],
 }, async ({ isolatedState: state, page }) => {
   await openSession(state, page, "tstv1-otk");
-  await page.locator("textarea[name=prompt]").fill(
+  await promptBox(page).fill(
     "Speling stays with the browser",
   );
   await page.evaluate(() => {
@@ -55,7 +56,7 @@ test("menus.native-text-context-trusted-pointer-and-keyboard-passthrough", {
       await page.keyboard.press("Escape");
     }
   };
-  await native("textarea[name=prompt]");
+  await native(".otk-prompt-input");
   await native('input[placeholder="Find a session"]');
   for (
     const type of [
@@ -93,7 +94,7 @@ test("menus.native-text-context-trusted-pointer-and-keyboard-passthrough", {
     getSelection()!.addRange(r);
   });
   await native("#native-edit span");
-  await rightClick(page, ".otk-tabs-project");
+  await rightClick(page, ".otk-project-chip-trigger");
   await expect(contextMenu(page)).toBeVisible();
   expect(await page.evaluate("globalThis.nativeContext")).toEqual({
     prevented: true,

@@ -2,6 +2,7 @@
 import {
   capabilityNames,
   checkClientFrameSize,
+  ContentDeliveryDiagnostics,
   isAttentionOp,
   isSessionID,
   MAX_UPLOAD_BYTES,
@@ -9,23 +10,28 @@ import {
   requestFingerprint,
   requestRef,
   SIDECAR_VERSION,
+  transcriptPaintWitness,
+  transcriptPosition,
 } from "@otk/protocol";
 import type {
   ClientFrame,
   ClientRequestPolicy,
   ContentClock,
   ContentOp,
+  HarnessInstance,
   HarnessState,
   IndexEntry,
   MessagePolicy,
   Preferences,
+  ProgramsFrame,
+  ProjectOrderFrame,
   RequestControl,
   RequestEvent,
   RequestRef,
   ServerFrame,
   ViewLease,
 } from "@otk/protocol";
-import { type Harness, HarnessError } from "@otk/harness";
+import { type Harness, type HarnessCore, HarnessError } from "@otk/harness";
 import type { Prefs } from "@otk/store";
 import type { IndexStore } from "../index/store.ts";
 import { IndexView } from "../index/view.ts";
@@ -34,10 +40,16 @@ import type { RpcRegistry } from "./registry.ts";
 import type { SectionObserver } from "../diagnostics.ts";
 import type { RequestCoordinator } from "../requests/coordinator.ts";
 import { ExecutionFailure, publicFailure } from "../requests/failures.ts";
+import type { InstanceRuntime } from "../instances.ts";
+import { layoutCommits } from "../features/layout-commits.ts";
 
 interface Connection {
   ws: WebSocket;
   welcomed: boolean;
+  principal: string;
+  transcriptResume?: true;
+  orderRevision?: number;
+  programsRevision?: number;
   sessions: Set<string>;
   view: ViewLease;
   index: IndexView;
@@ -47,7 +59,10 @@ interface Connection {
 export interface FrameSource {
   /** Native lifecycle, independent of browser connections and index publication. */
   connection?(state: HarnessState): void;
+  /** Native lifecycle of one instance, for owner-scoped source leases. */
+  instanceConnection?(instance: string, state: HarnessState): void;
   retained?(): readonly string[];
+  retainedTerminals?(): readonly string[];
   /** Refresh connection-owned demand before admitting work for a changed view. */
   viewChanged?(): void;
   /** Lease membership changed: `rows` names the admitted or retired
@@ -67,16 +82,31 @@ export interface FrameSource {
 }
 export interface ConnectionRequests {
   coordinator: RequestCoordinator;
+  diagnostic?: (operation: string, id: string, cause: unknown) => void;
   identity(): string;
   policy: ClientRequestPolicy;
   helloms: number;
   requested?: () => void;
   attachments?: import("@otk/protocol").AttachmentPolicy;
+  projectOrder?: {
+    readonly revision: number;
+    frame(user: string): ProjectOrderFrame;
+    listen(listener: (user: string) => void): () => void;
+  };
+  programs?: {
+    frame(user: string): ProgramsFrame;
+    listen(listener: (user: string) => void): () => void;
+  };
 }
 /** Socket recipients own delivery and leases, never action execution. */
 export class Connections {
+  readonly contentDelivery = new ContentDeliveryDiagnostics("fanout");
   #connections = new Set<Connection>();
   #counts = new Map<string, number>();
+  #bound = new Map<string, HarnessCore>();
+  #paintWitnesses = new Set<string>();
+  /** Last-subscriber transport handover; explicit unsubscribe is immediate. */
+  #handovers = new Map<string, ReturnType<typeof setTimeout>>();
   harnessState: HarnessState = "connecting";
   #stops: (() => void)[] = [];
   #closed = false;
@@ -87,19 +117,57 @@ export class Connections {
     readonly prefs: Prefs<Preferences>,
     readonly rpc: RpcRegistry,
     readonly messages: MessagePolicy,
-    readonly requests: ConnectionRequests,
+    readonly requests: ConnectionRequests & {
+      server: Readonly<{ build: string; instance: string }>;
+    },
     readonly sources: readonly FrameSource[] = [],
     readonly diagnostics?: SectionObserver,
   ) {
     try {
+      const ownership = rpc.context.sessionReads.ownership;
+      if (ownership) {
+        this.#stops.push(ownership.observeAdmission((id) => {
+          if (!this.#counts.has(id)) return;
+          // Adapter subscription replay can publish content synchronously. Bind
+          // after admission and its enclosing index publication have returned.
+          queueMicrotask(() => {
+            const count = this.#counts.get(id);
+            if (this.#closed || !count || this.#bound.has(id)) return;
+            try {
+              this.#updateSubscription(id, count);
+            } catch (cause) {
+              this.#subscriptionFailure(cause);
+            }
+          });
+        }));
+      }
       this.#stops.push(index.listen((frame) => {
         for (const c of this.#connections) {
           if (c.welcomed) c.index.refresh(frame);
         }
       }));
       this.#stops.push(
-        prefs.listen((prefs) => this.broadcast({ t: "prefs", prefs })),
+        prefs.listen((prefs) => this.broadcast(this.#prefsFrame(prefs))),
       );
+      // Coalesce committed changes to order and membership, but always flush
+      // both together before sending a frame that might contain project rows.
+      const pending = new Set<string>();
+      const flush = (user: string) => {
+        if (pending.has(user)) return;
+        pending.add(user);
+        queueMicrotask(() => {
+          pending.delete(user);
+          if (this.#closed) return;
+          for (const c of this.#connections) {
+            if (c.principal === user) this.#flushProjectFrames(c);
+          }
+        });
+      };
+      for (
+        const owner of [this.requests.projectOrder, this.requests.programs]
+      ) {
+        if (owner) this.#stops.push(owner.listen(flush));
+      }
       for (const source of sources) {
         source.connection?.(this.harnessState);
         if (source.open) continue;
@@ -122,15 +190,65 @@ export class Connections {
       throw error;
     }
   }
+  #flushProjectFrames(connection: Connection): void {
+    if (!connection.welcomed || connection.ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    const prepare = <T extends ProjectOrderFrame | ProgramsFrame>(
+      operation: T["t"],
+      read: () => T | undefined,
+    ): T | undefined => {
+      try {
+        return read();
+      } catch (cause) {
+        publicFailure(
+          cause,
+          (id, error) => this.requests.diagnostic?.(operation, id, error),
+        );
+        // No send means no revision advance; the next flush can repair it.
+      }
+    };
+    const order = prepare("projects.order", () => {
+      const owner = this.requests.projectOrder;
+      return owner && connection.orderRevision !== owner.revision
+        ? owner.frame(connection.principal)
+        : undefined;
+    });
+    if (order) this.#send(connection, order);
+    const programs = prepare(
+      "programs",
+      () => this.requests.programs?.frame(connection.principal),
+    );
+    if (programs && programs.revision !== connection.programsRevision) {
+      this.#send(connection, programs);
+    }
+  }
+  #beforeFrame(connection: Connection, frame: ServerFrame): void {
+    if (
+      frame.t !== "welcome" && frame.t !== "ping" && frame.t !== "error" &&
+      frame.t !== "projects.order" && frame.t !== "programs"
+    ) {
+      this.#flushProjectFrames(connection);
+    }
+  }
   #send(connection: Connection, frame: ServerFrame): void {
     if (
       this.#connections.has(connection) &&
       connection.ws.readyState === WebSocket.OPEN
     ) {
+      this.#beforeFrame(connection, frame);
       const start = performance.now(), serialized = JSON.stringify(frame);
       this.diagnostics?.(`serialize:${frame.t}`, performance.now() - start);
       connection.ws.send(serialized);
+      if (frame.t === "projects.order") {
+        connection.orderRevision = frame.revision;
+      } else if (frame.t === "programs") {
+        connection.programsRevision = frame.revision;
+      }
     }
+  }
+  #prefsFrame(prefs = this.prefs.get()): ServerFrame {
+    return { t: "prefs", prefs, layoutCommits: layoutCommits(this.prefs) };
   }
   broadcast(frame: ServerFrame): void {
     this.#fanout(frame, (c) => c.welcomed);
@@ -138,24 +256,84 @@ export class Connections {
   #fanout(
     frame: ServerFrame,
     accepts: (connection: Connection) => boolean,
-  ): void {
+  ): number {
     let serialized: string | undefined;
+    let recipients = 0;
     for (const connection of this.#connections) {
       if (!accepts(connection) || connection.ws.readyState !== WebSocket.OPEN) {
         continue;
       }
+      this.#beforeFrame(connection, frame);
       if (serialized === undefined) {
         const start = performance.now();
         serialized = JSON.stringify(frame);
         this.diagnostics?.(`serialize:${frame.t}`, performance.now() - start);
       }
       connection.ws.send(serialized);
+      recipients++;
     }
+    return recipients;
   }
   connection(state: HarnessState): void {
     this.harnessState = state;
+    const primary = this.rpc.context.sessionReads.instances?.default;
+    if (primary) primary.connectionState = state;
     for (const source of this.sources) source.connection?.(state);
-    this.broadcast({ t: "harness", state });
+    this.publishHarness();
+  }
+  instanceConnection(instance: string, state: HarnessState): void {
+    const registry = this.rpc.context.sessionReads.instances;
+    const target = registry?.get(instance);
+    if (target) target.connectionState = state;
+    for (const source of this.sources) {
+      source.instanceConnection?.(instance, state);
+    }
+    if (target && target !== registry?.default) this.publishHarness(instance);
+  }
+  publishHarness(instance?: string): void {
+    this.broadcast(this.#harnessFrame(instance));
+  }
+  #describe(instance: InstanceRuntime): HarnessInstance {
+    const { descriptor, harness } = instance;
+    const containerTerminal = harness.capabilities.containerTerminal?.status();
+    return {
+      id: descriptor.id,
+      label: descriptor.label ?? descriptor.id,
+      kind: descriptor.kind,
+      version: harness.core.version,
+      status: !instance.container || instance.container.status === "running"
+        ? instance.connectionState
+        : instance.container.status === "starting"
+        ? "connecting"
+        : "reconnecting",
+      ...(instance.container ? { container: instance.container } : {}),
+      ...(harness.capabilities.providers
+        ? { providerGeneration: instance.providerGeneration }
+        : {}),
+      capabilities: [
+        ...new Set([
+          ...capabilityNames(harness.capabilities),
+          ...(instance === this.rpc.context.sessionReads.instances?.default
+            ? this.rpc.capabilities
+            : []),
+        ]),
+      ],
+      ...(containerTerminal ? { containerTerminal } : {}),
+    };
+  }
+  #harnessFrame(instance?: string): Extract<ServerFrame, { t: "harness" }> {
+    const registry = this.rpc.context.sessionReads.instances;
+    const target = instance === undefined
+      ? registry?.default
+      : registry?.get(instance);
+    const containerTerminal = this.backend.capabilities.containerTerminal
+      ?.status();
+    return {
+      t: "harness",
+      state: this.harnessState,
+      ...(containerTerminal ? { containerTerminal } : {}),
+      ...(target ? { target: this.#describe(target) } : {}),
+    };
   }
   content(sessionID: string, event: ContentOp, clock?: ContentClock): void {
     // Attention routed to an ancestor depends on the child's metadata. Publish
@@ -164,23 +342,77 @@ export class Connections {
     const recipients = isAttentionOp(event)
       ? [sessionID, ...this.index.ancestors(sessionID)]
       : [sessionID];
-    this.#fanout({
+    const delivered = this.#fanout({
       t: "content",
       sessionID,
       event,
       ...(clock ? { clock } : {}),
     }, (c) => c.welcomed && recipients.some((id) => c.sessions.has(id)));
+    this.contentDelivery.record({
+      sessionID,
+      operation: event.op,
+      clock,
+      state: "sent",
+      recipients: delivered,
+      ...(event.op === "message.upsert" ? { messageID: event.message.id } : {}),
+    });
   }
-  #subscribe(c: Connection, id: string, enabled: boolean): void {
+  #subscribe(
+    c: Connection,
+    id: string,
+    enabled: boolean,
+    options?: { detached?: true; resumed?: boolean },
+  ): void {
     if (enabled === c.sessions.has(id)) return;
     if (enabled) c.sessions.add(id);
     else c.sessions.delete(id);
+    if (enabled && this.#handovers.has(id)) {
+      clearTimeout(this.#handovers.get(id));
+      this.#handovers.delete(id);
+      return; // transfer the existing native subscription without retiring its epoch
+    }
     const count = (this.#counts.get(id) ?? 0) + (enabled ? 1 : -1);
+    if (
+      count === 0 && options?.detached && !this.#closed && c.transcriptResume &&
+      this.#bound.get(id)?.resumeTranscript
+    ) {
+      const expiry = setTimeout(() => {
+        this.#handovers.delete(id);
+        this.#counts.delete(id);
+        try {
+          this.#updateSubscription(id, 0);
+        } catch (cause) {
+          this.#subscriptionFailure(cause);
+        }
+      }, this.requests.policy.silencems);
+      this.#handovers.set(id, expiry);
+      return;
+    }
     if (count) this.#counts.set(id, count);
     else this.#counts.delete(id);
-    this.backend.core.subscriptions(id, count);
+    try {
+      this.#updateSubscription(id, count, options?.resumed);
+    } catch (cause) {
+      this.#subscriptionFailure(cause);
+      throw cause;
+    }
   }
-  accept(ws: WebSocket): void {
+  #updateSubscription(id: string, count: number, resumed?: boolean): void {
+    const owner = this.#bound.get(id) ??
+      (count ? this.rpc.context.sessionReads.subscribedOwner(id) : undefined);
+    if (!owner) return;
+    if (count) this.#bound.set(id, owner);
+    else this.#bound.delete(id);
+    owner.subscriptions(id, count, resumed);
+  }
+  #subscriptionFailure(cause: unknown): void {
+    publicFailure(
+      cause,
+      (id, error) =>
+        this.requests.diagnostic?.("session.subscriptions", id, error),
+    );
+  }
+  accept(ws: WebSocket, controlHeartbeat = false): void {
     if (this.#closed) {
       ws.close(1001, "server stopping");
       return;
@@ -188,6 +420,7 @@ export class Connections {
     const c: Connection = {
       ws,
       welcomed: false,
+      principal: "",
       sessions: new Set(),
       view: { epoch: 0, crumbs: [], rows: [] },
       index: undefined as unknown as IndexView,
@@ -239,9 +472,10 @@ export class Connections {
         !Number.isSafeInteger(raw.epoch) || Number(raw.epoch) < 0 ||
         raw.directory !== undefined && typeof raw.directory !== "string" ||
         raw.selected !== undefined && !isSessionID(raw.selected) ||
-        raw.query !== undefined && typeof raw.query !== "string" ||
-        raw.tasksFollowParent !== undefined &&
-          typeof raw.tasksFollowParent !== "boolean"
+        raw.historyNeighbors !== undefined &&
+          (!Array.isArray(raw.historyNeighbors) ||
+            raw.historyNeighbors.length > 2) ||
+        raw.query !== undefined && typeof raw.query !== "string"
       ) {
         throw new HarnessError("params", "Invalid view lease");
       }
@@ -251,17 +485,40 @@ export class Connections {
         selected: raw.selected as string | undefined,
         crumbs: list(raw.crumbs),
         rows: list(raw.rows),
+        references: raw.references === undefined
+          ? undefined
+          : list(raw.references),
+        historyNeighbors: raw.historyNeighbors === undefined
+          ? undefined
+          : list(raw.historyNeighbors),
         query: raw.query as string | undefined,
-        tasksFollowParent: raw.tasksFollowParent as boolean | undefined,
       };
     };
     const snapshots = async () => {
       const epoch = c.view.epoch;
-      for (const source of c.sources) {
-        if (!source.snapshot) continue;
-        const frame = await source.snapshot(controller.signal);
-        if (controller.signal.aborted || c.view.epoch !== epoch) return;
-        this.#send(c, { ...frame, epoch });
+      const current = () =>
+        !controller.signal.aborted && c.view.epoch === epoch;
+      try {
+        for (const source of c.sources) {
+          if (!source.snapshot) continue;
+          const frame = await source.snapshot(controller.signal);
+          if (!current()) return;
+          this.#send(c, { ...frame, epoch });
+        }
+        this.#send(c, { t: "view.ready", epoch });
+      } catch (cause) {
+        if (!current()) return;
+        publicFailure(
+          cause,
+          (id, error) => this.requests.diagnostic?.("view.snapshot", id, error),
+        );
+        // The baseline is incomplete. Retire its leases and let the client
+        // reconnect through its ordinary recovery path, never acknowledge it.
+        try {
+          ws.close(4001, "View snapshot unavailable");
+        } finally {
+          dispose();
+        }
       }
     };
     let selectionGeneration = 0;
@@ -306,10 +563,16 @@ export class Connections {
     }, this.requests.helloms);
     const ping = setInterval(() => this.#send(c, { t: "ping" }), policy.pingms);
     const silent = () => ws.close(1001, "heartbeat timeout");
-    let silenceDeadline = setTimeout(silent, policy.silencems);
+    let socketHeartbeat = false;
+    let silenceDeadline: ReturnType<typeof setTimeout> | undefined = setTimeout(
+      silent,
+      policy.silencems,
+    );
     const refresh = () => {
       clearTimeout(silenceDeadline);
-      silenceDeadline = setTimeout(silent, policy.silencems);
+      if (!socketHeartbeat) {
+        silenceDeadline = setTimeout(silent, policy.silencems);
+      }
     };
     const dispose = () => {
       if (!this.#connections.delete(c)) return;
@@ -329,7 +592,7 @@ export class Connections {
       releases.clear();
       for (const id of c.sessions) {
         try {
-          this.#subscribe(c, id, false);
+          this.#subscribe(c, id, false, { detached: true });
         } catch (error) {
           errors.push(error);
         }
@@ -362,13 +625,23 @@ export class Connections {
         refresh();
         if (!c.welcomed) {
           if (frame.t !== "hello" || frame.protocol !== PROTOCOL_VERSION) {
-            this.#send(c, { t: "error", code: "protocol" });
-            ws.close(1002, "protocol mismatch");
+            // Keep this envelope stable: already-open older bundles understand it.
+            this.#send(c, {
+              t: "error",
+              code: "protocol",
+              reason: "client-outdated",
+              protocol: PROTOCOL_VERSION,
+              build: this.requests.server.build,
+            });
+            ws.close(1000, "OTK was updated");
             return;
           }
           if (welcoming) return;
           welcoming = true;
-          principal = this.requests.identity();
+          socketHeartbeat = controlHeartbeat && frame.socketHeartbeat === true;
+          if (socketHeartbeat) clearTimeout(silenceDeadline);
+          if (frame.transcriptResume === true) c.transcriptResume = true;
+          principal = c.principal = this.requests.identity();
           const identity = await requestFingerprint(`principal:${principal}`);
           if (!this.#connections.has(c)) return;
           if (raw.view) c.view = view(object(raw.view));
@@ -378,10 +651,26 @@ export class Connections {
           this.index.flush();
           c.welcomed = true;
           clearTimeout(helloDeadline);
+          const registry = this.rpc.context.sessionReads.instances;
           this.#send(c, {
             t: "welcome",
             protocol: PROTOCOL_VERSION,
+            viewAcknowledgements: true,
+            ...(c.transcriptResume ? { transcriptResume: true } : {}),
             messages: this.messages,
+            ...(registry
+              ? {
+                roster: {
+                  default: registry.default.descriptor.id,
+                  instances: [
+                    ...[...registry.values()].map((instance) =>
+                      this.#describe(instance)
+                    ),
+                    ...registry.unavailable.values(),
+                  ],
+                },
+              }
+              : {}),
             ...(this.requests.attachments
               ? {
                 attachments: {
@@ -397,21 +686,42 @@ export class Connections {
             },
             sidecar: {
               version: SIDECAR_VERSION,
+              ...this.requests.server,
               harness: {
                 kind: this.backend.core.kind,
                 version: this.backend.core.version,
                 url: this.url,
-                capabilities: capabilityNames(this.backend.capabilities),
+                capabilities: [
+                  ...new Set([
+                    ...capabilityNames(this.backend.capabilities),
+                    ...this.rpc.capabilities,
+                  ]),
+                ],
               },
             },
           });
-          this.#send(c, { t: "harness", state: this.harnessState });
+          this.#send(c, this.#harnessFrame());
           c.index.snapshot();
-          this.#send(c, { t: "prefs", prefs: this.prefs.get() });
+          this.#send(c, this.#prefsFrame());
           await snapshots();
           return;
         }
         if (frame.t === "pong") return;
+        if (frame.t === "transcript.paint-failed") {
+          const witness = transcriptPaintWitness(raw.witness);
+          if (
+            witness && witness.sessionID === c.view.selected &&
+            (c.sessions.has(witness.sessionID) ||
+              this.index.get(witness.sessionID)) &&
+            !this.#paintWitnesses.has(witness.sessionID)
+          ) {
+            this.#paintWitnesses.add(witness.sessionID);
+            console.warn(
+              `Transcript paint invariant violated ${JSON.stringify(witness)}`,
+            );
+          }
+          return;
+        }
         if (frame.t === "view.settled") {
           if (
             !Number.isSafeInteger(frame.epoch) || !isSessionID(frame.sessionID)
@@ -450,7 +760,20 @@ export class Connections {
         } else if (frame.t === "subscribe" || frame.t === "unsubscribe") {
           const id = sessionID(raw)!;
           this.requests.requested?.();
-          this.#subscribe(c, id, frame.t === "subscribe");
+          let resumed = false;
+          if (
+            frame.t === "subscribe" && raw.from !== undefined &&
+            c.transcriptResume
+          ) {
+            const from = transcriptPosition(raw.from);
+            const delta = from &&
+              this.#bound.get(id)?.resumeTranscript?.(id, from);
+            resumed = delta !== undefined;
+            // Use one synchronous cut: no newer publication can overtake this
+            // acknowledgement on the newly attached socket.
+            this.#send(c, { t: "transcript.resume", sessionID: id, delta });
+          }
+          this.#subscribe(c, id, frame.t === "subscribe", { resumed });
         } else if (frame.t === "resnapshot") {
           this.requests.requested?.();
           c.index.snapshot();
@@ -495,7 +818,9 @@ export class Connections {
             ref,
             error: publicFailure(
               cause,
-              (id, error) => console.warn("request admission", id, error),
+              (id, error) =>
+                this.requests.diagnostic?.("request.admission", id, error),
+              { action: "request.admission" },
             ),
           });
         } else this.#send(c, { t: "error", code: "frame" });
@@ -515,6 +840,12 @@ export class Connections {
       };
     for (const stop of this.#stops.splice(0).reverse()) attempt(stop);
     for (const source of this.sources) attempt(() => source.close?.());
+    for (const [id, timer] of this.#handovers) {
+      clearTimeout(timer);
+      this.#counts.delete(id);
+      attempt(() => this.#updateSubscription(id, 0));
+    }
+    this.#handovers.clear();
     for (const c of this.#connections) {
       attempt(() => c.close());
       attempt(() => c.ws.close(1001, "server stopping"));

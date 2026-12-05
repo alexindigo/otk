@@ -26,7 +26,7 @@ interface Pending {
   active: boolean;
 }
 interface Turn {
-  optional: boolean;
+  optional(): boolean;
   priority(): number;
   order: number;
   signal: AbortSignal;
@@ -39,7 +39,7 @@ interface Lifetime {
   reading(): boolean;
   priority(): number;
   running(): boolean;
-  optional: boolean;
+  optional(): boolean;
   preempt?: Pick<AbortController, "abort">;
 }
 /** Decayed least-squares fit of step work = fixed + rows x per-row cost.
@@ -299,17 +299,17 @@ export class DigestScheduler {
     for (const turn of this.#ready) this.#indexTurn(turn);
   }
   #indexTurn(turn: Turn): void {
+    this.#unindexTurn(turn);
+    (turn.finishing() || turn.signal.aborted
+      ? this.#finishing
+      : turn.optional()
+      ? this.#idleTurns
+      : this.#turns).add(turn);
+  }
+  #unindexTurn(turn: Turn): void {
     this.#turns.delete(turn);
     this.#idleTurns.delete(turn);
     this.#finishing.delete(turn);
-    (turn.finishing() || turn.signal.aborted
-      ? this.#finishing
-      : turn.optional
-      ? this.#idleTurns
-      : this.#turns)
-      .add(
-        turn,
-      );
   }
   /** Presence is independent of scope: even an empty welcome view is a viewer. */
   viewers(active: boolean): void {
@@ -359,7 +359,7 @@ export class DigestScheduler {
   #pauseDisconnected(): void {
     if (!this.#viewers && !this.policy.background) {
       for (const life of this.#lifetimes) {
-        if (life.optional) {
+        if (life.optional()) {
           life.preempt?.abort(new DOMException("No viewers", "AbortError"));
         }
       }
@@ -424,6 +424,7 @@ export class DigestScheduler {
     interruptible = false,
     finishing: boolean | (() => boolean) = false,
     optional = false,
+    promotion?: AbortSignal,
   ): Promise<T> {
     if (signal.aborted || this.#controller.signal.aborted) {
       return Promise.reject(signal.reason ?? this.#controller.signal.reason);
@@ -435,7 +436,7 @@ export class DigestScheduler {
     }
     return interruptible && typeof priority === "string" &&
         priority !== "interactive"
-      ? this.#read(run, signal, priority, optional, finishing)
+      ? this.#read(run, signal, priority, optional, finishing, promotion)
       : this.#job(
         run,
         signal,
@@ -452,9 +453,11 @@ export class DigestScheduler {
     priority: DigestPriority,
     optional: boolean,
     finishing: boolean | (() => boolean),
+    promotion?: AbortSignal,
   ): Promise<T> {
     const publishing = () =>
       typeof finishing === "function" ? finishing() : finishing;
+    const speculative = () => !promotion?.aborted;
     while (true) {
       signal.throwIfAborted();
       this.#controller.signal.throwIfAborted();
@@ -464,32 +467,37 @@ export class DigestScheduler {
         return await this.#job(
           async (signal, execution) => {
             if (optional) {
-              while (this.#batches >= this.policy.parallel) {
-                await execution.wait(this.#capacity.promise);
+              while (speculative() && this.#batches >= this.policy.parallel) {
+                await (promotion
+                  ? this.#waitForBatchOrDemand(execution, promotion)
+                  : execution.wait(this.#capacity.promise));
                 signal.throwIfAborted();
               }
-              this.#batches++;
+              if (speculative()) {
+                this.#batches++;
+                admitted = true;
+              }
             }
-            admitted = true;
             try {
               const value = await run(signal, execution);
               signal.throwIfAborted();
               return value;
             } finally {
-              if (optional) this.#returnBatch();
+              if (admitted) this.#returnBatch();
             }
           },
           AbortSignal.any([signal, slice.signal]),
-          () => rank[priority],
+          () => rank[speculative() ? priority : "interactive"],
           {
             abort: (reason) => {
               // Acquisition may restart; an acquired result already entering
               // publication must finish under the same caller lifetime.
-              if (!publishing()) slice.abort(reason);
+              if (!publishing() && speculative()) slice.abort(reason);
             },
           },
-          () => publishing() || optional && admitted,
+          () => publishing() || admitted,
           optional,
+          promotion,
         );
       } catch (error) {
         if (
@@ -497,6 +505,22 @@ export class DigestScheduler {
           this.#controller.signal.aborted
         ) throw error;
       }
+    }
+  }
+  async #waitForBatchOrDemand(
+    execution: DigestExecution,
+    promotion: AbortSignal,
+  ): Promise<void> {
+    // A consumer can promote while waiting for another optional batch to drain.
+    const demanded = Promise.withResolvers<void>();
+    const promote = () => demanded.resolve();
+    promotion.addEventListener("abort", promote, { once: true });
+    try {
+      await execution.wait(
+        Promise.race([this.#capacity.promise, demanded.promise]),
+      );
+    } finally {
+      promotion.removeEventListener("abort", promote);
     }
   }
   #returnBatch(): void {
@@ -526,6 +550,7 @@ export class DigestScheduler {
     preempt?: Pick<AbortController, "abort">,
     finishing: boolean | (() => boolean) = false,
     optional = false,
+    promotion?: AbortSignal,
   ): Promise<T> {
     const combined = AbortSignal.any([signal, this.#controller.signal]);
     const result = Promise.withResolvers<T>(),
@@ -535,7 +560,7 @@ export class DigestScheduler {
       signal: combined,
       done: settled.promise,
       priority,
-      optional,
+      optional: () => optional && !promotion?.aborted,
       preempt,
       reading: () => waitKind === "io",
       running: () => phase === "running",
@@ -564,11 +589,10 @@ export class DigestScheduler {
       release("done");
       if (turn) {
         this.#ready.delete(turn);
-        this.#turns.delete(turn);
-        this.#idleTurns.delete(turn);
-        this.#finishing.delete(turn);
+        this.#unindexTurn(turn);
       }
       combined.removeEventListener("abort", cancel);
+      promotion?.removeEventListener("abort", promote);
       this.#lifetimes.delete(lifetime);
       settled.resolve();
       this.#wake();
@@ -576,7 +600,7 @@ export class DigestScheduler {
     const queue = (resume: () => void) => {
       phase = "queued";
       turn = {
-        optional,
+        optional: lifetime.optional,
         finishing: () =>
           typeof finishing === "function" ? finishing() : finishing,
         priority,
@@ -602,6 +626,11 @@ export class DigestScheduler {
         result.reject(combined.reason);
         finish();
       }
+      this.#wake();
+    };
+    const promote = () => {
+      if (turn) this.#indexTurn(turn);
+      this.#dutyWait?.abort();
       this.#wake();
     };
     const suspend = async <U>(
@@ -667,6 +696,7 @@ export class DigestScheduler {
       },
     };
     combined.addEventListener("abort", cancel, { once: true });
+    promotion?.addEventListener("abort", promote, { once: true });
     queue(() => {
       started = true;
       let task: Promise<T>;
@@ -731,7 +761,7 @@ export class DigestScheduler {
   async #tick(): Promise<boolean> {
     if (this.#errors.length) throw this.#errors.shift();
     let turn = this.#turns.peek();
-    if (turn && !this.#eligible(turn.priority(), turn.signal, turn.optional)) {
+    if (turn && !this.#eligible(turn.priority(), turn.signal)) {
       turn = undefined;
     }
     const idleTurn = this.#idleTurns.peek();
@@ -743,7 +773,9 @@ export class DigestScheduler {
     if (
       finishing &&
       (!turn || finishing.signal.aborted ||
-        finishing.priority() < turn.priority())
+        finishing.priority() < turn.priority() ||
+        finishing.priority() === turn.priority() &&
+          finishing.order < turn.order)
     ) turn = finishing;
     const next = this.#controller.signal.aborted
       ? undefined
@@ -753,7 +785,7 @@ export class DigestScheduler {
       (!next.optional || this.#batches < this.policy.parallel) &&
       (!turn ||
         !turn.signal.aborted &&
-          (next.optional !== turn.optional && !turn.finishing()
+          (next.optional !== turn.optional() && !turn.finishing()
             ? !next.optional
             : this.#priority(next) < turn.priority())) &&
       this.#eligible(this.#priority(next), undefined, next.optional)
@@ -857,9 +889,7 @@ export class DigestScheduler {
       return false;
     }
     this.#ready.delete(turn);
-    this.#turns.delete(turn);
-    this.#idleTurns.delete(turn);
-    this.#finishing.delete(turn);
+    this.#unindexTurn(turn);
     await turn.resume();
     return true;
   }

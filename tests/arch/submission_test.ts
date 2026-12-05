@@ -16,7 +16,14 @@ const feature = (body: string) => `
 const errors = (body: string) => shellPolicyErrors(path, feature(body));
 
 Deno.test("submission policy rejects direct native admissions in every browser layer", () => {
-  for (const method of ["session.prompt", "session.shell", "session.command"]) {
+  for (
+    const method of [
+      "session.prompt",
+      "session.outbox.enqueue",
+      "session.shell",
+      "session.command",
+    ]
+  ) {
     for (
       const file of [
         "packages/client/new-feature.ts",
@@ -177,7 +184,10 @@ Deno.test("submission policy covers recursive production sources including all t
   ) {
     const text = sources.get(file)!;
     const bypass = file.includes("session-actions")
-      ? text.replace("submission(target)", "counterfeit(target)")
+      ? text.replace(
+        /submission\(target, fresh\?\.group(?:, true)?\)/,
+        "counterfeit(target, fresh?.group)",
+      )
       : text.replace(/ctx\.submit\(/g, "counterfeit(");
     assert(bypass !== text, file);
     assert(shellPolicyErrors(file, bypass).length > 0, file);

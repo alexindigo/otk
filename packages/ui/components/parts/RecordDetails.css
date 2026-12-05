@@ -1,0 +1,24 @@
+/* SPDX-License-Identifier: LGPL-3.0-only */
+.otk-native-parameters {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: baseline;
+  gap: var(--space-1) var(--space-3);
+}
+.otk-native-parameters dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+/* One value primitive for plain and navigable values, so every value shares
+   the row's column edge and baseline. */
+.otk-native-value {
+  display: inline;
+  padding: 0;
+  border-radius: 0;
+  font: inherit;
+  text-align: start;
+}
+button.otk-native-value {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}

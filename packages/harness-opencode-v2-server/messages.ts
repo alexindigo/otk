@@ -1,6 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { OpenCodeClient, V2Client } from "./client.ts";
-import { HarnessError } from "@otk/harness";
+import {
+  errorTag,
+  type OpenCodeClient,
+  type V2Client,
+  V2HttpFailure,
+  V2MissingSession,
+} from "./client.ts";
+import {
+  boundImageResponse,
+  HarnessError,
+  imageEncodedLimit,
+} from "@otk/harness";
 import { OperationFailure } from "@otk/protocol";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import type { V2Event } from "./stream.ts";
@@ -67,13 +77,16 @@ const nativeSessionEvents = new Set([
 ].map((name) => `session.${name}`));
 export const knownSessionEvent = (type: string): boolean =>
   nativeSessionEvents.has(type);
-/** Mirror stock message-updater, before the shared record classifier. A textless
- * instruction observation has no chronological native message to project. */
+/** Mirror stock message-updater before the shared record classifier.
+ * For instruction sync, null is authoritative absence, not a failed mapping. */
 export function eventMessage(
   event: V2Event,
   previous?: NativeSession,
-): NativeMessage | undefined {
+): NativeMessage | null | undefined {
   const d = event.data, id = event.id?.replace(/^evt_/, "msg_");
+  if (event.type === "session.instructions.updated" && d.text === undefined) {
+    return null;
+  }
   if (!id) return;
   const boundary = {
     id,
@@ -179,6 +192,20 @@ type InboxRead =
     items: Awaited<ReturnType<OpenCodeClient["session"]["inbox"]["list"]>>;
   }
   | { state: "unsupported"; diagnosticID: string };
+type ExactMessage =
+  | { state: "available"; message: NativeMessage }
+  | { state: "absent" };
+
+function exactMissingMessage(cause: unknown, sessionID: string, id: string) {
+  const http = cause instanceof OperationFailure ? cause.cause : undefined;
+  if (
+    !(http instanceof V2HttpFailure) || http.status !== 404 ||
+    http._tag !== "MessageNotFoundError"
+  ) return false;
+  const body = http.cause as { sessionID?: string; messageID?: string };
+  return body.sessionID === sessionID && body.messageID === id;
+}
+
 /** One bounded native collection reader. Cursor requests NEVER include order. */
 export class Messages {
   /** Capability absence belongs to one endpoint generation, not one page. */
@@ -288,6 +315,7 @@ export class Messages {
           ...(type ? { type } : {}),
         }, { signal }),
       signal,
+      "bulk",
     );
     return {
       items: [...result.data].reverse(),
@@ -307,6 +335,62 @@ export class Messages {
           signal,
         }),
       signal,
+    );
+  }
+  async exact(
+    id: string,
+    messageID: string,
+    signal: AbortSignal,
+  ): Promise<ExactMessage> {
+    try {
+      return {
+        state: "available",
+        message: await this.get(id, messageID, signal),
+      };
+    } catch (cause) {
+      signal.throwIfAborted();
+      if (exactMissingMessage(cause, ids.decode(id), messageID)) {
+        return { state: "absent" };
+      }
+      throw cause;
+    }
+  }
+  async imageMessage(
+    id: string,
+    messageID: string,
+    budget: number,
+    signal: AbortSignal,
+  ): Promise<NativeMessage | undefined> {
+    try {
+      return await this.client().read(
+        (api) =>
+          api.session.message.get({ sessionID: ids.decode(id), messageID }, {
+            signal,
+          }),
+        signal,
+        "bulk",
+        (response) => boundImageResponse(response, imageEncodedLimit(budget)),
+      );
+    } catch (error) {
+      signal.throwIfAborted();
+      if (
+        error instanceof V2MissingSession ||
+        errorTag(error) === "MessageNotFoundError"
+      ) return;
+      throw error;
+    }
+  }
+
+  imageMedia(
+    hash: string,
+    maxBytes: number,
+    signal: AbortSignal,
+  ): Promise<Uint8Array> {
+    return this.client().read(
+      (api) => api.experimental.media.get({ hash }, { signal }),
+      signal,
+      "bulk",
+      (response) => boundImageResponse(response, maxBytes),
     );
   }
   /** Untested servers keep ownership of their opaque continuation format. */

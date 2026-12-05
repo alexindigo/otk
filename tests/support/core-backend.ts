@@ -1,20 +1,43 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { fromFileUrl, join } from "@std/path";
 import { type Capabilities, ContentReplay, type Harness } from "@otk/harness";
+import type { PermissionRequest } from "@otk/protocol";
 import { startApplication } from "../../application.ts";
+import { InstanceRegistry } from "../../core/instances.ts";
 import { cfg } from "./config.ts";
 import { resources } from "./resources.ts";
 import { fixturePage } from "./message-pages.ts";
+
+/** External backend scenes publish both their payloads and native input keys. */
+export function publishFixturePermissions(
+  app: Awaited<ReturnType<typeof startApplication>>,
+  sessionID: string,
+  pending: readonly PermissionRequest[],
+): void {
+  const entry = app.index.getMetadata(sessionID);
+  if (!entry) throw new Error(`Missing fixture session: ${sessionID}`);
+  app.index.upsertMetadata({
+    ...entry,
+    attention: { ...entry.attention, permissions: pending.length },
+    activity: {
+      ...entry.activity,
+      permissions: { keys: pending.map(({ id }) => id), fresh: true },
+    },
+  });
+}
 
 /** Real core composition with caller-supplied optional backend capabilities. */
 export async function coreBackendFixture(
   root: string,
   capabilities: Capabilities = {},
   identity = "tstv1-core",
-  options: Pick<
-    NonNullable<Parameters<typeof startApplication>[3]>,
-    "diagnostics" | "sources"
-  > = {},
+  options:
+    & Pick<
+      NonNullable<Parameters<typeof startApplication>[3]>,
+      "diagnostics" | "sources"
+    >
+    & Pick<Harness["core"], "snapshotMessages">
+    & { emptyTranscript?: boolean } = {},
 ) {
   const scope = resources();
   const settings = cfg();
@@ -36,6 +59,7 @@ export async function coreBackendFixture(
   });
   const page = (messages: import("@otk/protocol").Message[], before?: string) =>
     fixturePage(identity, messages, before, session, replay.clock(identity));
+  const { snapshotMessages, emptyTranscript, ...applicationOptions } = options;
   const backend: Harness = {
     core: {
       kind: "external",
@@ -92,29 +116,32 @@ export async function coreBackendFixture(
         });
       },
       listMessages: () =>
-        Promise.resolve(page([{
-          id: "message",
-          sessionID: identity,
-          role: "user",
-          time: { created: 1 },
-          parts: [{
-            id: "text",
-            kind: "text",
-            synthetic: false,
-            blocks: [{
-              b: "paragraph",
-              inline: [{ i: "text", text: "Core transcript" }],
+        Promise.resolve(page(
+          emptyTranscript ? [] : [{
+            id: "message",
+            sessionID: identity,
+            role: "user",
+            time: { created: 1 },
+            parts: [{
+              id: "text",
+              kind: "text",
+              synthetic: false,
+              blocks: [{
+                b: "paragraph",
+                inline: [{ i: "text", text: "Core transcript" }],
+              }],
             }],
           }],
-        }])),
+        )),
+      snapshotMessages,
     },
     capabilities,
   };
   const app = await startApplication(
     settings,
-    backend,
+    InstanceRegistry.standalone(backend),
     fromFileUrl(new URL("../../web/dist/", import.meta.url)),
-    options,
+    applicationOptions,
   );
   const stop = app.stop.bind(app);
   const emit = app.connections.content.bind(app.connections);

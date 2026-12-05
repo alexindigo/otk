@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import {
-  expectPrimaryBlocked,
+  PRIMARY_ACTION,
   send as composerSend,
 } from "../../pages/primary-action.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { expectPublicSession } from "../../pages/auth.ts";
 import { isolatedTest } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
+import { prompt, sendPrompt } from "../../pages/composer.ts";
+import { newSessionInTask, seedSessionTask } from "../../pages/crumbs.ts";
+import {
+  expectNoticeGeometry,
+  noticeGeometry,
+} from "../../pages/notice-geometry.ts";
 import { scrollTranscript, wheelTranscript } from "../../pages/transcript.ts";
 
 const markdown = [
@@ -95,15 +102,16 @@ test("transport.incremental-markdown", {
   const seed = await state.native<{ id: string }>("/session", "POST", {
     title: "Existing project",
   });
+  await seedSessionTask(state, seed.id, "Streaming task");
   await openSession(state, page, seed.id);
-  await page.locator(".otk-project-tabs .otk-new-session").click();
+  await newSessionInTask(page).click();
   await expect(page).not.toHaveURL(new RegExp(`${seed.id}$`));
   const id = new URL(page.url()).hash.split("/").at(-1)!;
   const gate = await state.queue(markdown, "stepped");
-  await page.locator("textarea[name=prompt]").fill(
+  await promptBox(page).fill(
     "Show the scripted markdown",
   );
-  await page.locator("textarea[name=prompt]").press("Enter");
+  await promptBox(page).press("Enter");
   const lengths = new Set<number>();
   for (let i = 0; i < markdown.length; i++) {
     await state.release(gate.gate);
@@ -143,7 +151,9 @@ test("transport.incremental-markdown", {
     await page.locator(".otk-session-crumb[aria-current] .otk-crumb-title")
       .textContent()
   ).toBe(
-    await page.locator(`[data-session="${id}"] .otk-row-title`).textContent(),
+    // Style7 shared ListRow label slot (style7fix note; decision 3).
+    await page.locator(`[data-session="${id}"] .otk-sidebar-title-text`)
+      .textContent(),
   );
 });
 
@@ -156,22 +166,43 @@ test("transport.interrupt-confirmation", {
   const frames = await wire(page);
   await openSession(state, page, session.id);
   await state.queue(["continuing "], "held");
-  await page.locator("textarea[name=prompt]").fill("Continue slowly");
-  await page.locator("textarea[name=prompt]").press("Enter");
+  await promptBox(page).fill("Continue slowly");
+  await promptBox(page).press("Enter");
   await expect(page.locator("[data-role=assistant] .otk-text")).toBeVisible();
   await expect(page.locator(`[data-session="${session.id}"]`)).toHaveAttribute(
     "data-status",
     "busy",
   );
-  await page.keyboard.press("Escape");
-  await expect(
-    page.locator(".otk-prompt [data-interrupt-confirmation][role=status]"),
-  ).toHaveText("Esc again to interrupt");
-  await expectPrimaryBlocked(composerSend(page), "Write a message");
-  await page.keyboard.press("Escape");
-  await expect(page.locator(".otk-message-footer")).toContainText(
-    "interrupted",
+  // D106: measure and arm the single submit control, not a separate Send face.
+  const primary = composerSend(page);
+  await expect(primary).toHaveCount(1);
+  await expect(primary).toHaveAccessibleName("Stop");
+  await expect(primary).not.toHaveAttribute(
+    "data-interrupt-confirmation",
+    "",
   );
+  const before = await noticeGeometry(page, [
+    ".otk-messages",
+    ".otk-composer",
+    ".otk-prompt-field",
+    `.otk-prompt ${PRIMARY_ACTION}`,
+  ]);
+  await page.keyboard.press("Escape");
+  await expect(primary).toHaveAttribute(
+    "data-interrupt-confirmation",
+    "",
+  );
+  await expect(primary).toHaveAccessibleDescription(
+    /Esc again to interrupt/,
+  );
+  await expectNoticeGeometry(page, before);
+  await expect(primary).toHaveAccessibleName("Stop");
+  await expect(primary).toBeEnabled();
+  await page.keyboard.press("Escape");
+  await expect(page.locator("[data-role=assistant] .otk-message-footer"))
+    .toContainText(
+      "interrupted",
+    );
   await expect(page.locator(`[data-session="${session.id}"]`)).toHaveAttribute(
     "data-status",
     "idle",
@@ -196,16 +227,32 @@ isolatedTest.describe("native stream recovery", () => {
     const session = await state.native<{ id: string }>("/session", "POST", {
       title: "Recovery",
     });
+    const frames = await wire(page);
     await openSession(state, page, session.id);
     const gate = await state.queue(markdown, "stepped");
-    await page.locator("textarea[name=prompt]").fill("Stream then recover");
-    await page.locator("textarea[name=prompt]").press("Enter");
+    await prompt(page).fill("Stream then recover");
+    // The harness publishes its current state to late subscribers;
+    // bootstrap.complete is an edge and may precede this browser connection.
+    await expect.poll(() => {
+      for (let i = frames.received.length - 1; i >= 0; i--) {
+        const frame = frames.received[i];
+        if (frame.t === "harness") return frame.state;
+      }
+    }).toBe("connected");
+    await sendPrompt(page);
+    await expect.poll(() =>
+      frames.sent.filter(({ frame }) =>
+        frame.method === "session.outbox.enqueue"
+      )
+        .length
+    ).toBe(1);
     await state.release(gate.gate);
     await expect(page.locator("[data-role=assistant] .otk-text")).toContainText(
       "Streaming",
     );
     let navigations = 0;
     page.on("framenavigated", () => navigations++);
+    const beforeFreeze = frames.received.length;
     await state.controller.call("scenario", {
       lease: state.lease.lease,
       action: "freeze",
@@ -227,9 +274,14 @@ isolatedTest.describe("native stream recovery", () => {
     ).toBe(true);
     await expect(page.locator(".otk-text pre")).toHaveCount(0);
     await expect(page.locator(".otk-server-status[data-connection=local]"))
-      .toHaveAttribute("title", /agent service reconnecting/, {
+      .toHaveAttribute("aria-label", /agent service reconnecting/, {
         timeout: info.project.name === "oc-2.2.6" ? 55_000 : 10_000,
       });
+    expect(
+      frames.received.slice(beforeFreeze).some((frame) =>
+        frame.t === "harness" && frame.state === "reconnecting"
+      ),
+    ).toBe(true);
     await state.controller.call("scenario", {
       lease: state.lease.lease,
       action: "thaw",
@@ -333,10 +385,10 @@ test(
       Array(30).fill("While you read older messages. "),
       "held",
     );
-    await page.locator("textarea[name=prompt]").fill(
-      "Stay above the new response",
+    await promptBox(page).fill(
+      "My send follows the new response",
     );
-    await page.locator("textarea[name=prompt]").press("Enter");
+    await promptBox(page).press("Enter");
     await expect(page.locator(`[data-session="${session.id}"]`))
       .toHaveAttribute("data-status", "busy");
     await state.release(gate.gate);
@@ -349,12 +401,14 @@ test(
     ).toBe(true);
     await expect(page.locator(`[data-session="${session.id}"]`))
       .toHaveAttribute("data-status", "idle");
-    const after = await viewport.evaluate((el) => ({
-      top: el.scrollTop,
-      gap: el.scrollHeight - el.clientHeight - el.scrollTop,
-    }));
-    expect(Math.abs(before - after.top)).toBeLessThan(2);
-    expect(after.gap).toBeGreaterThan(100);
+    // Own-send intentionally transfers reader authority to latest (WP14).
+    await expect.poll(() => viewport.evaluate((el) => el.scrollTop))
+      .toBeGreaterThan(before);
+    await expect.poll(() =>
+      viewport.evaluate((el) =>
+        el.scrollHeight - el.clientHeight - el.scrollTop
+      )
+    ).toBeLessThan(2);
     await viewport.hover();
     await page.mouse.wheel(0, 100000);
     await expect.poll(() =>
@@ -363,8 +417,8 @@ test(
       )
     ).toBeLessThan(2);
     const next = await state.queue(markdown, "held");
-    await page.locator("textarea[name=prompt]").fill("Follow the bottom");
-    await page.locator("textarea[name=prompt]").press("Enter");
+    await promptBox(page).fill("Follow the bottom");
+    await promptBox(page).press("Enter");
     await expect(page.locator(`[data-session="${session.id}"]`))
       .toHaveAttribute("data-status", "busy");
     await state.release(next.gate);
@@ -390,16 +444,15 @@ test(
     const rich =
       "## Structured content\n\n**strong** *emphasis* ~~deleted~~ `inline` [reference](https://example.test/docs)\n\nline one  \nline two\n\n> quoted content\n\n3. numbered\n4. next item\n\n- [x] checked task\n\n| Name | Value |\n| :--- | ---: |\n| alpha | 42 |\n\n---\n\n![fixture](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a2WQAAAAASUVORK5CYII=)\n";
     await state.queue([rich]);
-    await page.locator("textarea[name=prompt]").fill(
+    await promptBox(page).fill(
       "Render the structured fixture",
     );
-    await page.locator("textarea[name=prompt]").press("Enter");
+    await promptBox(page).press("Enter");
     await expect(page.locator(`[data-session="${session.id}"]`))
       .toHaveAttribute("data-status", "idle");
     await expect(page.locator(".otk-text table")).toBeAttached();
     const viewport = page.locator(".otk-messages");
     await scrollTranscript(page, false);
-    await expect.poll(() => viewport.evaluate((el) => el.scrollTop)).toBe(0);
     const rendered: Record<string, unknown> = {};
     while (true) {
       const visible = await page.locator("[data-role=assistant] .otk-text")

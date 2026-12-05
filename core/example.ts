@@ -1,8 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Harness } from "@otk/harness";
-import { OtkDb, Prefs, prefsMigrations, requestsMigrations } from "@otk/store";
+import { diagnosticsLog } from "./diagnostics-log.ts";
+import {
+  OtkDb,
+  Prefs,
+  prefsMigrations,
+  requestsMigrations,
+  sessionOwnersMigrations,
+} from "@otk/store";
 import {
   type CoreServer,
+  InstanceRegistry,
   prefsOptions,
   registerPrefs,
   registerPrompt,
@@ -18,17 +26,26 @@ export function serveBackend(
   cfg: ServiceConfig,
   staticRoot: string,
 ): Promise<CoreServer> {
+  const diagnostic = diagnosticsLog(cfg.log.level);
   const store = new OtkDb(cfg.state.path, [
     prefsMigrations,
     requestsMigrations,
-  ], cfg.storage);
+    sessionOwnersMigrations,
+  ], { ...cfg.storage, diagnostic: (message) => diagnostic("info", message) });
   try {
     const prefs = new Prefs(store, prefsOptions),
       rpc = new RpcRegistry(backend, store);
     registerSessions(rpc, backend);
     registerPrompt(rpc, backend); // No prompt RPCs when this capability is absent.
     registerPrefs(rpc, backend, prefs);
-    return startCore({ cfg, backend, store, prefs, rpc, staticRoot });
+    return startCore({
+      cfg,
+      instances: InstanceRegistry.standalone(backend),
+      store,
+      prefs,
+      rpc,
+      staticRoot,
+    });
   } catch (error) {
     store.close();
     throw error;

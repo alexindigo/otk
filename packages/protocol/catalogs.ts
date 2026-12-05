@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { PublicFailure } from "./requests.ts";
+import type {
+  ProjectCatalogKinds,
+  ProjectChunkKinds,
+} from "./catalogs/project.ts";
+export type { CatalogProject, CatalogRepository } from "./catalogs/project.ts";
 import type { PathSemantics } from "./paths.ts";
 import type {
   ConfigCatalogKinds,
@@ -66,9 +71,12 @@ export interface DirectoryCatalogKinds
     ResourceCatalogKinds,
     FileCatalogKinds,
     QuestionCatalogKinds,
-    ConfigCatalogKinds {}
+    ConfigCatalogKinds,
+    ProjectCatalogKinds {}
 export interface CatalogValue<T> {
   state: "digesting" | "ready" | "unavailable";
+  /** Additive transfer state. Legacy readers continue to see a digesting header. */
+  transferState?: "refreshing";
   revision: number;
   value?: T;
   failure?: PublicFailure;
@@ -83,20 +91,36 @@ export interface DirectoryCatalog {
   paths: PathSemantics;
   values: CatalogValues;
 }
+/** The lease owner's instance is part of every published catalog route. */
+export interface CatalogPublication extends DirectoryCatalog {
+  instance: string;
+}
+/** Routing identity of untagged catalog publications from older servers. */
+export const LEGACY_CATALOG_INSTANCE = "host";
 /** Subscription retains values; only an explicit per-kind intent admits acquisition. */
 export type CatalogDemandIntent = "warm" | "consumer";
 export interface CatalogDemand {
   kinds: (keyof DirectoryCatalogKinds)[];
   intent: CatalogDemandIntent;
 }
+interface CatalogLocation {
+  directory: string;
+  /** A captured lease target, independent of later view changes. */
+  instance?: string;
+  /** A pre-session picker may share a directory with the current composer. */
+  placement?: true;
+}
 export interface CatalogRpcMethods {
-  "catalogs.watch": { params: { directory: string }; result: DirectoryCatalog };
+  "catalogs.watch": {
+    params: CatalogLocation & { files?: true };
+    result: CatalogPublication;
+  };
   "catalogs.demand": {
-    params: { directory: string } & CatalogDemand;
+    params: CatalogLocation & CatalogDemand;
     result: null;
   };
   "catalogs.refresh": {
-    params: { directory: string; kinds?: (keyof DirectoryCatalogKinds)[] };
+    params: CatalogLocation & { kinds?: (keyof DirectoryCatalogKinds)[] };
     result: null;
   };
 }
@@ -105,6 +129,7 @@ export interface CatalogsCapability {
     directory: string,
     listener: (value: DirectoryCatalog) => void,
     signal: AbortSignal,
+    files?: true,
   ): Promise<DirectoryCatalog>;
   demand(
     directory: string,
@@ -136,14 +161,18 @@ export interface CatalogChunkKinds
     ResourceChunkKinds,
     FileChunkKinds,
     QuestionChunkKinds,
-    ConfigChunkKinds {}
+    ConfigChunkKinds,
+    ProjectChunkKinds {}
 export type CatalogChunk = {
   [K in keyof CatalogChunkKinds]: {
     t: "catalog.chunk";
     directory: string;
+    instance: string;
     generation: string;
     revision: number;
     transfer: string;
+    /** A complete last-good value, not the settled result of this generation's read. */
+    state?: "refreshing";
     part: number;
     last: boolean;
     kind: K;

@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import type { MessagePage, ModelRef, QuestionRequest } from "@otk/protocol";
+import {
+  type Info,
+  OpencodeV1Adapter,
+  opencodeV1SessionID,
+  type RawPart,
+} from "@otk/harness-opencode-v1";
+import {
+  type NativeMessage as V2Message,
+  type OpenCodeClient,
+  opencodeV2SessionID,
+  Transcript as V2Transcript,
+  type V2Client,
+} from "@otk/harness-opencode-v2-server";
+import { cfg } from "./config.ts";
+
+type AnsweredInput = {
+  version: string;
+  directory: string;
+  question: QuestionRequest;
+  answers: string[][];
+  model: ModelRef;
+  promptAt: number;
+  askAt: number;
+};
+const sessionID = "ses_visual_question";
+const promptID = "visual-child-message";
+const askID = "visual-question-reply";
+const resumeID = "visual-question-resume";
+const promptText = "Transcript for canonical-child";
+const replyText = "I will retain the full record.";
+
+function nativeQuestions(question: QuestionRequest) {
+  return question.questions.map(({ text, ...item }) => ({
+    ...item,
+    question: text,
+  }));
+}
+
+async function readV1(input: AnsweredInput): Promise<MessagePage> {
+  const id = opencodeV1SessionID.encode(sessionID);
+  const model = {
+    providerID: input.model.provider,
+    modelID: input.model.model,
+  };
+  const { question, answers, promptAt, askAt, directory } = input;
+  const started = askAt + 1_000, answered = askAt + 9_000;
+  const rows: { info: Info; parts: RawPart[] }[] = [{
+    info: {
+      id: promptID,
+      sessionID,
+      role: "user",
+      time: { created: promptAt },
+      agent: "build",
+      model: { ...model, variant: "high" },
+    },
+    parts: [{
+      id: "visual-child-text",
+      messageID: promptID,
+      sessionID,
+      type: "text",
+      text: promptText,
+    }],
+  }, {
+    info: {
+      id: askID,
+      sessionID,
+      role: "assistant",
+      parentID: promptID,
+      agent: "build",
+      ...model,
+      finish: "tool-calls",
+      time: { created: askAt, completed: answered },
+    },
+    parts: [{
+      id: "visual-question-part",
+      messageID: askID,
+      sessionID,
+      type: "tool",
+      tool: "question",
+      callID: question.id,
+      state: {
+        status: "completed",
+        input: { questions: nativeQuestions(question) },
+        metadata: { answers },
+        time: { start: started, end: answered },
+      },
+    }],
+  }, {
+    info: {
+      id: resumeID,
+      sessionID,
+      role: "assistant",
+      parentID: promptID,
+      agent: "build",
+      ...model,
+      finish: "stop",
+      time: { created: answered, completed: askAt + 10_000 },
+    },
+    parts: [{
+      id: "visual-question-continuation",
+      messageID: resumeID,
+      sessionID,
+      type: "text",
+      text: replyText,
+      time: { start: answered, end: askAt + 10_000 },
+    }],
+  }];
+  function fetchNative(url: RequestInfo | URL) {
+    const path = new URL(String(url)).pathname;
+    if (path === `/session/${sessionID}/message`) {
+      return Promise.resolve(Response.json(rows));
+    }
+    if (path === `/session/${sessionID}`) {
+      return Promise.resolve(Response.json({
+        id: sessionID,
+        directory,
+        title: "Confirm the composer layout",
+        projectID: "otk",
+        time: { created: promptAt, updated: askAt + 10_000 },
+      }));
+    }
+    throw new Error(`Unexpected visual V1 native read: ${path}`);
+  }
+  const adapter = new OpencodeV1Adapter(cfg(), undefined, fetchNative);
+  try {
+    return await adapter.core.snapshotMessages!(id, {});
+  } finally {
+    await adapter.core.stop();
+  }
+}
+
+async function readV2(input: AnsweredInput): Promise<MessagePage> {
+  const id = opencodeV2SessionID.encode(sessionID);
+  const model = { providerID: input.model.provider, id: input.model.model };
+  const { question, answers, promptAt, askAt, directory } = input;
+  const started = askAt + 1_000,
+    answered = askAt + 9_000,
+    completed = askAt + 10_000;
+  const rows: V2Message[] = [{
+    id: resumeID,
+    type: "assistant",
+    agent: "build",
+    model,
+    time: { created: answered, streamed: completed, completed },
+    content: [{ type: "text", text: replyText }],
+  }, {
+    id: askID,
+    type: "assistant",
+    agent: "build",
+    model,
+    time: { created: askAt, streamed: started, completed: answered },
+    content: [{
+      type: "tool",
+      id: question.id,
+      name: "question",
+      time: { created: started, ran: started, completed: answered },
+      state: {
+        status: "completed",
+        input: { questions: nativeQuestions(question) },
+        metadata: { answers },
+        content: [{ type: "text", text: "The user answered the question." }],
+      },
+    }],
+  }, {
+    id: promptID,
+    type: "user",
+    text: promptText,
+    time: { created: promptAt },
+  }];
+  // Stub only the native SDK responses. The production reader establishes
+  // chronology and classifies the records before the scene sees any message.
+  const api = {
+    message: { list: () => Promise.resolve({ data: rows, cursor: {} }) },
+    session: {
+      get: () =>
+        Promise.resolve({
+          id: sessionID,
+          projectID: "otk",
+          location: { directory },
+          title: "Confirm the composer layout",
+          time: { created: promptAt, updated: completed },
+        }),
+    },
+  };
+  const client = {
+    service: { version: input.version },
+    read: <T>(run: (api: OpenCodeClient) => Promise<T>) =>
+      run(api as unknown as OpenCodeClient),
+  } as V2Client;
+  const transcript = new V2Transcript({
+    client: () => client,
+    policy: cfg().messages,
+    content() {},
+    invalidated() {},
+    diagnostic(error) {
+      throw error;
+    },
+  });
+  try {
+    return await transcript.snapshot(id);
+  } finally {
+    transcript.release();
+  }
+}
+
+export function readAnsweredQuestion(
+  input: AnsweredInput,
+): Promise<MessagePage> {
+  return input.version.startsWith("1.") ? readV1(input) : readV2(input);
+}

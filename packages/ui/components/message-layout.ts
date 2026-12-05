@@ -1,12 +1,104 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { Part } from "@otk/protocol";
+import type { Message, Part, RunStatus } from "@otk/protocol";
+import type { TranscriptReply } from "@otk/client";
+import { isRunAttemptRecord, isRunFailureRecord } from "@otk/client";
 import type { PartPresentation } from "../registries/renderers.ts";
-import {
-  partFrames,
-  type PartGroup,
-  partGroups,
-  segmentWorkingTime,
-} from "./work-log.ts";
+
+interface PartGroup {
+  id: string;
+  parts: Part[];
+}
+
+export interface PartFrame {
+  id: string;
+  parts: Part[];
+  transcript: boolean;
+}
+type FramedMessage = Pick<Message, "id" | "role" | "parts"> & {
+  origin?: Extract<Message, { role: "user" }>["origin"];
+};
+/** Provider context is visible content, never a user prompt or prompt action. */
+export function messageLayoutRole(
+  message: Pick<FramedMessage, "role" | "origin">,
+): "user" | "assistant" | "context" {
+  return message.role === "assistant"
+    ? "assistant"
+    : message.role === "user" && message.origin === undefined
+    ? "user"
+    : "context";
+}
+
+export function messagePartPresentation(
+  part: Part,
+  value: PartPresentation,
+  status: RunStatus | undefined,
+): PartPresentation {
+  return isRunFailureRecord(status, part) ? { ...value, hidden: true } : value;
+}
+
+/** Frame membership without allocating a frame or evaluating copy source. */
+export function renderablePartPresentation(
+  part: Part,
+  presentation: (part: Part) => PartPresentation,
+  workProjectedSeparately = false,
+): PartPresentation | undefined {
+  if (isRunAttemptRecord(part)) return;
+  const value = presentation(part);
+  if (!value.hidden && !(workProjectedSeparately && value.work)) return value;
+}
+/** Feature-owned framing is separate from work grouping; mixed messages keep
+ * ordinary adjacent content together without enclosing transcript markers. */
+export function partFrames(
+  parts: Part[],
+  presentation: (part: Part) => PartPresentation,
+  workProjectedSeparately = false,
+): PartFrame[] {
+  const frames: PartFrame[] = [];
+  for (const part of parts) {
+    const value = renderablePartPresentation(
+      part,
+      presentation,
+      workProjectedSeparately,
+    );
+    if (!value) continue;
+    const transcript = value.frame === "transcript",
+      previous = frames.at(-1);
+    if (!transcript && previous && !previous.transcript) {
+      previous.parts.push(part);
+    } else frames.push({ id: part.id, parts: [part], transcript });
+  }
+  return frames;
+}
+/** One presentation contract for transcript frames and prompt navigation. */
+export function messageFrames(
+  message: FramedMessage,
+  presentation: (part: Part) => PartPresentation,
+): {
+  frames: PartFrame[];
+  userBubble: boolean;
+  prompt: boolean;
+  copyable: boolean;
+} {
+  let copyable = false;
+  const frames = partFrames(message.parts, (part) => {
+    const value = presentation(part);
+    copyable ||= value.copyable ?? !!value.text;
+    return value;
+  }, message.role === "assistant");
+  const role = messageLayoutRole(message);
+  const userBubble = role === "user" &&
+    frames.some((frame) => !frame.transcript);
+  return {
+    copyable,
+    userBubble,
+    frames: frames.length || message.role === "user" ? frames : [{
+      id: message.id,
+      parts: [],
+      transcript: false,
+    }],
+    prompt: role === "user" && userBubble,
+  };
+}
 
 export interface MessageLayout {
   frames: { id: string; transcript: boolean; groups: PartGroup[] }[];
@@ -30,9 +122,15 @@ export function createMessageLayout() {
     copyable: false,
   };
   let preference: string | undefined, previousRole = "", copyable = 0;
+  let previousInlineWork = false;
   let order: string[] = [];
-  let waits: Part[] = [];
-  const segments = new Map<string, { parts: Part[]; rows: Descriptor[] }>();
+  const segments = new Map<
+    string,
+    {
+      parts: Part[];
+      rows: Descriptor[];
+    }
+  >();
   const parts = new Map<string, Descriptor>();
   const slots = new Map<
     string,
@@ -40,15 +138,19 @@ export function createMessageLayout() {
   >();
   return {
     source: (id: string) => parts.get(id)?.messageID,
+    failure: (id: string) => parts.get(id)?.value.failure,
     update(
       id: string,
       role: string,
-      input: readonly { messageID: string; parts: Part[] }[],
+      input: readonly TranscriptReply["segments"][number][],
       version: string,
       present: (part: Part) => PartPresentation,
+      inlineWork = false,
     ): MessageLayout {
       const changedPreferences = preference !== version;
-      let structural = role !== previousRole || order.length !== input.length ||
+      let structural = role !== previousRole ||
+        inlineWork !== previousInlineWork ||
+        order.length !== input.length ||
         input.some((segment, i) => segment.messageID !== order[i]);
       const replacements: { before: Descriptor; after: Descriptor }[] = [];
       for (const segment of input) {
@@ -70,8 +172,7 @@ export function createMessageLayout() {
           if (
             !before || !!before.value.hidden !== !!value.hidden ||
             before.value.frame !== value.frame ||
-            !!before.value.work !== !!value.work ||
-            !!before.value.required !== !!value.required
+            !!before.value.work !== !!value.work
           ) structural = true;
           if (before) replacements.push({ before, after });
           parts.set(part.id, after);
@@ -81,21 +182,19 @@ export function createMessageLayout() {
           !old || old.rows.length !== rows.length ||
           rows.some((row, i) => row.part.id !== old.rows[i].part.id)
         ) structural = true;
-        segments.set(segment.messageID, { parts: segment.parts, rows });
+        segments.set(segment.messageID, {
+          parts: segment.parts,
+          rows,
+        });
       }
       preference = version;
       previousRole = role;
-      const waitsChanged = replacements.some(({ before, after }) =>
-        before.value.timing?.waitsForUser || after.value.timing?.waitsForUser
-      );
+      previousInlineWork = inlineWork;
       if (structural) {
         const rows = input.flatMap((segment) =>
           segments.get(segment.messageID)!.rows
         );
         const retained = new Set(rows.map((row) => row.part.id));
-        waits = rows.filter((row) => row.value.timing?.waitsForUser).map((
-          row,
-        ) => row.part);
         for (const key of parts.keys()) {
           if (!retained.has(key)) parts.delete(key);
         }
@@ -107,19 +206,18 @@ export function createMessageLayout() {
         const frames = partFrames(
           rows.map((row) => row.part),
           (part) => parts.get(part.id)!.value,
-          role === "assistant",
+          role === "assistant" && !inlineWork,
         );
         if (!frames.length && role === "assistant") {
           frames.push({ id, parts: [], transcript: false });
         }
         const usedGroups = new Set<string>(), usedFrames = new Set<string>();
         const next = frames.map((frame) => {
-          const groups = partGroups(
-            frame.parts,
-            (part) => role === "assistant" ? parts.get(part.id)!.value : {},
-            waits,
-          );
-          // Prepending a work prefix keeps an already-known fold's identity.
+          const groups = frame.parts.map((part): PartGroup => ({
+            id: part.id,
+            parts: [part],
+          }));
+          // Prepending source keeps already-measured prose identities.
           for (const group of groups) {
             const known = group.parts.map((part) => slots.get(part.id)).find((
               slot,
@@ -146,11 +244,11 @@ export function createMessageLayout() {
         });
         slots.clear();
         next.forEach((frame, f) =>
-          frame.groups.forEach((group, g) =>
+          frame.groups.forEach((group, g) => {
             group.parts.forEach((part, index) =>
               slots.set(part.id, { frame: f, group: g, index })
-            )
-          )
+            );
+          })
         );
         order = input.map((segment) => segment.messageID);
         const userBubble = role === "user" &&
@@ -162,11 +260,6 @@ export function createMessageLayout() {
           copyable: copyable > 0,
         };
         return state;
-      }
-      if (waitsChanged) {
-        waits = [...parts.values()].filter((row) =>
-          row.value.timing?.waitsForUser
-        ).map((row) => row.part);
       }
       let frames = state.frames;
       const changedFrames = new Set<number>(),
@@ -188,41 +281,13 @@ export function createMessageLayout() {
       for (const { before, after } of replacements) {
         copyable += Number(after.copyable) - Number(before.copyable);
         const slot = slots.get(after.part.id);
-        if (
-          !slot ||
-          before.part === after.part &&
-            before.value.timing === after.value.timing
-        ) continue;
+        if (!slot || before.part === after.part) continue;
         writable(slot.frame, slot.group).parts[slot.index] = after.part;
       }
-      for (const key of changedGroups) {
-        const [f, g] = key.split(":").map(Number);
-        const group = frames[f].groups[g];
-        if (group.work) {
-          group.workingMs = segmentWorkingTime(
-            group.parts,
-            (part) => parts.get(part.id)!.value,
-            waits,
-          );
-        }
-      }
-      if (waitsChanged) {
-        for (let f = 0; f < frames.length; f++) {
-          for (let g = 0; g < frames[f].groups.length; g++) {
-            const group = frames[f].groups[g];
-            if (!group.work || changedGroups.has(`${f}:${g}`)) continue;
-            const workingMs = segmentWorkingTime(
-              group.parts,
-              (part) => parts.get(part.id)!.value,
-              waits,
-            );
-            if (workingMs !== group.workingMs) {
-              writable(f, g).workingMs = workingMs;
-            }
-          }
-        }
-      }
-      if (frames !== state.frames || state.copyable !== (copyable > 0)) {
+      if (
+        frames !== state.frames ||
+        state.copyable !== (copyable > 0)
+      ) {
         state = { ...state, frames, copyable: copyable > 0 };
       }
       return state;

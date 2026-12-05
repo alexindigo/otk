@@ -1,20 +1,32 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { randomID } from "@otk/protocol";
+import {
+  isCancellation,
+  operationFailureDetail,
+  randomID,
+  REQUEST_WINDOW_EXPIRED_FACTS,
+} from "@otk/protocol";
 import {
   contextualFailure,
   failureFeedback,
+  failureOccurrence,
   type FailurePlacement,
   type FailurePresentation,
   FailurePresenter,
   type Feedback,
+  FeedbackFailure,
   type FeedbackOwner,
   GENERIC_FAILURE_REASON,
+  inheritFailureOccurrence,
+  localFailureCause,
+  sameView,
+  unconfirmedHeading,
 } from "./failures.ts";
 import type {
   FailureFacts,
   FailureTarget,
   PublicFailure,
   RequestMetadataRegistry,
+  SessionErrorState,
 } from "@otk/protocol";
 import {
   createRequestMetadata,
@@ -22,12 +34,16 @@ import {
   MAX_UPLOAD_BYTES,
   publicFailureReason,
 } from "@otk/protocol";
-import { hashFor } from "./session.ts";
+import { hashFor, type Selection } from "./session.ts";
+import type { SessionDelivery } from "./session-delivery.ts";
+import type { TranscriptState } from "./transcript.ts";
 import { sessionTitle } from "./session-title.ts";
-import { projectHash, projectName } from "./project-navigation.ts";
+import { projectHash } from "./project-navigation.ts";
+import { folderName } from "./project-names.ts";
 import type { Note } from "./notifications.ts";
+import type { PendingCreationTarget } from "./task-navigation.ts";
 import { localFailure, RequestFailure, RequestReleased } from "./failures.ts";
-import type { RequestTracker } from "./requests.ts";
+import type { OperationState, RequestTracker } from "./requests.ts";
 import { bootstrapRequestMetadata } from "./bootstrap-request-metadata.ts";
 
 /** Shipped failure vocabulary. The reusable presenter itself has no feature list. */
@@ -44,7 +60,7 @@ export function createFailurePresenter(): FailurePresenter {
       label: target.sessionID
         ? sessionTitle(target.sessionID, target.label)
         : target.directory
-        ? target.label || projectName(target.directory)
+        ? target.label || folderName(target.directory)
         : target.label || "OTK",
       href: target.sessionID
         ? hashFor({
@@ -56,7 +72,7 @@ export function createFailurePresenter(): FailurePresenter {
           sidecarId: target.sidecarId ?? "local",
           directory: target.directory,
         })
-        : "#/",
+        : undefined,
     }),
   });
   presenter.register(
@@ -68,6 +84,17 @@ export function createFailurePresenter(): FailurePresenter {
     text: notice.facts?.reason ??
       "This feature isn't available on this server.",
   }));
+  presenter.register("revert.permanence", () => ({
+    kind: "info",
+    text: "Sending makes the revert permanent",
+  }));
+  presenter.register(
+    "storage.recovered",
+    () => ({
+      kind: "info",
+      text: "Observation was interrupted; current state is being refreshed.",
+    }),
+  );
   const contribute = (codes: string[], text: string, field?: string) => {
     for (const code of codes) {
       presenter.register(code, () => ({ kind: "error", text, field }));
@@ -113,7 +140,7 @@ export function createFailurePresenter(): FailurePresenter {
   );
   contribute(
     ["request.expired"],
-    "The old result is no longer retained. Review the current state before starting again",
+    REQUEST_WINDOW_EXPIRED_FACTS.reason,
   );
   contribute(
     ["request.capacity"],
@@ -138,20 +165,42 @@ export function failureValue(
 ): FailureValue {
   return actionFeedback(cause, context) ?? "";
 }
+/** The attachment is the failed subject, not the session that contains it. */
+export function attachmentFailure(cause: unknown, name: string): FailureValue {
+  const facts = { actionLabel: "Reading attachment", target: { label: name } };
+  return typeof cause === "string"
+    ? errorFeedback(cause, facts) ?? ""
+    : failureValue(cause, facts);
+}
+/** Inline input guidance is not an operation failure or a diagnostic. */
+export function validationFeedback(text: string): Feedback {
+  return { kind: "error", text };
+}
+
 /** A feature-authored validation reason or an already-owned failure value. */
 export function errorFeedback(
   value: string | Feedback | undefined,
   context?: FailureFacts,
+  occurrenceSource?: object,
 ): Feedback | undefined {
   if (!value) return;
+  if (typeof value !== "string" && (value.kind !== "error" || value.failure)) {
+    return value;
+  }
+  const text = typeof value === "string" ? value : value.text;
+  const raw: PublicFailure = {
+    code: "action.validation",
+    retry: "new-intent",
+    diagnosticID: typeof value === "string"
+      ? "validation"
+      : value.diagnosticID ?? "validation",
+    facts: { ...context, reason: text },
+  };
+  const source = occurrenceSource ?? (typeof value === "string" ? raw : value);
+  const described = shipped.describe(inheritFailureOccurrence(source, raw));
   return typeof value === "string"
-    ? shipped.describe({
-      code: "action.validation",
-      retry: "new-intent",
-      diagnosticID: "validation",
-      facts: { ...context, reason: value },
-    })
-    : value;
+    ? described
+    : { ...value, failure: described.failure };
 }
 /** Error-only ports carry the original structured failure, not its rendered text. */
 export function feedbackError(value: Feedback): RequestFailure {
@@ -161,6 +210,7 @@ export function feedbackError(value: Feedback): RequestFailure {
         code: "action.local",
         retry: "new-intent",
         diagnosticID: value.diagnosticID ?? randomID(),
+        facts: { reason: value.text },
       },
   );
 }
@@ -185,31 +235,262 @@ export function isFeedback(value: unknown): value is Feedback {
   return !!value && typeof value === "object" && "kind" in value &&
     "text" in value;
 }
-/** Notification surfaces borrow the same owner and rule as inline feedback. */
-export function failureNote(
+declare const operationReport: unique symbol;
+type OperationReportOptions = {
+  /** A retained record owns the full detail; publish only its reason and link. */
+  referenceOnly?: boolean;
+  readonly facts?: FailureFacts;
+  readonly occurrence?: string;
+  readonly taskID?: string;
+  readonly pendingCreation?: PendingCreationTarget;
+  readonly severity?: "recovery" | "quiet";
+  readonly recover?: { readonly label: string; run(): void | Promise<void> };
+  readonly discard?: { readonly label: string; run(): void | Promise<void> };
+  readonly dismiss?: () => void;
+};
+type OperationNoticeKind = "conflict" | "warning" | "info" | "error";
+/** A producer submits facts, not a delivery. Only the notification owner
+ * converts this capability to a card. */
+export type OperationReport =
+  & OperationReportOptions
+  & {
+    readonly [operationReport]: true;
+    readonly cause: unknown;
+    readonly group?: true;
+  }
+  & (
+    | { readonly kind: "failure"; readonly title?: never }
+    | { readonly kind: OperationNoticeKind; readonly title: string }
+    | { readonly kind: "warning"; readonly title?: never }
+  );
+export type OperationReportPort = (
+  report: OperationReport,
+) => void | (() => void);
+
+export function operationNotice(
+  kind: OperationNoticeKind,
+  title: string,
+  input: OperationReportOptions & { cause?: unknown } = {},
+): OperationReport {
+  const { cause, occurrence, ...options } = input;
+  return {
+    ...options,
+    cause,
+    occurrence: occurrence ?? (cause === undefined ? randomID() : undefined),
+    kind,
+    title,
+  } as OperationReport;
+}
+
+/** Shared catches also receive classified refusals and indeterminate receipts. */
+export function operationFailure(
+  cause: unknown,
+  input: OperationReportOptions & { group?: true } = {},
+): OperationReport {
+  const feedback = cause instanceof FeedbackFailure ? cause.feedback : cause;
+  const failure = cause instanceof RequestFailure
+    ? cause.failure
+    : isFeedback(feedback)
+    ? feedback.failure?.value
+    : undefined;
+  if (failure?.code === "project.conflict") {
+    return operationNotice("conflict", "Project settings changed elsewhere", {
+      ...input,
+      cause,
+      occurrence: input.occurrence ?? failure.diagnosticID,
+    });
+  }
+  if (failure?.code === "request.conflict") {
+    return operationNotice("conflict", "Request conflict", {
+      ...input,
+      cause,
+      occurrence: input.occurrence ?? failure.diagnosticID,
+    });
+  }
+  const outcome = failure?.facts?.outcome ?? input.facts?.outcome;
+  if (
+    outcome === "unknown" || outcome === "unavailable" ||
+    failure?.code === "native.unknown"
+  ) return { ...input, cause, kind: "warning" } as OperationReport;
+  return { ...input, cause, kind: "failure" } as OperationReport;
+}
+
+/** Project a tracked failure without replaying a dismissed legacy send. */
+export function trackedOperationReport(
+  state: Readonly<OperationState>,
+  tracker: Pick<RequestTracker, "dismissFeedback">,
+  sidecarId: string,
+): OperationReport | undefined {
+  if (state.phase !== "failed" || !state.error || state.presentation) return;
+  const send = state.method === "session.prompt";
+  if (send && state.feedbackDismissed) return;
+  function dismissSend() {
+    tracker.dismissFeedback(state);
+  }
+  return operationFailure(new RequestFailure(state.error), {
+    facts: {
+      ...state.facts,
+      action: state.facts?.action ?? state.method,
+      target: { ...state.facts?.target, sidecarId },
+    },
+    group: state.method === "session.rename" ? true : undefined,
+    dismiss: send ? dismissSend : undefined,
+  });
+}
+
+export function operationFailureNote(
+  report: OperationReport,
+): Note | undefined {
+  const kind = report.kind === "failure" ? "error" : report.kind;
+  const pending = report.pendingCreation;
+  const operation = (target?: FailureTarget): Note["operation"] => ({
+    ...target,
+    taskID: report.taskID,
+    ...pending,
+  });
+  const pendingAction = pending && {
+    label: "New session",
+    command: "session.open-pending",
+    args: pending,
+  };
+  const lifetime = kind === "info" ||
+      (kind !== "conflict" && report.severity === "quiet")
+    ? "timed"
+    : "sticky";
+  if (report.cause === undefined && report.title !== undefined) {
+    const target = report.facts?.target;
+    return {
+      id: `operation/${target?.sidecarId ?? "local"}/${report.occurrence}`,
+      dismissalKey: report.occurrence,
+      kind,
+      lifetime,
+      title: report.title,
+      body: report.facts?.reason,
+      operation: operation(target),
+      actions: pendingAction ? [pendingAction] : [],
+    };
+  }
+  const grouped = report.kind === "failure" && report.group &&
+    !report.recover && !report.discard &&
+    !report.occurrence;
+  const failureValue = noticeFailure(report.cause, report.facts);
+  if (!failureValue) return;
+  const { reason, details: authoredDetails } = failureValue.facts ?? {};
+  const hasCause = localFailureCause(failureValue) != null ||
+    report.cause instanceof RequestFailure && report.cause.cause != null;
+  const usable = (text: string | undefined) =>
+    text?.trim() && text.trim() !== GENERIC_FAILURE_REASON ? text : undefined;
+  const publicReason = usable(reason);
+  // Diagnostics can be available without permission to display exception prose.
+  const note = presentFailureNote(
+    hasCause
+      ? inheritFailureOccurrence(failureValue, {
+        ...failureValue,
+        facts: {
+          ...failureValue.facts,
+          reason: publicReason,
+          details: usable(authoredDetails) ??
+            (publicReason ? undefined : "A diagnostic ID is available."),
+        },
+      })
+      : failureValue,
+    !grouped,
+  );
+  const failure = notificationFailure(note)!;
+  // Explicit notices describe what happened. Only failures borrow the failure
+  // heading; an indeterminate receipt borrows the pending heading.
+  const title = report.title ??
+    (report.kind === "warning"
+      ? unconfirmedHeading(failure.action)
+      : failure.heading);
+  const { occurrence: _occurrence, ...details } = failure;
+  const diagnostic = operationFailureDetail(
+    failure.value,
+    failure.value.diagnosticSource === "server" ? "server" : "browser",
+  );
+  const target = failure.value.facts?.target;
+  // Validation is a display sentinel, not a diagnostic identity. Two local
+  // refusals can use it without sharing a delivery or dismissal episode.
+  const occurrence = report.occurrence ??
+    (failure.value.diagnosticID === "validation"
+      ? failureOccurrence(failure.value)
+      : failure.value.diagnosticID);
+  return {
+    ...note,
+    kind,
+    title,
+    detail: {
+      kind: "failure",
+      value: {
+        ...details,
+        heading: title,
+        reason: report.title
+          ? report.facts?.reason ?? details.reason
+          : details.reason,
+        details: diagnostic,
+      },
+    },
+    id: grouped
+      ? `operation/${note.id}`
+      : `operation/${target?.sidecarId ?? "local"}/${occurrence}`,
+    operation: operation(target),
+    actions: pendingAction ? [pendingAction] : note.actions,
+    dismissalKey: grouped ? note.dismissalKey : occurrence,
+    lifetime,
+  };
+}
+function noticeFailure(
   cause: unknown,
   context?: FailureFacts,
-): Note | undefined {
-  if (cause instanceof RequestReleased) return;
-  if (isFeedback(cause) && cause.failure) {
-    cause = new RequestFailure(cause.failure.value);
+): PublicFailure | undefined {
+  if (cause instanceof RequestReleased || isCancellation(cause)) return;
+  if (cause instanceof FeedbackFailure) cause = cause.feedback;
+  if (isFeedback(cause)) {
+    if (cause.failure) cause = new RequestFailure(cause.failure.value);
+    else if (cause.kind === "error" || cause.kind === "info") {
+      cause = new RequestFailure(inheritFailureOccurrence(cause, {
+        code: "action.local",
+        retry: "new-intent",
+        diagnosticID: cause.diagnosticID ?? randomID(),
+        facts: { ...context, reason: cause.text },
+      }));
+    } else return;
   }
-  const failure: PublicFailure = cause instanceof RequestFailure
+  return cause instanceof RequestFailure
     ? contextualFailure(cause.failure, context)
     : localFailure(
       cause,
       (id, error) => console.error("Action diagnostic", id, error),
       context,
     );
-  const feedback = shipped.present(failure, { surface: "notification" });
+}
+
+/** Notification surfaces borrow the same owner and rule as inline feedback. */
+export function failureNote(
+  cause: unknown,
+  context?: FailureFacts,
+): Note | undefined {
+  const failure = noticeFailure(cause, context);
+  return failure && presentFailureNote(failure);
+}
+
+function presentFailureNote(failure: PublicFailure, isolate = false): Note {
+  const placement = { surface: "notification" } as const;
+  const feedback = isolate
+    ? shipped.describe(failure, placement)
+    : shipped.present(failure, placement);
+  // Delivery compares public facts. The notification itself owns occurrence.
+  const { occurrence: _occurrence, ...value } = feedback.failure!;
   const target = failure.facts?.target;
   return {
-    id: `failure/${feedback.identity}`,
+    id: failure.code.startsWith("storage.")
+      ? `storage/${target?.sidecarId ?? "local"}`
+      : `failure/${feedback.identity}`,
     kind: feedback.kind === "error" ? "error" : "info",
     dismissalKey: `failure/${feedback.failure!.count}`,
     dismissOnView: false,
     title: feedback.text,
-    detail: { kind: "failure", value: feedback.failure },
+    detail: { kind: "failure", value },
     sessionRef: target?.sessionID
       ? { sidecar: target.sidecarId ?? "local", session: target.sessionID }
       : undefined,
@@ -226,14 +507,52 @@ export function failureNote(
       : [],
   };
 }
+
+/** One replaceable server-storage failure, projected through the normal owner. */
+export function storageFailureNote(
+  sidecarId: string,
+  state: import("@otk/protocol").StorageState,
+): Note | undefined {
+  const failure = state.degraded ? state.failure : state.gap
+    ? {
+      code: "storage.recovered",
+      retry: "none" as const,
+      diagnosticID: `storage-recovered-${state.gap}`,
+    }
+    : undefined;
+  if (!failure) return;
+  const note = operationFailureNote(
+    state.degraded
+      ? operationFailure(new RequestFailure(failure), {
+        facts: { target: { sidecarId } },
+      })
+      : operationNotice("info", "Storage is available again", {
+        cause: new RequestFailure(failure),
+        occurrence: failure.diagnosticID,
+        facts: { target: { sidecarId } },
+      }),
+  );
+  return note &&
+    {
+      ...note,
+      id: `storage/${sidecarId}`,
+      dismissalKey: `storage/${state.gap}`,
+    };
+}
 /** The generic notification registry carries opaque feature detail only. */
 export function notificationFailure(
   note: Note,
 ): FailurePresentation | undefined {
   const detail = note.detail as
-    | { kind?: string; value?: FailurePresentation }
+    | { kind?: string; value?: Omit<FailurePresentation, "occurrence"> }
     | undefined;
-  return detail?.kind === "failure" ? detail.value : undefined;
+  if (detail?.kind === "failure" && detail.value) {
+    return { ...detail.value, occurrence: note.id } as FailurePresentation;
+  }
+  if (note.kind !== "error") return;
+  const failure = errorFeedback(note.body || GENERIC_FAILURE_REASON)!.failure!;
+  // A notification title is already an outcome heading, not an action verb.
+  return { ...failure, heading: note.title, action: note.title };
 }
 export function sessionFailure(
   observation: import("@otk/protocol").ErrorObservation | undefined,
@@ -242,7 +561,7 @@ export function sessionFailure(
 ): PublicFailure | undefined {
   if (!observation && !reason) return;
   const prior = observation?.failure;
-  return {
+  const failure: PublicFailure = {
     code: prior?.code ?? "session.failure",
     retry: prior?.retry ?? "none",
     diagnosticID: prior?.diagnosticID ?? observation?.id ??
@@ -260,12 +579,59 @@ export function sessionFailure(
       status: prior?.facts?.status ?? observation?.status,
     },
   };
+  return observation ? inheritFailureOccurrence(observation, failure) : failure;
 }
 export function presentFailure(
   failure: import("@otk/protocol").PublicFailure,
   placement?: FailurePlacement,
 ): Feedback {
   return shipped.present(failure, placement);
+}
+
+/** The reply line presents only the verdict published by the harness. */
+export function runStatusFeedback(
+  status: import("@otk/protocol").RunStatus | undefined,
+  openWork?: () => void,
+): Feedback | undefined {
+  if (status?.state === "retrying") {
+    return {
+      kind: "pending",
+      text: `Retrying (attempt ${status.attempt})`,
+      action: openWork ? { label: "Work log", run: openWork } : undefined,
+    };
+  }
+  if (status?.state !== "failed") return;
+  const text = `Failed: ${status.cause}`;
+  const described = presentFailure(
+    status.failure ?? {
+      code: "native.execution",
+      retry: "none",
+      diagnosticID: "validation",
+      facts: { reason: status.cause },
+    },
+  );
+  return {
+    ...described,
+    text,
+    action: undefined,
+    failure: described.failure && {
+      ...described.failure,
+      heading: text,
+      reference: undefined,
+      target: { label: "" },
+    },
+  };
+}
+
+/** Keep the native record for Source and Details, but paint it only once. */
+export function isRunFailureRecord(
+  status: import("@otk/protocol").RunStatus | undefined,
+  part: import("@otk/protocol").Part,
+): boolean {
+  return part.kind === "external" && !!part.failure &&
+    (part.failure.facts?.runVerdict === true ||
+      status?.state === "failed" &&
+        part.failure.diagnosticID === status.failure?.diagnosticID);
 }
 /**
  * A session view's composer-origin pointer: its own composer feedback, or the
@@ -276,13 +642,31 @@ export function presentFailure(
 export function composerPointer(
   failures: readonly PublicFailure[],
   view: FailureTarget | undefined,
-  local?: Feedback,
+  local: Feedback | undefined,
+  hasRecord: (messageID: string) => boolean,
 ): Feedback | undefined {
-  if (local) return local;
+  const placement = { surface: "feedback", view, hasRecord } as const;
+  if (local) {
+    const value = local.failure;
+    if (!value?.value.facts?.record) return local;
+    const shown = shipped.describe(value.value, placement);
+    return {
+      ...local,
+      text: shown.text,
+      failure: {
+        ...shown.failure!,
+        occurrence: value.occurrence,
+        count: value.count,
+        occurrences: value.occurrences,
+      },
+    };
+  }
   for (const failure of failures) {
-    if (failure.facts?.origin !== "composer") continue;
-    const shown = shipped.describe(failure, { surface: "feedback", view });
-    if (shown.failure?.reference) return shown;
+    if (
+      failure.facts?.origin !== "composer" || !failure.facts.record ||
+      !sameView(failure.facts.target, view)
+    ) continue;
+    return shipped.describe(failure, placement);
   }
   return local;
 }
@@ -290,7 +674,8 @@ export function composerPointer(
 export function sessionComposerFeedback(
   state: import("@otk/protocol").SessionErrorState | undefined,
   view: FailureTarget | undefined,
-  local?: Feedback,
+  local: Feedback | undefined,
+  hasRecord: (messageID: string) => boolean,
 ): Feedback | undefined {
   return composerPointer(
     (state?.observations ?? []).flatMap((observation) => {
@@ -305,6 +690,7 @@ export function sessionComposerFeedback(
     }),
     view,
     local,
+    hasRecord,
   );
 }
 export function placeFailure(
@@ -315,7 +701,205 @@ export function placeFailure(
   return shipped.place(failure, placement, occupant);
 }
 
+export interface SessionFailurePlacement {
+  readonly target: Pick<Selection, "sidecarId" | "sessionID">;
+  readonly composerProgress?: string;
+  readonly composerCommandProgress?: string;
+  readonly composerRecord?: Feedback;
+  readonly takeoverFeedback?: Feedback;
+  readonly sessionRecord?: {
+    feedback: Feedback;
+    revision: number;
+  };
+  /** Neutral availability readouts. The operation's error belongs to Toast. */
+  readonly emptyPage?: Feedback;
+  readonly earlierPage?: Feedback;
+}
+
+export function composerCommandProgress(
+  feedback?: Feedback,
+): string | undefined {
+  const method = feedback?.method ?? feedback?.failure?.value.facts?.action;
+  if (
+    feedback?.kind === "pending" &&
+    (method === "session.shell" || method === "session.command" ||
+      method === "session.compact")
+  ) return feedback.text;
+}
+
+/** Place retained native facts once; operations keep their frame reporter. */
+export function sessionFailurePlacement(input: {
+  target: SessionFailurePlacement["target"] & FailureTarget;
+  diagnostics?: SessionErrorState;
+  local?: Feedback;
+  transcript: Pick<TranscriptState, "messageIDs" | "retryOlderPage"> & {
+    messagesByID?: TranscriptState["messagesByID"];
+    gaps?: readonly { failure?: FailureValue }[];
+  };
+  pageFailure?: string | FailureValue;
+  delivery?: Pick<SessionDelivery, "ownsFailure"> & {
+    state: Pick<SessionDelivery["state"], "receipts">;
+  };
+  retry?(): void;
+}): SessionFailurePlacement {
+  const { target, diagnostics, local, transcript, pageFailure, delivery } =
+    input;
+  const observations = (diagnostics?.observations ?? []).filter((item) => {
+    if (item.cleared || item.source !== "event" || !item.failure) return false;
+    const { facts, diagnosticID } = item.failure;
+    // 2.229 / D105: a verdict's diagnostic cannot grow a second outlet even
+    // when its turn is reverted, paged out, or not yet acquired.
+    if (facts?.runVerdict) return false;
+    const row = facts?.record &&
+      transcript.messagesByID?.[facts.record.messageID];
+    if (
+      row?.role === "context" && row.runStatus?.state === "failed" &&
+      row.runStatus.failure?.diagnosticID === diagnosticID
+    ) return false;
+    return (!facts?.target?.sessionID ||
+      facts.target.sessionID === target.sessionID) &&
+      (!facts?.target?.sidecarId ||
+        facts.target.sidecarId === target.sidecarId) &&
+      !delivery?.ownsFailure(diagnosticID);
+  });
+  const hasRecord = (id: string) => transcript.messageIDs.includes(id);
+  const composer = sessionComposerFeedback(
+    diagnostics && {
+      ...diagnostics,
+      observations: observations.filter(({ failure }) =>
+        failure?.code === "native.execution" || !!failure?.facts?.record
+      ),
+    },
+    target,
+    local?.failure || local?.kind === "error" ? undefined : local,
+    hasRecord,
+  );
+  const progress = composer?.kind === "pending" ||
+    composer?.kind === "connection";
+  const observation = observations.find(({ failure }) =>
+    failure?.code === "native.execution" ||
+    failure?.facts?.origin !== "composer" && !!failure?.facts?.record
+  );
+  const failure = observation &&
+      (!composer?.diagnosticID ||
+        composer.diagnosticID !== observation.failure?.diagnosticID)
+    ? sessionFailure(observation, undefined, {
+      actionLabel: "Running session",
+      target,
+    })
+    : undefined;
+  const feedback = failure && placeFailure(failure, {
+    surface: "session",
+    view: target,
+    hasRecord,
+  }, composer);
+  const hasRows = transcript.messageIDs.length > 0;
+  const pageReadout = (description: string, retry = input.retry): Feedback => ({
+    kind: "info",
+    text: "Messages unavailable",
+    action: retry && { label: "Retry messages", description, run: retry },
+  });
+  return {
+    target,
+    composerProgress: progress ? composer.text : undefined,
+    composerCommandProgress: composerCommandProgress(composer),
+    composerRecord: progress ? undefined : composer,
+    takeoverFeedback: composer,
+    sessionRecord: feedback && diagnostics &&
+      { feedback, revision: diagnostics.revision },
+    emptyPage: pageFailure && !hasRows && !delivery?.state.receipts.length
+      ? pageReadout("Missing messages - retry loading the conversation.")
+      : undefined,
+    earlierPage: pageFailure && hasRows &&
+        !transcript.gaps?.some((gap) => gap.failure === pageFailure)
+      ? pageReadout(
+        transcript.retryOlderPage
+          ? "Earlier messages - retry loading the previous page of this conversation."
+          : "Messages - retry refreshing this conversation.",
+        transcript.retryOlderPage,
+      )
+      : undefined,
+  };
+}
+
+/** D74: a run has a short inline witness; the panel owns its full record. */
+export function workFailureFeedback(
+  run: { label: string; failure?: PublicFailure; failureReason?: string },
+  show?: () => void,
+): Feedback {
+  const heading = `${run.label} failed`;
+  const feedback = (run.failure && placeFailure(run.failure, "record")) ??
+    errorFeedback(run.failureReason ?? heading)!;
+  const reason = feedback.failure?.reason ?? feedback.text;
+  return {
+    ...feedback,
+    text: reason === heading ? heading : `${heading}: ${reason}`,
+    failure: { ...feedback.failure!, heading },
+    action: show && {
+      label: "Show in Work log",
+      description: "Failure record - open it in the Work log.",
+      run: show,
+    },
+  };
+}
+
 /** Target-bound presentation outlives any mounted view and borrows request state. */
+export function isQuestionResponse(method: string): boolean {
+  return method === "question.reply" || method === "question.reject";
+}
+
+export function requestFeedback(
+  state: Readonly<OperationState>,
+  metadata: RequestMetadataRegistry,
+  tracker: RequestTracker,
+): Feedback | undefined {
+  if (state.presentation === "delivery") return;
+  if (state.presentation === "delivery-result" && state.error) return;
+  const identified = (value: Feedback): Feedback => ({
+    ...value,
+    identity: state.ref.key,
+    method: state.method,
+  });
+  if (state.phase === "released" || state.phase === "succeeded") return;
+  if (state.error) {
+    if (state.feedbackDismissed) return;
+    const shown = shipped.place(state.error, {
+      surface: "feedback",
+      view: state.error.facts?.target,
+    });
+    if (!shown) return;
+    return {
+      ...shown,
+      identity: state.ref.key,
+      diagnosticID: state.error.diagnosticID,
+      ...(state.phase === "failed" && !state.error.facts?.record
+        ? { dismiss: () => tracker.dismissFeedback(state) }
+        : {}),
+    };
+  }
+  if (state.connection === "authentication-required") {
+    return identified({
+      kind: "connection",
+      text: "Sign in to continue checking this action",
+    });
+  }
+  if (state.connection !== "connected") {
+    return identified(
+      shipped.connection(state.connection === "client-outdated"),
+    );
+  }
+  if (
+    state.progress && state.progress.code !== "working" &&
+    state.progress.code !== "queued"
+  ) {
+    return identified(shipped.progress(state.progress));
+  }
+  return identified({
+    kind: "pending",
+    text: metadata.get(state.method)!.pending,
+  });
+}
+
 export function createRequestFeedback(
   tracker: RequestTracker,
   owner: string,
@@ -331,51 +915,18 @@ export function createRequestFeedback(
       // A new local/admission rejection is its own outcome, not a replacement
       // result for older work. Keep it visible until its owner clears it.
       if (local) return local;
-      const operations = tracker.operations(owner).filter((operation) =>
-        metadata.get(operation.state.method)?.kind === "mutation"
-      );
+      const operations = tracker.operations(owner).filter(({ state }) => {
+        const description = metadata.get(state.method);
+        return description?.kind === "mutation" &&
+          description.presentation !== "feature-owned" &&
+          state.presentation !== "delivery" &&
+          !isQuestionResponse(state.method);
+      });
       const operation =
         operations.findLast((operation) =>
           metadata.get(operation.state.method)?.presentation !== "bookkeeping"
         ) ?? operations.at(-1);
-      if (!operation) return local;
-      const state = operation.state;
-      const identified = (value: Feedback): Feedback => ({
-        ...value,
-        identity: state.ref.key,
-      });
-      if (state.phase === "released" || state.phase === "succeeded") {
-        return local;
-      }
-      if (state.error) {
-        const shown = shipped.place(state.error, {
-          surface: "feedback",
-          view: state.error.facts?.target,
-        });
-        if (!shown) return;
-        return {
-          ...shown,
-          identity: state.ref.key,
-          diagnosticID: state.error.diagnosticID,
-        };
-      }
-      if (state.connection === "authentication-required") {
-        return identified({
-          kind: "connection",
-          text: "Sign in to continue checking this action",
-        });
-      }
-      if (state.connection !== "connected") {
-        return identified(shipped.connection());
-      }
-      if (
-        state.progress && state.progress.code !== "working" &&
-        state.progress.code !== "queued"
-      ) return identified(shipped.progress(state.progress));
-      return identified({
-        kind: "pending",
-        text: metadata.get(state.method)!.pending,
-      });
+      return operation && requestFeedback(operation.state, metadata, tracker);
     },
     subscribe(listener) {
       listeners.add(listener);
@@ -386,7 +937,20 @@ export function createRequestFeedback(
       };
     },
     fail(cause) {
-      local = actionFeedback(cause);
+      const feedback = actionFeedback(cause);
+      const notice = feedback &&
+          (feedback.kind === "info" || feedback.kind === "error") &&
+          !feedback.failure?.value.facts?.record
+        ? {
+          ...feedback,
+          dismiss() {
+            if (local !== notice) return;
+            local = undefined;
+            notify();
+          },
+        }
+        : feedback;
+      local = notice;
       notify();
     },
     clear() {

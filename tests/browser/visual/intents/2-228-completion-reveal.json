@@ -1,0 +1,19 @@
+{
+  "schema": 2,
+  "issue": "2.228",
+  "reason": "Reveal the keyboard-selected row without moving editor focus.",
+  "changes": [
+    {
+      "scene": "completion-mention",
+      "width": 1280,
+      "region": "completion-menu",
+      "expect": "ArrowUp wraps to the last result and scrolls the list to show its selection highlight."
+    },
+    {
+      "scene": "completion-mention",
+      "width": 600,
+      "region": "completion-menu",
+      "expect": "The narrow list scrolls with the same wrap, keeping the last selected result in view."
+    }
+  ]
+}

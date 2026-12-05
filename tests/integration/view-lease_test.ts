@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
-import type { ServerFrame } from "@otk/protocol";
+import { entityKey, type ServerFrame } from "@otk/protocol";
 import { test } from "../support/resources.ts";
 import { fixture } from "../support/config.ts";
 import { coreBackendFixture } from "../support/core-backend.ts";
@@ -248,6 +248,55 @@ test("project and visible-row acquisition scopes inbox marks, policies and retai
   }
 });
 
+test("history-only view demand admits metadata without admitting ancestry or turn bodies", async () => {
+  const app = await coreBackendFixture(await fixture());
+  const client = new WsClient(app.url);
+  try {
+    const parent = app.app.index.get("tstv1-core")!;
+    const neighbor = {
+      ...parent,
+      id: "tstv1-history-neighbor",
+      parentID: parent.id,
+    };
+    app.app.index.upsertMetadata(neighbor);
+    await client.connect();
+    await client.wait((frame) => frame.t === "index.snapshot");
+    client.send({
+      t: "view",
+      epoch: 1,
+      crumbs: [],
+      rows: [],
+      historyNeighbors: [neighbor.id],
+    });
+    const patch = await client.wait((frame) =>
+      frame.t === "index.patch" && frame.epoch === 1
+    );
+    assert(patch.t === "index.patch");
+    assertEquals(
+      patch.ops.map((op) => op.op === "upsert" ? op.entry.id : op.id),
+      [neighbor.id],
+    );
+    const admitted = patch.ops[0];
+    assert(admitted.op === "upsert");
+    assertEquals(admitted.entry.digest.turns, {});
+    client.send({
+      t: "view",
+      epoch: 2,
+      crumbs: [],
+      rows: [],
+      historyNeighbors: [],
+    });
+    const eviction = await client.wait((frame) =>
+      frame.t === "index.patch" && frame.epoch === 2
+    );
+    assert(eviction.t === "index.patch");
+    assertEquals(eviction.ops, [{ op: "evict", id: neighbor.id }]);
+  } finally {
+    await client.close();
+    await app.app.stop();
+  }
+});
+
 test("@load @transport view leases exclude unrelated sessions and fence replacements", async () => {
   const app = await coreBackendFixture(await fixture());
   const client = new WsClient(app.url);
@@ -384,6 +433,117 @@ test("@load @transport view leases exclude unrelated sessions and fence replacem
   }
 });
 
+test("a delivered failed helper is excluded from out-of-view transcript admission (D81/D82)", async () => {
+  const app = await coreBackendFixture(await fixture());
+  const client = new WsClient(app.url);
+  try {
+    const seed = app.app.index.getMetadata("tstv1-core")!;
+    const parent = { ...seed, id: "tstv1-retention-parent" };
+    const child = {
+      ...seed,
+      id: "tstv1-retention-child",
+      parentID: parent.id,
+      activity: { terminal: 70, outcome: "failed" as const },
+    };
+    app.app.index.upsertMetadata(parent);
+    app.app.index.upsertMetadata({
+      ...child,
+      activity: {
+        ...child.activity,
+        delivered: { parentID: parent.id, receipt: "matched", terminal: 70 },
+      },
+    });
+    await client.connect();
+    const before = await client.wait((frame) => frame.t === "inbox.snapshot");
+    assert(before.t === "inbox.snapshot");
+    assertEquals(
+      before.inbox.entities?.[entityKey("session", child.id)],
+      undefined,
+    );
+  } finally {
+    await client.close();
+    await app.app.stop();
+  }
+});
+
+test("out-of-view supervised sessions share the scoped inbox revision without leasing index or marks", async () => {
+  const app = await coreBackendFixture(await fixture());
+  const client = new WsClient(app.url);
+  const rpc = new Rpc(() => {}), inbox = createInbox(rpc);
+  const receive = (data: { toString(): string }) =>
+    inbox.receive(JSON.parse(data.toString()));
+  client.ws.on("message", receive);
+  try {
+    const seed = app.app.index.getMetadata("tstv1-core")!;
+    const work = {
+      ...seed,
+      id: "tstv1-supervised-away",
+      directory: "/supervised-away",
+      activity: { work: { fresh: true, keys: ["run"] } },
+    };
+    const key = entityKey("session", work.id);
+    app.app.index.upsertMetadata(work);
+    app.app.backend.core.identities = (ids) =>
+      Promise.resolve(ids.flatMap((id) => app.app.index.getMetadata(id) ?? []));
+    await client.connect();
+    await client.wait((frame) => frame.t === "inbox.snapshot");
+    assertEquals(inbox.entities.get(key)?.state, "working");
+    assertEquals(inbox.entities.get(key)?.composerLink, undefined);
+
+    const finished = {
+      ...work,
+      activity: {
+        work: { fresh: true, keys: [] },
+        terminal: 900,
+        outcome: "succeeded" as const,
+        terminalOrigin: "live" as const,
+      },
+    };
+    app.app.index.upsertMetadata(finished);
+    await waitFor(
+      () => inbox.entities.get(key)?.state,
+      (s) => s === "finished",
+    );
+    assertEquals(inbox.entities.get(key)?.terminalOrigin, "live");
+    assertEquals(inbox.state.inbox.finishes[work.id], undefined);
+    await client.rpc("sessions.seen", { sessionID: work.id, terminal: 900 });
+    await waitFor(() => inbox.entities.get(key), (s) => s === undefined);
+    assertEquals(inbox.state.inbox.seen[work.id], undefined);
+
+    app.app.index.upsertMetadata({
+      ...work,
+      activity: { ...finished.activity, ...work.activity },
+    });
+    await waitFor(() => inbox.entities.get(key)?.state, (s) => s === "working");
+    app.app.index.remove(work.id);
+    await waitFor(() => inbox.entities.get(key), (s) => s === undefined);
+    assert(
+      !client.frames.some((frame) =>
+        frame.t === "index.snapshot" &&
+          frame.entries.some((e) => e.id === work.id) ||
+        frame.t === "index.patch" &&
+          frame.ops.some((op) => op.op === "upsert" && op.entry.id === work.id)
+      ),
+    );
+    assertEquals(
+      client.frames.flatMap((frame) =>
+        frame.t === "inbox.patch"
+          ? frame.ops.filter((op) =>
+            op.op === "entity.remove" && op.key === key
+          )
+          : []
+      ).length,
+      2,
+    );
+  } finally {
+    client.ws.off("message", receive);
+    inbox.stop();
+    rpc.close();
+    await client.close();
+    await app.app.stop();
+  }
+});
+
 for (const admission of ["attention", "task"]) {
   test(`late index admission through ${admission} replays known facts without a later mutation or recovery`, async () => {
     const app = await coreBackendFixture(await fixture());
@@ -391,6 +551,8 @@ for (const admission of ["attention", "task"]) {
     const client = new WsClient(app.url),
       rpc = new Rpc((frame) => recovery.push(frame)),
       consumer = createInbox(rpc);
+    const stateOf = (id: string) =>
+      consumer.entities.get(entityKey("session", id));
     const send = client.send.bind(client), held: unknown[] = [];
     let hold = true;
     client.send = (frame) => {
@@ -434,7 +596,7 @@ for (const admission of ["attention", "task"]) {
       await client.connect(seed.directory, seed.id);
       await client.wait((frame) => frame.t === "inbox.snapshot");
       assert(held.length > 0, "the initial index chunk must still own credit");
-      assertEquals(consumer.state.inbox.supervision?.[child.id], undefined);
+      assertEquals(stateOf(child.id), undefined);
       const active = {
         ...child,
         activity: {
@@ -472,9 +634,15 @@ for (const admission of ["attention", "task"]) {
       await client.rpc("prefs.get", {});
       assertEquals(consumer.state.inbox.finishes[child.id], 100);
       assertEquals(consumer.state.inbox.seen[child.id], 100);
-      assertEquals(consumer.state.inbox.supervision?.[child.id], {
-        state: admission === "attention" ? "needsYou" : "none",
+      const state = stateOf(child.id);
+      assertEquals({
+        state: state?.state,
+        terminal: state?.terminal,
+        unseen: state ? state.counts.unseen > 0 : undefined,
+      }, {
+        state: admission === "attention" ? "blocked" : "none",
         terminal: 100,
+        unseen: false,
       });
       if (admission === "task") {
         assertEquals(
@@ -485,7 +653,8 @@ for (const admission of ["attention", "task"]) {
         );
       }
       assertEquals(consumer.state.inbox.finishes[unrelated.id], undefined);
-      assertEquals(consumer.state.inbox.supervision?.[unrelated.id], undefined);
+      // D82 delivers the canonical verdict, not its out-of-scope index/marks.
+      assertEquals(stateOf(unrelated.id)?.state, "blocked");
       const at = client.frames.length;
       app.app.index.upsertMetadata({
         ...active,
@@ -503,7 +672,11 @@ for (const admission of ["attention", "task"]) {
         client.frames.slice(at).flatMap((frame) =>
           frame.t === "inbox.patch"
             ? frame.ops.filter((op) =>
-              "sessionID" in op && op.sessionID === child.id
+              ("sessionID" in op && op.sessionID === child.id) ||
+              (op.op === "entity.upsert" && op.value.kind === "session" &&
+                op.value.id === child.id) ||
+              (op.op === "entity.remove" &&
+                op.key === entityKey("session", child.id))
             )
             : []
         ),

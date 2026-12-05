@@ -1,0 +1,7 @@
+{
+  "issue": "2.224 / D112",
+  "frames": {
+    "composer-shield-held@1280": "After choosing Auto-accept with the request held, the current composer still paints the off shield in its desktop footer slot.",
+    "composer-shield-held@600": "After choosing Auto-accept with the request held, the current composer still paints the off shield in its narrow footer slot."
+  }
+}

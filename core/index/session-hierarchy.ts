@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
-  autoApproveOwner,
   type HierarchySession,
+  indexHierarchyTasks,
   MAX_SESSION_LIST_SIZE,
   projectSessionHierarchy,
   sessionAncestors,
@@ -11,31 +11,50 @@ import {
 import type { SessionIdentity } from "@otk/harness";
 import { ProjectIdentity } from "./project-identity.ts";
 
-/** One source-free hierarchy owner, independent of socket/project partitions.
+/** One hierarchy owner, independent of socket/project partitions.
  * Only demanded scalar identities and index publications enter this owner. */
 export class SessionHierarchy {
+  constructor(readonly instance: (id: string) => string = () => "") {}
   #entries = new Map<string, HierarchySession>();
-  #projections = new Map<boolean, ReadonlyMap<string, SessionHierarchyNode>>();
+  #bulkProjection?: ReadonlyMap<string, SessionHierarchyNode>;
   #tasks: () => readonly TaskRecord[] = () => [];
+  #taskIndex?: ReadonlyMap<string, TaskRecord>;
   #mandatory: (id: string) => boolean = () => false;
+  #pendingRoot?: (root: HierarchySession) => boolean;
   #identity = new ProjectIdentity();
   #identityRevision = -1;
   #admissions = new Set<Set<string>>();
+  #revision = 0;
+  get revision(): number {
+    return this.#revision;
+  }
   configure(
     identity: ProjectIdentity,
     tasks: () => readonly TaskRecord[],
     mandatory: (id: string) => boolean,
+    pendingRoot?: (root: HierarchySession) => boolean,
   ): void {
     this.#identity = identity;
     this.#tasks = tasks;
     this.#mandatory = mandatory;
+    this.#pendingRoot = pendingRoot;
     this.invalidate();
   }
+  /** Task record changes and full resets retire both derived views. */
   invalidate(): void {
-    this.#projections.clear();
+    this.#revision++;
+    this.#taskIndex = undefined;
+    this.#bulkProjection = undefined;
   }
-  project(directory: string, repoID?: string): string {
-    return this.#identity.leaf(directory, repoID);
+  project(directory: string, repoID?: string, sessionID?: string): string {
+    return this.#identity.leaf(
+      directory,
+      repoID,
+      sessionID === undefined ? undefined : this.instance(sessionID),
+    );
+  }
+  repository(directory: string): string {
+    return this.#identity.topology(directory)?.canonicalRoot ?? directory;
   }
   entry(entry: HierarchySession): void {
     for (const admission of this.#admissions) admission.delete(entry.id);
@@ -44,15 +63,19 @@ export class SessionHierarchy {
       (before?.directory === entry.directory ? before.projectID : undefined);
     if (
       before && before.parentID === entry.parentID &&
-      before.directory === entry.directory && before.projectID === projectID
+      before.directory === entry.directory && before.projectID === projectID &&
+      (!entry.taskCreateMarker ||
+        before.taskCreateMarker === entry.taskCreateMarker)
     ) return;
     this.#entries.set(entry.id, {
       id: entry.id,
       directory: entry.directory,
       parentID: entry.parentID,
       projectID,
+      taskCreateMarker: entry.taskCreateMarker ?? before?.taskCreateMarker,
     });
-    this.invalidate();
+    this.#revision++;
+    this.#bulkProjection = undefined;
   }
   reset(entries: readonly HierarchySession[]): void {
     for (const admission of this.#admissions) admission.clear();
@@ -62,34 +85,54 @@ export class SessionHierarchy {
   }
   remove(id: string): void {
     for (const admission of this.#admissions) admission.delete(id);
-    this.#entries.delete(id);
-    this.invalidate();
+    if (this.#entries.delete(id)) this.#revision++;
+    this.#bulkProjection = undefined;
   }
   ancestors(id: string): string[] {
     return sessionAncestors(id, (id) => this.#entries.get(id));
   }
-  owner(id: string, enabled: ReadonlySet<string>): string | undefined {
-    return autoApproveOwner(id, [...enabled], (id) => this.#entries.get(id));
+  identity(id: string): HierarchySession | undefined {
+    return this.#entries.get(id);
   }
-  node(id: string, followParent = false): SessionHierarchyNode | undefined {
+  #project(entries: readonly HierarchySession[]) {
+    return projectSessionHierarchy(
+      entries,
+      this.#taskIndex ??= indexHierarchyTasks(this.#tasks()),
+      {
+        project: (directory, repoID, id) => this.project(directory, repoID, id),
+        pendingRoot: this.#pendingRoot,
+      },
+    );
+  }
+  node(id: string): SessionHierarchyNode | undefined {
+    let entry = this.#entries.get(id);
+    if (!entry) return;
+    // Only admitted parent edges can affect this node's family or anchor.
+    const entries: HierarchySession[] = [], seen = new Set<string>();
+    while (entry && !seen.has(entry.id)) {
+      entries.push(entry);
+      seen.add(entry.id);
+      entry = entry.parentID ? this.#entries.get(entry.parentID) : undefined;
+    }
+    const node = this.#project(entries).get(id);
+    return node && { ...node, mandatory: this.#mandatory(id) };
+  }
+  members(taskID: string): string[] {
     if (this.#identityRevision !== this.#identity.revision) {
       this.#identityRevision = this.#identity.revision;
-      this.invalidate();
+      this.#bulkProjection = undefined;
     }
-    let nodes = this.#projections.get(followParent);
-    if (!nodes) {
-      nodes = projectSessionHierarchy(
-        [...this.#entries.values()],
-        this.#tasks(),
-        {
-          project: (directory, repoID) => this.project(directory, repoID),
-          followParent,
-        },
-      );
-      this.#projections.set(followParent, nodes);
-    }
-    const node = nodes.get(id);
-    return node && { ...node, mandatory: this.#mandatory(id) };
+    const nodes = this.#bulkProjection ??= this.#project([
+      ...this.#entries.values(),
+    ]);
+    return [...nodes].flatMap(([id, node]) =>
+      node.membership?.kind === "assigned" && node.membership.taskID === taskID
+        ? [id]
+        : []
+    );
+  }
+  directory(id: string): string | undefined {
+    return this.#entries.get(id)?.directory;
   }
   /** Bounded keyed ancestry acquisition; never a catalog or transcript scan. */
   async prepare(

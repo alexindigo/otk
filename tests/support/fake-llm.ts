@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { resources } from "./resources.ts";
 export interface Script {
-  failure?: { status: number; message: string };
+  failure?: { status: number; message: string; retryAfter?: number };
+  /** Fixture-only target when parent and child make concurrent requests. */
+  forPrompt?: string;
   chunks?: string[];
   reasoning?: string[];
   delay?: number;
@@ -45,10 +47,10 @@ export class FakeLlm {
   readonly server: Deno.HttpServer;
   readonly port: number;
   #stop: () => Promise<void>;
-  constructor() {
+  constructor(readonly hostname = "127.0.0.1") {
     const scope = resources();
     this.server = Deno.serve(
-      { hostname: "127.0.0.1", port: 0, onListen() {} },
+      { hostname, port: 0, onListen() {} },
       async (request) => {
         if (new URL(request.url).pathname === "/v1/models") {
           return Response.json({
@@ -78,25 +80,42 @@ export class FakeLlm {
               "You name conversations so the user can find them later in a list of past sessions.",
             )))
         );
-        if (
-          this.#strict && body.stream && !titleRequest && !this.#queue.length
-        ) {
+        const streamed = body.stream && !titleRequest;
+        const lastUser = Array.isArray(body.messages)
+          ? body.messages.findLast((row: { role?: string }) =>
+            row.role === "user"
+          )
+          : undefined;
+        const prompt = JSON.stringify(lastUser?.content ?? "");
+        const targeted = this.#queue.findIndex((s) =>
+          s.forPrompt !== undefined && prompt.includes(s.forPrompt)
+        );
+        const index = targeted >= 0
+          ? targeted
+          : this.#queue.findIndex((s) => !s.forPrompt);
+        if (this.#strict && streamed && index < 0) {
           this.#unexpected++;
         }
         const script: Script & {
           finish?: Promise<void>;
           beforeChunk?: (index: number) => Promise<void>;
-        } = body.stream && !titleRequest
-          ? this.#queue.shift() ?? this.#fallback
+        } = streamed
+          ? index >= 0 ? this.#queue.splice(index, 1)[0] : this.#fallback
           : { chunks: ["OTK session"] };
         const id = `chatcmpl-${crypto.randomUUID()}`;
         if (script.failure) {
+          await script.finish;
           return Response.json({
             error: {
               message: script.failure.message,
               type: "usage_limit_reached",
             },
-          }, { status: script.failure.status });
+          }, {
+            status: script.failure.status,
+            headers: script.failure.retryAfter === undefined ? undefined : {
+              "retry-after": String(script.failure.retryAfter),
+            },
+          });
         }
         if (!body.stream) {
           return Response.json({

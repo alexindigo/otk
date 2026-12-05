@@ -9,7 +9,12 @@ import {
 } from "./daemon.ts";
 import { hasSystemd, shellEnvironment, shellProgram } from "./env.ts";
 import type { ProcessInfo, Request, Response } from "./frames.ts";
-import { terminalGroup, terminalOwner } from "./ownership.ts";
+import {
+  terminalGroup,
+  terminalInScope,
+  terminalOwner,
+  type TerminalScope,
+} from "./ownership.ts";
 import { TerminalTracking } from "./tracking.ts";
 
 export class TerminalUnavailable extends Error {
@@ -129,7 +134,7 @@ export class TerminalHost {
       throw this.unavailable = new TerminalUnavailable(cause);
     }
   }
-  async list(directory: string): Promise<ProcessInfo[]> {
+  async list(scope: TerminalScope): Promise<ProcessInfo[]> {
     const daemon = await this.daemon();
     if (this.#stopped) throw new TerminalUnavailable();
     const reply = await sendRequest(daemon, { op: "list", mode: "pty" });
@@ -137,7 +142,7 @@ export class TerminalHost {
       throw new Error("Expected daemon process list");
     }
     return reply.processes.filter((terminal) =>
-      terminalOwner(terminal.group_id)?.dir === directory
+      terminalInScope(terminalOwner(terminal.group_id), scope)
     );
   }
   async create(
@@ -153,23 +158,31 @@ export class TerminalHost {
     cwd: string,
     cols: number,
     rows: number,
+    container?: { argv: readonly [string, ...string[]]; instance: string },
   ): Promise<() => Promise<ProcessInfo>> {
     if (!isAbsolute(cwd)) {
       throw new Error("Terminal working directory must be absolute");
     }
-    const program = await shellProgram(this.#environment);
+    const argv = container?.argv;
+    const program = argv?.[0] ?? await shellProgram(this.#environment);
     const daemon = await this.daemon();
     if (this.#stopped) throw new TerminalUnavailable();
     const request = {
       op: "create_pty" as const,
       program,
-      args: ["-l"],
+      args: argv ? argv.slice(1) : ["-l"],
       cwd,
       cols,
       rows,
       env: shellEnvironment(this.#environment),
-      group_id: terminalGroup({ dir: cwd, session: sessionID }),
-      title: program.split("/").at(-1) || "Shell",
+      group_id: terminalGroup({
+        dir: cwd,
+        session: sessionID,
+        ...(container
+          ? { target: "container", instance: container.instance }
+          : { instance: "host" }),
+      }),
+      title: argv ? "Container shell" : program.split("/").at(-1) || "Shell",
     };
     return async () => {
       if (this.#stopped) throw new TerminalUnavailable();
@@ -198,15 +211,20 @@ export class TerminalHost {
       return reply.process;
     };
   }
-  async owned(sessionID: string, id: number): Promise<ProcessInfo | undefined> {
+  async owned(
+    scope: TerminalScope,
+    sessionID: string,
+    id: number,
+  ): Promise<ProcessInfo | undefined> {
     const daemon = await this.daemon();
     const reply = await daemon.request({ op: "get", id });
-    return reply.type === "process" &&
-        terminalOwner(reply.process.group_id)?.session === sessionID
-      ? reply.process
-      : undefined;
+    if (reply.type !== "process") return;
+    const owner = terminalOwner(reply.process.group_id);
+    if (owner?.session === sessionID && terminalInScope(owner, scope)) {
+      return reply.process;
+    }
   }
-  async close(directory: string, id: number): Promise<void> {
+  async close(scope: TerminalScope, id: number): Promise<void> {
     const daemon = await this.daemon();
     let reply;
     try {
@@ -222,7 +240,7 @@ export class TerminalHost {
     }
     if (
       reply.type !== "process" ||
-      terminalOwner(reply.process.group_id)?.dir !== directory
+      !terminalInScope(terminalOwner(reply.process.group_id), scope)
     ) {
       throw new TerminalRejected("not-found");
     }

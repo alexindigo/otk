@@ -98,7 +98,7 @@ for (const kind of ["model", "provider"] as const) {
         );
       }
       const projection = createTranscriptProjection();
-      projection.replace(page.items);
+      projection.reset(page.items);
       assert(
         projection.state.repliesByID[`reply:${prompt.id}`].messageIDs.includes(
           failure.id,
@@ -176,11 +176,10 @@ test("request failures: source-backed native submit rejections persist without a
       ]
     ) assert(shown.includes(text), shown);
     await ws.close();
-    const port = app.port;
+    const statePath = app.statePath;
     await app.stop();
     app = await SidecarTest.start(endpoint, {
-      server: { port },
-      state: { path: `${native.root}/otk-${port}` },
+      state: { path: statePath },
     });
     ws = new WsClient(app.url);
     await ws.connect(native.directory, session.id);
@@ -229,10 +228,13 @@ test("request failures: native HTTP 503 facts stay visible without fabricating a
         parts: [{ kind: "text", text: "Keep while the outcome is checked" }],
       },
     });
-    await ws.wait((frame) =>
-      frame.t === "request.progress" && frame.ref.key === ref.key &&
-      frame.progress.code === "checking-outcome"
+    const result = await ws.wait((frame) =>
+      frame.t === "request.result" && frame.ref.key === ref.key
     );
+    assert(result.t === "request.result" && !result.outcome.ok);
+    assertEquals(result.outcome.error.code, "native.unknown");
+    assertEquals(result.outcome.error.facts?.outcome, "unknown");
+    assertEquals(result.outcome.error.retry, "none");
     const page = await ws.rpc<MessagePage>("session.messages", {
       sessionID: session.id,
     });

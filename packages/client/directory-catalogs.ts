@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { preserveFailure, randomID } from "@otk/protocol";
 import type {
   CatalogChunk,
   CatalogChunkKinds,
@@ -8,6 +9,7 @@ import type {
   CatalogValue,
   DirectoryCatalog,
   DirectoryCatalogKinds,
+  PublicFailure,
   ServerFrame,
 } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
@@ -15,11 +17,13 @@ import type { CatalogOwner, CatalogState } from "./catalog-resource.ts";
 import { presentFailure } from "./failure-features.ts";
 export interface DirectoryCatalogState {
   catalog?: DirectoryCatalog;
+  watchFailure?: PublicFailure;
 }
 export interface DirectoryCatalogLease {
   readonly state: DirectoryCatalogState;
   subscribe(listener: () => void): () => void;
   ready(kind?: keyof DirectoryCatalogKinds): Promise<void>;
+  retainFiles?(): () => void;
   warm(kinds: readonly (keyof DirectoryCatalogKinds)[]): Promise<void>;
   refresh(): Promise<void>;
   view<K extends keyof DirectoryCatalogKinds>(
@@ -38,6 +42,11 @@ interface DemandRecord {
   intent: CatalogDemandIntent;
   work?: Promise<void>;
 }
+interface CatalogReadFailure {
+  failure: PublicFailure;
+  operation: "demand" | "refresh";
+  intent?: CatalogDemandIntent;
+}
 interface Resource {
   directory: string;
   refs: number;
@@ -48,10 +57,16 @@ interface Resource {
   notify(): void;
   subscribe(listener: () => void): () => void;
   watch?: { result: Promise<DirectoryCatalog>; release(): void };
+  files?: {
+    refs: number;
+    operation?: { result: Promise<unknown>; release(): void };
+    controller: AbortController;
+  };
   work?: Promise<void>;
   refreshes: Map<string, Promise<void>>;
   controller: AbortController;
   demands: Map<keyof DirectoryCatalogKinds, DemandRecord>;
+  readFailures: Map<keyof DirectoryCatalogKinds, CatalogReadFailure>;
   staging: Map<
     Kind,
     {
@@ -69,6 +84,9 @@ export function createDirectoryCatalogs(o: {
   watch(
     directory: string,
   ): { result: Promise<DirectoryCatalog>; release(): void };
+  retainFiles?(
+    directory: string,
+  ): { result: Promise<unknown>; release(): void };
   demand(
     directory: string,
     kinds: (keyof DirectoryCatalogKinds)[],
@@ -81,11 +99,18 @@ export function createDirectoryCatalogs(o: {
     signal?: AbortSignal,
   ): Promise<void>;
   codecs: CatalogCodecs;
+  supportsChoice?(kind: keyof DirectoryCatalogKinds): boolean;
   factory?: StateFactory;
   diagnostic?(cause: unknown): void;
 }): ClientDirectoryCatalogs {
   const resources = new Map<string, Resource>();
   let stopped = false;
+  const readFailure = (cause: unknown) =>
+    preserveFailure(cause, {
+      code: "native.unavailable",
+      diagnosticID: randomID(),
+      retry: "same-intent",
+    });
   const refresh = (r: Resource, kinds?: (keyof DirectoryCatalogKinds)[]) => {
     const key = JSON.stringify(kinds ? [...kinds].sort() : null);
     const pending = r.refreshes.get(key);
@@ -112,6 +137,23 @@ export function createDirectoryCatalogs(o: {
     await r.work;
     if (!r.alive || active && !active()) return;
     if (version !== r.version) return demand(r, kinds, intent, active);
+    const files = kinds.length === 1 && kinds[0] === "files"
+      ? r.files
+      : undefined;
+    const fileSignal = files?.controller.signal;
+    if (files) {
+      try {
+        await files.operation?.result;
+      } catch (cause) {
+        if (!r.alive || active && !active()) return;
+        if (version !== r.version) return demand(r, kinds, intent, active);
+        if (fileSignal?.aborted) return;
+        throw cause;
+      }
+      if (!r.alive || active && !active()) return;
+      if (version !== r.version) return demand(r, kinds, intent, active);
+      if (fileSignal?.aborted) return;
+    }
     const generation = r.current.catalog?.generation;
     const selected: (keyof DirectoryCatalogKinds)[] = [],
       joined: Promise<void>[] = [];
@@ -119,6 +161,7 @@ export function createDirectoryCatalogs(o: {
     for (const kind of kinds) {
       const value = r.current.catalog?.values[kind];
       if (!value) continue; // Only harness-advertised kinds can be requested.
+      if (r.readFailures.has(kind)) continue; // Only explicit Retry re-admits it.
       const previous = r.demands.get(kind);
       if (
         previous &&
@@ -140,7 +183,12 @@ export function createDirectoryCatalogs(o: {
     if (selected.length) {
       let work: Promise<void>;
       try {
-        work = o.demand(r.directory, selected, intent, r.controller.signal);
+        work = o.demand(
+          r.directory,
+          selected,
+          intent,
+          fileSignal ?? r.controller.signal,
+        );
       } catch (cause) {
         work = Promise.reject(cause);
       }
@@ -156,17 +204,27 @@ export function createDirectoryCatalogs(o: {
     try {
       await Promise.all(joined);
     } catch (cause) {
-      if (!r.alive) return;
+      if (!r.alive || active && !active()) return;
       if (version !== r.version) return demand(r, kinds, intent, active);
+      if (fileSignal?.aborted) return;
       // Availability and native replacement belong to the kind stream, not a
       // second RPC outcome. Follow its replacement or expose its published error.
       if (generation !== r.current.catalog?.generation) return;
       for (const [kind, reservation] of reservations) {
-        if (
-          r.current.catalog?.values[kind]?.state !== "unavailable" &&
-          r.demands.get(kind) === reservation
-        ) r.demands.delete(kind);
+        const state = r.current.catalog?.values[kind]?.state;
+        if (state === "unavailable" || r.demands.get(kind) !== reservation) {
+          continue;
+        }
+        r.demands.delete(kind);
+        if (state !== "ready") {
+          r.readFailures.set(kind, {
+            failure: readFailure(cause),
+            operation: "demand",
+            intent: reservation.intent,
+          });
+        }
       }
+      r.notify();
       if (
         kinds.some((kind) =>
           r.current.catalog?.values[kind]?.state === "unavailable"
@@ -188,42 +246,80 @@ export function createDirectoryCatalogs(o: {
     if (previous && previous.generation !== catalog.generation) {
       r.retired.add(previous.generation);
       r.staging.clear();
+      r.readFailures.clear();
     }
     // Metadata-only updates retain the last complete value, never a partial list.
     const values = { ...catalog.values };
     for (const kind of Object.keys(values) as Kind[]) {
       const current = values[kind], old = previous?.values[kind];
+      if (current?.state === "unavailable" || current?.value !== undefined) {
+        r.readFailures.delete(kind);
+      }
       if (current && current.revision > (old?.revision ?? -1)) {
         r.staging.delete(kind);
       }
-      if (current && current.value === undefined && old?.value !== undefined) {
+      if (current && current.value === undefined) {
+        // Native readiness and delivery of a complete value are different
+        // boundaries. A header cannot admit a consumer before its chunks, or
+        // certify the last-good value as the replacement's complete revision.
+        const complete = previous?.generation === catalog.generation &&
+          old?.state === "ready" && old.revision === current.revision &&
+          old.value !== undefined;
         (values as Record<string, CatalogValue<unknown>>)[kind] = {
           ...current,
-          value: old.value,
+          state: current.state === "ready" && !complete
+            ? "digesting"
+            : current.state,
+          ...(old?.value === undefined ? {} : { value: old.value }),
         };
       }
     }
     r.current.catalog = { ...catalog, values };
     r.notify();
   };
+  const stopFiles = (r: Resource) => {
+    r.files?.controller.abort();
+    r.files?.operation?.release();
+  };
+  const watchFiles = (r: Resource) => {
+    if (!r.files) return;
+    stopFiles(r);
+    r.files.controller = new AbortController();
+    r.files.operation = o.retainFiles?.(r.directory);
+    void r.files.operation?.result.catch(
+      () => {/* readiness owns the error */},
+    );
+  };
   const watch = (r: Resource) => {
     const at = ++r.version;
+    r.current.watchFailure = undefined;
     r.controller.abort();
     r.controller = new AbortController();
     const demands = [...r.demands].map(([kind, value]) =>
       [kind, value.intent] as const
     );
     r.demands.clear();
+    r.readFailures.clear();
     r.refreshes.clear();
     r.watch?.release();
     r.staging.clear();
     const operation = o.watch(r.directory);
     r.watch = operation;
+    watchFiles(r);
     r.work = operation.result.then((value) => {
       if (r.alive && at === r.version) install(r, value);
     })
       .catch((cause) => {
-        if (r.alive && at === r.version) o.diagnostic?.(cause);
+        if (!r.alive || at !== r.version) return;
+        r.current.watchFailure = preserveFailure(cause, {
+          code: "native.unavailable",
+          diagnosticID: randomID(),
+          retry: "same-intent",
+        });
+        r.notify();
+        o.diagnostic?.(cause);
+      }).finally(() => {
+        if (at === r.version) r.work = undefined;
       });
     for (const intent of ["warm", "consumer"] as const) {
       const kinds = demands.filter(([, value]) => value === intent).map((
@@ -240,10 +336,13 @@ export function createDirectoryCatalogs(o: {
     r.alive = false;
     r.version++;
     r.controller.abort();
+    stopFiles(r);
+    r.files = undefined;
     r.watch?.release();
     r.watch = undefined;
     r.staging.clear();
     r.current.catalog = undefined;
+    r.current.watchFailure = undefined;
     r.notify();
     resources.delete(r.directory);
   };
@@ -284,12 +383,17 @@ export function createDirectoryCatalogs(o: {
       if (!frame.last) return;
       const value = builder.finish();
       r.staging.delete(frame.kind);
+      r.readFailures.delete(frame.kind);
       r.current.catalog = {
         ...catalog,
         revision: Math.max(catalog.revision, frame.revision),
         values: {
           ...catalog.values,
-          [frame.kind]: { state: "ready", revision: frame.revision, value },
+          [frame.kind]: {
+            state: frame.state === "refreshing" ? "digesting" : "ready",
+            revision: frame.revision,
+            value,
+          },
         },
       };
       r.notify();
@@ -311,6 +415,10 @@ export function createDirectoryCatalogs(o: {
             void store.state.revision;
             return current.catalog;
           },
+          get watchFailure() {
+            void store.state.revision;
+            return current.watchFailure;
+          },
         };
         r = {
           directory,
@@ -323,6 +431,7 @@ export function createDirectoryCatalogs(o: {
           retired: new Set(),
           controller: new AbortController(),
           demands: new Map(),
+          readFailures: new Map(),
           refreshes: new Map(),
           notify: () =>
             store.update((s) => {
@@ -337,6 +446,7 @@ export function createDirectoryCatalogs(o: {
       resource.refs++;
       let alive = true;
       const releases = new Set<() => void>();
+      const fileReleases = new Set<() => void>();
       const subscribe = (f: () => void) => {
         const stop = resource.subscribe(f);
         releases.add(stop);
@@ -352,23 +462,25 @@ export function createDirectoryCatalogs(o: {
           stopRetired();
         }
       });
-      const ready = async (kind?: keyof DirectoryCatalogKinds) => {
+      const awaitKind = async (kind?: keyof DirectoryCatalogKinds) => {
         if (!alive || !resource.alive) return;
+        const files = kind === "files" ? resource.files : undefined;
+        const active = () => alive && (!files || resource.files === files);
         await Promise.race([
-          kind
-            ? demand(resource, [kind], "consumer", () => alive)
-            : resource.work,
+          kind ? demand(resource, [kind], "consumer", active) : resource.work,
           released.promise,
         ]);
         if (
-          !kind || !alive || !resource.alive ||
+          !kind || !active() || !resource.alive ||
+          resource.readFailures.has(kind) ||
           !resource.current.catalog?.values[kind] ||
           resource.current.catalog.values[kind]?.state !== "digesting"
         ) return;
         await new Promise<void>((resolve) => {
           const stop = subscribe(() => {
             if (
-              !alive || !resource.alive ||
+              !active() || !resource.alive ||
+              resource.readFailures.has(kind) ||
               resource.current.catalog?.values[kind]?.state !== "digesting"
             ) {
               stop();
@@ -377,39 +489,147 @@ export function createDirectoryCatalogs(o: {
           });
         });
       };
+      const retry = async (kind?: keyof DirectoryCatalogKinds) => {
+        if (!alive || !resource.alive) return;
+        const failed = kind === undefined
+          ? undefined
+          : resource.readFailures.get(kind);
+        if (resource.current.watchFailure) {
+          // Without a watch, refresh cannot publish a replacement to borrowers.
+          watch(resource);
+          resource.notify();
+        } else if (!resource.work) {
+          const at = resource.version;
+          if (kind !== undefined) resource.readFailures.delete(kind);
+          try {
+            if (kind !== undefined && failed?.operation === "demand") {
+              await demand(
+                resource,
+                [kind],
+                failed.intent ?? "consumer",
+                () => alive,
+              );
+            } else {
+              await refresh(resource, kind === undefined ? undefined : [kind]);
+            }
+          } catch (cause) {
+            if (kind === undefined) throw cause;
+            if (
+              alive && resource.alive && at === resource.version &&
+              !resource.readFailures.has(kind)
+            ) {
+              resource.readFailures.set(kind, {
+                failure: readFailure(cause),
+                operation: failed?.operation ?? "refresh",
+                intent: failed?.intent,
+              });
+              resource.notify();
+            }
+            return;
+          }
+        }
+        await awaitKind(kind);
+      };
       const lease: DirectoryCatalogLease = {
         state: resource.state,
         subscribe,
-        ready,
+        ready(kind) {
+          // Imperative callers can start a new intent; a view joining the
+          // current read must leave its published failure for explicit Retry.
+          if (
+            alive && resource.alive && kind &&
+            resource.readFailures.get(kind)?.operation === "demand"
+          ) {
+            resource.readFailures.delete(kind);
+          }
+          return awaitKind(kind);
+        },
+        retainFiles: () => {
+          if (!alive || !resource.alive) return () => {};
+          if (!resource.files) {
+            resource.files = { refs: 0, controller: new AbortController() };
+            watchFiles(resource);
+          }
+          const files = resource.files;
+          files.refs++;
+          const release = () => {
+            if (
+              !fileReleases.delete(release) || --files.refs !== 0 ||
+              resource.files !== files
+            ) return;
+            stopFiles(resource);
+            resource.files = undefined;
+            resource.demands.delete("files");
+            resource.notify();
+          };
+          fileReleases.add(release);
+          return release;
+        },
         warm: (kinds) =>
           alive ? demand(resource, kinds, "warm") : Promise.resolve(),
-        refresh: () => alive ? refresh(resource) : Promise.resolve(),
+        refresh: () => retry(),
         view<K extends keyof DirectoryCatalogKinds>(
           kind: K,
           project?: (
             value: DirectoryCatalogKinds[K],
           ) => DirectoryCatalogKinds[K],
         ): CatalogOwner<DirectoryCatalogKinds[K]> {
+          let missing: {
+            generation: string | undefined;
+            revision: number | undefined;
+            failure: PublicFailure;
+          } | undefined;
           const state = (): CatalogState<DirectoryCatalogKinds[K]> => {
-            const current = lease.state.catalog?.values[kind];
-            return {
-              available: !!current,
-              loading: current?.state === "digesting",
-              error: current?.failure
-                ? presentFailure({
-                  ...current.failure,
+            const { catalog, watchFailure } = lease.state;
+            const current = catalog?.values[kind];
+            const supported = current !== undefined || (!catalog &&
+              o.supportsChoice?.(kind));
+            if (!supported) return { tag: "unsupported" };
+            if (!current && !watchFailure) {
+              return { tag: "first-loading" };
+            }
+            const value = current?.value === undefined
+              ? undefined
+              : project
+              ? project(current.value)
+              : current.value;
+            const rejected = resource.readFailures.get(kind)?.failure;
+            if (watchFailure || rejected || current?.state === "unavailable") {
+              let failure = watchFailure ?? rejected ?? current?.failure;
+              if (!failure) {
+                if (
+                  !missing || missing.generation !== catalog?.generation ||
+                  missing.revision !== current?.revision
+                ) {
+                  missing = {
+                    generation: catalog?.generation,
+                    revision: current?.revision,
+                    failure: {
+                      code: "native.unavailable",
+                      diagnosticID: randomID(),
+                      retry: "same-intent",
+                    },
+                  };
+                }
+                failure = missing.failure;
+              }
+              return {
+                tag: "failed",
+                cause: presentFailure({
+                  ...failure,
                   facts: {
                     actionLabel: `Loading ${kind}`,
                     target: { directory: resource.directory },
-                    ...current.failure.facts,
+                    ...failure.facts,
                   },
-                })
-                : "",
-              value: current?.value === undefined
-                ? undefined
-                : project
-                ? project(current.value)
-                : current.value,
+                }),
+                ...(value === undefined ? {} : { value }),
+              };
+            }
+            if (value === undefined) return { tag: "first-loading" };
+            return {
+              tag: current?.state === "ready" ? "ready" : "refreshing",
+              value,
             };
           };
           return {
@@ -418,18 +638,18 @@ export function createDirectoryCatalogs(o: {
             },
             subscribe: (f) => subscribe(() => f(state())),
             connect() {},
-            ready: () => ready(kind),
-            refresh: async () => {
-              if (!alive) return;
-              await refresh(resource, [kind]);
-              await ready(kind);
+            settle: async () => {
+              await awaitKind(kind);
+              return state();
             },
+            refresh: () => retry(kind),
             dispose() {},
           };
         },
         release() {
           if (!alive) return;
           alive = false;
+          for (const release of fileReleases) release();
           released.resolve();
           // Wake kind readiness before releasing this borrower's callbacks.
           resource.notify();

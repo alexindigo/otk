@@ -1,0 +1,152 @@
+[
+  {
+    "rule": "C",
+    "line": 62,
+    "site": "pending",
+    "path": "packages/ui/components/ActionButton.tsx"
+  },
+  {
+    "rule": "C",
+    "line": 49,
+    "site": "pending",
+    "path": "packages/ui/components/CommandMenu.tsx"
+  },
+  {
+    "rule": "B",
+    "line": 226,
+    "site": "onClick:commands.runContext",
+    "path": "packages/ui/components/CommandMenu.tsx"
+  },
+  {
+    "rule": "C",
+    "line": 50,
+    "site": "pending",
+    "path": "packages/ui/components/FormDock.tsx"
+  },
+  {
+    "rule": "B",
+    "line": 193,
+    "site": "onClick:props.onCancel",
+    "path": "packages/ui/components/FormDock.tsx"
+  },
+  {
+    "rule": "B",
+    "line": 193,
+    "site": "onClick:props.onReply",
+    "path": "packages/ui/components/FormDock.tsx"
+  },
+  {
+    "rule": "B",
+    "line": 311,
+    "site": "onClick:props.onCancel",
+    "path": "packages/ui/components/FormDock.tsx"
+  },
+  {
+    "rule": "B",
+    "line": 311,
+    "site": "onClick:props.onReply",
+    "path": "packages/ui/components/FormDock.tsx"
+  },
+  {
+    "rule": "C",
+    "line": 23,
+    "site": "pending",
+    "path": "packages/ui/components/KeysHelp.tsx"
+  },
+  {
+    "rule": "C",
+    "line": 33,
+    "site": "pending",
+    "path": "packages/ui/components/MessageActions.tsx"
+  },
+  {
+    "rule": "B",
+    "line": 96,
+    "site": "onClick:ports.commands.runContext",
+    "path": "packages/ui/components/MessageActions.tsx"
+  },
+  {
+    "rule": "B",
+    "line": 59,
+    "site": "onKeyDown:commands.run",
+    "path": "packages/ui/components/Palette.tsx"
+  },
+  {
+    "rule": "B",
+    "line": 81,
+    "site": "onClick:commands.run",
+    "path": "packages/ui/components/Palette.tsx"
+  },
+  {
+    "rule": "C",
+    "line": 135,
+    "site": "pending",
+    "path": "packages/ui/components/PermissionDock.tsx"
+  },
+  {
+    "rule": "B",
+    "line": 93,
+    "site": "onKeyDown:options.save",
+    "path": "packages/ui/components/resize.ts"
+  },
+  {
+    "rule": "B",
+    "line": 88,
+    "site": "onClick:props.onLayout",
+    "path": "packages/ui/components/RightPanel.tsx"
+  },
+  {
+    "rule": "C",
+    "line": 26,
+    "site": "pending",
+    "path": "packages/ui/components/ThemePicker.tsx"
+  },
+  {
+    "rule": "B",
+    "line": 122,
+    "site": "onClick:action",
+    "path": "packages/ui/components/Timeline.tsx"
+  },
+  {
+    "rule": "B",
+    "line": 153,
+    "site": "onReveal:action",
+    "path": "packages/ui/components/Timeline.tsx"
+  },
+  {
+    "rule": "B",
+    "line": 153,
+    "site": "onReveal:props.onReveal",
+    "path": "packages/ui/components/Timeline.tsx"
+  },
+  {
+    "rule": "B",
+    "line": 969,
+    "site": "onkeydown:frame",
+    "path": "packages/ui/components/VirtualList.tsx"
+  },
+  {
+    "rule": "C",
+    "line": 22,
+    "site": "loading",
+    "path": "packages/ui/features/project-chip.tsx"
+  },
+  {
+    "rule": "C",
+    "line": 171,
+    "site": "saving",
+    "path": "packages/ui/features/projects.tsx"
+  },
+  {
+    "rule": "B",
+    "line": 182,
+    "site": "onChange:shell.connection(id).rpc.call",
+    "path": "packages/ui/features/projects.tsx"
+  },
+  {
+    "rule": "B",
+    "line": 182,
+    "site": "onChange:programs.settled",
+    "path": "packages/ui/features/projects.tsx"
+  }
+]
