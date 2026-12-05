@@ -2,6 +2,7 @@
 import "./CodeBlock.css" with { type: "text" };
 import { type Element, Match, Switch } from "solid-js";
 import type { CodeBlockSource } from "@otk/client";
+import { TEXT_SNIPPET } from "../features/content-target.ts";
 import { useContentIdentity } from "../features/transcript-context.tsx";
 import { contextTarget } from "./context-target.ts";
 import Code from "./Code.tsx";
@@ -30,7 +31,7 @@ export default function CodeBlock(props: {
       class="otk-code-block"
       data-code-kind={props.source.kind}
       data-frame={props.frame ?? "own"}
-      ref={contextTarget(() => ({ kind: "code", data: target() }))}
+      ref={contextTarget(() => ({ kind: TEXT_SNIPPET, data: target() }))}
     >
       <Switch>
         <Match when={props.source.kind === "diff"}>

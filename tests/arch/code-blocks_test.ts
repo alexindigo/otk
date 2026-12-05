@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import { productionSources, Source } from "./analysis.ts";
+import { literal, property } from "./syntax.ts";
 
 const ui = "packages/ui/";
 const block = ui + "components/CodeBlock.tsx";
@@ -17,6 +18,16 @@ function problems(path: string, text: string): string[] {
   const errors: string[] = [];
   for (const node of source.all) {
     if (!source.live(node)) continue;
+    if (
+      literal(node) === "Copy code" ||
+      (path !== commands && node.type === "ObjectProperty" &&
+        (property(node.key) === "id" && literal(node.value) === "code.copy" ||
+          property(node.key) === "title" && literal(node.value) === "Copy" &&
+            source.text.slice(
+              source.parent.get(node)?.start ?? 0,
+              source.parent.get(node)?.end ?? 0,
+            ).includes("TEXT_SNIPPET")))
+    ) errors.push("snippet copy owner");
     if (
       node.type === "JSXOpeningElement" && path !== code && path !== block &&
       (node.name.type === "JSXIdentifier" && node.name.name === "pre" ||
@@ -133,6 +144,20 @@ Deno.test("code owner guard rejects independent block implementations", () => {
         "action buttons",
         actions,
         '<button data-message-command="code.copy"><CopyIcon /></button>',
+      ],
+      [
+        elsewhere,
+        'hub.register({ id: "local.copy", title: "Copy code", context: { kind: "local" } });',
+        "snippet copy owner",
+        commands,
+        'hub.register({ id: "code.copy", title: "Copy", context: { kind: TEXT_SNIPPET } });',
+      ],
+      [
+        elsewhere,
+        'hub.register({ id: "local.copy", title: "Copy", context: { kind: TEXT_SNIPPET } });',
+        "snippet copy owner",
+        elsewhere,
+        'hub.register({ id: "image.copy", title: "Copy image", context: { kind: "image" } });',
       ],
     ]
   ) {

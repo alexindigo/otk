@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { CommandHub, ContextTarget } from "@otk/client";
+import { type CommandHub, type ContextTarget, runnableText } from "@otk/client";
 import { copyText, selectionTextAt } from "../clipboard.ts";
-import type { ContextInvocation } from "../components/context-target.ts";
 import { nativeTextField } from "../keyboard/ownership.ts";
+import { type ContentIdentity, TEXT_SNIPPET } from "./content-target.ts";
 
 interface TextTarget {
   text: string;
@@ -15,14 +15,30 @@ export function nativeTextContext(path: readonly EventTarget[]): boolean {
   return path.some(nativeTextField);
 }
 
+/** A selection is the snippet under review, not a second copy/run of its block. */
+export function selectedContextTargets(
+  targets: ContextTarget[],
+  snippet: string,
+): ContextTarget[] {
+  if (!snippet) return targets;
+  const owner = targets.find(({ kind }) =>
+    kind === TEXT_SNIPPET || kind === "reply" || kind === "prompt"
+  );
+  if (!owner || !runnableText({ selection: snippet })) {
+    return [{ kind: "selection", data: { text: snippet } }, ...targets];
+  }
+  const { sessionID, sidecarId } = owner.data as ContentIdentity;
+  return [
+    { kind: TEXT_SNIPPET, data: { sessionID, sidecarId, snippet } },
+    ...targets.filter(({ kind }) => kind !== TEXT_SNIPPET),
+  ];
+}
+
 /** Browser built-ins are contributed just like feature actions, never dispatched
  * by the menu view. Non-field selections are captured before focus moves. */
 export function browserContextTargets(
   path: readonly EventTarget[],
-  declared: (
-    element: HTMLElement,
-    invocation: ContextInvocation,
-  ) => ContextTarget[] = () => [],
+  declared: (element: HTMLElement) => ContextTarget[] = () => [],
   point?: { x: number; y: number },
 ): ContextTarget[] {
   if (nativeTextContext(path)) return [];
@@ -35,9 +51,6 @@ export function browserContextTargets(
     nodes[0],
     point,
   );
-  if (selectedText) {
-    targets.push({ kind: "selection", data: { text: selectedText } });
-  }
   const images: { index: number; target: ContextTarget }[] = [];
   for (const node of nodes) {
     if (node instanceof HTMLAnchorElement && node.href) {
@@ -55,9 +68,7 @@ export function browserContextTargets(
         },
       });
     }
-    targets.push(
-      ...declared(node, { selection: selectedText, inner: targets.slice() }),
-    );
+    targets.push(...declared(node));
   }
   // A declared file target owns its image in the ancestor path.
   if (!targets.some((target) => target.kind === "file")) {
@@ -65,7 +76,7 @@ export function browserContextTargets(
       targets.splice(index, 0, target);
     }
   }
-  return targets;
+  return selectedContextTargets(targets, selectedText);
 }
 
 export function registerBrowserContextCommands(

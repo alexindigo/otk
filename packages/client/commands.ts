@@ -18,6 +18,8 @@ import {
 export type { CommandArguments } from "./command-arguments.ts";
 /** Invocation-time context supplied by the consumer, never browser globals. */
 export interface CommandContext {
+  /** Invocation-local Option/Alt fact supplied by the open context menu. */
+  optionHeld?: boolean;
   origin?: import("@otk/protocol").RequestOrigin;
   sidecar?: string;
   session?: string;
@@ -79,7 +81,8 @@ export interface Command<A = unknown, R = unknown> extends CommandMetadata {
   context?:
     & {
       kind: string | readonly string[];
-      title?(args: A): string;
+      title?(args: A, context: CommandContext): string;
+      optionActivation?: boolean;
       unsettled?(args: A): boolean;
       confirm?(args: A): string;
       destructive?: boolean;
@@ -423,19 +426,22 @@ export class CommandHub {
     return !!source && source.command === this.#actions.get(right)?.command;
   }
   /** Context execution is bound to the contributing owner and current item list. */
-  async runContext<R = void>(action: ContextAction): Promise<R> {
+  async runContext<R = void>(
+    action: ContextAction,
+    context: CommandContext = this.context(),
+  ): Promise<R> {
     const source = this.#actions.get(action);
     if (!source || this.#commands.get(action.id) !== source.command) {
       throw new Error("This action is no longer available.");
     }
-    const current = this.contextActions(source.target).find((item) =>
-      item.key === action.key
-    );
+    const current = this.contextActions(source.target, false, context).find((
+      item,
+    ) => item.key === action.key);
     if (!current) throw new Error("This action is no longer available.");
     return await this.#invoke<R>(
       current.id,
       current.args,
-      this.context(),
+      context,
       true,
       current.title,
     );
@@ -444,8 +450,8 @@ export class CommandHub {
   contextActions(
     target: ContextTarget,
     includeUnavailable = false,
+    context: CommandContext = this.context(),
   ): ContextAction[] {
-    const context = this.context();
     return [...this.#commands.values()].filter((command) =>
       typeof command.context?.kind === "string"
         ? command.context.kind === target.kind
@@ -480,7 +486,8 @@ export class CommandHub {
         ) return [];
         // Presentation consumes the same admitted arguments as invocation. An
         // area may exist before its target resource has finished reloading.
-        const title = item.title ?? command.context?.title?.(item.args) ??
+        const title = item.title ??
+          command.context?.title?.(item.args, context) ??
           command.title;
         const confirm = command.context?.confirm?.(item.args);
         const action = {
@@ -490,6 +497,7 @@ export class CommandHub {
           args: item.args,
           destructive: command.context?.destructive ?? false,
           group: contribution?.group,
+          ...(contribution?.optionActivation ? { optionActivation: true } : {}),
           ...(contribution?.unsettled?.(item.args)
             ? { unsettled: true as const }
             : {}),
@@ -590,6 +598,7 @@ export interface ContextAction {
   args: unknown;
   destructive: boolean;
   group?: string;
+  optionActivation?: boolean;
   unavailable?: string;
   confirm?: string;
   unsettled?: true;
@@ -598,16 +607,21 @@ export interface ContextAction {
 export function contextGroups(
   commands: CommandHub,
   targets: readonly ContextTarget[],
+  context: CommandContext = commands.context(),
 ): ContextAction[][] {
   const concrete = targets.filter((target) =>
     target.kind !== "app" && !target.area
   );
-  const groups = concrete.map((target) => commands.contextActions(target))
+  const groups = concrete.map((target) =>
+    commands.contextActions(target, false, context)
+  )
     .filter((actions) => actions.length).slice(0, 2);
   const area = targets.find((target) => target.area);
-  if (area) groups.push(commands.contextActions(area));
+  if (area) groups.push(commands.contextActions(area, false, context));
   if (!concrete.length) {
-    groups.push(commands.contextActions({ kind: "app", data: undefined }));
+    groups.push(
+      commands.contextActions({ kind: "app", data: undefined }, false, context),
+    );
   }
   // A shared action (e.g. New session in a panel and app) appears once, in its
   // most specific group. Preserve different choices of a multi-item command.

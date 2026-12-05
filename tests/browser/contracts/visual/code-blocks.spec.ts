@@ -163,7 +163,7 @@ test("visual.code-block-controls-never-cover-code", {
   }
   await page.setViewportSize({ width: 1280, height: 1800 });
   const action = page.locator(".otk-code-block").first().getByRole("button", {
-    name: "Copy code",
+    name: "Copy",
     exact: true,
   });
   await page.mouse.move(1, 1);

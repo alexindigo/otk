@@ -21,6 +21,8 @@ import { ContentWindow } from "./VirtualList.tsx";
 import PathLink, { PathContext } from "./PathLink.tsx";
 import { usePathSemantics } from "./PathProvider.tsx";
 import { contextTarget } from "./context-target.ts";
+import { TEXT_SNIPPET } from "../features/content-target.ts";
+import { useContentIdentity } from "../features/transcript-context.tsx";
 const blockOf = <K extends Block["b"]>(block: Block, kind: K) =>
   block.b === kind ? block as Block & { b: K } : undefined;
 const inlineOf = <K extends Inline["i"]>(inline: Inline, kind: K) =>
@@ -92,9 +94,10 @@ function TextInline(props: InlineProps<"text">) {
 }
 function CodeInline(props: InlineProps<"code">) {
   const context = useContext(PathContext);
+  const identity = useContentIdentity();
   const target = contextTarget(() => ({
-    kind: "code-span",
-    data: { text: props.item.text },
+    kind: TEXT_SNIPPET,
+    data: { ...identity, snippet: props.item.text },
   }));
   const code = (breakAtSlashes = false) => (
     <code class="otk-prose-code" ref={target}>

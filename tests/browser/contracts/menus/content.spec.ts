@@ -34,8 +34,8 @@ test("menus.content-targets-complete-source-code-hunks-and-feature-tools", {
       ],
       [
         '[data-message="reply"] .otk-text .otk-code',
-        ["Copy code", "Copy reply"],
-        "Copy code",
+        ["Copy", "Send to terminal: const answer = 42;...", "Copy reply"],
+        "Copy",
         "const answer = 42;\n",
       ],
     ] as const
@@ -100,12 +100,13 @@ test("menus.content-targets-complete-source-code-hunks-and-feature-tools", {
   await expect(page.locator("[data-tool=edit] .otk-tool-body")).toBeVisible();
   await open(".otk-diff .otk-diff-text");
   expect(await menuLabels(page)).toEqual([
-    "Copy code",
+    "Copy",
+    "Send to terminal: // keep...",
     "Copy path",
     "Collapse",
     ...sessionActions,
   ]);
-  await pick(page, "Copy code");
+  await pick(page, "Copy");
   await copied(page, "// keep\nconst newValue = 2;");
   const second = diffHunk("[data-tool=edit]", 10, 10);
   await revealAcquired(page, second);
@@ -116,7 +117,7 @@ test("menus.content-targets-complete-source-code-hunks-and-feature-tools", {
     "const current = true;",
   );
   await open(second + " .otk-diff-text");
-  await pick(page, "Copy code");
+  await pick(page, "Copy");
   await copied(page, "const current = true;");
   await open("[data-tool=patch] .otk-tool-toggle");
   expect(await menuLabels(page)).toEqual([
