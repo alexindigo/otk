@@ -20,7 +20,7 @@ import {
 export function register(
   rpc: RpcRegistry,
   standalone?: Harness,
-  stopOutbox?: (sessionID: string) => void,
+  stopOutbox?: (sessionID: string) => void | Promise<void>,
 ): void {
   if (standalone && !standalone.capabilities.prompt) return;
   const sent = sentPromptReceipt,
@@ -108,7 +108,7 @@ export function register(
       const target = ctx.sessionTarget(id);
       const port = capability(target, "prompt");
       return sessionEffect(ctx, target, id, async (operation) => {
-        if (recoverOutbox) stopOutbox?.(id);
+        if (recoverOutbox) await stopOutbox?.(id);
         await port.abort(id, operation);
         return null;
       }, interrupted);

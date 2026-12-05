@@ -137,6 +137,7 @@ export function sessionPorts(o: {
     location: (id) => actions.location(target, id),
     liveWork,
     delivery: actions.delivery(target),
+    ledger: actions.ledger(target),
     shells,
     terminalBox: () => terminalBoxFor(connection, target.sessionID, solidState),
     trail: () => o.tabs?.()?.trail(),

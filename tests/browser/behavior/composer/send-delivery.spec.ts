@@ -15,6 +15,14 @@ import {
   paragraphTop,
 } from "../../pages/paragraph-source.ts";
 
+/** Prompt ledger: no bare "Queued"; a waiting prompt names its reason. */
+const waitingLabel = new RegExp(
+  "^(Waiting in opencode's queue|Sends when the current reply finishes|" +
+    "Waiting for a turn boundary to switch model or agent|" +
+    "Waiting for this session's current operation to finish|" +
+    "Waiting for opencode to reconnect|Waiting for an earlier prompt)",
+);
+
 test("composer.send-is-independent-of-view-receipt", {
   tag: ["@composer", "@messages"],
 }, async ({ state, page }) => {
@@ -144,7 +152,7 @@ test(
       const row = page.locator("[data-role=user]").filter({
         hasText: "Busy image prompt must remain in the live stream.",
       });
-      await expect(row.getByText("Queued", { exact: true })).toBeVisible();
+      await expect(row.getByText(waitingLabel)).toBeVisible();
       // Packet 1 admits the image to the outbox, not to the native queue.
       expect(
         frames.sent.filter(({ frame }) =>

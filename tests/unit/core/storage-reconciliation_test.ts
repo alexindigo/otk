@@ -83,7 +83,9 @@ Deno.test("batch checks a shared session once, tracks exact native absence and p
         return Promise.resolve(id === sessionID ? "exists" : "orphan");
       },
       outbox: (id) =>
-        id.messageID === exact.messageID ? { state: "queued" } : null,
+        id.messageID === exact.messageID
+          ? { state: { phase: "admitted" } }
+          : null,
       prompt({ messageID }) {
         checks.push(messageID);
         return Promise.resolve({
@@ -93,7 +95,7 @@ Deno.test("batch checks a shared session once, tracks exact native absence and p
     }),
     [
       { state: "current" },
-      { state: "current", outbox: { state: "queued" } },
+      { state: "current", outbox: { state: { phase: "admitted" } } },
       { state: "absent" },
       { state: "unavailable" },
       { state: "orphan" },
@@ -128,4 +130,38 @@ Deno.test("missing input is recoverable only in the original live request window
     await reconcileStorageBatch(probes, evidence),
     expected,
   );
+});
+
+Deno.test("an accepted tombstone is a deletion, not a missing owner, and stops before any native read", async () => {
+  const reads: string[] = [];
+  const probes: StorageProbe[] = [
+    { kind: "session", sessionID: "opcv2-deleted" },
+    {
+      kind: "outbox",
+      sessionID: "opcv2-deleted",
+      messageID: "msg_12345678901234567890",
+    },
+    { kind: "session", sessionID: "opcv2-gone" },
+  ];
+  assertEquals(
+    await reconcileStorageBatch(probes, {
+      receipt: () => undefined,
+      session: (id) =>
+        Promise.resolve(id === "opcv2-deleted" ? "deleted" : "orphan"),
+      outbox: () => {
+        reads.push("outbox");
+        return null;
+      },
+      prompt: () => {
+        reads.push("prompt");
+        return Promise.resolve({ state: "unavailable" });
+      },
+    }),
+    [
+      { state: "orphan", tombstone: true },
+      { state: "orphan", tombstone: true },
+      { state: "orphan" },
+    ],
+  );
+  assertEquals(reads, []);
 });

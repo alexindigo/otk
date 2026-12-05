@@ -242,6 +242,8 @@ export interface PromptReceipt {
   state: "accepted" | "queued" | "started";
   /** Effective native delivery, after any native prompt hook. */
   delivery?: PromptDelivery;
+  /** Exact native inbox entries ahead of this input, by kind. */
+  ahead?: readonly import("./prompt-ledger.ts").AheadKind[];
 }
 /** Evidence for one exact session/message pair, never a send instruction. */
 export type PromptEvidence =
@@ -383,7 +385,7 @@ export interface RpcMethods
   };
   "session.outbox.retry": {
     params: import("./prompt-outbox.ts").OutboxID;
-    result: { queued: boolean };
+    result: { queued: boolean; messageID?: string };
   };
   "session.outbox.input": {
     params: import("./prompt-outbox.ts").OutboxID;
@@ -528,7 +530,8 @@ export interface CoreRequestReceipts {
   "prompt-sent": { completed: true; submission?: PromptReceipt };
   "prompt-outbox-enqueued": import("./prompt-outbox.ts").OutboxWriteReceipt;
   "prompt-outbox-recalled": { recalled: boolean };
-  "prompt-outbox-retried": { queued: boolean };
+  /** Send again admits a new intent linked to the original one. */
+  "prompt-outbox-retried": { queued: boolean; messageID?: string };
   "prompt-selection": {
     sessionID: string;
     agent?: string;

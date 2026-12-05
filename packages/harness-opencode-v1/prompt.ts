@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { promptPost } from "@otk/protocol";
+import { type PromptDeliveryCapability, promptPost } from "@otk/protocol";
 import { nativeModel, nativeVariant } from "./selection.ts";
 import { fromFileUrl, relative, resolve, toFileUrl } from "@std/path";
 import {
@@ -36,6 +36,16 @@ async function observeLaunch(
     signal.removeEventListener("abort", abort);
   }
 }
+
+/** Native 1.x accepts a prompt straight into history and joins a running
+ * loop, so OTK holds Queue until idle. There is no native Steer, and a
+ * handed-off prompt cannot be taken back. */
+export const v1PromptDelivery: PromptDeliveryCapability = {
+  queue: "after-idle",
+  steer: false,
+  recall: "before-handoff",
+  interruptScope: "session-and-task-jobs",
+};
 
 export function prompt(
   client: Client,

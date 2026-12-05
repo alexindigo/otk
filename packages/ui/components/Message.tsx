@@ -55,6 +55,8 @@ import {
 } from "../features/transcript-context.tsx";
 import { replyCopyTarget, reportAction } from "../features/content-target.ts";
 import { bindReplyCopy } from "../features/reply-copy.ts";
+import { promptView as historyPromptView } from "@otk/client";
+import PromptBubble from "./PromptBubble.tsx";
 export interface MessageControl {
   reveal(): void;
   revealFooter(): Promise<void>;
@@ -102,6 +104,8 @@ export default function Message(
     pending?: boolean;
     send?: import("@otk/client").TranscriptReply["send"];
     delivery?: import("@otk/client").SendPresentation;
+    /** The session's Prompt Ledger projection, for this prompt's bubble. */
+    prompt?: import("@otk/client").PromptLedgerView;
     recovery?: "recovering" | "unavailable";
     onRetryRecovery?(): void;
     metadata?: import("@otk/protocol").AssistantMessage | null;
@@ -272,19 +276,51 @@ export default function Message(
         ? undefined
         : props.copySource?.(props.message.id, projectText),
   );
-  const target = () => ({
-    ...(prompt()
-      ? { ...identity(), text: framing().copyable ? text() : undefined }
-      : replyCopyTarget(
-        identity(),
-        !!props.copyIncomplete || framing().copyable,
-        copy,
-      )),
-    lastID: props.lastID ?? props.message.id,
-    completed: isAssistantTerminal(props.message),
-    queued: !!sendLabel() || props.queued,
-    recall: props.delivery?.recalling ? undefined : props.delivery?.recall,
-  });
+  // A prompt's one view: the ledger's record, else its history. A legacy
+  // command or shell send keeps its own delivery presentation.
+  const promptBubble = () => {
+    if (!prompt()) return;
+    const owned = props.prompt?.view(props.message.id, text());
+    if (owned) return owned;
+    if (props.delivery) return;
+    return historyPromptView({
+      text: text(),
+      nativePending: props.message.role === "user" &&
+        (!!props.message.inbox || props.queued),
+    });
+  };
+  const runPrompt = (key: import("@otk/client").PromptActionKey) =>
+    props.prompt?.run(props.message.id, key);
+  const target = () => {
+    const view = promptBubble();
+    if (view) {
+      // Copy uses the prompt's own text in every state, never a history read.
+      return {
+        ...identity(),
+        text: text(),
+        prompt: view.actions,
+        lastID: props.lastID ?? props.message.id,
+        completed: false,
+        queued: !view.actions.revert.enabled,
+        recall: view.actions.recall.enabled
+          ? () => runPrompt("recall")
+          : undefined,
+      };
+    }
+    return {
+      ...(prompt()
+        ? { ...identity(), text: framing().copyable ? text() : undefined }
+        : replyCopyTarget(
+          identity(),
+          !!props.copyIncomplete || framing().copyable,
+          copy,
+        )),
+      lastID: props.lastID ?? props.message.id,
+      completed: isAssistantTerminal(props.message),
+      queued: !!sendLabel() || props.queued,
+      recall: props.delivery?.recalling ? undefined : props.delivery?.recall,
+    };
+  };
   const sendLabel = () =>
     props.delivery?.label ?? (props.queued ? "Queued" : undefined);
   const presentation = createMemo(() =>
@@ -330,7 +366,8 @@ export default function Message(
         onFocusIn={copy.prepare}
         data-message={props.message.id}
         data-role={props.message.role}
-        data-send-state={props.delivery?.phase === "failed" ||
+        data-send-state={promptBubble()?.sendState === "failed" ||
+            props.delivery?.phase === "failed" ||
             props.delivery?.phase === "unconfirmed"
           ? "failed"
           : props.send?.phase}
@@ -402,7 +439,18 @@ export default function Message(
               : { kind: "pending", text: "Refreshing response..." }}
           />
         </Show>
-        <Show when={prompt()}>
+        <Show when={promptBubble()}>
+          {(view) => (
+            <PromptBubble
+              at={props.message.time.created}
+              view={view()}
+              target={target()}
+              readOnly={props.readOnly}
+              run={runPrompt}
+            />
+          )}
+        </Show>
+        <Show when={prompt() && !promptBubble()}>
           <MessageFooter
             class="otk-user-meta"
             at={props.message.time.created}

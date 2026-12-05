@@ -69,6 +69,8 @@ export interface SessionPorts {
   liveWork?: LiveWorkOwner;
   liveClock?: LiveClock;
   delivery?: SessionDelivery;
+  /** The session's Prompt Ledger projection: every normal prompt's bubble. */
+  ledger?: import("@otk/client").PromptLedgerView;
   stopHelper?(id: string): Promise<void>;
   clearFinished?(task: string): Promise<void>;
   permissions(): PermissionRequest[];

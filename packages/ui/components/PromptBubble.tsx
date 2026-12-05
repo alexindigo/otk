@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { Show } from "solid-js";
+import type { PromptActionKey, PromptView } from "@otk/client";
+import { inlinePromptActions } from "../features/prompt-actions.ts";
+import type { ContentTarget } from "../features/content-target.ts";
+import ActivityIndicator from "./ActivityIndicator.tsx";
+import ChromeMeta from "./ChromeMeta.tsx";
+import { ActivityIcon } from "./ChromeIcons.tsx";
+import MessageFooter from "./MessageFooter.tsx";
+import NoticeFrame, { NoticeRow } from "./NoticeFrame.tsx";
+import { renderNoticeRecord } from "./notice-record-layout.tsx";
+
+const actionKey: Record<PromptActionKey, string> = {
+  copy: "copy",
+  recall: "edit",
+  revert: "revert",
+  checkSend: "check-send",
+  recoverDraft: "recover-draft",
+  sendAgain: "send-again",
+  sendAnyway: "send-anyway",
+};
+
+/** One template for every prompt bubble's footer and notice: the label and
+ * every action come from the prompt's single view. */
+export default function PromptBubble(props: {
+  at: number;
+  view: PromptView;
+  target: ContentTarget;
+  readOnly?: boolean;
+  run(action: PromptActionKey): void;
+}) {
+  return (
+    <>
+      <MessageFooter
+        class="otk-user-meta"
+        at={props.at}
+        actions={props.readOnly ? undefined : {
+          kind: "prompt",
+          target: props.target,
+        }}
+      >
+        <Show when={props.view.label}>
+          <ChromeMeta
+            class={props.view.waiting
+              ? "otk-send-meta otk-queued"
+              : "otk-send-meta"}
+          >
+            <Show when={props.view.unsettled}>
+              <ActivityIndicator small decorative />
+            </Show>
+            {props.view.label}
+          </ChromeMeta>
+        </Show>
+      </MessageFooter>
+      <Show when={!props.readOnly && props.view.notice}>
+        {(notice) => (
+          <NoticeFrame>
+            <NoticeRow
+              icon={ActivityIcon}
+              recordLayout={renderNoticeRecord}
+              role="status"
+              actions={inlinePromptActions(props.view).map((key) => ({
+                key: actionKey[key],
+                label: props.view.actions[key].label,
+                run: () => props.run(key),
+              }))}
+            >
+              {notice()}
+            </NoticeRow>
+          </NoticeFrame>
+        )}
+      </Show>
+    </>
+  );
+}

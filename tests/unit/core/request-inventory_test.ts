@@ -15,7 +15,7 @@ import {
   projectsMigrations,
   ProjectTemplates,
   projectTemplatesMigrations,
-  promptOutboxMigrations,
+  promptLedgerMigrations,
   Requests,
   requestsMigrations,
   SavedBranches,
@@ -91,7 +91,7 @@ async function composition(withContainerLifecycle = false) {
     finishesMigrations,
     projectTemplatesMigrations,
     requestsMigrations,
-    promptOutboxMigrations,
+    promptLedgerMigrations,
     savedBranchesMigrations,
     prefsMigrations,
     frecencyMigrations,
@@ -347,7 +347,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     ) => [name, name === "history" ? { entry: () => undefined } : {}])),
   } as unknown as Harness;
   const rpc = new RpcRegistry(harness, f.db), index = new IndexStore();
-  const outbox = new Core.PromptDeliveryOutbox(rpc, index);
+  const outbox = new Core.PromptLedger(rpc, index);
   Core.registerStorageReconciliation(rpc, outbox.storageEvidence);
   const approvals = new PermissionFeature(
     new PermissionStore(f.db),

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
-  type OutboxItem,
   type OutboxWriteReceipt,
   type PromptDelivery,
   type PromptEvidence,
@@ -15,9 +14,7 @@ import { createState, type StateFactory } from "./state.ts";
 import type { TranscriptOwner } from "./transcript.ts";
 import type { Selection } from "./session.ts";
 import { RequestFailure } from "./failures.ts";
-import { pendingMessage, type PendingSend } from "./pending-send.ts";
-import { serialize } from "./draft-content.ts";
-import type { LocalPromptRecord } from "./prompt-record.ts";
+import type { PendingSend } from "./pending-send.ts";
 import { refusedSend, type SendOutcome } from "./send-outcome.ts";
 import type { ClientIntent, Operation } from "./requests.ts";
 import type { DraftRecovery } from "./drafts.ts";
@@ -126,14 +123,9 @@ type Withdrawal = {
   custody: boolean;
   restored?: true;
 };
+/** Command and shell submissions, plus the one-time restore of sends saved
+ * before the Prompt Ledger. Normal prompts are owned by the ledger. */
 export interface SessionDelivery {
-  localPrompt(row: LocalPromptRecord): void;
-  clearLocalPrompt(messageID: string): void;
-  adoptOutboxItem(item: OutboxItem): void;
-  outbox(
-    items: readonly OutboxItem[],
-    settled?: import("@otk/protocol").OutboxFrame["settled"],
-  ): void;
   readonly state: {
     receipts: readonly DeliveryReceipt[];
     follow: number;
@@ -177,12 +169,6 @@ export function createSessionDelivery(input: {
   transcript(): TranscriptOwner | undefined;
   withdraw?(messageID: string): Promise<WithdrawReceipt>;
   checkSubmission?(messageID: string): Promise<PromptEvidence>;
-  recallOutbox?(messageID: string): Promise<boolean>;
-  retryOutbox?(messageID: string): Promise<boolean>;
-  consentOutbox?(messageID: string, boundary: string): Promise<boolean>;
-  localRecord?(messageID: string): LocalPromptRecord | undefined;
-  editPrompt?(id: string): void;
-  retryPrompt?(id: string): Promise<SendOutcome> | undefined;
   interruptLateStart?(): void;
   committed?(message: UserMessage): void;
   notice?: Notice;
@@ -196,8 +182,6 @@ export function createSessionDelivery(input: {
   };
 }): SessionDelivery {
   const records = new Map<string, Record>();
-  const serverRows = new Map<string, OutboxItem>();
-  const recalling = new Set<string>();
   const binding = (input.factory ?? createState)({ revision: 0 });
   const changed = () => binding.update((value) => value.revision++);
   const clock = input.clock ?? {
@@ -212,55 +196,6 @@ export function createSessionDelivery(input: {
 
   const current = (record: Record) =>
     !stopped && records.get(record.id) === record;
-  const serverEntry = (row: OutboxItem): PendingSend => ({
-    intent: transcript?.projection.entry(row.messageID)?.send?.intent ?? {
-      key: row.messageID,
-      clientID: "outbox",
-    },
-    phase: "pending",
-    message: {
-      ...pendingMessage(row.messageID, input.target.sessionID, row.parts),
-      time: { created: row.createdAt },
-    },
-  });
-  function localPrompt(row: LocalPromptRecord): void {
-    bind();
-    const id = row.messageID;
-    if (serverRows.has(id) || transcript?.projection.committed(id)) return;
-    // This entry is a view projection; only the prompt owner checkpoints it.
-    transcript?.send?.({
-      intent: { key: id, clientID: "local-prompt" },
-      phase: row.phase === "not-sent" ? "failed" : "pending",
-      message: pendingMessage(
-        id,
-        input.target.sessionID,
-        serialize(row.content),
-      ),
-    });
-    changed();
-  }
-  function clearLocalPrompt(id: string): void {
-    if (!serverRows.has(id) && !transcript?.projection.committed(id)) {
-      transcript?.cancelSend?.(id);
-    }
-    changed();
-  }
-  function projectOutboxItem(item: OutboxItem): void {
-    serverRows.set(item.messageID, item);
-    if (!transcript?.projection.committed(item.messageID)) {
-      transcript?.send?.(serverEntry(item));
-    }
-  }
-  function adoptOutboxItem(item: OutboxItem): void {
-    bind();
-    // A subscribed row or committed message is already driving the bubble.
-    if (
-      serverRows.has(item.messageID) ||
-      transcript?.projection.committed(item.messageID)
-    ) return;
-    projectOutboxItem(item);
-    changed();
-  }
   const disconnectObservation = (record: Record) => {
     if (record.timer !== undefined) clock.clear(record.timer);
     record.timer = undefined;
@@ -688,11 +623,6 @@ export function createSessionDelivery(input: {
     if (next !== transcript) {
       releaseTranscript?.();
       transcript = next;
-      for (const row of serverRows.values()) {
-        if (!next?.projection.committed(row.messageID)) {
-          next?.send?.(serverEntry(row));
-        }
-      }
       for (const record of records.values()) {
         if (
           record.entry && record.phase !== "withdrawn" &&
@@ -1064,22 +994,12 @@ export function createSessionDelivery(input: {
     >();
     for (const record of records.values()) {
       if (
-        record.messageID && !terminal(record) && record.phase !== "started" &&
-        !serverRows.has(record.messageID)
+        record.messageID && !terminal(record) && record.phase !== "started"
       ) {
         result.set(record.messageID, {
           id: record.id,
           messageID: record.messageID,
           stopping: !!record.withdrawal,
-        });
-      }
-    }
-    for (const row of serverRows.values()) {
-      if (row.state === "queued" || row.state === "needs-consent") {
-        result.set(row.messageID, {
-          id: row.messageID,
-          messageID: row.messageID,
-          stopping: false,
         });
       }
     }
@@ -1173,132 +1093,6 @@ export function createSessionDelivery(input: {
       const record = [...records.values()].find((r) =>
         r.messageID === messageID
       );
-      const row = serverRows.get(messageID);
-      const local = input.localRecord?.(messageID);
-      if (local?.phase === "recalling") {
-        return { phase: "queued", label: "Recalling", recalling: true };
-      }
-      if (!row && local?.phase === "not-sent") {
-        const edit = function () {
-          input.editPrompt?.(messageID);
-        };
-        const sendAgain = function () {
-          void input.retryPrompt?.(messageID)?.then((outcome) => {
-            if (outcome.kind === "refused" && outcome.failure) {
-              input.reportOperation?.(operationFailure(outcome.failure));
-            }
-          });
-        };
-        return {
-          phase: "failed",
-          label: local.reason ? `Not sent: ${local.reason}` : "Not sent",
-          consent: {
-            text: local.reason ?? "This prompt did not reach the server",
-            actions: [
-              ...(!local.reason && input.retryPrompt
-                ? [{ key: "send-again", label: "Send again", run: sendAgain }]
-                : []),
-              { key: "edit", label: "Edit", run: edit },
-            ],
-          },
-        };
-      }
-      if (row && !record?.awaitingOutbox) {
-        const recallable = row.state === "queued" ||
-          row.notConfirmed;
-        const action = function (run: (messageID: string) => Promise<unknown>) {
-          return function runOutboxAction() {
-            if (recalling.has(messageID) || serverRows.get(messageID) !== row) {
-              return;
-            }
-            recalling.add(messageID);
-            changed();
-            void run(messageID).catch((cause) => {
-              input.reportOperation?.(operationFailure(cause));
-            }).finally(() => {
-              recalling.delete(messageID);
-              changed();
-            });
-          };
-        };
-        const boundary = row.consentBoundary;
-        if (
-          row.state === "needs-consent" && boundary && input.consentOutbox &&
-          input.recallOutbox
-        ) {
-          const confirm = input.consentOutbox, edit = input.recallOutbox;
-          const sendAnyway = function (id: string) {
-            return confirm(id, boundary!);
-          };
-          return {
-            phase: "queued",
-            consent: {
-              text: "Earlier conversation not saved",
-              actions: recalling.has(messageID) ? [] : [
-                {
-                  key: "send-anyway",
-                  label: "Send anyway",
-                  run: action(sendAnyway),
-                },
-                { key: "edit", label: "Edit", run: action(edit) },
-              ],
-            },
-          };
-        }
-        if (row.state === "rejected") {
-          const recover = row.recoverDraft;
-          return {
-            phase: "failed",
-            consent: {
-              text: recover
-                ? "Not sent"
-                : `Not sent: ${row.reason ?? "Rejected before delivery"}`,
-              actions: recalling.has(messageID) || !input.recallOutbox ? [] : [
-                {
-                  key: recover ? "recover-draft" : "edit",
-                  label: recover ? "Recover draft" : "Edit",
-                  run: action(input.recallOutbox),
-                },
-              ],
-            },
-          };
-        }
-        if (
-          row.state === "uncertain" && row.checkable && input.checkSubmission
-        ) {
-          return {
-            phase: "queued",
-            consent: {
-              text: "Checking whether this was sent",
-              actions: recalling.has(messageID) ? [] : [{
-                key: "check-send",
-                label: "Check send",
-                run: action(input.checkSubmission),
-              }],
-            },
-          };
-        }
-        return {
-          phase: "queued",
-          label: row.state === "queued"
-            ? "Queued"
-            : row.state === "forwarding"
-            ? row.intent === "steer" ? "Steering" : "Sending"
-            : row.notConfirmed
-            ? "Not confirmed"
-            : "Checking whether this was sent",
-          recalling: recalling.has(messageID),
-          ...(recallable && input.recallOutbox
-            ? { recall: action(input.recallOutbox) }
-            : {}),
-          ...(row.notConfirmed && input.retryOutbox
-            ? { sendAgain: action(input.retryOutbox) }
-            : {}),
-        };
-      }
-      if (!record && local?.phase === "sending") {
-        return { phase: "preparing", label: "Sending" };
-      }
       if (!record || record.phase === "withdrawn") return;
       const failurePresentation = presentSendFailure(record);
       if (failurePresentation) return failurePresentation;
@@ -1327,34 +1121,6 @@ export function createSessionDelivery(input: {
           }
           : {}),
       };
-    },
-    localPrompt,
-    clearLocalPrompt,
-    adoptOutboxItem,
-    outbox(items, settled) {
-      bind();
-      const ids = new Set(items.map((item) => item.messageID));
-      for (const id of serverRows.keys()) {
-        if (ids.has(id)) continue;
-        serverRows.delete(id);
-        const terminal = settled?.find((row) => row.messageID === id)?.state;
-        const record = [...records.values()].find((record) =>
-          record.messageID === id
-        );
-        if (
-          !record?.awaitingOutbox &&
-          terminal === "recalled"
-        ) {
-          if (record && !transcript?.projection.committed(id)) {
-            records.delete(record.id);
-          }
-          transcript?.cancelSend?.(id);
-        } else if (!record && terminal !== "forwarded") {
-          transcript?.cancelSend?.(id);
-        }
-      }
-      for (const item of items) projectOutboxItem(item);
-      changed();
     },
     checkSend(messageID) {
       const record = [...records.values()].find((r) =>
@@ -1450,8 +1216,7 @@ export function createSessionDelivery(input: {
       [...records.values()].flatMap((r) =>
         // Keep the explicit-recovery record with its legacy draft capture.
         r.phase === "started" ||
-          terminal(r) && r.failure?.code !== absentFailure ||
-          r.forwarded && serverRows.has(r.messageID ?? "")
+          terminal(r) && r.failure?.code !== absentFailure
           ? []
           : [{
             id: r.id,
@@ -1484,7 +1249,7 @@ export function createSessionDelivery(input: {
       bind();
       return Promise.all(
         [...records.values()].filter((r) =>
-          r.messageID && !r.awaitingOutbox && !serverRows.has(r.messageID) &&
+          r.messageID && !r.awaitingOutbox &&
           !terminal(r) && r.phase !== "started"
         ).map((r) => withdrawOne(r, false)),
       );
