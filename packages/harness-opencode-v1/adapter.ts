@@ -2693,6 +2693,12 @@ export class OpencodeV1Adapter implements Harness {
         mapped = mapIndex(session),
         old = this.#index.getMetadata(mapped.id);
       const previousCutoff = this.#reverts.get(mapped.id);
+      if (session.revert && previousCutoff !== session.revert.messageID) {
+        sink.heldRepair?.(mapped.id, {
+          kind: "revert",
+          boundaryID: session.revert.messageID,
+        });
+      }
       this.#transcript.observe(session);
       this.#errors.register(mapped.id);
       if (old) {
@@ -3258,7 +3264,27 @@ export class OpencodeV1Adapter implements Harness {
     if (type === "message.part.removed") {
       this.#tasks.remove(sessionID, String(p.messageID), String(p.partID));
     }
-    if (!this.buffers.subscribed(sessionID)) return;
+    if (!this.buffers.subscribed(sessionID)) {
+      if (type === "message.removed") {
+        sink.heldContent?.(sessionID, {
+          op: "message.remove",
+          messageID: String(p.messageID),
+        });
+      } else if (type === "message.part.removed") {
+        sink.heldContent?.(sessionID, {
+          op: "part.remove",
+          messageID: String(p.messageID),
+          partID: String(p.partID),
+        });
+      } else if (type === "message.part.updated" && raw) {
+        sink.heldContent?.(sessionID, {
+          op: "part.upsert",
+          messageID: raw.messageID,
+          part: mapPart(raw),
+        });
+      }
+      return;
+    }
     const cutoff = this.#reverts.get(sessionID),
       messageID = info?.id || raw?.messageID || String(p.messageID || "");
     if (cutoff && messageID && messageID >= cutoff) return;

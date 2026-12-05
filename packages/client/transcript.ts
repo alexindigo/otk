@@ -6,9 +6,11 @@ import {
   compareTranscriptVersion,
   type ContentClock,
   ContentDeliveryDiagnostics,
+  type HeldMessageWindow,
   type LatestPrompt,
   type LoadCoverage,
   MESSAGE_PAGE_SIZE,
+  MESSAGE_WINDOW_SIZE,
   type MessageCursor,
   type MessagePage,
   type MessagePolicy,
@@ -1367,7 +1369,18 @@ export function createTranscript(
       void reacquireNewest("open");
     }
   };
-  const RETENTION_MESSAGES = 50;
+  const seedHeld = (held: HeldMessageWindow) => {
+    if (
+      !fetching || hasBaseline || view === "deleted" || !held.items.length ||
+      held.items.some(({ sessionID }) => sessionID !== target.sessionID)
+    ) return;
+    setState((draft) => {
+      projection.reconcile(held.items);
+      draft.content = attach(contentMetadata(draft.content));
+      draft.loading = false;
+      draft.continuity = "ready";
+    });
+  };
   let retainedWindow = false;
   const addRow = (ids: Set<string>, key: string) => {
     const { records, repliesByID } = projection.state;
@@ -1382,7 +1395,7 @@ export function createTranscript(
     if (state.temperature !== "warm") return;
     const ordered = state.messageIDs.filter(projection.committed);
     const floor = retainedWindow
-      ? RETENTION_MESSAGES
+      ? MESSAGE_WINDOW_SIZE
       : MESSAGE_ADMISSION_WATERMARK;
     setState((draft) => {
       const retained = new Set([...ordered.slice(-floor), ...pins.keys()]);
@@ -1440,7 +1453,7 @@ export function createTranscript(
         first <= MESSAGE_ADMISSION_WATERMARK);
     // Selected newest-page admission has its own path. Do not grow the
     // resident tail on the first layout before source has intersected it.
-    const fill = retainedWindow && ids.length < RETENTION_MESSAGES &&
+    const fill = retainedWindow && ids.length < MESSAGE_WINDOW_SIZE &&
       (state.temperature !== "screen" || range !== undefined);
     if (normal || fill) {
       automatic = true;
@@ -1812,7 +1825,10 @@ export function createTranscript(
           frame.load.state === "loading" &&
           frame.load.generation === "pending" &&
           frame.load.revision === 0
-        ) pending.replayStart = buffer.length;
+        ) {
+          pending.replayStart = buffer.length;
+          if (frame.data.held) seedHeld(frame.data.held);
+        }
         // Body pages are atomic. Progress cannot install partial source or retire
         // a content clock; only the coordinated page result can do that.
         if (frame.load.state === "complete" && readFacts) {

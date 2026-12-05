@@ -10,6 +10,8 @@ import {
   finishesMigrations,
   Frecency,
   frecencyMigrations,
+  HeldTranscripts,
+  heldTranscriptsMigrations,
   OtkDb,
   permissionMigrations,
   PermissionStore,
@@ -77,6 +79,7 @@ import {
 import { InboxFeature } from "./core/features/inbox.ts";
 import { PermissionFeature } from "./core/features/approvals.ts";
 import { RequestAttention } from "./core/features/request-attention.ts";
+import { HeldTranscriptWindow } from "./core/features/held-transcripts.ts";
 import { registerDigests } from "./core/features/digests.ts";
 import { NavigationDefault } from "./core/features/navigation-default.ts";
 import { registerProjectEdit } from "./core/features/project-edit.ts";
@@ -172,12 +175,16 @@ export async function startApplication(
       pluginStorageMigrations,
       savedBranchesMigrations,
       catalogSnapshotsMigrations,
+      heldTranscriptsMigrations,
     ], {
       ...cfg.storage,
       diagnostic: (message) => diagnostic("info", message),
     });
     const index = options.index ?? new IndexStore();
     const ownership = new OwnershipMap(new SessionOwners(store), diagnostic);
+    const heldTranscripts = new HeldTranscriptWindow(
+      new HeldTranscripts(store),
+    );
     const stopPlacement = ownership.observePlacement((id) =>
       index.refreshPlacement(id)
     );
@@ -351,12 +358,22 @@ export async function startApplication(
       index.hierarchy,
       (roots) =>
         index.upsertCatalog(roots.filter(({ id }) => !index.getMetadata(id))),
+      heldTranscripts,
     );
     registerSessionActions(
       rpc,
       undefined,
       undefined,
       inbox.taskCreation.prepareFork,
+      (target, sessionID) => {
+        const scope = target.sessionAdmission;
+        if (scope?.active() && scope.owns(sessionID)) {
+          heldTranscripts.store.purge({
+            instanceID: scope.instanceID,
+            sessionID,
+          });
+        }
+      },
     );
     const preservePromptBranch = registerSavedBranches(
       rpc,
@@ -518,6 +535,7 @@ export async function startApplication(
       ownership,
       sources,
       requestHandles,
+      heldTranscripts,
       bindRequestEffects: (coordinator, principal) =>
         promptOutbox.start(coordinator, principal),
       wakeRequestEffects: (harnessID, generation) =>
