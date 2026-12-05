@@ -6,6 +6,8 @@ import {
   comboFromEvent,
   type KeyBinding,
   makeKeymap,
+  menuKeyAllowed,
+  optionHeld,
 } from "../keyboard/keys.ts";
 import { createKeyboard } from "../keyboard/dispatcher.ts";
 import { commandHints } from "../keyboard/command-hints.ts";
@@ -432,4 +434,20 @@ Deno.test("keyboard availability and invocation both receive the binding's data 
   await Promise.resolve();
   assertEquals(observed, "bound");
   release();
+});
+Deno.test("menu Option activates only opted-in actions and not AltGraph text", () => {
+  const option = { key: "Enter", altKey: true };
+  assertEquals(optionHeld(option), true);
+  assertEquals(menuKeyAllowed(option, true), true);
+  assertEquals(menuKeyAllowed({ ...option, key: " " }, true), true);
+  assertEquals(menuKeyAllowed(option), false);
+  assertEquals(menuKeyAllowed({ ...option, key: "a" }, true), false);
+  assertEquals(menuKeyAllowed({ ...option, ctrlKey: true }, true), false);
+  assertEquals(menuKeyAllowed({ key: "Enter" }), true);
+  const altGraph = {
+    ...option,
+    getModifierState: (key: string) => key === "AltGraph",
+  };
+  assertEquals(optionHeld(altGraph), false);
+  assertEquals(menuKeyAllowed(altGraph, true), false);
 });

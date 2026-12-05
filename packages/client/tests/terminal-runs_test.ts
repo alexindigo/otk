@@ -77,6 +77,36 @@ Deno.test("terminal runs: Cancel erases only the pasted character count", async 
   assertEquals(client.eraseCount("a\u200d\ufe0f😀\u20dd"), 2);
 });
 
+Deno.test("terminal menu intent couples the visible label to the delivery mode", () => {
+  for (const option of [undefined, false]) {
+    assertEquals(client.terminalMenuIntent(option), {
+      mode: "confirm",
+      label: "Send to terminal",
+    });
+  }
+  assertEquals(client.terminalMenuIntent(true), {
+    mode: "submit",
+    label: "Run in terminal",
+  });
+});
+
+Deno.test("terminal menu preserves the pasted whitespace and strips input control bytes", async () => {
+  const { box, runs, calls } = harness();
+  const source = "  one\r\n\t\x1b two  \n";
+  const expected = "  one\n\t two  \n";
+  assertEquals(client.terminalPasteText(source), expected);
+  const request = box.paste(source, true);
+  runs.deliver("a");
+  await request;
+  assertEquals(runs.pending?.text, expected);
+  assert(runs.cancel());
+  assertEquals(calls, [["paste", "a", expected], [
+    "erase",
+    "a",
+    expected.length,
+  ]]);
+});
+
 Deno.test("terminal runs: input in another terminal is ignored; input here releases without bytes", async () => {
   const { runs, calls, paste } = harness();
   await paste();
