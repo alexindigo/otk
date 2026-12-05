@@ -90,15 +90,27 @@ async function checkInterruptedForwarding(accepted: boolean) {
     else {
       assertEquals(await nativeIDs(), []);
       assertEquals(settled?.item?.parts, [{ kind: "text", text }]);
-      assertEquals(await recovered.rpc("session.outbox.retry", promptID), {
-        queued: true,
-      });
+      // Decision 3: Send again is a new intent linked to the unconfirmed one,
+      // never a second native submit of the same identity.
+      const again = await recovered.rpc<
+        { queued: boolean; messageID?: string }
+      >(
+        "session.outbox.retry",
+        promptID,
+      );
+      assertEquals(again.queued, true);
+      assert(again.messageID && again.messageID !== id);
+      const linked = { sessionID: target.id, messageID: again.messageID };
       await waitFor(
-        () => status(recovered),
+        () =>
+          recovered.rpc<OutboxStatus | null>("session.outbox.status", linked),
         (value) => value?.state === "forwarded",
       );
-      assertEquals(posts, [id, id]);
-      assertEquals(await nativeIDs(), [id]);
+      assertEquals(posts, [id, again.messageID]);
+      assertEquals(await nativeIDs(), [again.messageID]);
+      assertEquals(await recovered.rpc("session.outbox.retry", promptID), {
+        queued: false,
+      });
     }
   } finally {
     release.resolve();

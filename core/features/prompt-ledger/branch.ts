@@ -5,7 +5,7 @@ import {
   promptBranchBoundary,
   type RevertInfo,
 } from "@otk/protocol";
-import type { OutboxRecord } from "@otk/store";
+import type { LedgerRow } from "@otk/store";
 
 export const promptBranchChanged = "revert.boundary-changed";
 
@@ -33,12 +33,12 @@ export type PromptBranchVerdict =
   | { kind: "needs-consent"; boundary: string };
 
 type BranchAuthority = Pick<
-  OutboxRecord,
+  LedgerRow,
   "blockedBoundary" | "consentBoundary"
 >;
 type BranchAdmission =
   & BranchAuthority
-  & Pick<OutboxRecord, "fingerprint" | "state">;
+  & Pick<LedgerRow, "fingerprint" | "state">;
 
 /** A yielded branch read may outlive an Edit, Send again, or Send anyway. */
 export function sameBranchAdmission(
@@ -47,7 +47,7 @@ export function sameBranchAdmission(
 ): boolean {
   return current !== undefined &&
     current.fingerprint === expected.fingerprint &&
-    current.state === expected.state &&
+    JSON.stringify(current.state) === JSON.stringify(expected.state) &&
     current.blockedBoundary === expected.blockedBoundary &&
     current.consentBoundary === expected.consentBoundary;
 }

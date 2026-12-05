@@ -6,7 +6,34 @@ import type {
   WithdrawReceipt,
 } from "../rpc.ts";
 import type { OperationContext } from "../requests.ts";
+
+/** What a native prompt port can honor, declared by the adapter (D119).
+ * Each guarantee is separate: a native queue does not reserve the next turn. */
+export interface PromptDeliveryCapability {
+  /** `native`: native admits Queue input while busy. `after-idle`: OTK holds
+   * it until the session is idle. */
+  queue: "native" | "after-idle";
+  /** Native next-step Steer exists. */
+  steer: boolean;
+  /** `native-pending`: an exact pending input can be cancelled until it is
+   * promoted. `before-handoff`: only OTK's own copy can be recalled. */
+  recall: "native-pending" | "before-handoff";
+  interruptScope:
+    | "session-and-task-jobs"
+    | "session-and-attached-work"
+    | "session";
+}
+
+/** A port that declares nothing gets OTK's own queue and no native extras. */
+export const localPromptDelivery: PromptDeliveryCapability = {
+  queue: "after-idle",
+  steer: false,
+  recall: "before-handoff",
+  interruptScope: "session",
+};
+
 export interface PromptCapability {
+  readonly delivery?: PromptDeliveryCapability;
   prompt(
     input: PromptInput,
     operation?: OperationContext,

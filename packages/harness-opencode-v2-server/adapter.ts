@@ -43,7 +43,7 @@ import { readSessionActivity } from "./recency.ts";
 import { PendingAttentionIndex } from "./attention.ts";
 import { commands } from "./commands.ts";
 import { type PendingRoute, V2Pending } from "./pending.ts";
-import { V2Prompt } from "./prompt.ts";
+import { V2Prompt, v2PromptDelivery } from "./prompt.ts";
 import { parkedShellResult, V2Shells } from "./shells.ts";
 import { requestFailureRecord } from "./request-failure.ts";
 import { EventRefresh } from "./event-refresh.ts";
@@ -366,6 +366,7 @@ export class OpencodeV2ServerAdapter implements Harness {
       },
       promptDelivery: true,
       prompt: {
+        delivery: v2PromptDelivery,
         prompt: (input, operation) =>
           this.#action(
             input.sessionID,

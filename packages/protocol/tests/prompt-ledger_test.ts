@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { assert, assertEquals } from "@std/assert";
+import {
+  type LedgerFact,
+  ledgerFinal,
+  ledgerLabel,
+  ledgerLocal,
+  ledgerRecoverable,
+  ledgerRetainsPayload,
+  type LedgerState,
+  ledgerTransition,
+  nativeAhead,
+  type WaitReason,
+} from "../prompt-ledger.ts";
+
+const reasons: WaitReason[] = [
+  "disconnected",
+  "session-unavailable",
+  "activity-unknown",
+  "waiting-for-user",
+  "earlier-prompt",
+  "current-reply",
+  "selection-change",
+  "branch-check",
+  "consent",
+];
+const states: LedgerState[] = [
+  { phase: "admitted" },
+  ...reasons.map((reason) => ({ phase: "waiting" as const, reason })),
+  { phase: "handed", evidence: "in-flight" },
+  { phase: "handed", evidence: "acknowledged" },
+  { phase: "accepted", evidence: "native-inbox" },
+  { phase: "accepted", evidence: "native-inbox", ahead: ["notification"] },
+  { phase: "accepted", evidence: "native-history" },
+  { phase: "started", evidence: "native-promotion" },
+  { phase: "started", evidence: "native-reply" },
+  { phase: "settled", result: "failed", reason: "Refused" },
+  { phase: "settled", result: "ok", reason: "Done" },
+  { phase: "withdrawn", by: "recall" },
+  { phase: "unknown", evidence: "handoff-interrupted" },
+  { phase: "unknown", evidence: "no-receipt" },
+  { phase: "unknown", evidence: "not-in-history" },
+];
+const facts: LedgerFact[] = [
+  ...reasons.map((reason) => ({ type: "hold" as const, reason })),
+  { type: "handoff" },
+  { type: "deferred", reason: "selection-change" },
+  { type: "ack" },
+  { type: "admitted", evidence: "native-inbox" },
+  { type: "admitted", evidence: "native-inbox", ahead: ["prompt"] },
+  { type: "admitted", evidence: "native-history" },
+  { type: "started", evidence: "native-promotion" },
+  { type: "started", evidence: "native-reply" },
+  { type: "lost", evidence: "no-receipt" },
+  { type: "lost", evidence: "not-in-history" },
+  { type: "refused", reason: "Invalid model" },
+  { type: "withdrawn", by: "recall" },
+  { type: "withdrawn", by: "native-cancel" },
+  { type: "requeue" },
+];
+
+/** How far delivery has provably progressed. Facts never move it back, except
+ * an adapter proving an in-flight operation never reached native. */
+function rank(state: LedgerState): number {
+  switch (state.phase) {
+    case "admitted":
+    case "waiting":
+      return 0;
+    case "handed":
+      return state.evidence === "in-flight" ? 1 : 2;
+    case "unknown":
+      return 2;
+    case "accepted":
+      return 3;
+    default:
+      return 4;
+  }
+}
+
+Deno.test("every reachable non-final state names its reason or evidence", () => {
+  for (const state of states) {
+    for (const fact of facts) {
+      const next = ledgerTransition(state, fact);
+      if (next.phase === "withdrawn") continue;
+      const label = ledgerLabel(next);
+      if (next.phase === "settled" && next.result === "ok") continue;
+      assert(label, `${JSON.stringify(next)} has no label`);
+      assert(label !== "Queued", "a bare Queued is never a state");
+    }
+  }
+});
+
+Deno.test("final states absorb every fact; facts never regress delivery evidence", () => {
+  for (const state of states) {
+    for (const fact of facts) {
+      const next = ledgerTransition(state, fact);
+      if (ledgerFinal(state)) {
+        assertEquals(next, state, `${state.phase} + ${fact.type}`);
+        continue;
+      }
+      if (next.phase === "withdrawn" || next.phase === "settled") continue;
+      if (fact.type === "deferred") continue;
+      assert(
+        rank(next) >= rank(state),
+        `${JSON.stringify(state)} + ${JSON.stringify(fact)} regressed`,
+      );
+    }
+  }
+});
+
+Deno.test("native start needs a handoff; native admission needs a handoff or unknown", () => {
+  for (const state of states) {
+    const started = ledgerTransition(state, {
+      type: "started",
+      evidence: "native-reply",
+    });
+    if (started.phase === "started" && state.phase !== "started") {
+      assert(["handed", "accepted", "unknown"].includes(state.phase));
+    }
+    const admitted = ledgerTransition(state, {
+      type: "admitted",
+      evidence: "native-inbox",
+    });
+    if (admitted.phase === "accepted" && state.phase !== "accepted") {
+      assert(["handed", "unknown"].includes(state.phase));
+    }
+  }
+});
+
+Deno.test("Recall takes back OTK's own copy and a native pending item, never an in-flight handoff", () => {
+  const recall: LedgerFact = { type: "withdrawn", by: "recall" };
+  const cancel: LedgerFact = { type: "withdrawn", by: "native-cancel" };
+  assertEquals(
+    ledgerTransition({ phase: "admitted" }, recall).phase,
+    "withdrawn",
+  );
+  assertEquals(
+    ledgerTransition({ phase: "waiting", reason: "current-reply" }, recall)
+      .phase,
+    "withdrawn",
+  );
+  const handing: LedgerState = { phase: "handed", evidence: "in-flight" };
+  assertEquals(ledgerTransition(handing, recall), handing);
+  assertEquals(ledgerTransition(handing, cancel), handing);
+  const pending: LedgerState = { phase: "accepted", evidence: "native-inbox" };
+  assertEquals(ledgerTransition(pending, recall), pending);
+  assertEquals(ledgerTransition(pending, cancel).phase, "withdrawn");
+  const started: LedgerState = {
+    phase: "started",
+    evidence: "native-promotion",
+  };
+  assertEquals(ledgerTransition(started, cancel), started);
+});
+
+Deno.test("a random walk of facts keeps the record honest", () => {
+  let seed = 7;
+  const next = () => (seed = (seed * 1103515245 + 12345) % 2 ** 31);
+  for (let walk = 0; walk < 500; walk++) {
+    let state: LedgerState = { phase: "admitted" };
+    for (let step = 0; step < 12; step++) {
+      const fact = facts[next() % facts.length];
+      const after = ledgerTransition(state, fact);
+      if (ledgerFinal(state)) assertEquals(after, state);
+      assertEquals(ledgerRetainsPayload(after), !ledgerFinal(after));
+      if (ledgerRecoverable(after)) assert(!ledgerLocal(after));
+      state = after;
+    }
+  }
+});
+
+Deno.test("only an explicit consent releases a consent hold", () => {
+  const held: LedgerState = { phase: "waiting", reason: "consent" };
+  assertEquals(ledgerTransition(held, { type: "requeue" }), {
+    phase: "admitted",
+  });
+  const other: LedgerState = { phase: "waiting", reason: "current-reply" };
+  assertEquals(ledgerTransition(other, { type: "requeue" }), other);
+});
+
+Deno.test("the bubble names the native queue position and the V1 limit", () => {
+  assertEquals(
+    ledgerLabel({
+      phase: "accepted",
+      evidence: "native-inbox",
+      ahead: ["notification", "prompt"],
+    }),
+    "Waiting in opencode's queue behind notifications and earlier prompts",
+  );
+  assertEquals(
+    ledgerLabel({ phase: "accepted", evidence: "native-inbox" }),
+    "Waiting in opencode's queue",
+  );
+  assertEquals(
+    ledgerLabel({ phase: "waiting", reason: "current-reply" }),
+    "Sends when the current reply finishes (opencode 1.x can't queue)",
+  );
+  assertEquals(
+    ledgerLabel(
+      { phase: "accepted", evidence: "native-inbox", ahead: ["control"] },
+      "steer",
+    ),
+    "Steering at the next step behind other opencode work",
+  );
+  assertEquals(
+    ledgerLabel({ phase: "started", evidence: "native-reply" }),
+    "Started",
+  );
+});
+
+Deno.test("native position lists what promotes first, with steers ahead of Queue", () => {
+  const inbox = [
+    { id: "n1", kind: "notification" as const, delivery: "steer" as const },
+    { id: "a", kind: "prompt" as const, delivery: "queue" as const },
+    { id: "b", kind: "prompt" as const, delivery: "queue" as const },
+    { id: "n2", kind: "notification" as const, delivery: "steer" as const },
+  ];
+  assertEquals(nativeAhead(inbox, "a"), ["notification", "notification"]);
+  assertEquals(nativeAhead(inbox, "b"), [
+    "notification",
+    "prompt",
+    "notification",
+  ]);
+  assertEquals(nativeAhead(inbox, "n1"), []);
+  assertEquals(nativeAhead(inbox, "missing"), undefined);
+});
+
+Deno.test("a prompt behind an earlier one names that wait, whatever holds the earlier one", () => {
+  assertEquals(
+    ledgerLabel({ phase: "waiting", reason: "earlier-prompt" }),
+    "Waiting for an earlier prompt",
+  );
+});

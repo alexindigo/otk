@@ -1,54 +1,71 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { HarnessError } from "@otk/harness";
 import {
+  ascendingID,
   canonicalRequest,
-  type IndexMetadata,
+  type ContentOp,
+  type LedgerFact,
+  ledgerFinal,
+  ledgerLocal,
+  type LedgerState,
+  ledgerTransition,
+  localPromptDelivery,
   type MessageCursor,
   OperationFailure,
   type OutboxFrame,
   type OutboxID,
-  type OutboxItem,
   type OutboxPrompt,
   type OutboxStatus,
   promptBranchBoundary,
+  type PromptDeliveryCapability,
   type PromptEvidence,
   type PromptOutboxState,
+  type PromptReceipt,
   type PublicFailure,
   requestFingerprint,
   type ServerFrame,
   sha256,
   type ViewLease,
+  type WaitReason,
 } from "@otk/protocol";
 import {
   type BranchScope,
-  type OutboxRecord,
-  PromptOutbox,
+  type LedgerRow,
+  PromptLedgerStore,
   type StoreWrite,
 } from "@otk/store";
-import type { IndexStore } from "../index/store.ts";
-import type { RequestCoordinator } from "../requests/coordinator.ts";
+import type { IndexStore } from "../../index/store.ts";
+import type { RequestCoordinator } from "../../requests/coordinator.ts";
 import {
   localExecution,
   localWrite,
   metadataReceipt,
   readExecution,
-} from "../requests/policies.ts";
-import type { FrameSource } from "../ws/connections.ts";
-import { object, sessionID, text } from "../ws/params.ts";
-import type { RpcRegistry, SessionTarget } from "../ws/registry.ts";
-import { promptParts } from "./prompt-parts.ts";
-import { capability } from "./session-capability.ts";
+} from "../../requests/policies.ts";
+import type { FrameSource } from "../../ws/connections.ts";
+import { object, sessionID, text } from "../../ws/params.ts";
+import type { RpcRegistry, SessionTarget } from "../../ws/registry.ts";
+import { promptParts } from "../prompt-parts.ts";
+import { capability } from "../session-capability.ts";
+import type { PreservePromptBranch } from "../saved-branches.ts";
 import {
   assertPromptBranchCurrent,
   decidePromptBranch,
   promptBranchChanged,
   sameBranchAdmission,
-} from "./prompt-outbox-branch.ts";
-import type { PreservePromptBranch } from "./saved-branches.ts";
+} from "./branch.ts";
+import { decideDelivery, nativeIdle } from "./scheduler.ts";
+import {
+  legacyItem,
+  legacyRecallable,
+  legacySettled,
+  legacyStatus,
+  nativePromptAbsent,
+  stoppedBeforeStart,
+} from "./legacy-wire.ts";
 
-const stoppedBeforeStart = "Stopped before it started.";
-const nativePromptAbsent = "The prompt was not found in the native session.";
-type OutboxChanges = Pick<OutboxFrame, "settled" | "rejection">;
+type Row = LedgerRow<LedgerState>;
+type LedgerChanges = Pick<OutboxFrame, "settled" | "rejection">;
 
 export function retainedOutboxRejection(
   failure: OperationFailure,
@@ -92,7 +109,10 @@ const retried = metadataReceipt("prompt-outbox-retried", (value) => {
   if (typeof row.queued !== "boolean") {
     throw new TypeError("Invalid resend receipt");
   }
-  return { queued: row.queued };
+  const messageID = text(row, "messageID", true);
+  return messageID === undefined
+    ? { queued: row.queued }
+    : { queued: row.queued, messageID };
 });
 function identity(p: Record<string, unknown>): OutboxID {
   const messageID = text(p, "messageID")!;
@@ -148,25 +168,104 @@ function parseBranchScope(value: unknown): OutboxPrompt["branchScope"] {
   return { profile, ...(boundaryID === undefined ? {} : { boundaryID }) };
 }
 const scope = ({ sessionID }: OutboxID) => ({ sessionID });
-function idle(row: IndexMetadata | undefined): boolean {
-  return !!row && !row.deleted && row.activityAuthority !== "stale" &&
-    row.activityAuthority !== "unknown" && row.status === "idle" &&
-    !row.attention.permissions && !row.attention.questions &&
-    !row.activity?.completion?.pending.length &&
-    !row.activity?.completion?.continuation?.length;
+const same = (a: LedgerState, b: LedgerState) =>
+  JSON.stringify(a) === JSON.stringify(b);
+
+/** A native content event as a fact about one exact ledger record. Native V2
+ * promotion turns a pending inbox item into a history row: that is the Recall
+ * cutoff. On V1 a history row records the prompt; its reply starts it. */
+export function contentFact(
+  event: ContentOp,
+  delivery: PromptDeliveryCapability,
+): { messageID: string; fact: LedgerFact } | undefined {
+  if (event.op !== "message.upsert") return;
+  const message = event.message;
+  if (message.role === "assistant" && message.replyTo) {
+    return {
+      messageID: message.replyTo,
+      fact: { type: "started", evidence: "native-reply" },
+    };
+  }
+  if (message.role !== "user" || message.origin) return;
+  if (message.inbox) {
+    return {
+      messageID: message.id,
+      fact: { type: "admitted", evidence: "native-inbox" },
+    };
+  }
+  return {
+    messageID: message.id,
+    fact: delivery.recall === "native-pending"
+      ? { type: "started", evidence: "native-promotion" }
+      : { type: "admitted", evidence: "native-history" },
+  };
 }
 
-/** The store owns custody; these sets track work/demand, never the prompt body. */
-export class PromptDeliveryOutbox implements FrameSource {
-  readonly #store: PromptOutbox;
+/** The adapter's answer to one handoff, as a ledger fact. */
+export function receiptFact(
+  messageID: string,
+  receipt: PromptReceipt | void,
+): LedgerFact {
+  if (receipt?.messageID !== messageID) {
+    return { type: "lost", evidence: "no-receipt" };
+  }
+  if (receipt.state === "started") {
+    return { type: "started", evidence: "native-promotion" };
+  }
+  return receipt.state === "queued"
+    ? {
+      type: "admitted",
+      evidence: "native-inbox",
+      ...(receipt.ahead ? { ahead: receipt.ahead } : {}),
+    }
+    : { type: "ack" };
+}
+
+/** A handoff failure before or after the native boundary, as a ledger fact. */
+export function failureFact(
+  cause: unknown,
+  attempted: boolean,
+  delivery: PromptDeliveryCapability,
+): LedgerFact {
+  if (!(cause instanceof OperationFailure)) {
+    return { type: "lost", evidence: "no-receipt" };
+  }
+  if (!attempted && cause.code === promptBranchChanged) {
+    return { type: "deferred", reason: "branch-check" };
+  }
+  if (!attempted && cause.outcome === "unavailable") {
+    return { type: "deferred", reason: "session-unavailable" };
+  }
+  if (cause.outcome === "rejected" && cause.code === "session.busy") {
+    // V2 refuses a selection change into a busy session; V1 found it busy.
+    const reason: WaitReason = delivery.queue === "native"
+      ? "selection-change"
+      : "current-reply";
+    return { type: "deferred", reason };
+  }
+  if (cause.outcome === "rejected") {
+    return {
+      type: "refused",
+      reason: typeof cause.facts?.reason === "string"
+        ? cause.facts.reason
+        : "The prompt was rejected before delivery.",
+    };
+  }
+  return { type: "lost", evidence: "no-receipt" };
+}
+
+/** The Prompt Ledger: the one owner of every prompt after Send. The store
+ * holds custody; the scheduler decides; adapters only report facts. The sets
+ * below track work in flight, never the prompt or its state. */
+export class PromptLedger implements FrameSource {
+  readonly #store: PromptLedgerStore<LedgerState>;
   readonly #stop = new AbortController();
   readonly #sessions = new Set<string>();
   readonly #listeners = new Set<
-    (sessionID: string, changes?: OutboxChanges) => void
+    (sessionID: string, changes?: LedgerChanges) => void
   >();
   readonly #runs = new Map<string, boolean>();
   readonly #observing = new Map<string, boolean>();
-  readonly #absent = new Set<string>();
   readonly #generations = new Map<string, string>();
   readonly #hydrated = new Map<string, string>();
   readonly #unlisten: (() => void)[] = [];
@@ -179,9 +278,10 @@ export class PromptDeliveryOutbox implements FrameSource {
     readonly diagnostic: (cause: unknown) => void = console.error,
     readonly preserveBranch?: PreservePromptBranch,
   ) {
-    this.#store = new PromptOutbox(rpc.context.store);
+    this.#store = new PromptLedgerStore<LedgerState>(rpc.context.store);
     this.#store.recoverInterrupted();
     for (const id of this.#store.sessions()) this.#sessions.add(id);
+    // Level-triggered: every session fact re-runs the decision.
     this.#unlisten.push(index.observe((entry, previous, delta) => {
       if (!delta && this.#sessions.has(entry.id) && entry !== previous) {
         this.#pulse(entry.id);
@@ -216,12 +316,23 @@ export class PromptDeliveryOutbox implements FrameSource {
   listen(_listener: (frame: ServerFrame) => void): () => void {
     return () => {};
   }
+  /** Native content of a retained session: exact admission and start facts. */
+  content(sessionID: string, event: ContentOp): void {
+    if (!this.#sessions.has(sessionID) || this.#stop.signal.aborted) return;
+    const delivery = this.#delivery(sessionID);
+    const found = contentFact(event, delivery);
+    const row = found && this.#store.get(sessionID, found.messageID);
+    if (found && row) this.#apply(row, found.fact);
+    const inboxChanged = event.op === "message.remove" ||
+      event.op === "message.upsert" && event.message.role === "user";
+    if (inboxChanged) this.#pulse(sessionID);
+  }
   open(view: () => ViewLease): FrameSource {
     return {
       snapshot: () => this.frame(view().selected ?? null),
       listen: (listener) => {
         const snapshot = (id: string) => this.frame(id);
-        function send(id: string, changes?: OutboxChanges) {
+        function send(id: string, changes?: LedgerChanges) {
           if (id === view().selected) {
             listener({ ...snapshot(id), ...changes });
           }
@@ -232,14 +343,22 @@ export class PromptDeliveryOutbox implements FrameSource {
     };
   }
   frame(id: string | null): OutboxFrame {
-    const ready = id ? this.#idle(id) : false;
-    const checkable = id ? this.#supportsExactCheck(id) : false;
+    const view = id ? this.#view(id) : undefined;
     return {
       t: "session.outbox",
       sessionID: id,
-      items: (id && this.#sessions.has(id) ? this.#store.active(id) : []).map(
-        (row) => this.#projectItem(row, ready, checkable),
-      ),
+      items: (id && this.#sessions.has(id) ? this.#store.live(id) : [])
+        .flatMap((row) => {
+          const item = legacyItem(row, this.#unpack(row).parts, view!);
+          return item ? [item] : [];
+        }),
+    };
+  }
+
+  #view(id: string) {
+    return {
+      idle: this.#idle(id),
+      checkable: this.#supportsExactCheck(id),
     };
   }
 
@@ -252,59 +371,26 @@ export class PromptDeliveryOutbox implements FrameSource {
     }
   }
 
-  #projectItem(
-    row: OutboxRecord,
-    ready: boolean,
-    checkable: boolean,
-  ): OutboxItem {
-    return {
-      messageID: row.messageID,
-      createdAt: row.createdAt,
-      intent: row.intent,
-      state: row.state,
-      parts: this.#unpack(row).parts.map((part) =>
-        part.kind === "file" && part.source === "upload"
-          ? {
-            kind: "file",
-            source: "queued-upload",
-            name: part.name,
-            mime: part.mime,
-          }
-          : part
-      ),
-      ...(row.reason ? { reason: row.reason } : {}),
-      ...(row.state === "rejected" && row.reason === nativePromptAbsent
-        ? { recoverDraft: true }
-        : {}),
-      ...(row.state === "uncertain" && checkable ? { checkable: true } : {}),
-      ...(row.blockedBoundary ? { consentBoundary: row.blockedBoundary } : {}),
-      ...(row.state === "uncertain" && ready && this.#absent.has(row.messageID)
-        ? { notConfirmed: true }
-        : {}),
-    };
+  #delivery(id: string): PromptDeliveryCapability {
+    try {
+      return this.rpc.context.sessionTarget(id).harness.capabilities.prompt
+        ?.delivery ?? localPromptDelivery;
+    } catch {
+      return localPromptDelivery;
+    }
   }
 
   #status(target: OutboxID): OutboxStatus | null {
-    const status = this.#store.status(target.sessionID, target.messageID);
-    if (
-      !status || status.state === "recalled" || status.state === "forwarded"
-    ) {
-      return status;
-    }
-    const row = this.#entry(target);
-    return row
-      ? {
-        ...status,
-        item: this.#projectItem(
-          row,
-          this.#idle(target.sessionID),
-          this.#supportsExactCheck(target.sessionID),
-        ),
-      }
-      : status;
+    const row = this.#store.get(target.sessionID, target.messageID);
+    if (!row) return null;
+    return legacyStatus(
+      row,
+      row.payloadRef ? this.#unpack(row).parts : [],
+      this.#view(target.sessionID),
+    );
   }
 
-  /** Load reconciliation observes existing custody without changing an outbox row. */
+  /** Load reconciliation observes existing custody without changing a record. */
   readonly storageEvidence = {
     outbox: (id: OutboxID) => this.#status(id),
     prompt: (id: OutboxID, signal?: AbortSignal) =>
@@ -345,7 +431,7 @@ export class PromptDeliveryOutbox implements FrameSource {
         const target = ctx.sessionTarget(input.sessionID);
         capability(target, "prompt");
         // Session IDs are globally owner-qualified. On a cold singleton, prove
-        // the ID rather than letting the queue establish the native owner.
+        // the ID rather than letting the ledger establish the native owner.
         if (
           target.sessionAdmission &&
           !target.sessionAdmission.owns(input.sessionID)
@@ -373,7 +459,7 @@ export class PromptDeliveryOutbox implements FrameSource {
           profile: await sha256(branchScope.profile),
         };
         return localWrite(ctx, (tx) => {
-          const state = this.#store.enqueue({
+          const state = this.#store.admit({
             ...scope(input),
             messageID: input.messageID,
             intent: input.delivery === "steer" ? "steer" : "queue",
@@ -391,7 +477,11 @@ export class PromptDeliveryOutbox implements FrameSource {
             );
           }
           this.#after(tx, input.sessionID);
-          return { messageID: input.messageID, state };
+          const row = this.#store.get(input.sessionID, input.messageID)!;
+          return {
+            messageID: input.messageID,
+            state: legacyStatus(row, [], this.#view(input.sessionID)).state,
+          };
         }, enqueued);
       },
     });
@@ -403,12 +493,12 @@ export class PromptDeliveryOutbox implements FrameSource {
       execution: localExecution(scope, retried),
       handler: (ctx, target) =>
         localWrite(ctx, (tx) => {
-          const queued = this.#store.consent(
-            target.sessionID,
-            target.messageID,
-            target.boundary,
-            tx,
-          );
+          const row = this.#store.get(target.sessionID, target.messageID);
+          const queued = !!row &&
+            row.blockedBoundary === target.boundary &&
+            this.#write(row, { type: "requeue" }, tx, {
+              expect: target.boundary,
+            });
           if (queued) this.#after(tx, target.sessionID);
           return { queued };
         }, retried),
@@ -418,7 +508,7 @@ export class PromptDeliveryOutbox implements FrameSource {
       params: identity,
       execution: readExecution(scope),
       handler: (_, target) => {
-        const row = this.#entry(target);
+        const row = this.#store.get(target.sessionID, target.messageID);
         return row && this.#recallable(row) ? this.#unpack(row) : null;
       },
     });
@@ -444,9 +534,9 @@ export class PromptDeliveryOutbox implements FrameSource {
       params: (p) => ({ sessionID: sessionID(p)! }),
       execution: readExecution(({ sessionID }) => ({ sessionID })),
       handler: (_, { sessionID }) =>
-        this.#store.active(sessionID)
-          .filter((row) =>
-            row.state === "rejected" && row.reason === stoppedBeforeStart
+        this.#store.live(sessionID)
+          .filter(({ state }) =>
+            state.phase === "settled" && state.reason === stoppedBeforeStart
           )
           .map(({ messageID }) => messageID),
     });
@@ -468,15 +558,16 @@ export class PromptDeliveryOutbox implements FrameSource {
       execution: localExecution(scope, recalled),
       handler: (ctx, target) =>
         localWrite(ctx, (tx) => {
-          const rows = this.#store.active(target.sessionID).filter((row) =>
-            target.messages.includes(row.messageID)
-          );
+          const rows = target.messages.flatMap((messageID) => {
+            const row = this.#store.get(target.sessionID, messageID);
+            return row?.payloadRef ? [row] : [];
+          });
           if (
             rows.length !== target.messages.length ||
             rows.some((row) => !this.#recallable(row))
           ) return { recalled: false };
           for (const row of rows) {
-            this.#store.recall(target.sessionID, row.messageID, tx);
+            this.#write(row, { type: "withdrawn", by: "recall" }, tx);
           }
           this.#after(
             tx,
@@ -490,59 +581,68 @@ export class PromptDeliveryOutbox implements FrameSource {
       legacyCapability: "prompt",
       params: identity,
       execution: localExecution(scope, retried),
-      handler: (ctx, target) =>
-        localWrite(ctx, (tx) => {
-          const row = this.#entry(target);
-          const queued = row?.state === "uncertain" && this.#recallable(row) &&
-            this.#store.change(
-              target.sessionID,
-              target.messageID,
-              "uncertain",
-              "queued",
-              tx,
-            );
-          if (queued) this.#after(tx, target.sessionID);
-          return { queued };
-        }, retried),
+      handler: async (ctx, target) => {
+        const row = this.#store.get(target.sessionID, target.messageID);
+        if (!row?.payloadRef || !this.#resendable(row)) {
+          return { queued: false };
+        }
+        // Send again is a new intent, linked to the one whose delivery is
+        // unknown. Its input never reuses the original native identity.
+        const messageID = ascendingID("msg");
+        const input = { ...this.#unpack(row), messageID };
+        const payload = canonicalRequest(input);
+        const fingerprint = await requestFingerprint(payload);
+        return localWrite(ctx, (tx) => {
+          const current = this.#store.get(target.sessionID, target.messageID);
+          if (!current || !this.#resendable(current)) return { queued: false };
+          this.#store.admit({
+            sessionID: target.sessionID,
+            messageID,
+            intent: row.intent,
+            createdAt: Date.now(),
+            payload,
+            fingerprint,
+            linkedTo: row.messageID,
+          }, tx);
+          this.#after(tx, target.sessionID);
+          return { queued: true, messageID };
+        }, retried);
+      },
     });
     if (db.availability.status().degraded) this.storageRecovered();
   }
+
   /** Retire dispatch eligibility before the native abort can publish idle.
    * Leave the input available for the normal durable Recall handoff. */
   stopPending(id: string): void {
     this.#store.db.write((tx) => {
-      for (const row of this.#store.active(id)) {
-        if (row.state === "queued" || row.state === "needs-consent") {
-          this.#store.change(
-            id,
-            row.messageID,
-            row.state,
-            "rejected",
-            tx,
-            stoppedBeforeStart,
-          );
+      for (const row of this.#store.live(id)) {
+        if (ledgerLocal(row.state)) {
+          this.#write(row, { type: "refused", reason: stoppedBeforeStart }, tx);
         }
       }
       this.#after(tx, id);
     });
   }
-  #entry(target: OutboxID): OutboxRecord | undefined {
-    return this.#store.active(target.sessionID).find((row) =>
-      row.messageID === target.messageID
-    );
-  }
-  #unpack(row: OutboxRecord): OutboxPrompt {
+
+  #unpack(row: Row): OutboxPrompt {
     return JSON.parse(this.#store.readPayload(row)) as OutboxPrompt;
   }
-  #recallable(row: OutboxRecord): boolean {
-    return row.state === "queued" || row.state === "rejected" ||
-      row.state === "needs-consent" ||
-      row.state === "uncertain" &&
-        this.#idle(row.sessionID) && this.#absent.has(row.messageID);
+  /** An explicit Send again is offered only where delivery stays unknown
+   * without an exact native check, and only once. */
+  #resendable(row: Row): boolean {
+    return row.state.phase === "unknown" &&
+      row.state.evidence === "not-in-history" &&
+      this.#idle(row.sessionID) &&
+      !this.#supportsExactCheck(row.sessionID) &&
+      !this.#store.successor(row.sessionID, row.messageID);
+  }
+  #recallable(row: Row): boolean {
+    return legacyRecallable(row.state, this.#idle(row.sessionID));
   }
   #idle(id: string): boolean {
     return this.rpc.harnessConnected(this.index.projectInstance(id)) &&
-      idle(this.index.getMetadata(id));
+      nativeIdle(this.index.getMetadata(id));
   }
   #after(tx: StoreWrite, id: string, settled?: OutboxFrame["settled"]): void {
     this.#store.db.afterCommit(tx, () => {
@@ -550,46 +650,59 @@ export class PromptDeliveryOutbox implements FrameSource {
       this.#pulse(id);
     });
   }
-  #publish(id: string, changes?: OutboxChanges): void {
+  #publish(id: string, changes?: LedgerChanges): void {
     if (this.#stop.signal.aborted) return;
-    if (this.#store.active(id).length) this.#sessions.add(id);
+    if (this.#store.live(id).length) this.#sessions.add(id);
     else {
       this.#sessions.delete(id);
       this.#hydrated.delete(id);
     }
     for (const listener of this.#listeners) listener(id, changes);
   }
-  #change(
-    row: OutboxRecord,
-    to: Exclude<PromptOutboxState, "recalled" | "needs-consent">,
-    reason?: string,
-    rejection?: PublicFailure,
+
+  /** Apply one fact to the stored record inside a caller's write. */
+  #write(
+    row: Row,
+    fact: LedgerFact,
+    tx?: StoreWrite,
+    boundary?: { bind?: string; expect?: string },
   ): boolean {
-    const changed = this.#store.change(
-      row.sessionID,
-      row.messageID,
-      row.state,
-      to,
-      undefined,
-      reason,
-    );
-    if (changed) {
-      this.#absent.delete(row.messageID);
-      this.#publish(
-        row.sessionID,
-        to === "forwarded"
-          ? { settled: [{ messageID: row.messageID, state: to }] }
-          : rejection
-          ? { rejection: { messageID: row.messageID, failure: rejection } }
-          : undefined,
-      );
-    }
-    return changed;
+    const next = ledgerTransition(row.state, fact);
+    if (same(next, row.state) && !boundary?.bind) return false;
+    return this.#store.apply(row, next, {
+      release: ledgerFinal(next),
+      ...boundary,
+    }, tx);
   }
 
-  #sameObservation(row: OutboxRecord): boolean {
-    const current = this.#entry(row);
-    return current?.state === row.state &&
+  /** Apply one fact and publish what changed. */
+  #apply(
+    row: Row,
+    fact: LedgerFact,
+    rejection?: PublicFailure,
+    boundary?: { bind: string },
+  ): boolean {
+    const next = ledgerTransition(row.state, fact);
+    if (!this.#write(row, fact, undefined, boundary)) return false;
+    // A record moving forward can release the next one; a hold cannot.
+    if (fact.type !== "hold" && fact.type !== "deferred") {
+      this.#pulse(row.sessionID);
+    }
+    const settled = legacySettled(row.messageID, row.state, next);
+    this.#publish(
+      row.sessionID,
+      settled
+        ? { settled }
+        : rejection
+        ? { rejection: { messageID: row.messageID, failure: rejection } }
+        : undefined,
+    );
+    return true;
+  }
+
+  #sameObservation(row: Row): boolean {
+    const current = this.#store.get(row.sessionID, row.messageID);
+    return !!current && same(current.state, row.state) &&
       current.fingerprint === row.fingerprint &&
       current.createdAt === row.createdAt;
   }
@@ -599,13 +712,15 @@ export class PromptDeliveryOutbox implements FrameSource {
     signal: AbortSignal,
     wait: (read: Promise<PromptEvidence>) => Promise<PromptEvidence>,
   ): Promise<PromptEvidence> {
-    const row = this.#entry(id);
-    if (row?.state === "rejected" && row.reason === nativePromptAbsent) {
+    const row = this.#store.get(id.sessionID, id.messageID);
+    if (
+      row?.state.phase === "settled" && row.state.reason === nativePromptAbsent
+    ) {
       return { state: "absent" };
     }
-    // An outbox receipt (including a tombstone) takes precedence over a
+    // A ledger record (including a tombstone) takes precedence over a
     // browser checkpoint's direct native observation.
-    if (row ? row.state !== "uncertain" : this.#status(id)) {
+    if (row ? row.state.phase !== "unknown" : false) {
       return { state: "unavailable" };
     }
     const current = AbortSignal.any([signal, this.#stop.signal]);
@@ -613,13 +728,31 @@ export class PromptDeliveryOutbox implements FrameSource {
     current.throwIfAborted();
     if (row) {
       if (!this.#sameObservation(row)) return { state: "unavailable" };
-      if (evidence.state === "absent") {
-        this.#change(row, "rejected", nativePromptAbsent);
-      } else if (evidence.state === "present") {
-        this.#change(row, "forwarded");
-      }
-    } else if (this.#status(id)) return { state: "unavailable" };
+      this.#observed(row, evidence);
+    } else if (this.#store.get(id.sessionID, id.messageID)) {
+      return { state: "unavailable" };
+    }
     return evidence;
+  }
+
+  /** Exact native evidence for one record. Unsupported or unavailable reads
+   * never count as absence. */
+  #observed(row: Row, evidence: PromptEvidence): void {
+    if (evidence.state === "absent") {
+      this.#apply(row, { type: "refused", reason: nativePromptAbsent });
+    } else if (evidence.state === "present") {
+      const { receipt } = evidence;
+      this.#apply(
+        row,
+        receipt.state === "started"
+          ? { type: "started", evidence: "native-promotion" }
+          : {
+            type: "admitted",
+            evidence: "native-inbox",
+            ...(receipt.ahead ? { ahead: receipt.ahead } : {}),
+          },
+      );
+    }
   }
 
   async #exactEvidence(
@@ -647,9 +780,18 @@ export class PromptDeliveryOutbox implements FrameSource {
     }
   }
 
-  #observeForwarding(row: OutboxRecord, target: SessionTarget): void {
-    const exact = target.harness.capabilities.prompt?.checkSubmission;
-    if (exact && row.state === "forwarding") return;
+  /** Records past OTK's own custody are resolved by exact native evidence:
+   * an unknown handoff, a V1 acknowledgement awaiting its history row, and a
+   * V2 inbox position. */
+  #observe(row: Row, target: SessionTarget): void {
+    const exact = !!target.harness.capabilities.prompt?.checkSubmission;
+    const phase = row.state.phase;
+    const wanted = exact
+      ? phase === "unknown" || phase === "accepted"
+      : phase === "unknown" || phase === "handed" &&
+          row.state.evidence === "acknowledged" ||
+        phase === "accepted";
+    if (!wanted) return;
     const key = JSON.stringify([row.sessionID, row.messageID]);
     if (this.#observing.has(key)) {
       this.#observing.set(key, true);
@@ -657,7 +799,7 @@ export class PromptDeliveryOutbox implements FrameSource {
     }
     this.#observing.set(key, false);
     const read = exact
-      ? this.#observeExactPresence(row, target)
+      ? this.#observeExact(row, target)
       : this.#observeLegacyHistory(row, target);
     void read.catch((cause) => {
       if (!this.#stop.signal.aborted) this.diagnostic(cause);
@@ -665,52 +807,56 @@ export class PromptDeliveryOutbox implements FrameSource {
       const dirty = this.#observing.get(key);
       this.#observing.delete(key);
       if (!dirty || this.#stop.signal.aborted) return;
-      const next = this.#entry(row);
-      if (next?.state === "uncertain" || next?.state === "forwarding") {
-        this.#observeForwarding(next, target);
-      }
+      const next = this.#store.get(row.sessionID, row.messageID);
+      if (next?.payloadRef) this.#observe(next, target);
     });
   }
 
-  async #observeExactPresence(row: OutboxRecord, target: SessionTarget) {
+  async #observeExact(row: Row, target: SessionTarget) {
     const signal = this.#stop.signal;
     const evidence = await this.#exactEvidence(row, signal, target);
     signal.throwIfAborted();
-    if (evidence.state === "present" && this.#sameObservation(row)) {
-      this.#change(row, "forwarded");
-    }
+    if (!this.#sameObservation(row)) return;
+    // An admitted record's later absence is cancellation or promotion racing
+    // the read; only an unknown handoff may conclude absence.
+    if (evidence.state === "absent" && row.state.phase !== "unknown") return;
+    this.#observed(row, evidence);
   }
 
-  async #observeLegacyHistory(row: OutboxRecord, target: SessionTarget) {
+  async #observeLegacyHistory(row: Row, target: SessionTarget) {
     const { sessionID: id, messageID } = row;
     const signal = this.#stop.signal;
     const wasIdle = this.#idle(id);
     const core = target.harness.core;
     let before: MessageCursor | undefined;
-    let found = false;
+    let found = false, replied = false;
     do {
       const opts = { before };
       const page = await (core.snapshotMessages?.(id, opts, signal) ??
         core.listMessages(id, opts, signal));
       signal.throwIfAborted();
-      found = page.items.some((message) =>
-        message.id === messageID && message.role === "user"
-      );
+      for (const message of page.items) {
+        if (message.id === messageID && message.role === "user") found = true;
+        if (message.role === "assistant" && message.replyTo === messageID) {
+          replied = true;
+        }
+      }
       before = page.older ?? undefined;
     } while (!found && before);
     if (!this.#sameObservation(row)) return;
-    if (found) {
-      if (this.#change(row, "forwarded")) this.#pulse(id);
-    } else if (row.state === "uncertain" && wasIdle && this.#idle(id)) {
-      if (!this.#absent.has(messageID)) {
-        this.#absent.add(messageID);
-        this.#publish(id);
+    if (replied) {
+      this.#apply(row, { type: "started", evidence: "native-reply" });
+    } else if (found) {
+      if (this.#apply(row, { type: "admitted", evidence: "native-history" })) {
+        this.#pulse(id);
       }
-    } else if (this.#absent.delete(messageID)) this.#publish(id);
+    } else if (row.state.phase === "unknown" && wasIdle && this.#idle(id)) {
+      this.#apply(row, { type: "lost", evidence: "not-in-history" });
+    }
   }
 
   async #checkBranch(
-    row: OutboxRecord,
+    row: Row,
     target: SessionTarget,
     wait: <T>(result: Promise<T>) => Promise<T>,
     signal: AbortSignal,
@@ -742,31 +888,27 @@ export class PromptDeliveryOutbox implements FrameSource {
       },
     );
     signal.throwIfAborted();
-    if (!sameBranchAdmission(row, this.#entry(row))) return;
+    const current = this.#store.get(row.sessionID, row.messageID);
+    if (!sameBranchAdmission(row, current)) return;
     if (verdict.kind === "forward") {
       return { boundary: promptBranchBoundary(session) };
     }
     if (verdict.kind === "retired") {
       if (
-        this.#change(
-          row,
-          "rejected",
-          "The staged conversation is no longer active.",
-        )
-      ) {
-        this.#pulse(row.sessionID);
-      }
+        this.#apply(current!, {
+          type: "refused",
+          reason: "The staged conversation is no longer active.",
+        })
+      ) this.#pulse(row.sessionID);
       return;
     }
-    if (
-      this.#store.requireConsent(
-        row.sessionID,
-        row.messageID,
-        verdict.boundary,
-        "Earlier conversation not saved. Send anyway or Edit.",
-      )
-    ) this.#publish(row.sessionID);
+    if (current!.blockedBoundary !== verdict.boundary) {
+      this.#apply(current!, { type: "hold", reason: "consent" }, undefined, {
+        bind: verdict.boundary,
+      });
+    }
   }
+
   #pulse(id: string): void {
     if (!this.#lane || !this.#sessions.has(id) || this.#stop.signal.aborted) {
       return;
@@ -802,125 +944,127 @@ export class PromptDeliveryOutbox implements FrameSource {
         row.activityAuthority !== "unknown"
     ) return;
     // An idle session outside the reconnect inventory can still have an old
-    // activity snapshot. Request only the queued session, once per generation.
+    // activity snapshot. Request only the held session, once per generation.
     this.#hydrated.set(id, generation);
     await core.hydrate([id], signal);
   }
 
+  /** Re-run the decision for every live record of one session. */
   async #advance(id: string): Promise<void> {
     const signal = this.#stop.signal;
     signal.throwIfAborted();
     const instance = this.index.projectInstance(id);
-    if (!this.rpc.harnessConnected(instance)) return;
-    if (!this.#store.active(id).length) return;
-    const target = this.rpc.context.sessionTarget(id);
-    if (target.available === false) return;
-    await this.#hydrateForGeneration(id, instance, target, signal);
-    signal.throwIfAborted();
-    if (!this.rpc.harnessConnected(instance)) return;
-    const queue = this.#store.active(id);
-    for (const row of queue) {
-      if (row.state === "uncertain" || row.state === "forwarding") {
-        this.#observeForwarding(row, target);
+    const connected = this.rpc.harnessConnected(instance);
+    if (!this.#store.live(id).length) return;
+    let target: SessionTarget | undefined;
+    try {
+      target = this.rpc.context.sessionTarget(id);
+    } catch {
+      target = undefined;
+    }
+    if (connected && target && target.available !== false) {
+      await this.#hydrateForGeneration(id, instance, target, signal);
+      signal.throwIfAborted();
+      for (const row of this.#store.live(id)) this.#observe(row, target);
+    }
+    const delivery = this.#delivery(id);
+    const facts = () => ({
+      connected: this.rpc.harnessConnected(instance),
+      available: !!target && target.available !== false,
+      metadata: this.index.getMetadata(id),
+    });
+    const rows = this.#store.live(id);
+    for (const [position, row] of rows.entries()) {
+      const decision = decideDelivery(
+        row,
+        rows.slice(0, position),
+        delivery,
+        facts(),
+      );
+      if (decision.kind === "hold") {
+        this.#apply(row, { type: "hold", reason: decision.reason });
+      } else if (decision.kind === "hand" && target) {
+        await this.#handoff(row, decision.mode, target, delivery);
+        return;
       }
     }
-    if (queue.some((row) => row.state === "forwarding")) return;
-    const ready = () => this.#idle(id);
-    const steer = (row: OutboxRecord) =>
-      row.intent === "steer" &&
-      !!target.harness.capabilities.promptDelivery &&
-      this.index.getMetadata(id)?.status === "busy";
-    const next = queue.find((row) =>
-      row.state === "needs-consent" ||
-      row.state === "queued" && (ready() || steer(row))
+  }
+
+  async #handoff(
+    row: Row,
+    mode: "queue" | "steer" | "idle",
+    target: SessionTarget,
+    delivery: PromptDeliveryCapability,
+  ): Promise<void> {
+    const signal = this.#stop.signal, id = row.sessionID;
+    const decide = () => {
+      const rows = this.#store.live(id);
+      const position = rows.findIndex((r) => r.messageID === row.messageID);
+      if (position < 0) return { kind: "none" } as const;
+      return decideDelivery(rows[position], rows.slice(0, position), delivery, {
+        connected: this.rpc.harnessConnected(this.index.projectInstance(id)),
+        available: target.available !== false,
+        metadata: this.index.getMetadata(id),
+      });
+    };
+    await this.#lane!.sessionEffect(
+      this.#principal,
+      id,
+      signal,
+      async (wait) => {
+        if (decide().kind !== "hand") return;
+        const before = this.#store.get(id, row.messageID);
+        if (!before || !sameBranchAdmission(row, before)) return;
+        const checked = await this.#checkBranch(before, target, wait, signal);
+        if (!checked || decide().kind !== "hand") return;
+        const current = this.#store.get(id, row.messageID)!;
+        if (!sameBranchAdmission(before, current)) return;
+        if (!this.#apply(current, { type: "handoff" })) return;
+        const handed = this.#store.get(id, row.messageID)!;
+        const port = capability(target, "prompt");
+        let attempted = false;
+        function observePrompt(progress: { code?: string }): void {
+          if (progress.code === "prompt-attempted") attempted = true;
+        }
+        async function checkAtPost(): Promise<void> {
+          await assertPromptBranchCurrent(
+            checked!.boundary,
+            () => target.harness.core.getSession(id, signal, "send"),
+            signal,
+          );
+        }
+        let fact: LedgerFact;
+        let rejection: PublicFailure | undefined;
+        try {
+          const receipt = await wait(port.prompt({
+            ...this.#unpack(handed),
+            delivery: mode,
+          }, {
+            signal,
+            key: {
+              key: row.messageID,
+              clientID: "outbox",
+              window: "outbox",
+              origin: "composer",
+            },
+            progress: observePrompt,
+            beforeEffect: () => Promise.resolve(signal.throwIfAborted()),
+            beforePrompt: checkAtPost,
+            checkpoint: () => Promise.resolve(),
+          }));
+          signal.throwIfAborted();
+          fact = receiptFact(row.messageID, receipt);
+        } catch (cause) {
+          if (signal.aborted) return;
+          fact = failureFact(cause, attempted, delivery);
+          if (fact.type === "refused" && cause instanceof OperationFailure) {
+            rejection = retainedOutboxRejection(cause);
+          }
+        }
+        const latest = this.#store.get(id, row.messageID);
+        if (latest) this.#apply(latest, fact, rejection);
+        if (fact.type === "lost" || fact.type === "deferred") this.#pulse(id);
+      },
     );
-    if (next && (ready() || steer(next))) {
-      await this.#lane!.sessionEffect(
-        this.#principal,
-        id,
-        signal,
-        async (wait) => {
-          if (!ready() && !steer(next)) return;
-          if (!sameBranchAdmission(next, this.#entry(next))) return;
-          const checked = await this.#checkBranch(next, target, wait, signal);
-          if (!checked || !ready() && !steer(next)) return;
-          if (!sameBranchAdmission(next, this.#entry(next))) return;
-          if (!this.#change(next, "forwarding")) return;
-          const forwarding = { ...next, state: "forwarding" as const };
-          const port = capability(target, "prompt");
-          let attempted = false;
-          function observePrompt(progress: { code?: string }): void {
-            if (progress.code === "prompt-attempted") attempted = true;
-          }
-          async function checkAtPost(): Promise<void> {
-            await assertPromptBranchCurrent(
-              checked!.boundary,
-              () => target.harness.core.getSession(id, signal, "send"),
-              signal,
-            );
-          }
-          try {
-            const work = port.prompt({
-              ...this.#unpack(next),
-              delivery: steer(next) ? "steer" : "idle",
-            }, {
-              signal,
-              key: {
-                key: next.messageID,
-                clientID: "outbox",
-                window: "outbox",
-                origin: "composer",
-              },
-              progress: observePrompt,
-              beforeEffect: () => Promise.resolve(signal.throwIfAborted()),
-              beforePrompt: checkAtPost,
-              checkpoint: () => Promise.resolve(),
-            });
-            const receipt = await wait(work);
-            signal.throwIfAborted();
-            if (
-              receipt?.messageID === next.messageID &&
-              receipt.state !== "accepted"
-            ) {
-              this.#change(forwarding, "forwarded");
-            } else if (!receipt || receipt.messageID !== next.messageID) {
-              this.#change(forwarding, "uncertain");
-              this.#pulse(id);
-            }
-          } catch (cause) {
-            if (signal.aborted) return;
-            if (
-              !attempted && cause instanceof OperationFailure &&
-              (cause.code === promptBranchChanged ||
-                cause.outcome === "unavailable")
-            ) {
-              // The store retains consent_boundary across this transition.
-              // Recheck the same consent against the new native stage.
-              this.#change(forwarding, "queued");
-              if (cause.code === promptBranchChanged) this.#pulse(id);
-              return;
-            }
-            if (
-              cause instanceof OperationFailure && cause.outcome === "rejected"
-            ) {
-              this.#change(
-                forwarding,
-                cause.code === "session.busy" ? "queued" : "rejected",
-                cause.code === "session.busy"
-                  ? undefined
-                  : cause.facts?.reason ??
-                    "The prompt was rejected before delivery.",
-                cause.code === "session.busy"
-                  ? undefined
-                  : retainedOutboxRejection(cause),
-              );
-            } else {
-              this.#change(forwarding, "uncertain");
-              this.#pulse(id);
-            }
-          }
-        },
-      );
-    }
   }
 }

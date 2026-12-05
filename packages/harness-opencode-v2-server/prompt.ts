@@ -3,11 +3,14 @@ import { fromFileUrl, relative, resolve, toFileUrl } from "@std/path";
 import { decodeBase64, encodeBase64 } from "@std/encoding/base64";
 import { HarnessError } from "@otk/harness";
 import {
+  type AheadKind,
   type AttachmentPolicy,
   MAX_UPLOAD_BYTES,
+  nativeAhead,
   type OperationContext,
   OperationFailure,
   type PromptCapability,
+  type PromptDeliveryCapability,
   type PromptEvidence,
   type PromptInput,
   type PromptPart,
@@ -243,8 +246,28 @@ export async function preparePrompt(
     );
   }
 }
+/** Native 2.x: a durable inbox admits Queue and Steer at any time, and an
+ * exact pending item can be cancelled until it is promoted. It reserves no
+ * turn: native promotes steers, including notifications, before Queue. */
+export const v2PromptDelivery: PromptDeliveryCapability = {
+  queue: "native",
+  steer: true,
+  recall: "native-pending",
+  interruptScope: "session-and-attached-work",
+};
+
+/** The kind of native inbox entry, as the bubble names what runs ahead. */
+export function inboxKind(type: string): AheadKind {
+  return type === "synthetic"
+    ? "notification"
+    : type === "user"
+    ? "prompt"
+    : "control";
+}
+
 /** Direct callers and core callers share one same-session selection/prompt sequence. */
 export class V2Prompt implements PromptCapability {
+  readonly delivery = v2PromptDelivery;
   async findSubmission(
     sessionID: string,
     messageID: string,
@@ -283,7 +306,24 @@ export class V2Prompt implements PromptCapability {
       inbox.state === "available" &&
       inbox.items.some((row) => row.id === messageID && row.type === "user")
     ) {
-      return { state: "present", receipt: { messageID, state: "queued" } };
+      const ahead = nativeAhead(
+        inbox.items.map((row) => ({
+          id: row.id,
+          kind: inboxKind(row.type),
+          ...(row.delivery === "queue" || row.delivery === "steer"
+            ? { delivery: row.delivery }
+            : {}),
+        })),
+        messageID,
+      );
+      return {
+        state: "present",
+        receipt: {
+          messageID,
+          state: "queued",
+          ...(ahead?.length ? { ahead } : {}),
+        },
+      };
     }
     const history = await this.reader.exact(sessionID, messageID, signal);
     if (history.state === "available") {

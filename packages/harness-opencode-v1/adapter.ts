@@ -75,7 +75,7 @@ import type {
 } from "./types.ts";
 import { Backoff, Watchdog, type WatchdogTimers } from "./watchdog.ts";
 import { TaskProgress } from "./tasks.ts";
-import { prompt } from "./prompt.ts";
+import { prompt, v1PromptDelivery } from "./prompt.ts";
 import { submissionID } from "./submission-id.ts";
 import { files } from "./files.ts";
 import { mapQuestion, questions } from "./questions.ts";
@@ -670,6 +670,7 @@ export class OpencodeV1Adapter implements Harness {
         );
         return {
           ...capability,
+          delivery: v1PromptDelivery,
           abort: async (id, operation) => {
             const pending = [...this.#pendingPrompts.get(id) ?? []];
             await capability.abort(id, operation);
