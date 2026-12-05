@@ -147,10 +147,10 @@ export default function ActivityGroup(props: {
   const outgoing = () => props.group.direction === "outgoing";
   return (
     <Show
-      when={props.admitted || activityGroupRenderable(
+      when={activityGroupRenderable(
         props.group,
         () => binding,
-        hasContent() || props.collapsible === false,
+        props,
       )}
     >
       <section

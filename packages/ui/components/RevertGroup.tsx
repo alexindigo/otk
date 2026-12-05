@@ -87,6 +87,7 @@ export default function RevertGroup(props: {
       ref={contextTarget(() => ({ kind: "session", data: props.target }))}
     >
       <ActivityGroup
+        admitted
         group={props.group}
         disclosureKind="revert"
         prefs={{ ...props.prefs, expandRecords: false }}

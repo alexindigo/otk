@@ -61,7 +61,10 @@ test(
     const close = dialog.getByRole("button", { name: /^Close / });
     const geometry = await close.evaluate((button) => {
       const control = button.getBoundingClientRect();
-      const frame = button.closest("dialog")!.getBoundingClientRect();
+      // 2.231: the native dialog is the full-window dismissal frame; the
+      // centered Surface is the painted boundary the close button belongs to.
+      const frame = button.closest(".otk-surface.is-dialog")!
+        .getBoundingClientRect();
       const probe = document.createElement("span");
       probe.style.cssText = "position:absolute;inline-size:var(--control-size)";
       button.append(probe);
