@@ -11,6 +11,8 @@ export interface RequestExecution extends OperationContext {
   readonly principal?: string;
   readonly instanceID?: string;
   readonly resourceID?: string;
+  /** Whether the original admission window still accepts missing input. */
+  hasLiveWindow?(id: string): boolean;
   /** Persist the selected owner before native preparation or dispatch. */
   pinInstance?(instanceID: string): void;
   local<T>(run: (tx: StoreWrite) => T, receipt: (result: T) => ReceiptData): T;

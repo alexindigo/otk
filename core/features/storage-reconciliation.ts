@@ -69,9 +69,14 @@ function parseStorageProbe(raw: unknown): StorageProbe {
 export function reconcileIntentReceipt(
   probe: Extract<StorageProbe, { kind: "intent" }>,
   receipt: RequestRecord | undefined,
+  hasLiveWindow?: EvidenceSources["hasLiveWindow"],
 ): StorageReconcileState {
   const { window, origin } = probe.intent;
-  if (!receipt) return { state: "absent" };
+  if (!receipt) {
+    return window !== undefined && hasLiveWindow?.(window)
+      ? { state: "absent", inputRequired: true }
+      : { state: "absent" };
+  }
   if (
     receipt.method !== probe.method ||
     receipt.client_id !== probe.intent.clientID ||
@@ -91,6 +96,7 @@ export function reconcileIntentReceipt(
 
 interface EvidenceSources {
   receipt(clientID: string, key: string): RequestRecord | undefined;
+  hasLiveWindow?(id: string): boolean;
   session(id: string): Promise<"exists" | "orphan" | "unavailable">;
   outbox(id: OutboxID): OutboxStatus | null;
   prompt(id: OutboxID): Promise<PromptEvidence>;
@@ -111,6 +117,7 @@ export async function reconcileStorageBatch(
         reconcileIntentReceipt(
           probe,
           read.receipt(probe.intent.clientID, probe.intent.key),
+          read.hasLiveWindow,
         ),
       );
       continue;
@@ -180,6 +187,7 @@ export function registerStorageReconciliation(
       const principal = execution?.principal;
       const signal = execution?.signal;
       const pending = reconcileStorageBatch(probes, {
+        hasLiveWindow: execution?.hasLiveWindow,
         receipt(clientID, key) {
           return principal
             ? receipts.get({ principal, client_id: clientID, intent_key: key })
