@@ -2,6 +2,7 @@
 import { sourceInventory } from "./analysis.ts";
 import { component, derivations, tail } from "./state-lint-derivation.ts";
 import { disclosures } from "./state-lint-disclosure.ts";
+import { sharedSearchProof } from "./state-lint-search.ts";
 import { inFlowNotices } from "./state-lint-notices.ts";
 import { collectionSummaries } from "./state-lint-collection.ts";
 import { editorPlaceholders } from "./state-lint-placeholder.ts";
@@ -157,6 +158,7 @@ type Cell = {
 function scan(
   s: ViewSource,
   styles: ReadonlyMap<string, string>,
+  search: ReturnType<typeof sharedSearchProof>,
 ): Diagnostic[] {
   const found = new Map<string, Diagnostic>();
   const emit = (
@@ -775,14 +777,10 @@ function scan(
       );
     }
   }
-  disclosures(s, (node, operation) =>
-    emit(
-      "S9",
-      node,
-      "Use the shared disclosure trigger and its authoritative state port.",
-      operation,
-      "Disclosure / disclosure owner",
-    ));
+  disclosures(s, (node, operation) => {
+    const row = disclosureDiagnostic(s, node, operation);
+    found.set(`S9:${row.line}:${row.column - 1}`, row);
+  }, search);
   inFlowNotices(s, styles, (node, operation) =>
     emit(
       "S10",
@@ -855,6 +853,24 @@ function scan(
   return [...found.values()];
 }
 
+function disclosureDiagnostic(
+  file: ViewSource,
+  node: t.Node,
+  operation: string,
+): Diagnostic {
+  const { line, column } = node.loc!.start;
+  return {
+    path: file.path,
+    line,
+    column: column + 1,
+    rule: "S9",
+    message:
+      "Use the shared disclosure trigger and its authoritative state port.",
+    operation,
+    owner: "Disclosure / disclosure owner",
+  };
+}
+
 /** Pure entry used by the architecture tier and the offline CLI. */
 export function inspect(sources: ReadonlyMap<string, string>): Diagnostic[] {
   const files = new Map<string, ViewSource>();
@@ -866,6 +882,7 @@ export function inspect(sources: ReadonlyMap<string, string>): Diagnostic[] {
   const styles = new Map(
     [...sources].filter(([path]) => path.endsWith(".css")),
   );
+  const search = sharedSearchProof(files);
   const paintFindings: Diagnostic[] = [...styles].flatMap(([path, css]) =>
     uiRoots.some((root) => path.startsWith(root))
       ? horizontalSelectionPaint(path, css).map((selector) => ({
@@ -880,8 +897,8 @@ export function inspect(sources: ReadonlyMap<string, string>): Diagnostic[] {
       }))
       : []
   );
-  return paintFindings.concat([...files.values()].flatMap((file) => {
-    const findings = isViewSource(file.path) ? scan(file, styles) : [];
+  const findings = paintFindings.concat([...files.values()].flatMap((file) => {
+    const findings = isViewSource(file.path) ? scan(file, styles, search) : [];
     catalogAdmission(file, (node, operation) => {
       const { line, column } = node.loc!.start;
       findings.push({
@@ -932,7 +949,13 @@ export function inspect(sources: ReadonlyMap<string, string>): Diagnostic[] {
         owner: "shell navigation",
       }));
     return findings;
-  })).sort((
+  }));
+  for (const [file, sites] of search.diagnostics()) {
+    for (const { node, operation } of sites) {
+      findings.push(disclosureDiagnostic(file, node, operation));
+    }
+  }
+  return findings.sort((
     a,
     b,
   ) =>
