@@ -81,8 +81,9 @@ export function sessionSelectionControl(
   commands: CommandHub,
   target: Selection,
   label: string,
+  active?: () => boolean,
 ): ActionControl {
-  return observedOpen(commands, "session.open", target, target, label);
+  return observedOpen(commands, "session.open", target, target, label, active);
 }
 
 /** Explicit cross-server Open offers, distinct from ordinary row re-selection. */
