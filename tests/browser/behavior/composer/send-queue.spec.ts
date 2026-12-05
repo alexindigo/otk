@@ -163,6 +163,86 @@ async function copyFromBubble(page: Page, bubble: Locator, text: string) {
   }
 }
 
+test(
+  "composer.ledger-open-prompt-menu-survives-native-admission",
+  tags,
+  async ({
+    isolatedState: state,
+    page,
+    context,
+  }) => {
+    await readyQueueProvider(state);
+    const v2 = state.controller.info!.version === "2.2.6";
+    const { id } = await state.native<{ id: string }>("/session", "POST", {
+      title: "Menu over native admission",
+    });
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    const frames = await wire(page);
+    await openSession(state, page, id);
+    const running = await state.queue([reply], "held");
+    const followup = await state.queue(["The follow-up finished."], "held");
+    let replying = true;
+    try {
+      await prompt(page, turn);
+      await expectProviderUserInput(state, turn);
+      // Native admission evidence arrives while this tab's Send is unanswered.
+      frames.hold((frame, request) =>
+        frame.t === "content" && frame.sessionID === id ||
+        frame.t === "session.outbox" && frame.sessionID === id ||
+        frame.t === "request.result" &&
+          request?.method === "session.outbox.enqueue"
+      );
+      const text = "Keep this menu open while opencode admits the prompt.";
+      await prompt(page, text);
+      const bubble = promptBubble(page, text);
+      await expect(bubble.getByText("Sending to OTK", { exact: true }))
+        .toBeVisible();
+      await page.evaluate(() => navigator.clipboard.writeText("before copy"));
+      await bubble.locator(".otk-user-bubble").click({ button: "right" });
+      const copy = page.getByRole("menuitem", { name: /^Copy(?: prompt)?$/ });
+      await expect(copy).toBeVisible();
+      const messageID = await bubble.getAttribute("data-message");
+      if (!v2) {
+        // Declared limit: opencode 1.x cannot queue, so OTK hands the prompt
+        // over (and native admits it) only when the current reply finishes.
+        replying = false;
+        await state.release(running.gate);
+      }
+      await expect.poll(() =>
+        frames.held.some(({ frame }) =>
+          frame.t === "content" &&
+          (frame.event as { op: string; message?: { id: string } }).op ===
+            "message.upsert" &&
+          (frame.event as { message?: { id: string } }).message?.id ===
+            messageID
+        )
+      ).toBe(true);
+      // Native content flows from here; this tab's Send stays unanswered.
+      const ledgerOnly: Parameters<typeof frames.hold>[0] = (frame, request) =>
+        frame.t === "session.outbox" && frame.sessionID === id ||
+        frame.t === "request.result" &&
+          request?.method === "session.outbox.enqueue";
+      frames.hold(ledgerOnly);
+      for (const delivery of frames.held.splice(0)) {
+        if (ledgerOnly(delivery.frame, delivery.request)) {
+          frames.held.push(delivery);
+        } else delivery.deliver();
+      }
+      await expect(bubble).toHaveAttribute("data-send-state", "committed");
+      // The same prompt keeps its bubble, so the open menu stays usable.
+      await copy.click();
+      await expect.poll(() =>
+        page.evaluate(() => navigator.clipboard.readText())
+      )
+        .toBe(text);
+    } finally {
+      frames.release();
+      if (replying) await state.release(running.gate);
+      await state.release(followup.gate);
+    }
+  },
+);
+
 test("composer.ledger-copy-while-sending-waiting-and-running", tags, async ({
   isolatedState: state,
   page,

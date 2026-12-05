@@ -26,6 +26,22 @@ export function contextTarget<T>(
   };
 }
 
+/** The element that owns the menu's target: the nearest one in the composed
+ * path that declares a context target, else the first node. A menu anchored
+ * here survives re-rendered content inside its owner (a prompt confirmed by
+ * native, a streaming reply) and closes only when that owner goes away. */
+export function contextMenuOrigin<T>(
+  path: readonly T[],
+  declares: (node: T) => boolean,
+): T | undefined {
+  return path.find(declares) ?? path[0];
+}
+
+/** Whether this element declares a context target. */
+export function declaresContextTarget(node: EventTarget): boolean {
+  return node instanceof HTMLElement && targets.has(node);
+}
+
 /** Only the app-wide owner resolves the composed ancestor path. */
 export function contextTargets(
   path: readonly EventTarget[],
