@@ -49,7 +49,6 @@ export interface ProjectEditorState {
   readonly dirty: boolean;
   readonly pending: boolean;
   readonly reading: boolean;
-  readonly confirming: boolean;
   readonly error: FailureValue;
 }
 export interface ProjectEditor {
@@ -67,8 +66,6 @@ export interface ProjectEditor {
     choice: "updated" | "keep" | "restore",
   ): ActionControl;
   save(): Promise<void>;
-  dismiss(confirm?: () => boolean): boolean;
-  keepEditing(): void;
   checkpoint(): unknown;
   restore(checkpoint: unknown): void;
   dispose(): void;
@@ -98,7 +95,7 @@ export function createProjectEditor(o: {
   let alive = true, imageAttempt = 0, editVersion = 0, episode = 0;
   let work: Promise<void> | undefined, imageWork: Promise<void> | undefined;
   let submission: Draft | undefined;
-  let confirming = false, error: FailureValue = "";
+  let error: FailureValue = "";
   let inConflict = false, retract: void | (() => void);
   const revision = (o.factory ?? createState)({ value: 0 });
   const last = () => source.state.snapshot;
@@ -232,7 +229,6 @@ export function createProjectEditor(o: {
         dirty,
         pending: !!work,
         reading: !!imageWork,
-        confirming,
         error,
       };
     },
@@ -370,17 +366,6 @@ export function createProjectEditor(o: {
       error = "";
       publish();
       return work;
-    },
-    dismiss(confirm) {
-      if (!model.state.dirty && !imageWork) return true;
-      if (confirm) return confirm();
-      confirming = true;
-      publish();
-      return false;
-    },
-    keepEditing() {
-      confirming = false;
-      publish();
     },
     checkpoint() {
       if (imageWork) {

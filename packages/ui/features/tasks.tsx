@@ -20,6 +20,7 @@ export function registerTaskDialogs(dialogs: DialogRegistry): void {
 function TaskName(props: DialogProps) {
   const input = props.input as TaskNameInput;
   const [name, setName] = createSignal(input.name ?? "");
+  props.guard({ dirty: () => name() !== (input.name ?? "") });
   if (input.key) {
     retainForReload(`task-name:${input.key}`, {
       snapshot: name,

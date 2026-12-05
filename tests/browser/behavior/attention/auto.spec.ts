@@ -394,14 +394,14 @@ test(
     );
     await confirmation.getByRole("button", { name: "Cancel", exact: true })
       .click();
-    await expect(page.locator("dialog")).toHaveCount(0);
+    await expect(page.locator("dialog[open]")).toHaveCount(0);
     await expect(dirty).toHaveValue("Keep my unsaved permission feedback");
     await file(state, "guarded-auto.txt", null);
     await palette();
     await page.locator('[data-command="permission.auto"]').click();
     await confirmation.getByRole("button", { name: "Continue", exact: true })
       .click();
-    await expect(page.locator("dialog")).toHaveCount(0);
+    await expect(page.locator("dialog[open]")).toHaveCount(0);
     await expect(page.locator(".otk-permission-dock")).toHaveCount(0);
     await file(state, "guarded-auto.txt", "guarded-auto");
     await expect(toggle).toHaveAttribute("aria-pressed", "true");

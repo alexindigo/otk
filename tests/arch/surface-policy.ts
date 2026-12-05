@@ -124,10 +124,15 @@ export function surfaceErrors(files: ReadonlyMap<string, string>): string[] {
         if (!decoration && [...cascades.values()].some(card)) {
           errors.push(`${path}: composed card paint belongs to Surface`);
         }
+        const role = source.string(source.attr(node, "role"));
         if (
-          source.name(node.name) === "dialog" &&
-          !path.endsWith("components/surface/Dialog.tsx")
-        ) errors.push(`${path}: native dialog belongs to Dialog`);
+          !path.endsWith("components/surface/Dialog.tsx") && (
+            source.name(node.name) === "dialog" ||
+            role === "dialog" || role === "alertdialog" ||
+            source.string(source.attr(node, "aria-modal")) === "true" ||
+            classes.has("otk-dialog-backdrop") || classes.has("otk-dialog")
+          )
+        ) errors.push(`${path}: modal frame and backdrop belong to Dialog`);
         if (
           source.attr(node, "popover") &&
           !path.endsWith("components/surface/Popover.tsx")
@@ -189,6 +194,12 @@ export function surfaceErrors(files: ReadonlyMap<string, string>): string[] {
     const parsed = rules(text);
     for (const rule of parsed) {
       const declarations = rule.declarations;
+      if (
+        !name.endsWith("components/surface/Dialog.css") &&
+        /::backdrop\b/.test(rule.selector)
+      ) {
+        errors.push(`${path}: modal backdrop belongs to Dialog`);
+      }
       if (
         !paintOwner(path) && card(declarations) &&
         !decorative(path, rule.selector)

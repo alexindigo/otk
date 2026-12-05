@@ -10,6 +10,13 @@ test("visual.selection-marks-real-boxes-state-and-reduced-colours", {
   tag: ["@visual", "@isolated"],
 }, async ({ isolatedState: state, page, context }) => {
   const task = await createHeldCrumbTask(state, "Selection chain");
+  // Crumbs display Open members, not every session in the ancestry chain.
+  for (let n = 1; n <= 11; n++) {
+    await state.product("sessions.opened", {
+      sessionID: `tstv1-visual-${n}`,
+      opened: true,
+    });
+  }
   const otherTasks = await Promise.all(
     ["Next task", "Later task"].map((name) =>
       state.product("tasks.create", { directory: state.directory, name })
@@ -102,7 +109,7 @@ test("visual.selection-marks-real-boxes-state-and-reduced-colours", {
         .toBeVisible();
       await observe("[data-theme-choice]", 4);
       await page.keyboard.press("Escape");
-      await expect(page.locator("dialog")).toHaveCount(0);
+      await expect(page.locator("dialog[open]")).toHaveCount(0);
     }
   } finally {
     await cdp.detach();

@@ -11,6 +11,7 @@ export default function Editor(
     onChange(value: string): void;
     onSave(): void;
     onCancel(): void;
+    initialFocus?(control: HTMLElement): void;
   },
 ) {
   const cancel = ownedAction("editor.cancel", () => props.onCancel());
@@ -21,6 +22,7 @@ export default function Editor(
       <ScrollRegion
         as="textarea"
         autofocus
+        ref={(control) => props.initialFocus?.(control)}
         name="editor"
         aria-label="Editor text"
         value={props.value}

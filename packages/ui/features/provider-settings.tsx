@@ -340,7 +340,13 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
     input.changed,
     input.integration.name,
   );
-  const close = ownedAction("providers.close-connect", () => props.close());
+  const close = ownedAction(
+    "providers.close-connect",
+    () =>
+      signIn.state.phase === "complete"
+        ? props.close()
+        : props.requestDismiss(),
+  );
   const closeControl = useCommandPorts().commands.control(
     close.commandId,
     undefined,
@@ -354,6 +360,13 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
   onCleanup(signIn.dispose);
   const methods = input.integration.methods;
   const [choice, choose] = createSignal("0");
+  let authorization: HTMLInputElement | undefined;
+  let fieldsDirty: (() => boolean) | undefined;
+  props.guard({
+    dirty: () =>
+      !!authorization?.isConnected && !!authorization.value ||
+      fieldsDirty?.() === true,
+  });
   const method = () => methods[Number(choice())];
   const oauth = () => {
     const attempt = signIn.state.attempt;
@@ -403,6 +416,7 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
             <ProviderInputs
               method={current}
               pending={signIn.state.pending}
+              onDirty={(dirty) => fieldsDirty = dirty}
               start={(key, answer) => start(current, key, answer)}
             />
           )}
@@ -450,6 +464,7 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
                   </span>
                   <FormInput
                     name="code"
+                    ref={(field) => authorization = field}
                     type="password"
                     required
                     autocomplete="off"
@@ -478,6 +493,7 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
 function ProviderInputs(props: {
   method: ProviderMethod;
   pending: boolean;
+  onDirty(dirty?: () => boolean): void;
   start(key: string, answer: FormAnswer): Promise<void>;
 }) {
   const form = createForm(
@@ -496,6 +512,11 @@ function ProviderInputs(props: {
     },
   );
   const derived = () => form.derive();
+  let apiKey: HTMLInputElement | undefined;
+  props.onDirty(() =>
+    !!apiKey?.value || Object.keys(form.state.drafts).length > 0
+  );
+  onCleanup(() => props.onDirty());
   const [attempted, attempt] = createSignal(false);
   return (
     <Form
@@ -511,7 +532,13 @@ function ProviderInputs(props: {
       <Show when={props.method.kind === "key"}>
         <label>
           <span class="otk-control-label">API key</span>
-          <FormInput type="password" name="key" required autocomplete="off" />
+          <FormInput
+            type="password"
+            name="key"
+            ref={(field) => apiKey = field}
+            required
+            autocomplete="off"
+          />
         </label>
       </Show>
       <Show
@@ -570,6 +597,11 @@ function ProviderAccount(props: DialogProps<AccountInput>) {
     input.changed,
     input.connection.label,
   );
+  let name: HTMLInputElement | undefined;
+  props.guard({
+    dirty: () => !!name && name.value !== input.connection.label,
+    pending: () => input.action === "remove" && account.state.pending,
+  });
   const label = input.action === "rename"
     ? "Save name"
     : input.action === "remove"
@@ -593,7 +625,12 @@ function ProviderAccount(props: DialogProps<AccountInput>) {
       <Show when={input.action === "rename"}>
         <label>
           <span class="otk-control-label">Name</span>
-          <FormInput required name="label" value={input.connection.label} />
+          <FormInput
+            required
+            name="label"
+            value={input.connection.label}
+            ref={(field) => name = field}
+          />
         </label>
       </Show>
       <Show when={input.action === "remove"}>

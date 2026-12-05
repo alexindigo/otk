@@ -46,9 +46,10 @@ export function registerProjectSettings(dialogs: DialogRegistry): void {
     size: "editor",
     title: (input) =>
       `Project settings: ${input.editor?.state.values.name || input.name}`,
-    dismiss: (input, close) => {
-      if (input.editor?.dismiss() ?? true) close();
-    },
+    dirty: (input) =>
+      !!(input.editor?.state.dirty || input.editor?.state.reading ||
+        input.execution?.dirty),
+    reviewDetail: "Any save already sent will finish.",
     ended: (input) => input.editor?.dispose(),
     component: ProjectSettingsPage,
   });
@@ -168,10 +169,7 @@ function ProjectExecutionSlot(props: DialogProps<ProjectSettingsInput>) {
       {(editor) => (
         <ProjectExecution
           editor={editor()}
-          openPrograms={() => {
-            props.close();
-            props.input.openPrograms?.();
-          }}
+          openPrograms={() => props.requestDismiss(props.input.openPrograms)}
         />
       )}
     </Show>
@@ -390,35 +388,6 @@ function NativeProjectSettings(
   // Keep the review slots stable without putting them ahead of the form.
   const feedback = () => (
     <>
-      <section
-        class={["otk-project-dismiss", {
-          "is-confirming": editor.state.confirming,
-        }]}
-        aria-label="Unsaved project settings"
-        inert={!editor.state.confirming}
-      >
-        <p>Discard unsaved changes? Any save already sent will finish.</p>
-        <div class="otk-control-row">
-          <button
-            {...tooltip(
-              "Unsaved project settings - return to editing without losing changes.",
-            )}
-            type="button"
-            onClick={() => editor.keepEditing()}
-          >
-            Keep editing
-          </button>
-          <button
-            type="button"
-            onClick={() => props.close()}
-            {...tooltip(
-              "Unsaved project settings - discard these edits and close the dialog.",
-            )}
-          >
-            Discard changes
-          </button>
-        </div>
-      </section>
       <div class="otk-project-availability">
         <ScrollRegion axis="y" aria-label="Project settings review">
           <Show when={editor.state.availability !== "ready"}>

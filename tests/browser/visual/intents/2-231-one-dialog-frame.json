@@ -1,0 +1,25 @@
+{
+  "schema": 2,
+  "issue": "2.231",
+  "reason": "Center the one shared dialog frame without moving anything outside its paint envelope.",
+  "changes": [
+    {
+      "scene": "image-dialog",
+      "width": 1280,
+      "region": "image-dialog",
+      "expect": "The existing image preview and shadow move vertically to the app frame center."
+    },
+    {
+      "scene": "display-dialog",
+      "width": 1280,
+      "region": "display-dialog",
+      "expect": "Display preferences moves vertically to the app frame center without rearranging controls."
+    },
+    {
+      "scene": "display-dialog",
+      "width": 600,
+      "region": "display-dialog",
+      "expect": "Display preferences has symmetric block margins at the narrow width."
+    }
+  ]
+}

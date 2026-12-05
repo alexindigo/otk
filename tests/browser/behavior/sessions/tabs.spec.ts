@@ -66,7 +66,7 @@ test.describe("task tabs", () => {
         await page.locator(".otk-task-new").click();
         await page.locator("input[name=taskName]").fill(name);
         await page.locator("dialog button[type=submit]").click();
-        await expect(page.locator("dialog")).toHaveCount(0);
+        await expect(page.locator("dialog[open]")).toHaveCount(0);
       }
       const tasks = await state.product("tasks.list", {
           directory: state.directory,

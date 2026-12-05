@@ -2,31 +2,58 @@
 .otk-dialog {
   position: fixed;
   inset: 0;
-  width: min(var(--dialog-width, 46rem), calc(100% - 2 *
-    var(--overlay-gutter)));
-  max-width: calc(100% - 2 * var(--overlay-gutter));
-  max-height: calc(100% - 2 * var(--overlay-gutter));
-  padding: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  box-sizing: border-box;
+  margin: 0;
+  padding: var(--overlay-gutter);
   border: 0;
   background: transparent;
   color: var(--otk-fg);
   overflow: visible;
   z-index: var(--layer-dialog);
-  /* A feedback tail grows down from a stable control region, not around
-     a browser-recentered content box. Horizontal centering stays native. */
-  margin-block: var(--overlay-gutter) auto;
 }
 .otk-dialog::backdrop {
   background: var(--otk-overlay);
 }
 .otk-dialog[open] {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  place-items: center;
 }
 .otk-dialog[data-size=form] {
   --dialog-width: var(--form-width);
 }
 .otk-dialog[data-size=editor] {
   --dialog-width: 100rem;
-  height: calc(100% - 2 * var(--overlay-gutter));
+}
+.otk-dialog-content {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.otk-dialog-content > * {
+  grid-area: 1 / 1;
+  min-height: 0;
+}
+.otk-dialog-response {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.otk-dialog-response.is-under-review {
+  visibility: hidden;
+}
+.otk-dialog-review {
+  display: grid;
+  align-content: safe center;
+  justify-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2);
+}
+.otk-dialog-review p {
+  margin: 0;
 }
