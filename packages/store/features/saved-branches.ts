@@ -37,6 +37,14 @@ type BranchRow = {
   kind: number;
   witness: string;
 };
+/** The persisted fields used for identity, independent of the RPC codec. */
+type BranchWitness = {
+  stage?: string;
+  boundary: string;
+  epoch: string;
+  ids: readonly string[];
+  revisions: Readonly<Record<string, number>>;
+};
 const fields =
   "id, session, boundary, created, records, bytes, pending, committed_at, kind, witness";
 const key = "principal=? AND profile=? AND id=?";
@@ -55,6 +63,19 @@ const manifest = (
   pending: pending === 1,
   ...(committed_at == null ? {} : { committedAt: committed_at }),
 });
+
+export function sameBranchWitness(
+  a: BranchWitness,
+  b: BranchWitness,
+): boolean {
+  return a.boundary === b.boundary &&
+    (!a.stage || !b.stage || a.stage === b.stage) &&
+    a.epoch === b.epoch && a.ids.length === b.ids.length &&
+    a.ids.every((id, i) =>
+      id === b.ids[i] && Number.isSafeInteger(a.revisions[id]) &&
+      a.revisions[id] === b.revisions[id]
+    );
+}
 
 /** Owns durable manifests and bounded, unreachable-until-published record chunks. */
 export class SavedBranches {
@@ -121,6 +142,100 @@ export class SavedBranches {
   ): (BranchSummary & { witness: string }) | undefined {
     const row = this.#row(scope, id);
     if (row?.kind === 0) return { ...manifest(row), witness: row.witness };
+  }
+
+  #copies(scope: BranchScope, session: string, boundary: string): BranchRow[] {
+    return this.db.connection.prepare(`SELECT ${fields} FROM saved_branches
+      WHERE principal=? AND profile=? AND session=? AND boundary=?
+        AND CASE WHEN json_valid(witness) THEN
+          kind=1 OR (kind=2 AND json_extract(witness,'$.deleted')=1) ELSE 0 END
+      ORDER BY kind,created,id`).all(
+      scope.principal,
+      scope.profile,
+      session,
+      boundary,
+    ) as BranchRow[];
+  }
+
+  #exact(scope: BranchScope, session: string, witness: BranchWitness) {
+    return this.#copies(scope, session, witness.boundary).find((row) => {
+      const saved = JSON.parse(row.witness) as BranchWitness;
+      return sameBranchWitness(saved, witness) &&
+        (row.pending === 1 || !!saved.stage && saved.stage === witness.stage);
+    });
+  }
+
+  stageWitness(
+    scope: BranchScope,
+    session: string,
+    boundary: string,
+    stage: string,
+  ): string | undefined {
+    return this.#copies(scope, session, boundary).find((row) =>
+      (JSON.parse(row.witness) as BranchWitness).stage === stage
+    )?.witness;
+  }
+
+  exactCopy(
+    scope: BranchScope,
+    session: string,
+    witness: BranchWitness,
+  ): BranchSummary | undefined {
+    const row = this.#exact(scope, session, witness);
+    if (row?.kind === 1) return manifest(row);
+  }
+
+  /** Choose the published identity in the same transaction as publication.
+   * A losing staging row is never visible; adopt only its browser drafts. */
+  finishCapture(
+    scope: BranchScope,
+    id: string,
+    count: number,
+    drafts: number,
+    tx?: StoreWrite,
+  ): BranchSummary {
+    return this.db.write((tx) => {
+      const staged = this.#staging(scope, id);
+      const winner = staged.pending === 1
+        ? this.#exact(
+          scope,
+          staged.session,
+          JSON.parse(staged.witness) as BranchWitness,
+        )
+        : undefined;
+      if (!winner) return this.finalize(scope, id, count, tx);
+      if (winner.kind !== 1) throw new Error("The saved copy was deleted");
+      const owned = args(scope, id), canonical = args(scope, winner.id);
+      const totals = this.db.connection.prepare(
+        `SELECT count(*) AS n, coalesce(sum(bytes),0) AS bytes
+        FROM saved_branch_records WHERE ${key} AND ordinal<? AND type='draft' AND complete=1`,
+      )
+        .get(...owned, drafts)!;
+      if (totals.n !== drafts) throw new Error("Incomplete saved branch draft");
+      if (drafts) {
+        if (
+          this.db.connection.prepare(
+            `SELECT 1 FROM saved_branch_records WHERE ${key} AND ordinal=?`,
+          )
+            .get(...canonical, winner.records)
+        ) throw new Error("A saved draft edit is still pending");
+        this.db.connection.prepare(`INSERT INTO saved_branch_records
+          SELECT principal,profile,?,ordinal+?,type,bytes,complete,NULL
+          FROM saved_branch_records WHERE ${key} AND ordinal<?`)
+          .run(winner.id, winner.records, ...owned, drafts);
+        this.db.connection.prepare(`INSERT INTO saved_branch_chunks
+          SELECT principal,profile,?,ordinal+?,offset,payload
+          FROM saved_branch_chunks WHERE ${key} AND ordinal<?`)
+          .run(winner.id, winner.records, ...owned, drafts);
+        this.db.connection.prepare(
+          `UPDATE saved_branches SET records=records+?,bytes=bytes+? WHERE ${key}`,
+        )
+          .run(drafts, totals.bytes!, ...canonical);
+        this.#publish(scope, winner.id, tx);
+      }
+      this.retire(scope, id, false, tx);
+      return manifest(this.#row(scope, winner.id)!);
+    }, tx);
   }
 
   sameChunk(
@@ -295,7 +410,9 @@ export class SavedBranches {
   ): boolean {
     return this.db.write((tx) => {
       const result = this.db.connection.prepare(
-        `UPDATE saved_branches SET kind=2 WHERE ${key} AND kind=?`,
+        `UPDATE saved_branches SET kind=2,
+          witness=CASE WHEN kind=1 AND json_valid(witness) THEN json_set(witness,'$.deleted',1) ELSE witness END
+          WHERE ${key} AND kind=?`,
       ).run(...args(scope, id), +published);
       if (published && result.changes) this.#publish(scope, id, tx);
       return result.changes !== 0;

@@ -17,7 +17,7 @@ test.describe("accepted send", () => {
     await wire(
       page,
       (frame) =>
-        frame.t === "request" && frame.method === "session.prompt"
+        frame.t === "request" && frame.method === "session.outbox.enqueue"
           ? {
             ...frame,
             params: {
@@ -141,7 +141,12 @@ test(
     const record = page.locator('[data-native-record$="/request-failure"]');
     await expect(record).toHaveCount(1);
     await expect(record).toContainText("opencode.config.ts");
-    await expectPrompt(input, draft);
+    const rejected = remote.locator('[data-role="user"]').filter({
+      hasText: draft,
+    });
+    await expect(rejected).toHaveCount(1);
+    await expect(rejected).toContainText("Not sent");
+    await expectPrompt(input, "");
     const toast = remote.locator(".otk-toast");
     await expect(toast).toHaveCount(1);
     await expect(toast).toContainText("Sending prompt failed");
@@ -154,7 +159,8 @@ test(
     });
     await toast.getByRole("button", { name: "Dismiss notification" }).click();
     await expect(toast).toHaveCount(0);
-    await expectPrompt(input, draft);
+    await expectPrompt(input, "");
+    await expect(rejected).toHaveCount(1);
     await page.reload();
     await expect(record).toHaveCount(1);
     await expect(record).toContainText("opencode.config.ts");

@@ -68,6 +68,19 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
   let shellReceipt: unknown;
   let clockAborts = 0, stripped = 0, permissionAcceptedAt: number | undefined;
   let returnedAssistantPoints = 0;
+  const promptPosts: string[] = [];
+  async function interruptPrompt(
+    request: Request,
+  ): Promise<Response | undefined> {
+    const body = await request.clone().json();
+    promptPosts.push(body.id ?? body.messageID);
+    if (!holding || entered) return;
+    entered = true;
+    await held.promise;
+    // The test restarts OTK while this POST is parked. It never reaches native,
+    // even if the proxy is released before the abandoned socket closes.
+    return new Response(null, { status: 503 });
+  }
   // transport-stall: open native event streams, and those currently stalled.
   // A stall keeps the socket open and forwards no bytes; later streams flow.
   const streams = new Set<() => void>();
@@ -90,12 +103,21 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
       "transport-enrichment",
       "transport-stall",
       "transport-parked-send",
+      "transport-interrupted-prompt",
     ].includes(profile))
     ? serve(
       { hostname: "127.0.0.1", port: 0, onListen() {} },
       async (request) => {
         const actual = new URL(request.url), url = new URL(request.url);
         url.pathname = browserScenarioPath(oc, url.pathname, request.method);
+        if (
+          profile === "transport-interrupted-prompt" && sessionID &&
+          request.method === "POST" &&
+          url.pathname === `/session/${browserNativeID(sessionID)}/prompt_async`
+        ) {
+          const interrupted = await interruptPrompt(request);
+          if (interrupted) return interrupted;
+        }
         if (
           profile === "transport-parked-send" && holding && !entered &&
           request.method === "GET" && sessionID &&
@@ -347,6 +369,7 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
       permissionAcceptedAt,
       opened,
       stalls,
+      ...(profile === "transport-interrupted-prompt" ? { promptPosts } : {}),
     }),
     control(action: "hold" | "release" | "freeze" | "thaw", id?: string) {
       if (action === "hold") {

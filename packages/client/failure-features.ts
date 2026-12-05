@@ -237,6 +237,8 @@ export function isFeedback(value: unknown): value is Feedback {
 }
 declare const operationReport: unique symbol;
 type OperationReportOptions = {
+  /** A retained record owns the full detail; publish only its reason and link. */
+  referenceOnly?: boolean;
   readonly facts?: FailureFacts;
   readonly occurrence?: string;
   readonly taskID?: string;

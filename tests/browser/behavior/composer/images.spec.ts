@@ -183,7 +183,7 @@ test(
     await expect(chips(page)).toHaveCount(0);
     await reply(state, page, session.id, "Second image received.");
     const prompts = frames.sent.filter(({ frame }) =>
-      frame.method === "session.prompt"
+      frame.method === "session.outbox.enqueue"
     );
     expect(prompts).toHaveLength(2);
     const sent = prompts[1].frame.params!.parts as {
@@ -278,6 +278,9 @@ test("composer.pending-image-session-owner-and-removal-fence", {
   await expect(chips(page)).toHaveCount(0);
   await expectPrompt(prompt(page), "");
   await expectPrimaryBlocked(composerSend(page), "Write a message");
-  expect(frames.sent.filter(({ frame }) => frame.method === "session.prompt"))
-    .toHaveLength(0);
+  expect(
+    frames.sent.filter(({ frame }) =>
+      frame.method === "session.outbox.enqueue"
+    ),
+  ).toHaveLength(0);
 });

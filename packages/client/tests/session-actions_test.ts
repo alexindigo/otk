@@ -2,12 +2,159 @@
 import { assertEquals, assertMatch, assertRejects } from "@std/assert";
 import * as client from "@otk/client";
 import { entityKey, type PromptPart } from "@otk/protocol";
+import { createPromptRecords } from "../prompt-record.ts";
+import { createTranscripts } from "../transcripts.ts";
+import { emptyDraft } from "../drafts.ts";
 import {
   shellEntry,
   shellFixture,
   shellInfo,
   shellTask,
 } from "./shell-fixture.ts";
+
+Deno.test("a synchronous prompt write failure prevents enqueue and retains the same draft", async () => {
+  const f = shellFixture();
+  const target = { sidecarId: "local", sessionID: "selected" };
+  const content = { ...emptyDraft(), input: "Keep the unsaved text" };
+  const key = "local/selected";
+  let writes = 0;
+  const prompts = createPromptRecords({
+    save() {
+      writes++;
+      throw new DOMException("Blocked", "QuotaExceededError");
+    },
+    publish() {},
+  });
+  prompts.updateDraft(key, content, true);
+  const original = prompts.draft(key)!;
+  f.entries("local", [shellEntry("selected")]);
+  const actions = client.createSessionActions({ ...f, prompts });
+  try {
+    const result = await actions.prompt(
+      [{ kind: "text", text: content.input }],
+      {},
+      {
+        draft: content,
+        promptID: original.messageID,
+        take() {
+          throw new Error("Cannot move input without a write");
+        },
+      },
+      "queue",
+      target,
+    );
+    assertEquals(result.kind, "refused");
+    assertEquals(writes, 1);
+    assertEquals(prompts.draft(key), original);
+    assertEquals(prompts.bubbles(key), []);
+    assertEquals(
+      f.calls.filter(([, method]) => method === "session.outbox.enqueue"),
+      [],
+    );
+  } finally {
+    actions.dispose();
+    f.resources.stop();
+  }
+});
+
+Deno.test("D117: Send again follows exact absent status and preserves the original ID", async () => {
+  const f = shellFixture();
+  const target = { sidecarId: "local", sessionID: "selected" };
+  const messageID = "msg_12345678901234567890";
+  const prompts = createPromptRecords({ save() {}, publish() {} });
+  const original = {
+    messageID,
+    session: "local/selected",
+    phase: "sending" as const,
+    content: { ...emptyDraft(), input: "Keep this exact prompt" },
+  };
+  prompts.restore([original]);
+  f.entries("local", [shellEntry("selected")]);
+  const actions = client.createSessionActions({ ...f, prompts });
+  f.reply((_server, method, params) => {
+    if (method === "session.outbox.enqueue") {
+      assertEquals((params as { messageID: string }).messageID, messageID);
+      return Promise.resolve({ messageID, state: "queued" });
+    }
+    return Promise.resolve(null);
+  });
+  try {
+    const bubble = actions.delivery(target);
+    assertEquals(bubble.presentation(messageID)?.consent, undefined);
+    await actions.restorePrompt(target, original);
+    const again = bubble.presentation(messageID)?.consent?.actions[0];
+    assertEquals(again?.label, "Send again");
+    assertEquals(
+      f.calls.filter((call) => call[1] === "session.outbox.enqueue").length,
+      0,
+    );
+    again?.run();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assertEquals(
+      f.calls.filter((call) => call[1] === "session.outbox.enqueue").length,
+      1,
+    );
+    assertEquals(prompts.get(messageID), undefined);
+  } finally {
+    actions.dispose();
+    f.resources.stop();
+  }
+});
+
+Deno.test("D117: a forwarded status drops browser custody, not the restored projection", async () => {
+  const f = shellFixture();
+  const target = { sidecarId: "local", sessionID: "selected" };
+  const messageID = "msg_12345678901234567890";
+  const original = {
+    messageID,
+    session: "local/selected",
+    phase: "sending" as const,
+    content: { ...emptyDraft(), input: "Already delivered" },
+  };
+  let saved = [messageID];
+  const prompts = createPromptRecords({
+    save(rows) {
+      saved = rows.map((row) => row.messageID);
+    },
+    publish() {},
+  });
+  prompts.restore([original]);
+  f.entries("local", [shellEntry("selected")]);
+  const transcripts = createTranscripts({
+    connection: (id) => f.resources.sidecars.connection(id),
+    entry: (server, id) => f.resources.entry(server, id),
+  });
+  const actions = client.createSessionActions({
+    ...f,
+    session: { ...f.session, transcripts },
+    prompts,
+  });
+  f.reply((_server, method, params) => {
+    assertEquals(method, "session.outbox.status");
+    assertEquals(params, { sessionID: target.sessionID, messageID });
+    return Promise.resolve({ state: "forwarded" });
+  });
+  try {
+    await actions.restorePrompt(target, original);
+    const projection = transcripts.get(target)!.projection;
+    const entry = projection.entry(messageID)?.send;
+    assertEquals(entry?.message.id, messageID);
+    assertEquals(entry?.phase, "pending");
+    assertEquals(actions.delivery(target).presentation(messageID), undefined);
+    assertEquals(saved, []);
+    assertEquals(prompts.get(messageID), undefined);
+    assertEquals(
+      f.calls.filter(([, method]) => method === "session.outbox.enqueue"),
+      [],
+    );
+    projection.reconcile([entry!.message]);
+    assertEquals(projection.entry(messageID)?.send?.phase, "committed");
+  } finally {
+    actions.dispose();
+    transcripts.stop();
+    f.resources.stop();
+  }
+});
 
 Deno.test("revert RPC never starts capture; preservation still precedes every shared submission and Compact", async () => {
   const f = shellFixture(), events: string[] = [];
@@ -128,7 +275,7 @@ Deno.test("failed branch preservation prevents native send and Compact", async (
   f.resources.stop();
 });
 
-Deno.test("a permanence choice fences dispatch and captures its original target", async () => {
+Deno.test("a permanence choice still fences a non-outbox submission at its captured target (addendum 7)", async () => {
   const f = shellFixture(),
     target = { sidecarId: "local", sessionID: "selected" };
   f.entries("local", [shellEntry("selected")]);
@@ -151,26 +298,85 @@ Deno.test("a permanence choice fences dispatch and captures its original target"
       },
     },
   });
-  const sending = actions.prompt([{
-    kind: "text",
-    text: "Captured invocation",
-  }], {});
+  let dispatched = false;
+  const sending = actions.submission(target)((_opts, dispatch) => {
+    dispatch();
+    dispatched = true;
+    return Promise.resolve(null);
+  });
   await entered.promise;
   assertEquals(
     actions.delivery(target).state.receipts.map((receipt) => receipt.phase),
     ["submitted"],
   );
-  assertEquals(f.calls.some((call) => call[1] === "session.prompt"), false);
+  assertEquals(dispatched, false);
   f.session.state.selection = { sidecarId: "local", sessionID: "other" };
   choice.resolve({ target });
   await sending;
-  const call = f.calls.find((call) => call[1] === "session.prompt")!;
-  assertEquals((call[2] as { sessionID: string }).sessionID, "selected");
+  assertEquals(dispatched, true);
   actions.dispose();
   f.resources.stop();
 });
 
-Deno.test("a native refusal publishes once without providing a mutation replay", async () => {
+Deno.test("addendum 7: a parked branch read does not gate ordinary Send or replace its destination", async () => {
+  const f = shellFixture();
+  const target = { sidecarId: "local", sessionID: "selected" };
+  f.entries("local", [shellEntry("selected")]);
+  const waiting = Promise.withResolvers<client.BranchSendPermit>();
+  const decision = Promise.withResolvers<string>();
+  let beforeCommit = false;
+  const actions = client.createSessionActions({
+    ...f,
+    revertReady() {
+      decision.resolve("client boundary wait");
+      return waiting.promise.then(() => {});
+    },
+    branchHistory: {
+      prepare: () => Promise.resolve(),
+      restored() {},
+      beforeSend: () => waiting.promise,
+      beforeCommit() {
+        beforeCommit = true;
+        return Promise.resolve();
+      },
+      outboxScope: () => ({ profile: "saved-profile", boundaryID: "staged" }),
+    },
+  });
+  f.reply((_server, method, params) => {
+    if (method === "session.get") return waiting.promise;
+    if (method === "session.outbox.enqueue") {
+      const input = params as {
+        messageID: string;
+        sessionID: string;
+        branchScope?: unknown;
+      };
+      assertEquals(input.sessionID, "selected");
+      assertEquals(input.branchScope, {
+        profile: "saved-profile",
+        boundaryID: "staged",
+      });
+      decision.resolve(method);
+      return Promise.resolve({ messageID: input.messageID, state: "queued" });
+    }
+    return Promise.resolve(null);
+  });
+  try {
+    const send = actions.prompt([{
+      kind: "text",
+      text: "No client branch preflight",
+    }], {});
+    f.session.state.selection = { sidecarId: "local", sessionID: "other" };
+    assertEquals(await decision.promise, "session.outbox.enqueue");
+    assertEquals((await send).kind, "accepted");
+    assertEquals(beforeCommit, false);
+  } finally {
+    waiting.resolve({ target });
+    actions.dispose();
+    f.resources.stop();
+  }
+});
+
+Deno.test("a custody refusal publishes once without providing a mutation replay", async () => {
   const f = shellFixture(),
     target = { sidecarId: "local", sessionID: "selected" };
   f.entries("local", [shellEntry("selected")]);
@@ -197,7 +403,7 @@ Deno.test("a native refusal publishes once without providing a mutation replay",
     },
   });
   f.reply((_id, method) =>
-    method === "session.prompt"
+    method === "session.outbox.enqueue"
       ? Promise.reject(
         new client.RequestFailure({
           code: "native.refused",
@@ -222,15 +428,15 @@ Deno.test("a native refusal publishes once without providing a mutation replay",
       kind: "text",
       text: "Retained prompt",
     }], {});
-    assertEquals(outcome.kind, "failed");
+    assertEquals(outcome.kind, "refused");
     assertEquals(notices.length, 1);
     assertEquals(notices[0].action, undefined);
     await new Promise((resolve) => setTimeout(resolve, 0));
     assertEquals(notices[0].failure?.reason, "Native send refused");
     assertEquals(visible, 0);
-    assertEquals(attempts, 1);
+    assertEquals(attempts, 0); // Addendum 7: no branch read for outbox Send.
     assertEquals(
-      f.calls.filter((call) => call[1] === "session.prompt").length,
+      f.calls.filter((call) => call[1] === "session.outbox.enqueue").length,
       1,
     );
   } finally {
@@ -241,7 +447,7 @@ Deno.test("a native refusal publishes once without providing a mutation replay",
 });
 
 for (const kind of ["revert", "restore"] as const) {
-  Deno.test(`Send preservation waits for the captured ${kind} mutation`, async () => {
+  Deno.test(`non-outbox submission still waits for the captured ${kind} mutation (addendum 7)`, async () => {
     const f = shellFixture();
     const target = { sidecarId: "local", sessionID: "selected" };
     f.entries("local", [shellEntry("selected")]);
@@ -273,7 +479,7 @@ for (const kind of ["revert", "restore"] as const) {
       ? actions.revert(target, "boundary")
       : actions.restore(target);
     await entered.promise;
-    const sending = actions.prompt([{ kind: "text", text: "Replacement" }], {});
+    const sending = actions.submission(target)(() => Promise.resolve(null));
     await new Promise((resolve) => setTimeout(resolve, 0));
     const beforeSettlement = preserving;
     const receipts = [...actions.delivery(target).state.receipts];
@@ -288,7 +494,7 @@ for (const kind of ["revert", "restore"] as const) {
   });
 }
 
-Deno.test("Send joins the revert owner's publication wait before checking preservation", async () => {
+Deno.test("non-outbox submission still joins the revert owner's publication wait (addendum 7)", async () => {
   const f = shellFixture(),
     target = { sidecarId: "local", sessionID: "selected" };
   f.entries("local", [shellEntry("selected")]);
@@ -312,7 +518,7 @@ Deno.test("Send joins the revert owner's publication wait before checking preser
       method === "tasks.create" ? shellTask("task", ["selected"]) : null,
     )
   );
-  const sending = actions.prompt([{ kind: "text", text: "Replacement" }], {});
+  const sending = actions.submission(target)(() => Promise.resolve(null));
   await new Promise((resolve) => setTimeout(resolve, 0));
   const admittedEarly = preserving;
   ready.resolve();
@@ -648,6 +854,12 @@ Deno.test("session actions prompt captures invocation target and enters submissi
   const promotion = Promise.withResolvers<ReturnType<typeof shellTask>>();
   f.reply((_id, method, params) => {
     if (method === "tasks.promote") return promotion.promise;
+    if (method === "session.outbox.enqueue") {
+      return Promise.resolve({
+        messageID: (params as { messageID: string }).messageID,
+        state: "queued",
+      });
+    }
     if (method === "history.attachments") {
       admitted.resolve();
       return held.promise.then(() => ({
@@ -713,7 +925,7 @@ Deno.test("session actions prompt captures invocation target and enters submissi
     ["local", "history.attachments", {
       refs: [{ messageID: "m", partID: "own" }],
     }],
-    ["local", "session.prompt", {
+    ["local", "session.outbox.enqueue", {
       sessionID: "selected",
       messageID: captured.messageID,
       mode: "normal",

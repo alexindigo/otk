@@ -1,39 +1,95 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { promptBox } from "../../support/prompt.ts";
+import type { Page } from "@playwright/test";
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { isolatedTest } from "../../fixtures/isolated.ts";
+import type { TestState } from "../../fixtures/test-state.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { hoverCompletedUsage, prompt } from "../../pages/transcript.ts";
+import { sendPrompt, upload } from "../../pages/composer.ts";
 import { contextMenu, sessionContext } from "../../pages/sessions.ts";
 
-isolatedTest("sessions.deleted-view-shows-late-send-draft-recovery", {
-  tag: ["@sessions", "@composer", "@isolated"],
-}, async ({ isolatedState: state, page }) => {
+isolatedTest(
+  "sessions.deleted-view-shows-late-send-draft-recovery",
+  {
+    tag: ["@sessions", "@composer", "@isolated"],
+  },
+  ({ isolatedState, page }) =>
+    deletedPromptJourney(isolatedState, page, "recover"),
+);
+
+isolatedTest(
+  "sessions.deleted-view-shows-late-send-draft-recovery-discard",
+  {
+    tag: ["@sessions", "@composer", "@isolated"],
+  },
+  ({ isolatedState, page }) =>
+    deletedPromptJourney(isolatedState, page, "discard"),
+);
+
+async function deletedPromptJourney(
+  state: TestState,
+  page: Page,
+  action: "recover" | "discard",
+) {
   const session = await state.native<{ id: string; nativeID: string }>(
     "/session",
     "POST",
     { title: "Deleted with a retained Send" },
   );
   const id = state.sessionID(session.nativeID ?? session.id);
+  let refuseCreate = true;
   const frames = await wire(
     page,
-    (frame) =>
-      frame.method === "session.prompt"
+    (frame) => {
+      if (frame.method === "tasks.createSession" && refuseCreate) {
+        return { ...frame, params: { ...frame.params, directory: "" } };
+      }
+      return frame.method === "session.outbox.enqueue"
         // Reject before native admission using the real prompt method's
         // validation. The original retained client Send ID is unchanged.
         ? { ...frame, params: { ...frame.params, sessionID: "" } }
-        : frame,
+        : frame;
+    },
   );
   const isSendReply = (type: string) =>
     type === "request.result" || type === "request.rejected" ||
     type === "error";
   frames.hold((frame, request) =>
-    request?.method === "session.prompt" && isSendReply(frame.t)
+    request?.method === "session.outbox.enqueue" && isSendReply(frame.t)
   );
   await openSession(state, page, id);
   const text = "Keep the late rejected Send draft";
-  await prompt(page, text);
+  const bytes =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aF9sAAAAASUVORK5CYII=";
+  const image = `data:image/png;base64,${bytes}`;
+  await promptBox(page).fill(text);
+  await upload(page, [{ name: "recovered.png", mime: "image/png", bytes }]);
+  const attachment = page.locator(".otk-prompt-tray img");
+  await expect(attachment).toHaveAttribute("src", image);
+  await sendPrompt(page);
   await expect.poll(() => frames.held.length).toBeGreaterThan(0);
+  const sent =
+    frames.sent.find(({ frame }) => frame.method === "session.outbox.enqueue")!
+      .frame;
+  const messageID = String(sent.params!.messageID);
+  expect(messageID).toMatch(/^msg/);
+  expect(sent.params!.parts).toContainEqual({
+    kind: "file",
+    source: "upload",
+    name: "recovered.png",
+    mime: "image/png",
+    dataBase64: bytes,
+  });
+  const stored = () =>
+    page.evaluate(
+      (messageID) =>
+        Object.entries(sessionStorage).filter(([key, value]) =>
+          key.includes('/input/["prompts",') &&
+          value.includes(JSON.stringify(messageID))
+        ),
+      messageID,
+    );
   await state.native(`/session/${session.id}`, "DELETE");
   const deleted = page.getByRole("region", {
     name: "Deleted session",
@@ -51,21 +107,88 @@ isolatedTest("sessions.deleted-view-shows-late-send-draft-recovery", {
     exact: true,
   });
   await expect(recover).toBeVisible();
-  await expect(
-    deleted.getByRole("button", { name: "Discard draft", exact: true }),
-  )
-    .toBeVisible();
-  await recover.click();
-  const draft = deleted.getByRole("textbox", {
-    name: "Unsent draft",
+  const discard = deleted.getByRole("button", {
+    name: "Discard draft",
     exact: true,
   });
-  await expect(draft).toHaveValue(text);
-  await expect(draft).not.toBeEditable();
-  await expect(recover).toHaveCount(0);
-  expect(frames.sent.filter(({ frame }) => frame.method === "session.prompt"))
+  await expect(discard).toBeVisible();
+  await expect(deleted.getByText(text, { exact: false })).toHaveCount(1);
+  const creates = () =>
+    frames.sent.filter(({ frame }) => frame.method === "tasks.createSession");
+  if (action === "discard") {
+    await discard.click();
+    await expect(recover).toHaveCount(0);
+    await expect.poll(stored).toHaveLength(0);
+    await page.reload();
+    await expect(deleted).toBeVisible();
+    await expect(discard).toHaveCount(0);
+    expect(creates()).toHaveLength(0);
+  } else {
+    const before = await stored();
+    expect(before).toHaveLength(1);
+    const [[partition, original]] = before;
+    const uploadRef = original.match(/\["upload",\{[^}]+\}\]/)?.[0];
+    expect(uploadRef).toBeTruthy();
+    const pending = deleted.getByText(
+      "Opening a new session for your draft...",
+    );
+    for (const interruption of ["cancel", "failure", "reload"] as const) {
+      frames.hold((frame, request) =>
+        request?.method === "tasks.createSession" && isSendReply(frame.t)
+      );
+      await recover.click();
+      await expect(pending).toBeVisible();
+      await expect.poll(() => frames.held.length).toBeGreaterThan(0);
+      if (interruption === "cancel") {
+        await deleted.getByRole("button", { name: "Cancel recovery" }).click();
+        await expect(pending).toHaveCount(0);
+      }
+      if (interruption === "reload") {
+        // Drop the reply with the old document. Restoration may reconcile the
+        // transport receipt but must not dispatch another create or move input.
+        frames.hold(() => false);
+        frames.held.splice(0);
+        await page.reload();
+      } else frames.release();
+      await expect(pending).toHaveCount(0);
+      await expect(recover).toBeVisible();
+      expect(await stored()).toEqual(before);
+    }
+    // Reload may reattach to the same request receipt, not create a new intent.
+    const createIntents = () =>
+      new Map(creates().map(({ frame }) => [frame.ref!.key, frame.params]));
+    expect(createIntents().size).toBe(3);
+    refuseCreate = false;
+    await recover.click();
+    await expect(deleted).toHaveCount(0);
+    await expectPrompt(promptBox(page), text);
+    await expect(attachment).toHaveAttribute("src", image);
+    expect([...createIntents().values()]).toEqual([
+      { directory: state.directory },
+      { directory: state.directory },
+      { directory: state.directory },
+      { directory: state.directory },
+    ]);
+    const after = await stored();
+    expect(after).toHaveLength(1);
+    const [[nextKey, moved]] = after;
+    expect(nextKey).toBe(partition);
+    expect(moved).toContain(uploadRef!);
+    expect(moved).toContain(`["phase",["value","draft"]]`);
+    const createdURL = page.url();
+    await page.reload();
+    await expect(page).toHaveURL(createdURL);
+    await expectPrompt(promptBox(page), text);
+    await expect(attachment).toHaveAttribute("src", image);
+    expect(createIntents().size).toBe(4);
+  }
+  expect(
+    frames.sent.filter(({ frame }) =>
+      frame.method === "session.outbox.enqueue"
+    ),
+  )
     .toHaveLength(1);
-});
+}
 
 test(
   "sessions.native-summaries-lazy-detail-tombstone-retained-task-metadata-only",

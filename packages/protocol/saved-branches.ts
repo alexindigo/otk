@@ -39,6 +39,7 @@ export type SavedBranchSummary = {
   committedAt?: number;
 };
 export type SavedBranchWitness = {
+  stage?: string;
   boundary: string;
   epoch: string;
   ids: string[];
@@ -80,6 +81,7 @@ export interface SavedBranchesRpcMethods {
       boundary: string;
       created: number;
       restoredIDs?: string[];
+      stage?: string;
     };
     result: null;
   };

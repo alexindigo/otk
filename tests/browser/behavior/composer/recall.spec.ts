@@ -2,8 +2,10 @@
 import { expectPrompt } from "../../support/prompt.ts";
 import { send } from "../../pages/primary-action.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
+import { isolatedTest } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { chips, messages, prompt, reply } from "../../pages/composer.ts";
+import { settledNativeReply } from "../../pages/transcript.ts";
 import { readFile } from "node:fs/promises";
 
 const image =
@@ -13,6 +15,149 @@ const pdf = btoa("%PDF-1.4\n%%EOF\n");
 const recallText = "Review the image and [PDF 1] " +
   "Keep the original ordered attachments and the entire recalled draft. "
     .repeat(5);
+
+isolatedTest.describe("recall attachment during native reconnect", () => {
+  isolatedTest.use({ profile: "transport-reconnect" });
+  for (const phase of ["held", "released"] as const) {
+    isolatedTest(
+      `composer.recalled-attachment-send-survives-native-reconnect-${phase}`,
+      {
+        tag: ["@composer", "@messages"],
+      },
+      async ({ isolatedState: state, page }) => {
+        if (state.controller.info!.version === "1.19.3") {
+          const { id } = await state.native<{ id: string }>(
+            "/session",
+            "POST",
+            {
+              title: "Reconnect provider setup",
+            },
+          );
+          const answer = "The reconnect fixture provider is ready.";
+          await state.queue([answer]);
+          await state.native(`/session/${id}/message`, "POST", {
+            model: { providerID: "fake", modelID: "scripted" },
+            parts: [{ type: "text", text: "Initialize the fixture provider." }],
+          });
+          await settledNativeReply(state, id, answer);
+        }
+        const text = "Review this recalled image after reconnect.";
+        const url = `data:image/png;base64,${image}`;
+        await state.native("/session", "POST", {
+          title: "Recall source before reconnect",
+          messages: [{
+            parts: [
+              { type: "text", text },
+              { type: "file", filename: "pixel.png", mime: "image/png", url },
+            ],
+          }],
+        });
+        const target = await state.native<{ id: string }>("/session", "POST", {
+          title: "Reconnect with recalled image",
+        });
+        const frames = await wire(page);
+        await openSession(state, page, target.id);
+        await prompt(page).press("ArrowUp");
+        await expectPrompt(prompt(page), text);
+        await expect(chips(page)).toHaveCount(1);
+        const response = "The recalled image arrived once.";
+        await state.queue([response]);
+        frames.hold((frame, request) =>
+          frame.t === "request.result" &&
+          request?.method === "history.attachments"
+        );
+        await send(page).click();
+        const bubble = page.locator("[data-role=user]").filter({
+          hasText: text,
+        });
+        await expect(bubble.getByText("Sending", { exact: true }))
+          .toBeVisible();
+        const id = await bubble.getAttribute("data-message");
+        expect(id).toMatch(/^msg_/);
+        await expect.poll(() =>
+          frames.sent.filter(({ frame }) =>
+            frame.method === "history.attachments"
+          )
+            .length
+        ).toBe(1);
+        const since = frames.received.length;
+        const socket = frames.connections();
+        const network = (action: "freeze" | "thaw" | "disconnect") =>
+          state.controller.call("scenario", {
+            lease: state.lease.lease,
+            action,
+          });
+        if (phase === "held") await network("freeze");
+        try {
+          await network("disconnect");
+          await expect.poll(() =>
+            frames.received.slice(since).some((frame) =>
+              frame.t === "harness" && frame.state === "reconnecting"
+            )
+          ).toBe(true);
+          await expectPrompt(prompt(page), "");
+          await expect(bubble).toHaveCount(1);
+          await expect(bubble.getByText("Sending", { exact: true }))
+            .toBeVisible();
+          expect(
+            frames.sent.some(({ frame }) =>
+              frame.method === "session.outbox.enqueue"
+            ),
+          ).toBe(false);
+          if (phase === "held") {
+            frames.release();
+            await expect(bubble.getByText("Queued", { exact: true }))
+              .toBeVisible();
+            expect(
+              (await messages(state, target.id)).filter(({ info }) =>
+                info.role === "user"
+              ),
+            ).toEqual([]);
+            expect(
+              frames.received.slice(since).some((frame) =>
+                frame.t === "harness" && frame.state === "connected"
+              ),
+            ).toBe(false);
+          }
+        } finally {
+          if (phase === "held") await network("thaw");
+        }
+        await expect.poll(() => {
+          const observed = frames.received.slice(since);
+          const lost = observed.findIndex((frame) =>
+            frame.t === "harness" && frame.state === "reconnecting"
+          );
+          return lost >= 0 &&
+            observed.slice(lost + 1).some((frame) =>
+              frame.t === "harness" && frame.state === "connected"
+            );
+        }).toBe(true);
+        expect(frames.connections()).toEqual(socket);
+        if (phase === "released") {
+          await expect(bubble.getByText("Sending", { exact: true }))
+            .toBeVisible();
+          expect(
+            frames.sent.some(({ frame }) =>
+              frame.method === "session.outbox.enqueue"
+            ),
+          ).toBe(false);
+          frames.release();
+        }
+        await reply(state, page, target.id, response);
+        const native = (await messages(state, target.id)).filter(({ info }) =>
+          info.role === "user"
+        );
+        expect(native.map(({ info }) => info.id)).toEqual([id]);
+        expect(
+          native[0].parts.filter((part) => part.type === "file").map((part) =>
+            part.url
+          ),
+        ).toEqual([url]);
+      },
+    );
+  }
+});
+
 test(
   "composer.cold-recall-image-pdf-exact-ordered-bytes",
   { tag: "@composer" },
@@ -49,7 +194,35 @@ test(
       frames.sent.filter(({ frame }) => frame.method === "history.attachments"),
     ).toHaveLength(0);
     await state.queue(["Recalled files received."]);
+    frames.hold((frame, request) =>
+      frame.t === "request.result" && request?.method === "history.attachments"
+    );
     await send(page).click();
+    // D116/D117 and the recalled-attachment exception to addendum 7: the
+    // unresolved read holds only the Sending bubble, never a composer copy.
+    const pending = page.locator("[data-role=user]").filter({
+      hasText: recallText.trim(),
+    });
+    await expect(pending.getByText("Sending", { exact: true })).toBeVisible();
+    await expectPrompt(prompt(page), "");
+    expect(
+      frames.sent.some(({ frame }) =>
+        frame.method === "session.outbox.enqueue"
+      ),
+    ).toBe(false);
+    const pendingID = await pending.getAttribute("data-message");
+    expect(
+      await page.evaluate(
+        (id) =>
+          Object.entries(sessionStorage).some(([key, value]) =>
+            key.includes('/input/["prompts",') &&
+            value.includes(JSON.stringify(["value", id])) &&
+            value.includes(JSON.stringify(["value", "sending"]))
+          ),
+        pendingID,
+      ),
+    ).toBe(true);
+    frames.release();
     await expect.poll(async () =>
       (await messages(state, target.id)).flatMap((row) => row.parts).filter(
         (p) => p.type === "file",
@@ -116,12 +289,25 @@ test("composer.deleted-recall-rejects-with-complete-draft-and-no-send", {
   await expect(chips(page)).toHaveCount(1);
   await state.native(`/session/${source.id}`, "DELETE");
   await send(page).click();
-  await expect(page.locator(".otk-toast")).toHaveCount(
-    1,
-  );
+  // D116/addendum 7 attachment exception: a failed read leaves an editable
+  // Not sent bubble, not a duplicate draft or a native dispatch.
+  const failed = page.locator("[data-role=user]").filter({
+    hasText: "Keep this recalled draft",
+  });
+  await expect(failed.getByText(/Not sent: Attachment unavailable/))
+    .toBeVisible();
+  await expectPrompt(prompt(page), "");
+  await failed.getByRole("button", { name: "More actions", exact: true })
+    .click();
+  await page.getByRole("menuitem", { name: "Edit", exact: true }).click();
+  await expect(failed).toHaveCount(0);
   await expectPrompt(prompt(page), "Keep this recalled draft");
   await expect(chips(page)).toHaveCount(1);
-  expect(frames.sent.filter(({ frame }) => frame.method === "session.prompt"))
+  expect(
+    frames.sent.filter(({ frame }) =>
+      frame.method === "session.outbox.enqueue"
+    ),
+  )
     .toHaveLength(0);
   expect((await state.observe<{ requests: unknown[] }>()).requests)
     .toHaveLength(0);

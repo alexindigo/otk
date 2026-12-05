@@ -9,6 +9,8 @@ export interface RequestMetadata {
   readonly privatePayload?: true;
   /** An opted-in feature can restore its own payload and dispatch admission. */
   readonly choiceCustody?: true;
+  /** A feature reconciles its own durable record before any further operation. */
+  readonly reloadCustody?: "feature";
   /** Native request class this mutation settles, identified by `requestID`.
    * One connection admits one settlement per request, from any caller. */
   readonly settles?: "permission" | "input";

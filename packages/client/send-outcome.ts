@@ -25,6 +25,8 @@ export type SendOutcome =
     reason: string;
     retry?(): void;
     failure?: PublicFailure;
+    /** V2 checked the exact ID after handoff. Keep it until explicit recovery. */
+    verifiedAbsent?: true;
   }
   | {
     kind: "unconfirmed";
