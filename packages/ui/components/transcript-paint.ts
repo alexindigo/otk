@@ -1,14 +1,27 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { TranscriptPaintWitness } from "@otk/protocol";
 
+/** A late reporting port can deliver a witness; replacing the port cannot resend it. */
+export function createTranscriptPaintReporter() {
+  let reported: TranscriptPaintWitness | undefined;
+  return function reportPaint(
+    witness: TranscriptPaintWitness | undefined,
+    report: ((value: TranscriptPaintWitness) => void) | undefined,
+  ): void {
+    if (!witness || !report || witness === reported) return;
+    reported = witness;
+    report(witness);
+  };
+}
+
 export function transcriptPaintFailed(input: {
-  messageCount: number;
+  renderableRowCount: number;
   loading: boolean;
   paging: boolean;
   settled: boolean;
   intersects: boolean;
 }): boolean {
-  return input.messageCount > 0 && !input.loading && !input.paging &&
+  return input.renderableRowCount > 0 && !input.loading && !input.paging &&
     input.settled && !input.intersects;
 }
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { Message, Part } from "@otk/protocol";
+import type { Message, Part, RunStatus } from "@otk/protocol";
 import type { TranscriptReply } from "@otk/client";
-import { isRunAttemptRecord } from "@otk/client";
+import { isRunAttemptRecord, isRunFailureRecord } from "@otk/client";
 import type { PartPresentation } from "../registries/renderers.ts";
 
 interface PartGroup {
@@ -27,6 +27,25 @@ export function messageLayoutRole(
     ? "user"
     : "context";
 }
+
+export function messagePartPresentation(
+  part: Part,
+  value: PartPresentation,
+  status: RunStatus | undefined,
+): PartPresentation {
+  return isRunFailureRecord(status, part) ? { ...value, hidden: true } : value;
+}
+
+/** Frame membership without allocating a frame or evaluating copy source. */
+export function renderablePartPresentation(
+  part: Part,
+  presentation: (part: Part) => PartPresentation,
+  workProjectedSeparately = false,
+): PartPresentation | undefined {
+  if (isRunAttemptRecord(part)) return;
+  const value = presentation(part);
+  if (!value.hidden && !(workProjectedSeparately && value.work)) return value;
+}
 /** Feature-owned framing is separate from work grouping; mixed messages keep
  * ordinary adjacent content together without enclosing transcript markers. */
 export function partFrames(
@@ -36,10 +55,12 @@ export function partFrames(
 ): PartFrame[] {
   const frames: PartFrame[] = [];
   for (const part of parts) {
-    if (isRunAttemptRecord(part)) continue;
-    const value = presentation(part);
-    if (value.hidden) continue;
-    if (workProjectedSeparately && value.work) continue;
+    const value = renderablePartPresentation(
+      part,
+      presentation,
+      workProjectedSeparately,
+    );
+    if (!value) continue;
     const transcript = value.frame === "transcript",
       previous = frames.at(-1);
     if (!transcript && previous && !previous.transcript) {

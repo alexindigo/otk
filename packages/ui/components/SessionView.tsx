@@ -19,6 +19,7 @@ import type {
   IndexEntry,
   Message as OtkMessage,
   ModelCatalog,
+  Part,
   PermissionRequest,
   RevertInfo,
   TranscriptPaintWitness,
@@ -46,6 +47,7 @@ import { metaList } from "./ChromeMeta.tsx";
 import type { SessionPresentation } from "../state/session-presentation.ts";
 import { useSessionPorts } from "../registries/session.tsx";
 import { useUiRegistries } from "../registries/context.tsx";
+import type { PartPresentation } from "../registries/renderers.ts";
 import type { ComposerDockHost } from "../registries/shell.ts";
 import { workOpenAction, workOpenTarget } from "../features/work.tsx";
 import { reportAction } from "../features/content-target.ts";
@@ -55,7 +57,6 @@ import {
   createRevertRecordProjection,
   createTranscriptInteraction,
   createTranscriptProjection,
-  currentCompaction,
   type FailureValue,
   replyKey,
   RequestFailure,
@@ -66,6 +67,7 @@ import {
   type SessionUsageOwner,
   type TranscriptOwner,
   type TranscriptPresence,
+  type TranscriptReply,
 } from "@otk/client";
 import {
   followViewport,
@@ -101,7 +103,10 @@ import TranscriptGap from "./TranscriptGap.tsx";
 import { activityRecord } from "./activity-record.ts";
 import FeedbackStatus from "./FeedbackStatus.tsx";
 import ActionButton from "./ActionButton.tsx";
+import { messagePartPresentation } from "./message-layout.ts";
+import { projectRenderableTranscriptRows } from "./transcript-rows.ts";
 import {
+  createTranscriptPaintReporter,
   observeTranscriptPaint,
   transcriptPaintFailed,
 } from "./transcript-paint.ts";
@@ -173,7 +178,7 @@ export default function SessionView(props: {
 }): Element {
   const writeDraft = props.onDraft;
   const sessionPorts = useSessionPorts();
-  const { composerDocks } = useUiRegistries();
+  const { composerDocks, parts } = useUiRegistries();
   const docks = createMemo(() =>
     props.dockHost ? composerDocks.available(sessionPorts.supports) : []
   );
@@ -218,7 +223,7 @@ export default function SessionView(props: {
   const hasRecord = (id: string) => messageIDs().has(id);
   const rollbackState = () => rollbackPresentation().recordState;
   const [paintAttempt, setPaintAttempt] = createSignal(0);
-  const [paintFailure, setPaintFailure] = createSignal<
+  const [paintWitness, setPaintFailure] = createSignal<
     TranscriptPaintWitness
   >();
   const [paintRevision, setPaintRevision] = createSignal(0);
@@ -231,26 +236,97 @@ export default function SessionView(props: {
   );
   const recordGroups = () => displayedRecords();
   const readMessage = (id: string) => projection().messagesByID[id];
-  const currentBoundary = createMemo(() => {
-    const { keys, boundaries } = recordGroups();
-    return currentCompaction(keys, boundaries, readMessage);
+  const liveState = () => props.transcript?.state;
+  const count = () => projection().messageIDs.length;
+  const revertKey = () => {
+    const boundary = revertFlowBoundary(rollbackState());
+    return boundary && revertRecordKey(boundary);
+  };
+  // One in-flow progress per active turn: an unfinished reply owns it;
+  // otherwise the turn's newest active native record does.
+  const progressRecord = createMemo(() => activeProgressRecord(projection()));
+  const recovery = (
+    reply: TranscriptReply,
+  ): "recovering" | "unavailable" | undefined => {
+    const state = liveState();
+    return state?.content.recovering?.find((item) =>
+      reply.messageIDs.includes(item.messageID)
+    )?.state ?? (state?.recovering.some((item) =>
+        reply.messageIDs.includes(item.messageID)
+      )
+      ? "recovering"
+      : undefined);
+  };
+  const gaps = createMemo(() =>
+    new Map(liveState()?.gaps.map((gap) => [gap.key, gap] as const))
+  );
+  const gapKeys = createMemo(() => new Set(gaps().keys()));
+  const [disclosureRevision, reviseDisclosures] = createSignal(0);
+  onCleanup(interaction.disclosures.subscribe(
+    () => reviseDisclosures((revision) => revision + 1),
+    "silent",
+  ));
+  const partPrefs = createMemo(() => JSON.stringify(props.prefs));
+  const presentPart = createMemo(() => {
+    partPrefs();
+    const values = new WeakMap<Part, PartPresentation>();
+    return (part: Part) => {
+      let value = values.get(part);
+      if (!value) {
+        value = parts.presentation(part, props.prefs);
+        values.set(part, value);
+      }
+      return value;
+    };
+  });
+  const renderableRows = createMemo((
+    previous: ReturnType<typeof projectRenderableTranscriptRows> | undefined,
+  ) => {
+    disclosureRevision();
+    const state = liveState();
+    const prefs = props.prefs;
+    const rows = projectRenderableTranscriptRows({
+      records: recordGroups(),
+      replies: projection().repliesByID,
+      read: readMessage,
+      interaction,
+      prefs,
+      present: (part, reply) =>
+        messagePartPresentation(
+          part,
+          presentPart()(part),
+          reply.runStatus,
+        ),
+      recovery,
+      confirmationID: props.rollback
+        ? rollbackPresentation().confirmationMessageID
+        : undefined,
+      progressID: progressRecord(),
+      revertKey: revertKey(),
+      gapKeys: gapKeys(),
+      olderBoundary: state?.olderCursor ?? state?.gaps[0]?.older ??
+        projection().messageIDs[0],
+      loading: props.loading,
+      paging: props.paging,
+      continuity: props.continuity,
+      exhausted: props.exhausted,
+    });
+    // Pager, disclosure and metadata updates need not reset a stable key list.
+    const keys = previous?.keys;
+    if (
+      keys && keys.length === rows.keys.length &&
+      keys.every((key, index) => key === rows.keys[index])
+    ) rows.keys = keys;
+    return rows;
+  });
+  const renderableRowCount = () => renderableRows().keys.length;
+  const paintFailure = () => renderableRowCount() ? paintWitness() : undefined;
+  createEffect(renderableRowCount, (count) => {
+    if (!count) setPaintFailure(undefined);
   });
   const boundaryControls = new Map<string, () => void>();
-  const footerCompletion = (key: string) => {
-    const group = recordGroups().groups[recordGroups().completions[key]];
-    return group?.silent ? group : undefined;
-  };
-  const transcriptKeys = createMemo(() =>
-    recordGroups().keys.filter((key) => {
-      const group = recordGroups().groups[key];
-      return !group?.completionOf ||
-        footerCompletion(group.completionOf)?.key !== key;
-    })
-  );
-  const isRevert = (key: string) => {
-    const boundary = revertFlowBoundary(rollbackState());
-    return boundary && key === revertRecordKey(boundary);
-  };
+  const footerCompletion = (key: string) =>
+    renderableRows().completions.get(key);
   const recordWindows = new Map<string, VirtualListControl>();
   const recordWindow = (key: string, control: VirtualListControl) => {
     recordWindows.set(key, control);
@@ -300,12 +376,11 @@ export default function SessionView(props: {
       body: () => renderRecords(() => footerCompletion(key)!, one),
     };
   };
-  const gapKey = (key: string) => key.startsWith("gap:");
-  const gaps = () => props.transcript?.state.gaps;
+  const gapKey = (key: string) => gaps().has(key);
   const renderGroup = (key: string, one: (key: string) => Element) =>
     gapKey(key)
       ? (
-        <Show when={gaps()?.find((gap) => gap.key === key)}>
+        <Show when={gaps().get(key)}>
           {(gap) => (
             <TranscriptGap
               gap={gap}
@@ -317,23 +392,21 @@ export default function SessionView(props: {
       : renderRecord(key, one);
   const renderRecord = (key: string, one: (key: string) => Element) => (
     <Show
-      when={isRevert(key)}
+      when={key === revertKey()}
       fallback={
         <Show
           when={recordGroups().groups[key]}
           fallback={
             <Show
-              when={recordGroups().boundaries[key]}
+              when={renderableRows().boundaries.get(key)}
               fallback={one(key)}
             >
-              {(members) => (
+              {(view) => (
                 <SessionBoundary
                   entry={key}
-                  fallback={() => one(key)}
-                  members={members()}
+                  view={view()}
+                  members={recordGroups().boundaries[key]}
                   read={readMessage}
-                  progress={progressRecord()}
-                  current={key === currentBoundary()}
                   prefs={props.prefs}
                   sidecarId={props.sidecarId}
                   sessionTitle={props.entry?.title ?? props.info?.title}
@@ -369,6 +442,7 @@ export default function SessionView(props: {
               }}
               render={(visible, meta) => (
                 <ActivityGroup
+                  admitted
                   group={group()}
                   onOpenChild={props.onOpenChild}
                   prefs={props.prefs}
@@ -425,16 +499,11 @@ export default function SessionView(props: {
       />
     </Show>
   );
-  const count = () => projection().messageIDs.length;
   // The transcript may have no rows before the owner can prove it is empty.
   const noRows = createMemo(() =>
-    !count() && !revertFlowBoundary(rollbackState()) &&
-    !sessionPorts?.delivery?.state.receipts.length
+    !renderableRowCount() && !sessionPorts?.delivery?.state.receipts.length
   );
   const destination = () => sessionPorts?.composerTarget?.();
-  // One in-flow progress per active turn: an unfinished reply owns it;
-  // otherwise the turn's newest active native record does.
-  const progressRecord = createMemo(() => activeProgressRecord(projection()));
   const transcriptBusy = () =>
     props.loading || props.paging ||
     props.continuity === "loading" || props.continuity === "missing";
@@ -699,7 +768,7 @@ export default function SessionView(props: {
     const paint = temperature === "screen" ? window?.paint?.() : undefined;
     if (
       !transcriptPaintFailed({
-        messageCount: count(),
+        renderableRowCount: renderableRowCount(),
         loading: props.loading,
         paging: props.paging,
         settled: true,
@@ -710,7 +779,7 @@ export default function SessionView(props: {
       sessionID,
       temperature,
       messageCount: count(),
-      groupedKeysCount: transcriptKeys().length,
+      groupedKeysCount: renderableRowCount(),
       virtualRange: paint?.virtualRange ?? null,
       ...metrics,
     };
@@ -728,23 +797,21 @@ export default function SessionView(props: {
     // diagnostics only exist while that viewport owns the transcript slot.
     createEffect(() => ({
       sessionID: props.info?.id,
-      messageCount: count(),
-      keys: transcriptKeys(),
+      keys: renderableRows().keys,
       revision: recordGroups().revision,
       paint: paintRevision(),
       geometry: geometry()?.revision,
       temperature: props.transcript?.state.temperature,
       ready: !props.loading && !props.paging,
       failed: !!paintFailure(),
-    }), ({ messageCount, ready, failed }) => {
-      if (!messageCount || !ready || failed) return;
+    }), ({ keys, ready, failed }) => {
+      if (!keys.length || !ready || failed) return;
       return observeTranscriptPaint(samplePaint, setPaintFailure);
     });
+    const reportPaint = createTranscriptPaintReporter();
     createEffect(
       () => ({ witness: paintFailure(), report: props.onPaintFailure }),
-      ({ witness, report }) => {
-        if (witness) report?.(witness);
-      },
+      ({ witness, report }) => reportPaint(witness, report),
     );
     onCleanup(() => {
       setPaintFailure(undefined);
@@ -753,7 +820,7 @@ export default function SessionView(props: {
     onSettled(() => {
       const anchor = props.transcript?.interaction.anchor();
       const retained = anchor && !gapKey(anchor.key) &&
-        transcriptKeys().includes(anchor.key) &&
+        renderableRows().keys.includes(anchor.key) &&
         (!anchor.messageID || hasRecord(anchor.messageID));
       following = followViewport(
         list,
@@ -911,15 +978,14 @@ export default function SessionView(props: {
                             <div
                               class="otk-message-flow"
                               data-message-count={count()}
+                              data-renderable-row-count={renderableRowCount()}
                               ref={(element) => {
                                 flow = element;
                               }}
                             >
                               <Show
-                                when={!paintFailure() && !props.exhausted &&
-                                  count() &&
-                                  !props.paging && !props.loading &&
-                                  props.continuity !== "missing"}
+                                when={!paintFailure() &&
+                                  renderableRows().showOlder}
                               >
                                 <button
                                   {...tooltip(
@@ -975,9 +1041,12 @@ export default function SessionView(props: {
                                 {(_screen) => {
                                   return (
                                     <VirtualList
-                                      keys={transcriptKeys()}
+                                      keys={renderableRows().keys}
                                       revision={recordGroups().revision}
                                       anchorable={(key) => !gapKey(key)}
+                                      openingReady={!props.loading &&
+                                        props.continuity !== "loading" &&
+                                        props.continuity !== "missing"}
                                       livePrompt={(key) => {
                                         const message = projection()
                                           .repliesByID[key]
@@ -1176,34 +1245,9 @@ export default function SessionView(props: {
                                                           key,
                                                           renderReply,
                                                         )}
-                                                        recovery={props
-                                                          .transcript
-                                                          ?.state
-                                                          .content
-                                                          .recovering
-                                                          ?.find((
-                                                            p,
-                                                          ) =>
-                                                            reply().messageIDs
-                                                              .includes(
-                                                                p.messageID,
-                                                              )
-                                                          )
-                                                          ?.state ??
-                                                          (props.transcript
-                                                              ?.state
-                                                              .recovering
-                                                              .some((
-                                                                p,
-                                                              ) =>
-                                                                reply()
-                                                                  .messageIDs
-                                                                  .includes(
-                                                                    p.messageID,
-                                                                  )
-                                                              )
-                                                            ? "recovering"
-                                                            : undefined)}
+                                                        recovery={recovery(
+                                                          reply(),
+                                                        )}
                                                         onRetryRecovery={() =>
                                                           void retry()}
                                                         usage={props.usageOwner

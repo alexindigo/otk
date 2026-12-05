@@ -5,6 +5,7 @@ import { isSessionID } from "./session-id.ts";
 export interface TranscriptPaintWitness {
   sessionID: string;
   temperature: "screen" | "warm" | "cold";
+  /** Acquired native messages, which may be absent for an actionable row. */
   messageCount: number;
   groupedKeysCount: number;
   virtualRange: { start: number; end: number; mounted: number } | null;
@@ -42,7 +43,8 @@ export function transcriptPaintWitness(
     !isSessionID(sessionID) ||
     temperature !== "screen" && temperature !== "warm" &&
       temperature !== "cold" ||
-    !count(messageCount) || !messageCount || !count(groupedKeysCount) ||
+    !count(messageCount) || !count(groupedKeysCount) ||
+    (!messageCount && !groupedKeysCount) ||
     typeof scrollTop !== "number" || !Number.isFinite(scrollTop) ||
     !count(scrollHeight) || !count(clientHeight) || !clientHeight
   ) return;
