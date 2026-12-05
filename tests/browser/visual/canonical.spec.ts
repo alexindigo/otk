@@ -121,10 +121,12 @@ async function captureCanonical(
     action: scene === "model-picker" ? "hold" : "release",
     target: "model-catalog",
   });
+  const worktreeSidebar = scene === "sidebar-worktrees";
   await state.product("layout.patch", {
-    leftCollapsed: width === 600 && scene !== "project-inactive-held",
+    leftCollapsed: width === 600 && scene !== "project-inactive-held" &&
+      !worktreeSidebar,
     rightCollapsed: true,
-    leftWidth: 248,
+    leftWidth: worktreeSidebar && width === 600 ? 200 : 248,
     rightWidth: 320,
     rightView: "sessions",
   });
@@ -388,6 +390,38 @@ async function captureCanonical(
         await page.evaluate(() =>
           (document.activeElement as HTMLElement)?.blur()
         );
+      });
+    case "sidebar-worktrees":
+      return await shot(["sidebar"], async () => {
+        const worktrees = await state.controller.call<string[]>("scenario", {
+          lease: state.lease.lease,
+          action: "seed-visual-worktrees",
+        });
+        await state.product("layout.project", {
+          sidecarId: "local",
+          directory: state.directory,
+          collapsed: true,
+        });
+        await open(parent);
+        const sidebar = regions.sidebar();
+        const disclosure = sidebar.getByRole("button", {
+          name: /^Worktrees in /,
+        });
+        await expect(disclosure).toHaveAttribute("aria-expanded", "false");
+        await disclosure.click();
+        await expect(disclosure).toHaveAttribute("aria-expanded", "true");
+        await disclosure.blur();
+        const rows = sidebar.locator(
+          `.otk-project-row[data-project-parent=${
+            JSON.stringify(state.directory)
+          }]`,
+        );
+        await expect(rows).toHaveCount(3);
+        for (const directory of worktrees) {
+          await expect(rows.and(page.locator(
+            `[data-project=${JSON.stringify(directory)}]`,
+          ))).toBeVisible();
+        }
       });
     case "settings-program-auto-held":
     case "settings-templates-held":

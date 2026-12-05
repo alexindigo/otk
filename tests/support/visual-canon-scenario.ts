@@ -36,6 +36,7 @@ import { VISUAL_DISCOVERED, VISUAL_REVIEW } from "./visual-canon-ids.ts";
 import { compactedMessages } from "./visual-compaction.ts";
 import { seedRecoveredRetry } from "./visual-recovered-retry.ts";
 import { failedRunMessages } from "./visual-run-failed.ts";
+import { sidebarWorktreeSeeds } from "./visual-worktrees.ts";
 import {
   visualCompletionCommands,
   visualCompletionFiles,
@@ -670,6 +671,28 @@ export async function visualCanonScenario(
               ...compactedMessages(VISUAL_CHILD),
             );
             return null;
+          }
+          if (action === "seed-visual-worktrees") {
+            const seeds = sidebarWorktreeSeeds(
+              entry.directory,
+              entry.projectID,
+            );
+            const worktrees = seeds.slice(1).map(({ directory }) => directory);
+            for (const directory of worktrees) await Deno.mkdir(directory);
+            f.app.index.projectSeeds(seeds);
+            f.app.index.projectAuthority("current");
+            for (const [i, directory] of worktrees.entries()) {
+              f.add({
+                ...entry,
+                id: `tstv1-visual-worktree-${i}`,
+                directory,
+                title: `Worktree ${i + 1}`,
+              });
+            }
+            for (const { directory } of seeds) {
+              await client.rpc("projects.visit", { directory, active: true });
+            }
+            return worktrees;
           }
           if (frame.params.sessionID === VISUAL_CHILD && action === "succeed") {
             await seedRecoveredRetry(
