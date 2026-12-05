@@ -1402,7 +1402,11 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
             )}
             header={() => (
               <SidebarRow
-                tooltip={hints.tooltip(open.commandId)}
+                tooltip={project().worktreeTitle
+                  ? `${project().worktreeTitle!.tooltip}\n${
+                    hints.tooltip(open.commandId)
+                  }`
+                  : hints.tooltip(open.commandId)}
                 editing={editing()}
                 mainRef={(element) => {
                   openButton = element;
@@ -1427,7 +1431,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
                   }
                   : undefined}
                 title={{
-                  text: name(),
+                  text: project().worktreeTitle?.text ?? name(),
                   pending: renaming()
                     ? props.projectRename!.state.pendingTitle
                     : undefined,

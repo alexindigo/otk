@@ -12,6 +12,28 @@ export function folderName(directory: string): string {
   return directory.split(/[\\/]/).filter(Boolean).at(-1) || directory;
 }
 
+/** Sidebar label only: checkout identity and full names remain unchanged. */
+export function worktreeLabel(
+  name: string,
+  mainName: string,
+  siblingNames: readonly string[],
+): string {
+  const separator = /[.\-_]/;
+  if (
+    mainName && name.startsWith(mainName) &&
+    separator.test(name.charAt(mainName.length))
+  ) {
+    return name.slice(mainName.length + 1) || name;
+  }
+  if (siblingNames.length < 2) return name;
+  let boundary = 0;
+  for (let index = 0; index < name.length; index++) {
+    if (!siblingNames.every((sibling) => sibling[index] === name[index])) break;
+    if (separator.test(name[index])) boundary = index + 1;
+  }
+  return name.slice(boundary) || name;
+}
+
 /** The canonical checkout shows the native project name; a worktree shows its folder. */
 export function checkoutLabel(directory: string, summary: Facts): string {
   const worktree = !!summary?.topology &&

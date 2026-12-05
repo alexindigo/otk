@@ -308,6 +308,29 @@ Deno.test("hierarchy artwork preserves unchanged owner row identity while topolo
   assertStrictEquals(changed[0], first[0]);
   assertEquals(changed[1].level, "project");
 });
+
+Deno.test("sidebar worktree titles follow the complete sibling set without renaming checkouts", () => {
+  const root = row("/repo");
+  const backup = row("/checkouts/infrastructure-release.backup-helpers");
+  const catalog = {
+    ...row("/checkouts/infrastructure-release.catalog-refresh"),
+    inactive: true,
+  };
+  const [project, worktree] = projectHierarchy([root, backup, catalog]);
+  assertEquals(project.displayName, "repo");
+  assertEquals(worktree.displayName, "infrastructure-release.backup-helpers");
+  assertEquals("worktreeTitle" in worktree && worktree.worktreeTitle, {
+    text: "backup-helpers",
+    tooltip:
+      "infrastructure-release.backup-helpers\n/checkouts/infrastructure-release.backup-helpers",
+  });
+  const [, alone] = projectHierarchy([root, backup]);
+  assertEquals("worktreeTitle" in alone && alone.worktreeTitle, {
+    text: worktree.displayName,
+    tooltip:
+      "infrastructure-release.backup-helpers\n/checkouts/infrastructure-release.backup-helpers",
+  });
+});
 Deno.test("branch collapse hides every child and archive regardless of status", () => {
   for (const count of [0, 1, 2, 200]) {
     const tree = projectTree([

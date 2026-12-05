@@ -1451,9 +1451,10 @@ checkout.
 and the sidebar. Server, repository and canonical-root identity prove each edge;
 missing or cyclic parents remain visible roots. Disclosure is independent of
 project status, which remains with the existing rollup owner. `projectHierarchy`
-also assigns row level and artwork before section filtering; worktrees keep
-their own checkout basename and never receive project avatars, including when
-their root is absent. Native repository names remain project-only.
+also assigns row level and artwork before section filtering. Worktrees never
+receive project avatars, including when their root is absent. Their sidebar
+title drops the main checkout prefix or the shared sibling prefix, while the
+tooltip retains the full basename and path. Native names remain project-only.
 `projectBranchPresentation` hides all descendants and the archive when
 collapsed, regardless of attention, from one topology/disclosure snapshot.
 `createTreeDisclosure` retains immediate local choices by kind, server and
