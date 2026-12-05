@@ -3,6 +3,7 @@ import { errorFeedback, type Feedback } from "@otk/client";
 import { createMemo, type Element, Show } from "solid-js";
 import { noticeDismiss } from "./ComposerNotice.tsx";
 import { NoticeRow } from "./NoticeFrame.tsx";
+import { renderNoticeRecord } from "./notice-record-layout.tsx";
 import { ActivityIcon } from "./ChromeIcons.tsx";
 import "./OperationFeedback.css" with { type: "text" };
 import { feedbackState } from "./feedback-state.ts";
@@ -32,6 +33,7 @@ export default function OperationFeedback(
         props.control?.(control);
       }}
       icon={content.icon}
+      recordLayout={renderNoticeRecord}
       {...feedbackState({
         feedback: feedback(),
         class: "otk-operation-feedback",

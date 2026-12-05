@@ -47,9 +47,6 @@
   column-gap: var(--space-1);
   min-inline-size: 0;
 }
-.otk-toast-line > :not(.otk-toast-title, .otk-toast-target) {
-  grid-column: 1 / -1;
-}
 .otk-toast-title {
   font-weight: 500;
 }
@@ -103,6 +100,9 @@
   color: inherit;
   /* The open control's focus paint stays inside its padded box. */
   min-block-size: var(--control-size);
+}
+.otk-toast-line .otk-toast-plain-target {
+  grid-column: 1 / -1;
 }
 .otk-toast-project {
   display: inline-flex;
@@ -202,4 +202,33 @@
 .is-transcript.is-paged .otk-toast-stack {
   /* The pager already reserves the outer gutter; leave just the row gap. */
   padding-block-start: var(--space-2);
+}
+.otk-toast-location.has-session-link {
+  inline-size: max-content;
+  max-inline-size: 100%;
+}
+.has-session-link .otk-toast-heading {
+  /* Give the destination its intrinsic width before filling with the heading. */
+  flex: 1 1 0;
+  max-inline-size: max-content;
+  min-inline-size: min(100%, 6ch);
+  min-inline-size: calc-size(max-content, min(size, 6ch));
+}
+.has-session-link .otk-toast-project-item,
+.has-session-link .otk-toast-task,
+.has-session-link .otk-toast-session {
+  min-inline-size: 0;
+}
+.has-session-link .otk-toast-task {
+  overflow: hidden;
+}
+.has-session-link .otk-toast-project {
+  max-inline-size: 100%;
+}
+.has-session-link .otk-toast-target {
+  display: block;
+  box-sizing: border-box;
+}
+.has-session-link a.otk-toast-target {
+  text-decoration: underline;
 }

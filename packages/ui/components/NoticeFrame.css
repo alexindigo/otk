@@ -30,3 +30,6 @@
 .otk-composer-notice-row.is-error .otk-composer-notice-icon {
   color: var(--danger);
 }
+.otk-notice-inline-content {
+  display: contents;
+}
