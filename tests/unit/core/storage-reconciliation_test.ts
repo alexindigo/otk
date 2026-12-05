@@ -129,3 +129,37 @@ Deno.test("missing input is recoverable only in the original live request window
     expected,
   );
 });
+
+Deno.test("an accepted tombstone is a deletion, not a missing owner, and stops before any native read", async () => {
+  const reads: string[] = [];
+  const probes: StorageProbe[] = [
+    { kind: "session", sessionID: "opcv2-deleted" },
+    {
+      kind: "outbox",
+      sessionID: "opcv2-deleted",
+      messageID: "msg_12345678901234567890",
+    },
+    { kind: "session", sessionID: "opcv2-gone" },
+  ];
+  assertEquals(
+    await reconcileStorageBatch(probes, {
+      receipt: () => undefined,
+      session: (id) =>
+        Promise.resolve(id === "opcv2-deleted" ? "deleted" : "orphan"),
+      outbox: () => {
+        reads.push("outbox");
+        return null;
+      },
+      prompt: () => {
+        reads.push("prompt");
+        return Promise.resolve({ state: "unavailable" });
+      },
+    }),
+    [
+      { state: "orphan", tombstone: true },
+      { state: "orphan", tombstone: true },
+      { state: "orphan" },
+    ],
+  );
+  assertEquals(reads, []);
+});
