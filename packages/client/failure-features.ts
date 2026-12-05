@@ -315,6 +315,29 @@ export function operationFailure(
   return { ...input, cause, kind: "failure" } as OperationReport;
 }
 
+/** Project a tracked failure without replaying a dismissed legacy send. */
+export function trackedOperationReport(
+  state: Readonly<OperationState>,
+  tracker: Pick<RequestTracker, "dismissFeedback">,
+  sidecarId: string,
+): OperationReport | undefined {
+  if (state.phase !== "failed" || !state.error || state.presentation) return;
+  const send = state.method === "session.prompt";
+  if (send && state.feedbackDismissed) return;
+  function dismissSend() {
+    tracker.dismissFeedback(state);
+  }
+  return operationFailure(new RequestFailure(state.error), {
+    facts: {
+      ...state.facts,
+      action: state.facts?.action ?? state.method,
+      target: { ...state.facts?.target, sidecarId },
+    },
+    group: state.method === "session.rename" ? true : undefined,
+    dismiss: send ? dismissSend : undefined,
+  });
+}
+
 export function operationFailureNote(
   report: OperationReport,
 ): Note | undefined {
