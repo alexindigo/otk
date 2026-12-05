@@ -159,7 +159,7 @@ export function intentWriteThrough<T>(options: {
   return { load, restore, save };
 }
 
-/** A missing receipt is not proof that an admitted effect never happened. */
+/** Bare absence is not enough to replay a choice with dispatch authority. */
 export function stageStoredIntent<T extends HeldIntent<unknown>>(
   check: Pick<RequestTracker, "stageStorage"> | undefined,
   identify:
@@ -186,8 +186,8 @@ export function stageStoredIntent<T extends HeldIntent<unknown>>(
     : undefined;
   if (
     !check.stageStorage(target ? [probe, target] : [probe], (lookup) => {
-      const state = lookup(probe).state;
-      if (state === "settled") {
+      const evidence = lookup(probe);
+      if (evidence.state === "settled") {
         if (!pair.queued || target && lookup(target).state === "orphan") {
           return ready(undefined, pair.queued ? true : undefined);
         }
@@ -197,7 +197,8 @@ export function stageStoredIntent<T extends HeldIntent<unknown>>(
         return ready(undefined, true);
       }
       if (
-        state === "current" || state === "absent" && !pair.flight.admission
+        evidence.state === "current" || evidence.state === "absent" &&
+          (!pair.flight.admission || evidence.inputRequired)
       ) {
         return ready(pair);
       }

@@ -30,10 +30,13 @@ test("attention.auto-choice-is-visible-before-wire-and-survives-reload", {
   tag: ["@attention", "@isolated"],
 }, async ({ isolatedState: state, page }) => {
   const root = await seed(state, "Reload with an unsaved approval choice");
-  const sent: Pick<
-    Extract<ClientFrame, { t: "request" }>["ref"],
-    "key" | "clientID" | "window"
-  >[] = [];
+  const sent: (
+    & Pick<
+      Extract<ClientFrame, { t: "request" }>["ref"],
+      "key" | "clientID" | "window"
+    >
+    & { params: unknown }
+  )[] = [];
   let forwarding = false;
   let forward: (() => void) | undefined;
   await page.routeWebSocket("**/api/ws", (socket) => {
@@ -42,7 +45,7 @@ test("attention.auto-choice-is-visible-before-wire-and-survives-reload", {
       const frame: ClientFrame = JSON.parse(message.toString());
       if (frame.t === "request" && frame.method === "permission.auto") {
         const { key, clientID, window } = frame.ref;
-        sent.push({ key, clientID, window });
+        sent.push({ key, clientID, window, params: frame.params });
         if (!forwarding) {
           forward = () => server.send(message);
           return;
@@ -61,6 +64,7 @@ test("attention.auto-choice-is-visible-before-wire-and-survives-reload", {
   await page.getByRole("menuitem", { name: "Auto-accept", exact: true })
     .click();
   await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0].params).toEqual({ sessionID: root.id, enabled: true });
   await expect(toggle).toHaveAttribute("aria-busy", "true");
   await expect(toggle).toHaveAttribute("aria-pressed", "false");
   forward = undefined;
