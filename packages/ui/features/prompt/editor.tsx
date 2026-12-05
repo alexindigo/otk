@@ -1,23 +1,33 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { commandHints } from "../../keyboard/context.tsx";
 import { tooltip } from "../../components/tooltip.ts";
-import { createEffect, onSettled } from "solid-js";
+import { createEffect, createMemo, onSettled } from "solid-js";
 import type { PromptRegistry } from "../../registries/prompt.ts";
 import { editorSave } from "../../components/prompt/model.ts";
 import Editor from "../../components/prompt/Editor.tsx";
 import { ownedCommand } from "../../keyboard/context.tsx";
 import type { DialogRegistry } from "../../registries/shell.ts";
 import { PencilIcon } from "../../components/ChromeIcons.tsx";
+import { draftEditorDirty } from "@otk/client";
+type EditorInput = Parameters<typeof Editor>[0] & { dirty: boolean };
 export function registerEditorDialog(dialogs: DialogRegistry): void {
-  dialogs.register<Parameters<typeof Editor>[0]>({
+  dialogs.register<EditorInput>({
     id: "editor",
     size: "editor",
     title: (input) => input.title,
     commandId: "editor",
+    dirty: (input) => input.dirty,
+    pending: (input) => !!input.readonly,
     dismiss: (input) => {
       if (!input.readonly) input.onCancel();
     },
-    component: (props) => <Editor {...props.input} />,
+    component: (props) => (
+      <Editor
+        {...props.input}
+        onCancel={props.requestDismiss}
+        initialFocus={props.initialFocus}
+      />
+    ),
   });
 }
 export function registerEditorPrompt(prompt: PromptRegistry): void {
@@ -88,9 +98,14 @@ export function registerEditorPrompt(prompt: PromptRegistry): void {
           25,
         ),
       );
+      // The buffer republishes on input and draft readback. Neither starts a
+      // new invocation while this editor remains presented.
+      const presented = createMemo(() =>
+        !ctx.collapsed() && !!ctx.props.value.editor
+      );
       onSettled(() => {
         createEffect(
-          () => !ctx.collapsed() && !!ctx.props.value.editor,
+          presented,
           (opened) => {
             if (opened) {
               void ctx.commands.run<{ close(): void }>("dialog.open", {
@@ -106,6 +121,9 @@ export function registerEditorPrompt(prompt: PromptRegistry): void {
                   },
                   get readonly() {
                     return ctx.props.suspended;
+                  },
+                  get dirty() {
+                    return draftEditorDirty(ctx.props.value);
                   },
                   onChange: (text: string) =>
                     ctx.change((current) =>

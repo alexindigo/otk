@@ -37,8 +37,27 @@ test(
     await expect(page.locator("dialog[open]")).toHaveCount(0);
     await expect(chips(page)).toContainText("Pasted 201 lines");
     await chips(page).locator("button").first().click();
+    const originalEditor = await editor.elementHandle();
     await editor.fill("cancel this");
     await page.keyboard.press("Escape");
+    const review = page.getByRole("group", {
+      name: "Discard changes?",
+      exact: true,
+    });
+    const keep = review.getByRole("button", {
+      name: "Keep editing",
+      exact: true,
+    });
+    await expect(keep).toBeFocused();
+    await keep.click();
+    await expect(editor).toHaveValue("cancel this");
+    await expect(editor).toBeFocused();
+    expect(await originalEditor.evaluate((node) => node.isConnected)).toBe(
+      true,
+    );
+    await page.keyboard.press("Escape");
+    await expect(keep).toBeFocused();
+    await review.getByRole("button", { name: "Discard", exact: true }).click();
     await expect(page.locator("dialog[open]")).toHaveCount(0);
     await state.queue(["Expanded paste received."]);
     await send(page).click();

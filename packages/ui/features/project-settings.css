@@ -28,11 +28,6 @@
 .otk-project-startup-hints p {
   margin: 0;
 }
-.otk-project-dismiss {
-  display: grid;
-  gap: var(--space-2);
-  margin-block-end: var(--space-5);
-}
 .otk-project-conflict {
   display: grid;
   gap: var(--space-2);
@@ -48,12 +43,8 @@
   block-size: calc(2 * var(--form-control-size));
   margin-block: 0 var(--space-3);
 }
-.otk-project-availability p,
-.otk-project-dismiss p {
+.otk-project-availability p {
   margin: 0;
-}
-.otk-project-dismiss:not(.is-confirming) {
-  visibility: hidden;
 }
 .otk-project-execution {
   display: grid;

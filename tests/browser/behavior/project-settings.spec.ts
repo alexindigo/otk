@@ -60,18 +60,29 @@ test("projects.discard-review-keeps-editor-geometry", {
     const close = dialog.getByRole("button", { name: /^Close / });
     const save = dialog.getByRole("button", { name: "Save changes" });
     await name.fill("Keep this name");
-    const neighbours = [name, close, save];
+    const neighbours = [
+      dialog.locator('input[name="projectName"]'),
+      close,
+      dialog.locator('form button[type="submit"]'),
+    ];
+    await expect(save).toBeEnabled();
     const before = await rects(...neighbours);
     await noticeCapture(page, `project-settings-editing-${label}`);
+    for (const via of ["outside", "escape", "close"]) {
+      if (via === "outside") await page.mouse.click(1, 1);
+      else if (via === "escape") await page.keyboard.press("Escape");
+      else await close.click();
+      const keep = dialog.getByRole("button", { name: "Keep editing" });
+      await expect(keep).toBeFocused();
+      if (via === "outside") {
+        await noticeCapture(page, `project-settings-discard-${label}`);
+      }
+      sameRects(before, await rects(...neighbours));
+      await keep.click();
+      await expect(name).toHaveValue("Keep this name");
+    }
     await close.click();
-    const keep = dialog.getByRole("button", { name: "Keep editing" });
-    await expect(keep).toBeVisible();
-    await noticeCapture(page, `project-settings-discard-${label}`);
-    sameRects(before, await rects(...neighbours));
-    await keep.click();
-    await expect(name).toHaveValue("Keep this name");
-    await close.click();
-    await dialog.getByRole("button", { name: "Discard changes" }).click();
+    await dialog.getByRole("button", { name: "Discard", exact: true }).click();
     await expect(dialog).toBeHidden();
   }
 });
@@ -100,9 +111,7 @@ test("projects.native-settings-update-chip-sidebar-and-menu-geometry", {
   await chip.click();
   await page.getByRole("menuitem", { name: "Edit project", exact: true })
     .click();
-  const settings = page.getByRole("dialog").filter({
-    has: page.getByRole("textbox", { name: "Project name", exact: true }),
-  });
+  const settings = page.getByRole("dialog", { name: /^Project settings:/ });
   await expect(settings).toBeVisible();
   await expect(settings.getByText("Auto-accept permissions", { exact: true }))
     .toBeVisible();
@@ -186,7 +195,7 @@ test("projects.native-settings-update-chip-sidebar-and-menu-geometry", {
     settings.getByRole("textbox", { name: "Project name", exact: true }),
   ).toHaveValue("Unsaved");
   await settings.getByRole("button", { name: /^Close / }).click();
-  await settings.getByRole("button", { name: "Discard changes", exact: true })
+  await settings.getByRole("button", { name: "Discard", exact: true })
     .click();
   await expect(settings).toBeHidden();
   for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {

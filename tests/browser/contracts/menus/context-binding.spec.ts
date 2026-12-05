@@ -179,7 +179,7 @@ test(
     await page.locator("#remove-modal").evaluate((el) =>
       (el as HTMLElement).click()
     );
-    await expect(page.locator("dialog")).toHaveCount(0);
+    await expect(page.locator("dialog[open]")).toHaveCount(0);
     await expect(
       page.locator(
         ".otk-context-menu [data-context-command],.otk-popover-anchor",

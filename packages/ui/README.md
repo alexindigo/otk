@@ -836,16 +836,18 @@ through the command hub. Every invocation owns its mounted content, input,
 dismissal and close callbacks, even when opening the same dialog ID again. It
 returns an identity-bound close handle, so a stale completion or feature
 teardown cannot close a replacement dialog. Command, keymap, theme, editor and
-add-project features own their registrations. `DialogHost` wraps every
-registration in the native `Dialog` owner; optional `commandId` preserves
-feature close IDs and `dismiss(input, close)` routes dismissal through feature
-state when needed; its close callback is bound to that invocation and remains
-safe after asynchronous confirmation or replacement. Palette likewise invokes
-its injected `onClose` after a successful action rather than requiring a
-host-generated command. Content never creates a second dialog, title or card.
-The internal `Surface` owns boundary, paint, padding and title/body/action flow;
-only `Dialog`, `Popover`, `Menu`, `Toast` and `Takeover` specialisations may
-consume it. `Popover` owns native top-layer anchoring and outside-click/Escape
+add-project features own their registrations. `DialogHost` mounts one native
+`Dialog` frame; only its registered content and actions change per invocation.
+X, Escape and the backdrop use the same dismissal request. The feature supplies
+dirty and pending callbacks; the frame presents discard review in place and
+rejects dismissal during a pending destructive action. Optional `commandId`
+preserves feature close IDs, and `dismiss(input, close)` runs after consent when
+the feature needs its own close semantics. Palette likewise invokes its injected
+`onClose` after a successful action rather than requiring a host-generated
+command. Content never creates a second dialog, title or card. The internal
+`Surface` owns boundary, paint, padding and title/body/action flow; only
+`Dialog`, `Popover`, `Menu`, `Toast` and `Takeover` specialisations may consume
+it. `Popover` owns native top-layer anchoring and outside-click/Escape
 dismissal, `Menu` supplies a normal-flow item column and `Toast` supplies the
 card in the fixed notification stack. Overlay tokens and the
 content/popover/dialog/toast layer scale live in `theme.css`. Fieldsets and

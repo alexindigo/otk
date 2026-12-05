@@ -8,7 +8,8 @@ import { DisplayPreferences } from "../components/DisplayMenu.tsx";
 import { useCommandPorts } from "../keyboard/context.tsx";
 import { useShellPorts } from "../shell/context.tsx";
 import type { DialogRegistry } from "../registries/shell.ts";
-import type { ActionControl, CommandHub } from "@otk/client";
+import type { CommandHub } from "@otk/client";
+import { dialogAction } from "../components/surface/dialog-action.ts";
 
 interface Confirmation {
   message: string;
@@ -16,17 +17,6 @@ interface Confirmation {
   action?: string;
   destructive?: boolean;
   resolve(accepted: boolean): void;
-}
-
-function dialogAction(run: () => void): ActionControl {
-  return {
-    availability: () => ({ available: true }),
-    subscribe: () => () => {},
-    run: () => {
-      run();
-      return Promise.resolve({ kind: "shown" });
-    },
-  };
 }
 
 export function confirmAction(
@@ -48,13 +38,14 @@ export function registerCommandDialogs(dialogs: DialogRegistry): void {
     title: (input) => input.title ?? "Confirm action",
     ended: (input) => input.resolve(false),
     component: ({ input }) => <p>{input.message}</p>,
-    actions: ({ input, close }) => (
+    actions: ({ input, close, initialFocus }) => (
       <>
         <ActionButton
           class="otk-pill"
           tooltip="Confirmation - close without taking the requested action."
           action={dialogAction(close)}
           autofocus={input.destructive}
+          ref={input.destructive ? initialFocus : undefined}
         >
           Cancel
         </ActionButton>
@@ -97,6 +88,7 @@ export function registerCommandDialogs(dialogs: DialogRegistry): void {
           catalog={shell.visibleCommands}
           report={shell.reportFailure}
           onClose={props.close}
+          initialFocus={props.initialFocus}
         />
       );
     },
@@ -112,7 +104,8 @@ export function registerCommandDialogs(dialogs: DialogRegistry): void {
           keymap={keyboard!.keymap}
           ready={shell.toggles.state.ready}
           onSave={(value) => shell.toggles.save("keymap", value)}
-          onClose={props.close}
+          onClose={props.requestDismiss}
+          guard={props.guard}
         />
       );
     },
@@ -132,6 +125,8 @@ export function registerCommandDialogs(dialogs: DialogRegistry): void {
             shell.toggles.save("systemLightTheme", value)}
           onSave={(value) => shell.toggles.save("theme", value)}
           onClose={props.close}
+          onDismiss={props.requestDismiss}
+          guard={props.guard}
         />
       );
     },
