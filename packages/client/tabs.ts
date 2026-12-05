@@ -59,6 +59,36 @@ export type InboxTab =
   );
 type TaskTab = Extract<InboxTab, { kind: "task" }>;
 type DiscoveredTab = Extract<InboxTab, { kind: "discovered" }>;
+type PendingTaskTab = TaskTab & { unsettled?: boolean; placeholder?: boolean };
+export type ProjectStripTab = PendingTaskTab | DiscoveredTab;
+
+/** Apply the existing task preview without letting it reorder Discovered. */
+export function projectTabStrip(
+  items: readonly InboxTab[],
+  preview?: (rows: readonly TaskTab[]) => readonly PendingTaskTab[],
+): { tasks: readonly PendingTaskTab[]; tabs: readonly ProjectStripTab[] } {
+  const rows = items.filter((item) => item.kind === "task");
+  const tasks: readonly PendingTaskTab[] = preview?.(rows) ?? rows;
+  const tabs: readonly ProjectStripTab[] = [
+    ...tasks,
+    ...items.filter((item) => item.kind === "discovered"),
+  ];
+  return { tasks, tabs };
+}
+
+export function tabFace(
+  item:
+    | Pick<TaskTab, "kind" | "title">
+    | Pick<DiscoveredTab, "kind" | "title" | "count">,
+): { title: string; count: number | undefined; label: string } {
+  const title = item.title || "Task";
+  const count = item.kind === "discovered" ? item.count : undefined;
+  return {
+    title,
+    count,
+    label: count === undefined ? item.title || "Session" : `${title} ${count}`,
+  };
+}
 const sameItems = <T>(a: readonly T[], b: readonly T[]) =>
   a === b || a.length === b.length && a.every((value, at) => value === b[at]);
 const sameTask = (a: TaskRecord, b: TaskRecord) =>
