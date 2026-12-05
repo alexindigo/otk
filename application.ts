@@ -25,7 +25,7 @@ import {
   projectsMigrations,
   ProjectTemplates,
   projectTemplatesMigrations,
-  promptOutboxMigrations,
+  promptLedgerMigrations,
   readRetiredPreference,
   Requests,
   requestsMigrations,
@@ -49,7 +49,7 @@ import {
   type InstanceRegistry,
   LocalFiles,
   prefsOptions,
-  PromptDeliveryOutbox,
+  PromptLedger,
   protectedConfigPaths,
   registerAgents,
   registerCommands,
@@ -171,7 +171,7 @@ export async function startApplication(
       sessionReferenceMigrations,
       sessionOwnersMigrations,
       requestsMigrations,
-      promptOutboxMigrations,
+      promptLedgerMigrations,
       pluginStorageMigrations,
       savedBranchesMigrations,
       catalogSnapshotsMigrations,
@@ -380,21 +380,21 @@ export async function startApplication(
       backend,
       new SavedBranches(store),
     );
-    const promptOutbox = new PromptDeliveryOutbox(
+    const promptLedger = new PromptLedger(
       rpc,
       index,
       (cause) =>
         operationDiagnostic(
           diagnostic,
-          "prompt.outbox",
+          "prompt.ledger",
           crypto.randomUUID(),
           cause,
         ),
       preservePromptBranch,
     );
-    registerPrompt(rpc, undefined, (id) => promptOutbox.stopPending(id));
-    registerStorageReconciliation(rpc, promptOutbox.storageEvidence);
-    sources.push(promptOutbox);
+    registerPrompt(rpc, undefined, (id) => promptLedger.stopPending(id));
+    registerStorageReconciliation(rpc, promptLedger.storageEvidence);
+    sources.push(promptLedger);
     registerProjectEdit(rpc, backend);
     registerProviders(rpc, backend);
     registerShell(rpc);
@@ -537,10 +537,10 @@ export async function startApplication(
       requestHandles,
       heldTranscripts,
       bindRequestEffects: (coordinator, principal) =>
-        promptOutbox.start(coordinator, principal),
+        promptLedger.start(coordinator, principal),
       wakeRequestEffects: (harnessID, generation) =>
-        promptOutbox.wake(harnessID, generation),
-      requestStorageRecovered: () => promptOutbox.storageRecovered(),
+        promptLedger.wake(harnessID, generation),
+      requestStorageRecovered: () => promptLedger.storageRecovered(),
       projectOrder: inbox.projectOrder,
       programs: inbox.programs,
       diagnostics: options.diagnostics,

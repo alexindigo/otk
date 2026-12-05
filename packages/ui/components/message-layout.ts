@@ -114,6 +114,38 @@ interface Descriptor {
 }
 /** Presentation indexes borrow source segments; ordinary replacements never
  * flatten a grouped reply or re-run historical feature presenters. */
+/** The same message whose parts were replaced wholesale (a pending prompt
+ * confirmed by native, whose parts carry native IDs) keeps each frame at its
+ * position and kind, so its DOM, focus and open menus survive. Otherwise a
+ * frame takes its first part's identity. */
+export function frameAtPosition(
+  previous: readonly { id: string; transcript: boolean }[],
+  position: number,
+  frame: Pick<PartFrame, "id" | "transcript">,
+  replaced: boolean,
+  used: ReadonlySet<string>,
+): string {
+  const at = previous[position];
+  return replaced && at && at.transcript === frame.transcript &&
+      !used.has(at.id)
+    ? at.id
+    : frame.id;
+}
+
+/** The group counterpart of frameAtPosition: in a wholesale replacement a
+ * group keeps the identity at its position, so its DOM (and anything anchored
+ * to it, such as an open context menu) survives. */
+export function groupAtPosition(
+  previous: readonly { id: string }[] | undefined,
+  position: number,
+  id: string,
+  replaced: boolean,
+  used: ReadonlySet<string>,
+): string {
+  const at = previous?.[position];
+  return replaced && at && !used.has(at.id) ? at.id : id;
+}
+
 export function createMessageLayout() {
   let state: MessageLayout = {
     frames: [],
@@ -148,6 +180,8 @@ export function createMessageLayout() {
       inlineWork = false,
     ): MessageLayout {
       const changedPreferences = preference !== version;
+      const sameMessages = order.length === input.length &&
+        input.every((segment, i) => segment.messageID === order[i]);
       let structural = role !== previousRole ||
         inlineWork !== previousInlineWork ||
         order.length !== input.length ||
@@ -212,13 +246,18 @@ export function createMessageLayout() {
           frames.push({ id, parts: [], transcript: false });
         }
         const usedGroups = new Set<string>(), usedFrames = new Set<string>();
-        const next = frames.map((frame) => {
+        // Wholesale replacement: no part of the new layout was known.
+        const replaced = sameMessages &&
+          !frames.some((frame) =>
+            frame.parts.some((part) => slots.has(part.id))
+          );
+        const next = frames.map((frame, f) => {
           const groups = frame.parts.map((part): PartGroup => ({
             id: part.id,
             parts: [part],
           }));
           // Prepending source keeps already-measured prose identities.
-          for (const group of groups) {
+          for (const [g, group] of groups.entries()) {
             const known = group.parts.map((part) => slots.get(part.id)).find((
               slot,
             ) =>
@@ -228,6 +267,14 @@ export function createMessageLayout() {
             if (known) {
               const previous = state.frames[known.frame].groups[known.group];
               group.id = previous.id;
+            } else {
+              group.id = groupAtPosition(
+                state.frames[f]?.groups,
+                g,
+                group.id,
+                replaced,
+                usedGroups,
+              );
             }
             if (usedGroups.has(group.id)) group.id = `group:${group.id}`;
             usedGroups.add(group.id);
@@ -237,7 +284,9 @@ export function createMessageLayout() {
           ).find((slot) =>
             slot && !usedFrames.has(state.frames[slot.frame].id)
           );
-          let key = known ? state.frames[known.frame].id : frame.id;
+          let key = known
+            ? state.frames[known.frame].id
+            : frameAtPosition(state.frames, f, frame, replaced, usedFrames);
           if (usedFrames.has(key)) key = `frame:${key}`;
           usedFrames.add(key);
           return { id: key, transcript: frame.transcript, groups };

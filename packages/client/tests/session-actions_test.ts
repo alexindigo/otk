@@ -74,21 +74,26 @@ Deno.test("D117: Send again follows exact absent status and preserves the origin
   f.reply((_server, method, params) => {
     if (method === "session.outbox.enqueue") {
       assertEquals((params as { messageID: string }).messageID, messageID);
-      return Promise.resolve({ messageID, state: "queued" });
+      return Promise.resolve({ messageID, state: { phase: "admitted" } });
     }
     return Promise.resolve(null);
   });
   try {
-    const bubble = actions.delivery(target);
-    assertEquals(bubble.presentation(messageID)?.consent, undefined);
+    const bubble = actions.ledger(target);
+    assertEquals(
+      bubble.view(messageID, "Keep this exact prompt")?.actions.sendAgain
+        .enabled,
+      false,
+    );
     await actions.restorePrompt(target, original);
-    const again = bubble.presentation(messageID)?.consent?.actions[0];
-    assertEquals(again?.label, "Send again");
+    const again = bubble.view(messageID, "Keep this exact prompt")?.actions
+      .sendAgain;
+    assertEquals([again?.label, again?.enabled], ["Send again", true]);
     assertEquals(
       f.calls.filter((call) => call[1] === "session.outbox.enqueue").length,
       0,
     );
-    again?.run();
+    bubble.run(messageID, "sendAgain");
     await new Promise((resolve) => setTimeout(resolve, 0));
     assertEquals(
       f.calls.filter((call) => call[1] === "session.outbox.enqueue").length,
@@ -132,7 +137,9 @@ Deno.test("D117: a forwarded status drops browser custody, not the restored proj
   f.reply((_server, method, params) => {
     assertEquals(method, "session.outbox.status");
     assertEquals(params, { sessionID: target.sessionID, messageID });
-    return Promise.resolve({ state: "forwarded" });
+    return Promise.resolve({
+      state: { phase: "started", evidence: "native-promotion" },
+    });
   });
   try {
     await actions.restorePrompt(target, original);
@@ -140,7 +147,10 @@ Deno.test("D117: a forwarded status drops browser custody, not the restored proj
     const entry = projection.entry(messageID)?.send;
     assertEquals(entry?.message.id, messageID);
     assertEquals(entry?.phase, "pending");
-    assertEquals(actions.delivery(target).presentation(messageID), undefined);
+    assertEquals(
+      actions.ledger(target).view(messageID, "Already delivered"),
+      undefined,
+    );
     assertEquals(saved, []);
     assertEquals(prompts.get(messageID), undefined);
     assertEquals(
@@ -356,7 +366,10 @@ Deno.test("addendum 7: a parked branch read does not gate ordinary Send or repla
         boundaryID: "staged",
       });
       decision.resolve(method);
-      return Promise.resolve({ messageID: input.messageID, state: "queued" });
+      return Promise.resolve({
+        messageID: input.messageID,
+        state: { phase: "admitted" },
+      });
     }
     return Promise.resolve(null);
   });
@@ -857,7 +870,7 @@ Deno.test("session actions prompt captures invocation target and enters submissi
     if (method === "session.outbox.enqueue") {
       return Promise.resolve({
         messageID: (params as { messageID: string }).messageID,
-        state: "queued",
+        state: { phase: "admitted" },
       });
     }
     if (method === "history.attachments") {

@@ -108,7 +108,11 @@ export const legacyCapabilities: readonly CapabilityName[] = Object.freeze([
   ...legacyRevertCapabilities,
 ]);
 
-export type { PromptCapability } from "./capabilities/prompt.ts";
+export type {
+  PromptCapability,
+  PromptDeliveryCapability,
+} from "./capabilities/prompt.ts";
+export { localPromptDelivery } from "./capabilities/prompt.ts";
 export type { ShellCapability } from "./capabilities/shell.ts";
 export type { CommandsCapability } from "./capabilities/commands.ts";
 export type {

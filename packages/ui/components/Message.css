@@ -43,8 +43,11 @@
   gap: var(--space-1);
 }
 .otk-send-meta {
-  flex: none;
-  white-space: nowrap;
+  min-inline-size: 0;
+  white-space: normal;
+}
+.otk-user-meta .otk-message-details > .otk-send-meta {
+  flex: 0 1 auto;
 }
 
 .otk-reply-end {

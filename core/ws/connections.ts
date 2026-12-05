@@ -62,6 +62,8 @@ export interface FrameSource {
   /** Native lifecycle of one instance, for owner-scoped source leases. */
   instanceConnection?(instance: string, state: HarnessState): void;
   retained?(): readonly string[];
+  /** Native content of a session this instance streams, as facts. */
+  content?(sessionID: string, event: ContentOp): void;
   retainedTerminals?(): readonly string[];
   /** Refresh connection-owned demand before admitting work for a changed view. */
   viewChanged?(): void;

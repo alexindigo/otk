@@ -2,6 +2,38 @@
 import { assertEquals } from "@std/assert";
 import { HeldTranscripts, heldTranscriptsMigrations, OtkDb } from "../mod.ts";
 
+Deno.test("directory rejects pre-delete generations after authoritative resurrection", () => {
+  const path = Deno.makeTempDirSync();
+  const db = new OtkDb(path, [heldTranscriptsMigrations], { busyms: 1000 });
+  try {
+    const held = new HeldTranscripts(db);
+    const key = { instanceID: "native", sessionID: "restored" };
+    const original = held.directory.generation(key)!;
+    held.purge(key);
+    assertEquals(held.directory.generation(key), undefined);
+    held.directory.accept(key, false);
+    const revived = held.directory.generation(key)!;
+    assertEquals(held.directory.current(key, original), false);
+    held.replace(
+      key,
+      [{ id: "old", body: "{}", inProgress: false }],
+      1,
+      original,
+    );
+    assertEquals(held.read(key), []);
+    held.replace(
+      key,
+      [{ id: "new", body: "{}", inProgress: false }],
+      1,
+      revived,
+    );
+    assertEquals(held.read(key), [{ id: "new", body: "{}" }]);
+  } finally {
+    db.close();
+    Deno.removeSync(path, { recursive: true });
+  }
+});
+
 Deno.test("the durable window keeps the newest records and older active rows in source order", () => {
   const path = Deno.makeTempDirSync();
   const options = { busyms: 1000 };

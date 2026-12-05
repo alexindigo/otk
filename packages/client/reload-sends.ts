@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  isSessionID,
-  type OutboxStatus,
-  type PromptPart,
-  type StorageProbe,
-} from "@otk/protocol";
+import { isSessionID, type PromptPart, type StorageProbe } from "@otk/protocol";
 import { type Drafts, recalledPromptDraft } from "./drafts.ts";
 import { sessionKey } from "./index.ts";
 import type { Selection } from "./session.ts";
 import type { ReloadOwner } from "./reload.ts";
-import type { LocalPromptRecord, PromptRecord } from "./prompt-record.ts";
+import {
+  promptProbe,
+  promptTargetFromKey as targetFromKey,
+} from "./prompt-record.ts";
+export { createPromptReloadReconciliation } from "./prompt-record.ts";
 import type { ClientIntent } from "./requests.ts";
 import type { SessionActions } from "./session-actions.ts";
 import type { SavedSend } from "./session-delivery.ts";
@@ -23,97 +22,6 @@ import {
 type Lifecycle = ReturnType<SessionActions["snapshotSends"]>;
 type DraftRecoveryPort = Pick<Drafts, "pendingSends" | "reconcileSend">;
 type LegacyTranscript = { target: Selection; sends: PendingSend[] };
-
-function targetFromKey(key: string): Selection | undefined {
-  const separator = key.indexOf("/");
-  if (separator < 0) return;
-  return {
-    sidecarId: key.slice(0, separator),
-    sessionID: key.slice(separator + 1),
-  };
-}
-
-export function createPromptReloadReconciliation(input: {
-  snapshot(): readonly PromptRecord[];
-  current(id: string): PromptRecord | undefined;
-  project(target: Selection, record: LocalPromptRecord): void;
-  orphan(target: Selection, record: LocalPromptRecord): void;
-  restore(
-    target: Selection,
-    record: LocalPromptRecord,
-    evidence: OutboxStatus | null,
-  ): void;
-}): PersistedOwner & { read(): void } {
-  const staged = new Map<
-    string,
-    { target: Selection; record: LocalPromptRecord; probe: StorageProbe }
-  >();
-
-  function read() {
-    for (const record of input.snapshot()) {
-      if (record.phase === "merged" || record.orphanSource) continue;
-      const target = targetFromKey(record.session);
-      const probe = target && promptProbe(target, record.messageID);
-      if (!target || !probe || probe.kind !== "prompt") continue;
-      staged.set(record.messageID, {
-        target,
-        record,
-        probe: record.phase === "draft"
-          ? { kind: "session", sessionID: target.sessionID }
-          : { ...probe, kind: "outbox" },
-      });
-      if (record.phase !== "draft") input.project(target, record);
-    }
-  }
-
-  function* records() {
-    for (const { target, probe } of staged.values()) {
-      yield { sidecar: target.sidecarId, probe };
-    }
-  }
-
-  function reconcile(lookup: StorageLookup, sidecar: string) {
-    for (const [id, { target, record, probe }] of staged) {
-      if (target.sidecarId !== sidecar) continue;
-      if (input.current(id) !== record) {
-        staged.delete(id);
-        continue;
-      }
-      const evidence = lookup(probe);
-      if (evidence.state === "unavailable") continue;
-      if (evidence.state === "orphan") {
-        input.orphan(target, record);
-        staged.delete(id);
-        continue;
-      }
-      if (record.phase === "draft") {
-        staged.delete(id);
-        continue;
-      }
-      const outbox = evidence.state === "current"
-        ? evidence.outbox ?? null
-        : evidence.state === "settled"
-        ? { state: "forwarded" as const }
-        : null;
-      input.restore(target, record, outbox);
-      staged.delete(id);
-    }
-  }
-
-  return { read, records, reconcile };
-}
-
-function promptProbe(
-  target: Selection,
-  messageID?: string,
-): StorageProbe | undefined {
-  if (
-    isSessionID(target.sessionID) && messageID &&
-    /^msg_[a-zA-Z0-9]{20,40}$/.test(messageID)
-  ) {
-    return { kind: "prompt", sessionID: target.sessionID, messageID };
-  }
-}
 
 function intentProbe(intent?: ClientIntent): StorageProbe | undefined {
   if (intent) {
@@ -144,7 +52,9 @@ function sendDisposition(
   const native = lookup(probe);
   const intent = intentProbe(send.intent);
   const receipt = intent && lookup(intent);
-  if (native.state === "current" && native.outbox?.state === "recalled") {
+  if (
+    native.state === "current" && native.outbox?.state.phase === "withdrawn"
+  ) {
     return "recover";
   }
   if (native.state === "settled" || native.state === "current") {

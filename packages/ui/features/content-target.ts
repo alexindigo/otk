@@ -28,6 +28,8 @@ export interface ContentTarget extends ContentIdentity {
   completed?: boolean;
   queued?: boolean;
   recall?(): void;
+  /** A prompt bubble's one action set (Copy, Recall, Revert, ...). */
+  prompt?: import("@otk/client").PromptActions;
   text?: string;
   source?(): string | undefined;
   sourceUnavailable?(): string;

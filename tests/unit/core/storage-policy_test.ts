@@ -53,7 +53,9 @@ test("startup upgrades the existing sidecar with empty held transcript tables", 
               [],
             );
             assertEquals(
-              db.connection.prepare("SELECT * FROM held_transcript_tombstones")
+              db.connection.prepare(
+                "SELECT * FROM session_directory_generations",
+              )
                 .all(),
               [],
             );

@@ -574,6 +574,76 @@ Deno.test({
       }
     }),
 });
+// Documented upstream limitation, not an OTK delivery acceptance condition.
+// ~/Documents/otk/notes/2026-12-04-opencode-human-first-issue.md
+Deno.test({
+  name:
+    "OpenCode 2.2.6 upstream limitation: synthetic turns can overtake admitted human Queue",
+  ignore: nativeKind !== "opencode-v2-server",
+  fn: () =>
+    withResources("V2 native queue starvation witness", async () => {
+      const fake = new FakeLlm();
+      const initial = "Initial reply for the upstream arbitration witness";
+      const A = "Queued human alpha from the upstream arbitration witness";
+      const B = "Queued human beta from the upstream arbitration witness";
+      const syntheticA = "Synthetic first at the native boundary";
+      const syntheticB = "Synthetic next at the native boundary";
+      const first = fake.queueHeld({
+        forPrompt: initial,
+        chunks: ["Initial reply"],
+      });
+      const second = fake.queueHeld({ chunks: ["First notification reply"] });
+      const third = fake.queueHeld({ chunks: ["Next notification reply"] });
+      const native = await OpencodeV2Test.start(fake);
+      const { id, nativeID: sessionID } = await native.createSession();
+      const api = native.api.session;
+      const markers = [initial, syntheticA, A, B, syntheticB];
+      function introductions() {
+        const seen = new Set<string>();
+        return fake.requests.filter((request) => request.stream === true)
+          .map((request) => {
+            const text = JSON.stringify(request.messages);
+            const added = markers.filter((marker) =>
+              !seen.has(marker) && text.includes(marker)
+            );
+            for (const marker of added) seen.add(marker);
+            return added;
+          }).filter((added) => added.length);
+      }
+      try {
+        await native.prompt(id, initial);
+        await waitFor(introductions, (rows) => rows.length === 1);
+        await api.synthetic({ sessionID, text: syntheticA });
+        const a = await api.prompt({ sessionID, text: A, delivery: "queue" });
+        const b = await api.prompt({ sessionID, text: B, delivery: "queue" });
+        assertEquals(
+          (await api.inbox.list({ sessionID })).filter((row) =>
+            row.type === "user"
+          ).map((row) => row.id),
+          [a.id, b.id],
+        );
+        first.release();
+        assertEquals(
+          await waitFor(introductions, (rows) => rows.length === 2),
+          [[initial], [syntheticA]],
+        );
+        await api.synthetic({ sessionID, text: syntheticB });
+        second.release();
+        assertEquals(
+          await waitFor(introductions, (rows) => rows.length === 3),
+          [[initial], [syntheticA], [syntheticB]],
+        );
+        third.release();
+        assertEquals(
+          await waitFor(introductions, (rows) => rows.length === 5),
+          [[initial], [syntheticA], [syntheticB], [A], [B]],
+        );
+      } finally {
+        fake.releaseAll();
+      }
+    }),
+});
+
 async function nativeRows(
   native: OpencodeV2Test,
   sessionID: string,

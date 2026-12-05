@@ -840,14 +840,25 @@ export default function SessionView(props: {
           }
           : undefined,
       );
-      let sendRevision = sessionPorts?.delivery?.state.follow;
-      const releaseSends = sessionPorts?.delivery?.subscribe(() => {
-        const next = sessionPorts.delivery?.state.follow;
+      // The user's own Send follows the conversation: a normal prompt from
+      // the ledger view, a command or shell from its delivery owner.
+      const sends = () =>
+        (sessionPorts?.delivery?.state.follow ?? 0) +
+        (sessionPorts?.ledger?.follow ?? 0);
+      let sendRevision = sends();
+      const onSend = () => {
+        const next = sends();
         if (next === sendRevision) return;
         sendRevision = next;
         props.transcript?.interaction.anchor(null);
         following?.acceptedSend();
-      });
+      };
+      const releaseDelivery = sessionPorts?.delivery?.subscribe(onSend);
+      const releaseLedger = sessionPorts?.ledger?.subscribe(onSend);
+      const releaseSends = () => {
+        releaseDelivery?.();
+        releaseLedger?.();
+      };
       publishHistory();
       setGeometry(following.snapshot());
       const releaseGeometry = following.subscribeSnapshot(setGeometry);
@@ -1221,6 +1232,8 @@ export default function SessionView(props: {
                                                           ?.presentation(
                                                             message().id,
                                                           )}
+                                                        prompt={sessionPorts
+                                                          ?.ledger}
                                                         sourceTime={(id) =>
                                                           projection()
                                                             .messagesByID[id]

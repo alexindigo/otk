@@ -1,0 +1,396 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { assert, assertEquals } from "@std/assert";
+import type { LedgerState, OutboxItem } from "@otk/protocol";
+import { createPromptLedgerView } from "../prompt-ledger-view.ts";
+import { promptView, recallLimit } from "../prompt-view.ts";
+import { createTranscriptProjection } from "../transcript-projection.ts";
+import type { TranscriptOwner } from "../transcript.ts";
+import { emptyDraft } from "../drafts.ts";
+import {
+  createPromptRecords,
+  type LocalPromptRecord,
+} from "../prompt-record.ts";
+
+function item(
+  messageID: string,
+  state: LedgerState,
+  extra: Partial<OutboxItem> = {},
+): OutboxItem {
+  return {
+    messageID,
+    state,
+    createdAt: 1,
+    intent: "queue",
+    parts: [{ kind: "text", text: messageID }],
+    ...extra,
+  };
+}
+
+function fixture(
+  localRecord: (id: string) => LocalPromptRecord | undefined = () => undefined,
+) {
+  const projection = createTranscriptProjection();
+  const listeners = new Set<() => void>();
+  const transcript = {
+    projection,
+    send(value: import("../pending-send.ts").PendingSend) {
+      projection.send(value);
+      for (const listener of listeners) listener();
+    },
+    cancelSend(messageID: string) {
+      projection.cancelSend(messageID);
+      for (const listener of listeners) listener();
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  } as unknown as TranscriptOwner;
+  const calls: string[][] = [];
+  const done = () => Promise.resolve(true);
+  const view = createPromptLedgerView({
+    target: { sidecarId: "server", sessionID: "opcv2-root" },
+    transcript: () => transcript,
+    localRecord,
+    nativeRecall: () => true,
+    ports: {
+      recall: (id) => (calls.push(["recall", id]), done()),
+      check: (id) => (calls.push(["check", id]), done()),
+      consent: (
+        id,
+        boundary,
+      ) => (calls.push(["consent", id, boundary]), done()),
+      resend: (id) => (calls.push(["resend", id]), done()),
+      edit: (id) => calls.push(["edit", id]),
+      sendLocalAgain: (id) => (calls.push(["again", id]), done()),
+    },
+  });
+  return { view, projection, calls };
+}
+
+Deno.test("Stop takes back only prompts that have not reached native", () => {
+  const { view } = fixture();
+  view.frame([
+    item("admitted", { phase: "admitted" }),
+    item("held", { phase: "waiting", reason: "current-reply" }),
+    item("consent", { phase: "waiting", reason: "consent" }),
+    item("handing", { phase: "handed", evidence: "in-flight" }),
+    item("queued", { phase: "accepted", evidence: "native-inbox" }),
+    item("unknown", { phase: "unknown", evidence: "no-receipt" }),
+    item("failed", { phase: "settled", result: "failed", reason: "No" }),
+  ]);
+  assertEquals(view.unstarted(), ["admitted", "held", "consent"]);
+  view.frame([]);
+  assertEquals(view.unstarted(), []);
+  view.stop();
+});
+
+Deno.test("a durable branch hold offers Send anyway bound to this ID and boundary, and Edit recalls it", async () => {
+  const { view, calls } = fixture();
+  view.frame([
+    item("prompt", { phase: "waiting", reason: "consent" }, {
+      consentBoundary: "exact",
+      recallable: true,
+    }),
+  ]);
+  const shown = view.view("prompt", "prompt")!;
+  assertEquals(
+    shown.notice,
+    "Earlier conversation not saved. Send anyway or Edit.",
+  );
+  assertEquals(shown.actions.sendAnyway.enabled, true);
+  assertEquals(shown.actions.recall.label, "Edit");
+  view.run("prompt", "sendAnyway");
+  // One action at a time per prompt: the next waits for the first to settle.
+  assertEquals(
+    view.view("prompt", "prompt")!.actions.sendAnyway.enabled,
+    false,
+  );
+  view.run("prompt", "recall");
+  await Promise.resolve();
+  await Promise.resolve();
+  view.run("prompt", "recall");
+  assertEquals(calls, [["consent", "prompt", "exact"], ["recall", "prompt"]]);
+  view.stop();
+});
+
+Deno.test("D87: only the tab that sent a prompt reports its rejection", () => {
+  const { view } = fixture((id) =>
+    id === "mine"
+      ? {
+        session: "server/opcv2-root",
+        messageID: "mine",
+        phase: "sending",
+        content: { ...emptyDraft(), input: "mine" },
+      }
+      : undefined
+  );
+  view.frame([
+    item("another-tab", {
+      phase: "settled",
+      result: "failed",
+      reason: "Invalid selection",
+    }),
+  ]);
+  assertEquals(view.submitted("another-tab"), false);
+  assertEquals(
+    view.view("another-tab", "x")?.notice,
+    "Not sent: Invalid selection",
+  );
+  view.local({
+    session: "server/opcv2-root",
+    messageID: "mine",
+    phase: "sending",
+    content: { ...emptyDraft(), input: "mine" },
+  });
+  assertEquals(view.submitted("mine"), true);
+  view.stop();
+});
+
+Deno.test("D117 moves the restored Sending bubble to the ledger record without a gap or browser mirror", async () => {
+  const local: LocalPromptRecord = {
+    session: "server/opcv2-root",
+    messageID: "restored",
+    phase: "sending",
+    content: { ...emptyDraft(), input: "Kept input" },
+  };
+  let durable = [local.messageID];
+  const published: Array<[boolean, string | undefined, string[]]> = [];
+  const prompts = createPromptRecords({
+    save(rows) {
+      durable = rows.map((row) => row.messageID);
+    },
+    publish() {
+      observe();
+    },
+  });
+  const { view, projection } = fixture((id) => {
+    const row = prompts.get(id);
+    return row?.phase === "merged" ? undefined : row;
+  });
+  function observe() {
+    published.push([
+      !!projection.entry(local.messageID)?.send,
+      view.view(local.messageID, "Kept input")?.label,
+      durable,
+    ]);
+  }
+  prompts.restore([local]);
+  view.local(local);
+  assertEquals(
+    view.view(local.messageID, "Kept input")?.label,
+    "Sending to OTK",
+  );
+  assertEquals(
+    projection.entry(local.messageID)?.send?.message.id,
+    local.messageID,
+  );
+  published.length = 0;
+  const stop = view.subscribe(observe);
+  try {
+    await prompts.reconcile(local.messageID, () =>
+      Promise.resolve({
+        handoff() {
+          view.adopt(item(local.messageID, { phase: "admitted" }));
+        },
+      }));
+    assertEquals(prompts.get(local.messageID), undefined);
+    assert(published.length > 0);
+    for (const snapshot of published) {
+      assertEquals(snapshot, [true, "Received by OTK", []]);
+    }
+    view.frame([], [{
+      messageID: local.messageID,
+      state: { phase: "started", evidence: "native-promotion" },
+    }]);
+    assertEquals(
+      projection.entry(local.messageID)?.send?.message.id,
+      local.messageID,
+    );
+  } finally {
+    stop();
+    view.stop();
+  }
+});
+
+Deno.test("2.254: Copy uses the prompt's own text in every state, including Sending", () => {
+  const states: LedgerState[] = [
+    { phase: "admitted" },
+    { phase: "waiting", reason: "current-reply" },
+    { phase: "handed", evidence: "in-flight" },
+    { phase: "accepted", evidence: "native-inbox", ahead: ["notification"] },
+    { phase: "unknown", evidence: "no-receipt" },
+    { phase: "settled", result: "failed", reason: "No" },
+    { phase: "started", evidence: "native-promotion" },
+  ];
+  for (const state of states) {
+    const shown = promptView({ ledger: item("a", state), text: "the text" });
+    assertEquals(shown.actions.copy.enabled, true, state.phase);
+  }
+  for (const phase of ["sending", "not-sent", "recalling"] as const) {
+    assertEquals(
+      promptView({ local: { phase }, text: "the text" }).actions.copy.enabled,
+      true,
+      phase,
+    );
+  }
+  assertEquals(promptView({ text: "the text" }).actions.copy.enabled, true);
+  assertEquals(promptView({ text: "" }).actions.copy, {
+    enabled: false,
+    label: "Copy prompt",
+    reason: "Nothing to copy",
+  });
+});
+
+Deno.test("no bare Queued: every pending bubble names its reason or evidence", () => {
+  const labels = [
+    promptView({ local: { phase: "sending" }, text: "t" }).label,
+    promptView({ ledger: item("a", { phase: "admitted" }), text: "t" }).label,
+    promptView({
+      ledger: item("a", { phase: "waiting", reason: "current-reply" }),
+      text: "t",
+    }).label,
+    promptView({
+      ledger: item("a", {
+        phase: "accepted",
+        evidence: "native-inbox",
+        ahead: ["notification"],
+      }),
+      text: "t",
+    }).label,
+    promptView({ text: "t", nativePending: true }).label,
+  ];
+  assertEquals(labels, [
+    "Sending to OTK",
+    "Received by OTK",
+    "Sends when the current reply finishes (opencode 1.x can't queue). Recall works until then.",
+    "Waiting in opencode's queue behind notifications",
+    "Waiting in opencode's queue",
+  ]);
+});
+
+Deno.test("every action is present in every state; only enablement and its reason differ", () => {
+  const views = [
+    promptView({ text: "t" }),
+    promptView({ local: { phase: "sending" }, text: "t" }),
+    promptView({
+      ledger: item("a", { phase: "accepted", evidence: "native-inbox" }, {
+        recallable: true,
+      }),
+      text: "t",
+      nativeRecall: true,
+    }),
+    promptView({
+      ledger: item("a", { phase: "unknown", evidence: "not-in-history" }, {
+        resendable: true,
+      }),
+      text: "t",
+    }),
+  ];
+  for (const view of views) {
+    assertEquals(Object.keys(view.actions).sort(), [
+      "checkSend",
+      "copy",
+      "recall",
+      "recoverDraft",
+      "revert",
+      "sendAgain",
+      "sendAnyway",
+    ]);
+    for (const action of Object.values(view.actions)) {
+      assertEquals(!action.enabled, !!action.reason);
+    }
+  }
+  assertEquals(views[2].actions.recall.enabled, true);
+  assertEquals(views[3].actions.sendAgain.enabled, true);
+  assert(views[3].notice?.includes("may create a duplicate"));
+  assertEquals(views[3].actions.recoverDraft.enabled, true);
+});
+
+Deno.test("Recall names the adapter's limit when it cannot take a prompt back", () => {
+  assertEquals(
+    recallLimit({ phase: "accepted", evidence: "native-history" }),
+    "opencode 1.x can't take back a prompt once it is handed over",
+  );
+  assertEquals(
+    recallLimit({ phase: "accepted", evidence: "native-inbox" }, true),
+    undefined,
+  );
+  assertEquals(
+    recallLimit({ phase: "started", evidence: "native-promotion" }, true),
+    "Already started",
+  );
+  assertEquals(recallLimit({ phase: "admitted" }), undefined);
+});
+
+Deno.test("a receipt that arrives after the ledger's frame republishes the bubble from the record", () => {
+  let record: LocalPromptRecord | undefined = {
+    session: "server/opcv2-root",
+    messageID: "late",
+    phase: "sending",
+    content: { ...emptyDraft(), input: "Late receipt" },
+  };
+  const { view } = fixture((id) => id === "late" ? record : undefined);
+  let published = 0;
+  const stop = view.subscribe(() => published++);
+  view.local(record);
+  view.frame([item("late", { phase: "waiting", reason: "current-reply" })]);
+  // This tab's Send is still unanswered: its own record speaks.
+  assertEquals(view.view("late", "Late receipt")?.label, "Sending to OTK");
+  const before = published;
+  record = undefined;
+  view.adopt(item("late", { phase: "admitted" }));
+  view.acknowledged("late");
+  assert(published > before);
+  assertEquals(
+    view.view("late", "Late receipt")?.label,
+    "Sends when the current reply finishes (opencode 1.x can't queue). Recall works until then.",
+  );
+  assertEquals(view.unstarted(), ["late"]);
+  stop();
+  view.stop();
+});
+
+Deno.test("only a Send this tab starts moves the transcript; a restored record does not", () => {
+  const { view } = fixture();
+  const record: LocalPromptRecord = {
+    session: "server/opcv2-root",
+    messageID: "mine",
+    phase: "sending",
+    content: { ...emptyDraft(), input: "mine" },
+  };
+  view.local({ ...record, messageID: "restored" });
+  assertEquals(view.follow, 0);
+  view.local(record, { key: "request", clientID: "tab" });
+  assertEquals(view.follow, 1);
+  view.local({ ...record, phase: "not-sent" }, {
+    key: "request",
+    clientID: "tab",
+  });
+  assertEquals(view.follow, 1);
+  view.stop();
+});
+
+Deno.test("only a prompt waiting for its turn is marked queued; sending, started and failed are not", () => {
+  const waits = (state: LedgerState) =>
+    !!promptView({ ledger: item("a", state), text: "t" }).waiting;
+  assertEquals(waits({ phase: "admitted" }), true);
+  assertEquals(waits({ phase: "waiting", reason: "current-reply" }), true);
+  assertEquals(waits({ phase: "accepted", evidence: "native-inbox" }), true);
+  assertEquals(waits({ phase: "handed", evidence: "in-flight" }), false);
+  assertEquals(
+    waits({ phase: "started", evidence: "native-promotion" }),
+    false,
+  );
+  assertEquals(
+    waits({ phase: "settled", result: "failed", reason: "No" }),
+    false,
+  );
+  assertEquals(waits({ phase: "waiting", reason: "consent" }), false);
+  assertEquals(
+    !!promptView({ local: { phase: "sending" }, text: "t" }).waiting,
+    false,
+  );
+  assertEquals(!!promptView({ text: "t", nativePending: true }).waiting, true);
+  assertEquals(!!promptView({ text: "t" }).waiting, false);
+});

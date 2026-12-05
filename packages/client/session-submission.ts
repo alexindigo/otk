@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { InboxModel } from "./inbox.ts";
-import type { IntentGroup, RequestOptions } from "./requests.ts";
-import { ascendingID, type RequestOrigin } from "@otk/protocol";
+import type { IntentGroup, Operation, RequestOptions } from "./requests.ts";
+import {
+  ascendingID,
+  type RequestOrigin,
+  type SubmissionReceipt,
+} from "@otk/protocol";
 import type {
   QueueAdmission,
   SavedSend,
@@ -38,6 +42,24 @@ export interface SessionSubmission {
 
 /** Bind identity and owners before asynchronous admission; never read selection.
  * Child identities carry no window: the request owner binds current welcome at dispatch. */
+/** No browser delivery record observes a ledger admission's dispatch. */
+const ledgerDispatch: SendDispatch = Object.assign(() => {}, {
+  track: (operation: Operation<SubmissionReceipt | null>) => operation.result,
+});
+
+/** A ledger receipt means OTK has the prompt; anything else did not land. */
+export function ledgerOutcome(
+  messageID: string,
+  result: SubmissionResult,
+): SendOutcome {
+  return result && "outbox" in result && result.outbox.messageID === messageID
+    ? { kind: "accepted", messageID }
+    : {
+      kind: "refused",
+      reason: "OTK did not acknowledge the prompt.",
+    };
+}
+
 export function createSessionSubmission({
   sessionID,
   directory,
@@ -45,6 +67,7 @@ export function createSessionSubmission({
   wrap,
   group,
   delivery,
+  ledger,
   beforeDispatch,
   report = (error) => console.debug("Send bookkeeping", error),
 }: {
@@ -63,6 +86,9 @@ export function createSessionSubmission({
   delivery:
     & Pick<SessionDelivery, "send">
     & Partial<Pick<SessionDelivery, "restore">>;
+  /** The Prompt Ledger owns this prompt: admit it with the same lifetime,
+   * identity and bookkeeping, without a browser delivery record. */
+  ledger?: true;
 }): SessionSubmission {
   const admit = async (
     action: Parameters<SessionSubmission>[0],
@@ -105,7 +131,7 @@ export function createSessionSubmission({
     sendDiagnostic("receipt", {
       ...trace,
       state: result && "outbox" in result
-        ? result.outbox.state
+        ? result.outbox.state.phase
         : result?.state ?? "unconfirmed",
     });
     void bookkeep().then((path) => {
@@ -135,6 +161,13 @@ export function createSessionSubmission({
       }, queue);
     }
     const messageID = entry?.message.id ?? ascendingID("msg");
+    if (ledger) {
+      const run = () =>
+        admit(action, ledgerDispatch, messageID, origin, capture?.activation);
+      return (wrap ? wrap(run, capture) : run()).then((result) =>
+        ledgerOutcome(messageID, result)
+      );
+    }
     let settle: ReturnType<DraftSendCapture["take"]>;
     return delivery.send(
       (dispatch) => {

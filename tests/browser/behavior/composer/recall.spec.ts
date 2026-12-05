@@ -6,7 +6,16 @@ import { isolatedTest } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { chips, messages, prompt, reply } from "../../pages/composer.ts";
 import { settledNativeReply } from "../../pages/transcript.ts";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
+
+/** Prompt ledger: no bare "Queued"; a waiting prompt names its reason. */
+const waitingLabel = new RegExp(
+  "^(Waiting in opencode's queue|Sends when the current reply finishes|" +
+    "Waiting for a turn boundary to switch model or agent|" +
+    "Waiting for this session's current operation to finish|" +
+    "Waiting for opencode to reconnect|Waiting for an earlier prompt)",
+);
 
 const image =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
@@ -70,7 +79,7 @@ isolatedTest.describe("recall attachment during native reconnect", () => {
         const bubble = page.locator("[data-role=user]").filter({
           hasText: text,
         });
-        await expect(bubble.getByText("Sending", { exact: true }))
+        await expect(bubble.getByText("Sending to OTK", { exact: true }))
           .toBeVisible();
         const id = await bubble.getAttribute("data-message");
         expect(id).toMatch(/^msg_/);
@@ -97,7 +106,7 @@ isolatedTest.describe("recall attachment during native reconnect", () => {
           ).toBe(true);
           await expectPrompt(prompt(page), "");
           await expect(bubble).toHaveCount(1);
-          await expect(bubble.getByText("Sending", { exact: true }))
+          await expect(bubble.getByText("Sending to OTK", { exact: true }))
             .toBeVisible();
           expect(
             frames.sent.some(({ frame }) =>
@@ -106,7 +115,7 @@ isolatedTest.describe("recall attachment during native reconnect", () => {
           ).toBe(false);
           if (phase === "held") {
             frames.release();
-            await expect(bubble.getByText("Queued", { exact: true }))
+            await expect(bubble.getByText(waitingLabel))
               .toBeVisible();
             expect(
               (await messages(state, target.id)).filter(({ info }) =>
@@ -134,7 +143,7 @@ isolatedTest.describe("recall attachment during native reconnect", () => {
         }).toBe(true);
         expect(frames.connections()).toEqual(socket);
         if (phase === "released") {
-          await expect(bubble.getByText("Sending", { exact: true }))
+          await expect(bubble.getByText("Sending to OTK", { exact: true }))
             .toBeVisible();
           expect(
             frames.sent.some(({ frame }) =>
@@ -157,6 +166,41 @@ isolatedTest.describe("recall attachment during native reconnect", () => {
     );
   }
 });
+
+/** Rows of otk.db holding any of `contents`: those in the held transcript
+ * window, by session, and any found in another table or column. */
+function heldContent(path: string, contents: readonly string[]) {
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    const rows: { session: string; content: string }[] = [];
+    const elsewhere: string[] = [];
+    const tables = db.prepare(
+      "SELECT name FROM sqlite_master WHERE type='table'",
+    ).all() as { name: string }[];
+    for (const { name } of tables) {
+      const columns = db.prepare(`PRAGMA table_info("${name}")`).all() as {
+        name: string;
+      }[];
+      for (const column of columns) {
+        for (const content of contents) {
+          const found = db.prepare(
+            `SELECT ${
+              name === "held_transcript_messages" ? "session_id" : "''"
+            } AS session
+             FROM "${name}" WHERE instr(CAST("${column.name}" AS TEXT), ?) > 0`,
+          ).all(content) as { session: string }[];
+          if (!found.length) continue;
+          if (name === "held_transcript_messages" && column.name === "body") {
+            rows.push(...found.map(({ session }) => ({ session, content })));
+          } else elsewhere.push(`${name}.${column.name}`);
+        }
+      }
+    }
+    return { rows, elsewhere };
+  } finally {
+    db.close();
+  }
+}
 
 test(
   "composer.cold-recall-image-pdf-exact-ordered-bytes",
@@ -203,7 +247,8 @@ test(
     const pending = page.locator("[data-role=user]").filter({
       hasText: recallText.trim(),
     });
-    await expect(pending.getByText("Sending", { exact: true })).toBeVisible();
+    await expect(pending.getByText("Sending to OTK", { exact: true }))
+      .toBeVisible();
     await expectPrompt(prompt(page), "");
     expect(
       frames.sent.some(({ frame }) =>
@@ -242,10 +287,31 @@ test(
     const storage = state.controller.info!.statePath;
     expect(storage, "fixture must publish its actual state directory")
       .toBeTruthy();
-    for (const name of ["otk.db", "digest.db", "otk.db-wal", "digest.db-wal"]) {
+    // D122 and the prompt-ledger plan: OTK durably holds the session window
+    // and owns each prompt from Send. Provider content may live only in its
+    // owning tables, once per session, and leaves with a deleted session.
+    const contents = [image, pdf, recallText];
+    const ownsTarget = (session: string) => session.endsWith(target.id);
+    const owned = () => heldContent(`${storage}/otk.db`, contents);
+    const held = owned();
+    expect(held.elsewhere, "content outside its owning tables").toEqual([]);
+    // The window keeps what it presents, not every attachment's bytes, and
+    // each content at most once per session.
+    expect(
+      held.rows.filter((row) => ownsTarget(row.session)).length,
+      "the target's held window holds the sent prompt",
+    ).toBeGreaterThan(0);
+    for (const content of contents) {
+      const rows = held.rows.filter((row) => row.content === content);
+      expect(
+        new Set(rows.map((row) => row.session)).size,
+        "never duplicated within a session",
+      ).toBe(rows.length);
+    }
+    for (const name of ["digest.db", "digest.db-wal"]) {
       try {
         const persisted = await readFile(`${storage}/${name}`, "utf8");
-        for (const content of [image, pdf, recallText]) {
+        for (const content of contents) {
           expect(persisted, `${name} retained provider content`).not.toContain(
             content,
           );
@@ -257,6 +323,26 @@ test(
         ) throw error;
       }
     }
+    // A started prompt's ledger input is released.
+    for (
+      const file of await readdir(`${storage}/prompt-outbox`).catch(() => [])
+    ) {
+      const persisted = await readFile(
+        `${storage}/prompt-outbox/${file}`,
+        "utf8",
+      );
+      for (const content of contents) {
+        expect(persisted, "ledger retained started input").not.toContain(
+          content,
+        );
+      }
+    }
+    // The Session Directory fences a deleted session's held content.
+    await state.native(`/session/${target.id}`, "DELETE");
+    await expect.poll(() =>
+      owned().rows.filter((row) => ownsTarget(row.session)).length
+    ).toBe(0);
+    expect(owned().elsewhere).toEqual([]);
   },
 );
 
