@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { writeClipboardData } from "../../clipboard.ts";
 import "./PromptText.css" with { type: "text" };
 import {
   type Chip,
@@ -254,8 +255,8 @@ export default function PromptText(props: Props): View {
     const range = selection();
     // Select-all can select a caret run without selecting any draft content.
     if (range.start === range.end) return;
-    event.clipboardData.setData(
-      "text/plain",
+    writeClipboardData(
+      event.clipboardData,
       props.value.input.slice(range.start, range.end),
     );
     if (cut) replace(range, "");

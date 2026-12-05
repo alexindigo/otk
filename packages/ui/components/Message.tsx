@@ -54,6 +54,7 @@ import {
   sourceRegion,
 } from "../features/transcript-context.tsx";
 import { replyCopyTarget, reportAction } from "../features/content-target.ts";
+import { bindReplyCopy } from "../features/reply-copy.ts";
 export interface MessageControl {
   reveal(): void;
   revealFooter(): Promise<void>;
@@ -124,7 +125,11 @@ export default function Message(
     copySource?(
       id: string,
       text: (part: Part) => string | undefined,
-    ): Promise<string>;
+    ): Promise<void> | undefined;
+    residentCopySource?(
+      id: string,
+      text: (part: Part) => string | undefined,
+    ): string | undefined;
     copyIncomplete?: boolean;
     /** The transcript's one in-flow progress for an active native record. */
     activeRecord?: boolean;
@@ -236,6 +241,9 @@ export default function Message(
         : undefined;
     },
   });
+  const assistant = () =>
+    props.metadata === null ? undefined : props.metadata ??
+      (props.message.role === "assistant" ? props.message : undefined);
   const text = () =>
     (assistant()?.parts ?? props.message.parts).map((part) =>
       parts.presentation(part, props.prefs).text
@@ -250,18 +258,28 @@ export default function Message(
       revealFooter,
     })
   );
+  const projectText = (part: Part) =>
+    parts.presentation(part, props.prefs).text;
+  const copySource = createMemo(() =>
+    props.residentCopySource
+      ? props.residentCopySource(props.message.id, projectText)
+      : text()
+  );
+  const copy = bindReplyCopy(
+    copySource,
+    () =>
+      props.readOnly || prompt()
+        ? undefined
+        : props.copySource?.(props.message.id, projectText),
+  );
   const target = () => ({
-    ...replyCopyTarget(
-      identity(),
-      !!props.copyIncomplete || framing().copyable,
-      () =>
-        props.copySource
-          ? props.copySource(
-            props.message.id,
-            (part) => parts.presentation(part, props.prefs).text,
-          )
-          : text(),
-    ),
+    ...(prompt()
+      ? { ...identity(), text: framing().copyable ? text() : undefined }
+      : replyCopyTarget(
+        identity(),
+        !!props.copyIncomplete || framing().copyable,
+        copy,
+      )),
     lastID: props.lastID ?? props.message.id,
     completed: isAssistantTerminal(props.message),
     queued: !!sendLabel() || props.queued,
@@ -269,9 +287,6 @@ export default function Message(
   });
   const sendLabel = () =>
     props.delivery?.label ?? (props.queued ? "Queued" : undefined);
-  const assistant = () =>
-    props.metadata === null ? undefined : props.metadata ??
-      (props.message.role === "assistant" ? props.message : undefined);
   const presentation = createMemo(() =>
     props.presentation ??
       messagePresentation(
@@ -304,12 +319,15 @@ export default function Message(
               : prompt()
               ? "prompt"
               : "reply";
+            if (kind === "reply") copy.prepare();
             return { kind, data: target() };
           }),
         ]}
         class={["otk-message", {
           "otk-user-message": userBubble(),
         }]}
+        onPointerEnter={copy.prepare}
+        onFocusIn={copy.prepare}
         data-message={props.message.id}
         data-role={props.message.role}
         data-send-state={props.delivery?.phase === "failed" ||

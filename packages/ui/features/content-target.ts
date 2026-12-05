@@ -29,7 +29,8 @@ export interface ContentTarget extends ContentIdentity {
   queued?: boolean;
   recall?(): void;
   text?: string;
-  source?(): string | Promise<string>;
+  source?(): string | undefined;
+  sourceUnavailable?(): string;
   command?: string;
   path?: string;
   paths?: string;
@@ -55,13 +56,17 @@ export function contentActionKey(identity: ContentTarget): string {
   ]);
 }
 
-/** Capturing a target does not acquire its source; only Copy invokes it. */
+/** A target borrows resident source; activation must never acquire it. */
 export function replyCopyTarget<T extends ContentIdentity>(
   identity: T,
   available: boolean,
-  source: NonNullable<ContentTarget["source"]>,
+  copy: { text(): string | undefined; unavailable(): string },
 ) {
-  return { ...identity, source: available ? source : undefined };
+  return {
+    ...identity,
+    source: available ? copy.text : undefined,
+    sourceUnavailable: available ? copy.unavailable : undefined,
+  };
 }
 
 export function reportAction(

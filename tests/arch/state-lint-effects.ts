@@ -134,7 +134,7 @@ const lifetime: Port[] = [
   ],
   [
     "clipboard.ts",
-    "copyText|bindSourceSelectionCopy",
+    "copyWithTextarea|bindSourceSelectionCopy",
     "addEventListener:copy",
     "removeEventListener",
   ],

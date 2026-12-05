@@ -201,11 +201,17 @@ export function TranscriptActions(props: { children: Element }): Element {
       } - copy its text to the clipboard.`,
       category: "Transcript",
       arguments: { type: "object" },
-      context: { kind },
-      enabled: (_ctx, target?: ContentTarget) =>
-        !!target?.source || !!target?.text,
-      run: async (_ctx, target: ContentTarget) =>
-        copyContent(target.source ? await target.source() : target.text!),
+      context: { kind, showUnavailable: kind === "reply" },
+      availability: (_ctx, target?: ContentTarget) => {
+        const text = target?.source?.() ?? target?.text;
+        if (text) return { available: true };
+        if (target?.source && text === undefined) {
+          return { available: false, reason: target.sourceUnavailable!() };
+        }
+        return { available: false, hidden: true, reason: "No text to copy" };
+      },
+      run: (_ctx, target: ContentTarget) =>
+        copyContent(target.source?.() ?? target.text!),
     });
   }
   for (

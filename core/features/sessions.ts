@@ -448,7 +448,11 @@ export function register(
             typeof id === "string" && id.length > 0
           ) ||
           (Reflect.get(scope, "validate") !== undefined &&
-            typeof Reflect.get(scope, "validate") !== "boolean"))
+            typeof Reflect.get(scope, "validate") !== "boolean") ||
+          (Reflect.get(scope, "bodyOnly") !== undefined &&
+            (Reflect.get(scope, "bodyOnly") !== true || before !== undefined ||
+              Reflect.get(scope, "validate") === true ||
+              Reflect.get(scope, "messageIDs").length !== 1)))
       ) {
         throw new HarnessError("params", "Expected archive message identities");
       }
