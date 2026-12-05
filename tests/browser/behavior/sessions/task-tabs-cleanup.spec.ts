@@ -193,7 +193,7 @@ for (const action of ["first", "additional", "legacy-empty"]) {
         await page.locator(".otk-task-new").click();
         await page.locator("input[name=taskName]").fill("Podman");
         await page.locator("dialog button[type=submit]").click();
-        await expect(page.locator("dialog")).toHaveCount(0);
+        await expect(page.locator("dialog[open]")).toHaveCount(0);
       } else {
         const task = await state.product("tasks.create", {
           name: "Podman",

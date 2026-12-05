@@ -10,6 +10,7 @@ import ActionSlot from "./ActionSlot.tsx";
 import { FormSelect } from "./Form.tsx";
 import ChromeMeta from "./ChromeMeta.tsx";
 import { retainForReload } from "../state/reload.tsx";
+import type { DialogGuard } from "../registries/shell.ts";
 /** Preview is locally owned; committed state and saves are supplied by the host. */
 export default function ThemePicker(props: {
   theme: ThemeEngine;
@@ -18,11 +19,16 @@ export default function ThemePicker(props: {
   onSave(id: string): Promise<void>;
   onSystemLightSave(id: string): Promise<void>;
   onClose(): void;
+  onDismiss?(): void;
+  guard?(policy: DialogGuard): void;
 }): Element {
   const [selected, setSelected] = createSignal(
       props.theme.snapshot().committed,
     ),
     [pending, setPending] = createSignal(false);
+  props.guard?.({
+    dirty: () => selected() !== props.theme.snapshot().committed,
+  });
   const report = useOperationReporter();
   const fail = (cause: unknown) =>
     report(cause, { actionLabel: "Saving theme" });
@@ -62,7 +68,7 @@ export default function ThemePicker(props: {
     id: "theme.cancel",
     title: "Cancel theme preview",
     category: "Display",
-    run: cancel,
+    run: () => props.onDismiss ? props.onDismiss() : cancel(),
   });
   const save = ownedCommand(ports, {
     id: "theme.save",

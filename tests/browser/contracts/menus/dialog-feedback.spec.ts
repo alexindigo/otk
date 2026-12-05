@@ -45,6 +45,10 @@ test("menus.public-dialog-pending-rejection-retains-form-and-visible-focus", {
   expect(error.every((v, n) => Math.abs(v - idle[n]) <= 1)).toBe(true);
   await expect(input).toHaveValue("Retained task name");
   await page.keyboard.press("Escape");
+  const review = dialog.getByRole("group", { name: "Discard changes?" });
+  await expect(review.getByRole("button", { name: "Keep editing" }))
+    .toBeFocused();
+  await review.getByRole("button", { name: "Discard", exact: true }).click();
   await expect(dialog).toHaveCount(0);
   await expect(card).toBeVisible();
 });

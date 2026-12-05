@@ -27,6 +27,10 @@ Deno.test("overlay owners enforce an internal Surface and normal-flow registered
         'import Frame from "../../components/surface/Surface.tsx"; <Frame density="panel" layout="popover" />;',
       ],
       ["components/Bad.tsx", "<dialog />"],
+      ["features/Bad.tsx", '<div class="otk-dialog-backdrop" />'],
+      ["features/Bad.tsx", '<div aria-modal="true" />'],
+      ["features/Bad.tsx", '<div role="alertdialog" />'],
+      ["features/Bad.css", ".custom::backdrop { background: black; }"],
       ["components/Bad.tsx", '<div popover="auto" />'],
       [
         "components/surface/Popover.tsx",

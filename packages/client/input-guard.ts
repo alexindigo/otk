@@ -1,6 +1,21 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Drafts } from "./drafts.ts";
 
+/** Pending destruction cannot be interrupted; dirty input requires consent. */
+export function dialogDismissal(
+  input: { dirty: boolean; pending: boolean },
+): "block" | "review" | "dismiss" {
+  return input.pending ? "block" : input.dirty ? "review" : "dismiss";
+}
+
+/** Reuse the input decision when an action supplies its own consent presenter. */
+export function permitDiscard<T extends boolean | Promise<boolean>>(
+  dirty: boolean,
+  confirm: () => T,
+): true | T {
+  return dialogDismissal({ dirty, pending: false }) === "dismiss" || confirm();
+}
+
 export interface ReleaseInput {
   /** Stored drafts survive ordinary navigation; destructive releases say otherwise. */
   draft: "kept" | "dropped";
@@ -132,6 +147,7 @@ export function createInputGuard(
       } else o.drafts.parkDeleted(key);
     },
     release,
-    permit: (owner, message) => !isDirty(owner) || o.confirm(message),
+    permit: (owner, message) =>
+      permitDiscard(isDirty(owner), () => o.confirm(message)),
   };
 }

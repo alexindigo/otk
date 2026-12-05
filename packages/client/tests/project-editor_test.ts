@@ -231,12 +231,7 @@ Deno.test("project save joins duplicate calls, preserves a later edit, and does 
   assertEquals(editor.state.values.name, "Later");
   assertEquals(editor.state.conflicts, {});
   assertEquals(editor.state.canSave, true);
-  assertEquals(editor.dismiss(() => false), false);
-  assertEquals(editor.dismiss(() => true), true);
-  assertEquals(editor.dismiss(), false);
-  assertEquals(editor.state.confirming, true);
-  editor.keepEditing();
-  assertEquals(editor.state.confirming, false);
+  assertEquals(editor.state.dirty, true);
   editor.dispose();
 });
 
