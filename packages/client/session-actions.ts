@@ -59,6 +59,10 @@ import {
 } from "./pending-send.ts";
 import { refusedSend, type SendOutcome } from "./send-outcome.ts";
 import { RequestFailure } from "./failures.ts";
+import {
+  createPromptLedgerView,
+  type PromptLedgerView,
+} from "./prompt-ledger-view.ts";
 
 export interface DeliveryComposerInput {
   readonly editable: boolean;
@@ -77,6 +81,8 @@ export interface DeliveryVerdict {
 
 export interface SessionActions {
   delivery(target: Selection): SessionDelivery;
+  /** The session's Prompt Ledger projection: every normal prompt's bubble. */
+  ledger(target: Selection): PromptLedgerView;
   projectRestoredPrompt(target: Selection, record: LocalPromptRecord): void;
   restorePrompt(
     target: Selection,
@@ -249,7 +255,7 @@ export function createSessionActions(o: {
         const removed = new Map<string, string>();
         for (const { messageID } of prompts) {
           const status = await promptStatus(target, messageID);
-          if (status?.state !== "recalled" || !status.afterRecall) {
+          if (status?.state.phase !== "withdrawn" || !status.afterRecall) {
             throw new Error(
               "Could not verify the recalled prompt's new custody.",
             );
@@ -297,10 +303,10 @@ export function createSessionActions(o: {
     );
   }
   function projectRestoredPrompt(target: Selection, record: LocalPromptRecord) {
-    // Display locally held input without installing a delivery or issuing a
-    // request. Its identity stays stable when verified server custody takes over.
+    // Display locally held input without issuing a request. Its identity stays
+    // stable when the ledger takes custody.
     session.transcripts?.restoreTarget(target);
-    delivery(target).localPrompt(record);
+    ledger(target).local(record);
   }
   async function restorePrompt(
     target: Selection,
@@ -310,37 +316,38 @@ export function createSessionActions(o: {
     const owner = o.prompts;
     if (!owner || record.phase === "draft") return;
     projectRestoredPrompt(target, record);
-    const messages = delivery(target);
+    const messages = ledger(target);
     if (record.phase === "sending") {
       await owner.reconcile(record.messageID, checkSend);
       const settled = owner.get(record.messageID);
-      if (settled?.phase === "not-sent") messages.localPrompt(settled);
+      if (settled?.phase === "not-sent") messages.local(settled);
+      else if (!settled) messages.acknowledged(record.messageID);
       // The active row already took over in checkSend. A forwarded receipt
       // has no outbox body: leave its in-memory projection for the native
       // transcript to commit by ID, as with a live forwarded publication.
     } else if (record.phase === "recalling") {
       await owner.resumeRecall(record.messageID, checkRemoval, resumeRemoval);
-      messages.clearLocalPrompt(record.messageID);
+      messages.clearLocal(record.messageID);
     }
     async function checkSend() {
       const status = evidence === undefined
         ? await promptStatus(target, record.messageID)
         : evidence;
-      if (!status || status.state === "recalled") return false;
+      if (!status || status.state.phase === "withdrawn") return false;
       const item = status.item;
       return item?.messageID === record.messageID
-        ? { handoff: () => messages.adoptOutboxItem(item) }
+        ? { handoff: () => messages.adopt(item) }
         : true;
     }
     async function checkRemoval(fresh = false) {
       const status = fresh || evidence === undefined
         ? await promptStatus(target, record.messageID)
         : evidence;
-      if (status?.state === "recalled" && status.afterRecall) {
+      if (status?.state.phase === "withdrawn" && status.afterRecall) {
         return { removed: new Map([[record.messageID, status.afterRecall]]) };
       }
-      return status?.state === "queued" || status?.state === "rejected" ||
-          status?.state === "needs-consent"
+      // Still recallable: the earlier removal has not landed yet.
+      return status?.item?.recallable
         ? "queued" as const
         : "forwarded" as const;
     }
@@ -403,17 +410,54 @@ export function createSessionActions(o: {
             { sessionID: target.sessionID, messageID },
             { owner: target.sessionID, presentation: "delivery" },
           ),
-        recallOutbox: (messageID) => recoverOutbox(target, [messageID]),
-        localRecord(messageID) {
-          const row = o.prompts?.get(messageID);
-          return row?.phase === "merged" ? undefined : row;
+      });
+      deliveries.set(key, { target: { ...target }, owner: value });
+    }
+    return value;
+  };
+  const ledgers = new Map<
+    string,
+    { target: Selection; view: PromptLedgerView }
+  >();
+  const ledger = (target: Selection) => {
+    const key = sessionKey(target.sidecarId, target.sessionID);
+    let value = ledgers.get(key)?.view;
+    if (value) return value;
+    const rpc = () => resources.sidecars.connection(target.sidecarId).rpc;
+    const id = (messageID: string) => ({
+      sessionID: target.sessionID,
+      messageID,
+    });
+    value = createPromptLedgerView({
+      target: { ...target },
+      factory: o.factory,
+      transcript: () => session.transcripts?.get(target),
+      committed: o.promptCommitted,
+      localRecord(messageID) {
+        const row = o.prompts?.get(messageID);
+        return row?.phase === "merged" ? undefined : row;
+      },
+      nativeRecall: () =>
+        resources.advertised(
+          target.sidecarId,
+          "promptDelivery",
+          target.sessionID,
+        ),
+      ports: {
+        recall: (messageID) => recoverOutbox(target, [messageID]),
+        check: (messageID) =>
+          rpc().call("session.outbox.check", id(messageID), {
+            owner: target.sessionID,
+            presentation: "delivery",
+          }),
+        consent: (messageID, boundary) =>
+          rpc().call("session.outbox.consent", { ...id(messageID), boundary }),
+        resend: (messageID) =>
+          rpc().call("session.outbox.retry", id(messageID)),
+        edit(messageID) {
+          if (o.prompts?.edit(messageID)) ledger(target).clearLocal(messageID);
         },
-        editPrompt(messageID) {
-          if (o.prompts?.edit(messageID)) {
-            delivery(target).clearLocalPrompt(messageID);
-          }
-        },
-        retryPrompt(messageID) {
+        sendLocalAgain(messageID) {
           const row = o.prompts?.get(messageID);
           if (row?.phase !== "not-sent" || row.reason) return;
           return sendPromptRecord(
@@ -425,32 +469,18 @@ export function createSessionActions(o: {
             row,
           );
         },
-        async consentOutbox(messageID, boundary) {
-          return (await resources.sidecars.connection(target.sidecarId).rpc
-            .call(
-              "session.outbox.consent",
-              { sessionID: target.sessionID, messageID, boundary },
-            )).queued;
-        },
-        retryOutbox: async (messageID) =>
-          (await resources.sidecars.connection(target.sidecarId).rpc.call(
-            "session.outbox.retry",
-            { sessionID: target.sessionID, messageID },
-          )).queued,
-      });
-      deliveries.set(key, { target: { ...target }, owner: value });
-    }
+        failed: (cause) => o.reportOperation?.(operationFailure(cause)),
+      },
+    });
+    ledgers.set(key, { target: { ...target }, view: value });
     return value;
   };
   const releaseOutbox = resources.observe?.({
     frame(sidecarId, frame, accepted) {
       if (accepted && frame.t === "session.outbox" && frame.sessionID) {
         const target = { sidecarId, sessionID: frame.sessionID };
-        const owner = delivery(target);
-        owner.outbox(
-          frame.items,
-          frame.settled,
-        );
+        const owner = ledger(target);
+        owner.frame(frame.items, frame.settled);
         if (frame.rejection && owner.submitted(frame.rejection.messageID)) {
           o.reportOperation?.(
             operationFailure(new RequestFailure(frame.rejection.failure), {
@@ -581,10 +611,12 @@ export function createSessionActions(o: {
     target: Selection,
     captured?: IntentGroup,
     outbox = false,
+    ledger = false,
   ): SessionSubmission =>
     createSessionSubmission({
       sessionID: target.sessionID,
       delivery: delivery(target),
+      ...(ledger ? { ledger: true as const } : {}),
       group: () =>
         captured ??
           new IntentGroup(
@@ -794,6 +826,125 @@ export function createSessionActions(o: {
       queuePolicy(target, request),
     );
   };
+  /** One normal prompt into the Prompt Ledger. The browser record holds the
+   * input until the ledger's receipt; an unclear outcome is reconciled by
+   * the exact ID, never sent again. */
+  async function admitRecord(
+    target: Selection,
+    request: PromptInput & { afterRecall?: string },
+    group: IntentGroup,
+    records: NonNullable<typeof o.prompts>,
+    messageID: string,
+  ): Promise<SendOutcome> {
+    if (!records.send(messageID)) {
+      throw new Error("This prompt is no longer available to send.");
+    }
+    const view = ledger(target);
+    const intent = group.options("send", target.sessionID).intent;
+    const showLocal = () => {
+      const row = records.get(messageID);
+      if (row?.phase === "sending" || row?.phase === "not-sent") {
+        view.local(row, intent);
+      }
+    };
+    showLocal();
+    let dispatched = false;
+    try {
+      const receipt = await enqueuePrompt(target, request, group, () => {
+        dispatched = true;
+      });
+      records.receipt(messageID, () =>
+        view.adopt({
+          messageID,
+          createdAt: Date.now(),
+          intent: request.delivery === "steer" ? "steer" : "queue",
+          parts: request.parts,
+          state: receipt.state,
+        }));
+      view.acknowledged(messageID);
+      return { kind: "accepted", messageID };
+    } catch (cause) {
+      const outcome = refusedSend(cause);
+      if (!dispatched) {
+        records.failSend(
+          messageID,
+          outcome.kind === "refused"
+            ? outcome.reason
+            : "Sending was cancelled.",
+        );
+      } else {
+        await records.reconcile(messageID, async () => {
+          const status = await promptStatus(target, messageID);
+          if (!status || status.state.phase === "withdrawn") return false;
+          const item = status.item;
+          return item ? { handoff: () => view.adopt(item) } : true;
+        }).catch(() => {});
+      }
+      if (!records.get(messageID)) view.acknowledged(messageID);
+      showLocal();
+      return records.get(messageID) ? outcome : { kind: "accepted", messageID };
+    }
+  }
+  /** The ledger enqueue runs inside the one session submission port: the same
+   * target check, request intent, lifetime and bookkeeping as every Send. */
+  async function enqueuePrompt(
+    target: Selection,
+    request: PromptInput & { afterRecall?: string },
+    group: IntentGroup,
+    dispatched: () => void,
+  ) {
+    const messageID = request.messageID!;
+    let receipt: import("@otk/protocol").OutboxWriteReceipt | undefined;
+    await submission(target, group, true, true)(
+      async (options, dispatch) => {
+        for (const part of request.parts) {
+          if (
+            part.kind === "file" && part.source === "upload" &&
+            typeof part.dataBase64 !== "string"
+          ) {
+            throw new Error(`Attach ${part.name} again before sending.`);
+          }
+        }
+        let parts = request.parts;
+        if (parts.some(isRecalledAttachment)) {
+          try {
+            parts = await attachments(parts, target.sidecarId);
+          } catch {
+            throw new RequestFailure({
+              code: "attachment.unavailable",
+              retry: "none",
+              diagnosticID: randomID(),
+              facts: {
+                reason:
+                  "Attachment unavailable. Edit the prompt to attach it again.",
+              },
+            });
+          }
+        }
+        const branchScope = o.branchHistory?.outboxScope?.(target);
+        dispatch();
+        dispatched();
+        receipt = await resources.sidecars.connection(target.sidecarId).rpc
+          .call("session.outbox.enqueue", {
+            ...request,
+            messageID,
+            parts,
+            mode: "normal",
+            delivery: request.delivery === "steer" ? "steer" : "idle",
+            ...(branchScope ? { branchScope } : {}),
+          }, { ...options, presentation: "delivery" });
+        return { outbox: receipt };
+      },
+      "composer",
+      {
+        intent: group.options("send", target.sessionID).intent!,
+        phase: "pending",
+        message: pendingMessage(messageID, target.sessionID, request.parts),
+      },
+    );
+    if (!receipt) throw new Error("OTK did not acknowledge the prompt.");
+    return receipt;
+  }
   async function sendPromptRecord(
     target: Selection,
     parts: PromptPart[],
@@ -846,28 +997,10 @@ export function createSessionActions(o: {
         entry: { intent, message, phase: "pending" as const },
         capture: tracked ? undefined : capture,
       };
-      if (tracked && records && !records.send(messageID)) {
-        throw new Error("This prompt is no longer available to send.");
+      if (tracked && records) {
+        return await admitRecord(target, request, group, records, messageID);
       }
-      const outcome = await submitPrompt(target, request, source, rpc);
-      if (!tracked || !records) return outcome;
-      const owner = delivery(target);
-      if (["accepted", "committed", "started"].includes(outcome.kind)) {
-        records.receipt(messageID);
-      } else if (
-        outcome.kind === "refused" &&
-        outcome.failure?.code === "attachment.unavailable"
-      ) {
-        records.failSend(messageID, outcome.reason);
-      } else {
-        await records.reconcile(messageID, async () => {
-          const status = await promptStatus(target, messageID);
-          return !!status && status.state !== "recalled";
-        });
-      }
-      const settled = records.get(messageID);
-      if (settled?.phase === "not-sent") owner.localPrompt(settled);
-      return outcome;
+      return await submitPrompt(target, request, source, rpc);
     } catch (cause) {
       return refusedSend(cause);
     }
@@ -877,6 +1010,7 @@ export function createSessionActions(o: {
   const publishStop = () => stopChanges.update((state) => state.revision++);
   const actions: SessionActions = {
     delivery,
+    ledger,
     restorePrompt,
     projectRestoredPrompt,
     deliveryVerdict(target, { editable, normal, primary }) {
@@ -895,7 +1029,8 @@ export function createSessionActions(o: {
         target: { sidecarId: target.sidecarId, sessionID: target.sessionID },
         queueHint: primary.mode === "send" && normal &&
             (run === "running" || run === "compacting" ||
-              delivery(target).state.unstarted.length)
+              delivery(target).state.unstarted.length ||
+              ledger(target).unstarted().length)
           ? "Queues after current work"
           : undefined,
         steer: {
@@ -941,13 +1076,16 @@ export function createSessionActions(o: {
       releaseOutbox?.();
       for (const { owner } of deliveries.values()) owner.stop();
       deliveries.clear();
+      for (const { view } of ledgers.values()) view.stop();
+      ledgers.clear();
     },
     activity(target = session.state.selection) {
       if (!target) return { running: false, unstarted: 0 };
       void stopChanges.state.revision;
       return {
         running: working(target),
-        unstarted: delivery(target).state.unstarted.length,
+        unstarted: delivery(target).state.unstarted.length +
+          ledger(target).unstarted().length,
         stopping: stopping.has(sessionKey(target.sidecarId, target.sessionID)),
       };
     },

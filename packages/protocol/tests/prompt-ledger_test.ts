@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
 import {
+  ledgerDelivered,
   type LedgerFact,
   ledgerFinal,
   ledgerLabel,
@@ -57,6 +58,7 @@ const facts: LedgerFact[] = [
   { type: "withdrawn", by: "recall" },
   { type: "withdrawn", by: "native-cancel" },
   { type: "requeue" },
+  { type: "stopped", reason: "Stopped before it started." },
 ];
 
 /** How far delivery has provably progressed. Facts never move it back, except
@@ -168,6 +170,34 @@ Deno.test("a random walk of facts keeps the record honest", () => {
   }
 });
 
+Deno.test("delivered means native owns the prompt; withdrawal is the user's", () => {
+  const delivered = states.filter(ledgerDelivered).map((state) => state.phase);
+  assertEquals(delivered, ["started", "started", "settled"]);
+  assertEquals(ledgerDelivered({ phase: "withdrawn", by: "recall" }), false);
+  assertEquals(
+    ledgerDelivered({ phase: "accepted", evidence: "native-inbox" }),
+    false,
+  );
+});
+
+Deno.test("Stop keeps an unstarted prompt's input, never a started one", () => {
+  const stop: LedgerFact = { type: "stopped", reason: "Stopped." };
+  const stopped: LedgerState = {
+    phase: "settled",
+    result: "failed",
+    reason: "Stopped.",
+  };
+  assertEquals(ledgerTransition({ phase: "admitted" }, stop), stopped);
+  assertEquals(
+    ledgerTransition({ phase: "accepted", evidence: "native-inbox" }, stop),
+    stopped,
+  );
+  const handing: LedgerState = { phase: "handed", evidence: "in-flight" };
+  assertEquals(ledgerTransition(handing, stop), handing);
+  const started: LedgerState = { phase: "started", evidence: "native-reply" };
+  assertEquals(ledgerTransition(started, stop), started);
+});
+
 Deno.test("only an explicit consent releases a consent hold", () => {
   const held: LedgerState = { phase: "waiting", reason: "consent" };
   assertEquals(ledgerTransition(held, { type: "requeue" }), {
@@ -192,7 +222,7 @@ Deno.test("the bubble names the native queue position and the V1 limit", () => {
   );
   assertEquals(
     ledgerLabel({ phase: "waiting", reason: "current-reply" }),
-    "Sends when the current reply finishes (opencode 1.x can't queue)",
+    "Sends when the current reply finishes (opencode 1.x can't queue). Recall works until then.",
   );
   assertEquals(
     ledgerLabel(

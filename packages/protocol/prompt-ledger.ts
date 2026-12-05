@@ -13,6 +13,7 @@ export type WaitReason =
   | "current-reply"
   | "selection-change"
   | "branch-check"
+  | "session-operation"
   | "consent";
 /** Native inbox entries ahead of this prompt, by kind, never a prediction. */
 export type AheadKind = "notification" | "prompt" | "control";
@@ -60,7 +61,10 @@ export type LedgerFact =
   | { type: "refused"; reason: string }
   | { type: "withdrawn"; by: WithdrawnBy }
   /** An explicit user consent released a consent hold. */
-  | { type: "requeue" };
+  | { type: "requeue" }
+  /** Stop took the prompt back before it started: OTK's own copy, or a
+   * native pending item the ledger has already cancelled. */
+  | { type: "stopped"; reason: string };
 
 /** Before handoff: OTK alone holds the prompt. */
 export function ledgerLocal(state: LedgerState): boolean {
@@ -70,6 +74,13 @@ export function ledgerLocal(state: LedgerState): boolean {
 /** No further delivery facts change this record. */
 export function ledgerFinal(state: LedgerState): boolean {
   return state.phase === "started" || state.phase === "withdrawn" ||
+    state.phase === "settled" && state.result === "ok";
+}
+
+/** Native owns the prompt now: the browser's copy is settled. A withdrawn
+ * record is final too, but its draft custody is still the user's. */
+export function ledgerDelivered(state: LedgerState): boolean {
+  return state.phase === "started" ||
     state.phase === "settled" && state.result === "ok";
 }
 
@@ -136,6 +147,10 @@ export function ledgerTransition(
       return state.phase === "waiting" && state.reason === "consent"
         ? { phase: "admitted" }
         : state;
+    case "stopped":
+      return local || state.phase === "accepted"
+        ? { phase: "settled", result: "failed", reason: fact.reason }
+        : state;
   }
 }
 
@@ -147,9 +162,10 @@ const waitText: Record<WaitReason, string> = {
   // Behind a handoff in flight, or behind an earlier prompt's own hold.
   "earlier-prompt": "Waiting for an earlier prompt",
   "current-reply":
-    "Sends when the current reply finishes (opencode 1.x can't queue)",
+    "Sends when the current reply finishes (opencode 1.x can't queue). Recall works until then.",
   "selection-change": "Waiting for a turn boundary to switch model or agent",
   "branch-check": "Checking the conversation branch",
+  "session-operation": "Waiting for this session's current operation to finish",
   consent: "Earlier conversation not saved. Send anyway or Edit.",
 };
 

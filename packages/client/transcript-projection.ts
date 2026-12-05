@@ -126,6 +126,12 @@ export function createRevertRecordProjection(): (
   };
 }
 const compare = compareMessages;
+/** History first, then native inbox input that has not entered the
+ * conversation yet, in native order. OTK's own unsent rows rank by their
+ * provisional order after both (see localOrder). */
+function inboxRank(message: Message): number {
+  return message.role === "user" && message.inbox ? 1 : 0;
+}
 const runObservation = (message: Message | undefined) =>
   message?.role === "assistant" || message?.role === "context"
     ? message.runStatus
@@ -302,13 +308,16 @@ export function createTranscriptProjection(): TranscriptProjection {
   // chronology. This rank never enters a Message or the reload checkpoint.
   const provisional = new Map<string, number>();
   let sendRank = 0;
+  const pendingRank = (message: Message) =>
+    provisional.has(message.id) ? 2 : inboxRank(message);
   const localOrder = (a: string, b: string): number | undefined => {
     const left = provisional.get(a), right = provisional.get(b);
     if (left === undefined) return right === undefined ? undefined : -1;
     return right === undefined ? 1 : left - right;
   };
   const compareProjected = (a: Message, b: Message): number =>
-    localOrder(a.id, b.id) ?? compare(a, b);
+    pendingRank(a) - pendingRank(b) ||
+    (localOrder(a.id, b.id) ?? compare(a, b));
   const localParts = new Set<string>();
   // A parked warm body stays in the canonical map but owns no ordered row or
   // reply segment until a native cursor acquires its interval again.
@@ -828,6 +837,7 @@ export function createTranscriptProjection(): TranscriptProjection {
     }
     const reordered = promoted || !previous ||
       previous.sourceOrder !== message.sourceOrder ||
+      inboxRank(previous) !== inboxRank(message) ||
       compare(previous, message) !== 0;
     if (reordered) {
       state.messageIDs = insert(

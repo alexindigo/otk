@@ -12,6 +12,7 @@ import { InstanceRegistry } from "../../../core/instances.ts";
 import { OwnershipMap } from "../../../core/index/ownership.ts";
 import {
   type ContentOp,
+  ledgerLabel,
   type LedgerState,
   OperationFailure,
   type OutboxStatus,
@@ -233,11 +234,15 @@ test("the enqueue receipt owns the input before the native send and Recall retir
   try {
     const payload = { sessionID, messageID, mode: "normal", parts };
     const enqueue = rpc.prepare("session.outbox.enqueue", payload);
-    assertEquals(await enqueue.run(), { messageID, state: "queued" });
+    assertEquals(await enqueue.run(), {
+      messageID,
+      state: { phase: "admitted" },
+    });
     const [item] = ledger.frame(sessionID).items;
     const status = () =>
       rpc.prepare("session.outbox.status", { sessionID, messageID }).run();
-    assertEquals(await status(), { state: "queued", item });
+    assertEquals(await status(), { state: { phase: "admitted" }, item });
+    assertEquals(item.recallable, true);
     assertEquals(item.parts, [parts[0], {
       kind: "file",
       source: "queued-upload",
@@ -251,7 +256,16 @@ test("the enqueue receipt owns the input before the native send and Recall retir
     );
     assertEquals(ledger.frame(sessionID).items, []);
     assertEquals((await status() as OutboxStatus)?.item, undefined);
-    assertEquals(await enqueue.run(), { messageID, state: "recalled" });
+    assertEquals(await enqueue.run(), {
+      messageID,
+      state: { phase: "withdrawn", by: "recall" },
+    });
+    // A replayed Recall finds its own completed withdrawal.
+    assertEquals(
+      await rpc.prepare("session.outbox.recall", { sessionID, messageID })
+        .run(),
+      { recalled: true },
+    );
   } finally {
     ledger.close();
     db.close();
@@ -299,7 +313,7 @@ test("Stop returns only the shared unstarted queue, leaving handed, unknown and 
         });
       }
     }
-    ledger.stopPending(sessionID);
+    await ledger.stopPending(sessionID);
     const stopped = () =>
       rpc.prepare("session.outbox.stopped", { sessionID }).run();
     assertEquals(await stopped(), [ids[0], ids[4], ids[5]]);
@@ -314,7 +328,7 @@ test("Stop returns only the shared unstarted queue, leaving handed, unknown and 
       ledger.frame(sessionID).items.map((
         { messageID, state },
       ) => [messageID, state]),
-      [[ids[1], "forwarding"], [ids[2], "uncertain"], [ids[3], "rejected"]],
+      [[ids[1], states[1]], [ids[2], states[2]], [ids[3], states[3]]],
     );
   } finally {
     ledger.close();
@@ -360,15 +374,20 @@ test("2.240 Check send retains verified absence for Recall, never offers a resen
     }, { release: false });
     assertEquals(ledger.frame(sessionID).items[0].checkable, true);
     assertEquals(await check(), { state: "unavailable" });
-    assertEquals(ledger.frame(sessionID).items[0].state, "uncertain");
+    const unknown: LedgerState = { phase: "unknown", evidence: "no-receipt" };
+    assertEquals(ledger.frame(sessionID).items[0].state, unknown);
     evidence = { state: "unsupported" };
     assertEquals(await check(), evidence);
-    assertEquals(ledger.frame(sessionID).items[0].state, "uncertain");
+    assertEquals(ledger.frame(sessionID).items[0].state, unknown);
     evidence = { state: "absent" };
     assertEquals(await check(), evidence);
     const [row] = ledger.frame(sessionID).items;
-    assertEquals([row.state, row.recoverDraft, row.notConfirmed], [
-      "rejected",
+    assertEquals([row.state, row.recallable, row.resendable], [
+      {
+        phase: "settled",
+        result: "failed",
+        reason: "The prompt was not found in the native session.",
+      },
       true,
       undefined,
     ]);
@@ -422,6 +441,7 @@ async function composed(
   const ledger = new PromptLedger(rpc, index);
   rpc.bindSessions(instances, ownership);
   const lane = {
+    sessionEffectPending: () => false,
     sessionEffect: (
       _principal: string,
       _id: string,
@@ -548,8 +568,8 @@ test("V1 holds a Queue prompt with its named limit, then hands it once at a qual
   );
   assertEquals(held, { phase: "waiting", reason: "current-reply" });
   assertEquals(
-    app.ledger.frame(sessionID).items[0].reason,
-    "Sends when the current reply finishes (opencode 1.x can't queue)",
+    ledgerLabel(app.ledger.frame(sessionID).items[0].state),
+    "Sends when the current reply finishes (opencode 1.x can't queue). Recall works until then.",
   );
   assertEquals(posts, []);
   app.index.upsertMetadata(metadata(sessionID, "idle"));

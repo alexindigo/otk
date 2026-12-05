@@ -24,10 +24,22 @@ import {
 import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { sessionContext } from "../../pages/sessions.ts";
 import {
+  text as terminalText,
+  viewport as terminalViewport,
+} from "../../pages/terminal.ts";
+import {
   compactionBoundary,
   prompt,
   settledNativeReply,
 } from "../../pages/transcript.ts";
+
+/** Prompt ledger: no bare "Queued"; a waiting prompt names its reason. */
+const waitingLabel = new RegExp(
+  "^(Waiting in opencode's queue|Sends when the current reply finishes|" +
+    "Waiting for a turn boundary to switch model or agent|" +
+    "Waiting for this session's current operation to finish|" +
+    "Waiting for opencode to reconnect|Waiting for an earlier prompt)",
+);
 
 test.use({ profile: "revert-native" });
 
@@ -126,6 +138,266 @@ async function captureStates(
   }
 }
 
+function promptBubble(page: Page, text: string): Locator {
+  return page.locator("[data-message][data-role=user]").filter({
+    hasText: text,
+  });
+}
+
+function nativeInbox(state: TestState, id: string) {
+  return state.native<{ id: string; type: string; delivery: string }[]>(
+    `/session/${id}/inbox`,
+  );
+}
+
+async function copyFromBubble(page: Page, bubble: Locator, text: string) {
+  for (const surface of ["button", "menuitem"] as const) {
+    await page.evaluate(() => navigator.clipboard.writeText("before copy"));
+    if (surface === "menuitem") {
+      await bubble.locator(".otk-user-bubble").click({ button: "right" });
+    }
+    const scope = surface === "button" ? bubble : page;
+    await scope.getByRole(surface, { name: /^Copy(?: prompt)?$/ }).click();
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText()))
+      .toBe(text);
+  }
+}
+
+test("composer.ledger-copy-while-sending-waiting-and-running", tags, async ({
+  isolatedState: state,
+  page,
+  context,
+}) => {
+  await readyQueueProvider(state);
+  const { id } = await state.native<{ id: string }>("/session", "POST", {
+    title: "Copy exact prompt text",
+  });
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const frames = await wire(page);
+  await openSession(state, page, id);
+  const running = await state.queue([reply], "held");
+  const text = "Copy the *literal* prompt source.";
+  const bubble = promptBubble(page, text);
+  const answer = "This copied follow-up is still running.";
+  const followup = await state.queue([answer], "held");
+  try {
+    await prompt(page, turn);
+    await expectParentPromptReceipt(frames, id);
+    await expectProviderUserInput(state, turn);
+    frames.hold((frame, request) =>
+      frame.t === "session.outbox" && frame.sessionID === id ||
+      frame.t === "request.result" &&
+        request?.method === "session.outbox.enqueue"
+    );
+    await prompt(page, text);
+    // 2.254: Copy works while the prompt is still being sent.
+    await copyFromBubble(page, bubble, text);
+    await expect(bubble.getByText("Sending to OTK", { exact: true }))
+      .toBeVisible();
+    frames.release();
+    await expect(
+      bubble.getByText(
+        /Waiting in opencode's queue|Sends when the current reply finishes/i,
+      ),
+    )
+      .toBeVisible();
+    await copyFromBubble(page, bubble, text);
+    await state.release(running.gate);
+    await expectProviderUserInput(state, text);
+    await copyFromBubble(page, bubble, text);
+    await state.release(followup.gate);
+    await settledNativeReply(state, id, answer);
+    await copyFromBubble(page, bubble, text);
+  } finally {
+    frames.release();
+  }
+});
+
+test(
+  "composer.ledger-admits-human-fifo-during-helper-and-terminal-work",
+  tags,
+  async ({
+    isolatedState: state,
+    page,
+  }) => {
+    await readyQueueProvider(state);
+    const v2 = state.controller.info!.version === "2.2.6";
+    const { id } = await state.native<{ id: string }>("/session", "POST", {
+      title: "Human prompt admission under load",
+    });
+    const { id: child } = await state.native<{ id: string }>(
+      "/session",
+      "POST",
+      {
+        title: "Independent running helper",
+        parentID: id,
+      },
+    );
+    const frames = await wire(page);
+    await openSession(state, page, id);
+    await page.getByRole("button", { name: "Open terminal", exact: true })
+      .click();
+    await expect(terminalViewport(page)).toBeVisible();
+    // The shell must have drawn its prompt before it can take input.
+    await expect.poll(() => terminalText(page)).not.toBe("Terminal output");
+    await terminalViewport(page).click({ position: { x: 8, y: 8 } });
+    await page.keyboard.type("sleep 600");
+    await page.keyboard.press("Enter");
+    const terminalWorking = async () =>
+      (await state.product("terminal.list", { sessionID: id })).some((row) =>
+        row.status === "running" && row.foreground === "sleep"
+      );
+    await expect.poll(terminalWorking).toBe(true);
+    await page.locator(".otk-composer").getByRole("button", {
+      name: "Hide terminal",
+      exact: true,
+    }).click();
+
+    const running = await state.queue([reply], "held");
+    await prompt(page, turn);
+    await expectParentPromptReceipt(frames, id);
+    await expectProviderUserInput(state, turn);
+    const helperText = "This helper stays active through both human turns.";
+    await state.queue(["Held helper reply."], "held");
+    await state.native(`/session/${child}/prompt_async`, "POST", {
+      model: { providerID: "fake", modelID: "scripted" },
+      parts: [{ type: "text", text: helperText }],
+    });
+    await expectProviderUserInput(state, helperText);
+
+    const notice = (text: string) =>
+      state.native(`/session/${id}/synthetic`, "POST", { text });
+    const noticeA =
+      "Synthetic completion arriving before the first human send.";
+    const noticeB = "Synthetic completion arriving between human sends.";
+    const A = "Human FIFO input A", B = "Human FIFO input B";
+    async function intentID(text: string): Promise<string> {
+      const sent = () =>
+        frames.sent.find(({ frame }) =>
+          frame.method === "session.outbox.enqueue" &&
+          frame.params?.sessionID === id &&
+          JSON.stringify(frame.params.parts).includes(text)
+        )?.frame.params?.messageID;
+      await expect.poll(sent, { message: `OTK received intent ${text}` })
+        .toEqual(expect.any(String));
+      return String(sent());
+    }
+    if (v2) await notice(noticeA);
+    await prompt(page, A);
+    const aID = await intentID(A);
+    if (v2) await notice(noticeB);
+    await prompt(page, B);
+    const bID = await intentID(B);
+    const ids = [aID, bID];
+    if (v2) {
+      await expect.poll(async () =>
+        (await nativeInbox(state, id))
+          .filter((row) => row.type === "user")
+          .map(({ id, delivery }) => [id, delivery])
+      )
+        .toEqual([[aID, "queue"], [bID, "queue"]]);
+      await expect(
+        promptBubble(page, A).getByText(
+          /Waiting in opencode's queue.*notification/i,
+        ),
+      )
+        .toBeVisible();
+    } else {
+      await expect(
+        promptBubble(page, A).getByText(
+          /Sends when the current reply finishes/i,
+        ),
+      )
+        .toBeVisible();
+      expect(
+        (await messages(state, id)).filter(({ info }) => ids.includes(info.id)),
+      )
+        .toHaveLength(0);
+    }
+    for (const text of [A, B]) {
+      await expect(
+        promptBubble(page, text).getByText("Queued", { exact: true }),
+      )
+        .toHaveCount(0);
+    }
+    expect(await terminalWorking()).toBe(true);
+    if (v2) await state.queue(["Native notifications finished their turn."]);
+    const first = await state.queue(["Human A finished."], "held");
+    await state.queue(["Human B finished."]);
+    await state.release(running.gate);
+    await expectProviderUserInput(state, A);
+    expect((await providerRequests(state)).some((body) => body.includes(B)))
+      .toBe(false);
+    expect(await terminalWorking()).toBe(true);
+    await state.release(first.gate);
+    await settledNativeReply(state, id, "Human B finished.");
+    expect(
+      (await messages(state, id)).filter(({ info }) => ids.includes(info.id))
+        .map(({ info }) => info.id),
+    ).toEqual(ids);
+    expect(
+      frames.sent.filter(({ frame }) =>
+        frame.method === "session.outbox.enqueue" &&
+        ids.includes(String(frame.params?.messageID))
+      ).map(({ frame }) => frame.params?.messageID),
+    )
+      .toEqual(ids);
+    expect(await terminalWorking()).toBe(true);
+  },
+);
+
+test(
+  "composer.ledger-recall-native-pending-and-declare-v1-cutoff",
+  tags,
+  async ({
+    isolatedState: state,
+    page,
+  }) => {
+    await readyQueueProvider(state);
+    const v2 = state.controller.info!.version === "2.2.6";
+    const { id } = await state.native<{ id: string }>("/session", "POST", {
+      title: "Recall until native start",
+    });
+    const frames = await wire(page);
+    await openSession(state, page, id);
+    const held = await state.queue([reply], "held");
+    await prompt(page, turn);
+    await expectParentPromptReceipt(frames, id);
+    await expectProviderUserInput(state, turn);
+    const text = "Recall this exact prompt without stopping the reply.";
+    await prompt(page, text);
+    const bubble = promptBubble(page, text);
+    const messageID = await bubble.getAttribute("data-message");
+    if (v2) {
+      await expect.poll(async () =>
+        (await nativeInbox(state, id)).some((row) =>
+          row.id === messageID && row.type === "user" &&
+          row.delivery === "queue"
+        )
+      ).toBe(true);
+    } else {
+      // V1's declared limit: Recall works only until OTK hands the prompt over.
+      await expect(bubble.getByText(/Recall works until then/i)).toBeVisible();
+    }
+    await bubble.getByRole("button", { name: "Recall", exact: true }).click();
+    await expectPrompt(input(page), text);
+    await expect(bubble).toHaveCount(0);
+    if (v2) {
+      expect(
+        (await nativeInbox(state, id)).some((row) => row.id === messageID),
+      ).toBe(false);
+    }
+    await expect(page.locator(`[data-session="${id}"]`)).toHaveAttribute(
+      "data-status",
+      "busy",
+    );
+    await state.release(held.gate);
+    await settledNativeReply(state, id, reply);
+    expect((await providerRequests(state)).some((body) => body.includes(text)))
+      .toBe(false);
+  },
+);
+
 for (const surface of ["bubble", "menu"] as const) {
   test(
     `composer.recall-queued-prompt-${surface}`,
@@ -167,7 +439,7 @@ for (const surface of ["bubble", "menu"] as const) {
           await prompt(page, first);
           await expect(
             page.locator("[data-role=user]").filter({ hasText: first })
-              .getByText("Queued", { exact: true }),
+              .getByText(waitingLabel),
           ).toBeVisible();
         }
         let attachment: string | null = null;
@@ -232,7 +504,7 @@ for (const surface of ["bubble", "menu"] as const) {
             await page.clock.resume();
           }
         } else await prompt(page, text);
-        await expect(bubble.getByText("Queued", { exact: true })).toBeVisible();
+        await expect(bubble.getByText(waitingLabel)).toBeVisible();
         await expect(bubble).toHaveCount(1);
         expect(
           frames.sent.filter(({ frame }) =>
@@ -259,7 +531,11 @@ for (const surface of ["bubble", "menu"] as const) {
               .getBoundingClientRect();
             const label = Array.from(element.querySelectorAll("span")).find((
               node,
-            ) => node.textContent === "Queued")!.getBoundingClientRect();
+            ) =>
+              /^Waiting in opencode's queue|^Sends when/.test(
+                node.textContent ?? "",
+              )
+            )!.getBoundingClientRect();
             return {
               alignment: Math.abs(
                 (recall.y + recall.height / 2) - (time.y + time.height / 2),
@@ -362,8 +638,7 @@ for (const busy of ["compaction", "turn"] as const) {
         page.locator("[data-message][data-role=user]").filter({
           hasText: text,
         });
-      const queued = (text: string) =>
-        bubble(text).getByText("Queued", { exact: true });
+      const queued = (text: string) => bubble(text).getByText(waitingLabel);
       await input(page).fill(text);
       await send.click();
       await expect(queued(text)).toBeVisible();
@@ -434,7 +709,7 @@ test(
     const firstRow = page.locator("[data-message][data-role=user]").filter({
       hasText: first,
     });
-    await expect(firstRow.getByText("Queued", { exact: true })).toBeVisible();
+    await expect(firstRow.getByText(waitingLabel)).toBeVisible();
     const firstID = await firstRow.getAttribute("data-message");
     expect(firstID).toBeTruthy();
     const text = "The queued prompt survives reload";
@@ -484,7 +759,7 @@ test(
     const restoredFirst = page.locator(`[data-message="${firstID}"]`);
     await restoredFirst.scrollIntoViewIfNeeded();
     await expect(restoredFirst).toContainText(first);
-    await expect(restoredFirst.getByText("Queued", { exact: true }))
+    await expect(restoredFirst.getByText(waitingLabel))
       .toBeVisible();
     const saved = await checkpoint();
     expect(saved.checkpoint ?? "").not.toContain(first);
@@ -943,7 +1218,7 @@ test("composer.native-client-wins-idle-handoff", tags, async ({
   // the outbox. A readiness check that never posts is not a failed send.
   await state.queue(["The same queued input ran once."]);
   await prompt(page, text);
-  await expect(row.getByText("Queued", { exact: true })).toBeVisible();
+  await expect(row.getByText(waitingLabel)).toBeVisible();
   const messageID = await row.getAttribute("data-message");
   expect(messageID).toBeTruthy();
   await expectPrompt(input(page), "");
@@ -985,7 +1260,7 @@ test.describe("V2 native delivery options", () => {
     };
     const queued = (text: string) =>
       page.locator("[data-role=user]").filter({ hasText: text })
-        .getByText("Queued", { exact: true });
+        .getByText(waitingLabel);
     const native = () => state.native<{ agent: string }>(`/session/${id}`);
     const queue = (chunks: string[], gate?: "held") =>
       state.controller.call<{ gate: string }>("queueScript", {
@@ -1005,6 +1280,9 @@ test.describe("V2 native delivery options", () => {
     const changed =
       "Plan the second queued check without changing the prior turn.";
     const first = await queue(["Build queue item finished."], "held");
+    // Stock V2's selection hook enqueues a synthetic Steer reminder. With
+    // ordinary input admitted as Queue, OpenCode may run that reminder first.
+    if (v2) await queue(["Native Plan reminder acknowledged."]);
     await queue(["Plan queue item finished."]);
     await prompt(page, next);
     await expect(queued(next)).toBeVisible();
@@ -1038,7 +1316,21 @@ test.describe("V2 native delivery options", () => {
         "data-status",
         "idle",
       );
-      expect(await providerRequests(state, true)).toHaveLength(3);
+      const prompts = (await providerRequests(state, true)).map((body) => {
+        const messages: { role: string; content: unknown }[] =
+          JSON.parse(body).messages;
+        const input = [...messages].reverse().find((message) =>
+          message.role === "user"
+        );
+        if (!input) return "unexpected input";
+        return [turn, next, changed].find((text) =>
+          receivedPrompt([{ messages: [input] }], text)
+        ) ??
+          (JSON.stringify(input).includes("You are in Plan mode.")
+            ? "native Plan reminder"
+            : "unexpected input");
+      });
+      expect(prompts).toEqual([turn, next, "native Plan reminder", changed]);
     }
   });
 });
@@ -1095,20 +1387,25 @@ test(
       if (v2) {
         await steer.click();
         const row = page.locator("[data-role=user]").filter({ hasText: next });
-        await expect(row.getByText("Steering", { exact: true })).toBeVisible();
+        await expect(row.getByText(/^Steering at the next step/)).toBeVisible();
+        // Prompt ledger decision: Recall works until the native start, and a
+        // pending V2 steer can still be cancelled by its exact ID.
         await expect(row.getByRole("button", { name: "Recall", exact: true }))
-          .toHaveCount(0);
+          .toBeEnabled();
         // The outbox publishes Steering before the final native POST fence.
         // Release the helper only after native has admitted the steer.
         const messageID = await row.getAttribute("data-message");
+        // Prompt ledger: native admission is the record's accepted state.
         await expect.poll(() =>
           frames.received.some((frame) =>
             frame.t === "session.outbox" && frame.sessionID === id &&
-            (frame.settled as
-              | { messageID: string; state: string }[]
+            (frame.items as
+              | { messageID: string; state: { phase: string } }[]
               | undefined)
               ?.some((item) =>
-                item.messageID === messageID && item.state === "forwarded"
+                item.messageID === messageID &&
+                (item.state.phase === "accepted" ||
+                  item.state.phase === "started")
               )
           )
         ).toBe(true);
@@ -1299,7 +1596,8 @@ test("composer.enqueue-receipt-lost-before-reload", tags, async ({
     );
     await state.queue([answer]);
     await prompt(page, text);
-    await expect(row.getByText("Sending", { exact: true })).toBeVisible();
+    await expect(row.getByText("Sending to OTK", { exact: true }))
+      .toBeVisible();
     const messageID = await row.getAttribute("data-message");
     expect(messageID).toBeTruthy();
     const browserOwnsPrompt = () =>
@@ -1348,7 +1646,8 @@ test("composer.enqueue-receipt-lost-before-reload", tags, async ({
         (frame.outcome as { ok?: boolean } | undefined)?.ok === true
       )
     ).toBe(true);
-    await expect(row.getByText("Sending", { exact: true })).toBeVisible();
+    await expect(row.getByText("Sending to OTK", { exact: true }))
+      .toBeVisible();
     expect(await browserOwnsPrompt()).toBe(true);
     const statusIndex = frames.held.findIndex(({ request }) =>
       isExactOutboxLookup(request)
@@ -1356,7 +1655,7 @@ test("composer.enqueue-receipt-lost-before-reload", tags, async ({
     const original = await row.elementHandle();
     // Deliver only the exact-ID reply. The subscription cannot supply the row.
     frames.held.splice(statusIndex, 1)[0].deliver();
-    await expect(row.getByText("Queued", { exact: true })).toBeVisible();
+    await expect(row.getByText(waitingLabel)).toBeVisible();
     await expect(row).toHaveAttribute("data-message", messageID!);
     expect(await row.evaluate((node, initial) => node === initial, original))
       .toBe(true);
@@ -1409,7 +1708,8 @@ for (const reconnect of [false, true]) {
       await prompt(page, text);
       await settledNativeReply(state, id, answer);
       const row = page.locator("[data-role=user]").filter({ hasText: text });
-      await expect(row.getByText("Sending", { exact: true })).toBeVisible();
+      await expect(row.getByText("Sending to OTK", { exact: true }))
+        .toBeVisible();
       // D116 supersedes the old before-receipt composer assertion. The same
       // unsettled message renders only in its bubble after the synchronous write.
       await expectPrompt(input(page), "");

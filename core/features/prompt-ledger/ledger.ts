@@ -19,7 +19,6 @@ import {
   promptBranchBoundary,
   type PromptDeliveryCapability,
   type PromptEvidence,
-  type PromptOutboxState,
   type PromptReceipt,
   type PublicFailure,
   requestFingerprint,
@@ -56,13 +55,14 @@ import {
 } from "./branch.ts";
 import { decideDelivery, nativeIdle } from "./scheduler.ts";
 import {
-  legacyItem,
-  legacyRecallable,
-  legacySettled,
-  legacyStatus,
+  ledgerItem,
+  ledgerRecallable,
+  ledgerResendable,
+  ledgerStatus,
   nativePromptAbsent,
+  type ProjectionFacts,
   stoppedBeforeStart,
-} from "./legacy-wire.ts";
+} from "./projection.ts";
 
 type Row = LedgerRow<LedgerState>;
 type LedgerChanges = Pick<OutboxFrame, "settled" | "rejection">;
@@ -80,21 +80,23 @@ export function retainedOutboxRejection(
   };
 }
 
-const states = new Set<unknown>([
-  "queued",
-  "forwarding",
-  "uncertain",
-  "rejected",
-  "needs-consent",
-  "forwarded",
-  "recalled",
+const phases = new Set<unknown>([
+  "admitted",
+  "waiting",
+  "handed",
+  "accepted",
+  "started",
+  "settled",
+  "withdrawn",
+  "unknown",
 ]);
 const enqueued = metadataReceipt("prompt-outbox-enqueued", (value) => {
   const row = object(value);
-  if (!states.has(row.state)) throw new TypeError("Invalid outbox receipt");
+  const state = object(row.state);
+  if (!phases.has(state.phase)) throw new TypeError("Invalid ledger receipt");
   return {
     messageID: text(row, "messageID")!,
-    state: row.state as PromptOutboxState,
+    state: state as unknown as LedgerState,
   };
 });
 const recalled = metadataReceipt("prompt-outbox-recalled", (value) => {
@@ -268,6 +270,8 @@ export class PromptLedger implements FrameSource {
   readonly #observing = new Map<string, boolean>();
   readonly #generations = new Map<string, string>();
   readonly #hydrated = new Map<string, string>();
+  /** Prompts shown as Started until their session's run settles. */
+  readonly #started = new Map<string, Set<string>>();
   readonly #unlisten: (() => void)[] = [];
   #lane?: RequestCoordinator;
   #principal = "local";
@@ -283,8 +287,11 @@ export class PromptLedger implements FrameSource {
     for (const id of this.#store.sessions()) this.#sessions.add(id);
     // Level-triggered: every session fact re-runs the decision.
     this.#unlisten.push(index.observe((entry, previous, delta) => {
-      if (!delta && this.#sessions.has(entry.id) && entry !== previous) {
-        this.#pulse(entry.id);
+      if (delta || entry === previous) return;
+      if (this.#sessions.has(entry.id)) this.#pulse(entry.id);
+      if (this.#started.has(entry.id) && nativeIdle(entry)) {
+        this.#started.delete(entry.id);
+        this.#publish(entry.id);
       }
     }));
     this.register();
@@ -343,22 +350,35 @@ export class PromptLedger implements FrameSource {
     };
   }
   frame(id: string | null): OutboxFrame {
-    const view = id ? this.#view(id) : undefined;
+    if (!id) return { t: "session.outbox", sessionID: id, items: [] };
+    const facts = this.#facts(id);
+    const live = this.#sessions.has(id) ? this.#store.live(id) : [];
+    // A prompt that started stays visible as Started until its run settles.
+    const started = [...this.#started.get(id) ?? []].flatMap((messageID) => {
+      const row = this.#store.get(id, messageID);
+      return row?.state.phase === "started" ? [row] : [];
+    });
     return {
       t: "session.outbox",
       sessionID: id,
-      items: (id && this.#sessions.has(id) ? this.#store.live(id) : [])
-        .flatMap((row) => {
-          const item = legacyItem(row, this.#unpack(row).parts, view!);
-          return item ? [item] : [];
-        }),
+      items: [...live, ...started].map((row) => this.#item(row, facts)),
     };
   }
 
-  #view(id: string) {
+  #item(row: Row, facts = this.#facts(row.sessionID)) {
+    return ledgerItem(
+      row,
+      row.payloadRef ? this.#unpack(row).parts : [],
+      facts,
+      this.#store.successor(row.sessionID, row.messageID),
+    );
+  }
+
+  #facts(id: string): ProjectionFacts {
     return {
       idle: this.#idle(id),
       checkable: this.#supportsExactCheck(id),
+      delivery: this.#delivery(id),
     };
   }
 
@@ -383,11 +403,7 @@ export class PromptLedger implements FrameSource {
   #status(target: OutboxID): OutboxStatus | null {
     const row = this.#store.get(target.sessionID, target.messageID);
     if (!row) return null;
-    return legacyStatus(
-      row,
-      row.payloadRef ? this.#unpack(row).parts : [],
-      this.#view(target.sessionID),
-    );
+    return ledgerStatus(row, row.payloadRef ? this.#item(row) : undefined);
   }
 
   /** Load reconciliation observes existing custody without changing a record. */
@@ -477,11 +493,7 @@ export class PromptLedger implements FrameSource {
             );
           }
           this.#after(tx, input.sessionID);
-          const row = this.#store.get(input.sessionID, input.messageID)!;
-          return {
-            messageID: input.messageID,
-            state: legacyStatus(row, [], this.#view(input.sessionID)).state,
-          };
+          return { messageID: input.messageID, state };
         }, enqueued);
       },
     });
@@ -556,26 +568,57 @@ export class PromptLedger implements FrameSource {
         };
       },
       execution: localExecution(scope, recalled),
-      handler: (ctx, target) =>
-        localWrite(ctx, (tx) => {
-          const rows = target.messages.flatMap((messageID) => {
+      handler: async (ctx, target) => {
+        const rows = () =>
+          target.messages.flatMap((messageID) => {
             const row = this.#store.get(target.sessionID, messageID);
-            return row?.payloadRef ? [row] : [];
+            return row ? [row] : [];
           });
+        const recalledAlready = (row: Row) =>
+          row.state.phase === "withdrawn" && row.state.by !== "discard";
+        let current = rows();
+        if (current.length !== target.messages.length) {
+          return { recalled: false };
+        }
+        // A replayed Recall finds its own completed withdrawal.
+        if (current.every(recalledAlready)) return { recalled: true };
+        const pending = current.filter((row) =>
+          row.state.phase === "accepted" && this.#recallable(row)
+        );
+        if (pending.length && current.length === 1) {
+          const wait = <T>(work: Promise<T>) =>
+            ctx.execution?.wait?.(work) ?? work;
+          await wait(this.#withdrawNative(pending[0]));
+          return localWrite(
+            ctx,
+            () => ({ recalled: rows().every(recalledAlready) }),
+            recalled,
+          );
+        }
+        return localWrite(ctx, (tx) => {
+          current = rows();
           if (
-            rows.length !== target.messages.length ||
-            rows.some((row) => !this.#recallable(row))
+            current.some((row) =>
+              !this.#recallable(row) || row.state.phase === "accepted"
+            )
           ) return { recalled: false };
-          for (const row of rows) {
+          for (const row of current) {
             this.#write(row, { type: "withdrawn", by: "recall" }, tx);
           }
           this.#after(
             tx,
             target.sessionID,
-            rows.map(({ messageID }) => ({ messageID, state: "recalled" })),
+            current.map(({ messageID, state }) => ({
+              messageID,
+              state: ledgerTransition(state, {
+                type: "withdrawn",
+                by: "recall",
+              }),
+            })),
           );
           return { recalled: true };
-        }, recalled),
+        }, recalled);
+      },
     });
     rpc.register("session.outbox.retry", {
       legacyCapability: "prompt",
@@ -612,17 +655,23 @@ export class PromptLedger implements FrameSource {
     if (db.availability.status().degraded) this.storageRecovered();
   }
 
-  /** Retire dispatch eligibility before the native abort can publish idle.
-   * Leave the input available for the normal durable Recall handoff. */
-  stopPending(id: string): void {
+  /** Retire dispatch eligibility before the native abort can publish idle,
+   * and cancel native pending prompts by exact ID (promotion may win). The
+   * input stays for the normal durable Recall handoff. Runs inside the
+   * session's own native effect, so it does not take the ledger lane. */
+  async stopPending(id: string): Promise<void> {
+    const stop = { type: "stopped", reason: stoppedBeforeStart } as const;
     this.#store.db.write((tx) => {
       for (const row of this.#store.live(id)) {
-        if (ledgerLocal(row.state)) {
-          this.#write(row, { type: "refused", reason: stoppedBeforeStart }, tx);
-        }
+        if (ledgerLocal(row.state)) this.#write(row, stop, tx);
       }
       this.#after(tx, id);
     });
+    for (const row of this.#store.live(id)) {
+      if (row.state.phase === "accepted" && this.#recallable(row)) {
+        await this.#withdrawNative(row, stop, false);
+      }
+    }
   }
 
   #unpack(row: Row): OutboxPrompt {
@@ -631,14 +680,44 @@ export class PromptLedger implements FrameSource {
   /** An explicit Send again is offered only where delivery stays unknown
    * without an exact native check, and only once. */
   #resendable(row: Row): boolean {
-    return row.state.phase === "unknown" &&
-      row.state.evidence === "not-in-history" &&
-      this.#idle(row.sessionID) &&
-      !this.#supportsExactCheck(row.sessionID) &&
-      !this.#store.successor(row.sessionID, row.messageID);
+    return ledgerResendable(
+      row.state,
+      this.#facts(row.sessionID),
+      this.#store.successor(row.sessionID, row.messageID),
+    );
   }
   #recallable(row: Row): boolean {
-    return legacyRecallable(row.state, this.#idle(row.sessionID));
+    return ledgerRecallable(row.state, this.#facts(row.sessionID));
+  }
+
+  /** Cancel an exact native pending input in the session's own lane, after
+   * any handoff in flight. Promotion may win the race: then it started. */
+  async #withdrawNative(
+    row: Row,
+    cancelled: LedgerFact = { type: "withdrawn", by: "native-cancel" },
+    lane = true,
+  ): Promise<void> {
+    const target = this.rpc.context.sessionTarget(row.sessionID);
+    const port = capability(target, "prompt");
+    if (!port.withdraw) return;
+    const withdraw = () => port.withdraw!(row.sessionID, row.messageID);
+    const receipt = this.#lane && lane
+      ? await this.#lane.sessionEffect(
+        this.#principal,
+        row.sessionID,
+        this.#stop.signal,
+        withdraw,
+      )
+      : await withdraw();
+    const latest = this.#store.get(row.sessionID, row.messageID);
+    if (!latest) return;
+    if (receipt.state === "withdrawn" || receipt.state === "absent") {
+      // Absent after a definite native admission is the same cancellation:
+      // the input is neither pending nor in history.
+      this.#apply(latest, cancelled);
+    } else if (receipt.state === "started") {
+      this.#apply(latest, { type: "started", evidence: "native-promotion" });
+    }
   }
   #idle(id: string): boolean {
     return this.rpc.harnessConnected(this.index.projectInstance(id)) &&
@@ -688,7 +767,15 @@ export class PromptLedger implements FrameSource {
     if (fact.type !== "hold" && fact.type !== "deferred") {
       this.#pulse(row.sessionID);
     }
-    const settled = legacySettled(row.messageID, row.state, next);
+    if (next.phase === "started") {
+      const shown = this.#started.get(row.sessionID) ?? new Set<string>();
+      shown.add(row.messageID);
+      this.#started.set(row.sessionID, shown);
+    }
+    const settled = next.phase === "withdrawn" ||
+        next.phase === "settled" && next.result === "ok"
+      ? [{ messageID: row.messageID, state: next }]
+      : undefined;
     this.#publish(
       row.sessionID,
       settled
@@ -817,9 +904,10 @@ export class PromptLedger implements FrameSource {
     const evidence = await this.#exactEvidence(row, signal, target);
     signal.throwIfAborted();
     if (!this.#sameObservation(row)) return;
-    // An admitted record's later absence is cancellation or promotion racing
-    // the read; only an unknown handoff may conclude absence.
-    if (evidence.state === "absent" && row.state.phase !== "unknown") return;
+    // Absence at one observation is not proof: an in-flight POST can still
+    // land, and an admitted item can be racing promotion. Only an explicit
+    // Check send concludes it.
+    if (evidence.state === "absent") return;
     this.#observed(row, evidence);
   }
 
@@ -984,6 +1072,13 @@ export class PromptLedger implements FrameSource {
       if (decision.kind === "hold") {
         this.#apply(row, { type: "hold", reason: decision.reason });
       } else if (decision.kind === "hand" && target) {
+        // Waiting is not work: behind the session's operation in flight (a
+        // compaction, a revert) hold with that reason; the next session fact
+        // decides again.
+        if (this.#lane?.sessionEffectPending(this.#principal, id)) {
+          this.#apply(row, { type: "hold", reason: "session-operation" });
+          continue;
+        }
         await this.#handoff(row, decision.mode, target, delivery);
         return;
       }

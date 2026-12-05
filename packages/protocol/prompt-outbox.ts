@@ -22,14 +22,8 @@ export function promptBranchBoundary(session: ContentSession): string | null {
   ]);
 }
 export type OutboxID = Pick<OutboxPrompt, "sessionID" | "messageID">;
-export type PromptOutboxState =
-  | "queued"
-  | "forwarding"
-  | "forwarded"
-  | "uncertain"
-  | "rejected"
-  | "needs-consent"
-  | "recalled";
+/** One Prompt Ledger record as the browser sees it. The state is the fact;
+ * the flags are what the ledger would accept now, so the bubble never guesses. */
 export interface OutboxItem {
   messageID: string;
   createdAt: number;
@@ -39,30 +33,41 @@ export interface OutboxItem {
     name: string;
     mime: string;
   })[];
-  state: Exclude<PromptOutboxState, "recalled" | "forwarded">;
   intent: "queue" | "steer";
-  reason?: string;
-  /** Exact post-handoff absence, not a pre-handoff rejection or a retry. */
-  recoverDraft?: true;
+  state: import("./prompt-ledger.ts").LedgerState;
+  /** Recall would take this record back now (OTK's copy or native pending). */
+  recallable?: true;
+  /** Exact native evidence can resolve this unknown delivery. */
   checkable?: true;
-  notConfirmed?: true;
+  /** Explicit Send again may create a new linked intent (decision 3). */
+  resendable?: true;
+  /** The branch boundary a consent hold is bound to. */
   consentBoundary?: string;
+  /** This intent repeats an unconfirmed one (Send again). */
+  linkedTo?: string;
+  /** The intent an explicit Send again created from this one. */
+  resentAs?: string;
 }
 export interface OutboxFrame {
   t: "session.outbox";
   sessionID: string | null;
   items: OutboxItem[];
-  settled?: readonly { messageID: string; state: "forwarded" | "recalled" }[];
+  /** Records that left this frame, with the state they left in. */
+  settled?: readonly {
+    messageID: string;
+    state: import("./prompt-ledger.ts").LedgerState;
+  }[];
   /** Live ERR5 notification reference, not a second retained failure. */
   rejection?: { messageID: string; failure: PublicFailure };
 }
 export interface OutboxWriteReceipt {
   messageID: string;
-  state: PromptOutboxState;
+  state: import("./prompt-ledger.ts").LedgerState;
 }
 export interface OutboxStatus {
-  state: PromptOutboxState;
+  state: import("./prompt-ledger.ts").LedgerState;
+  /** The fingerprint a re-Send of this recalled identity must name. */
   afterRecall?: string;
-  /** Same active row as the session view; terminal records have no payload. */
+  /** Same record as the session view while the ledger holds its input. */
   item?: OutboxItem;
 }

@@ -769,6 +769,9 @@ export function createShellState(
         actions.projectRestoredPrompt(target, record);
       }
     },
+    deleted(target, record) {
+      actions.ledger(target).clearLocal(record.messageID);
+    },
     orphan(target, record) {
       drafts.prompts?.parkOrphan(
         record,
@@ -778,7 +781,7 @@ export function createShellState(
             : "a removed server"),
       );
       if (hasServer(target.sidecarId)) {
-        actions.delivery(target).clearLocalPrompt(record.messageID);
+        actions.ledger(target).clearLocal(record.messageID);
       }
     },
     restore: restorePromptFromStorage,

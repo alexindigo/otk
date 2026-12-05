@@ -51,6 +51,7 @@ const sessionWide = new Set<WaitReason>([
   "activity-unknown",
   "waiting-for-user",
   "current-reply",
+  "session-operation",
 ]);
 
 /** A prompt behind a held one waits for the same session condition, or for

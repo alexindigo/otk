@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { HarnessError } from "@otk/harness";
 import {
+  ledgerDelivered,
   type OutboxID,
   type OutboxStatus,
   type PromptEvidence,
@@ -139,7 +140,7 @@ export async function reconcileStorageBatch(
       const known = read.outbox(probe);
       if (known) {
         result.push(
-          known.state === "forwarded"
+          ledgerDelivered(known.state)
             ? { state: "settled" }
             : { state: "current", outbox: known },
         );
@@ -154,7 +155,7 @@ export async function reconcileStorageBatch(
       const current = read.outbox(probe);
       if (current) {
         result.push(
-          current.state === "forwarded"
+          ledgerDelivered(current.state)
             ? { state: "settled" }
             : { state: "current", outbox: current },
         );

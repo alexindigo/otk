@@ -8,6 +8,7 @@ import {
   createTranscriptProjection,
   type InboxRpc,
   IntentGroup,
+  ledgerOutcome,
   RequestTracker,
   type TabInput,
 } from "@otk/client";
@@ -256,4 +257,16 @@ Deno.test("session submission reports directory failure without dropping native 
   assertEquals(admitted, true);
   assertEquals((await reported.promise as Error).message, "No directory");
   assertEquals(f.calls, []);
+});
+
+Deno.test("a ledger admission is accepted only by its own receipt", () => {
+  const receipt = {
+    outbox: { messageID: "msg_a", state: { phase: "admitted" as const } },
+  };
+  assertEquals(ledgerOutcome("msg_a", receipt), {
+    kind: "accepted",
+    messageID: "msg_a",
+  });
+  assertEquals(ledgerOutcome("msg_b", receipt).kind, "refused");
+  assertEquals(ledgerOutcome("msg_a", null).kind, "refused");
 });

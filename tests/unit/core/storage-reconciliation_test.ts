@@ -83,7 +83,9 @@ Deno.test("batch checks a shared session once, tracks exact native absence and p
         return Promise.resolve(id === sessionID ? "exists" : "orphan");
       },
       outbox: (id) =>
-        id.messageID === exact.messageID ? { state: "queued" } : null,
+        id.messageID === exact.messageID
+          ? { state: { phase: "admitted" } }
+          : null,
       prompt({ messageID }) {
         checks.push(messageID);
         return Promise.resolve({
@@ -93,7 +95,7 @@ Deno.test("batch checks a shared session once, tracks exact native absence and p
     }),
     [
       { state: "current" },
-      { state: "current", outbox: { state: "queued" } },
+      { state: "current", outbox: { state: { phase: "admitted" } } },
       { state: "absent" },
       { state: "unavailable" },
       { state: "orphan" },
