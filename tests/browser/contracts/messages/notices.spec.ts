@@ -73,7 +73,7 @@ test.describe("V1 records", () => {
     await expect(prompt.locator("footer")).toHaveCount(1);
     const failed = page.locator('[data-message="task-notice"]');
     await expect(failed.locator(".otk-native-record")).toHaveClass(/is-error/);
-    await failed.getByRole("button", { name: /Task failed/ }).click();
+    await failed.getByRole("button", { name: /Helper failed/ }).click();
     await expect(failed.locator(".otk-failure-reason")).toHaveText(
       "The usage limit has been reached",
     );
@@ -289,8 +289,7 @@ test.describe("V2 records", () => {
       await expect(failed.getByRole("img", { name: "Failed" })).toBeVisible();
       await expect(
         failed.getByRole("button", {
-          name: "Open task details",
-          exact: true,
+          name: /^Open helper session(?:$|:)/,
         }),
       )
         .toBeVisible();

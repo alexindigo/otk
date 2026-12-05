@@ -54,7 +54,7 @@ test("sessions.real-task-progress-helper-parent-history-and-draft", {
   await expect(task.locator(".otk-tool-state")).toContainText(
     "First inspection",
   );
-  await expect(task.locator(".otk-task-card")).toContainText("Open task");
+  await expect(task.locator(".otk-task-card")).toContainText("Open helper");
   await expect(task.locator(".otk-task-card")).toContainText("bash");
   await expect(page.locator(".otk-permission-dock")).toBeVisible();
   await page.locator(".otk-permission-actions > button").first().click();

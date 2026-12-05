@@ -45,7 +45,7 @@ test("sessions.running-helper-recovers-after-sidecar-restart", {
   await openLatestWork(page);
   const running = page.locator("[data-tool=task][data-tool-status=running]");
   const task = running.locator(".otk-task-card");
-  await expect(task).toContainText("Open task");
+  await expect(task).toContainText("Open helper");
   await expect(task).toContainText("0 tool calls");
   const children = await state.native<{ id: string }[]>(
     `/session/${parent.id}/children`,
@@ -64,7 +64,7 @@ test("sessions.running-helper-recovers-after-sidecar-restart", {
   await expect(page.getByRole("region", { name: "Transcript", exact: true }))
     .toHaveAttribute("aria-busy", "false");
   // Only the running call can satisfy these; the provider is not released yet.
-  await expect(task).toContainText("Open task");
+  await expect(task).toContainText("Open helper");
   await expect(task).toContainText("0 tool calls");
   await task.click();
   await expect(page).toHaveURL(new RegExp(`${childID}$`));

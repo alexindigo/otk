@@ -468,7 +468,12 @@ lookups. This reply uses canonical working time and completed endpoints; Session
 now is explicitly the live session's supervision. Unknown timing stays unknown.
 Hover/focus detail, click pinning, anchoring and dismissal belong to Popover,
 not the pill. Available session/model facts retain their scope; a session click
-uses the same guarded navigation as the existing Open task action.
+uses the same guarded navigation as Open helper. Row previews use Popover's
+native below-first placement, flip above when clipped, and own clicks on their
+painted face. Touching edges bridge pointer travel between anchor and preview;
+leaving both by pointer or focus dismisses it. The Agent and Session fields use
+session facts, not the trigger label or a raw ID. Session now reports own
+execution evidence rather than treating a cleared attention lamp as idle.
 
 Reply footers show outcome instants independently of working-duration
 availability. A native `outcomeTime` is shown in local time for success, failure
