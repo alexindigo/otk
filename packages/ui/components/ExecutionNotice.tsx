@@ -5,7 +5,7 @@ import type {
   PendingTaskMember,
 } from "@otk/client";
 import { Show } from "solid-js";
-import ComposerNotice from "./ComposerNotice.tsx";
+import NoticeFrame from "./NoticeFrame.tsx";
 import ExecutionStatus from "./ExecutionStatus.tsx";
 import ActionButton from "./ActionButton.tsx";
 import "./ExecutionNotice.css" with { type: "text" };
@@ -20,7 +20,7 @@ export function WaitingExecutionNotice(props: {
   const ready = () => props.member.phase === "ready";
   const label = () => props.member.label;
   return (
-    <ComposerNotice>
+    <NoticeFrame>
       <div class="otk-execution-notice">
         <ExecutionStatus
           status={failed() ? "error" : ready() ? "ready" : "starting"}
@@ -61,7 +61,7 @@ export function WaitingExecutionNotice(props: {
           </Show>
         </div>
       </div>
-    </ComposerNotice>
+    </NoticeFrame>
   );
 }
 
@@ -69,7 +69,7 @@ export function StoppedExecutionNotice(
   props: { owner: ExecutionIndicator; start: ActionControl },
 ) {
   return (
-    <ComposerNotice>
+    <NoticeFrame>
       <div class="otk-execution-notice">
         <ExecutionStatus
           status={props.owner.status ?? "stopped"}
@@ -84,6 +84,6 @@ export function StoppedExecutionNotice(
           Start
         </ActionButton>
       </div>
-    </ComposerNotice>
+    </NoticeFrame>
   );
 }

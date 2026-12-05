@@ -193,8 +193,8 @@ glyphs borrow the theme's UI font and escape it when serializing SVG. Exact
 usage counts and elapsed clocks delegate to the shared client formatters.
 
 `OperationFeedback`, `FieldFeedback` and `PaneState` consume client `Feedback`
-data and callbacks only. OperationFeedback supplies a row inside the caller's
-single joined ComposerNotice. FieldFeedback preserves its empty one-line field
+data and callbacks only. OperationFeedback supplies a `NoticeRow` inside the
+caller's joined `NoticeFrame`. FieldFeedback preserves its empty one-line field
 track or two-line action track in normal flow; callers associate its ID with
 their actual field. Form owns one feedback region after its actions, including
 field failures; native fields borrow that region's ID and retain field-specific
@@ -1636,10 +1636,12 @@ choice in the existing joined ComposerNotice: Save copy, Send anyway and Cancel.
 It uses informational shared feedback for the confirmation and ordinary failure
 feedback if saving fails. The draft stays intact while the choice waits.
 
-Primary notice content shares `ComposerNoticeRow`: error and fork facts use one
-control-height row with the same leading icon slot and flex-centred content.
-Error reasons are plain text in that row, not paragraphs with independent
-margins or placement. The joined frame remains owned by ComposerNotice.
+`NoticeFrame` owns the joined in-flow notice; `NoticeRow` owns its content,
+icon, action and announcement slots. `ComposerNotice` and `ComposerNoticeRow`
+are public aliases for those same components. Error and fork facts use the same
+control-height row, not paragraphs with independent margins or placement. Saved
+draft choices remain content in that frame. Revert history uses the existing
+`ActivityGroup` disclosure, not a second notice frame.
 
 Undo previous prompt and Redo share that same client owner through palette
 commands and `/undo` / `/redo` aliases. Undo can interrupt root-session work
