@@ -26,9 +26,12 @@ const snapshot = (): InboxSnapshot => ({
 
 Deno.test("a combined Open update settles both Close and Open by exact request tag", async () => {
   const keys = ["close", "reopen"];
+  const saved = Promise.withResolvers<void>();
   const model = createInbox({
-    call: ((_method: unknown, params: { opened: boolean }) =>
-      Promise.resolve(params.opened)) as InboxRpc["call"],
+    call: (async (_method: unknown, params: { opened: boolean }) => {
+      await saved.promise;
+      return params.opened;
+    }) as InboxRpc["call"],
     intent: () => ({ clientID: "ui", key: keys.shift()! }),
   });
   const changes: unknown[] = [];
@@ -54,7 +57,11 @@ Deno.test("a combined Open update settles both Close and Open by exact request t
   assertEquals(model.openedMarks().has(sessionID), false);
   const reopen = model.setOpened(sessionID, true);
   assertEquals(model.openedMarks().get(sessionID), { pendingOrder: 2 });
-  await Promise.all([close, reopen]);
+  model.receive({
+    t: "inbox.opened",
+    generation: "a",
+    echoes: [{ sessionID, request: { clientID: "other", key: "reopen" } }],
+  });
   assertEquals(model.openedMarks().get(sessionID), { pendingOrder: 2 });
 
   model.receive({
@@ -64,12 +71,7 @@ Deno.test("a combined Open update settles both Close and Open by exact request t
     revision: 1,
     ops: [{ op: "entity.upsert", value: { ...value, openedAt: 200 } }],
   });
-  model.receive({
-    t: "inbox.opened",
-    generation: "a",
-    echoes: [{ sessionID, request: { clientID: "other", key: "reopen" } }],
-  });
-  assertEquals(model.openedMarks().get(sessionID), { pendingOrder: 2 });
+  assertEquals(model.openedMarks().get(sessionID), { openedAt: 200 });
   const echoes = [
     { sessionID, request: { clientID: "ui", key: "close" } },
     { sessionID, request: { clientID: "ui", key: "reopen" } },
@@ -88,8 +90,60 @@ Deno.test("a combined Open update settles both Close and Open by exact request t
     tasks: false,
     discovery: false,
   });
+  saved.resolve();
+  assertEquals(await Promise.all([close, reopen]), [false, true]);
   model.stop();
 });
+
+for (const recoveredFirst of [true, false]) {
+  Deno.test(`a lost Close echo cannot mask a server reopen (receipt ${recoveredFirst ? "before" : "after"} baseline)`, async () => {
+    const result = Promise.withResolvers<boolean>();
+    const model = createInbox({
+      call: (() => result.promise) as InboxRpc["call"],
+      intent: () => ({ clientID: "ui", key: "close" }),
+    });
+    const sessionID = "tstv1-helper";
+    const value: EntityState = {
+      id: sessionID,
+      kind: "session",
+      state: "none",
+      previous: "none",
+      opened: true,
+      openedAt: 100,
+      counts: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+    };
+    const key = entityKey("session", sessionID);
+    model.receive({
+      t: "inbox.snapshot",
+      generation: "a",
+      revision: 0,
+      inbox: { ...snapshot(), entities: { [key]: value } },
+    });
+    const close = model.setOpened(sessionID, false);
+    assertEquals(model.openedMarks().has(sessionID), false);
+    await Promise.resolve(); // dispatch the Close, but withhold its result and echo
+    model.receive({ t: "welcome" } as Parameters<typeof model.receive>[0]);
+    if (recoveredFirst) {
+      result.resolve(false);
+      assertEquals(await close, false);
+      assertEquals(model.openedMarks().has(sessionID), false);
+    }
+    model.receive({
+      t: "inbox.snapshot",
+      generation: "b",
+      revision: 0,
+      inbox: {
+        ...snapshot(),
+        entities: { [key]: { ...value, openedAt: 200 } },
+      },
+    });
+    assertEquals(model.openedMarks().get(sessionID), { openedAt: 200 });
+    result.resolve(false); // recovered Close receipt, not a fresh Close
+    assertEquals(await close, false);
+    assertEquals(model.openedMarks().get(sessionID), { openedAt: 200 });
+    model.stop();
+  });
+}
 
 Deno.test("a scoped task answer follows accepted snapshot and summary rekeys", () => {
   const scope = "/checkout/subdir";

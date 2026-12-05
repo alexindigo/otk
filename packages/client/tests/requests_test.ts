@@ -101,6 +101,38 @@ for (const method of ["terminal.create", "terminal.close"] as const) {
     assertEquals(resumed.some(({ t }) => t === "request"), false);
     reload.stop();
   });
+
+  Deno.test(`${method} rejects a restored choice before sending controls under another principal`, async () => {
+    const params = method === "terminal.create"
+      ? { sessionID: "tstv1-a", cols: 80, rows: 24 }
+      : { sessionID: "tstv1-a", terminalID: "42" };
+    const sent: RequestControl[] = [];
+    const tracker = new RequestTracker({
+      principal: "replacement",
+      send: (frame) => sent.push(frame),
+    });
+    tracker.connect({ id: "replacement-window", expiresAt: 20 }, 2);
+    const restored = tracker.capture(method, params, {
+      presentation: "feature-owned",
+      choice: {
+        admission: { window: "original-window", principal: "original" },
+        dispatched() {
+          throw new Error("A mismatched choice cannot dispatch");
+        },
+      },
+    });
+    // Observe settlement without a timer or a server response.
+    const outcome = await Promise.race([
+      restored.result.then(() => "resolved", () => "rejected"),
+      Promise.resolve().then(() => "pending"),
+    ]);
+    assertEquals(outcome, "rejected");
+    restored.retry();
+    restored.release();
+    tracker.connect({ id: "original-window", expiresAt: 30 }, 2, "original");
+    assertEquals(sent, []);
+    tracker.stop();
+  });
 }
 
 Deno.test("tracker preserves captured intent across disconnect, replay and same-key retry", async () => {
@@ -306,6 +338,33 @@ Deno.test("principal replacement keeps another identity's pending actions authen
   tracker.connect(window, 2, "original");
   assertEquals(sent.at(-1)?.t, "request.resume");
   assertEquals(operation.state.connection, "connected");
+  tracker.stop();
+});
+
+Deno.test("principal replacement also settles in-flight and unsent feature saves locally", async () => {
+  const sent: RequestControl[] = [];
+  const tracker = new RequestTracker({ send: (frame) => sent.push(frame) });
+  tracker.connect({ id: "original-window", expiresAt: 10 }, 2, "original");
+  const save = () =>
+    tracker.capture("terminal.close", {
+      sessionID: "tstv1-a",
+      terminalID: "42",
+    }, {
+      presentation: "feature-owned",
+      choice: { dispatched() {} },
+    });
+  const submitted = save();
+  assertEquals(sent.map(({ t }) => t), ["request"]);
+  tracker.disconnect();
+  const unsent = save();
+  tracker.connect({ id: "replacement-window", expiresAt: 20 }, 2, "other");
+  for (const operation of [submitted, unsent]) {
+    assertEquals(operation.state.phase, "released");
+    await assertRejects(() => operation.result, Error, "another user");
+    operation.retry();
+    operation.release();
+  }
+  assertEquals(sent.map(({ t }) => t), ["request"]);
   tracker.stop();
 });
 
