@@ -645,11 +645,34 @@ test("retained history RPC delegates an opaque page and rejects invalid or unsup
       { before: undefined, scope },
       undefined,
     ]);
+    const single = { messageIDs: ["reply"], bodyOnly: true };
+    await rpc.dispatch("history.messages", {
+      sessionID: "tstv1-one",
+      scope: single,
+    });
+    assertEquals(calls[2], [
+      "tstv1-one",
+      { before: undefined, scope: single },
+      undefined,
+    ]);
+    await assertRejects(() =>
+      rpc.dispatch("history.messages", {
+        sessionID: "tstv1-one",
+        before: "opaque",
+        scope: single,
+      })
+    );
     for (
-      const invalid of [{ messageIDs: [""] }, { messageIDs: "prompt" }, {
-        messageIDs: [],
-        validate: "yes",
-      }]
+      const invalid of [
+        { messageIDs: [""] },
+        { messageIDs: "prompt" },
+        {
+          messageIDs: [],
+          validate: "yes",
+        },
+        { ...single, messageIDs: ["prompt", "reply"] },
+        { ...single, validate: true },
+      ]
     ) {
       await assertRejects(() =>
         rpc.dispatch("history.messages", {
@@ -663,7 +686,7 @@ test("retained history RPC delegates an opaque page and rejects invalid or unsup
     await assertRejects(() =>
       unsupported.dispatch("history.messages", { sessionID: "tstv1-one" })
     );
-    assertEquals(calls.length, 2);
+    assertEquals(calls.length, 3);
   } finally {
     f.inbox.close();
     f.db.close();

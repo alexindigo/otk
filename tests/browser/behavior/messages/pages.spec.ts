@@ -460,6 +460,39 @@ test(
     expect(capture.sent.filter(({ frame }) => frame.method === "usage.get"))
       .toHaveLength(0);
     await expect(page.locator(".otk-composer-notice")).toHaveCount(0);
+    const copy = page.locator('[data-message-command="reply.copy"]');
+    await expect(copy).toBeDisabled();
+    await expect(copy).toHaveAccessibleDescription(/Loading text\.\.\./);
+    const beforeCopyFocus = capture.sent.length;
+    // Exercise preparation alone. Letting focus scroll the transcript also
+    // gives the normal paging owner a new reader range to acquire.
+    await copy.evaluate((button: HTMLElement) =>
+      button.focus({ preventScroll: true })
+    );
+    await expect(copy).toBeFocused();
+    await expect(copy).toBeDisabled();
+    expect(
+      capture.sent.slice(beforeCopyFocus).filter(({ frame }) =>
+        frame.method === "session.messages" ||
+        frame.method === "history.messages"
+      ),
+    ).toHaveLength(0);
+    const assistant = page.locator("[data-message][data-role=assistant]");
+    const segments = assistant.getByRole("list", {
+      name: "Reply segments",
+      exact: true,
+    });
+    while (
+      Number(await segments.getAttribute("data-acquired-count")) <
+        markers.length
+    ) {
+      const count = await segments.getAttribute("data-acquired-count");
+      await scrollTranscript(page, false);
+      await wheelTranscript(page, -120);
+      await expect(segments).not.toHaveAttribute("data-acquired-count", count!);
+    }
+    await scrollTranscript(page, true);
+    await expect(copy).toBeEnabled();
     await trigger.hover();
     await expect(page.locator(".otk-usage-breakdown tbody tr")).toHaveCount(
       102,
@@ -471,13 +504,26 @@ test(
     expect(typeof details[0].frame.params?.turnID).toBe("string");
     await page.keyboard.press("Escape");
     await expect(page.locator(".otk-turn-usage :popover-open")).toHaveCount(0);
-    await page.locator('[data-message-command="reply.copy"]').click();
+    await page.evaluate(() => {
+      const write = navigator.clipboard.writeText.bind(navigator.clipboard);
+      navigator.clipboard.writeText = (text) => {
+        document.documentElement.dataset.copyGesture = String(
+          globalThis.event?.type === "click" && globalThis.event.isTrusted &&
+            navigator.userActivation.isActive,
+        );
+        return write(text);
+      };
+    });
+    await copy.click();
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText()))
       .toBe(markers.join("\n\n"));
+    await expect(page.locator("html")).toHaveAttribute(
+      "data-copy-gesture",
+      "true",
+    );
     await expect(page.locator("[data-role=assistant] .otk-message-footer"))
       .toHaveCount(1);
     // D74 keeps the 102 prose segments separate from the bounded Work strip.
-    const assistant = page.locator("[data-message][data-role=assistant]");
     await expect(assistant.getByRole("list", {
       name: "Reply segments",
       exact: true,

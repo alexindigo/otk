@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
+import { HarnessError } from "@otk/harness";
 import { Transcript } from "../transcript.ts";
 import { factsFrom, scalarMessage } from "../transcript-reads.ts";
 import type { V2Client } from "../client.ts";
@@ -141,6 +142,25 @@ Deno.test("a cold V2 witness-only snapshot reads the staged boundary without acq
     assertEquals(validation.session.revert?.boundaryID, "p");
     assertEquals(validation.items, []);
     assertEquals(validation.revisions, { p: 0 });
+  } finally {
+    await t.stop();
+  }
+});
+
+Deno.test("V2 single-body history does not fall back to reconstructing missing context", async () => {
+  const { t, id, reads, scans } = fixture({ messageID: "p" });
+  try {
+    const error = await assertRejects(
+      () =>
+        t.snapshot(id, undefined, undefined, {
+          messageIDs: ["p"],
+          bodyOnly: true,
+        }),
+      HarnessError,
+    );
+    assertEquals(error.code, "unsupported");
+    assertEquals(reads, []);
+    assertEquals(scans(), 0);
   } finally {
     await t.stop();
   }

@@ -21,6 +21,7 @@ import {
   TranscriptRecords,
 } from "../features/transcript-context.tsx";
 import { replyCopyTarget } from "../features/content-target.ts";
+import { bindReplyCopy } from "../features/reply-copy.ts";
 import { contextTarget } from "./context-target.ts";
 import { ChevronIcon } from "./ChromeIcons.tsx";
 import ActionButton from "./ActionButton.tsx";
@@ -109,7 +110,12 @@ export default function WorkPanelView(props: {
   prefs: Preferences;
   records?: Pick<
     TranscriptOwner,
-    "state" | "interaction" | "nativeSource" | "projection" | "source"
+    | "state"
+    | "interaction"
+    | "nativeSource"
+    | "projection"
+    | "prepareSource"
+    | "residentSource"
   >;
   read?: Pick<WorkRead, "shown" | "reply" | "runs" | "title" | "mountKey">;
   entry?: IndexEntry;
@@ -169,23 +175,33 @@ export default function WorkPanelView(props: {
     messageID: reply()?.message.id,
     directory: entry()?.directory,
   });
-  const replyTarget = contextTarget(() => {
-    const value = reply()!;
-    const owner = records()!;
-    const preferences = prefs();
+  const copy = createMemo(() => {
+    const value = reply(), owner = records();
+    if (!value || !owner) return;
+    const projectText = (part: import("@otk/protocol").Part) =>
+      parts.presentation(part, prefs()).text;
+    const text = createMemo(() =>
+      owner.residentSource?.(value.message.id, projectText)
+    );
+    const binding = bindReplyCopy(
+      text,
+      () => owner.prepareSource?.(value.message.id, projectText),
+    );
     return {
-      kind: "reply",
-      data: replyCopyTarget(
-        identity(),
-        replySourceIncomplete(owner, value, props.exhausted) ||
-          !!work()?.copyable(),
-        () =>
-          owner.source(
-            value.message.id,
-            (part) => parts.presentation(part, preferences).text,
-          ),
-      ),
+      prepare: binding.prepare,
+      target: () =>
+        replyCopyTarget(
+          identity(),
+          replySourceIncomplete(owner, value, props.exhausted) ||
+            !!work()?.copyable(),
+          binding,
+        ),
     };
+  });
+  const prepareCopy = () => copy()?.prepare();
+  const replyTarget = contextTarget(() => {
+    prepareCopy();
+    return { kind: "reply", data: copy()?.target() };
   });
   let workHome: HTMLElement | undefined;
   const focusHome = () => focusControl(workHome, { preventScroll: true });
@@ -222,7 +238,12 @@ export default function WorkPanelView(props: {
         }
       >
         {(owner) => (
-          <div class="otk-work-panel-reply" ref={replyTarget}>
+          <div
+            class="otk-work-panel-reply"
+            ref={replyTarget}
+            onPointerEnter={prepareCopy}
+            onFocusIn={prepareCopy}
+          >
             <WorkTurnHeader
               title={read()!.title}
               work={work()!}

@@ -136,6 +136,8 @@ export interface MessageSnapshotScope {
   messageIDs: string[];
   /** Witness-only validation: never acquire bodies, prompts or sources. */
   validate?: boolean;
+  /** One body only, with no metadata enrichment that can read other bodies. */
+  bodyOnly?: true;
 }
 export interface MessageSnapshotInput extends MessagePageInput {
   scope?: MessageSnapshotScope;
