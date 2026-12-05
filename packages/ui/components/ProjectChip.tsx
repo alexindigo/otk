@@ -6,6 +6,7 @@ import type { CatalogProject, CatalogRepository } from "@otk/protocol";
 import { copyText } from "../clipboard.ts";
 import Menu from "./surface/Menu.tsx";
 import MenuItem from "./surface/MenuItem.tsx";
+import PickerTrigger from "./PickerTrigger.tsx";
 import type { PopoverControl } from "./surface/Popover.tsx";
 import FeedbackStatus from "./FeedbackStatus.tsx";
 import { CopyIcon, SettingsIcon } from "./ChromeIcons.tsx";
@@ -148,10 +149,7 @@ export default function ProjectChip(props: {
         class="otk-project-chip-menu"
         triggerClass="otk-project-chip-trigger"
         trigger={
-          <>
-            {avatar()}
-            <span class="otk-control-label">{name()}</span>
-          </>
+          <PickerTrigger kind="menu" leading={avatar()} label={name()} />
         }
         control={(control) => menu = control}
         dismissOnAction={false}
