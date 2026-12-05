@@ -1541,6 +1541,17 @@ export default function Shell(
                                           mount={mountTranscriptLayer}
                                         />
                                       }
+                                      draftRecoveries={[
+                                        ...drafts.orphanRecoveries(),
+                                        ...drafts
+                                          .reconciledRecoveries(
+                                            sessionKey(
+                                              target.sidecarId,
+                                              target.sessionID,
+                                            ),
+                                          ),
+                                      ]}
+                                      draftRecoveryDestination={draftKey()}
                                       executionOwner={resources.executionOwner(
                                         target.sidecarId,
                                         actions.selectedEntry() ?? info(),

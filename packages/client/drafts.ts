@@ -20,6 +20,7 @@ import { RequestFailure } from "./failures.ts";
 import { sessionKey } from "./index.ts";
 import { recalledChip } from "./draft-content.ts";
 import {
+  appendPrompt,
   createPromptRecords,
   type LocalPromptRecord,
   promptPartition,
@@ -47,7 +48,11 @@ export interface DraftRecovery {
     | "withdrawn"
     | "stop-unconfirmed"
     | "deleted-close"
-    | "not-sent";
+    | "not-sent"
+    | "orphan"
+    | "load-reconciliation";
+  readonly source?: string;
+  put?(destination: string): boolean;
   readonly draft: Draft;
   run(): void;
   discard(): void;
@@ -55,6 +60,7 @@ export interface DraftRecovery {
 
 type RecoveryOffer = Pick<DraftRecovery, "kind" | "cause">;
 type SavedCapture = {
+  source?: string;
   /** Discard can release custody while native observation is still pending. */
   draft?: Draft;
   intent?: ClientIntent;
@@ -226,10 +232,18 @@ export interface Drafts {
     remove: () => Promise<import("./prompt-record.ts").RecallVerdict>,
   ): Promise<void>;
   pendingSends(): { key: string; messageID: string; intent?: ClientIntent }[];
+  reconcileSend(
+    key: string,
+    messageID: string,
+    verdict: "settled" | "recover" | { source: string },
+    fallback?: Draft,
+  ): void;
   resumeSend(key: string, messageID: string, check: () => void):
     | ((outcome: SendOutcome) => boolean | void)
     | undefined;
   recoveries(key: string): readonly DraftRecovery[];
+  reconciledRecoveries(key: string): readonly DraftRecovery[];
+  orphanRecoveries(): readonly DraftRecovery[];
   serverKeys(sidecarId: string): string[];
   /** Destructive consent can release only this version of the key's custody. */
   captureDiscard(key: string): DraftDiscard;
@@ -250,6 +264,7 @@ export function createDrafts(
     : attachments?.scope;
   type StoredFile = { ref: ReloadFile; bytes: string; persisted: boolean };
   const files = new Map<string, StoredFile>();
+  let checkpointFiles = new Set<string>();
   let restoringFiles = false;
   const notices = new Set<string>();
   const operations = new Set<Promise<void>>();
@@ -426,7 +441,7 @@ export function createDrafts(
     }
     if (!prune) return;
     for (const [id, file] of files) {
-      if (live.has(id)) continue;
+      if (live.has(id) || checkpointFiles.has(id)) continue;
       files.delete(id);
       queue(
         database.remove(file.ref.draft, file.ref.attachment).catch(() => {}),
@@ -450,7 +465,7 @@ export function createDrafts(
       // Their local preview is optional and cannot become another byte owner.
       return { draft: "", attachment: "", name: part.name, mime: part.mime };
     },
-    async load(refs) {
+    async load(refs, complete = true) {
       restoringFiles = true;
       const unique = new Map(
         refs.filter((ref) => ref.draft && ref.attachment).map((ref) => [
@@ -468,14 +483,15 @@ export function createDrafts(
       }
       // Never sweep another tab's keyspace. Unreferenced writes in this tab can
       // remain after a stopped process or an interrupted discard.
-      await database.sweep(new Set([...unique.keys(), ...files.keys()])).catch(
-        () => {},
-      );
+      if (complete) {
+        await database.sweep(new Set([...unique.keys(), ...files.keys()]))
+          .catch(
+            () => {},
+          );
+      }
     },
-    restored() {
-      restoringFiles = false;
-      syncFiles();
-    },
+    restored: retainCheckpointFiles,
+    saved: retainCheckpointFiles,
     read: (ref) =>
       files.get(draftAttachmentKey(ref.draft, ref.attachment))?.bytes,
     async flush() {
@@ -483,6 +499,16 @@ export function createDrafts(
     },
     retained: () => [...files.values()].every((file) => file.persisted),
   };
+  function retainCheckpointFiles(references: readonly ReloadFile[]) {
+    restoringFiles = false;
+    // Unmounted or deferred checkpoint owners still own these bytes.
+    checkpointFiles = new Set(
+      references.map(({ draft, attachment }) =>
+        draftAttachmentKey(draft, attachment)
+      ),
+    );
+    syncFiles();
+  }
   const active = (key: string, owner: DraftOwner, id: string, value: Capture) =>
     values.get(key) === owner && owner.captures.get(id) === value;
   const offer = (
@@ -502,6 +528,8 @@ export function createDrafts(
       id,
       kind,
       cause,
+      source: value.saved.source,
+      ...(cause === "orphan" ? { put: putInComposer } : {}),
       get draft() {
         void store.state.revision;
         return value.saved.draft ?? emptyDraft();
@@ -510,6 +538,7 @@ export function createDrafts(
         const recovered = value.saved.draft;
         if (!offered() || !recovered) return;
         if (kind === "uncertain") return value.check?.();
+        if (cause === "orphan") return;
         if (cause === "not-sent") {
           owner.captures.delete(id);
           writer(key)((current) => mergeRecalledDraft(current, recovered));
@@ -552,6 +581,16 @@ export function createDrafts(
         changed();
       },
     };
+    function putInComposer(destination: string): boolean {
+      const recovered = value.saved.draft;
+      if (!offered() || !recovered || !destination || key === destination) {
+        return false;
+      }
+      writer(destination)((current) => appendPrompt(current, recovered));
+      owner.captures.delete(id);
+      changed();
+      return true;
+    }
     value.saved.offer = { kind, cause };
     value.recovery = recovery;
     if (publish) changed();
@@ -616,6 +655,57 @@ export function createDrafts(
     prompts?.updateDraft(key, emptyDraft(), false);
     if (values.delete(key)) changed();
   };
+  function reconcileSend(
+    key: string,
+    messageID: string,
+    verdict: "settled" | "recover" | { source: string },
+    fallback?: Draft,
+  ): void {
+    let owner = values.get(key);
+    const capture = owner?.captures.get(messageID);
+    if (capture && (!capture.saved.waiting || capture.check)) return;
+    const draft = capture ? capture.saved.draft : fallback;
+    if (verdict === "settled" || !draft || !draftHasInput(draft)) {
+      if (owner?.captures.delete(messageID)) changed();
+      return;
+    }
+    owner ??= newOwner(emptyDraft(), key);
+    values.set(key, owner);
+    const source = typeof verdict === "object" ? verdict.source : undefined;
+    const retained: Capture = { saved: { draft, waiting: false, source } };
+    owner.captures.set(messageID, retained);
+    offer(
+      key,
+      owner,
+      messageID,
+      retained,
+      "recoverable",
+      source ? "orphan" : "load-reconciliation",
+    );
+  }
+  function orphanPromptRecovery(row: LocalPromptRecord): DraftRecovery {
+    function discard() {
+      prompts?.discardOrphan(row);
+    }
+    function put(destination: string): boolean {
+      if (
+        !destination || destination === row.session ||
+        prompts?.get(row.messageID) !== row
+      ) return false;
+      writer(destination)((current) => appendPrompt(current, row.content));
+      return !!prompts?.discardOrphan(row);
+    }
+    return {
+      id: row.messageID,
+      kind: "recoverable",
+      cause: "orphan",
+      source: row.orphanSource,
+      draft: row.content,
+      put,
+      discard,
+      run() {},
+    };
+  }
   return {
     reloadFiles,
     prompts,
@@ -831,6 +921,27 @@ export function createDrafts(
             : []
         )
       ),
+    reconcileSend,
+    reconciledRecoveries(key) {
+      return this.recoveries(key).filter(({ cause }) =>
+        cause === "load-reconciliation"
+      );
+    },
+    orphanRecoveries() {
+      void store.state.revision;
+      return [
+        ...(prompts?.snapshot() ?? []).flatMap((row) =>
+          row.phase !== "merged" && row.orphanSource
+            ? [orphanPromptRecovery(row)]
+            : []
+        ),
+        ...[...values.values()].flatMap(({ captures }) =>
+          [...captures.values()].flatMap(({ recovery }) =>
+            recovery?.cause === "orphan" ? [recovery] : []
+          )
+        ),
+      ];
+    },
     resumeSend,
     recoveries(key) {
       void store.state.revision;
@@ -877,8 +988,11 @@ export function createDrafts(
   };
 }
 
-function recalledPromptDraft(
-  prompts: readonly OutboxPrompt[],
+export function recalledPromptDraft(
+  prompts: readonly Pick<
+    OutboxPrompt,
+    "agent" | "model" | "variant" | "parts"
+  >[],
   missing: ReadonlySet<string>,
 ): Draft {
   const first = prompts[0];

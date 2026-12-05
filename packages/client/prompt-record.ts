@@ -17,6 +17,7 @@ export interface LocalPromptRecord extends PromptIdentity {
     | "uncertain"
     | "recalling";
   content: Draft;
+  orphanSource?: string;
   reason?: string;
   afterRecall?: string;
 }
@@ -39,6 +40,8 @@ export interface PromptRecords {
   discardDeleted(source: LocalPromptRecord): boolean;
   restore(saved: readonly PromptRecord[]): void;
   snapshot(): PromptRecord[];
+  parkOrphan(record: LocalPromptRecord, source: string): void;
+  discardOrphan(record: LocalPromptRecord): boolean;
   updateDraft(session: string, content: Draft, retain: boolean): void;
   send(messageID: string): boolean;
   submit(
@@ -152,12 +155,15 @@ export function createPromptRecords(options: {
   }
   function pickDraft(session: string): LocalPromptRecord | undefined {
     for (const row of records.values()) {
-      if (row.session === session && row.phase === "draft") return row;
+      if (
+        row.session === session && row.phase === "draft" && !row.orphanSource
+      ) return row;
     }
   }
   function bubbles(session: string): LocalPromptRecord[] {
     return [...records.values()].filter((row): row is LocalPromptRecord =>
-      row.session === session && row.phase !== "draft" && row.phase !== "merged"
+      row.session === session && row.phase !== "draft" &&
+      row.phase !== "merged" && !row.orphanSource
     );
   }
   function deletedPrompts(session: string): LocalPromptRecord[] {
@@ -228,6 +234,21 @@ export function createPromptRecords(options: {
   }
   function snapshot(): PromptRecord[] {
     return [...records.values()];
+  }
+  function parkOrphan(record: LocalPromptRecord, source: string) {
+    if (record.orphanSource || records.get(record.messageID) !== record) return;
+    const next = new Map(records);
+    next.set(record.messageID, { ...record, orphanSource: source });
+    commit(next);
+  }
+  function discardOrphan(record: LocalPromptRecord): boolean {
+    if (!record.orphanSource || records.get(record.messageID) !== record) {
+      return false;
+    }
+    const next = new Map(records);
+    next.delete(record.messageID);
+    commit(next);
+    return true;
   }
   function send(messageID: string): boolean {
     const row = records.get(messageID);
@@ -399,6 +420,8 @@ export function createPromptRecords(options: {
     discardDeleted,
     restore,
     snapshot,
+    parkOrphan,
+    discardOrphan,
     updateDraft,
     send,
     submit,
