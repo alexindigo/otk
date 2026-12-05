@@ -6,7 +6,12 @@ import { rules } from "./styles.ts";
 
 function toastMarkup(text: string, path: string): string[] {
   const source = new Source(text, path);
-  const marks = new Set(["otk-toast", "otk-toast-gap", "otk-toast-close"]);
+  const marks = new Set([
+    "otk-toast",
+    "otk-toast-gap",
+    "otk-toast-close",
+    "otk-toast-location",
+  ]);
   return source.all.flatMap((node) => {
     if (
       node.type !== "JSXAttribute" || property(node.name) !== "class"
@@ -22,7 +27,7 @@ function toastMarkup(text: string, path: string): string[] {
   });
 }
 
-Deno.test("D85: the in-page toast frame and close button have one owner", async () => {
+Deno.test("D85: each toast frame, close button and location row has one owner", async () => {
   const markup = [...await uiSources()].flatMap(([path, text]) =>
     path.endsWith(".tsx")
       ? toastMarkup(text, path).map((mark) => [path, mark])
@@ -30,6 +35,7 @@ Deno.test("D85: the in-page toast frame and close button have one owner", async 
   );
   const owner = "packages/ui/components/surface/Toast.tsx";
   assertEquals(markup.sort(), [
+    ["packages/ui/components/Toasts.tsx", "otk-toast-location"],
     [owner, "otk-toast"],
     [owner, "otk-toast-close"],
     [owner, "otk-toast-gap"],
@@ -45,9 +51,23 @@ Deno.test("D85: reject a copied system card and dismiss button, not injected con
     ["otk-toast", "otk-toast-close"],
   );
   assertEquals(
+    toastMarkup('<span class="otk-toast-location" />', "Fixture.tsx"),
+    ["otk-toast-location"],
+  );
+  assertEquals(
     toastMarkup("<Toast content={serverNotice} />", "Fixture.tsx"),
     [],
   );
+});
+
+Deno.test("D85: the toast location uses the shared notice frame and row", async () => {
+  const path = "packages/ui/components/Toasts.tsx";
+  const source = new Source((await uiSources()).get(path)!, path);
+  const placement = source.all.filter((node) =>
+    node.type === "JSXOpeningElement" &&
+    ["NoticeFrame", "NoticeRow"].includes(property(node.name) ?? "")
+  ).map((node) => node.type === "JSXOpeningElement" && property(node.name));
+  assertEquals(placement, ["NoticeFrame", "NoticeRow"]);
 });
 
 function transcriptOverlayOwned(text: string): boolean {

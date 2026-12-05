@@ -22,11 +22,11 @@ import {
   noteServerNotice,
   notificationBody,
   notificationFailure,
-  notificationSessionLabel,
   type Selection,
 } from "@otk/client";
 import { entityKey } from "@otk/protocol";
 import { toastLifetime, type ToastsModel } from "../features/notify/toast.ts";
+import { toastMeta } from "../features/notify/meta.ts";
 import {
   newestToastKey,
   type StackSlot,
@@ -40,12 +40,16 @@ import Popover, { type PopoverControl } from "./surface/Popover.tsx";
 import { useCommandPorts } from "../keyboard/context.tsx";
 import { focusControl } from "../keyboard/focus.ts";
 import ActionButton from "./ActionButton.tsx";
-import { sessionTargetOpenControl } from "./session-open.ts";
+import {
+  sessionSelectionControl,
+  sessionTargetOpenControl,
+} from "./session-open.ts";
 import StatusLight from "./StatusLight.tsx";
 import { MetaItem, MetaRow } from "./MetaRow.tsx";
 import { ProjectAvatar } from "./ProjectChip.tsx";
 import ScrollRegion, { type ScrollRegionControl } from "./ScrollRegion.tsx";
 import ServerCheck from "./ServerCheck.tsx";
+import NoticeFrame, { NoticeRow } from "./NoticeFrame.tsx";
 
 export default function Toasts(
   props: {
@@ -138,6 +142,7 @@ export default function Toasts(
             const note = () => item().note;
             const serverNotice = createMemo(() => noteServerNotice(note()));
             const failure = createMemo(() => notificationFailure(note()));
+            const meta = createMemo(() => toastMeta(note(), failure()));
             const signal = () => {
               switch (note().kind) {
                 case "conflict":
@@ -151,18 +156,8 @@ export default function Toasts(
             };
             const session = () =>
               !note().operation && props.entities && note().sessionRef;
-            const unknownSession = () =>
-              note().location || note().operation?.label
-                ? undefined
-                : note().operation?.sessionID;
-            const targetOpen = () => {
-              if (unknownSession()) return;
-              const offers = note().actions.filter(({ command }) =>
-                command === "session.open" ||
-                command === "session.open-pending"
-              );
-              return offers.find((action) => action.default) ?? offers[0];
-            };
+            const unknownSession = () => meta().unknownSession;
+            const targetOpen = () => meta().open;
             const actions = () =>
               note().actions.filter((action) =>
                 action !== targetOpen() &&
@@ -180,12 +175,16 @@ export default function Toasts(
                   recovery:
                     "Return to the task or project with the pending session",
                 })
-                : sessionTargetOpenControl(
-                  commands,
-                  offer.args as Selection,
-                  label,
-                  active,
-                );
+                // A link points to its destination even in that conversation.
+                // Button-only Open offers still describe a state transition.
+                : (meta().href
+                  ? sessionSelectionControl
+                  : sessionTargetOpenControl)(
+                    commands,
+                    offer.args as Selection,
+                    label,
+                    active,
+                  );
               return {
                 ...action,
                 availability: () => {
@@ -199,7 +198,7 @@ export default function Toasts(
               };
             };
             const detail = createMemo(() => props.detail?.(note()));
-            const location = () => note().location;
+            const location = () => meta().location;
             const heading = () =>
               note().operation || note().kind === "info"
                 ? note().title
@@ -217,15 +216,7 @@ export default function Toasts(
                 ? `${text.slice(0, 137)}...`
                 : text;
             };
-            const name = () => {
-              if (unknownSession()) return notificationBody(note());
-              // The synthetic "OTK" fallback is not a label for an explicit
-              // Open offer's captured session.
-              if (targetOpen() && !failure()?.value.facts?.target) {
-                return note().body;
-              }
-              return failure()?.target.label ?? note().body;
-            };
+            const name = () => meta().headingTarget;
             const subject = () => {
               const label = failure()?.value.facts?.target?.label;
               const loc = location();
@@ -245,17 +236,21 @@ export default function Toasts(
             const targetLabel = (label: () => string) => (
               <Show
                 when={targetOpen()}
-                fallback={<span class="otk-control-label">{label()}</span>}
+                fallback={
+                  <span class="otk-toast-plain-target otk-control-label">
+                    {label()}
+                  </span>
+                }
               >
                 {(action) => (
                   <ActionButton
                     class="otk-toast-target otk-control-label"
-                    href={action().command === "session.open"
-                      ? failure()?.target.href
-                      : undefined}
+                    href={meta().href}
                     action={openControl(action(), label())}
                     title={`Open ${label()}`}
-                    unoffered={<span>{label()}</span>}
+                    unoffered={
+                      <span class="otk-toast-plain-target">{label()}</span>
+                    }
                   >
                     {label()}
                   </ActionButton>
@@ -267,9 +262,7 @@ export default function Toasts(
               if (!action) return;
               const loc = location();
               return loc
-                ? !loc.task && !notificationSessionLabel(loc)
-                  ? action
-                  : undefined
+                ? !loc.task && !meta().session ? action : undefined
                 : !name() || name() === body()
                 ? action
                 : undefined;
@@ -278,15 +271,28 @@ export default function Toasts(
               <Show when={location()}>
                 {(loc) => {
                   const project = () => loc().project;
-                  const sessionLabel = () => notificationSessionLabel(loc());
+                  const sessionLabel = () => meta().session;
                   return (
-                    <MetaRow whole intrinsic class="otk-toast-location">
+                    <MetaRow
+                      whole={!meta().href}
+                      intrinsic={!meta().href}
+                      class={meta().href
+                        ? "otk-toast-location has-session-link"
+                        : "otk-toast-location"}
+                    >
                       <Show when={!note().operation?.pendingID}>
-                        <MetaItem rank={2}>{strong()}</MetaItem>
+                        <MetaItem
+                          rank={2}
+                          required={!!meta().href}
+                          class="otk-toast-heading"
+                        >
+                          {strong()}
+                        </MetaItem>
                       </Show>
                       <MetaItem
                         rank={0}
                         required
+                        class="otk-toast-project-item"
                         title={project().name}
                         compactInPlace
                       >
@@ -301,6 +307,7 @@ export default function Toasts(
                         {(task) => (
                           <MetaItem
                             rank={1}
+                            required={!sessionLabel() && !!meta().href}
                             class="otk-toast-task"
                             title={task()}
                           >
@@ -312,7 +319,8 @@ export default function Toasts(
                         {(label) => (
                           <MetaItem
                             rank={3}
-                            required={!!note().operation?.pendingID}
+                            required={!!note().operation?.pendingID ||
+                              !!meta().href}
                             class="otk-toast-session"
                             title={label()}
                           >
@@ -387,7 +395,7 @@ export default function Toasts(
                   <Show
                     when={serverNotice()}
                     fallback={
-                      <div class="otk-toast-row">
+                      <NoticeFrame embedded class="otk-toast-row">
                         <span class="otk-toast-lead">
                           <Show
                             when={session()}
@@ -408,7 +416,8 @@ export default function Toasts(
                             )}
                           </Show>
                         </span>
-                        <div
+                        <NoticeRow
+                          inlineContent
                           class="otk-toast-line"
                           role={urgent() ? "alert" : "status"}
                           aria-atomic="true"
@@ -439,7 +448,7 @@ export default function Toasts(
                             </Show>
                             {locationLine()}
                           </Show>
-                        </div>
+                        </NoticeRow>
                         <Show when={!note().referenceOnly}>
                           <div class="otk-toast-disclosure">
                             <Popover
@@ -542,7 +551,7 @@ export default function Toasts(
                             </Show>
                           </div>
                         </Show>
-                      </div>
+                      </NoticeFrame>
                     }
                   >
                     {(value) => (
