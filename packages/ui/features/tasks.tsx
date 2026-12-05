@@ -2,7 +2,11 @@
 import { createSignal } from "solid-js";
 import { retainForReload } from "../state/reload.tsx";
 import type { DialogProps, DialogRegistry } from "../registries/shell.ts";
-import Form, { FormInput } from "../components/Form.tsx";
+import Form, { type FormControl, FormInput } from "../components/Form.tsx";
+import { taskNameDirty } from "./task-name-dirty.ts";
+
+const taskNameField = "taskName";
+
 export interface TaskNameInput {
   key?: string;
   name?: string;
@@ -19,8 +23,17 @@ export function registerTaskDialogs(dialogs: DialogRegistry): void {
 }
 function TaskName(props: DialogProps) {
   const input = props.input as TaskNameInput;
-  const [name, setName] = createSignal(input.name ?? "");
-  props.guard({ dirty: () => name() !== (input.name ?? "") });
+  const initialName = input.name ?? "";
+  const [name, setName] = createSignal(initialName);
+  let form: FormControl | undefined;
+  props.guard({
+    dirty: () =>
+      taskNameDirty(
+        name(),
+        initialName,
+        form?.pendingFieldValue(taskNameField),
+      ),
+  });
   if (input.key) {
     retainForReload(`task-name:${input.key}`, {
       snapshot: name,
@@ -37,14 +50,15 @@ function TaskName(props: DialogProps) {
       pendingLabel={input.name === undefined
         ? "Creating task..."
         : "Renaming task..."}
+      control={(control) => form = control}
       onSubmit={async (data) => {
-        await input.save(String(data.get("taskName")).trim());
+        await input.save(String(data.get(taskNameField)).trim());
         props.close();
       }}
     >
       <label>
         Name<FormInput
-          name="taskName"
+          name={taskNameField}
           required
           value={name()}
           onInput={(e) => setName(e.currentTarget.value)}
