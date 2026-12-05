@@ -7,6 +7,7 @@ import {
   ViewSource,
 } from "./state-lint-source.ts";
 import { nodes, property, type t } from "./syntax.ts";
+import type { sharedSearchProof } from "./state-lint-search.ts";
 
 const ui = "packages/ui/";
 const renderer = `${ui}components/Disclosure.tsx`;
@@ -203,6 +204,7 @@ function injectedTerminal(s: ViewSource, port: Fields): boolean {
 export function disclosures(
   s: ViewSource,
   emit: (node: t.Node, operation: string) => void,
+  search: ReturnType<typeof sharedSearchProof>,
 ) {
   const from = (n: t.Node | undefined | null, module: string, name: string) => {
     const origin = s.importOrigin(n);
@@ -378,12 +380,29 @@ export function disclosures(
   // The search field borrows the Popover instance's publication, not a bit
   // set by its onOpen/onClose events. Check the registration, not a type cast.
   const publishedPopover = new Set<t.Node>();
+  const ownerRegistrations = new Map<
+    t.Node,
+    Map<t.JSXOpeningElement, t.Node[]>
+  >();
+  function recordRegistration(
+    owner: t.JSXOpeningElement,
+    signal: t.Node,
+    site: t.Node,
+  ) {
+    publishedPopover.add(signal);
+    const owners = ownerRegistrations.get(signal) ??
+      new Map<t.JSXOpeningElement, t.Node[]>();
+    const sites = owners.get(owner) ?? [];
+    sites.push(site);
+    owners.set(owner, sites);
+    ownerRegistrations.set(signal, owners);
+  }
   for (const n of openings) {
     if (!from(n.name, popover, "default") || !s.live(n)) continue;
     const control = value(n, "control");
     const setter = cell(control);
-    if (setter?.kind === "createSignal" && setter.keys[0] === "1") {
-      publishedPopover.add(setter.node);
+    if (control && setter?.kind === "createSignal" && setter.keys[0] === "1") {
+      recordRegistration(n, setter.node, control);
     }
     const fn = handler(control);
     const param = paramOf(fn);
@@ -394,12 +413,13 @@ export function disclosures(
       if (
         setter?.kind === "createSignal" && setter.keys[0] === "1" &&
         !ref?.keys.length && declaration(ref?.node) === param
-      ) publishedPopover.add(setter.node);
+      ) recordRegistration(n, setter.node, part.callee);
     }
   }
   const comboboxPublication = (
     input: t.Node | undefined,
     depth = 0,
+    owner?: t.JSXOpeningElement,
   ): boolean => {
     if (depth > 8) return false;
     const ref = s.ref(input);
@@ -409,24 +429,58 @@ export function disclosures(
       const receiver = s.ref(n.callee.object)?.node;
       const getter = call(receiver) ? cell(receiver.callee) : undefined;
       return !!getter && getter.keys[0] === "0" &&
-        publishedPopover.has(getter.node);
+        (owner
+          ? exclusivePublication(getter.node, owner)
+          : publishedPopover.has(getter.node));
     }
     if (call(n)) {
       const fn = handler(n.callee);
       const out = fn ? s.output(fn) : [];
       return out.length > 0 &&
-        out.every((part) => comboboxPublication(part, depth + 1));
+        out.every((part) => comboboxPublication(part, depth + 1, owner));
     }
     if (
       n.type === "ConditionalExpression" &&
       [n.consequent, n.alternate].every((part) =>
         /^(?:true|false)$/.test(s.staticKey(part) ?? "")
       )
-    ) return comboboxPublication(n.test, depth + 1);
+    ) return comboboxPublication(n.test, depth + 1, owner);
     return n.type === "LogicalExpression" && n.operator === "??" &&
       n.right.type === "BooleanLiteral" && !n.right.value &&
-      comboboxPublication(n.left, depth + 1);
+      comboboxPublication(n.left, depth + 1, owner);
   };
+
+  function exclusivePublication(
+    signal: t.Node,
+    owner: t.JSXOpeningElement,
+  ): boolean {
+    const registrations = ownerRegistrations.get(signal);
+    const sites = registrations?.get(owner);
+    if (
+      registrations?.size !== 1 || sites?.length !== 1 ||
+      !call(signal) || signal.arguments.length
+    ) return false;
+    const site = s.ref(sites[0])?.node;
+    return s.all.every((node) => {
+      if (node.type !== "Identifier" || !s.live(node)) return true;
+      const ref = cell(node);
+      if (ref?.node !== signal || ref.keys[0] !== "1") return true;
+      return node === sites[0] || node === site || declaration(node) === node;
+    });
+  }
+
+  function enclosingPopover(node: t.Node): t.JSXOpeningElement | undefined {
+    for (
+      let parent = s.parent.get(node);
+      parent;
+      parent = s.parent.get(parent)
+    ) {
+      if (
+        parent.type === "JSXElement" &&
+        from(parent.openingElement.name, popover, "default")
+      ) return parent.openingElement;
+    }
+  }
 
   const foldBinding = (input: t.Node | undefined, depth = 0): boolean => {
     if (depth > 8) return false;
@@ -760,7 +814,56 @@ export function disclosures(
     (s.staticKey(a) !== undefined
       ? s.staticKey(a) === s.staticKey(b)
       : refKey(a) === refKey(b));
+  function listbox(region: t.JSXOpeningElement): boolean {
+    return s.staticKey(value(region, "role") ?? region) === "listbox" ||
+      from(region.name, `${ui}components/VirtualList.tsx`, "default") &&
+        s.staticKey(value(region, "listRole") ?? region) === "listbox";
+  }
+  function sharedRelationship(
+    input: t.JSXOpeningElement,
+    controls: t.Node,
+    expanded: t.Node,
+  ): boolean {
+    const owner = enclosingPopover(input);
+    if (
+      !owner || !comboboxPublication(expanded, 0, owner) ||
+      owner.attributes.some((attr) => attr.type === "JSXSpreadAttribute") ||
+      owner.attributes.filter((attr) =>
+          attr.type === "JSXAttribute" && jsxKey(attr) === "control"
+        ).length !== 1
+    ) return false;
+    const children = openings.filter((region) =>
+      s.live(region) &&
+      enclosingPopover(region) === owner &&
+      matchesTarget(controls, value(region, "id"))
+    );
+    if (children.length !== 1) return false;
+    const [target] = children;
+    const virtual = from(
+      target.name,
+      `${ui}components/VirtualList.tsx`,
+      "default",
+    );
+    return (virtual
+      ? s.staticKey(value(target, "listRole") ?? target) === "listbox"
+      : target.name.type === "JSXIdentifier" &&
+        /^[a-z]/.test(target.name.name) &&
+        s.staticKey(value(target, "role") ?? target) === "listbox") &&
+      !target.attributes.some((attr) => attr.type === "JSXSpreadAttribute") &&
+      target.attributes.filter((attr) =>
+          attr.type === "JSXAttribute" && jsxKey(attr) === "id"
+        ).length === 1 &&
+      target.attributes.filter((attr) =>
+          attr.type === "JSXAttribute" &&
+          jsxKey(attr) === (virtual ? "listRole" : "role")
+        ).length === 1;
+  }
   for (const [n, fields] of attributes) {
+    search.checkedPort(
+      s,
+      n,
+      (controls, expanded) => sharedRelationship(n, controls, expanded),
+    );
     const tag = n.name.type === "JSXIdentifier" ? n.name.name : "";
     const origin = s.importOrigin(n.name);
     const component = origin?.module === renderer && !origin.keys.length
@@ -783,9 +886,7 @@ export function disclosures(
       comboboxPublication(value(n, "aria-expanded")) &&
       openings.some((region) =>
         matchesTarget(value(n, "aria-controls"), value(region, "id")) &&
-        (s.staticKey(value(region, "role") ?? region) === "listbox" ||
-          from(region.name, `${ui}components/VirtualList.tsx`, "default") &&
-            s.staticKey(value(region, "listRole") ?? region) === "listbox")
+        listbox(region)
       );
     const nonfold = (role === "tab" || role === "scrollbar") &&
       !fields.has("aria-expanded");
@@ -800,7 +901,14 @@ export function disclosures(
         popupAttr.test(key) && !(nativeTrigger && key === "popovertarget") &&
           !(n === browserPanel && key === "popover") ||
         shared && boundProps.test(key) || genericButton && buttonProps.test(key)
-      ) emit(field.site, key);
+      ) {
+        if (
+          (expandedAttr.test(key) || controlsAttr.test(key)) &&
+          search.rendered(s, n)
+        ) {
+          search.defer(s, field.site, key);
+        } else emit(field.site, key);
+      }
       if (key === "class" || key === "classList") {
         if (
           !nativeTrigger &&
