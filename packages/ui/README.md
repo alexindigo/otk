@@ -147,6 +147,11 @@ URL/label draft plus edit callbacks from its consumer. It neither owns discovery
 cancellation on unmount nor imports its consumer. Reopening keeps the captured
 operation and editable next input separate, including a working Cancel action.
 
+Form's `control` callback exposes `pendingFieldValue(name)` to read one captured
+text entry only while the local FormIntent is pending, independently of borrowed
+pending feedback. The task name editor exempts the exact captured value from
+discard review only until the intent settles.
+
 `OverflowRow` receives keyed data, required/preferred identities, noninteractive
 measurement content, live content and one overflow-menu callback. Its ordered
 item frames and controls stay mounted in source order; omitted rows are hidden
