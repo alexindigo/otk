@@ -664,6 +664,7 @@ export class Transcript {
         clock?: import("@otk/protocol").ContentClock,
       ): void;
       invalidated(value: TranscriptInvalidation): void;
+      heldRepair?(id: string, target: import("@otk/harness").HeldRepair): void;
       diagnostic(error: unknown): void;
       /** Live context recovery enriches an existing observation, never an archive read. */
       recoveredFailure?(
@@ -2890,6 +2891,26 @@ export class Transcript {
       sid = text(d.sessionID) ?? text(record(d.form).sessionID);
     if (!sid || sid === "global") return;
     const id = ids.encode(sid);
+    if (event.type === "session.message.content.updated") {
+      const messageID = text(d.messageID);
+      if (messageID) {
+        this.options.heldRepair?.(id, { kind: "message", messageID });
+      }
+    } else if (
+      event.type === "session.revert.staged" ||
+      event.type === "session.revert.committed"
+    ) {
+      this.options.heldRepair?.(id, {
+        kind: "revert",
+        boundaryID: text(record(d.revert).messageID) ?? text(d.messageID),
+      });
+    } else if (
+      !this.#subscriptions.has(id) &&
+      event.type.startsWith("session.compaction.") &&
+      event.type !== "session.compaction.started"
+    ) {
+      this.options.heldRepair?.(id, { kind: "compaction" });
+    }
     // Capture execution identity before the viewer/coverage fences. A helper
     // can start or settle while no transcript body is acquired.
     const assistant = text(d.assistantMessageID), call = text(d.id);

@@ -213,6 +213,7 @@ export class OpencodeV2ServerAdapter implements Harness {
       policy: config.messages,
       digest,
       content: (id, event, clock) => this.#sink?.content(id, event, clock),
+      heldRepair: (id, target) => this.#sink?.heldRepair?.(id, target),
       recoveredFailure: (id, failure) => this.#errors.enrich(id, failure),
       invalidated: (value) => this.#sink?.invalidate(value),
       diagnostic,
