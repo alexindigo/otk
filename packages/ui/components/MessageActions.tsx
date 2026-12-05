@@ -103,7 +103,8 @@ export default function MessageActions(props: {
                 }]}
                 data-message-command={action().id}
                 aria-label={action().title}
-                disabled={action().unavailable !== undefined}
+                disabled={action().id !== "reply.copy" &&
+                  action().unavailable !== undefined}
                 aria-disabled={action().unavailable ? "true" : undefined}
                 {...tooltip(
                   [

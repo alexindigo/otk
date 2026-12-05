@@ -194,7 +194,8 @@ test.describe("plain HTTP", () => {
       await button(code).click();
       const { close, card } = await expectOtkNotice(page, {
         title: "Copy failed",
-        reason: "The browser refused access to the clipboard.",
+        reason:
+          "Clipboard access requires HTTPS, and the browser refused the fallback copy.",
         recovery: /Select the code and press Ctrl\+C/,
         kind: "error",
         lifetime: "sticky",

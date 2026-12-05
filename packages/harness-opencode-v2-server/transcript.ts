@@ -1567,7 +1567,7 @@ export class Transcript {
         } else nativeIDs.push(messageID);
       }
       signal.throwIfAborted();
-      const facts = nativeIDs.length
+      const facts = !scope.bodyOnly && nativeIDs.length
         ? await this.#facts({ sessionID: id, messages: nativeIDs }, signal)
         : undefined;
       for (const messageID of scope.messageIDs) {
@@ -1577,26 +1577,35 @@ export class Transcript {
           items.push(outcome);
           continue;
         }
-        const context = facts?.contexts[messageID];
-        if (!facts || !context) {
+        const context = scope.bodyOnly
+          ? owner.contexts.get(messageID)
+          : facts?.contexts[messageID];
+        if (!context) {
+          if (scope.bodyOnly) {
+            throw new HarnessError(
+              "unsupported",
+              "Exact message context unavailable",
+            );
+          }
           throw new HarnessError(
             "capture-stale",
             "Message metadata changed during archive capture",
           );
         }
         const raw = await this.reader.get(id, messageID, signal);
-        const mapped = raw.type === "idle" && raw.outcome === "failed"
-          ? (await this.#executionFailureValue(
-            id,
-            raw.id,
-            raw.error,
-            millis(raw.time.created),
-            context,
-            owner.raw.title,
-            facts.source.startsWith("sql") ? context.order : undefined,
-            signal,
-          )).message
-          : mapMessage(raw, id, context);
+        const mapped =
+          !scope.bodyOnly && raw.type === "idle" && raw.outcome === "failed"
+            ? (await this.#executionFailureValue(
+              id,
+              raw.id,
+              raw.error,
+              millis(raw.time.created),
+              context,
+              owner.raw.title,
+              facts?.source.startsWith("sql") ? context.order : undefined,
+              signal,
+            )).message
+            : mapMessage(raw, id, context);
         if (!mapped) {
           throw new HarnessError(
             "capture-stale",
@@ -1607,7 +1616,7 @@ export class Transcript {
       }
     }
     signal.throwIfAborted();
-    const session = scope.validate
+    const session = scope.validate || scope.bodyOnly
       ? mapSession(owner.raw)
       : owner.presentation ??= await revertSession(
         this.options.client(),
@@ -1620,7 +1629,9 @@ export class Transcript {
         items.map((m) => m.role === "assistant" ? m.replyTo ?? m.id : m.id),
       ),
     ];
-    const summaries = this.options.summaries?.(id, turns) ?? {};
+    const summaries = scope.bodyOnly
+      ? {}
+      : this.options.summaries?.(id, turns) ?? {};
     return {
       sessionID: id,
       session: { ...session, revertCommitted: this.revertCommit.latest(id) },
