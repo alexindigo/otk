@@ -487,7 +487,9 @@ test(
       frames.sent.filter(({ frame }) => frame.method === "catalogs.refresh")
         .map(({ frame }) => frame.params)
     ).toEqual([{ ...route, kinds: ["models"] }]);
-    await expect(picker.locator("[role=status]")).toHaveCount(0);
+    // CodeRabbit #391: the polite live region stays mounted; once settled it
+    // must not expose a visible loading status when choices are available.
+    await expect(picker.locator("[role=status]:visible")).toHaveCount(0);
     await page.keyboard.press("Escape");
     await prompt(page).fill("/skills");
     await prompt(page).press("Enter");

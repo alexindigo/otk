@@ -1,16 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { InlineImageType } from "@otk/protocol";
-
-function has(bytes: Uint8Array, text: string, offset = 0): boolean {
-  return [...text].every((c, i) => bytes[offset + i] === c.charCodeAt(0));
-}
-
-export function rasterType(bytes: Uint8Array): InlineImageType | undefined {
-  if (has(bytes, "\x89PNG\r\n\x1a\n")) return "image/png";
-  if (has(bytes, "\xff\xd8\xff")) return "image/jpeg";
-  if (has(bytes, "GIF87a") || has(bytes, "GIF89a")) return "image/gif";
-  if (has(bytes, "RIFF") && has(bytes, "WEBP", 8)) return "image/webp";
-}
+import { hasImageBytes as has, type InlineImageType } from "@otk/protocol";
+export { rasterType } from "@otk/protocol";
 
 type Dimensions = [width: number, height: number];
 
