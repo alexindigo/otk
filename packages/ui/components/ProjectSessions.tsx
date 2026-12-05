@@ -9,7 +9,7 @@ import "./ProjectSessions.css" with { type: "text" };
 import ActionButton from "./ActionButton.tsx";
 import SidebarRow, { SidebarFeedback, SidebarFrame } from "./SidebarRow.tsx";
 import OwnerIndicator from "./OwnerIndicator.tsx";
-import { ControlIcon } from "./ControlValue.tsx";
+import SearchField from "./SearchField.tsx";
 import ProgressStatus from "./ProgressStatus.tsx";
 import PaneState from "./PaneState.tsx";
 import { createMemo, createUniqueId, onCleanup, Show } from "solid-js";
@@ -44,7 +44,7 @@ import SidebarTimer from "./SidebarTimer.tsx";
 import SessionStateMeta from "./SessionStateMeta.tsx";
 import { entityKey, MAX_SESSION_TITLE, taskEntityID } from "@otk/protocol";
 import UsageCost from "./UsageCost.tsx";
-import { PlusIcon, SearchIcon, SessionsIcon } from "./ChromeIcons.tsx";
+import { PlusIcon, SessionsIcon } from "./ChromeIcons.tsx";
 import {
   ownedAction,
   ownedCommand,
@@ -492,25 +492,17 @@ export default function ProjectSessions(
           </p>
         </Show>
         <div class="otk-project-session-heading">
-          <label class="otk-session-search">
-            <ControlIcon>
-              <SearchIcon class="otk-session-search-icon" />
-            </ControlIcon>
-            <input
-              ref={(element) => {
-                search = element;
-              }}
-              type="search"
-              aria-label="Search sessions by title"
-              placeholder="Find a session"
-              value={query()}
-              onInput={(event) => {
-                const value = event.currentTarget.value;
-                props.onSearch(value);
-                props.onRows?.(visibleKeys, value);
-              }}
-            />
-          </label>
+          <SearchField
+            frame="panel"
+            inputRef={(element) => search = element}
+            label="Search sessions by title"
+            placeholder="Find a session"
+            value={query()}
+            onQuery={(value) => {
+              props.onSearch(value);
+              props.onRows?.(visibleKeys, value);
+            }}
+          />
           <Show when={!props.page && props.connected(props.project!.sidecarId)}>
             <button
               type="button"

@@ -20,7 +20,7 @@ import Popover, {
 import { selection } from "./selection.ts";
 import SelectionContent from "./SelectionContent.tsx";
 import PickerTrigger from "./PickerTrigger.tsx";
-import { SearchIcon } from "./ChromeIcons.tsx";
+import SearchField from "./SearchField.tsx";
 
 const pickerClass = (extra?: string) => `otk-list-picker ${extra ?? ""}`;
 const triggerClass = (extra?: string) => `otk-control-trigger ${extra ?? ""}`;
@@ -218,25 +218,10 @@ export default function ListPicker<T = string>(props: {
       : (at + (key === "ArrowUp" ? -1 : 1) + items.length) % items.length;
     setHighlighted(items[next]);
   };
-  const searchField = () => (
-    <input
-      ref={(el) => search = el}
-      type="search"
-      aria-label={props.search}
-      title={props.compact ? props.search : undefined}
-      placeholder={props.search}
-      value={query()}
-      aria-controls={id}
-      aria-activedescendant={activeDescendant()}
-      role="combobox"
-      aria-expanded={opened() ? "true" : "false"}
-      aria-autocomplete="list"
-      onInput={(event) => {
-        setQuery(event.currentTarget.value);
-        setHighlighted(undefined);
-      }}
-    />
-  );
+  const searchFor = (value: string) => {
+    setQuery(value);
+    setHighlighted(undefined);
+  };
   return (
     <Popover
       label={props.label}
@@ -306,14 +291,22 @@ export default function ListPicker<T = string>(props: {
             >
               {props.header}
               <Show when={props.search}>
-                <Show when={props.compact} fallback={searchField()}>
-                  <div class="otk-picker-search">
-                    <span class="otk-picker-search-icon">
-                      <SearchIcon />
-                    </span>
-                    {searchField()}
-                  </div>
-                </Show>
+                {(label) => (
+                  <SearchField
+                    frame={props.compact ? "picker" : undefined}
+                    inputRef={(element) => search = element}
+                    label={label()}
+                    title={props.compact ? label() : undefined}
+                    placeholder={label()}
+                    value={query()}
+                    combobox={{
+                      controls: id,
+                      active: activeDescendant(),
+                      expanded: opened(),
+                    }}
+                    onQuery={searchFor}
+                  />
+                )}
               </Show>
               {props.status}
               <VirtualList
