@@ -61,7 +61,8 @@
     "settings-program-execution-held",
     "settings-project-execution-held",
     "project-inactive-held",
-    "discovered-working"
+    "discovered-working",
+    "transcript-compaction"
   ],
   "frames": {
     "composer-idle@1280": {
@@ -659,6 +660,12 @@
     },
     "discovered-working@600": {
       "task-strip": [[48, 0, 504, 52]]
+    },
+    "transcript-compaction@1280": {
+      "transcript": [[248, 87, 984, 575]]
+    },
+    "transcript-compaction@600": {
+      "transcript": [[48, 87, 504, 575]]
     }
   }
 }
