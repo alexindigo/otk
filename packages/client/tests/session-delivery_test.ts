@@ -1126,6 +1126,43 @@ Deno.test("unacknowledged send publishes one notice; Check send observes without
   f.owner.stop();
 });
 
+Deno.test("dismissing a send notice preserves the bubble action and suppresses only that outcome", async () => {
+  const f = fixture();
+  const entry = {
+    intent: { clientID: "tab", key: "send-key" },
+    message: pendingMessage("msg_timeout", "opcv2-root", [{
+      kind: "text",
+      text: "Keep this exact input",
+    }]),
+    phase: "pending" as const,
+  };
+  await f.owner.send(function loseReceipt(dispatch) {
+    dispatch();
+    return Promise.resolve({ state: "unconfirmed", reason: "No receipt" });
+  }, entry);
+  const dismiss = f.notices.get("send-key")!.dismiss!;
+  dismiss();
+  assertEquals(f.notices.size, 0);
+  const [saved] = f.owner.snapshot();
+  assertEquals(saved.entry?.message, entry.message);
+  const reload = fixture();
+  void reload.owner.restore(saved);
+  assertEquals(reload.notices.size, 0);
+  const action = reload.owner.presentation("msg_timeout")?.consent?.actions[0];
+  assertEquals(action?.label, "Check send");
+  action!.run();
+
+  const changed = fixture();
+  void changed.owner.restore({
+    ...saved,
+    failure: { ...saved.failure!, code: "native.unknown" },
+  });
+  assertEquals(changed.notices.size, 1);
+  f.owner.stop();
+  reload.owner.stop();
+  changed.owner.stop();
+});
+
 Deno.test("2.240 legacy uncertainty does not fence a newer send; exact absence keeps a recoverable draft", async () => {
   const check = Promise.withResolvers<PromptEvidence>();
   const observed = Promise.withResolvers<string>();

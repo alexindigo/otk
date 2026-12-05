@@ -273,6 +273,7 @@ export {
   operationNotice,
   type OperationReport,
   type OperationReportPort,
+  trackedOperationReport,
 } from "./failure-features.ts";
 export {
   otherExecutionScope,

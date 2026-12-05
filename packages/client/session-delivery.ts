@@ -98,6 +98,7 @@ export interface SavedSend {
   mode?: PromptDelivery;
   intent?: ClientIntent;
   failure?: PublicFailure;
+  dismissedFailure?: string;
 }
 interface Record extends SavedSend {
   action?: Action;
@@ -270,12 +271,16 @@ export function createSessionDelivery(input: {
     ["confirmed", "started", "withdrawn"].includes(record.phase);
   const terminal = (record: Record) =>
     record.phase === "failed" || record.phase === "withdrawn";
-  const clearNotice = (record: Record) => {
-    if (!record.failure) return;
-    record.failure = undefined;
+  function retractNotice(record: Record): void {
     record.retractFailure?.();
     record.retractFailure = undefined;
     if (!input.reportOperation) input.notice?.(record.id);
+  }
+  const clearNotice = (record: Record) => {
+    if (!record.failure) return;
+    record.failure = undefined;
+    record.dismissedFailure = undefined;
+    retractNotice(record);
   };
   const retireFailure = (record: Record) => {
     if (!current(record) || record.phase !== "failed") return;
@@ -316,19 +321,35 @@ export function createSessionDelivery(input: {
       reason,
     },
   });
+  function failureEpisode(record: Record): string | undefined {
+    const failure = record.failure;
+    return failure && `${record.phase}/${failure.code}`;
+  }
+  function dismissFailure(record: Record, episode: string): void {
+    if (
+      !current(record) || failureEpisode(record) !== episode ||
+      record.dismissedFailure === episode
+    ) return;
+    record.dismissedFailure = episode;
+    retractNotice(record);
+    changed();
+  }
   const feedback = (record: Record): SendNotice | undefined => {
     if (!record.failure || resolved(record) || record.phase === "queued") {
       return;
     }
     const shown = presentFailure(record.failure, { surface: "notification" });
     const recovery = record.custody?.recovery?.();
-    const dismiss = record.failure.code === "send.not-submitted" ||
-        record.failure.code === absentFailure
-      ? () => retireFailure(record)
-      : undefined;
+    const episode = failureEpisode(record)!;
+    const retiresCapture = record.failure.code === "send.not-submitted" ||
+      record.failure.code === absentFailure;
+    function dismiss() {
+      if (retiresCapture && !record.entry && !recovery) retireFailure(record);
+      else dismissFailure(record, episode);
+    }
     const recover = (run: () => void) => () => {
       run();
-      if (dismiss) dismiss();
+      if (retiresCapture) retireFailure(record);
       else {
         clearNotice(record);
         changed();
@@ -339,7 +360,7 @@ export function createSessionDelivery(input: {
       : recovery
       ? {
         label: "Recover draft",
-        run: dismiss ? recover(recovery.run) : recovery.run,
+        run: retiresCapture ? recover(recovery.run) : recovery.run,
       }
       : undefined;
     return {
@@ -350,10 +371,34 @@ export function createSessionDelivery(input: {
         { label: "Discard draft", run: recover(recovery.discard) },
     };
   };
-  const notifyFailure = (id: string, value: SendNotice) => {
+  function presentSendFailure(record: Record): SendPresentation | undefined {
+    if (!record.entry || !record.failure) return;
+    const absent = record.failure.code === absentFailure;
+    const action = feedback(record)?.action;
+    if (!absent && !action) return;
+    function runAction() {
+      void action?.run();
+    }
+    return {
+      phase: record.phase,
+      consent: {
+        text: record.phase === "unconfirmed"
+          ? "Checking whether this was sent"
+          : "Not sent",
+        actions: action
+          ? [{
+            key: action.label === "Check send" ? "check-send" : "recover-draft",
+            label: action.label,
+            run: runAction,
+          }]
+          : [],
+      },
+    };
+  }
+  const notifyFailure = (id: string, episode: string, value: SendNotice) => {
     if (!input.reportOperation) return input.notice?.(id, value);
     const options = {
-      occurrence: `send/${input.target.sessionID}/${id}`,
+      occurrence: `send/${input.target.sessionID}/${id}/${episode}`,
       facts: { target: input.target },
       recover: value.action,
       discard: value.secondaryAction,
@@ -377,9 +422,11 @@ export function createSessionDelivery(input: {
   };
   const publishFailure = (record: Record) => {
     if (record.failure?.code === absentFailure && record.entry) return;
+    const episode = failureEpisode(record);
+    if (!episode || record.dismissedFailure === episode) return;
     const value = feedback(record);
     if (value) {
-      record.retractFailure = notifyFailure(record.id, value) ||
+      record.retractFailure = notifyFailure(record.id, episode, value) ||
         record.retractFailure;
     }
   };
@@ -497,6 +544,7 @@ export function createSessionDelivery(input: {
     }
     const uncertain = value.kind === "unconfirmed" ||
       value.kind === "failed" && value.certainty === "uncertain";
+    const previousEpisode = failureEpisode(record);
     record.phase = uncertain ? "unconfirmed" : "failed";
     const fallback = sendFailure(
       record,
@@ -510,6 +558,9 @@ export function createSessionDelivery(input: {
         facts: { ...fallback.facts, ...value.failure.facts },
       }
       : fallback;
+    if (previousEpisode && previousEpisode !== failureEpisode(record)) {
+      retractNotice(record);
+    }
     record.custody?.outcome(value);
     record.done.resolve(value);
     publishFailure(record);
@@ -1056,6 +1107,7 @@ export function createSessionDelivery(input: {
         if (outcome.kind === "canceled") return Promise.resolve(outcome);
         notifyFailure(
           id,
+          "refused-before-install",
           presentFailure(
             outcome.failure ?? {
               code: "send.refused",
@@ -1248,22 +1300,8 @@ export function createSessionDelivery(input: {
         return { phase: "preparing", label: "Sending" };
       }
       if (!record || record.phase === "withdrawn") return;
-      if (record.failure?.code === absentFailure && record.entry) {
-        const recovery = feedback(record)?.action;
-        return {
-          phase: "failed",
-          consent: {
-            text: "Not sent",
-            actions: recovery
-              ? [{
-                key: "recover-draft",
-                label: recovery.label,
-                run: () => void recovery.run(),
-              }]
-              : [],
-          },
-        };
-      }
+      const failurePresentation = presentSendFailure(record);
+      if (failurePresentation) return failurePresentation;
       const recallable = record.phase === "queued" && !record.forwarded &&
         !!record.custody;
       return {
@@ -1427,6 +1465,9 @@ export function createSessionDelivery(input: {
             mode: r.mode,
             intent: r.intent,
             failure: r.failure,
+            ...(r.dismissedFailure
+              ? { dismissedFailure: r.dismissedFailure }
+              : {}),
           }]
       ),
     presented() {
