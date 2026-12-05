@@ -4,6 +4,8 @@ import { DEFAULT_PREFS, type Part, type UserMessage } from "@otk/protocol";
 import { PartRegistry } from "../registries/renderers.ts";
 import {
   createMessageLayout,
+  frameAtPosition,
+  groupAtPosition,
   messageFrames,
   messageLayoutRole,
   partFrames,
@@ -251,4 +253,73 @@ Deno.test("feature-contributed transcript framing separates markers from contigu
     "marker",
     "after",
   ]);
+});
+
+Deno.test("a prompt confirmed by native keeps its bubble frame when every part is replaced", () => {
+  const owner = createMessageLayout();
+  const text = (id: string, value: string): Part => ({
+    kind: "text",
+    id,
+    blocks: [{ b: "paragraph", inline: [{ i: "text", text: value }] }],
+  } as unknown as Part);
+  const update = (parts: Part[], messageID = "msg_a") =>
+    owner.update(
+      "msg_a",
+      "user",
+      [{ messageID, parts }],
+      "prefs",
+      () => ({}),
+    );
+  const local = update([text("local-0", "Same words")]);
+  const native = update([text("msg_a:text:0", "Same words")]);
+  assertEquals(native.frames.map((frame) => frame.id), [local.frames[0].id]);
+  assertEquals(
+    native.frames[0].groups.map((group) => group.id),
+    local.frames[0].groups.map((group) => group.id),
+  );
+  // A frame still holding a known part keeps the usual part identity.
+  const appended = update([
+    text("msg_a:text:0", "Same words"),
+    text("msg_a:text:1", "More"),
+  ]);
+  assertEquals(appended.frames[0].id, local.frames[0].id);
+  // Another message is a different frame.
+  assertEquals(
+    update([text("other:0", "x")], "msg_b").frames[0].id,
+    "other:0",
+  );
+});
+
+Deno.test("frame position reuse is limited to a wholesale replacement of the same kind", () => {
+  const previous = [{ id: "kept", transcript: false }];
+  const frame = { id: "new", transcript: false };
+  assertEquals(frameAtPosition(previous, 0, frame, true, new Set()), "kept");
+  assertEquals(frameAtPosition(previous, 0, frame, false, new Set()), "new");
+  assertEquals(
+    frameAtPosition(
+      previous,
+      0,
+      { ...frame, transcript: true },
+      true,
+      new Set(),
+    ),
+    "new",
+  );
+  assertEquals(frameAtPosition(previous, 1, frame, true, new Set()), "new");
+  assertEquals(
+    frameAtPosition(previous, 0, frame, true, new Set(["kept"])),
+    "new",
+  );
+});
+
+Deno.test("group position reuse is limited to a wholesale replacement", () => {
+  const previous = [{ id: "kept" }];
+  assertEquals(groupAtPosition(previous, 0, "new", true, new Set()), "kept");
+  assertEquals(groupAtPosition(previous, 0, "new", false, new Set()), "new");
+  assertEquals(groupAtPosition(previous, 1, "new", true, new Set()), "new");
+  assertEquals(groupAtPosition(undefined, 0, "new", true, new Set()), "new");
+  assertEquals(
+    groupAtPosition(previous, 0, "new", true, new Set(["kept"])),
+    "new",
+  );
 });
