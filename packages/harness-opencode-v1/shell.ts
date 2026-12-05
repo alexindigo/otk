@@ -38,7 +38,7 @@ export function shell(
       const agent = input.agent ??
         (await client.json<{ name: string; hidden?: boolean; mode: string }[]>(
           "/agent",
-          { query: { directory: dir } },
+          { lane: "interactive", query: { directory: dir } },
         )).find((agent) => !agent.hidden && agent.mode !== "subagent")?.name;
       if (!agent) {
         throw new HarnessError(
@@ -51,6 +51,7 @@ export function shell(
         "shell",
         `/session/${encodeURIComponent(ids.decode(input.sessionID))}/shell`,
         {
+          lane: "interactive",
           method: "POST",
           query: { directory: dir },
           classification: "effect",

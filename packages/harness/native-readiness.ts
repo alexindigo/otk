@@ -6,14 +6,14 @@ export class NativeReadiness {
     readonly wait: <T>(readiness: Promise<T>, join?: boolean) => Promise<T>,
     readonly admission?: (
       signal: AbortSignal,
-      lane?: NativeReadLane,
+      lane: NativeReadLane,
     ) => Promise<() => void>,
   ) {}
   async run<T>(
     signal: AbortSignal,
     work: () => Promise<T>,
+    lane: NativeReadLane,
     admit = true,
-    lane?: NativeReadLane,
   ): Promise<T> {
     let release: (() => void) | undefined;
     if (this.admission && admit) {

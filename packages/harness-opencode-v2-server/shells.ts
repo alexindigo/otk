@@ -92,6 +92,7 @@ export class V2Shells {
       const result = await client.read(
         (api) => api.shell.list({ location }, { signal }),
         signal,
+        "background",
       );
       for (const info of result.data) {
         const shell = this.#map(info, location);
@@ -223,6 +224,7 @@ export class V2Shells {
     const session = await client.read(
       (api) => api.session.get({ sessionID }),
       operation?.signal,
+      "interactive",
     );
     const locations = new Map<string, Location>([[
       session.location.directory,

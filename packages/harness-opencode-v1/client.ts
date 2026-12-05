@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { OpencodeV1Config } from "./config.ts";
-import { boundImageResponse, HarnessError } from "@otk/harness";
+import {
+  boundImageResponse,
+  HarnessError,
+  type NativeReadLane,
+} from "@otk/harness";
 import {
   errorMessage,
   type FailureCause,
@@ -16,6 +20,7 @@ import {
 } from "@otk/protocol";
 
 export interface NativeRequestOptions {
+  lane: NativeReadLane;
   method?: string;
   body?: unknown;
   query?: Record<string, string | number | undefined>;
@@ -161,7 +166,10 @@ export class Client {
     readonly wait: <T>(readiness: Promise<T>, join?: boolean) => Promise<T> = (
       readiness,
     ) => readiness,
-    readonly admission?: (signal: AbortSignal) => Promise<() => void>,
+    readonly admission?: (
+      signal: AbortSignal,
+      lane: NativeReadLane,
+    ) => Promise<() => void>,
   ) {
     this.readiness = new NativeReadiness(wait, admission);
   }
@@ -177,7 +185,7 @@ export class Client {
   }
   async request(
     path: string,
-    options: NativeRequestOptions = {},
+    options: NativeRequestOptions,
   ): Promise<Response> {
     const classification = options.classification ??
       (["GET", "HEAD"].includes(options.method ?? "GET") ? "read" : "effect");
@@ -202,7 +210,7 @@ export class Client {
   }
   async #request(
     path: string,
-    options: NativeRequestOptions = {},
+    options: NativeRequestOptions,
   ): Promise<Response> {
     const headers = new Headers();
     if (this.cfg.password) {
@@ -247,6 +255,7 @@ export class Client {
       : this.readiness.run(
         options.signal ?? new AbortController().signal,
         read,
+        options.lane,
         options.classification === "read",
       );
     const response =
@@ -331,7 +340,7 @@ export class Client {
   }
   async json<T>(
     path: string,
-    options: Parameters<Client["request"]>[1] = {},
+    options: Parameters<Client["request"]>[1],
   ): Promise<T> {
     try {
       const response = await this.request(path, options);

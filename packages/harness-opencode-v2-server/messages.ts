@@ -262,6 +262,7 @@ export class Messages {
         (api) =>
           api.session.inbox.list({ sessionID: ids.decode(id) }, { signal }),
         signal,
+        "interactive",
       );
       return { state: "available", items };
     } catch (cause) {
@@ -288,6 +289,7 @@ export class Messages {
           limit: SCAN_ROWS,
         }, { signal }),
       signal,
+      "interactive",
     );
     return {
       items: [...result.data],
@@ -335,6 +337,7 @@ export class Messages {
           signal,
         }),
       signal,
+      "interactive",
     );
   }
   async exact(

@@ -412,8 +412,10 @@ Deno.test({
         new AbortController().signal,
       );
       assertEquals(
-        (await client.read((api) =>
-          api.session.get({ sessionID: target.nativeID })
+        (await client.read(
+          (api) => api.session.get({ sessionID: target.nativeID }),
+          undefined,
+          "interactive",
         )).id,
         target.nativeID,
       );

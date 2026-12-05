@@ -314,11 +314,15 @@ Deno.test("V2 body-read failure retires concurrent reads as unavailable, not a r
   const x = setup();
   try {
     await x.stream.start();
-    const reading = x.stream.client.read(async () => {
-      entered.resolve();
-      await release.promise;
-      return "late native result";
-    });
+    const reading = x.stream.client.read(
+      async () => {
+        entered.resolve();
+        await release.promise;
+        return "late native result";
+      },
+      undefined,
+      "interactive",
+    );
     const rejected = assertRejects(() => reading, OperationFailure);
     await entered.promise;
     x.controllers[0].enqueue(new TextEncoder().encode('data: {"type":'));

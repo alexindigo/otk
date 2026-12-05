@@ -40,7 +40,11 @@ export function catalogReaders(
             next?: number;
           }
         >
-      >("/session/status", { query: { directory }, signal });
+      >("/session/status", {
+        lane: "background",
+        query: { directory },
+        signal,
+      });
       return Object.entries(statuses).map(([id, status]) => ({
         id: ids.encode(id),
         status: status.type,
@@ -57,11 +61,13 @@ export function catalogReaders(
     },
     "activity.permissions": async ({ directory }, signal) =>
       (await client.json<RawPermission[]>("/permission", {
+        lane: "background",
         query: { directory },
         signal,
       })).map((request) => mapPermission(request, Date.now())),
     "catalog.agents": async ({ directory }, signal) => {
       const raw = await client.json<Agent[]>("/agent", {
+        lane: "interactive",
         query: { directory },
         signal,
       });
@@ -70,10 +76,15 @@ export function catalogReaders(
     },
     "catalog.commands": async ({ directory }, signal) =>
       mapCommands(
-        await client.json("/command", { query: { directory }, signal }),
+        await client.json("/command", {
+          lane: "interactive",
+          query: { directory },
+          signal,
+        }),
       ),
     "catalog.skills": async ({ directory }, signal) =>
       (await client.json<SkillOption[]>("/skill", {
+        lane: "interactive",
         query: { directory },
         signal,
       })).map(({ name, description }) => ({ name, description })),
@@ -83,11 +94,12 @@ export function catalogReaders(
       mapResources(
         await client.json<Record<string, NativeResource>>(
           "/experimental/resource",
-          { query: { directory }, signal },
+          { lane: "interactive", query: { directory }, signal },
         ),
       ),
     "catalog.questions": async ({ directory }, signal) =>
       (await client.json<RawQuestion[]>("/question", {
+        lane: "background",
         query: { directory },
         signal,
       })).map(mapQuestion),

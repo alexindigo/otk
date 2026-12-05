@@ -23,9 +23,11 @@ export async function readCatalogFiles(
   const physical = await metadata.run(
     signal,
     () => Deno.realPath(resolve(directory, path)),
+    "interactive",
   );
   signal.throwIfAborted();
   const items = await client.json<NativeFile[]>("/file", {
+    lane: "interactive",
     query: { directory, path },
     signal,
   });
@@ -57,6 +59,7 @@ export async function readCatalogFiles(
   const ignored = await metadata.run(
     signal,
     () => ignoredFiles(directory, candidates.map(key), signal),
+    "interactive",
   );
   return {
     physical,

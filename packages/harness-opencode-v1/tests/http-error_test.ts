@@ -63,7 +63,7 @@ Deno.test("native HTTP errors preserve both reason envelopes and use a plain fal
       requestms: 60000,
     }, () => Promise.resolve(Response.json(body, { status })));
     const classified = await assertRejects(
-      () => client.json("/session/test/revert"),
+      () => client.json("/session/test/revert", { lane: "interactive" }),
       NativeRequestFailure,
     );
     const failure = classified.original;
@@ -106,7 +106,7 @@ async function failure(body: unknown, status = 500) {
     requestms: 60000,
   }, () => Promise.resolve(Response.json(body, { status })));
   const classified = await assertRejects(
-    () => client.json("/session/test/revert"),
+    () => client.json("/session/test/revert", { lane: "interactive" }),
     NativeRequestFailure,
   );
   assert(classified.original instanceof HttpFailure);

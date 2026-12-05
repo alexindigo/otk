@@ -68,6 +68,7 @@ export function prompt(
     signal?: AbortSignal,
   ) => {
     await client.json(`/session/${encodeURIComponent(ids.decode(id))}/abort`, {
+      lane: "interactive",
       method: "POST",
       ...(operation ? { classification: "effect" as const, operation } : {}),
       query: { directory: dir },
@@ -95,7 +96,11 @@ export function prompt(
       if (input.delivery === "idle") {
         const status = await client.json<Record<string, { type: string }>>(
           "/session/status",
-          { query: { directory: dir }, signal: operation?.signal },
+          {
+            lane: "interactive",
+            query: { directory: dir },
+            signal: operation?.signal,
+          },
         );
         if (status[native] && status[native].type !== "idle") {
           throw new OperationFailure(
@@ -114,6 +119,7 @@ export function prompt(
       const request = client.request(
         `/session/${encodeURIComponent(native)}/prompt_async`,
         {
+          lane: "interactive",
           method: "POST",
           ...(operation
             ? {
@@ -166,10 +172,7 @@ export function prompt(
           await abortNative(id, dir, operation, signal);
           const status = await client.json<Record<string, { type: string }>>(
             "/session/status",
-            {
-              query: { directory: dir },
-              signal,
-            },
+            { lane: "interactive", query: { directory: dir }, signal },
           );
           if (status[native] && status[native].type !== "idle") {
             rounds++;
@@ -205,6 +208,7 @@ export function prompt(
                 encodeURIComponent(messageID)
               }`,
               {
+                lane: "interactive",
                 method: "DELETE",
                 query: { directory: dir },
                 signal,

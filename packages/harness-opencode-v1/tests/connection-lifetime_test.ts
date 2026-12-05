@@ -467,7 +467,10 @@ test("native finite read deadline remains active with an owner signal", async ()
   );
   const cleanup = setTimeout(() => owner.abort(), 1000);
   try {
-    await client.json("/global/health", { signal: owner.signal });
+    await client.json("/global/health", {
+      lane: "interactive",
+      signal: owner.signal,
+    });
     assert(reason instanceof DOMException);
     assertEquals(
       reason.name,

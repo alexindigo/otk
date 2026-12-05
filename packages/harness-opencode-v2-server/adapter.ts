@@ -240,6 +240,7 @@ export class OpencodeV2ServerAdapter implements Harness {
           : this.stream.client.read(
             (api) => api.agent.list({ location: { directory } }, { signal }),
             signal,
+            "interactive",
           ).then((result) => mapAgents(result.data)),
     });
     const digestCapabilities: Capabilities = digest
@@ -277,6 +278,7 @@ export class OpencodeV2ServerAdapter implements Harness {
           (await this.stream.client.read(
             (api) => api.session.get({ sessionID: ids.decode(id) }, { signal }),
             signal,
+            "interactive",
           )).location.directory,
         config.digest,
         { ...config.catalogs, requestms: config.harness.requestms },
@@ -413,6 +415,7 @@ export class OpencodeV2ServerAdapter implements Harness {
                   signal: operation?.signal,
                 }),
               operation?.signal,
+              "interactive",
             ),
             this.#running.has(native),
           );
@@ -581,10 +584,14 @@ export class OpencodeV2ServerAdapter implements Harness {
         }));
         for (const { key, native } of batch) {
           try {
-            const raw = await this.stream.client.read((api) =>
-              api.session.get({
-                sessionID: native,
-              }, { signal }), signal);
+            const raw = await this.stream.client.read(
+              (api) =>
+                api.session.get({
+                  sessionID: native,
+                }, { signal }),
+              signal,
+              "interactive",
+            );
             signal?.throwIfAborted();
             result.push({
               id: key,
@@ -613,6 +620,7 @@ export class OpencodeV2ServerAdapter implements Harness {
           this.stream.client,
           native,
           signal,
+          "interactive",
         );
         this.transcript.observe(raw);
         return this.#sessionErrors(
@@ -656,6 +664,7 @@ export class OpencodeV2ServerAdapter implements Harness {
                 { signal },
               ),
             signal,
+            "interactive",
           );
           for (const raw of page.data) {
             result.push(this.#sessionErrors(session(raw)));
@@ -704,6 +713,7 @@ export class OpencodeV2ServerAdapter implements Harness {
                 signal: operation?.signal,
               }),
             operation?.signal,
+            "interactive",
           );
           if (parent.location.directory !== input.directory) {
             throw new HarnessError(
@@ -1069,6 +1079,7 @@ export class OpencodeV2ServerAdapter implements Harness {
       const jobs = await client.read(
         (api) => api.experimental.job.list({ sessionID: sid }, { signal }),
         signal,
+        "background",
       );
       if (!current()) return;
       const inbox = await this.transcript.reader.inbox(id, signal);
@@ -1076,11 +1087,13 @@ export class OpencodeV2ServerAdapter implements Harness {
       const active = await client.read(
         (api) => api.session.active({ signal }),
         signal,
+        "background",
       );
       if (!current()) return;
       const native = await client.read(
         (api) => api.session.get({ sessionID: sid }, { signal }),
         signal,
+        "background",
       );
       const latest = this.#index.getMetadata(id);
       if (!current() || latest?.activity?.terminal !== terminal) return;
@@ -1156,6 +1169,7 @@ export class OpencodeV2ServerAdapter implements Harness {
           this.stream.client,
           ids.decode(key),
           signal,
+          "background",
         );
         this.#merge(metadata(raw));
         if (raw.parentID) remaining.push(ids.encode(raw.parentID));
@@ -1308,6 +1322,7 @@ export class OpencodeV2ServerAdapter implements Harness {
     const active = await client.read(
       (api) => api.session.active({ signal }),
       signal,
+      "background",
     );
     const historical: SessionMetadata[][] = [];
     const historicalTerminals = new Map<string, TerminalEvidence>();
@@ -1315,6 +1330,7 @@ export class OpencodeV2ServerAdapter implements Harness {
     const locations = await client.read(
       (api) => api.debug.location.list({ signal }),
       signal,
+      "background",
     );
     const previousShells = new Set(this.#shells.sessions());
     const shells = await this.#shells.snapshot(client, locations, signal);
@@ -1348,6 +1364,7 @@ export class OpencodeV2ServerAdapter implements Harness {
             client.read(
               (api) => api.permission.request.list({ location }, { signal }),
               signal,
+              "background",
             ),
         ],
         [
@@ -1356,6 +1373,7 @@ export class OpencodeV2ServerAdapter implements Harness {
             client.read(
               (api) => api.form.list({ location }, { signal }),
               signal,
+              "background",
             ),
         ],
       ] as const;
@@ -1458,7 +1476,7 @@ export class OpencodeV2ServerAdapter implements Harness {
       if (hydrated.has(id)) continue;
       hydrated.add(id);
       try {
-        const raw = await readSessionActivity(client, id, signal);
+        const raw = await readSessionActivity(client, id, signal, "background");
         sessions.push(raw);
         if (raw.parentID && !hydrated.has(raw.parentID)) {
           owners.add(raw.parentID);
@@ -1908,7 +1926,11 @@ export class OpencodeV2ServerAdapter implements Harness {
     if (this.#activeRead?.revision !== this.#executionRevision) {
       this.#activeRead = {
         revision: this.#executionRevision,
-        value: client.read((api) => api.session.active({ signal }), signal),
+        value: client.read(
+          (api) => api.session.active({ signal }),
+          signal,
+          "background",
+        ),
       };
     }
     return this.#activeRead.value;
@@ -1922,7 +1944,11 @@ export class OpencodeV2ServerAdapter implements Harness {
       const revision = this.#executionRevision;
       const running = [...this.#running];
       const active = running.length
-        ? await client.read((api) => api.session.active({ signal }), signal)
+        ? await client.read(
+          (api) => api.session.active({ signal }),
+          signal,
+          "background",
+        )
         : {};
       if (!current() || revision !== this.#executionRevision) return;
       const shellOwners = await this.#shells.reconcile(client, signal, current);
@@ -1940,6 +1966,7 @@ export class OpencodeV2ServerAdapter implements Harness {
           raw = await client.read(
             (api) => api.session.get({ sessionID: sid }, { signal }),
             signal,
+            "background",
           );
         } catch (error) {
           if (!(error instanceof V2MissingSession)) this.diagnostic(error);
@@ -1988,6 +2015,7 @@ export class OpencodeV2ServerAdapter implements Harness {
     const raw = await client.read(
       (api) => api.session.get({ sessionID: sid }, { signal }),
       signal,
+      "background",
     );
     signal.throwIfAborted();
     if (!current() || generation !== this.#generation) return;

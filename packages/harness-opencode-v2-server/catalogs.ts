@@ -92,7 +92,7 @@ export class CatalogExecutor implements ProviderReadPort {
               signal,
               options.priority === "user",
               () => this.scheduler.interruptIO(signal),
-              kind === "catalog.models" ? modelCatalogLane : undefined,
+              kind === "catalog.models" ? modelCatalogLane : "interactive",
             ),
             "io",
           );

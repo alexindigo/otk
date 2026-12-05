@@ -48,6 +48,7 @@ for (const derived of [false, true]) {
         x.client.read(
           (api) => api.session.get({ sessionID: "ses_one" }),
           signal,
+          "interactive",
         ),
       OperationFailure,
     );
@@ -76,6 +77,7 @@ Deno.test("V2 independent caller cancellation remains cancellation while its gen
       x.client.read(
         (api) => api.session.get({ sessionID: "ses_one" }),
         caller.signal,
+        "interactive",
       ),
     DOMException,
     "user cancelled",
@@ -91,7 +93,12 @@ Deno.test("V2 independent caller cancellation remains cancellation while its gen
 Deno.test("V2 lifetime shutdown remains cancellation rather than generation unavailability", async () => {
   const x = held(), reason = new DOMException("lifetime stopped", "AbortError");
   const rejected = assertRejects(
-    () => x.client.read((api) => api.session.get({ sessionID: "ses_one" })),
+    () =>
+      x.client.read(
+        (api) => api.session.get({ sessionID: "ses_one" }),
+        undefined,
+        "interactive",
+      ),
     DOMException,
     "lifetime stopped",
   );

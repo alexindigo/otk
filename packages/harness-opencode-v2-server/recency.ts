@@ -1,19 +1,23 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { NativeReadLane } from "@otk/harness";
 import type { V2Client } from "./client.ts";
 import type { NativeSession } from "./metadata.ts";
 
 export async function readSessionActivity(
   client: V2Client,
   sessionID: string,
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
+  lane: NativeReadLane,
 ): Promise<NativeSession> {
   return await withSessionActivity(
     client,
     await client.read(
       (api) => api.session.get({ sessionID }, { signal }),
       signal,
+      lane,
     ),
     signal,
+    lane === "background" ? lane : "bulk",
   );
 }
 
@@ -71,7 +75,8 @@ export async function withSessionActivity<
 >(
   client: V2Client,
   raw: T,
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
+  lane: NativeReadLane,
 ): Promise<T & { activity: number; terminalError?: unknown }> {
   let cursor: string | undefined;
   let terminalError: unknown;
@@ -85,7 +90,7 @@ export async function withSessionActivity<
           ...(cursor ? { cursor } : { order: "desc" }),
         }, { signal }),
       signal,
-      "bulk",
+      lane,
     );
     const failed = page.data.find((row) =>
       row.type === "idle" &&
