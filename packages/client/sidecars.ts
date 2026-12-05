@@ -239,6 +239,7 @@ export function createSidecars(
           retireRequestDisclosures: options.connection
             ?.retireRequestDisclosures,
           requests: {
+            reconcileStorage: options.connection?.requests?.reconcileStorage,
             sidecarId: spec.id,
             serverLabel: spec.label,
             sessionTitle: (id) => options.sessionTitle?.(spec.id, id),

@@ -22,6 +22,11 @@ import type {
   RpcParams,
   RpcResult,
 } from "@otk/protocol";
+import type { StorageProbe } from "@otk/protocol";
+import type {
+  PersistedOwner,
+  StorageLookup,
+} from "./storage-reconciliation.ts";
 import {
   failureFeedback,
   type FailurePresenter,
@@ -90,6 +95,8 @@ export interface RememberedRequests {
   )[];
 }
 export interface RequestTrackerOptions {
+  /** Production shell gates restored request authority on its batch evidence. */
+  reconcileStorage?: boolean;
   send(frame: RequestControl): void;
   /** Independent HTTP/bootstrap and socket readiness share the same intent owner. */
   available?(frame: RequestControl): boolean;
@@ -148,6 +155,13 @@ export class RequestTracker {
     return this.#clientID;
   }
   #pending = new Map<string, Pending>();
+  #stored = new Set<Pending>();
+  #storageChecks = new Set<{
+    principal: string | undefined;
+    probes: readonly StorageProbe[];
+    apply: (lookup: StorageLookup) => void;
+  }>();
+  #storageChanged?: () => void;
   #listeners = new Set<() => void>();
   #operationListeners = new Set<(state: Readonly<OperationState>) => void>();
   #window?: RequestWindow;
@@ -213,6 +227,7 @@ export class RequestTracker {
           restored.principal = typeof item.principal === "string"
             ? item.principal
             : options.principal;
+          if (options.reconcileStorage) this.#stored.add(restored);
         } catch (cause) {
           options.diagnostic?.(cause);
         }
@@ -328,6 +343,7 @@ export class RequestTracker {
         : canonicalRequest(item.params);
       item.principal = saved.principal;
       item.submitted = saved.submitted;
+      if (this.options.reconcileStorage) this.#stored.add(item);
       if (saved.state.phase === "failed" && saved.state.error) {
         item.settled = true;
         item.reject(new RequestFailure(saved.state.error));
@@ -673,6 +689,7 @@ export class RequestTracker {
     }
     const renewed = new Set<Pending>();
     for (const item of [...this.#pending.values()]) {
+      if (this.#stored.has(item)) continue;
       if (
         active(item.state) && item.principal === principal &&
         this.options.kind?.(item.state.method) === "read" &&
@@ -696,13 +713,16 @@ export class RequestTracker {
       }
     }
     for (const item of this.#pending.values()) {
+      if (this.#stored.has(item)) continue;
       if (active(item.state) && item.principal !== principal) {
         item.state = { ...item.state, connection: "authentication-required" };
         this.#publish(item);
       }
     }
     const pending = [...this.#pending.values()].filter((item) =>
-      active(item.state) && item.principal === principal && !renewed.has(item)
+      active(item.state) && item.principal === principal &&
+      !renewed.has(item) &&
+      !this.#stored.has(item)
     );
     for (const item of pending) {
       item.state = {
@@ -882,8 +902,68 @@ export class RequestTracker {
   }
   operations(owner?: string): Operation<unknown>[] {
     return [...this.#pending.values()].filter((item) =>
-      owner === undefined || item.state.owner === owner
+      !this.#stored.has(item) &&
+      (owner === undefined || item.state.owner === owner)
     ).map((item) => item.operation);
+  }
+  /** Late-mounted journals join the same generation-bound pass as requests. */
+  stageStorage(
+    probes: readonly StorageProbe[],
+    apply: (lookup: StorageLookup) => void,
+  ): boolean {
+    if (!this.options.reconcileStorage || !probes.length) return false;
+    this.#storageChecks.add({ principal: this.#principal, probes, apply });
+    this.#storageChanged?.();
+    return true;
+  }
+  storageOwner(sidecar: string, changed?: () => void): PersistedOwner {
+    this.#storageChanged = changed;
+    return {
+      records: () =>
+        [
+          [...this.#stored].filter((item) => item.principal === this.#principal)
+            .map((item) => ({ sidecar, probe: storedRequestProbe(item) })),
+          [...this.#storageChecks].filter(({ principal }) =>
+            principal === this.#principal
+          )
+            .flatMap(({ probes }) =>
+              probes.map((probe) => ({ sidecar, probe }))
+            ),
+        ].flat(),
+      reconcile: (lookup) => {
+        this.#reconcileStored(lookup);
+        if (!this.#connected) return;
+        for (const check of this.#storageChecks) {
+          if (
+            check.principal !== this.#principal ||
+            check.probes.some((probe) => lookup(probe).state === "unavailable")
+          ) continue;
+          this.#storageChecks.delete(check);
+          check.apply(lookup);
+        }
+      },
+    };
+  }
+  #reconcileStored(lookup: StorageLookup): void {
+    if (!this.#connected) return;
+    for (const item of this.#stored) {
+      if (item.principal !== this.#principal) continue;
+      const evidence = lookup(storedRequestProbe(item)).state;
+      if (evidence === "unavailable" || evidence === "unknown") continue;
+      // Metadata with no server receipt or captured input cannot resume an
+      // effect. Keep a parked payload for its actual input owner to recover.
+      if (evidence === "absent" && item.params !== undefined) continue;
+      this.#stored.delete(item);
+      if (evidence === "absent" || evidence === "orphan") {
+        item.operation.release();
+        this.#pending.delete(item.state.ref.key);
+        this.#save();
+      } else {
+        item.state = { ...item.state, connection: "connected" };
+        this.#publish(item);
+        item.operation.retry();
+      }
+    }
   }
   subscribe(listener: () => void): () => void {
     this.#listeners.add(listener);
@@ -954,6 +1034,20 @@ export class RequestTracker {
     this.#stopped = true;
     for (const item of this.#pending.values()) item.cleanup();
   }
+}
+
+function storedRequestProbe(item: Pending): StorageProbe {
+  const { ref, method } = item.state;
+  return {
+    kind: "intent",
+    method,
+    intent: {
+      clientID: ref.clientID,
+      key: ref.key,
+      window: ref.window || undefined,
+      origin: ref.origin,
+    },
+  };
 }
 
 /** Child keys are allocated once and remain bound to their captured group. */

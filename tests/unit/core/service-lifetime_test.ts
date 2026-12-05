@@ -412,6 +412,7 @@ test("single harness application RPC methods and welcome wire", async () => {
       "sessions.list",
       "sessions.opened",
       "sessions.seen",
+      "storage.reconcile",
       "tasks.addSession",
       "tasks.close",
       "tasks.create",

@@ -2,10 +2,12 @@
 import { assertEquals, assertThrows } from "@std/assert";
 import {
   advanceIntent,
+  type HeldIntent,
   type IntentFlight,
   intentWriteThrough,
   publishIntent,
 } from "../publish-intent.ts";
+import { RequestTracker } from "../requests.ts";
 
 Deno.test("publishIntent remembers before publishing, then runs the effects", () => {
   const pending = new Map<string, IntentFlight<number>>();
@@ -92,4 +94,71 @@ Deno.test("blocked collection custody does not prevent restoring or publishing a
     storage: { getItem: () => "{", setItem() {}, removeItem() {} },
   });
   assertThrows(() => corrupt.load(), SyntaxError);
+});
+
+Deno.test("restored journals keep unknown admitted input out of controls and advance a settled flight", () => {
+  const tracker = new RequestTracker({ reconcileStorage: true, send() {} });
+  const window = { id: crypto.randomUUID(), expiresAt: Date.now() + 10_000 };
+  tracker.connect(window, 10, "principal");
+  const map = new Map<string, string>();
+  const options = {
+    storage: {
+      getItem: (key: string) => map.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        map.set(key, value);
+      },
+      removeItem: (key: string) => {
+        map.delete(key);
+      },
+    },
+    scope: ["test", "project-names"],
+    clientID: tracker.clientID,
+    principal: "principal",
+    decode: (value: unknown) => String(value),
+    identify: () => ({ method: "project.update" }),
+    check: tracker,
+  };
+  const choice = (value: string, admitted = false): HeldIntent<string> => ({
+    value,
+    intent: tracker.intent(),
+    ...(admitted
+      ? { admission: { window: window.id, principal: "principal" } }
+      : {}),
+  });
+  const unknown = choice("Retain without resending", true);
+  const settled = choice("Already written", true);
+  const queued = choice("Next edit");
+  const unsent = choice("Never submitted");
+  const journal = intentWriteThrough(options);
+  journal.save([
+    ["unknown", { flight: unknown }],
+    ["settled", { flight: settled, queued }],
+    ["unsent", { flight: unsent }],
+  ]);
+  const active = new Map<string, IntentFlight<HeldIntent<string>>>();
+  const restored = intentWriteThrough(options);
+  restored.restore((slot, pair) => {
+    active.set(slot, pair);
+    return true;
+  }, () => restored.save(active));
+  const owner = tracker.storageOwner("local");
+  owner.reconcile(() => ({ state: "unavailable" }), "local");
+  assertEquals(active.size, 0);
+  assertEquals([...owner.records()].length, 3);
+  owner.reconcile((probe) => ({
+    state: probe.kind === "intent" && probe.intent.key === settled.intent.key
+      ? "settled"
+      : "absent",
+  }), "local");
+  assertEquals([...active].map(([slot, { flight }]) => [slot, flight.value]), [
+    ["settled", "Next edit"],
+    ["unsent", "Never submitted"],
+  ]);
+  assertEquals([...owner.records()], []);
+  const [saved] = map.values();
+  assertEquals(saved.includes(unknown.value), true);
+  assertEquals(saved.includes(settled.value), false);
+  const reopened = intentWriteThrough(options);
+  assertEquals([...reopened.load().keys()], ["settled", "unsent"]);
+  tracker.stop();
 });
