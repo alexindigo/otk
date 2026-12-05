@@ -149,6 +149,10 @@ async function captureCanonical(
     "collapsed-takeover": () => hiddenRequest(page, "question"),
     "question-composer": () => page.locator(".otk-composer-slot"),
     transcript: () => transcript(page),
+    "compaction-token-count": () =>
+      transcript(page).locator(
+        '[data-phase="done"] .otk-boundary-meta > :first-child',
+      ),
     "reply-footer": () => transcript(page).locator(".otk-reply-end"),
     records: () =>
       transcript(page).locator("[data-background-interval]").last(),
@@ -183,12 +187,15 @@ async function captureCanonical(
         await ready();
         await settle(page);
         const mapping = registry.frames[`${scene}@${width}`];
+        const measured: Region[] = mapping?.["compaction-token-count"]
+          ? [...ids, "compaction-token-count"]
+          : ids;
         if (mapping) {
           expect(Object.keys(mapping).sort()).toEqual(
-            [...ids].sort(),
+            [...measured].sort(),
           );
         }
-        for (const id of ids) {
+        for (const id of measured) {
           const target = regions[id]();
           await expect(target).toBeVisible();
           const box = (await target.boundingBox())!;

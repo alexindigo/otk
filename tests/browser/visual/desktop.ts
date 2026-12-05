@@ -121,6 +121,14 @@ export async function desktopScene(
     ready: () => Promise<void>,
   ) => {
     const registered = registry.frames[`${scene}@${width}`];
+    const tokenReads = {
+      "header-token-count": () =>
+        page.locator(".otk-context-meter > span:first-child"),
+      "reply-token-count": () => reviewUsage().locator(".otk-turn-usage-full"),
+    };
+    for (const id of Object.keys(tokenReads) as (keyof typeof tokenReads)[]) {
+      if (registered[id]) regions[id] = tokenReads[id]();
+    }
     const measured = withRegisteredTaskStrip(
       registered,
       regions,
@@ -166,6 +174,10 @@ export async function desktopScene(
   const reviewTranscript = () =>
     page.getByRole("region", { name: "Transcript", exact: true });
   const transcript = reviewTranscript();
+  const reviewUsage = () =>
+    reviewTranscript().getByRole("button", {
+      name: /Turn usage: 1 model call.*42\.4K tokens.*\$0\.17/,
+    });
   const sidebar = page.getByRole("complementary", {
     name: "Projects",
     exact: true,
@@ -397,10 +409,7 @@ export async function desktopScene(
         await expect(
           transcript.getByRole("button", { name: "Copy reply", exact: true }),
         ).toBeVisible();
-        await expect(
-          transcript.getByText(/1 model call.*42\.4K tokens.*\$0\.17/),
-        )
-          .toBeVisible();
+        await expect(reviewUsage()).toBeVisible();
         await expect(transcript.getByText("panel-mockup.png", { exact: false }))
           .toBeVisible();
         await expect(sidebar.getByText("Release engineering", { exact: true }))
