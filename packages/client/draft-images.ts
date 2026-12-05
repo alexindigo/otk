@@ -6,6 +6,21 @@ import { attachmentFailure, errorFeedback } from "./failure-features.ts";
 import { RequestFailure } from "./failures.ts";
 import { createState, type StateFactory } from "./state.ts";
 
+/** Project ready upload bytes for both the pill thumbnail and the preview. */
+export function draftImageSource(
+  part: Chip["part"],
+): { name: string; url: string } | undefined {
+  if (
+    part.kind === "file" && part.source === "upload" &&
+    part.mime.startsWith("image/") && part.dataBase64
+  ) {
+    return {
+      name: part.name,
+      url: `data:${part.mime};base64,${part.dataBase64}`,
+    };
+  }
+}
+
 export interface DraftImage {
   key: string;
   name: string;

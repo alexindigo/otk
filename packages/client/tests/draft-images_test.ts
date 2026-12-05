@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
 import { createDrafts } from "../drafts.ts";
-import { createDraftImages, type DraftImage } from "../draft-images.ts";
+import {
+  createDraftImages,
+  type DraftImage,
+  draftImageSource,
+} from "../draft-images.ts";
 
 const part = {
   kind: "file",
@@ -10,6 +14,31 @@ const part = {
   mime: "image/png",
   dataBase64: "eA==",
 } as const;
+
+Deno.test("draft image source projects only locally available image bytes", () => {
+  assertEquals(draftImageSource(part), {
+    name: "review.png",
+    url: "data:image/png;base64,eA==",
+  });
+  assertEquals(draftImageSource({ ...part, dataBase64: "" }), undefined);
+  assertEquals(
+    draftImageSource({ ...part, mime: "application/pdf" }),
+    undefined,
+  );
+  assertEquals(draftImageSource({ kind: "text", text: "image" }), undefined);
+  assertEquals(
+    draftImageSource({
+      kind: "file",
+      source: "history",
+      name: part.name,
+      mime: part.mime,
+      size: 1,
+      messageID: "message",
+      partID: "part",
+    }),
+    undefined,
+  );
+});
 
 Deno.test("image admission borrows the selected draft and publishes before reading", async () => {
   const drafts = createDrafts(), key = "local/selected";
