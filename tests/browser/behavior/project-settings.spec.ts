@@ -1,48 +1,18 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect } from "../fixtures/evidence.ts";
 import { isolatedTest as test } from "../fixtures/isolated.ts";
-import { execFile } from "node:child_process";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { promisify } from "node:util";
 import type { TestState } from "../fixtures/test-state.ts";
 import { openSession, wire } from "../fixtures/wire.ts";
 import { prompt, seed, tool } from "../pages/attention.ts";
 import { noticeCapture, rects, sameRects } from "../pages/notice-geometry.ts";
 
 async function nativeProjectSession(state: TestState) {
-  // The ordinary fixture's empty Git repository is native-global. A real root
-  // commit and fixture-only restart establish independent native ownership.
-  await promisify(execFile)("git", [
-    "-C",
-    state.directory,
-    "-c",
-    "user.name=OTK Fixture",
-    "-c",
-    "user.email=fixture@otk.invalid",
-    "commit",
-    "--allow-empty",
-    "-m",
-    "Project settings fixture",
-  ]);
-  await state.controller.call("restart", {
-    lease: state.lease.lease,
-    target: "native",
-  });
-  await state.controller.call("restart", {
-    lease: state.lease.lease,
-    target: "sidecar",
-  });
-  return await state.native<{ id: string; nativeID: string }>(
-    "/session",
-    "POST",
-    {
-      title: "Project settings fixture",
-    },
-  );
+  return await seed(state, "Project settings fixture");
 }
 
-test.use({ profile: "isolated" });
+test.use({ profile: "project-settings" });
 test("projects.discard-review-keeps-editor-geometry", {
   tag: ["@projects", "@visual"],
 }, async ({ isolatedState: state, page }) => {
@@ -234,29 +204,15 @@ test("projects.native-settings-update-chip-sidebar-and-menu-geometry", {
 test("projects.auto-accept-defers-to-native-and-session-rules", {
   tag: ["@projects", "@attention"],
 }, async ({ isolatedState: state, page }, info) => {
-  const shellRules = {
-    "*": "ask",
-    "printf native-block*": "deny",
-    "printf native-allow*": "allow",
-  };
-  const v2 = state.controller.info!.version === "2.2.6";
-  await writeFile(
-    join(state.directory, "opencode.json"),
-    JSON.stringify(
-      v2
-        ? {
-          permissions: Object.entries(shellRules).map(([resource, effect]) => ({
-            action: "shell",
-            resource,
-            effect,
-          })),
-        }
-        : { permission: { bash: shellRules } },
-    ),
-  );
   const root = await nativeProjectSession(state);
+  const original = await state.product("project.settings", {
+    directory: state.directory,
+  });
+  expect(original.projectID, "Native owns the prepared project").not.toBe(
+    "global",
+  );
   await state.product("project.update", {
-    ...await state.product("project.settings", { directory: state.directory }),
+    ...original,
     patch: { name: "Release tools" },
   });
   const other = await seed(state, "Manual release check");
