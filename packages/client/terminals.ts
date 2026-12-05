@@ -509,6 +509,8 @@ export function terminalIntentCustody(
     clientID: connection.requests.clientID,
     principal: connection.principal,
     decode: decodeTerminalMutation,
+    check: connection.requests,
+    identify: ({ kind }) => ({ method: `terminal.${kind}`, sessionID }),
   });
 }
 
@@ -693,15 +695,23 @@ export class SessionTerminals {
     if (this.#choices.size) return true;
     if (!this.custody) return false;
     try {
-      for (const [key, pair] of this.custody.load()) {
+      return this.custody.restore((key, pair) => {
+        if (!this.#alive || this.#choices.has(key)) return false;
         this.#choices.set(key, {
           flight: { ...pair.flight, selection: this.#selection },
           queued: pair.queued && { ...pair.queued, selection: this.#selection },
         });
-      }
-      this.#publishChoices();
-      this.#pump();
-      return this.#choices.size > 0;
+        return true;
+      }, () => {
+        if (!this.#alive) return;
+        try {
+          this.#remember();
+        } catch (cause) {
+          this.#reportChoice(cause);
+        }
+        this.#publishChoices();
+        this.#pump();
+      });
     } catch (cause) {
       this.#reportChoice(cause);
       // An unreadable saved intent is not a license to run a new create.

@@ -68,6 +68,7 @@ import {
   registerSessions,
   registerShell,
   registerSource,
+  registerStorageReconciliation,
   registerUsage,
   RpcRegistry,
   type ServiceConfig,
@@ -375,6 +376,7 @@ export async function startApplication(
       preservePromptBranch,
     );
     registerPrompt(rpc, undefined, (id) => promptOutbox.stopPending(id));
+    registerStorageReconciliation(rpc, promptOutbox.storageEvidence);
     sources.push(promptOutbox);
     registerProjectEdit(rpc, backend);
     registerProviders(rpc, backend);

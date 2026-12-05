@@ -16,6 +16,7 @@ import {
   advanceIntent,
   type IntentFlight,
   publishIntent,
+  stageStoredIntent,
 } from "./publish-intent.ts";
 import type { ChoiceAdmission, ClientIntent } from "./requests.ts";
 import { createState, type StateFactory } from "./state.ts";
@@ -134,6 +135,7 @@ interface ApprovalCustody {
   principal(): string | undefined;
   intent(): ClientIntent;
   failed(id: string | undefined, cause: unknown): void;
+  check?: Pick<import("./requests.ts").RequestTracker, "stageStorage">;
 }
 /** One authoritative policy/activity resource per serving sidecar, not browser policy. */
 export function createApprovals(
@@ -155,12 +157,16 @@ export function createApprovals(
   };
   let epoch = 0, activityRevision = 0, stopped = false;
   const choices = new Map<string, Pair>();
+  const retained = new Map<
+    string,
+    { id: string; pair: Pair; parked?: boolean }
+  >();
   let storageKey: string | undefined;
   const standaloneID = custody ? undefined : randomID();
   function remember() {
     if (!custody || !storageKey) return;
     if (!custody.storage) throw new Error("Browser storage is unavailable");
-    if (!choices.size) custody.storage.removeItem(storageKey);
+    if (!choices.size && !retained.size) custody.storage.removeItem(storageKey);
     else {
       const durable = ({ value, intent, admission }: Flight) => ({
         value,
@@ -170,9 +176,20 @@ export function createApprovals(
       custody.storage.setItem(
         storageKey,
         JSON.stringify(
-          [...choices].map((
-            [id, pair],
-          ) => [id, durable(pair.flight), pair.queued && durable(pair.queued)]),
+          [
+            ...[...choices].map(([id, pair]) => ({ id, pair, parked: false })),
+            ...[...retained.values()].map((entry) => ({
+              ...entry,
+              parked: entry.parked || choices.has(entry.id),
+            })),
+          ].map((
+            { id, pair, parked },
+          ) => [
+            id,
+            durable(pair.flight),
+            pair.queued && durable(pair.queued),
+            ...(parked ? [true] : []),
+          ]),
         ),
       );
     }
@@ -190,6 +207,7 @@ export function createApprovals(
     const key = JSON.stringify([custody.key, custody.clientID, principal]);
     if (key === storageKey) return;
     choices.clear();
+    retained.clear();
     storageKey = key;
     let records: unknown[][];
     try {
@@ -201,14 +219,37 @@ export function createApprovals(
       custody.failed(undefined, cause);
       return;
     }
-    for (const [id, flight, queued] of records) {
+    for (const [id, flight, queued, parked] of records) {
       if (!isSessionID(id)) continue;
       try {
-        choices.set(id, {
+        const pair = {
           flight: restoreChoice(flight, custody.clientID, principal),
           ...(queued != null &&
             { queued: restoreChoice(queued, custody.clientID, principal) }),
-        });
+        };
+        const intentKey = pair.flight.intent.key;
+        retained.set(intentKey, { id, pair, parked: parked === true });
+        if (parked === true) continue;
+        stageStoredIntent(
+          custody.check,
+          () => ({ method: "permission.auto", sessionID: id }),
+          pair,
+          (active, keep) => {
+            if (stopped || key !== storageKey) return;
+            if (keep || choices.has(id)) {
+              retained.set(intentKey, { id, pair, parked: true });
+            } else {
+              retained.delete(intentKey);
+              if (active) {
+                choices.set(id, active);
+              }
+            }
+            settleChoices(value.snapshot);
+            keepChoice(id);
+            publish({});
+            pumpChoices();
+          },
+        );
       } catch (cause) {
         custody.failed(id, cause);
       }

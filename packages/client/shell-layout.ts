@@ -17,6 +17,7 @@ import {
   advanceIntent,
   type IntentFlight,
   publishIntent,
+  stageStoredIntent,
 } from "./publish-intent.ts";
 import type { ClientIntent, RequestOptions } from "./requests.ts";
 import { createState, type StateFactory } from "./state.ts";
@@ -142,6 +143,10 @@ export function createShellLayout(o: {
     area: Storage | null;
     diagnostic(cause: unknown): void;
   };
+  checkStorage?: () => Pick<
+    import("./requests.ts").RequestTracker,
+    "stageStorage"
+  >;
   failed?(
     cause: unknown,
     retry: () => Promise<void>,
@@ -154,6 +159,10 @@ export function createShellLayout(o: {
   let storage = o.storage?.area;
   const retired = new Set<string>();
   const pending = new Map<ShellLayoutField, Pair>();
+  const retained = new Map<
+    string,
+    { field: ShellLayoutField; pair: Pair; parked?: boolean }
+  >();
   const failed = new Map<ShellLayoutField, Failed>();
   let failures = 0;
   const model = (o.factory ?? createState)({
@@ -185,7 +194,17 @@ export function createShellLayout(o: {
           false,
         ]] as const
       ) {
-        const entries = [...pending].filter(([field]) =>
+        const entries = [
+          ...[...pending].map(([field, pair]) => ({
+            field,
+            pair,
+            parked: false,
+          })),
+          ...[...retained.values()].map((entry) => ({
+            ...entry,
+            parked: entry.parked || pending.has(entry.field),
+          })),
+        ].filter(({ field }) =>
           SHELL_CHROME_FIELDS.some((name) => name === field) === layout
         );
         if (entries.length) {
@@ -193,11 +212,12 @@ export function createShellLayout(o: {
             key,
             JSON.stringify(
               entries.map((
-                [field, pair],
+                { field, pair, parked },
               ) => [
                 field,
                 encode(pair.flight),
                 pair.queued && encode(pair.queued),
+                ...(parked ? [true] : []),
               ]),
             ),
           );
@@ -215,15 +235,54 @@ export function createShellLayout(o: {
       const stored = [o.storage.key, `${o.storage.key}:disclosure`].flatMap((
         key,
       ) => JSON.parse(storage!.getItem(key) ?? "[]") as unknown[][]);
-      for (const [name, flight, queued] of stored) {
+      for (const [name, flight, queued, parked] of stored) {
         const field = name;
         if (!isLayoutField(field)) {
           throw new TypeError("Invalid saved layout field");
         }
-        pending.set(field, {
+        const pair = {
           flight: restore(flight, field),
           ...(queued == null ? {} : { queued: restore(queued, field) }),
-        });
+        };
+        const key = pair.flight.intent.key;
+        retained.set(key, { field, pair, parked: parked === true });
+        if (parked === true) continue;
+        stageStoredIntent(
+          o.checkStorage?.(),
+          () => ({
+            method: field.startsWith("project:")
+              ? "layout.project"
+              : field.startsWith("tree:")
+              ? "layout.tree"
+              : "layout.patch",
+          }),
+          pair,
+          (active, keep) => {
+            const mark = commits?.fields[field];
+            const actual = revision(field);
+            const expected = pair.flight.revision;
+            if (pending.has(field)) {
+              retained.set(key, { field, pair, parked: true });
+            } else if (matches(mark, pair.flight)) {
+              retained.delete(key);
+              if (pair.queued) {
+                pending.set(field, { flight: pair.queued });
+              }
+            } else if (
+              actual && expected &&
+              (actual.epoch !== expected.epoch || actual.order > expected.order)
+            ) {
+              retained.delete(key);
+            } else if (keep) retained.set(key, { field, pair, parked: true });
+            else {
+              retained.delete(key);
+              if (active) pending.set(field, active);
+            }
+            remember();
+            publish();
+            pump();
+          },
+        );
       }
     } catch (cause) {
       pending.clear();

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { readFile } from "node:fs/promises";
 import { expect } from "../../fixtures/evidence.ts";
 import { expectPrompt, promptValue } from "../../support/prompt.ts";
 import { assertPromptCustody } from "../../../support/prompt-custody.ts";
@@ -6,7 +7,12 @@ import type { Locator, Page, TestInfo } from "@playwright/test";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { receivedPrompt } from "../../fixtures/provider.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
-import { openSession, throughDuration, wire } from "../../fixtures/wire.ts";
+import {
+  type Frame,
+  openSession,
+  throughDuration,
+  wire,
+} from "../../fixtures/wire.ts";
 import { tool } from "../../pages/attention.ts";
 import {
   messages,
@@ -502,6 +508,303 @@ test(
   },
 );
 
+function encodeLegacyCheckpoint(value: unknown): unknown[] {
+  if (Array.isArray(value)) return ["array", value.map(encodeLegacyCheckpoint)];
+  if (value && typeof value === "object") {
+    return [
+      "object",
+      Object.entries(value).map(([key, item]) => [
+        key,
+        encodeLegacyCheckpoint(item),
+      ]),
+    ];
+  }
+  return ["value", value];
+}
+
+test(
+  "composer.reload-recovers-absent-forwarded-send-with-queued-input",
+  tags,
+  async ({
+    isolatedState: state,
+    page,
+  }) => {
+    await readyQueueProvider(state);
+    const { id } = await state.native<{ id: string }>("/session", "POST", {
+      title: "Interrupted handoff",
+    });
+    const frames = await wire(page);
+    await openSession(state, page, id);
+
+    const stranded = "This interrupted send must not be replayed.";
+    const followups = [
+      "The first queued follow-up.",
+      "The second queued follow-up.",
+    ];
+    const delivered = "A previously delivered prompt must not be replayed.";
+    const answers = ["The first follow-up ran.", "The second follow-up ran."];
+    const target = { sidecarId: "local", sessionID: id };
+    const sessionKey = `local/${id}`;
+    const clientID = crypto.randomUUID();
+    const ids = [stranded, ...followups, delivered].map((_, index) =>
+      `msg_${(Date.now() * 4096 + index).toString(16)}${
+        crypto.randomUUID().replaceAll("-", "").slice(0, 14)
+      }`
+    );
+    const empty = { input: "", chips: [], mode: "normal" };
+    await state.queue(["The prior prompt ran once."]);
+    await state.native(`/session/${id}/prompt_async`, "POST", {
+      parts: [{ type: "text", text: delivered }],
+    });
+    await settledNativeReply(state, id, "The prior prompt ran once.");
+    const nativeUsers = async () =>
+      (await messages(state, id)).filter(({ info }) => info.role === "user")
+        .map(({ info }) => info.id);
+    const priorUsers = await nativeUsers();
+    expect(priorUsers).toHaveLength(1);
+    const [deliveredID] = priorUsers;
+    ids[3] = deliveredID;
+    const intents = ids.map(() => ({ clientID, key: crypto.randomUUID() }));
+
+    // Seed the previous page's tab checkpoint before the new document reads it.
+    // No mutation created these messages: the evidence source is real native
+    // history (and, on V2, the real native inbox).
+    const checkpoint = JSON.stringify(encodeLegacyCheckpoint(Object.entries({
+      drafts: {
+        drafts: [[sessionKey, empty]],
+        sends: [{
+          key: sessionKey,
+          revision: 1,
+          items: [[ids[0], {
+            draft: { ...empty, input: stranded },
+            waiting: true,
+            vacancy: 1,
+            intent: intents[0],
+            offer: { kind: "uncertain" },
+          }]],
+        }],
+        reverts: [],
+      },
+      "send-lifecycle": [{
+        target,
+        sends: [stranded, ...followups, delivered].map((text, i) => ({
+          id: intents[i].key,
+          messageID: ids[i],
+          intent: intents[i],
+          forwarded: i === 0,
+          attempted: i === 0,
+          phase: i === 0 ? "unconfirmed" : "queued",
+          prompt: {
+            sessionID: id,
+            mode: "normal",
+            delivery: "idle",
+            parts: [{ kind: "text", text }],
+          },
+          ...(i === 0
+            ? {
+              failure: {
+                code: "native.unknown",
+                diagnosticID: crypto.randomUUID(),
+                retry: "none",
+                facts: { outcome: "unknown" },
+              },
+            }
+            : {}),
+        })),
+      }],
+    })));
+    await page.addInitScript(({ checkpoint, origin }) => {
+      const marker = "test-seeded-absent-forwarded-send";
+      if (sessionStorage.getItem(marker)) return;
+      sessionStorage.setItem(marker, "yes");
+      sessionStorage.setItem(
+        `otk.reload.v1:${new URL("/api/", origin)}`,
+        checkpoint,
+      );
+    }, { checkpoint, origin: state.url });
+
+    expect(await nativeUsers()).toEqual([deliveredID]);
+    if (state.controller.info!.version === "2.2.6") {
+      expect(await state.native(`/session/${id}/inbox`)).toEqual([]);
+    }
+    for (const answer of answers) await state.queue([answer]);
+    frames.hold((frame, request) =>
+      frame.t === "request.result" && request?.method === "storage.reconcile"
+    );
+    await page.reload();
+
+    const recover = page.getByRole("button", {
+      name: "Recover draft",
+      exact: true,
+    });
+    await expect.poll(() => frames.held.length).toBeGreaterThan(0);
+    await expect(recover).toHaveCount(0);
+    await input(page).fill("Editable before reconciliation");
+    await expectPrompt(input(page), "Editable before reconciliation");
+    await input(page).fill("");
+    expect(await nativeUsers()).toEqual([deliveredID]);
+    frames.release();
+    await expect(
+      recover,
+      "the absent forwarded send is recoverable after reload",
+    )
+      .toBeVisible();
+    await expect(page.getByRole("button", { name: "Check send", exact: true }))
+      .toHaveCount(0);
+    await expectPrompt(input(page), "");
+    for (const answer of answers) await settledNativeReply(state, id, answer);
+    expect((await nativeUsers()).sort()).toEqual(ids.slice(1).sort());
+    expect(
+      frames.sent.filter(({ frame }) =>
+        frame.ref?.key === intents[0].key && frame.t === "request" ||
+        [ids[0], deliveredID].includes(String(frame.params?.messageID)) &&
+          ["session.prompt", "session.outbox.enqueue"].includes(
+            frame.method ?? "",
+          )
+      ),
+    ).toEqual([]);
+    await recover.click();
+    await expectPrompt(input(page), stranded);
+    await expect(recover).toHaveCount(0);
+  },
+);
+
+test(
+  "composer.reload-keeps-an-orphan-draft-until-explicit-transfer",
+  tags,
+  async ({
+    isolatedState: state,
+    page,
+  }) => {
+    const { id } = await state.native<{ id: string }>("/session", "POST", {
+      title: "Recovery destination",
+    });
+    const frames = await wire(page);
+    await openSession(state, page, id);
+    const target = { sidecarId: "removed-server", sessionID: id };
+    const { id: retired } = await state.native<{ id: string }>(
+      "/session",
+      "POST",
+      {
+        title: "Deleted source",
+      },
+    );
+    await state.native(`/session/${retired}`, "DELETE");
+    const messageID = "msg_12345678901234567890";
+    const text = "Draft from the removed server";
+    const checkpoint = JSON.stringify(encodeLegacyCheckpoint(Object.entries({
+      "send-lifecycle": [target, { sidecarId: "local", sessionID: retired }]
+        .map((source) => ({
+          target: source,
+          sends: [{
+            id: messageID,
+            messageID,
+            forwarded: true,
+            attempted: true,
+            phase: "unconfirmed",
+            prompt: {
+              sessionID: source.sessionID,
+              mode: "normal",
+              parts: [{ kind: "text", text }],
+            },
+          }],
+        })),
+    })));
+    await page.addInitScript(({ checkpoint, origin }) => {
+      if (sessionStorage.getItem("test.seeded-orphan-draft")) return;
+      sessionStorage.setItem("test.seeded-orphan-draft", "yes");
+      sessionStorage.setItem(
+        `otk.reload.v1:${new URL("/api/", origin)}`,
+        checkpoint,
+      );
+    }, { checkpoint, origin: state.url });
+    await page.reload();
+    const put = page.getByRole("button", {
+      name: "Put in composer",
+      exact: true,
+    });
+    await expect(put).toHaveCount(2);
+    const deletedNotice = page.getByRole("button", {
+      name: "Discard",
+      exact: true,
+    });
+    await expect(page.getByText("From a removed server", { exact: true }))
+      .toHaveCount(1);
+    await expect(page.getByText("From a deleted session", { exact: true }))
+      .toHaveCount(1);
+    await deletedNotice.last().click();
+    await expect(put).toHaveCount(1);
+    await page.context().grantPermissions([
+      "clipboard-read",
+      "clipboard-write",
+    ]);
+    await page.getByRole("button", { name: "Copy", exact: true }).click();
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText()))
+      .toBe(text);
+    await page.reload();
+    await expect(put).toBeVisible();
+    await input(page).fill("Current draft");
+    await put.click();
+    await expectPrompt(input(page), `Current draft\n\n${text}`);
+    await expect(put).toHaveCount(0);
+    await page.reload();
+    await expectPrompt(input(page), `Current draft\n\n${text}`);
+    await expect(put).toHaveCount(0);
+    expect(
+      frames.sent.filter(({ frame }) =>
+        ["session.prompt", "session.outbox.enqueue"].includes(
+          frame.method ?? "",
+        )
+      ),
+    ).toEqual([]);
+  },
+);
+
+test(
+  "composer.quarantined-checkpoint-exports-without-blocking-new-drafts",
+  tags,
+  async ({
+    isolatedState: state,
+    page,
+  }) => {
+    const { id } = await state.native<{ id: string }>("/session", "POST", {
+      title: "Checkpoint recovery",
+    });
+    await openSession(state, page, id);
+    const raw = ' \r\n["incomplete saved draft\u0000';
+    await page.addInitScript(({ origin, raw }) => {
+      const marker = "test-seeded-opaque-checkpoint";
+      if (sessionStorage.getItem(marker)) return;
+      sessionStorage.setItem(marker, "yes");
+      sessionStorage.setItem(`otk.reload.v1:${new URL("/api/", origin)}`, raw);
+    }, { origin: state.url, raw });
+    const notice = page.getByText(
+      "Unreadable tab checkpoint saved separately",
+      {
+        exact: true,
+      },
+    );
+    await page.reload();
+    await expect(notice).toHaveCount(1);
+    await input(page).fill("New draft after quarantine");
+    const [download] = await Promise.all([
+      page.waitForEvent("download"),
+      page.getByRole("button", { name: "Export", exact: true }).click(),
+    ]);
+    expect(download.suggestedFilename()).toMatch(
+      /^otk-checkpoint-\d{4}-\d{2}-\d{2}\.bin$/,
+    );
+    expect(await readFile(await download.path(), "utf8")).toBe(raw);
+    await page.reload();
+    await expect(notice).toHaveCount(1);
+    await expectPrompt(input(page), "New draft after quarantine");
+    await page.getByRole("button", { name: "Discard", exact: true }).click();
+    await page.reload();
+    await expect(notice).toHaveCount(0);
+    await expectPrompt(input(page), "New draft after quarantine");
+  },
+);
+
 test("composer.unavailable-send-reload-notice-once", tags, async ({
   isolatedState: state,
   page,
@@ -525,17 +828,7 @@ test("composer.unavailable-send-reload-notice-once", tags, async ({
   await openSession(state, page, id);
   // Seed one pre-existing checkpoint, not a Send in this page. On all later
   // reloads the application's real beforeunload checkpoint is the only writer.
-  const encode = (value: unknown): unknown[] => {
-    if (Array.isArray(value)) return ["array", value.map(encode)];
-    if (value && typeof value === "object") {
-      return [
-        "object",
-        Object.entries(value).map(([key, item]) => [key, encode(item)]),
-      ];
-    }
-    return ["value", value];
-  };
-  const saved = JSON.stringify(encode(Object.entries({
+  const saved = JSON.stringify(encodeLegacyCheckpoint(Object.entries({
     drafts: {
       drafts: [[key, empty]],
       sends: [{
@@ -1036,25 +1329,29 @@ test("composer.enqueue-receipt-lost-before-reload", tags, async ({
     // Drop the first document's receipt and publication. Hold the new outbox
     // view until we observe the exact-ID lookup, not a replacement Send.
     frames.held.splice(0);
+    const isExactOutboxLookup = (request?: Frame) =>
+      request?.method === "storage.reconcile" &&
+      Array.isArray(request.params?.probes) &&
+      request.params.probes.some((probe) =>
+        probe.kind === "outbox" && probe.sessionID === id &&
+        probe.messageID === messageID
+      );
     frames.hold((frame, request) =>
       frame.t === "session.outbox" && frame.sessionID === id ||
       frame.t === "request.result" &&
-        request?.method === "session.outbox.status"
+        isExactOutboxLookup(request)
     );
     await page.reload();
     await expect.poll(() =>
       frames.held.some(({ frame, request }) =>
-        request?.method === "session.outbox.status" &&
-        request.params?.sessionID === id &&
-        request.params.messageID === messageID &&
+        isExactOutboxLookup(request) &&
         (frame.outcome as { ok?: boolean } | undefined)?.ok === true
       )
     ).toBe(true);
     await expect(row.getByText("Sending", { exact: true })).toBeVisible();
     expect(await browserOwnsPrompt()).toBe(true);
     const statusIndex = frames.held.findIndex(({ request }) =>
-      request?.method === "session.outbox.status" &&
-      request.params?.messageID === messageID
+      isExactOutboxLookup(request)
     );
     const original = await row.elementHandle();
     // Deliver only the exact-ID reply. The subscription cannot supply the row.
