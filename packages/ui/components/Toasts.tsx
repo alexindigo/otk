@@ -290,7 +290,7 @@ export default function Toasts(
                       >
                         <span class="otk-toast-project">
                           <ProjectAvatar {...project()} size="compact" />
-                          <span class="otk-toast-project-name">
+                          <span class="otk-toast-project-name otk-control-label">
                             {project().name}
                           </span>
                         </span>
