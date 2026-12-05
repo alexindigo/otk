@@ -19,6 +19,13 @@ import FieldFeedback from "./FieldFeedback.tsx";
 import ActionSlot from "./ActionSlot.tsx";
 import Select, { type SelectProps } from "./Select.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
+import { pendingFormFieldValue } from "./form-submission.ts";
+
+export interface FormControl {
+  /** Read one captured text entry while this form's local submit is pending. */
+  readonly pendingFieldValue: (name: string) => string | undefined;
+}
+
 const FormContext = createContext<
   | {
     pending(): boolean;
@@ -45,6 +52,7 @@ export default function Form(
     submitDisabled?: boolean;
     submitAlign?: "start" | "end";
     onCancel?(): Promise<void>;
+    control?(control: FormControl): void;
     children: Element;
     onSubmit(form: FormData): Promise<void>;
   },
@@ -66,6 +74,9 @@ export default function Form(
     revision();
     return intent.state;
   };
+  props.control?.({
+    pendingFieldValue: (name) => pendingFormFieldValue(state(), name),
+  });
   const pending = () => props.pending ?? state().pending;
   const context = {
     pending: () => pending() && !props.editableWhilePending,
