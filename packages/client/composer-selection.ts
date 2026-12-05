@@ -280,7 +280,7 @@ export function createComposerSelection(
       if (!alive) return;
       update((value) => value.picker = { kind, reason });
       if (kind === "mode") owner.openAgents();
-      if (kind === "model") owner.openModels();
+      if (kind === "model" || kind === "effort") owner.openModels();
     },
     closePicker(kind) {
       if (alive && current.picker?.kind === kind) {
