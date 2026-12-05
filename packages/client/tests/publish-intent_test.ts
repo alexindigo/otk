@@ -126,12 +126,14 @@ Deno.test("restored journals keep unknown admitted input out of controls and adv
       : {}),
   });
   const unknown = choice("Retain without resending", true);
+  const missing = choice("Retry with its original authority", true);
   const settled = choice("Already written", true);
   const queued = choice("Next edit");
   const unsent = choice("Never submitted");
   const journal = intentWriteThrough(options);
   journal.save([
     ["unknown", { flight: unknown }],
+    ["missing", { flight: missing }],
     ["settled", { flight: settled, queued }],
     ["unsent", { flight: unsent }],
   ]);
@@ -144,21 +146,24 @@ Deno.test("restored journals keep unknown admitted input out of controls and adv
   const owner = tracker.storageOwner("local");
   owner.reconcile(() => ({ state: "unavailable" }), "local");
   assertEquals(active.size, 0);
-  assertEquals([...owner.records()].length, 3);
-  owner.reconcile((probe) => ({
-    state: probe.kind === "intent" && probe.intent.key === settled.intent.key
-      ? "settled"
-      : "absent",
-  }), "local");
+  assertEquals([...owner.records()].length, 4);
+  const missingInput = { state: "absent", inputRequired: true } as const;
+  owner.reconcile((probe) => {
+    const key = probe.kind === "intent" && probe.intent.key;
+    if (key === missing.intent.key) return missingInput;
+    return { state: key === settled.intent.key ? "settled" : "absent" };
+  }, "local");
   assertEquals([...active].map(([slot, { flight }]) => [slot, flight.value]), [
+    ["missing", missing.value],
     ["settled", "Next edit"],
     ["unsent", "Never submitted"],
   ]);
+  assertEquals(active.get("missing")?.flight, missing);
   assertEquals([...owner.records()], []);
   const [saved] = map.values();
   assertEquals(saved.includes(unknown.value), true);
   assertEquals(saved.includes(settled.value), false);
   const reopened = intentWriteThrough(options);
-  assertEquals([...reopened.load().keys()], ["settled", "unsent"]);
+  assertEquals([...reopened.load().keys()], ["missing", "settled", "unsent"]);
   tracker.stop();
 });
