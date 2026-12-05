@@ -148,6 +148,7 @@ export function startInstance(
         : undefined;
       if ((!related || allows(related)) && claim(id)) {
         held?.content({ instanceID, sessionID: id }, event);
+        for (const source of sources) source.content?.(id, event);
         connections.content(
           id,
           requestHandles?.content(admission, event) ?? event,
