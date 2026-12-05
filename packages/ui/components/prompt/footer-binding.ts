@@ -70,6 +70,7 @@ export function bindComposerFooter(
           : undefined;
       },
       request: (reason) => owner?.openPicker(kind, reason),
+      dismiss: () => owner?.closePicker(kind),
     };
     return request;
   };
@@ -348,7 +349,6 @@ export function bindComposerFooter(
           return selection().agent.value;
         },
         openIntent: open("mode"),
-        onClose: () => owner?.closePicker("mode"),
         onChoose: (value: string) => owner?.chooseAgent(value),
         onRetry: retryAgents,
         onFocusInput: () => ctx.focus("pick"),
@@ -387,7 +387,6 @@ export function bindComposerFooter(
           return owner?.selectedModelKey();
         },
         openIntent: open("model"),
-        onClose: () => owner?.closePicker("model"),
         onChoose: (model: import("@otk/protocol").ModelRef) =>
           owner?.pickModel(model),
         onStar: (model: import("@otk/protocol").ModelRef) => {
@@ -443,7 +442,6 @@ export function bindComposerFooter(
             return selection().variantChoice ?? "";
           },
           openIntent: open("effort"),
-          onClose: () => owner.closePicker("effort"),
           onChoose: owner.chooseVariant,
           onRetry: retryModels,
           onFocusInput: () => ctx.focus("pick"),

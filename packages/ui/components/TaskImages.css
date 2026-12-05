@@ -165,3 +165,8 @@
   background: var(--otk-bg);
   cursor: default;
 }
+@media (hover: none) {
+  .otk-task-image-add {
+    opacity: 1;
+  }
+}

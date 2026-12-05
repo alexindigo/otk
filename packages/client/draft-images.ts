@@ -48,6 +48,16 @@ export interface DraftImages {
   ): ActionControl & { help(): string };
 }
 
+function retryableImage(chip: Chip): boolean {
+  return !chip.pending && !!(chip.error || chip.validation);
+}
+
+function blocksImage(draft: Draft, key: string): boolean {
+  return draft.chips.some((chip) =>
+    chip.imageSourceKey === key && !retryableImage(chip)
+  );
+}
+
 /** Borrow the selected session's mounted composer; drafts are never copied here. */
 export function createDraftImages(
   selected: () => string | undefined,
@@ -78,9 +88,7 @@ export function createDraftImages(
     if (target.draft().mode !== "normal") {
       return "Switch to the normal prompt first.";
     }
-    if (
-      target.draft().chips.some((chip) => chip.imageSourceKey === image.key)
-    ) {
+    if (blocksImage(target.draft(), image.key)) {
       return "This image is already in your draft.";
     }
   };
@@ -134,28 +142,32 @@ export function createDraftImages(
           const id = randomID();
           let added = false;
           target.change((current) => {
-            if (
-              current.chips.some((chip) => chip.imageSourceKey === source.key)
-            ) return current;
+            if (blocksImage(current, source.key)) return current;
+            const failed = current.chips.find((chip) =>
+              chip.imageSourceKey === source.key && retryableImage(chip)
+            );
             const count = current.chips.filter((chip) =>
               /^\[?Image /.test(chip.label)
             ).length + 1;
             added = true;
+            const chip: Chip = {
+              id,
+              label: failed?.label ?? `Image ${count}`,
+              part: {
+                kind: "file",
+                source: "upload",
+                name: source.name,
+                mime: source.mime,
+                dataBase64: "",
+              },
+              imageSourceKey: source.key,
+              pending: true,
+            };
             return {
               ...current,
-              chips: [...current.chips, {
-                id,
-                label: `Image ${count}`,
-                part: {
-                  kind: "file",
-                  source: "upload",
-                  name: source.name,
-                  mime: source.mime,
-                  dataBase64: "",
-                },
-                imageSourceKey: source.key,
-                pending: true,
-              }],
+              chips: failed
+                ? current.chips.map((value) => value === failed ? chip : value)
+                : [...current.chips, chip],
             };
           }, (draft) => added ? draft.input.length : undefined);
           if (!added) return { kind: "shown" };

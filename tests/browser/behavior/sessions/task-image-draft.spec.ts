@@ -38,7 +38,10 @@ async function seed(
   helper = false,
 ) {
   await page.setViewportSize({ width: 1280, height: 850 });
-  await state.product("prefs.set", { key: "theme", value: "otk-dark" });
+  await state.product("prefs.set", {
+    key: "theme",
+    value: process.env.OTK_TASK_IMAGE_THEME ?? "otk-dark",
+  });
   await state.product("prefs.set", { key: "animationsOff", value: true });
   const { id } = await state.native<{ id: string }>("/session", "POST", {
     title: "Composer layout",
@@ -133,6 +136,25 @@ async function holdBytes(page: Page) {
 }
 
 const options = { tag: ["@sessions", "@isolated"] };
+
+test.describe("without hover", () => {
+  test.use({ hasTouch: true });
+
+  test("sessions.task-image-add-without-hover", options, async ({
+    isolatedState,
+    page,
+  }, info) => {
+    test.setTimeout(180_000);
+    await seed(isolatedState, page, info);
+    expect(await page.evaluate(() => matchMedia("(hover: none)").matches))
+      .toBe(true);
+    await expect(add(page)).not.toBeFocused();
+    await expect(add(page)).toHaveCSS("opacity", "1");
+    await capture(page, info, "preview-no-hover");
+    await add(page).tap();
+    await expect(pills(page).locator("img")).toBeVisible();
+  });
+});
 
 test(
   "sessions.task-image-draft-preview",

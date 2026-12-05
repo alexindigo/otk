@@ -7,12 +7,36 @@ import {
   composerSendSource,
   editorIsReady,
   insertComposerNewline,
+  pickerCatalogStatus,
   primaryIsBusy,
   stopHelp,
   submitControlHelp,
   submitFace,
   submitRoute,
 } from "../components/prompt/composer-rules.ts";
+
+Deno.test("catalog progress never advertises an empty result or retry", () => {
+  const loading = "Loading model variants...";
+  for (const selectable of [false, true]) {
+    assertEquals(pickerCatalogStatus("first-loading", selectable, loading), {
+      text: loading,
+    });
+    assertEquals(pickerCatalogStatus("refreshing", selectable, loading), {
+      text: "Updating...",
+    });
+  }
+  assertEquals(pickerCatalogStatus("ready", false, loading), {
+    text: "No choices reported",
+    action: "Retry",
+  });
+  assertEquals(pickerCatalogStatus("failed", false, loading), {
+    text: "Choices unavailable",
+    action: "Retry",
+  });
+  assertEquals(pickerCatalogStatus("ready", true, loading), {
+    action: "Refresh",
+  });
+});
 
 Deno.test("editorIsReady requires an editable inline editor", () => {
   assertEquals(editorIsReady(true, undefined), true);

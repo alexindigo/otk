@@ -5,9 +5,58 @@ import {
   type ComposerConnection,
   createComposerSelection,
   createDrafts,
+  createModelCatalog,
   emptyDraft,
   type StateFactory,
 } from "../mod.ts";
+
+Deno.test("opening effort promotes the first catalog read without changing the draft", async () => {
+  const drafts = createDrafts(), key = "s";
+  const connection = { key: 1, connected: true, agents: false, models: true };
+  const catalogOwner = createModelCatalog({
+    connection: () => ({ ...connection, available: true }),
+    load: () => Promise.resolve(catalog),
+  });
+  let promotions = 0;
+  const owner = createComposerSelection({
+    draft: () => drafts.get(key),
+    change: drafts.writer(key),
+    context: () => undefined,
+    connection: () => connection,
+    load: {
+      agents: () => Promise.resolve([]),
+      models: () => Promise.resolve(catalog),
+    },
+    prefs: {
+      get: () => ({ "models.favourite": [], "models.recent": [] }),
+      set: () => Promise.resolve(),
+    },
+    modelCatalog: {
+      ...catalogOwner,
+      get state() {
+        return catalogOwner.state;
+      },
+      settle() {
+        promotions++;
+        return catalogOwner.settle();
+      },
+    },
+  });
+  try {
+    const before = drafts.get(key);
+    owner.connect();
+    assertEquals(owner.state.models.tag, "first-loading");
+    owner.openPicker("effort", "pointer");
+    assertEquals(owner.state.picker, { kind: "effort", reason: "pointer" });
+    assertEquals(promotions, 1);
+    assertEquals(drafts.get(key), before);
+    await catalogOwner.settle();
+    assertEquals(owner.state.models.tag, "ready");
+  } finally {
+    owner.dispose();
+    catalogOwner.dispose();
+  }
+});
 
 const first = { provider: "one", model: "first" },
   second = { provider: "two", model: "second" };

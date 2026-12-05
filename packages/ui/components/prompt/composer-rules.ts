@@ -6,6 +6,36 @@ import type {
   DraftSelection,
 } from "@otk/client";
 
+export type PickerPhase =
+  | "unsupported"
+  | "first-loading"
+  | "ready"
+  | "refreshing"
+  | "failed";
+
+export function pickerCatalogStatus(
+  phase: PickerPhase,
+  selectable: boolean,
+  loadingCopy: string,
+): { text?: string; action?: "Refresh" | "Retry" } {
+  switch (phase) {
+    case "unsupported":
+      return {};
+    case "first-loading":
+      return { text: loadingCopy };
+    case "refreshing":
+      return { text: "Updating..." };
+    case "failed":
+      return selectable
+        ? { action: "Refresh" }
+        : { text: "Choices unavailable", action: "Retry" };
+    case "ready":
+      return selectable
+        ? { action: "Refresh" }
+        : { text: "No choices reported", action: "Retry" };
+  }
+}
+
 export function editorIsReady(
   editable: boolean,
   editor: Draft["editor"],

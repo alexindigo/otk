@@ -4,6 +4,7 @@ import {
   INLINE_IMAGE_ROUTE,
   type InlineImageFact,
   type PathSemantics,
+  rasterType,
   type TaskImageRef,
 } from "@otk/protocol";
 import { hrefPath, type PathMention } from "./file-paths.ts";
@@ -174,8 +175,18 @@ export async function readInlineImage(
   });
   if (!response.ok) throw new Error(`Couldn't read ${name}`);
   const blob = await response.blob();
-  if (!blob.type.startsWith("image/")) throw new Error(`Not an image: ${name}`);
-  return new File([blob], name, { type: blob.type });
+  const type = await reuseImageType(blob, credentialed);
+  if (!type) throw new Error(`Not an image: ${name}`);
+  return new File([blob], name, { type });
+}
+
+async function reuseImageType(
+  blob: Blob,
+  credentialed: boolean,
+): Promise<string | undefined> {
+  if (blob.type.startsWith("image/")) return blob.type;
+  if (credentialed || blob.type !== "application/octet-stream") return;
+  return rasterType(new Uint8Array(await blob.slice(0, 12).arrayBuffer()));
 }
 
 export function imageReason(fact: Unavailable): string {
