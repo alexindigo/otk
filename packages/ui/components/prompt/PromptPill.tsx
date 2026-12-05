@@ -9,14 +9,16 @@ import {
   FileIcon,
   PersonIcon,
 } from "../ChromeIcons.tsx";
-import type { Chip } from "./model.ts";
+import { tooltip } from "../tooltip.ts";
+import { type Chip, draftImageSource } from "./model.ts";
+import { forwardPillClick } from "./pill-click.ts";
 
 export function chipFeedbackID(chip: Chip) {
   return `otk-prompt-chip-feedback-${chip.id}`;
 }
 
 export type PromptPillActions = {
-  onOpen(chip: Chip): void;
+  onOpen(chip: Chip): void | Promise<void>;
   onRemove(chip: Chip): void;
 };
 
@@ -54,15 +56,8 @@ export default function PromptPill(
       unshown: "The draft did not change.",
       recovery: "Try the attachment action again.",
     });
-  const thumbnail = () => {
-    const value = part();
-    if (
-      value.kind === "file" && value.source === "upload" &&
-      value.mime.startsWith("image/") && value.dataBase64
-    ) {
-      return `data:${value.mime};base64,${value.dataBase64}`;
-    }
-  };
+  const thumbnail = () => draftImageSource(part())?.url;
+  let openControl: HTMLElement | undefined;
   const tabindex = () => props.focusable ? 0 : -1;
   return (
     <span
@@ -73,10 +68,16 @@ export default function PromptPill(
       aria-busy={props.chip.pending ? "true" : "false"}
       contenteditable="false"
       data-chip-id={props.chip.id}
-      title={name()}
+      {...tooltip(name())}
       onPointerDown={(event) => {
         if (!props.focusable && event.button === 0) event.preventDefault();
       }}
+      onClick={(event) =>
+        forwardPillClick(
+          event.target instanceof Element ? event.target : undefined,
+          openControl,
+          !!props.focusable && !!thumbnail(),
+        )}
     >
       <span
         class="otk-prompt-pill-slot otk-prompt-pill-lead"
@@ -94,6 +95,7 @@ export default function PromptPill(
         </Show>
       </span>
       <ActionButton
+        ref={(node) => openControl = node}
         action={action(open.commandId)}
         class="otk-prompt-pill-label otk-control-label"
         tabindex={tabindex()}
