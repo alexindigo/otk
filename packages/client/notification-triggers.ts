@@ -60,9 +60,10 @@ function diagnosticFacts(
 }
 const facts = (entry?: IndexEntry): Facts | undefined => {
   if (!entry || entry.deleted || entry.archived) return;
-  const { diagnostic, native, phase } = decodeIndexObservation(entry);
+  const { diagnostic, native } = decodeIndexObservation(entry);
   return {
-    working: phase !== "idle",
+    // Index-only changes can enrich diagnostics, but cannot prove work.
+    working: false,
     permissions: diagnostic.permissions,
     permissionIDs: native?.permissions?.keys ?? [],
     questions: diagnostic.questions,

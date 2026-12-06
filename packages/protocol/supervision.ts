@@ -5,6 +5,8 @@ export interface EvidenceInventory {
   fresh: boolean;
   /** The native owner supplied a complete live shell inventory. Historical and partial reads omit it. */
   shellsComplete?: boolean;
+  /** Exact shell endpoints in this native authority generation. */
+  terminalShells?: readonly string[];
   /** Optional adapter-owned scalar work facts, independent of acquired bodies. */
   items?: readonly {
     id: string;

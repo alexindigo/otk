@@ -37,10 +37,28 @@ export interface RunningShell {
   started: number;
   title?: string;
 }
+
+function missingShell(): OperationFailure {
+  return new OperationFailure(
+    "rejected",
+    "shell-not-running",
+    undefined,
+    { reason: "That shell is not running in this session." },
+  );
+}
 /** Scalar activity, independent of transcript demand and session executions. */
 export class V2Shells {
   #running = new Map<string, RunningShell>();
   #bySession = new Map<string, Map<string, RunningShell>>();
+  #ended = new Map<string, Set<string>>();
+  #observeEnd(sessionID: string, id: string): void {
+    const ended = this.#ended.get(sessionID) ?? new Set<string>();
+    ended.add(id);
+    this.#ended.set(sessionID, ended);
+  }
+  terminals(sessionID: string): string[] {
+    return [...this.#ended.get(sessionID) ?? []];
+  }
   #add(shell: RunningShell): void {
     this.#running.set(shell.id, shell);
     let rows = this.#bySession.get(shell.sessionID);
@@ -77,9 +95,11 @@ export class V2Shells {
   clear(): void {
     this.#running.clear();
     this.#bySession.clear();
+    this.#ended.clear();
   }
   retire(sessionID: string): void {
     for (const id of this.keys(sessionID)) this.#remove(id);
+    this.#ended.delete(sessionID);
   }
   async snapshot(
     client: V2Client,
@@ -125,6 +145,7 @@ export class V2Shells {
       if (present.has(shell.id) || this.#running.get(shell.id) !== shell) {
         continue;
       }
+      this.#observeEnd(shell.sessionID, shell.id);
       this.#remove(shell.id);
       dirty.add(shell.sessionID);
     }
@@ -181,6 +202,7 @@ export class V2Shells {
     // A session-scoped terminal is positive evidence in its own right. A lost
     // start (including bootstrap/reconnect) must not discard that endpoint.
     if (!sessionID || sessionID === "global") return;
+    this.#observeEnd(sessionID, id);
     this.#remove(id);
     return { sessionID, ended: event.created };
   }
@@ -192,27 +214,24 @@ export class V2Shells {
     operation?: OperationContext,
   ): Promise<void> {
     const shell = this.#bySession.get(ids.decode(id))?.get(shellID);
-    if (!shell) {
-      throw new OperationFailure(
-        "rejected",
-        "shell-not-running",
-        undefined,
-        { reason: "That shell is not running in this session." },
-      );
+    if (!shell || !await this.#terminate(client, shell, operation)) {
+      throw missingShell();
     }
-    await this.#terminate(client, shell, operation);
     // Exit/deletion events own the roster, not the caller or its HTTP receipt.
   }
   async #terminate(
     client: V2Client,
     shell: RunningShell,
     operation?: OperationContext,
-  ): Promise<void> {
-    await client.effect(
-      (api) => api.shell.remove({ id: shell.id, location: shell.location }),
+  ): Promise<boolean> {
+    return (await client.effect(
+      async (api) => {
+        await api.shell.remove({ id: shell.id, location: shell.location });
+        return true;
+      },
       operation,
       ["ShellNotFoundError"],
-    );
+    )) === true;
   }
   /** Discover every asking session's shell before mutating; never stop another session's work. */
   async interrupt(
