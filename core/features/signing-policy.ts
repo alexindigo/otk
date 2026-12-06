@@ -72,6 +72,20 @@ export class SigningPolicy {
     return this.#resolve(user, scope.kind === "project" ? scope : other);
   }
 
+  forScope(user: string, scope: SigningScope): DesiredSigning | undefined {
+    return this.#resolve(user, scope);
+  }
+
+  knownProject(user: string, path: string): string | undefined {
+    const canonical = this.programs.identity.topology?.(path)?.canonicalRoot;
+    const direct = this.programs.order.alias(user, path);
+    const parent = canonical && this.programs.order.alias(user, canonical);
+    if (direct && parent && direct !== parent) {
+      throw new Error("Ambiguous signing checkout");
+    }
+    return direct || parent || undefined;
+  }
+
   entries(user: string): SigningPolicyEntry[] {
     const scopes: SigningScope[] = [defaultSigningScope, other];
     for (const program of this.programs.store.list(user)) {

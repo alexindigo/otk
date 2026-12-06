@@ -10,6 +10,8 @@ import {
   type HistoryEntry,
   type MessagePage,
   type ProgramContainerStatus,
+  type SigningFrame,
+  type SigningKeyRef,
   type TaskRecord,
 } from "@otk/protocol";
 import { opencodeV2SessionID as ids } from "@otk/harness-opencode-v2-server";
@@ -44,7 +46,171 @@ import { verifyExternalProvider } from "./external-provider.ts";
 import { SidecarTest } from "../support/sidecar.ts";
 import { OpencodeV2Test } from "../support/opencode-v2.ts";
 
-function mixedCheckout(remembered: boolean): Promise<void> {
+async function signingGit(cwd: string, ...args: string[]) {
+  const result = await new Deno.Command("git", {
+    cwd,
+    args,
+    env: {
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+      SSH_AUTH_SOCK: "",
+    },
+  }).output();
+  assert(result.success, new TextDecoder().decode(result.stderr));
+  return new TextDecoder().decode(result.stdout).trim();
+}
+
+async function fixtureSigningAgent(root: string) {
+  const sock = join(root, "agent");
+  const agent = new Deno.Command("ssh-agent", {
+    args: ["-D", "-a", sock],
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn();
+  resources().defer("stop test signing agent", async () => {
+    agent.kill("SIGTERM");
+    await agent.status;
+  });
+  await waitFor(
+    () => Deno.stat(sock).then((s) => s.isSocket === true, () => false),
+    Boolean,
+    5_000,
+  );
+  for (const label of ["program-key", "project-key"]) {
+    const key = join(root, label);
+    assert(
+      (await new Deno.Command("ssh-keygen", {
+        args: ["-q", "-t", "ed25519", "-N", "", "-C", label, "-f", key],
+      }).output()).success,
+    );
+    assert(
+      (await new Deno.Command("ssh-add", {
+        args: [key],
+        env: { SSH_AUTH_SOCK: sock },
+      }).output()).success,
+    );
+  }
+  return sock;
+}
+
+async function fixtureSigningKeys(
+  ws: WsClient,
+): Promise<Record<string, SigningKeyRef>> {
+  const frame = await ws.rpc<SigningFrame>("signing.state", {});
+  const out: Record<string, SigningKeyRef> = {};
+  for (const key of frame.keys) {
+    if (key.sourceID !== "environment") continue;
+    const { fingerprint, label, sourceID } = key;
+    await ws.rpc("signing.volunteer", {
+      fingerprint,
+      sourceID,
+      volunteered: true,
+    });
+    out[label] = { fingerprint, holderID: frame.installation.id };
+  }
+  assertEquals(Object.keys(out).sort(), ["program-key", "project-key"]);
+  return out;
+}
+
+async function verifyPoolSigning(
+  ws: WsClient,
+  container: string,
+  project: string,
+  extra: string,
+  projectID: string,
+  program: string,
+  keys: Record<string, SigningKeyRef>,
+) {
+  const git = (...args: string[]) =>
+    dockerPodman("exec", container, "git", ...args);
+  const scope = { kind: "project", id: projectID };
+  const check = async function check(path: string, key: SigningKeyRef) {
+    assertStringIncludes(
+      await git("-C", path, "log", "-1", "--format=%GF"),
+      key.fingerprint,
+    );
+    await git("-C", path, "verify-commit", "HEAD");
+  };
+  const who = [
+    "-c",
+    "user.name=Signing Test",
+    "-c",
+    "user.email=sign@example.test",
+  ];
+  await git(
+    "-C",
+    project,
+    ...who,
+    "commit",
+    "--allow-empty",
+    "-m",
+    "program signing key",
+  );
+  await check(project, keys["program-key"]);
+  await ws.rpc("signing.set", { scope, key: keys["project-key"] });
+  const worktree = join(extra, "linked");
+  await git("-C", project, "worktree", "add", "--detach", worktree);
+  const sub = join(worktree, "subdirectory");
+  await Deno.mkdir(sub);
+  await git(
+    "-C",
+    sub,
+    ...who,
+    "commit",
+    "--allow-empty",
+    "-m",
+    "project override in linked worktree",
+  );
+  await check(worktree, keys["project-key"]);
+  const unknown = join(extra, "unknown");
+  await Deno.mkdir(unknown);
+  await git("-C", unknown, "init", "-q");
+  await assertRejects(
+    () =>
+      git("-C", unknown, ...who, "commit", "--allow-empty", "-m", "unknown"),
+    Error,
+    "Unknown signing checkout",
+  );
+  await ws.rpc("signing.volunteer", {
+    fingerprint: keys["project-key"].fingerprint,
+    sourceID: "environment",
+    volunteered: false,
+  });
+  await assertRejects(
+    () =>
+      git("-C", project, ...who, "commit", "--allow-empty", "-m", "withdrawn"),
+    Error,
+    "no longer volunteered",
+  );
+  await ws.rpc("signing.set", { scope, key: "inherit" });
+  await ws.rpc("signing.set", {
+    scope: { kind: "program", id: program },
+    key: "inherit",
+  });
+  await assertRejects(
+    () =>
+      git(
+        "-C",
+        project,
+        ...who,
+        "commit",
+        "--allow-empty",
+        "-m",
+        "not selected",
+      ),
+    Error,
+    `no OTK signing key selected for ${project}`,
+  );
+  await ws.rpc("signing.set", {
+    scope: { kind: "program", id: program },
+    key: keys["program-key"],
+  });
+}
+
+function mixedCheckout(
+  remembered: boolean,
+  test: Deno.TestContext,
+): Promise<void> {
   return withResources("multi-harness docker lifetime", async () => {
     assertEquals(Deno.env.get("OTK_DOCKER_TEST_DISPOSABLE"), "1");
     const links = await new Deno.Command("ip", {
@@ -74,6 +240,20 @@ function mixedCheckout(remembered: boolean): Promise<void> {
     const shared = join(native.root, "container-config");
     await Deno.mkdir(config, { recursive: true });
     await Deno.mkdir(shared);
+    const signing = join(native.root, "signing");
+    await Deno.mkdir(signing);
+    native.discoveryEnv.SSH_AUTH_SOCK = await fixtureSigningAgent(signing);
+    const allowed = join(shared, "allowed_signers");
+    await Deno.writeTextFile(
+      allowed,
+      (await Promise.all(
+        ["program-key", "project-key"].map(async function principal(label) {
+          return `sign@example.test ${await Deno.readTextFile(
+            join(signing, `${label}.pub`),
+          )}`;
+        }),
+      )).join(""),
+    );
     const overlay = join(shared, "overlay.json");
     await Deno.writeTextFile(
       overlay,
@@ -271,6 +451,11 @@ function mixedCheckout(remembered: boolean): Promise<void> {
       return;
     }
     await assign(left);
+    const keys = await fixtureSigningKeys(ws);
+    await ws.rpc("signing.set", {
+      scope: { kind: "program", id: left },
+      key: keys["program-key"],
+    });
     assertEquals(await containerIDs(), []);
     const [one, parallel] = await Promise.all([
       create("Left root"),
@@ -281,6 +466,33 @@ function mixedCheckout(remembered: boolean): Promise<void> {
     assertEquals(one.ownerKind, "container-default");
     assertEquals(parallel.ownerKind, "container-default");
     assertEquals((await containerIDs()).length, 1);
+    const oneName = `otk-oc-${one.owner}`;
+    assertStringIncludes(
+      await podman("exec", oneName, "git", "config", "gpg.ssh.program"),
+      "/usr/local/bin/otk-git-sign",
+    );
+    await podman("exec", oneName, "test", "-x", "/opt/1Password/op-ssh-sign");
+    // Keep signing independently observable if the unrelated browser check fails.
+    assert(
+      await test.step("Git signing uses live project policy and fails closed", async () => {
+        await signingGit(project, "init", "-q");
+        await signingGit(
+          project,
+          "config",
+          "gpg.ssh.allowedSignersFile",
+          allowed,
+        );
+        await verifyPoolSigning(
+          ws,
+          oneName,
+          project,
+          shared,
+          projectID,
+          left,
+          keys,
+        );
+      }),
+    );
     const prompt = (sessionID: string, token: string) =>
       ws.rpc("session.prompt", {
         sessionID,
@@ -305,6 +517,11 @@ function mixedCheckout(remembered: boolean): Promise<void> {
     const two = await create("Right root");
     assert(two.owner && two.owner !== "host" && two.owner !== one.owner);
     assertEquals(two.ownerKind, "container-default");
+    const twoName = `otk-oc-${two.owner}`;
+    await assertRejects(() =>
+      podman("exec", twoName, "test", "-e", "/opt/1Password/op-ssh-sign")
+    );
+    await podman("exec", twoName, "test", "-x", "/usr/local/bin/otk-git-sign");
     await transcript(one.id, "left-finished");
     model.queue({ forPrompt: "right prompt", chunks: ["right-finished"] });
     hostModel.queue({ forPrompt: "host prompt", chunks: ["host-finished"] });
@@ -346,33 +563,112 @@ function mixedCheckout(remembered: boolean): Promise<void> {
     );
     await transcript(one.id, "left-finished");
     assertEquals(await started(`otk-oc-${two.owner}`), rightBefore);
-    const before = await Promise.all((await containerIDs()).map(started));
+    const containerStarts = async () =>
+      (await Promise.all((await containerIDs()).map(started))).sort();
+    const before = await containerStarts();
+    const wrapperPath = ".local/bin/git-ssh-sign";
+    const rightScope = { kind: "program", id: right };
+    const programKey = keys["program-key"];
+    const pub = (await Deno.readTextFile(join(signing, "program-key.pub")))
+      .trim();
+    const rightGit = (...args: string[]) =>
+      podman(
+        "exec",
+        twoName,
+        "git",
+        "-C",
+        project,
+        "-c",
+        "gpg.format=ssh",
+        ...args,
+      );
+    async function signWithLiveWrapper(message: string) {
+      await rightGit(
+        "-c",
+        `gpg.ssh.program=${join(home, wrapperPath)}`,
+        "-c",
+        `user.signingKey=key::${pub}`,
+        "-c",
+        "user.name=Signing Test",
+        "-c",
+        "user.email=sign@example.test",
+        "commit",
+        "-S",
+        "--allow-empty",
+        "-m",
+        message,
+      );
+      assertEquals(
+        await rightGit("log", "-1", "--format=%GF %s"),
+        `${programKey.fingerprint} ${message}`,
+      );
+      await rightGit("verify-commit", "HEAD");
+    }
+    assert(
+      await test.step("Right signs with a key selected after container launch", async () => {
+        await assertRejects(() =>
+          rightGit("config", "--get", "gpg.ssh.program")
+        );
+        await ws.rpc("signing.set", { scope: rightScope, key: programKey });
+        await signWithLiveWrapper("live wrapper before sidecar restart");
+        assertEquals(await containerStarts(), before);
+      }),
+    );
+    const wrappers = await Promise.all(
+      [one.owner, two.owner].map(async (id) => {
+        const profile = await loadDockerProfile(id, app.statePath, environment);
+        const { activeServiceFile, home: privateHome } = dockerPaths(
+          dockerConfigForProfile(profile, environment),
+        );
+        const wrapper = join(privateHome, wrapperPath);
+        return {
+          activeServiceFile,
+          privateHome,
+          wrapper,
+          bytes: await Deno.readFile(wrapper),
+        };
+      }),
+    );
     await ws.close();
     await app.restart(async () => {
       assertEquals(app.process.exitCode, 0, app.log);
-      for (const id of [one.owner!, two.owner!]) {
-        const profile = await loadDockerProfile(
-          id,
-          app.statePath,
-          environment,
+      for (
+        const { activeServiceFile, privateHome, wrapper, bytes } of wrappers
+      ) {
+        const stat = await Deno.lstat(wrapper);
+        assert(stat.isFile && (stat.mode! & 0o100) !== 0, wrapper);
+        assertEquals(await Deno.readFile(wrapper), bytes);
+        assert(
+          (await Deno.lstat(join(privateHome, ".local/share/otk-signing")))
+            .isDirectory,
         );
-        const { activeServiceFile } = dockerPaths(
-          dockerConfigForProfile(profile, environment),
-        );
+        // Detach preserves the files. Remove the wrapper ourselves to test repair.
+        await Deno.remove(wrapper);
         await assertRejects(
           () => Deno.stat(activeServiceFile),
           Deno.errors.NotFound,
         );
       }
-      assertEquals(
-        (await Promise.all((await containerIDs()).map(started))).sort(),
-        [...before].sort(),
-      );
+      assertEquals(await containerStarts(), before);
     });
     ws = await connect();
-    assertEquals(
-      (await Promise.all((await containerIDs()).map(started))).sort(),
-      before.sort(),
+    assertEquals(await containerStarts(), before);
+    assert(
+      await test.step("Right signs with the retained key after sidecar restart", async () => {
+        // The initial welcome can arrive before the live signer is reattached.
+        await ws.wait((frame) =>
+          (frame.t === "welcome" &&
+            frame.roster?.instances.some(({ id, container }) =>
+              id === two.owner && container?.status === "running"
+            )) ||
+          (frame.t === "harness" &&
+            frame.target?.container?.status === "running" &&
+            frame.target.id === two.owner)
+        );
+        await signWithLiveWrapper("live wrapper after sidecar restart");
+        assertEquals(await containerStarts(), before);
+        await ws.rpc("signing.set", { scope: rightScope, key: "inherit" });
+      }),
     );
     await transcript(one.id, "left-finished");
     await transcript(two.id, "right-finished");
@@ -428,11 +724,11 @@ function mixedCheckout(remembered: boolean): Promise<void> {
 
 Deno.test(
   "One OTK serves host and two container programs on one checkout",
-  () => mixedCheckout(false),
+  (test) => mixedCheckout(false, test),
 );
 Deno.test(
   "Remembered host session survives changing the program execution instance",
-  () => mixedCheckout(true),
+  (test) => mixedCheckout(true, test),
 );
 
 Deno.test("Providers sign in over real callbacks in isolated Podman and host mode", () =>

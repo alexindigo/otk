@@ -98,6 +98,7 @@ import {
 import type { SectionObserver } from "./core/diagnostics.ts";
 import { diagnosticsLog } from "./core/diagnostics-log.ts";
 import type { ProgramContainerRuntime } from "./core/features/program-container-runtime.ts";
+import { SigningBroker } from "./core/features/signing-broker.ts";
 import { TerminalHost } from "./core/terminals/host.ts";
 import { TerminalMux } from "./core/terminals/mux.ts";
 import { InlineImages } from "./core/files/inline-images.ts";
@@ -142,6 +143,7 @@ export async function startApplication(
     environment?: Readonly<Record<string, string>>;
     programContainers?: ProgramContainerRuntime;
     phase?: StartupPhase;
+    signingBroker?: (broker: SigningBroker) => Promise<void>;
   } = {},
 ): Promise<CoreServer> {
   const diagnostic = options.diagnostic ?? diagnosticsLog(cfg.log.level);
@@ -342,7 +344,14 @@ export async function startApplication(
     );
     sources.push(inbox);
     if (inbox.programs) sources.push(inbox.programs.executionNotices);
-    if (inbox.signing) sources.push(inbox.signing);
+    if (inbox.signing) {
+      sources.push(inbox.signing);
+      if (options.signingBroker) {
+        const broker = new SigningBroker(inbox.signing);
+        sources.push({ listen: () => () => {}, close: () => broker.close() });
+        await options.signingBroker(broker);
+      }
+    }
     inbox.register(rpc);
     registerPrefs(rpc, backend, prefs);
     registerLayout(

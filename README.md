@@ -654,6 +654,23 @@ an OTK restart does not stop a container. If a new session must wait for a
 container, it opens in place when ready. On failure, Retry or Cancel; work never
 falls back to Host.
 
+### Opt in to OTK signing on the host
+
+With a signing key selected for a known project, point that checkout at OTK's
+wrapper. OTK does not change Git configuration itself:
+
+```sh
+git config --local gpg.format ssh
+git config --local gpg.ssh.program "$HOME/.local/share/otk/signing/git-ssh-sign"
+git config --local gpg.ssh.defaultKeyCommand "\"$HOME/.local/share/otk/signing/git-ssh-sign\" --default-key"
+git config --local commit.gpgsign true
+```
+
+The wrapper uses `git`, `curl`, and OpenSSH `ssh-keygen`. Git keeps any existing
+`user.signingKey`, but OTK selects the actual key on each signature. To verify,
+configure `gpg.ssh.allowedSignersFile` as you would for any Git SSH signature.
+An unavailable or withdrawn key does not fall back to a different signer.
+
 ## Application ownership
 
 | # | Entry or area                                                            | Responsibility                                                                                                                                                           |
