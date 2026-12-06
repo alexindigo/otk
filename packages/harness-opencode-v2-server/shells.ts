@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { HarnessError } from "@otk/harness";
-import type { OperationContext } from "@otk/protocol";
+import { type OperationContext, OperationFailure } from "@otk/protocol";
 import type { OpenCodeClient, V2Client } from "./client.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { interrupt } from "./interrupt.ts";
@@ -194,9 +193,11 @@ export class V2Shells {
   ): Promise<void> {
     const shell = this.#bySession.get(ids.decode(id))?.get(shellID);
     if (!shell) {
-      throw new HarnessError(
-        "shell",
-        "That shell is not running in this session.",
+      throw new OperationFailure(
+        "rejected",
+        "shell-not-running",
+        undefined,
+        { reason: "That shell is not running in this session." },
       );
     }
     await this.#terminate(client, shell, operation);

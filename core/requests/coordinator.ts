@@ -298,7 +298,9 @@ export class RequestCoordinator {
         const entry = this.#entry(record, ref, policy);
         if (record.execution === "lease") {
           this.#transition(entry, { state: "released" });
-        } else if (record.dispatched_at !== null) this.#schedule(entry, true);
+        } else if (
+          record.dispatched_at !== null || policy.recoverOnStart?.(record)
+        ) this.#schedule(entry, true);
         else {
           this.#transition(entry, {
             owner_run: null,

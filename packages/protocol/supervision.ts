@@ -3,6 +3,8 @@
 export interface EvidenceInventory {
   keys: readonly string[];
   fresh: boolean;
+  /** The native owner supplied a complete live shell inventory. Historical and partial reads omit it. */
+  shellsComplete?: boolean;
   /** Optional adapter-owned scalar work facts, independent of acquired bodies. */
   items?: readonly {
     id: string;
