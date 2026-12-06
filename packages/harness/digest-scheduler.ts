@@ -6,6 +6,7 @@ import type {
   DigestJob,
   DigestPolicy,
   DigestPriority,
+  DigestScope,
   DigestSink,
   DirtySession,
 } from "./digest.ts";
@@ -86,10 +87,7 @@ export class DigestRowCost {
 export class DigestScheduler {
   #sinks = new Map<string, DigestSink>();
   #pending = new Map<string, Pending>();
-  #scopes = new Map<
-    string,
-    { directory?: string; sessions: string[]; pendingPage?: boolean }
-  >();
+  #scopes = new Map<string, DigestScope>();
   #pendingPages = false;
   #visibleSessions = new Set<string>();
   #visibleDirectories = new Set<string>();
@@ -267,10 +265,7 @@ export class DigestScheduler {
     this.#wake();
     return true;
   }
-  setScope(
-    owner: string,
-    scope: { directory?: string; sessions: string[]; pendingPage?: boolean },
-  ): void {
+  setScope(owner: string, scope: DigestScope): void {
     if (!this.#controller.signal.aborted) {
       this.#scopes.set(owner, structuredClone(scope));
       this.#viewers = true;

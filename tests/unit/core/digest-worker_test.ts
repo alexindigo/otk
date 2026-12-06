@@ -3,6 +3,7 @@ import { type Derived, derivedValue } from "@otk/protocol";
 import { cfg } from "../../support/config.ts";
 import { assertEquals, assertRejects } from "@std/assert";
 import { DigestBridge } from "../../../core/digest/bridge.ts";
+import { digestWorkerFault } from "../../support/digest-worker-fault.ts";
 import { StoppedError } from "@otk/protocol";
 import { bounded, resources, tempDir, test } from "../../support/resources.ts";
 import { FakeLlm } from "../../support/fake-llm.ts";
@@ -164,6 +165,7 @@ test("public worker port publishes real native totals and recovers committed met
   turnKeys.clear();
   const failures: string[][] = [];
   const diagnostics: Error[] = [];
+  const failWorker = digestWorkerFault();
   const restarted = new DigestBridge({
     ...options,
     diagnostic: (error) => diagnostics.push(error),
@@ -173,7 +175,6 @@ test("public worker port publishes real native totals and recovers committed met
         const value = summaries.get(id);
         if (value) value.delta.summary.state = "digesting";
       }
-      restarted.release("fault");
     },
   });
   try {
@@ -187,11 +188,7 @@ test("public worker port publishes real native totals and recovers committed met
     await waitFor(() => turnKeys.size, (count) => count === 3);
     assertEquals(turnKeys.size, 3);
     const beforeCrash = summaries.get(session.id)!.revision;
-    // Deliberately violate the typed scope port to force an actual worker fault.
-    // No production test mode, worker monkey-patch or second writer is involved.
-    Reflect.apply(restarted.scope, restarted, ["fault", {
-      sessions: undefined,
-    }]);
+    failWorker();
     await waitFor(() => failures.length, (count) => count === 1);
     await waitFor(
       () => summaries.get(session.id),
