@@ -205,16 +205,22 @@ test("messages.public-ui-action-controls-never-end-silently", {
   );
   await unobserved.close.click();
   await button("Open failing").click();
-  await expectOtkNotice(page, {
+  const failing = await expectOtkNotice(page, {
     title: "Open failing failed",
-    reason: "A diagnostic ID is available.",
+    reason: "OTK couldn't complete this action.",
     recovery: "Choose the fixture again",
     lifetime: "sticky",
     kind: "error",
     inspectDetails: async (details) => {
       await expect(details).not.toContainText("fixture rejection");
+      await expect(details.getByText("Diagnostic ID", { exact: true }))
+        .toBeVisible();
     },
   });
+  await expect(failing.card).toContainText(
+    "OTK couldn't complete this action.",
+  );
+  await expect(failing.card).not.toContainText("fixture rejection");
   await expect(action("Open failing").locator(".otk-feedback-status"))
     .toHaveCount(0);
   await expect(button("Open failing")).toBeEnabled();

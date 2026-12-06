@@ -143,6 +143,9 @@ test("menus.rebind-conflict-save-native-key-reload-and-reset", {
   await expect(page.locator('[data-binding="palette.open"] input')).toHaveCount(
     0,
   );
+  expect((await state.product("prefs.get", {})).keymap).toEqual({
+    "palette.open": "Ctrl+j",
+  });
   await page.keyboard.press("Escape");
   await prompt(page).click();
   await page.keyboard.press("Control+j");
@@ -164,6 +167,8 @@ test("menus.rebind-conflict-save-native-key-reload-and-reset", {
   await expect(page.locator('[data-binding="palette.open"] kbd')).toHaveText(
     "Ctrl+K",
   );
+  await expect.poll(async () => (await state.product("prefs.get", {})).keymap)
+    .toEqual({});
   await page.keyboard.press("Escape");
   await prompt(page).click();
   await page.keyboard.press("Control+k");

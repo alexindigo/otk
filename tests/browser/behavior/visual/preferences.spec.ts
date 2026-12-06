@@ -84,6 +84,8 @@ test("visual.reasoning-display-persists-broadcasts-and-retains-exact-writes", {
   await expect(page.locator("input[name=thinking]")).not.toBeChecked();
   await page.locator("input[name=thinking]").click();
   await expect(page.locator("input[name=thinking]")).toBeChecked();
+  await expect.poll(async () => (await state.product("prefs.get", {})).thinking)
+    .toBe("show");
   await expect(page.locator("input[name=timestamps]")).toHaveCount(0);
   await expect.poll(() =>
     page.locator(".otk-user-meta time").evaluate((el) =>
@@ -104,6 +106,7 @@ test("visual.reasoning-display-persists-broadcasts-and-retains-exact-writes", {
     await expect(p.locator(".otk-reasoning-body")).toHaveCount(0);
     await expect(p.locator("input[name=thinking]")).not.toBeChecked();
   }
+  expect((await state.product("prefs.get", {})).thinking).toBe("hide");
   expect(
     traffic.sent.filter(({ frame }) => frame.method === "prefs.set").map((
       { frame },
