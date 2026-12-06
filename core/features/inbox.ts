@@ -343,15 +343,21 @@ export class InboxFeature implements FrameSource {
   #opened = new Map<string, Map<string, number | null>>();
   #finishes = new Map<string, number>();
   readonly supervision: SessionSupervision;
-  #terminalSource?: Pick<TerminalTracking, "counts" | "listen" | "owners">;
+  #terminalSource?: Pick<
+    TerminalTracking,
+    "counts" | "listen" | "owners" | "runningIDs"
+  >;
   #dependencyOwners = new Set<string>();
   #dependencyTask?: Promise<void>;
   #dependencyAbort = new AbortController();
   terminalDependencies(
-    source: Pick<TerminalTracking, "counts" | "listen" | "owners">,
+    source: Pick<
+      TerminalTracking,
+      "counts" | "listen" | "owners" | "runningIDs"
+    >,
   ): void {
     this.#terminalSource = source;
-    this.states.terminalOwners((id) => source.counts.sessions.get(id) ?? 0);
+    this.states.terminalOwners((id) => source.runningIDs(id));
     const changed = (change: TerminalChange) => {
       if (this.#closed || this.#dependencyAbort.signal.aborted) return;
       if (change.changedCheckouts.length) {

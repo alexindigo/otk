@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Harness } from "@otk/harness";
-import {
-  type IndexMetadata,
-  OperationFailure,
-  type ShellStopResult,
-} from "@otk/protocol";
+import { OperationFailure, type ShellStopResult } from "@otk/protocol";
 import type { RequestRecord } from "@otk/store";
 import type { RpcContext, RpcRegistry } from "../ws/registry.ts";
 import { object, sessionID, text } from "../ws/params.ts";
@@ -13,7 +9,12 @@ import { ExecutionFailure } from "../requests/failures.ts";
 import { RoutedHarnessFailure } from "../requests/harness-failure.ts";
 import type { RequestExecution, RequestRecovery } from "../requests/types.ts";
 import { submissionReceipt } from "./session-receipts.ts";
-import { capability, recoveryTarget, sessionEffect } from "./session-capability.ts";
+import {
+  capability,
+  recoveryTarget,
+  sessionEffect,
+} from "./session-capability.ts";
+import { shellEnded } from "../index/supervision.ts";
 
 const alreadyEnded: ShellStopResult = { state: "already-ended" };
 const shellStopReceipt = mappedReceipt(
@@ -32,18 +33,6 @@ const shellStopReceipt = mappedReceipt(
   (result: ShellStopResult) => ({ completed: true, state: result.state }),
   (receipt) => ({ state: receipt.state ?? "stopped" }),
 );
-
-/** Only a complete current inventory proves absence. The exact key, not any
- * session-level busy bit, says whether this shell can still be running. */
-function shellEnded(
-  entry: IndexMetadata | undefined,
-  shellID: string,
-): boolean {
-  const work = entry?.activity?.work;
-  return entry?.activityAuthority === "current" && !entry.deleted &&
-    work?.fresh === true && work.shellsComplete === true &&
-    !work.keys.includes(shellID);
-}
 
 function unknownShellStop(): never {
   throw new ExecutionFailure({
@@ -78,8 +67,9 @@ async function recoverShellStop(
   if (record.scope_instance && record.scope_instance !== instance) {
     unknownShellStop();
   }
-  const ended = () => target.sessionAdmission?.owns(sessionID) !== false &&
-    shellEnded(ctx.sessionMetadata?.(sessionID), shellID);
+  const ended = () =>
+    target.sessionAdmission?.owns(sessionID) !== false &&
+    shellEnded(ctx.sessionMetadata?.(sessionID), shellID, false);
   if (ended()) return { state: "complete", result: alreadyEnded };
   if (
     instance &&
@@ -122,7 +112,7 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
         const termination = capability(target, "shell.terminate");
         if (
           target.sessionAdmission?.owns(sessionID) !== false &&
-          shellEnded(ctx.sessionMetadata?.(sessionID), shellID)
+          shellEnded(ctx.sessionMetadata?.(sessionID), shellID, true)
         ) return alreadyEnded;
         return await sessionEffect(
           ctx,

@@ -125,6 +125,8 @@ Deno.test("terminal dependency facts reach the scoped entity owner without chang
     },
     owners: (directory: string) =>
       directory === "/p" ? [...source.counts.sessions.keys()] : [],
+    runningIDs: (id: string) =>
+      Array.from({ length: source.counts.sessions.get(id) ?? 0 }, (_, i) => i),
     listen(changed: typeof listener) {
       listener = changed;
       return () => {
