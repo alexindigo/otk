@@ -141,12 +141,21 @@ export function commands(
       raw = await c.read(
         (api) => api.session.get({ sessionID: ids.decode(id) }, { signal }),
         signal,
+        "interactive",
       );
     const location = raw.location;
     if (list) return { raw, options: await list(id, signal) };
     const [commands, skills] = await Promise.all([
-      c.read((api) => api.command.list({ location }, { signal }), signal),
-      c.read((api) => api.skill.list({ location }, { signal }), signal),
+      c.read(
+        (api) => api.command.list({ location }, { signal }),
+        signal,
+        "interactive",
+      ),
+      c.read(
+        (api) => api.skill.list({ location }, { signal }),
+        signal,
+        "interactive",
+      ),
     ]);
     return {
       raw,

@@ -120,9 +120,12 @@ export class V2SessionLists {
               { signal },
             ),
           signal,
+          "interactive",
         );
         for (const raw of response.data) {
-          const row = metadata(await withSessionActivity(client, raw, signal));
+          const row = metadata(
+            await withSessionActivity(client, raw, signal, "bulk"),
+          );
           const nativeID = ids.decode(row.id);
           if (
             cursor &&

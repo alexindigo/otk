@@ -186,8 +186,11 @@ async function readV2(input: AnsweredInput): Promise<MessagePage> {
   };
   const client = {
     service: { version: input.version },
-    read: <T>(run: (api: OpenCodeClient) => Promise<T>) =>
-      run(api as unknown as OpenCodeClient),
+    read: <T>(
+      run: (api: OpenCodeClient) => Promise<T>,
+      _signal: Parameters<V2Client["read"]>[1],
+      _lane: Parameters<V2Client["read"]>[2],
+    ) => run(api as unknown as OpenCodeClient),
   } as V2Client;
   const transcript = new V2Transcript({
     client: () => client,

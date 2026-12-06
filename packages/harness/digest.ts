@@ -52,7 +52,7 @@ export interface DigestPort extends ProviderReadPort {
   /** Aggregate native permission shared with serving-isolate finite reads. */
   admission?(
     signal: AbortSignal,
-    lane?: import("./read-admission.ts").NativeReadLane,
+    lane: import("./read-admission.ts").NativeReadLane,
   ): Promise<() => void>;
   /** Optional publication budget for a consumer's live metadata reconciliation. */
   readonly publishrows?: number;

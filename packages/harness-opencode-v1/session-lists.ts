@@ -110,7 +110,7 @@ export class SessionLists {
       // children. Its response is scoped to this parent, never all sessions.
       const response = await client.request(
         `/session/${ids.decode(input.parentID)}/children`,
-        { signal },
+        { lane: "interactive", signal },
       );
       const rows: Session[] = await wait(response.json());
       const candidates = rows.map(mapIndex).filter((row) =>
@@ -134,6 +134,7 @@ export class SessionLists {
       const visited = new Set<string>();
       do {
         const response = await client.request("/experimental/session", {
+          lane: "interactive",
           query: {
             directory: input.directory,
             search: input.query,

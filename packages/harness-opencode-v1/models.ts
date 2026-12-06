@@ -87,7 +87,7 @@ export async function readModelCatalog(
     serving.wait,
     admission,
   );
-  const options = { query: { directory }, signal };
+  const options = { lane: "isolated" as const, query: { directory }, signal };
   // The standalone capability has no worker turn to borrow. Keep both
   // requests in its caller's lifetime, as before; scheduled reads use the
   // single companion permit sequentially.

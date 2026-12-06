@@ -46,7 +46,7 @@ export function decodeEvent(value: unknown): V2Event | undefined {
 export interface StreamPorts {
   admission?(
     signal: AbortSignal,
-    lane?: import("@otk/harness").NativeReadLane,
+    lane: import("@otk/harness").NativeReadLane,
   ): Promise<() => void>;
   discover(signal: AbortSignal): Promise<DiscoveredService>;
   /** Acquire snapshot without publishing. The returned commit is abort-fenced. */
@@ -95,7 +95,7 @@ export class V2Stream {
     readonly fetcher: typeof fetch = fetch,
     readonly admission?: (
       signal: AbortSignal,
-      lane?: import("@otk/harness").NativeReadLane,
+      lane: import("@otk/harness").NativeReadLane,
     ) => Promise<() => void>,
   ) {}
   get client(): V2Client {

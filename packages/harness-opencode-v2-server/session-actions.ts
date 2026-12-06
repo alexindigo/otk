@@ -156,7 +156,12 @@ export function sessionActions(ports: {
     run: () => Promise<T>,
   ) => ports.client().sequence(ids.decode(id), run, operation);
   const get = (id: string, operation?: OperationContext) =>
-    readSessionActivity(ports.client(), ids.decode(id), operation?.signal);
+    readSessionActivity(
+      ports.client(),
+      ids.decode(id),
+      operation?.signal,
+      "interactive",
+    );
   const result = async (id: string, operation?: OperationContext) => {
     const raw = await get(id, operation);
     ports.observed(raw);
