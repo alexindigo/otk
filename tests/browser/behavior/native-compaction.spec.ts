@@ -136,9 +136,9 @@ test(
     await expect(boundary).toHaveAttribute("data-phase", "done");
     await expect(boundary).toHaveAttribute("data-current", "true");
     await expect(boundary.locator(".otk-status-light")).toHaveCount(0);
-    const detail = boundary.locator(".otk-boundary-detail");
+    const detail = boundary.locator(".otk-token-count");
     if (await detail.count()) {
-      await expect(detail).toHaveText(
+      await expect(detail).toHaveAccessibleName(
         /^\d[\d.]*[KM]? to \d[\d.]*[KM]? tokens$/,
       );
     }

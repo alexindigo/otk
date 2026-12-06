@@ -155,7 +155,7 @@ Deno.test("V1 summary and interruption remain source-linked context boundaries",
   assert(boundary?.kind === "external");
   assertEquals(boundary.activity?.layout, "boundary");
   assertEquals(boundary.activity?.title, "Context compacted");
-  assertEquals(boundary.activity?.detail, "439.7K to 2.9K tokens");
+  assertEquals(boundary.activity?.tokenRange, { from: 439700, to: 2900 });
   assert(boundary.activity?.body?.length);
   assert(boundary.activity?.parameters?.some((p) => p.value === "marker"));
   // A finished summary is terminal; a running one is active work.

@@ -93,7 +93,7 @@ test("messages.priced-native-multistep-usage-display-persistence", {
         notation: "compact",
         maximumFractionDigits: 1,
       }).format(total)
-    } tokens · $${cost.toFixed(2)}`,
+    } · $${cost.toFixed(2)}`,
     trigger = page.locator(".otk-turn-usage > button");
   await expect(trigger).toHaveText(text);
   await expect(trigger).toHaveCount(1);

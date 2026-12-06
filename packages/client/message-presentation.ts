@@ -10,7 +10,7 @@ import type {
 } from "@otk/protocol";
 import type { TranscriptReply } from "./transcript-projection.ts";
 import { countLabel } from "./count.ts";
-import { usageCost, usageTokens } from "./usage.ts";
+import { type TokenCount, tokenCount, usageCost } from "./usage.ts";
 import { reportedTokens } from "./session-summary.ts";
 import { elapsed, metaList, type TimeText } from "./format.ts";
 import type { EntityFact } from "./entity-facts.ts";
@@ -135,9 +135,7 @@ function footerUsage(summary?: Derived<UsageSummary>): FooterUsage {
       ? "Usage unavailable"
       : "Digesting...",
     calls: value && countLabel(value.calls, "model call"),
-    tokens: tokens === undefined
-      ? undefined
-      : countLabel(tokens, "token", undefined, usageTokens(tokens)),
+    tokens: tokens === undefined ? undefined : tokenCount(tokens, "compact"),
     cost: value?.cost == null ? undefined : usageCost(value.cost),
     exactCost: value?.cost == null ? undefined : usageCost(value.cost, "exact"),
   };
@@ -146,15 +144,19 @@ function footerUsage(summary?: Derived<UsageSummary>): FooterUsage {
 export function turnUsageLabel(
   usage: NonNullable<MessagePresentation["usage"]>,
   showCost: boolean,
-): { summary: string; label: string } {
-  const summary = usage.calls
-    ? metaList([
+): { summary: string; label: string; parts: (string | TokenCount)[] } {
+  const parts = usage.calls
+    ? [
       usage.calls,
       usage.tokens ?? "Tokens unavailable",
-      showCost && (usage.cost ?? "Cost unavailable"),
-    ])
-    : usage.unavailable;
+      ...(showCost ? [usage.cost ?? "Cost unavailable"] : []),
+    ]
+    : [usage.unavailable];
+  const summary = metaList(
+    parts.map((part) => typeof part === "string" ? part : part.label),
+  );
   return {
+    parts,
     summary,
     label: `Turn usage: ${summary}${
       showCost && usage.exactCost ? `; exact cost ${usage.exactCost}` : ""
@@ -167,7 +169,7 @@ export interface FooterUsage {
   timing?: TurnTiming;
   unavailable: string;
   calls?: string;
-  tokens?: string;
+  tokens?: TokenCount;
   cost?: string;
   exactCost?: string;
 }
@@ -183,7 +185,7 @@ export interface MessagePresentation {
   };
   usage?: FooterUsage;
   agentSummary?: ReplyAgentSummary;
-  facts: string[];
+  facts: (string | TokenCount)[];
 }
 /** Presentation authority is separate from native lifecycle evidence. Frozen
  * copies retain that evidence verbatim, but cannot imply continuing work. */
@@ -226,7 +228,7 @@ export function messagePresentation(
     usage.tokens,
     footer?.showCost ? usage.cost : undefined,
   ]
-    .filter((fact): fact is string => fact !== undefined);
+    .filter((fact): fact is string | TokenCount => fact !== undefined);
   return {
     streaming: false,
     progress: false,

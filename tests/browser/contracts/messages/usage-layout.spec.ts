@@ -76,6 +76,10 @@ for (const count of [3, 120] as const) {
             JSON.stringify(bounds),
           ).toBe(true);
           expect(closedRows).toBe(0);
+          const firstCount = page.locator("tbody .otk-token-count").first();
+          await expect(firstCount).toHaveText("1,000");
+          await expect(firstCount).toHaveAccessibleName("1,000 tokens");
+          await expect(firstCount.locator("svg")).toBeVisible();
           if (width === 1280) {
             expect(
               await page.locator(scroll).evaluate((element) =>

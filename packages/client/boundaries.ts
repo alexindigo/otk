@@ -43,6 +43,7 @@ export interface BoundaryView {
   compaction: boolean;
   title: string;
   detail?: string;
+  tokenRange?: Activity["tokenRange"];
   time?: number;
   since?: number;
   summary?: Block[];
@@ -94,6 +95,7 @@ export function boundaryView(
     compaction,
     title: activity.title,
     detail: activity.detail,
+    ...(activity.tokenRange ? { tokenRange: activity.tokenRange } : {}),
     time: newest?.time?.created,
     ...(phase === "live" ? { since: members[0].time?.created } : {}),
     summary,

@@ -178,6 +178,8 @@ export {
   createTurnPricing,
   type PricedUsage,
   priceUsage,
+  type TokenCount,
+  tokenCount,
   type TurnUsage,
   turnUsage,
   type UsageCategory,

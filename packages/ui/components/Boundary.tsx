@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { boundaryElapsed, type BoundaryView } from "@otk/client";
+import { boundaryElapsed, type BoundaryView, tokenCount } from "@otk/client";
 import type { Block, Preferences } from "@otk/protocol";
 import {
   createSignal,
@@ -14,6 +14,7 @@ import Clock from "./Clock.tsx";
 import Disclosure, { BoundDisclosure, useDisclosure } from "./Disclosure.tsx";
 import DotRail from "./DotRail.tsx";
 import TimeText from "./TimeText.tsx";
+import UsageTokenCount from "./UsageTokenCount.tsx";
 import type { LiveClock } from "./live-clock.ts";
 import { observePreviewFit } from "./preview-fit.ts";
 import { acquireViewport } from "./viewport.ts";
@@ -158,10 +159,19 @@ export default function Boundary(props: {
         )}
         meta={() => (
           <Show
-            when={detail() || props.view.time !== undefined ||
+            when={detail() || (!live() && props.view.tokenRange) ||
+              props.view.time !== undefined ||
               live() && props.clock && props.view.since !== undefined}
           >
             <span class="otk-boundary-meta">
+              <Show when={!live() && props.view.tokenRange}>
+                {(range) => (
+                  <UsageTokenCount
+                    reserveLabelSpace
+                    count={tokenCount(range().from, "compact", range().to)}
+                  />
+                )}
+              </Show>
               <Show when={detail()}>
                 {(value) => (
                   <span
