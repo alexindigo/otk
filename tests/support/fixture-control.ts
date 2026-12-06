@@ -112,6 +112,7 @@ export const profiles = {
   "messages-helper-pages": "v1",
   "messages-recovery": "v1",
   "messages-recovery-retry": "v1",
+  "messages-render-stability": "v1",
   "messages-forms": "v1",
   "messages-tool-states": "v1",
   "messages-priced": "v1",
@@ -168,6 +169,7 @@ export const profiles = {
   "contract-messages-pending-inventory": "neutral",
   "contract-messages-return-anchor": "neutral",
   "contract-messages-running-layout": "neutral",
+  "contract-messages-render-stability": "neutral",
   "contract-reconnect": "neutral",
   "contract-initial-question": "neutral",
   "contract-empty-question": "neutral",
@@ -180,6 +182,13 @@ export const profiles = {
   "fail-teardown": "v1",
 } as const;
 export type Profile = keyof typeof profiles;
+const renderEndTargets = [
+  "complete",
+  "aborted",
+  "error",
+  "idle",
+  "delete",
+] as const;
 export interface Commands {
   start: { profile: Profile; version: string };
   beginTest: { identity: string };
@@ -189,6 +198,7 @@ export interface Commands {
     chunks: string[];
     failHelper?: true;
     failure?: { status: 503 | 403; message: string; retryAfter?: number };
+    streamError?: string;
     reasoning?: string[];
     gate?: "held" | "stepped";
     delay?: number;
@@ -241,8 +251,12 @@ export interface Commands {
       | "disconnect"
       | "fail"
       | "succeed"
+      | "render-start"
+      | "render-step"
+      | "render-end"
       | "stop";
     sessionID?: string;
+    text?: string;
     target?:
       | "revert"
       | "unrevert"
@@ -265,7 +279,8 @@ export interface Commands {
       | "helper-review-unseen-failure"
       | "trail-decisions"
       | "trail-delivery"
-      | "trail-overflow";
+      | "trail-overflow"
+      | (typeof renderEndTargets)[number];
   };
   stop: Record<string, never>;
 }
@@ -329,6 +344,7 @@ export function request(value: unknown): ControlRequest {
       "chunks",
       "failHelper",
       "failure",
+      "streamError",
       "reasoning",
       "gate",
       "delay",
@@ -344,7 +360,7 @@ export function request(value: unknown): ControlRequest {
     writeProjectFiles: ["lease", "files"],
     writeHomeFiles: ["lease", "files"],
     restart: ["lease", "target"],
-    scenario: ["lease", "action", "sessionID", "target"],
+    scenario: ["lease", "action", "sessionID", "target", "text"],
     stop: [],
   };
   if (
@@ -387,6 +403,15 @@ export function request(value: unknown): ControlRequest {
       text(p.identity);
       break;
     case "queueScript":
+      if (p.streamError !== undefined) {
+        text(p.streamError);
+        if (
+          p.gate !== "held" || p.failure || p.failHelper || p.target ||
+          p.tool || !Array.isArray(p.chunks) || !p.chunks.length
+        ) {
+          throw new Error("Invalid held provider stream error");
+        }
+      }
       if (
         p.failHelper !== undefined && (p.failHelper !== true || p.tool ||
           p.gate !== "held" || p.target || !Array.isArray(p.chunks) ||
@@ -498,6 +523,23 @@ export function request(value: unknown): ControlRequest {
       }
       break;
     case "scenario":
+      if (p.action === "render-start") {
+        keys(p, ["lease", "action"]);
+        break;
+      }
+      if (p.action === "render-step") {
+        keys(p, ["lease", "action", "text"]);
+        text(p.text);
+        break;
+      }
+      if (p.action === "render-end") {
+        keys(p, ["lease", "action", "target"]);
+        if (!renderEndTargets.some((target) => target === p.target)) {
+          throw new Error("Unknown render terminal target");
+        }
+        break;
+      }
+      keys(p, ["lease", "action", "sessionID", "target"]);
       if (
         p.target !== undefined &&
         ![

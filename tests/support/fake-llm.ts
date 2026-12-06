@@ -2,6 +2,8 @@
 import { resources } from "./resources.ts";
 export interface Script {
   failure?: { status: number; message: string; retryAfter?: number };
+  /** Provider-side SSE error after the scripted text, not an HTTP rejection. */
+  streamError?: string;
   /** Fixture-only target when parent and child make concurrent requests. */
   forPrompt?: string;
   chunks?: string[];
@@ -208,6 +210,11 @@ export class FakeLlm {
               }
               await waitForConsumer(script.finish);
               if (cancelled) return;
+              if (script.streamError !== undefined) {
+                controller.enqueue(providerStreamError(script.streamError));
+                controller.close();
+                return;
+              }
               send({}, script.tool ? "tool_calls" : "stop");
               if (!cancelled) {
                 controller.enqueue(
@@ -275,4 +282,15 @@ export class FakeLlm {
   async stop(): Promise<void> {
     await this.#stop();
   }
+}
+
+export function providerStreamError(message: string): Uint8Array {
+  // The OpenAI-compatible stream carries errors in data frames. Do not append
+  // a stop chunk or [DONE]: error is the only ending sent to the native runner.
+  const error = {
+    message,
+    type: "invalid_request_error",
+    code: "invalid_request",
+  };
+  return new TextEncoder().encode(`data: ${JSON.stringify({ error })}\n\n`);
 }
