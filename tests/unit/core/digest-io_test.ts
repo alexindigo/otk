@@ -4,6 +4,7 @@ import {
   DigestReadGate,
   digestReadLane,
 } from "../../../core/digest/read-gate.ts";
+import { digestRequestPriority } from "../../../core/digest/requests.ts";
 import { test } from "../../support/resources.ts";
 
 test("native permission cannot silently default to the foreground lane", async () => {
@@ -39,6 +40,59 @@ test("a held background request and its queue cannot delay or be preempted by a 
     await backlog;
   }
   assertEquals(backlogStarted, true);
+});
+
+test("D113: hydrate cannot delay foreground interactive or bulk admission", async () => {
+  const gate = new DigestReadGate();
+  const controller = new AbortController();
+  const { signal } = controller;
+  const priority = digestRequestPriority({ t: "hydrate" });
+  const interactive = priority === "interactive";
+  const releaseBackground = await gate.acquire(
+    signal,
+    false,
+    undefined,
+    "background",
+  );
+  const hydrate = gate.acquire(
+    signal,
+    interactive,
+    undefined,
+    digestReadLane("background", interactive),
+  );
+  const read = gate.acquire(signal, true, undefined, "interactive");
+  const bulk = gate.acquire(signal, true, undefined, "bulk");
+  try {
+    const pending = Promise.resolve(null);
+    const [readPermit, bulkPermit] = await Promise.all([
+      Promise.race([read, pending]),
+      Promise.race([bulk, pending]),
+    ]);
+    assertEquals(
+      { interactive: Boolean(readPermit), bulk: Boolean(bulkPermit) },
+      { interactive: true, bulk: true },
+      "Foreground admission must not wait for hydration",
+    );
+    assertEquals(await Promise.race([hydrate, pending]), null);
+    assertEquals(priority, "attention");
+  } finally {
+    controller.abort();
+    releaseBackground();
+    for (const permit of await Promise.allSettled([hydrate, read, bulk])) {
+      if (permit.status === "fulfilled") permit.value();
+    }
+  }
+});
+
+test("digest request priority preserves provider read intent", () => {
+  for (
+    const priority of ["user", "attention", "visible", "background"] as const
+  ) {
+    assertEquals(
+      digestRequestPriority({ t: "read", priority }),
+      priority === "user" ? "interactive" : priority,
+    );
+  }
 });
 
 test("digest reads borrow foreground admission only on a promoted interactive turn", () => {

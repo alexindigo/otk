@@ -26,7 +26,7 @@ import {
 } from "@otk/protocol";
 import type { FromWorker, ToWorker } from "./protocol.ts";
 import { helper, snapshot, usage, write } from "./storage.ts";
-import { DigestRequests } from "./requests.ts";
+import { digestRequestPriority, DigestRequests } from "./requests.ts";
 import { sqliteBusy, sqliteRetry } from "./sqlite-lock.ts";
 import { DigestReadGate, digestReadLane } from "./read-gate.ts";
 import {
@@ -1470,11 +1470,7 @@ function handle(message: ToWorker): void {
             wait,
           ),
       ),
-    message.t === "catalog" || message.t === "projects"
-      ? "attention"
-      : message.t === "read" && message.priority !== "user"
-      ? message.priority
-      : "interactive",
+    digestRequestPriority(message),
     message.t === "read",
     // A read with its own native capacity does not borrow an idle batch slot.
     message.t === "read" && message.optional === true &&
