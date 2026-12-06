@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertNotStrictEquals,
+  assertStrictEquals,
+} from "@std/assert";
 import type { LedgerState, OutboxItem } from "@otk/protocol";
 import { createPromptLedgerView } from "../prompt-ledger-view.ts";
 import { promptView, recallLimit } from "../prompt-view.ts";
@@ -82,6 +87,59 @@ Deno.test("Stop takes back only prompts that have not reached native", () => {
   assertEquals(view.unstarted(), ["admitted", "held", "consent"]);
   view.frame([]);
   assertEquals(view.unstarted(), []);
+  view.stop();
+});
+
+Deno.test("ledger frames retain unrelated rows, pending bodies and unchanged Stop membership", () => {
+  const { view, projection } = fixture();
+  const a = item("a", { phase: "waiting", reason: "current-reply" });
+  const b = item("b", { phase: "waiting", reason: "earlier-prompt" });
+  view.frame([a, b]);
+  const aSend = projection.entry("a")?.send;
+  const bSend = projection.entry("b")?.send;
+  const aView = view.view("a", "a");
+  const bView = view.view("b", "b");
+  const unstarted = view.unstarted();
+  const revision = view.revision;
+  assert(aSend && bSend && aView && bView);
+
+  view.frame(structuredClone([a, b]));
+  assertEquals(view.revision, revision);
+  for (let index = 0; index < 12; index++) {
+    view.frame(structuredClone([
+      a,
+      {
+        ...b,
+        state: {
+          phase: "waiting",
+          reason: index % 2 ? "consent" : "earlier-prompt",
+        },
+      },
+    ]));
+    assertStrictEquals(projection.entry("a")?.send, aSend);
+    assertStrictEquals(projection.entry("b")?.send, bSend);
+    assertStrictEquals(view.view("a", "a"), aView);
+    assertStrictEquals(view.unstarted(), unstarted);
+  }
+  assertNotStrictEquals(view.view("b", "b"), bView);
+  assertEquals(
+    view.view("b", "b")?.notice,
+    "Earlier conversation not saved. Send anyway or Edit.",
+  );
+
+  view.frame([a, {
+    ...b,
+    parts: [{ kind: "text", text: "server correction" }],
+  }]);
+  assertNotStrictEquals(projection.entry("b")?.send, bSend);
+  assertStrictEquals(projection.entry("a")?.send, aSend);
+  view.frame([a], [{
+    messageID: "b",
+    state: { phase: "withdrawn", by: "recall" },
+  }]);
+  assertEquals(view.unstarted(), ["a"]);
+  assertEquals(projection.entry("b"), undefined);
+  assertEquals(view.view("b", "b"), undefined);
   view.stop();
 });
 
