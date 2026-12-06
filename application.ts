@@ -36,6 +36,8 @@ import {
   SessionOwners,
   sessionOwnersMigrations,
   sessionReferenceMigrations,
+  signingMigrations,
+  SigningStore,
   Tasks,
   tasksMigrations,
 } from "@otk/store";
@@ -77,6 +79,10 @@ import {
   startCore,
 } from "./core/mod.ts";
 import { InboxFeature } from "./core/features/inbox.ts";
+import {
+  defaultSigningSources,
+  SigningHolder,
+} from "./core/features/signing-holder.ts";
 import { PermissionFeature } from "./core/features/approvals.ts";
 import { RequestAttention } from "./core/features/request-attention.ts";
 import { HeldTranscriptWindow } from "./core/features/held-transcripts.ts";
@@ -165,6 +171,7 @@ export async function startApplication(
       projectsMigrations,
       programsMigrations,
       checkoutsMigrations,
+      signingMigrations,
       tasksMigrations,
       seenMigrations,
       finishesMigrations,
@@ -250,10 +257,15 @@ export async function startApplication(
       principal(),
       () => tasks.list().flatMap((task) => task.sessions),
     );
+    const signing = new SigningStore(store);
     const inbox = new InboxFeature(
       {
         projects: new Projects(store),
-        programs: new ProgramStore(store),
+        programs: new ProgramStore(store, signing),
+        signing: new SigningHolder(
+          signing,
+          () => defaultSigningSources(environment),
+        ),
         tasks,
         seen,
         finishes: new Finishes(store),
@@ -330,6 +342,7 @@ export async function startApplication(
     );
     sources.push(inbox);
     if (inbox.programs) sources.push(inbox.programs.executionNotices);
+    if (inbox.signing) sources.push(inbox.signing);
     inbox.register(rpc);
     registerPrefs(rpc, backend, prefs);
     registerLayout(

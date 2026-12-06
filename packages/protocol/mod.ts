@@ -92,6 +92,19 @@ export {
   type ProgramTemplate,
 } from "./programs.ts";
 export type {
+  DesiredSigning,
+  SigningConflict,
+  SigningFrame,
+  SigningKey,
+  SigningKeyRef,
+  SigningPolicyEntry,
+  SigningPoolEntry,
+  SigningScope,
+  SigningSet,
+  SigningSource,
+  SigningVolunteer,
+} from "./signing.ts";
+export type {
   CollectionProjectionReceipt,
   ProgramContainerAction,
 } from "./programs.ts";
