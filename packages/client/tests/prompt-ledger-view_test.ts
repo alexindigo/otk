@@ -409,6 +409,56 @@ Deno.test("a receipt that arrives after the ledger's frame republishes the bubbl
   view.stop();
 });
 
+Deno.test("a late receipt cannot restore a prompt the ledger has removed", () => {
+  let record: LocalPromptRecord | undefined = {
+    session: "server/opcv2-root",
+    messageID: "late",
+    phase: "sending",
+    content: { ...emptyDraft(), input: "Late receipt" },
+  };
+  const { view } = fixture((id) => id === "late" ? record : undefined);
+  view.local(record);
+  view.frame([item("late", { phase: "started", evidence: "native-reply" })]);
+  view.frame([]);
+  record = undefined;
+  view.adopt(item("late", { phase: "admitted" }));
+  view.acknowledged("late");
+  assertEquals(view.unstarted(), []);
+  assertEquals(view.view("late", "Late receipt"), undefined);
+  view.stop();
+});
+
+Deno.test("an exact retirement outlasts its late receipt, not a new Send with the same ID", () => {
+  const sending: LocalPromptRecord = {
+    session: "server/opcv2-root",
+    messageID: "recalled",
+    phase: "sending",
+    content: { ...emptyDraft(), input: "Recall and resend" },
+  };
+  let record: LocalPromptRecord | undefined = sending;
+  const { view } = fixture((id) =>
+    id === sending.messageID ? record : undefined
+  );
+  const admitted = item(sending.messageID, { phase: "admitted" });
+  view.local(sending);
+  view.frame([], [{
+    messageID: sending.messageID,
+    state: { phase: "withdrawn", by: "recall" },
+  }]);
+  record = undefined;
+  view.adopt(admitted);
+  view.acknowledged(sending.messageID);
+  assertEquals(view.unstarted(), []);
+
+  record = sending;
+  view.local(sending);
+  record = undefined;
+  view.adopt(admitted);
+  view.acknowledged(sending.messageID);
+  assertEquals(view.unstarted(), [sending.messageID]);
+  view.stop();
+});
+
 Deno.test("only a Send this tab starts moves the transcript; a restored record does not", () => {
   const { view } = fixture();
   const record: LocalPromptRecord = {
