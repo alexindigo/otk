@@ -3,7 +3,6 @@ import "./SectionLabel.css" with { type: "text" };
 import "./Tree.css" with { type: "text" };
 import { type Element, Show } from "solid-js";
 import type { ProjectStatus } from "@otk/protocol";
-import AutoMark from "./AutoMark.tsx";
 import { nativeAttributes } from "./native-attributes.ts";
 import { BoundDisclosure } from "./Disclosure.tsx";
 import type { DisclosureState } from "@otk/client";
@@ -23,7 +22,6 @@ export default function SectionLabel(props: {
   controls?: string;
   status: ProjectStatus;
   light?(): Element;
-  auto?: boolean;
   control?: Element;
   editor?: Element;
   ref?(element: HTMLDivElement): void;
@@ -76,15 +74,9 @@ export default function SectionLabel(props: {
               label={props.label}
               accessibleLabel={props.description ?? props.label}
               labelContent={() => (
-                <>
-                  <span class="otk-section-name otk-control-label">
-                    {props.label}
-                  </span>
-                  <AutoMark
-                    active={!!props.auto}
-                    label="Grouped by GitHub owner"
-                  />
-                </>
+                <span class="otk-section-name otk-control-label">
+                  {props.label}
+                </span>
               )}
               meta={() => !open() ? props.light?.() : undefined}
               compactMeta={() =>

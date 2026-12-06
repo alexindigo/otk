@@ -12,7 +12,6 @@ import {
   ownedCommand,
   useCommandPorts,
 } from "../keyboard/context.tsx";
-import AutoMark from "./AutoMark.tsx";
 import MenuItem from "./surface/MenuItem.tsx";
 import { PlusIcon } from "./ChromeIcons.tsx";
 import ListPicker, { type ListPickerControl } from "./ListPicker.tsx";
@@ -77,12 +76,6 @@ export default function ProgramPicker(props: {
             value: program.id,
             label: program.name,
             search: program.owner,
-            qualifier: (
-              <AutoMark
-                active={program.origin === "auto"}
-                label="Grouped by GitHub owner"
-              />
-            ),
             tag: String(props.count(program.id)),
           })),
           {

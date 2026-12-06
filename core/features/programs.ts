@@ -16,6 +16,7 @@ import {
   type ProgramContainerAction,
   type ProgramContainerSettings,
   type ProgramCreate,
+  type ProgramMembership,
   type ProgramMove,
   type ProgramsFrame,
   type ProjectMoveTarget,
@@ -98,6 +99,17 @@ function moveTarget(
     : after !== undefined
     ? { after }
     : undefined;
+}
+
+/** The chosen field wins; omitted membership is Other. */
+export function effectiveProgram(
+  chosen: string | undefined,
+  auto: boolean,
+  ownerProgram: () => string | undefined,
+): ProgramMembership | undefined {
+  if (chosen !== undefined) return { program: chosen, by: "user" };
+  const program = auto ? ownerProgram() : undefined;
+  return program === undefined ? undefined : { program, by: "auto" };
 }
 
 /** The sole programs and membership owner. Orders and remote identity are inputs. */
@@ -346,15 +358,14 @@ export class ProjectPrograms {
       a.id.localeCompare(b.id)
     );
     for (const { id, root } of projects) {
-      if (chosen.has(id)) {
-        const program = chosen.get(id)!;
-        members[id] = { program, by: "user" };
-        if (program) used.add(program);
-      } else if (auto) {
-        const program = automatic.get(this.identity.owner(root) ?? "");
-        if (!program) continue;
-        members[id] = { program, by: "auto" };
-        used.add(program);
+      const member = effectiveProgram(
+        chosen.get(id),
+        auto,
+        () => automatic.get(this.identity.owner(root) ?? ""),
+      );
+      if (member) {
+        members[id] = member;
+        used.add(member.program);
       }
     }
     const programs: ProgramsFrame["programs"] = rows.filter((p) =>
@@ -528,20 +539,8 @@ export class ProjectPrograms {
         p.id === id && !p.dismissed
       );
       if (!row) throw new Error("Unknown program");
-      if (row.owner) {
-        const choices = this.store.members(user);
-        this.store.dismiss(user, id, scope);
-        // D84: a project manually brought in from another GitHub owner goes
-        // to Other as well, not straight into that owner's automatic group.
-        for (const project of this.order.list(user)) {
-          const fallback = this.identity.owner(project.root);
-          if (
-            choices.get(project.id) === id && fallback && fallback !== row.owner
-          ) {
-            this.store.assign(user, project.id, null, scope);
-          }
-        }
-      } else this.store.remove(user, id, scope);
+      if (row.owner) this.store.dismiss(user, id, scope);
+      else this.store.remove(user, id, scope);
       for (const owner of this.#missingOwners(user)) {
         this.store.ensureAuto(user, owner, scope);
       }
@@ -558,7 +557,8 @@ export class ProjectPrograms {
   assign(user: string, params: ProgramAssign, tx?: StoreWrite): void {
     this.store.db.write((scope) => {
       this.#projectIDs(user, [params.project]);
-      this.store.assign(user, params.project, params.program, scope);
+      if (params.program === null) this.unassign(user, params.project, scope);
+      else this.store.assign(user, params.project, params.program, scope);
       if ("before" in params && params.before !== undefined) {
         this.order.move(user, params.project, { before: params.before }, scope);
       }

@@ -4,6 +4,50 @@ import { OtkDb, programsMigrations, ProgramStore } from "@otk/store";
 import { test } from "../../../tests/support/resources.ts";
 import { fixture } from "./support.ts";
 
+test("D129 migration preserves program IDs and makes legacy Other derive", async () => {
+  const dir = await fixture();
+  const open = (legacy = false) =>
+    new OtkDb(dir, [{
+      ...programsMigrations,
+      migrations: legacy
+        ? programsMigrations.migrations.slice(0, 3)
+        : programsMigrations.migrations,
+    }], { busyms: 5000 });
+  let db = open(true);
+  try {
+    const store = new ProgramStore(db);
+    const manual = store.create("u", "Manual");
+    const owner = store.ensureAuto("u", "owner");
+    const dismissed = store.ensureAuto("u", "dismissed");
+    const otherUser = store.create("v", "Other user's program");
+    const insert = db.connection.prepare(
+      "INSERT INTO program_members(user,project,program) VALUES (?,?,?)",
+    );
+    insert.run("u", "a", manual);
+    insert.run("u", "b", owner);
+    insert.run("u", "c", null);
+    insert.run("v", "c", otherUser);
+    store.dismiss("u", dismissed);
+    store.setAuto("u", true);
+    const list = store.list("u");
+    db.close();
+    db = open();
+    const upgraded = new ProgramStore(db);
+    assertEquals(upgraded.members("u"), new Map([["a", manual], ["b", owner]]));
+    assertEquals(upgraded.members("v"), new Map([["c", otherUser]]));
+    assertEquals(upgraded.list("u"), list);
+    assertEquals(upgraded.auto("u"), true);
+    assertThrows(() =>
+      db.connection.prepare(
+        "INSERT INTO program_members(user,project,program) VALUES (?,?,?)",
+      ).run("u", "c", null)
+    );
+  } finally {
+    db.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
 test("programs v2 upgrades enabled, disabled and Other settings without changing their templates", async () => {
   const dir = await fixture();
   const open = (legacy = false) =>
@@ -92,13 +136,14 @@ test("programs persist dense ranks, choices and dismissed owners by user", async
       [a, 2, "Work"],
     ]);
     store.assign("u", "p", a);
-    store.assign("u", "q", null);
+    store.assign("u", "q", c);
+    store.unassign("u", "q");
     store.assign("u", "r", b);
     store.remove("u", a);
     store.dismiss("u", b);
     store.setAuto("u", true);
     assertEquals(store.ensureAuto("u", "org"), b);
-    assertEquals(store.members("u"), new Map([["q", null]]));
+    assertEquals(store.members("u"), new Map());
     const saved = store.list("u");
     assertEquals(saved.map((p) => [p.id, p.rank, p.dismissed]), [
       [c, 0, false],
@@ -108,7 +153,7 @@ test("programs persist dense ranks, choices and dismissed owners by user", async
     db = open();
     const reopened = new ProgramStore(db);
     assertEquals(reopened.list("u"), saved);
-    assertEquals(reopened.members("u"), new Map([["q", null]]));
+    assertEquals(reopened.members("u"), new Map());
     assertEquals(reopened.auto("u"), true);
     assertEquals(reopened.auto("other"), false);
     assertEquals(reopened.list("other"), []);
