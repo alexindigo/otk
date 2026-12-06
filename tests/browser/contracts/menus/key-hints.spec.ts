@@ -161,7 +161,8 @@ test.describe("live hints", () => {
     await page.locator(".otk-editor footer button").last().click();
     await expect(page.locator("dialog[open]")).toHaveCount(0);
     await expectPrompt(prompt(page), "Saved prompt");
-    await expect(edit).toBeFocused();
+    // D127: the revealed composer takes focus when the modal releases it.
+    await expect(prompt(page)).toBeFocused();
     await page.locator(".otk-keys-entry").click();
     await expect(page.locator('[data-binding="session.interrupt"]'))
       .toBeVisible();
@@ -176,7 +177,7 @@ test.describe("live hints", () => {
     await review.getByRole("button", { name: "Discard", exact: true }).click();
     await expect(page.locator("dialog[open]")).toHaveCount(0);
     await expectPrompt(prompt(page), "Saved prompt");
-    await expect(edit).toBeFocused();
+    await expect(prompt(page)).toBeFocused();
   });
 });
 test.describe("permission widget keys", () => {
