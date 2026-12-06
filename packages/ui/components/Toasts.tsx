@@ -276,6 +276,7 @@ export default function Toasts(
                     <MetaRow
                       whole={!meta().href}
                       intrinsic={!meta().href}
+                      reflowLead={!meta().href && !note().operation?.pendingID}
                       class={meta().href
                         ? "otk-toast-location has-session-link"
                         : "otk-toast-location"}
@@ -310,8 +311,15 @@ export default function Toasts(
                             required={!sessionLabel() && !!meta().href}
                             class="otk-toast-task"
                             title={task()}
+                            compactInPlace={!!sessionLabel()}
                           >
-                            {sessionLabel() ? task() : targetLabel(task)}
+                            {sessionLabel()
+                              ? (
+                                <span class="otk-toast-task-name otk-control-label">
+                                  {task()}
+                                </span>
+                              )
+                              : targetLabel(task)}
                           </MetaItem>
                         )}
                       </Show>
@@ -416,81 +424,87 @@ export default function Toasts(
                             )}
                           </Show>
                         </span>
-                        <NoticeRow
-                          inlineContent
-                          class="otk-toast-line"
-                          role={urgent() ? "alert" : "status"}
-                          aria-atomic="true"
-                          aria-label={[
-                            heading(),
-                            notificationBody(note()),
-                            body(),
-                          ]
-                            .filter(Boolean).join(": ")}
-                        >
-                          <Show
-                            when={location()}
-                            fallback={
-                              <>
-                                {strong()}
-                                <Show
-                                  when={name() && name() !== body()
-                                    ? name()
-                                    : undefined}
-                                >
-                                  {(label) => targetLabel(label)}
-                                </Show>
-                              </>
-                            }
+                        <div class="otk-toast-main">
+                          <NoticeRow
+                            inlineContent
+                            class="otk-toast-line"
+                            role={urgent() ? "alert" : "status"}
+                            aria-atomic="true"
+                            aria-label={[
+                              heading(),
+                              notificationBody(note()),
+                              body(),
+                            ]
+                              .filter(Boolean).join(": ")}
                           >
-                            <Show when={note().operation?.pendingID}>
-                              {strong()}
-                            </Show>
-                            {locationLine()}
-                          </Show>
-                        </NoticeRow>
-                        <Show when={!note().referenceOnly}>
-                          <div class="otk-toast-disclosure">
-                            <Popover
-                              label="Details"
-                              trigger={
-                                <span class="otk-control-label">Details</span>
+                            <Show
+                              when={location()}
+                              fallback={
+                                <>
+                                  {strong()}
+                                  <Show
+                                    when={name() && name() !== body()
+                                      ? name()
+                                      : undefined}
+                                  >
+                                    {(label) => targetLabel(label)}
+                                  </Show>
+                                </>
                               }
-                              triggerClass="otk-toast-details-button"
-                              anchorName={anchor}
-                              place="beside"
-                              restoreOnLightDismiss
-                              control={bindDetails}
-                              onOpen={hold}
-                              onClose={hold}
                             >
-                              <Show when={detailsOpen()}>
-                                <div class="otk-toast-details">
-                                  <p>{detailsLocation()}</p>
-                                  <p>{body() ?? heading()}</p>
-                                  <Show when={failure()}>
-                                    {(value) => (
-                                      <>
-                                        <Show when={value().recovery}>
-                                          {(text) => <p>{text()}</p>}
-                                        </Show>
-                                        <FailureDetailsFacts
-                                          failure={value()}
-                                          shownReason={body() ?? heading()}
-                                        />
-                                      </>
-                                    )}
-                                  </Show>
-                                  {detail()}
-                                  <Show when={note().createdAt}>
-                                    {(time) => <Clock at={time()} />}
-                                  </Show>
-                                </div>
+                              <Show when={note().operation?.pendingID}>
+                                {strong()}
                               </Show>
-                            </Popover>
+                              {locationLine()}
+                            </Show>
+                          </NoticeRow>
+                          <div class="otk-toast-controls">
+                            <Show when={!note().referenceOnly}>
+                              <div class="otk-toast-disclosure">
+                                <Popover
+                                  label="Details"
+                                  trigger={
+                                    <span class="otk-control-label">
+                                      Details
+                                    </span>
+                                  }
+                                  triggerClass="otk-toast-details-button"
+                                  anchorName={anchor}
+                                  place="beside"
+                                  restoreOnLightDismiss
+                                  control={bindDetails}
+                                  onOpen={hold}
+                                  onClose={hold}
+                                >
+                                  <Show when={detailsOpen()}>
+                                    <div class="otk-toast-details">
+                                      <p>{detailsLocation()}</p>
+                                      <p>{body() ?? heading()}</p>
+                                      <Show when={failure()}>
+                                        {(value) => (
+                                          <>
+                                            <Show when={value().recovery}>
+                                              {(text) => <p>{text()}</p>}
+                                            </Show>
+                                            <FailureDetailsFacts
+                                              failure={value()}
+                                              shownReason={body() ?? heading()}
+                                            />
+                                          </>
+                                        )}
+                                      </Show>
+                                      {detail()}
+                                      <Show when={note().createdAt}>
+                                        {(time) => <Clock at={time()} />}
+                                      </Show>
+                                    </div>
+                                  </Show>
+                                </Popover>
+                              </div>
+                            </Show>
+                            {close()}
                           </div>
-                        </Show>
-                        {close()}
+                        </div>
                         <Show
                           when={note().operation || subject() || preview() ||
                             (failure()?.count ?? 0) > 1}
