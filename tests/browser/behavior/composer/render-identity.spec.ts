@@ -550,9 +550,11 @@ async function eventMatrix(
   // A receipt for a still-live RPC may legitimately change the UI. Use a
   // captured terminal result to prove that this request was already retired.
   const { ref } = latest("request.result");
-  expect(captured("request.accepted").some((event) =>
-    event.ref.id === ref.id && event.ref.key === ref.key
-  )).toBe(true);
+  expect(
+    captured("request.accepted").some((event) =>
+      event.ref.id === ref.id && event.ref.key === ref.key
+    ),
+  ).toBe(true);
   const problem = {
     code: "busy-witness",
     retry: "none",
@@ -581,7 +583,32 @@ async function eventMatrix(
       version: { generation: 1, revision: i + 1 },
     }),
   );
-  add("bootstrap.complete", () => ({ t: "bootstrap.complete" }));
+  const listing = page.getByRole("navigation", { name: "Project sessions" });
+  const loadingSlot = ".otk-project-sessions > .otk-session-loading-slot";
+  const listStatus = page.locator(`${loadingSlot} [role="status"]`);
+  // Replies to this read are fenced during replay. The request owns just the
+  // progress affordances that switch when the list enters its loading state.
+  let sendsBeforeBootstrap = wire.sent.length;
+  add(
+    "bootstrap.complete",
+    () => {
+      sendsBeforeBootstrap = wire.sent.length;
+      return { t: "bootstrap.complete" };
+    },
+    [
+      `${loadingSlot} > .otk-pane-state`,
+      ".otk-project-sessions > .otk-session-summary-status",
+    ],
+    async () => {
+      await expect.poll(() =>
+        wire.sent.slice(sendsBeforeBootstrap).filter(({ frame }) =>
+          frame.method === "sessions.list"
+        ).map(({ frame }) => frame.params?.directory)
+      ).toContain(await listing.getAttribute("data-session-project"));
+      await expect(listStatus).toHaveCount(1);
+      await expect(listing).toHaveAttribute("aria-busy", "true");
+    },
+  );
   add(
     "approval.activity",
     () => ({ t: "approval.activity", sessions: [helper] }),
@@ -959,6 +986,9 @@ async function eventMatrix(
     results.push({
       kind: suite.kind,
       identity: result.identity,
+      owned: result.frames.flatMap(({ changes }) =>
+        changes.filter(({ outside }) => !outside)
+      ),
       outside: result.frames.flatMap(({ changes }) =>
         changes.filter(({ outside }) => outside)
       ),
