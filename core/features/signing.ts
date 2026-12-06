@@ -3,6 +3,7 @@ import { HarnessError } from "@otk/harness";
 import type {
   ServerFrame,
   SigningFrame,
+  SigningKeyRef,
   SigningScope,
   SigningSet,
   SigningVolunteer,
@@ -19,6 +20,9 @@ import { object, text } from "../ws/params.ts";
 import type { RpcContext, RpcRegistry } from "../ws/registry.ts";
 import type { SigningHolder } from "./signing-holder.ts";
 import { defaultSigningScope, type SigningPolicy } from "./signing-policy.ts";
+import { offlineHolder } from "../peers/link.ts";
+import type { SigningPeers } from "../peers/pool.ts";
+import { peerAddress } from "../peers/transport.ts";
 
 function signingScope(value: unknown): SigningScope {
   const p = object(value);
@@ -65,6 +69,21 @@ function signingResource() {
   return { resource: "signing" };
 }
 
+function acceptParams(p: Record<string, unknown>): boolean {
+  if (typeof p.accept !== "boolean") {
+    throw new HarnessError("params", "Expected accept boolean");
+  }
+  return p.accept;
+}
+
+function peerAddressParams(p: Record<string, unknown>): string {
+  try {
+    return peerAddress(text(p, "address")!);
+  } catch {
+    throw new HarnessError("params", "Expected a peer host:port");
+  }
+}
+
 /** Server-owned signing publication. No browser request can ask for a signature. */
 export class SigningFeature implements FrameSource {
   #frame?: SigningFrame;
@@ -78,6 +97,7 @@ export class SigningFeature implements FrameSource {
     readonly holder: SigningHolder,
     readonly policy: SigningPolicy,
     readonly user: () => string,
+    readonly peers?: SigningPeers,
   ) {
     this.#stops = [
       holder.store.listen(() => this.#queue()),
@@ -85,6 +105,7 @@ export class SigningFeature implements FrameSource {
         if (principal === this.user()) this.#queue();
       }),
     ];
+    if (peers) this.#stops.push(peers.listen(() => this.#queue()));
   }
 
   #queue(): void {
@@ -101,9 +122,18 @@ export class SigningFeature implements FrameSource {
   }
 
   #publish(notify = true): SigningFrame {
+    const { keys, sources, pool } = this.holder.view();
+    const label = this.peers?.local.label;
     const body = {
-      installation: { id: this.holder.id },
-      ...this.holder.view(),
+      installation: { id: this.holder.id, label },
+      acceptPeers: this.policy.store.acceptsPeers(),
+      peers: this.peers?.peers() ?? [],
+      keys,
+      sources,
+      pool: [
+        ...pool.map((key) => ({ ...key, holderLabel: label })),
+        ...this.peers?.pool() ?? [],
+      ],
       policy: this.policy.entries(this.user()),
     };
     const serialized = JSON.stringify(body);
@@ -153,20 +183,70 @@ export class SigningFeature implements FrameSource {
   #set(input: SigningSet, tx: StoreWrite): void {
     this.policy.requireScope(this.user(), input.scope);
     const key = input.key === "inherit" ? undefined : input.key;
-    if (key && !this.holder.volunteered(key)) {
+    if (key && !this.#hasKey(key)) {
       throw new HarnessError("params", "Signing key is not in the pool");
     }
     this.policy.store.setPolicy(input.scope, key, tx);
   }
 
+  #hasKey(ref: SigningKeyRef): boolean {
+    if (ref.holderID === this.holder.id) return !!this.holder.volunteered(ref);
+    return !!this.peers?.pool().some(({ holderID, fingerprint }) =>
+      holderID === ref.holderID && fingerprint === ref.fingerprint
+    );
+  }
+
+  pin(ref: SigningKeyRef): Uint8Array | undefined {
+    if (ref.holderID === this.holder.id) {
+      return this.holder.volunteered(ref)?.publicKey;
+    }
+    if (!this.peers) throw new Error(offlineHolder);
+    return this.peers.pin(ref);
+  }
+
+  async sign(
+    ref: SigningKeyRef,
+    data: Uint8Array,
+    flags: number,
+  ): Promise<Uint8Array> {
+    if (ref.holderID === this.holder.id) {
+      return await this.holder.sign(ref, data, flags);
+    }
+    if (!this.peers) throw new Error(offlineHolder);
+    return await this.peers.sign(ref, data, flags);
+  }
+
+  #registerPeers(rpc: RpcRegistry, saved: () => { revision: number }): void {
+    const store = this.policy.store;
+    rpc.register("signing.peers.add", {
+      execution: localResultExecution(signingResource, changed, saved),
+      params: peerAddressParams,
+      handler: (ctx, address) =>
+        this.#save(ctx, (tx) => store.addPeer(address, tx)),
+    });
+    rpc.register("signing.peers.remove", {
+      execution: localResultExecution(signingResource, changed, saved),
+      params: (p) => text(p, "id")!,
+      handler: (ctx, id) => this.#save(ctx, (tx) => store.removePeer(id, tx)),
+    });
+    rpc.register("signing.peers.accept", {
+      execution: localResultExecution(signingResource, changed, saved),
+      params: acceptParams,
+      handler: (ctx, accept) =>
+        this.#save(ctx, (tx) => store.setAcceptsPeers(accept, tx)),
+    });
+  }
+
   register(rpc: RpcRegistry): void {
     const saved = () => ({ revision: this.#publish().revision });
+    if (this.peers) this.#registerPeers(rpc, saved);
     rpc.register("signing.state", {
       execution: readExecution(signingResource),
       params: () => null,
       handler: async (ctx) => {
         const ready = this.holder.refresh();
         await (ctx.execution?.wait?.(ready) ?? ready);
+        this.peers?.publish();
         return this.#publish();
       },
     });

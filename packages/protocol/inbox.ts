@@ -56,6 +56,12 @@ export const inboxRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
   "signing.state": { kind: "read", pending: "Loading signing settings" },
   "signing.set": { kind: "mutation", pending: "Saving signing setting" },
   "signing.volunteer": { kind: "mutation", pending: "Saving signing key" },
+  "signing.peers.add": { kind: "mutation", pending: "Adding signing peer" },
+  "signing.peers.remove": {
+    kind: "mutation",
+    pending: "Removing signing peer",
+  },
+  "signing.peers.accept": { kind: "mutation", pending: "Saving peer access" },
   "execution.set": { kind: "mutation", pending: "Saving execution setting" },
   "programs.container": {
     kind: "mutation",
@@ -424,6 +430,18 @@ export interface InboxRpcMethods {
   };
   "signing.volunteer": {
     params: import("./signing.ts").SigningVolunteer;
+    result: { revision: number };
+  };
+  "signing.peers.add": {
+    params: { address: string };
+    result: { revision: number };
+  };
+  "signing.peers.remove": {
+    params: { id: string };
+    result: { revision: number };
+  };
+  "signing.peers.accept": {
+    params: { accept: boolean };
     result: { revision: number };
   };
   "programs.container": {

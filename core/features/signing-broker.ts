@@ -279,7 +279,8 @@ export class SigningBroker {
 
   async open(profile: SigningProfile): Promise<SigningBrokerLease> {
     if (this.#closed) throw new Error("Signing broker is stopping");
-    const { user, policy, holder } = this.feature;
+    const { user, policy } = this.feature;
+    const feature = this.feature;
     const lease = await openBroker(profile, {
       project(checkout) {
         return signingProject(
@@ -291,10 +292,10 @@ export class SigningBroker {
         return policy.forScope(user(), { kind: "project", id: project })?.key;
       },
       pin(ref) {
-        return holder.volunteered(ref)?.publicKey;
+        return feature.pin(ref);
       },
       sign(ref, data, flags) {
-        return holder.sign(ref, data, flags);
+        return feature.sign(ref, data, flags);
       },
     });
     if (this.#closed) {

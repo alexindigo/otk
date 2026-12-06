@@ -63,6 +63,8 @@ import { cfg, fixture } from "./support.ts";
 import { registerTerminals } from "../../../core/features/terminals.ts";
 import { TerminalHost } from "../../../core/terminals/host.ts";
 import { registerTaskImages } from "../../../core/features/task-images.ts";
+import { SigningPeers } from "../../../core/peers/pool.ts";
+import { WebSocketPeerTransport } from "../../../core/peers/websocket.ts";
 
 const programMethods = [
   "programs.create",
@@ -73,6 +75,9 @@ const programMethods = [
   "programs.auto",
   "programs.container",
   "execution.set",
+  "signing.peers.accept",
+  "signing.peers.add",
+  "signing.peers.remove",
   "signing.set",
   "signing.volunteer",
 ] as const;
@@ -105,10 +110,18 @@ async function composition(withContainerLifecycle = false) {
   ], { busyms: 5000 });
   let now = 100;
   const signing = new SigningStore(db);
+  const holder = new SigningHolder(signing, () => Promise.resolve([]));
   const stores = {
     projects: new Projects(db, () => ++now),
     programs: new ProgramStore(db, signing),
-    signing: new SigningHolder(signing, () => Promise.resolve([])),
+    signing: holder,
+    signingPeers: new SigningPeers(signing, new WebSocketPeerTransport(), {
+      id: holder.id,
+      label: "Inventory fixture",
+      offers: () => [],
+      refresh: () => holder.refresh(),
+      sign: (key, data, flags) => holder.sign(key, data, flags),
+    }),
     tasks: new Tasks(db),
     seen: new Seen(db, () => ++now),
     finishes: new Finishes(db),
@@ -583,7 +596,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     assertEquals(counts, {
       read: 52,
       native: 31,
-      local: 35,
+      local: 38,
       "prepared-local": 13,
       lease: 3,
     });

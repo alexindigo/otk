@@ -98,6 +98,7 @@ export type {
   SigningFrame,
   SigningKey,
   SigningKeyRef,
+  SigningPeer,
   SigningPolicyEntry,
   SigningPoolEntry,
   SigningScope,
