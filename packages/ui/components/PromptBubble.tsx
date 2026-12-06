@@ -9,6 +9,7 @@ import { ActivityIcon } from "./ChromeIcons.tsx";
 import MessageFooter from "./MessageFooter.tsx";
 import NoticeFrame, { NoticeRow } from "./NoticeFrame.tsx";
 import { renderNoticeRecord } from "./notice-record-layout.tsx";
+import "./PromptBubble.css" with { type: "text" };
 
 const actionKey: Record<PromptActionKey, string> = {
   copy: "copy",
@@ -54,7 +55,7 @@ export default function PromptBubble(props: {
       </MessageFooter>
       <Show when={!props.readOnly && props.view.notice}>
         {(notice) => (
-          <NoticeFrame>
+          <NoticeFrame class="otk-prompt-notice">
             <NoticeRow
               icon={ActivityIcon}
               recordLayout={renderNoticeRecord}
