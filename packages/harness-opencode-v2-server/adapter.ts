@@ -34,6 +34,7 @@ import { type V2Event, V2Stream } from "./stream.ts";
 import { type V2Client, V2HttpFailure, V2MissingSession } from "./client.ts";
 import { metadata, millis, session, type SessionFacts } from "./metadata.ts";
 import { V2SessionLists } from "./session-lists.ts";
+import { applyStartupChunks } from "./startup-chunks.ts";
 import { V2Catalogs } from "./catalogs.ts";
 import { mapAgents } from "./catalog-readers.ts";
 import { Transcript } from "./transcript.ts";
@@ -1553,33 +1554,41 @@ export class OpencodeV2ServerAdapter implements Harness {
       }
       this.#sink?.projectSeeds?.(projects?.projects ?? []);
       this.#sink?.projectAuthority?.("current");
-      for (const raw of sessions) {
-        if (!this.#errors.accepts(ids.encode(raw.id))) continue;
-        const previous = this.#running.get(raw.id);
-        if (active[raw.id]) {
-          this.#running.set(
-            raw.id,
-            millis(raw.time.busy) || previous || Date.now(),
-          );
-        } else this.#running.delete(raw.id);
-        const entry = this.#metadata(raw, !!active[raw.id]);
-        // Reconcile the two reads before publishing. Publishing either one
-        // separately could grant legacy acknowledgement irreversibly.
-        const earlier = historicalTerminals.get(entry.id);
-        if (earlier) {
-          entry.activity = {
-            ...entry.activity,
-            ...latestTerminal(earlier, entry.activity),
-          };
-          historicalTerminals.delete(entry.id);
-        }
-        const ended = previous !== undefined && !active[raw.id] &&
-            millis(raw.time.idle) > previous
-          ? millis(raw.time.idle)
-          : undefined;
-        // Lost ownership with no newer terminal is just absence of evidence.
-        this.#execution(entry, ended);
-      }
+      await applyStartupChunks(
+        sessions,
+        this.config.digest?.publishrows ?? 64,
+        signal,
+        (rows) =>
+          this.#index.publicationPacket(() => {
+            for (const raw of rows) {
+              if (!this.#errors.accepts(ids.encode(raw.id))) continue;
+              const previous = this.#running.get(raw.id);
+              if (active[raw.id]) {
+                this.#running.set(
+                  raw.id,
+                  millis(raw.time.busy) || previous || Date.now(),
+                );
+              } else this.#running.delete(raw.id);
+              const entry = this.#metadata(raw, !!active[raw.id]);
+              // Reconcile the two reads before publishing. Publishing either one
+              // separately could grant legacy acknowledgement irreversibly.
+              const earlier = historicalTerminals.get(entry.id);
+              if (earlier) {
+                entry.activity = {
+                  ...entry.activity,
+                  ...latestTerminal(earlier, entry.activity),
+                };
+                historicalTerminals.delete(entry.id);
+              }
+              const ended = previous !== undefined && !active[raw.id] &&
+                  millis(raw.time.idle) > previous
+                ? millis(raw.time.idle)
+                : undefined;
+              // Lost ownership with no newer terminal is just absence of evidence.
+              this.#execution(entry, ended);
+            }
+          }),
+      );
       for (const sid of new Set([...this.#running.keys(), ...previousShells])) {
         if (!active[sid]) this.#running.delete(sid);
         if (sessions.some((raw) => raw.id === sid)) continue;
@@ -1596,12 +1605,14 @@ export class OpencodeV2ServerAdapter implements Harness {
       }
       for (const rows of historical) {
         signal.throwIfAborted();
-        for (const row of rows) {
-          if (
-            this.#errors.accepts(row.id) &&
-            (!row.activity || historicalTerminals.has(row.id))
-          ) this.#merge(row);
-        }
+        this.#index.publicationPacket(() => {
+          for (const row of rows) {
+            if (
+              this.#errors.accepts(row.id) &&
+              (!row.activity || historicalTerminals.has(row.id))
+            ) this.#merge(row);
+          }
+        });
         await new Promise<void>((resolve) => setTimeout(resolve, 0));
       }
       // Request ownership still changes when its session metadata read is

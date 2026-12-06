@@ -644,6 +644,7 @@ export class InboxFeature implements FrameSource {
       [...index.snapshotEntries()].map((entry) => entry.directory),
     );
     this.#stops.push(
+      index.batchPublications((apply) => this.states.publicationPacket(apply)),
       index.observeCatalogAdmission((entries) =>
         this.#admitCatalogFinishes(entries)
       ),
