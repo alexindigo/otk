@@ -75,7 +75,15 @@ opens their project disclosure in the wide and narrow sidebar.
 
 `settings-program-execution-held` chooses Host for Release engineering and
 `settings-project-execution-held` changes the project to Same as program. Both
-hold the exact execution write before it reaches the server.
+hold the exact execution write before it reaches the server. The wide program
+capture also covers the signing controls on the visible Design tools row; the
+narrow capture shows only the Release engineering signing controls.
+`cta-save-execution` separately checks the enabled Save execution button and the
+Signing section below it.
+
+The provider and project Settings CTA scenes bound the vertical scrollbar thumb
+separately from their controls. The Add server scene also bounds the scrolled
+content separately from the thumb and the original button position.
 
 The desktop profile starts with a tracked review project and fixed visit clock,
 a prior approved permission, the `Release review` task, a discovered nightly

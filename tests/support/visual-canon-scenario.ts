@@ -118,7 +118,14 @@ export async function visualCanonScenario(
       "#!/bin/sh\nexec /bin/bash --noprofile --norc -i\n",
       { createNew: true, mode: 0o700 },
     );
-    environment = { ...Deno.env.toObject(), SHELL: shell };
+    const env: Record<string, string> = {
+      ...Deno.env.toObject(),
+      SHELL: shell,
+    };
+    // The CTA Settings fixtures have no local signing agent. An inherited
+    // socket, even an offline one, changes the section and scroll extent.
+    if (cta) delete env.SSH_AUTH_SOCK;
+    environment = env;
   }
   let asking = false;
   let nativeQuestion = false;

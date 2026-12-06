@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { For, Show } from "solid-js";
+import { type Element, For, Show } from "solid-js";
 import { instanceLabel, type ProgramTemplate } from "@otk/protocol";
 import { otherExecutionScope, type ProgramsReplica } from "@otk/client";
 import type { ExecutionSetting } from "@otk/protocol";
@@ -76,6 +76,7 @@ export function ProgramExecutionSettings(props: {
   connected: boolean;
   showStatus: boolean;
   requested?(scope: ExecutionScope): ExecutionSetting | undefined;
+  signing?(programID: string): Element;
   onChange(setting: ExecutionSet): void;
   onAction(
     action: "start" | "stop",
@@ -156,15 +157,20 @@ export function ProgramExecutionSettings(props: {
                 <ExecutionRow
                   name={item().name}
                   target={
-                    <ExecutionPicker
-                      setting={requested() ?? entry()?.desired ??
-                        { mode: "host" }}
-                      unsettled={requested() !== undefined}
-                      templates={props.templates}
-                      readonly={!props.connected || !entry()}
-                      onChange={(setting) =>
-                        props.onChange({ ...setting, scope: scope() })}
-                    />
+                    <div class="otk-control-row">
+                      <div class="otk-control-grow">
+                        <ExecutionPicker
+                          setting={requested() ?? entry()?.desired ??
+                            { mode: "host" }}
+                          unsettled={requested() !== undefined}
+                          templates={props.templates}
+                          readonly={!props.connected || !entry()}
+                          onChange={(setting) =>
+                            props.onChange({ ...setting, scope: scope() })}
+                        />
+                      </div>
+                      {props.signing?.(scope().id)}
+                    </div>
                   }
                   status={status(profile())}
                   actions={actions(profile())}

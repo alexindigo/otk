@@ -84,6 +84,7 @@ export interface ShellPorts {
   projectMetadata: import("@otk/client").ServerResources["projectMetadata"];
   openProjectEditor: import("@otk/client").ServerResources["openProjectEditor"];
   projectExecution?: import("@otk/client").ServerResources["projectExecution"];
+  projectSigning?: import("@otk/client").ServerResources["projectSigning"];
   executionOwner?: import("@otk/client").ServerResources["executionOwner"];
   metadataEntry: import("@otk/client").ServerResources["metadataEntry"];
   sessionCollection: import("@otk/client").ServerResources["sessionCollection"];

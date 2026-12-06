@@ -3936,6 +3936,12 @@
           636,
           934,
           52
+        ],
+        [
+          703,
+          748,
+          330,
+          32
         ]
       ],
       "save-templates": [
@@ -4356,6 +4362,7 @@
       ]
     },
     "cta-connect-provider@1280": {
+      "scrollbar-thumb": [[1224, 197, 4, 254]],
       "primary-cta": [
         [
           765,
@@ -4366,6 +4373,7 @@
       ]
     },
     "cta-start-sign-in@1280": {
+      "scrollbar-thumb": [[1224, 197, 4, 254]],
       "primary-cta": [
         [
           740,
@@ -4376,6 +4384,7 @@
       ]
     },
     "cta-complete-sign-in@1280": {
+      "scrollbar-thumb": [[1224, 197, 4, 254]],
       "primary-cta": [
         [
           712,
@@ -4386,6 +4395,7 @@
       ]
     },
     "cta-rename-account@1280": {
+      "scrollbar-thumb": [[1224, 197, 4, 254]],
       "primary-cta": [
         [
           749,
@@ -4396,6 +4406,7 @@
       ]
     },
     "cta-activate-account@1280": {
+      "scrollbar-thumb": [[1224, 204, 4, 257]],
       "primary-cta": [
         [
           743,
@@ -4406,6 +4417,7 @@
       ]
     },
     "cta-remove-account@1280": {
+      "scrollbar-thumb": [[1224, 197, 4, 254]],
       "primary-cta": [
         [
           714,
@@ -4452,6 +4464,12 @@
       ]
     },
     "cta-add-server@1280": {
+      "scrollbar-thumb": [[1224, 524, 4, 265]],
+      "settings-scroll-content": [
+        [272, 61, 936, 678],
+        [272, 739, 851, 41],
+        [272, 780, 936, 20]
+      ],
       "primary-cta": [
         [
           1123,
@@ -4462,6 +4480,7 @@
       ]
     },
     "cta-save-project@1280": {
+      "scrollbar-thumb": [[1247, 512, 4, 112]],
       "primary-cta": [
         [
           268,
@@ -4486,6 +4505,14 @@
           325,
           126,
           36
+        ]
+      ],
+      "settings-dialog": [
+        [
+          272,
+          377,
+          736,
+          161
         ]
       ],
       "composer-submit": [
