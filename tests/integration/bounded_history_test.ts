@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../support/transcript-publication.ts";
 import { cfg } from "../support/config.ts";
 import { fixtureMessagePolicy } from "../support/message-pages.ts";
 import { v1NativeTests } from "../support/native-contract.ts";
@@ -131,7 +132,7 @@ test("stock WAL metadata and bounded API fallback reach revert, task cards and a
           index: { days: 30 },
           messages: fixtureMessagePolicy,
         },
-        undefined,
+        testPublication(fixtureMessagePolicy),
         (input, options) => {
           const url = new URL(String(input));
           if (

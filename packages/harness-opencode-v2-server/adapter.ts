@@ -114,14 +114,13 @@ export class OpencodeV2ServerAdapter implements Harness {
   #errors = new SessionErrors(
     (id, state) => {
       const entry = this.#index.getMetadata(id);
+      this.transcript.error(id, state);
       if (entry) this.#upsert(entry, state);
-      if (this.transcript.buffers.subscribed(id)) {
-        this.transcript.error(id, state);
-      }
     },
     (id) =>
       !!this.#sink &&
-      (!!this.#index.getMetadata(id) || this.transcript.buffers.subscribed(id)),
+      (!!this.#index.getMetadata(id) ||
+        this.transcript.publication.subscribed(id)),
     (id) =>
       this.#sink
         ? this.#index.getMetadata(id)?.attention.errorState
@@ -129,6 +128,7 @@ export class OpencodeV2ServerAdapter implements Harness {
   );
   constructor(
     readonly config: OpencodeV2ServerConfig,
+    publication: import("@otk/harness").TranscriptIngress,
     initial?: DiscoveredService,
     readonly diagnostic: (error: unknown) => void = () => {},
     fetcher: typeof fetch = fetch,
@@ -212,6 +212,7 @@ export class OpencodeV2ServerAdapter implements Harness {
       digest?.admission?.bind(digest),
     );
     this.transcript = new Transcript({
+      publication,
       client: () => this.stream.readClient,
       policy: config.messages,
       digest,
@@ -540,6 +541,7 @@ export class OpencodeV2ServerAdapter implements Harness {
         }
       },
       stop: async () => {
+        publication.ownerLost();
         // Retire the publication port synchronously before joining any read.
         this.#sink = undefined;
         await this.#deliveries?.stop();
@@ -1192,13 +1194,13 @@ export class OpencodeV2ServerAdapter implements Harness {
     generation: number,
   ): Promise<void> {
     if (generation !== this.#generation) return;
+    const transcript = this.transcript.deleted(id);
     const history = this.#errors.remove(id);
     const native = ids.decode(id);
     this.#refresh?.forget(`session:${native}`);
     this.#metadataRefresh.delete(native);
     this.pending.retireSession(native);
-    await history;
-    await this.transcript.deleted(id);
+    await Promise.all([history, transcript]);
     this.#shells.retire(ids.decode(id));
     this.#running.delete(ids.decode(id));
     this.#finished.delete(id);

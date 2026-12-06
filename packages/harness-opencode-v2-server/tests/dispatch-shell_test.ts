@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assert, assertEquals } from "@std/assert";
 import type { ContentOp, Message } from "@otk/protocol";
 import { Transcript } from "../transcript.ts";
@@ -17,6 +18,7 @@ Deno.test("V2 missing shell identity is looked up once off dispatch without dela
   );
   const content: ContentOp[] = [];
   const transcript = new Transcript({
+    publication: testPublication(cfg().messages),
     client: () => client,
     policy: cfg().messages,
     content: (_id, op) => content.push(op),
@@ -120,6 +122,7 @@ Deno.test("V2 direct shell delivery supersedes a held lookup for the same shell"
   );
   const content: ContentOp[] = [];
   const transcript = new Transcript({
+    publication: testPublication(cfg().messages),
     client: () => client,
     policy: cfg().messages,
     content: (_id, op) => content.push(op),
@@ -220,6 +223,7 @@ Deno.test("V2 stale history and duplicate starts cannot reopen an exited shell",
   } as unknown as V2Client;
   const published: Message[] = [];
   const transcript = new Transcript({
+    publication: testPublication(cfg().messages),
     client: () => client,
     policy: cfg().messages,
     facts: () => Promise.resolve(factsFrom([scalarMessage(raw, 1)], [raw.id])),

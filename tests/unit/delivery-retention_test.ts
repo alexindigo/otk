@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../support/transcript-publication.ts";
 import { assertEquals } from "@std/assert";
 import { type DigestPort, SessionIndex } from "@otk/harness";
 import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
@@ -155,6 +156,7 @@ test("V2 inventory resyncs keep durable delivery; only the store can change it",
   );
   const adapter = new OpencodeV2ServerAdapter(
     { serviceFile, harness: settings.harness, messages: settings.messages },
+    testPublication(settings.messages),
     undefined,
     () => {},
     fetch,

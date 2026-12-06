@@ -8,15 +8,15 @@
   line-height: var(--line-heading);
   margin: var(--space-2) 0;
 }
-.otk-prose-paragraph {
+:is(.otk-prose-paragraph, .otk-prose-pending) {
   margin: 0 0 var(--space-3);
 }
-.otk-prose-compact .otk-prose-paragraph {
+.otk-prose-compact :is(.otk-prose-paragraph, .otk-prose-pending) {
   margin: 0;
   white-space: break-spaces;
   overflow-wrap: normal;
 }
-.otk-prose-compact .otk-prose-paragraph::after {
+.otk-prose-compact :is(.otk-prose-paragraph, .otk-prose-pending)::after {
   /* Give a final empty source line a line box, without adding copyable text. */
   content: "\200b";
 }

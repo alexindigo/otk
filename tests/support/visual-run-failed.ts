@@ -10,6 +10,7 @@ import {
 } from "@otk/harness-opencode-v2-server";
 import type { Message } from "@otk/protocol";
 import { cfg } from "./config.ts";
+import { testPublication } from "./transcript-publication.ts";
 import { VISUAL_TIME } from "./visual-canon-content.ts";
 
 /** Native terminal error, anchored to the same prompt as the partial reply. */
@@ -68,6 +69,7 @@ export async function failedRunMessages(presentationSessionID: string) {
     },
   );
   const transcript = new Transcript({
+    publication: testPublication(config.messages),
     client: () => client,
     policy: config.messages,
     facts: ({ messages }) => Promise.resolve(factsFrom(scalars, messages)),

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../support/transcript-publication.ts";
 import { assert, assertEquals } from "@std/assert";
 import type { ProviderReadPort } from "@otk/harness";
 import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
@@ -19,6 +20,7 @@ Deno.test("V2 catalogs accept a transient read port without assuming digest life
       digest: settings.digest,
       catalogs: settings.catalogs,
     },
+    testPublication(settings.messages),
     undefined,
     () => {},
     fetch,

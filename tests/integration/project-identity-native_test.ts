@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../support/transcript-publication.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { OperationFailure } from "@otk/protocol";
 import { DatabaseSync } from "node:sqlite";
@@ -131,6 +132,7 @@ test(`native ${nativeVersion}: project names reach summaries and survive restart
           harness: settings.harness,
           messages: settings.messages,
         },
+        testPublication(settings.messages),
         undefined,
         () => {},
         fetcher,
@@ -141,7 +143,7 @@ test(`native ${nativeVersion}: project names reach summaries and survive restart
           ...settings,
           harness: { ...settings.harness, db: oc.db, url: oc.url },
         },
-        undefined,
+        testPublication(),
         fetcher,
         bridge,
       );

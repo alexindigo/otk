@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../support/transcript-publication.ts";
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { selectHarness } from "../../harness-selection.ts";
 import {
@@ -91,7 +92,7 @@ Deno.test({
         serviceFile: native.serviceFile,
         harness: config.harness,
         messages: config.messages,
-      });
+      }, testPublication(config.messages));
       resources().defer("V2 adapter", () => adapter.core.stop());
       const entries = new Map<string, SessionMetadata>();
       let bootstraps = 0;

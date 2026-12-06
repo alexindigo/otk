@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assert, assertEquals } from "@std/assert";
 import { createTranscriptProjection } from "@otk/client";
 import { Transcript } from "../transcript.ts";
@@ -37,6 +38,7 @@ function fixture(status = "completed") {
     read: <T>(run: (value: typeof api) => Promise<T>) => run(api),
   } as unknown as V2Client;
   const transcript = new Transcript({
+    publication: testPublication(cfg().messages),
     client: () => client,
     policy: cfg().messages,
     facts: () => Promise.resolve(factsFrom([scalarMessage(old, 1)], [old.id])),

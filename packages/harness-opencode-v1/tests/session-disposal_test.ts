@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assert, assertEquals } from "@std/assert";
 import { resources, test } from "../../../tests/support/resources.ts";
 import { cfg } from "../../../tests/support/config.ts";
@@ -21,35 +22,43 @@ test("explicit session deletion releases pending input and its attention without
     title: id,
     time: { created: 1, updated: 2 },
   });
-  const adapter = new Opencode1Adapter(settings, undefined, (input, init) => {
-    const path = new URL(String(input)).pathname;
-    if (path === "/global/health") {
-      return Promise.resolve(Response.json({ version: "1" }));
-    }
-    if (path === "/experimental/session") {
+  const adapter = new Opencode1Adapter(
+    settings,
+    testPublication(settings.messages),
+    (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/global/health") {
+        return Promise.resolve(Response.json({ version: "1" }));
+      }
+      if (path === "/experimental/session") {
+        return Promise.resolve(
+          Response.json([session("root"), session("child", "root")]),
+        );
+      }
+      if (path === "/session/status") return Promise.resolve(Response.json({}));
+      if (path === "/permission" || path === "/question" || path === "/agent") {
+        return Promise.resolve(Response.json([]));
+      }
+      assertEquals(path, "/global/event");
       return Promise.resolve(
-        Response.json([session("root"), session("child", "root")]),
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              stream = controller;
+              init?.signal?.addEventListener(
+                "abort",
+                () => controller.close(),
+                {
+                  once: true,
+                },
+              );
+              send("server.connected", {});
+            },
+          }),
+        ),
       );
-    }
-    if (path === "/session/status") return Promise.resolve(Response.json({}));
-    if (path === "/permission" || path === "/question" || path === "/agent") {
-      return Promise.resolve(Response.json([]));
-    }
-    assertEquals(path, "/global/event");
-    return Promise.resolve(
-      new Response(
-        new ReadableStream<Uint8Array>({
-          start(controller) {
-            stream = controller;
-            init?.signal?.addEventListener("abort", () => controller.close(), {
-              once: true,
-            });
-            send("server.connected", {});
-          },
-        }),
-      ),
-    );
-  });
+    },
+  );
   function send(type: string, properties: object) {
     stream.enqueue(
       new TextEncoder().encode(

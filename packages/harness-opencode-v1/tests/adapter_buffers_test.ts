@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { opencodeV1SessionID } from "@otk/harness-opencode-v1";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 import { assert, assertEquals } from "@std/assert";
 import { fromFileUrl, join } from "@std/path";
 import type { ContentOp } from "@otk/protocol";
 import { loadServiceConfig } from "../../../core/config/loader.ts";
-import { StreamBuffers } from "@otk/content";
 import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
 import type { Envelope, Info, RawPart, Session } from "../types.ts";
 
@@ -89,7 +89,7 @@ for (
       });
       return Promise.resolve(new Response(body));
     };
-    const buffers = new StreamBuffers(),
+    const buffers = testPublication(cfg.messages),
       adapter = new Opencode1Adapter(cfg, buffers, fetcher);
     const ops: ContentOp[] = [];
     let ready = false,
@@ -220,11 +220,17 @@ for (
             });
             await waitFor(() => buffers.size === 0);
             await new Promise((resolve) => setTimeout(resolve, 75));
-            assertEquals(
-              ops.slice(before).some((op) => op.op === "part.blocks"),
-              false,
-              "Removed generation published a delayed tail",
+            const changes = ops.slice(before).filter((op) =>
+              op.op === "part.blocks"
             );
+            const terminal = outcome === "session deleted" ||
+              outcome === "generation reset";
+            assertEquals(changes.length, terminal ? 1 : 0);
+            if (terminal) {
+              assert(
+                JSON.stringify(changes[0].blocks).includes("pending tail"),
+              );
+            }
             break;
           }
         }

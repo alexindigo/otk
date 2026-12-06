@@ -31,6 +31,7 @@ import type { RpcContext } from "../ws/registry.ts";
 import type { SessionHierarchy } from "../index/session-hierarchy.ts";
 import { pinTarget, receiptTarget } from "./placed-target.ts";
 import type { HeldTranscriptWindow } from "./held-transcripts.ts";
+import { rawHeldPage } from "../held-transcript-input.ts";
 
 export function register(
   rpc: RpcRegistry,
@@ -344,8 +345,8 @@ export function register(
       if (settle) signal?.addEventListener("abort", settle, { once: true });
       try {
         signal?.throwIfAborted();
-        const instanceID = held &&
-          ctx.sessionTarget(p.sessionID).sessionAdmission?.instanceID;
+        const target = held && ctx.sessionTarget(p.sessionID);
+        const instanceID = target?.sessionAdmission?.instanceID;
         const key = instanceID
           ? { instanceID, sessionID: p.sessionID }
           : undefined;
@@ -365,6 +366,15 @@ export function register(
           }
         };
         requireCurrent();
+        const retainNewest = (page: import("@otk/protocol").MessagePage) => {
+          if (key && newest && generation !== undefined) {
+            held?.newest(
+              key,
+              target?.transcript?.rawPage(page) ?? rawHeldPage(page),
+              generation,
+            );
+          }
+        };
         const items = key && newest ? held?.messages(key) : undefined;
         const load = begin(
           ctx,
@@ -374,7 +384,14 @@ export function register(
             kind: "message-page",
             page: null,
             ...(items?.length && generation !== undefined
-              ? { held: { generation, items } }
+              ? {
+                held: {
+                  generation,
+                  items: target?.transcript
+                    ? items.map((row) => target.transcript!.heldPreview(row))
+                    : items,
+                },
+              }
               : {}),
           },
         );
@@ -384,9 +401,7 @@ export function register(
           retryRecovery: p.retryRecovery,
           publish(page) {
             requireCurrent();
-            if (key && newest && generation !== undefined) {
-              held?.newest(key, page, generation);
-            }
+            retainNewest(page);
             published = true;
             if (!ctx.execution?.key) return;
             ctx.request?.publish?.({
@@ -404,9 +419,7 @@ export function register(
           },
         }, signal);
         requireCurrent();
-        if (!published && key && newest && generation !== undefined) {
-          held?.newest(key, page, generation);
-        }
+        if (!published) retainNewest(page);
         return {
           ...page,
           load: {

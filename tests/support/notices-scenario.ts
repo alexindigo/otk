@@ -5,6 +5,7 @@ import {
   Transcript,
 } from "@otk/harness-opencode-v2-server";
 import { cfg, fixture } from "./config.ts";
+import { testPublication } from "./transcript-publication.ts";
 import { inboxBrowserFixture } from "./inbox-browser.ts";
 import { WsClient } from "./ws-client.ts";
 import { nativeBinary, nativeVersion } from "./native.ts";
@@ -169,6 +170,7 @@ export async function noticesScenario() {
   );
   // Exercise the real retention/classification seam, not hand-authored outcome UI.
   const transcript = new Transcript({
+    publication: testPublication(cfg().messages),
     policy: cfg().messages,
     client: () => {
       throw new Error("No native read expected");

@@ -42,6 +42,10 @@ interface PlacementActivation {
 
 export interface SessionTarget {
   readonly harness: Harness;
+  readonly transcript?: Pick<
+    import("../transcript-publication.ts").TranscriptPublication,
+    "rawPage" | "heldPreview"
+  >;
   readonly sessionAdmission?: SessionAdmission;
   readonly providerGeneration?: string;
   readonly available?: boolean;
@@ -281,6 +285,7 @@ export class RpcRegistry {
     const expandable = this.#sessions!.instances.expandable;
     return {
       harness: instance.harness,
+      transcript: instance.transcript,
       sessionAdmission: this.#sessions!.ownership.scope(instance.publication()),
       get available() {
         return instance.serving &&

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { fixtureMessagePolicy } from "../../../tests/support/message-pages.ts";
 import { assert, assertEquals } from "@std/assert";
@@ -100,7 +101,7 @@ for (const mode of ["SQL", "API", "incompatible SQL"]) {
         index: { days: 30 },
         messages: fixtureMessagePolicy,
       },
-      undefined,
+      testPublication(fixtureMessagePolicy),
       (input) => {
         const url = new URL(String(input));
         if (url.pathname === "/session/source") {

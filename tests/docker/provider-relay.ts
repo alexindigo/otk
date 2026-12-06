@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../support/transcript-publication.ts";
 import { assert, assertEquals } from "@std/assert";
 import { fromFileUrl, join } from "@std/path";
 import { stringify } from "@std/toml";
@@ -161,6 +162,7 @@ export async function verifyProviderRelay() {
       makeInner: ({ serviceFile }) =>
         new OpencodeV2ServerAdapter(
           { serviceFile, harness: cfg.harness, messages: cfg.messages },
+          testPublication(cfg.messages),
           undefined,
           () => {},
           fetcher,

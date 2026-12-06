@@ -257,7 +257,9 @@ test("sessions.compact-real-duration-queued-behind-current-work", {
     compaction.completed,
   );
   await expect(page.locator(".otk-session-error")).toHaveCount(0);
-  const first = await state.queue(["Busy reply finished."], "held"),
+  // D131 publishes complete lines during a busy turn. Keep the finish gate
+  // closed while the queued compaction is checked against real output.
+  const first = await state.queue(["Busy reply finished.\n"], "held"),
     summary = await state.queue(
       ["## Objective\n\nQueued compaction summary."],
       "held",
@@ -643,7 +645,8 @@ test(
     });
     await state.controller.call("queueScript", {
       lease: state.lease.lease,
-      chunks: Array(30).fill("Still working. "),
+      // D131 requires a complete line to prove live output before abort.
+      chunks: Array(30).fill("Still working.\n"),
       delay: 1000,
     });
     await state.product("session.prompt", {

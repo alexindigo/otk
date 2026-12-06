@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
@@ -186,7 +187,7 @@ async function recording(
   };
   const adapter = new Opencode1Adapter(
     settings,
-    undefined,
+    testPublication(settings.messages),
     fetcher,
     undefined,
     undefined,

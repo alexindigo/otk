@@ -315,18 +315,18 @@ test("composer.ledger-events-preserve-other-rendered-records", {
   await expect(page.locator(".otk-shell-progress")).toContainText(
     "Indexing sessions",
   );
-  // Keep lifecycle-owned notifications out of the scripted publication window.
-  // Otherwise an independently expiring helper completion can be counted against
-  // the next frame. Do not exempt notifications from the observer.
+  // Close the native publication window before draining its notifications.
+  // Native reply settlement does not imply that the browser has received the
+  // helper's completion note yet. Its independent expiry must not be attributed
+  // to a replayed frame; all notification DOM still belongs to the witness.
+  frames.hold(() => true);
+  const delivered = frames.received.slice();
+  await paint(page);
   await dismissNotifications(page);
   const items = readItems()!;
   const affected = items.find(({ messageID }) => messageID === ids[1])!;
   const before = await page.evaluate(() => globalThis.renderWitness.snapshot());
   await page.screenshot({ path: info.outputPath("busy-before.png") });
-  // All natural traffic is still captured above. Isolate the scripted burst
-  // from unrelated helper/session lifecycle changes, then replay held bytes.
-  frames.hold(() => true);
-  const delivered = frames.received.slice();
   await page.evaluate(
     (target) => globalThis.renderWitness.start(target!),
     ids[1],
@@ -547,7 +547,14 @@ async function eventMatrix(
     ] as const
   ) replay(kind);
 
-  const ref = latest("request.accepted").ref;
+  // A receipt for a still-live RPC may legitimately change the UI. Use a
+  // captured terminal result to prove that this request was already retired.
+  const { ref } = latest("request.result");
+  expect(
+    captured("request.accepted").some((event) =>
+      event.ref.id === ref.id && event.ref.key === ref.key
+    ),
+  ).toBe(true);
   const problem = {
     code: "busy-witness",
     retry: "none",
@@ -576,7 +583,32 @@ async function eventMatrix(
       version: { generation: 1, revision: i + 1 },
     }),
   );
-  add("bootstrap.complete", () => ({ t: "bootstrap.complete" }));
+  const listing = page.getByRole("navigation", { name: "Project sessions" });
+  const loadingSlot = ".otk-project-sessions > .otk-session-loading-slot";
+  const listStatus = page.locator(`${loadingSlot} [role="status"]`);
+  // Replies to this read are fenced during replay. The request owns just the
+  // progress affordances that switch when the list enters its loading state.
+  let sendsBeforeBootstrap = wire.sent.length;
+  add(
+    "bootstrap.complete",
+    () => {
+      sendsBeforeBootstrap = wire.sent.length;
+      return { t: "bootstrap.complete" };
+    },
+    [
+      `${loadingSlot} > .otk-pane-state`,
+      ".otk-project-sessions > .otk-session-summary-status",
+    ],
+    async () => {
+      await expect.poll(() =>
+        wire.sent.slice(sendsBeforeBootstrap).filter(({ frame }) =>
+          frame.method === "sessions.list"
+        ).map(({ frame }) => frame.params?.directory)
+      ).toContain(await listing.getAttribute("data-session-project"));
+      await expect(listStatus).toHaveCount(1);
+      await expect(listing).toHaveAttribute("aria-busy", "true");
+    },
+  );
   add(
     "approval.activity",
     () => ({ t: "approval.activity", sessions: [helper] }),
@@ -954,6 +986,9 @@ async function eventMatrix(
     results.push({
       kind: suite.kind,
       identity: result.identity,
+      owned: result.frames.flatMap(({ changes }) =>
+        changes.filter(({ outside }) => !outside)
+      ),
       outside: result.frames.flatMap(({ changes }) =>
         changes.filter(({ outside }) => outside)
       ),
