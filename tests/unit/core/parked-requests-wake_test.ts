@@ -10,10 +10,23 @@ import {
   OperationFailure,
   type RequestEvent,
 } from "@otk/protocol";
-import { OtkDb, Requests, requestsMigrations } from "@otk/store";
+import {
+  OtkDb,
+  Requests,
+  requestsMigrations,
+  SessionOwners,
+  sessionOwnersMigrations,
+} from "@otk/store";
+import { register as registerCommands } from "../../../core/features/commands.ts";
 import { register as registerPrompt } from "../../../core/features/prompt.ts";
+import { OwnershipMap } from "../../../core/index/ownership.ts";
+import { InstanceRegistry } from "../../../core/instances.ts";
 import { RequestCoordinator } from "../../../core/requests/coordinator.ts";
-import { withHarnessFailure } from "../../../core/requests/harness-failure.ts";
+import {
+  captureReadConnection,
+  readHarnessFailure,
+  withHarnessFailure,
+} from "../../../core/requests/harness-failure.ts";
 import { readExecution } from "../../../core/requests/policies.ts";
 import { RpcRegistry } from "../../../core/ws/registry.ts";
 import { test } from "../../support/resources.ts";
@@ -27,7 +40,10 @@ declare module "@otk/protocol" {
 }
 
 async function setup(harness: Harness = {} as Harness) {
-  const db = new OtkDb(await fixture(), [requestsMigrations], { busyms: 5000 });
+  const db = new OtkDb(await fixture(), [
+    requestsMigrations,
+    sessionOwnersMigrations,
+  ], { busyms: 5000 });
   const registry = new RpcRegistry(harness, db);
   const coordinator = new RequestCoordinator({
     registry,
@@ -54,6 +70,7 @@ async function setup(harness: Harness = {} as Harness) {
   await coordinator.start();
   const window = coordinator.window().id;
   return {
+    db,
     registry,
     coordinator,
     events,
@@ -195,6 +212,93 @@ test("wake remembers a reconnect edge before an unavailable attempt unwinds", as
     assertEquals(events.at(-1)?.t, "request.result");
   } finally {
     await close();
+  }
+});
+
+test("a live command catalog read survives the initial native connection reset", async () => {
+  const entered = Promise.withResolvers<void>();
+  const commands = [{ name: "probe", aliases: [], source: "server" as const }];
+  const catalogs = new DirectoryCatalogs({
+    read: (
+      _kind: string,
+      _input: unknown,
+      options: { signal: AbortSignal },
+    ) => {
+      return readingCatalog(options.signal);
+    },
+    release() {},
+  } as unknown as ProviderReadPort, { pending: 4 });
+  let attempts = 0;
+  function readingCatalog(signal: AbortSignal) {
+    if (++attempts !== 1) return Promise.resolve(commands);
+    return new Promise<never>((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), {
+        once: true,
+      });
+      entered.resolve();
+    });
+  }
+  const harness = stub({
+    commands: {
+      listCommands: (_, signal) => catalogs.get("/project", "commands", signal),
+      command: () => Promise.reject(new Error("Unexpected command effect")),
+    },
+  });
+  const { db, registry, coordinator, request, events, close } = await setup(
+    harness,
+  );
+  const instances = InstanceRegistry.standalone(harness);
+  const owner = instances.default;
+  registry.bindSessions(
+    instances,
+    new OwnershipMap(new SessionOwners(db), () => {}),
+  );
+  registerCommands(registry);
+  try {
+    const ref = await request("commands.list", { sessionID: "tstv1-session" });
+    await entered.promise;
+    catalogs.reset();
+    await coordinator.idle();
+    const waiting = events.at(-1);
+    assert(waiting?.t === "request.progress");
+    assertEquals(waiting.progress, {
+      phase: "waiting",
+      code: "backend-unavailable",
+    });
+    owner.connectionState = "connected";
+    coordinator.wake(owner.descriptor.id, owner.providerGeneration);
+    await coordinator.idle();
+    const result = events.at(-1);
+    assert(result?.t === "request.result");
+    assertEquals(result.ref, ref);
+    assertEquals(result.outcome, { ok: true, result: commands });
+    assertEquals(attempts, 2);
+  } finally {
+    await close();
+    await catalogs.stop();
+  }
+});
+
+test("D113: only a live read interrupted by its native connection handoff can park", () => {
+  const owner = InstanceRegistry.standalone(stub()).default;
+  const signal = new AbortController().signal;
+  const abort = new DOMException("Read attempt retired", "AbortError");
+  const failure = new Error("Read failed");
+  const starting = captureReadConnection(owner);
+  owner.connectionState = "connected";
+  const connected = captureReadConnection(owner);
+  assertEquals(readHarnessFailure(abort, signal, connected), abort);
+  assertEquals(readHarnessFailure(abort, signal, undefined), abort);
+  assertEquals(readHarnessFailure(failure, signal, starting), failure);
+  assertEquals(readHarnessFailure(abort, AbortSignal.abort(), starting), abort);
+
+  owner.connectionState = "reconnecting";
+  owner.connectionState = "connected";
+  for (const handoff of [starting, connected]) {
+    const interrupted = readHarnessFailure(abort, signal, handoff);
+    assert(interrupted instanceof OperationFailure);
+    assertEquals(interrupted.outcome, "unavailable");
+    assertEquals(interrupted.cause, abort);
   }
 });
 
