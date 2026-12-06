@@ -12,6 +12,7 @@ import {
   useContentIdentity,
 } from "../features/transcript-context.tsx";
 import type { FittedAction } from "./FittedActions.tsx";
+import { failureDiagnosticID } from "./notice-details.ts";
 import "./FailureContent.css" with { type: "text" };
 
 export interface FailureFeedbackRow {
@@ -27,20 +28,17 @@ export function FailureDetailsFacts(
   return (
     <>
       <Show
-        when={props.failure.value.diagnosticID !== "validation"}
+        when={failureDiagnosticID(props.failure.value.diagnosticID)}
         fallback={
           <p class="otk-failure-diagnostic">No diagnostic ID supplied</p>
         }
       >
-        <div class="otk-failure-diagnostic">
-          <span>Diagnostic ID</span>
-          <code
-            class="otk-control-label"
-            title={props.failure.value.diagnosticID}
-          >
-            {props.failure.value.diagnosticID}
-          </code>
-        </div>
+        {(id) => (
+          <div class="otk-failure-diagnostic">
+            <span>Diagnostic ID</span>
+            <code class="otk-control-label" title={id()}>{id()}</code>
+          </div>
+        )}
       </Show>
       <Show
         when={props.failure.details !== props.shownReason &&

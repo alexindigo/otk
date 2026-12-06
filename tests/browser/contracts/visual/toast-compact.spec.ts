@@ -155,6 +155,8 @@ test("visual.toast-compact-geometry-dismiss-and-lamp", {
     name: /Review the layout/,
   });
   const x = done.getByRole("button", { name: dismiss, exact: true });
+  await expect(done.getByRole("button", { name: "Details", exact: true }))
+    .toHaveCount(0);
   for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     await state.product("prefs.set", { key: "theme", value: theme });
     await expect(page.locator("html")).toHaveAttribute("data-otk-theme", theme);
@@ -234,12 +236,9 @@ test("visual.toast-compact-geometry-dismiss-and-lamp", {
         await checkInteractionPadding();
         // Tab onto the control to show its keyboard focus ring without hover.
         await page.mouse.move(1, 1);
+        await name.focus();
         if (label === "name") {
-          await name.focus();
           await page.keyboard.press("Shift+Tab");
-        } else {
-          await done.getByRole("button", { name: "Details", exact: true })
-            .focus();
         }
         await page.keyboard.press("Tab");
         await expect(control).toBeFocused();
@@ -361,9 +360,8 @@ test("attention.toast-hover-and-focus-hold-one-expiry", {
   await expect(note).toBeVisible();
   await name.focus();
   await page.mouse.move(1, 1);
-  await page.keyboard.press("Tab");
   await expect(note.getByRole("button", { name: "Details", exact: true }))
-    .toBeFocused();
+    .toHaveCount(0);
   await page.keyboard.press("Tab");
   await expect(close).toBeFocused();
   await page.clock.fastForward(7000);
