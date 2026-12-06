@@ -23,7 +23,12 @@ export function chooseHelpSide(
 const interactive =
   "button, a[href], input, textarea, select, summary, [role='button'], [role='menuitem'], [role='tab'], [role='checkbox'], [role='slider'], [role='switch'], [role='scrollbar'], [role='textbox']";
 
-export function placeHelp(panel: HTMLElement, anchor: HTMLElement): boolean {
+/** The anchor area can squeeze the wrapper below the painted card's size. */
+export function placeHelp(
+  panel: HTMLElement,
+  anchor: HTMLElement,
+  face: HTMLElement,
+): boolean {
   const { ownerDocument } = anchor;
   const viewport = ownerDocument.documentElement;
   const protectedControls = [anchor.getBoundingClientRect()];
@@ -49,7 +54,7 @@ export function placeHelp(panel: HTMLElement, anchor: HTMLElement): boolean {
     protectedControls,
     (side) => {
       panel.dataset.helpSide = side;
-      return panel.getBoundingClientRect();
+      return face.getBoundingClientRect();
     },
   ) !== undefined;
 }

@@ -37,6 +37,7 @@ export default function Surface(
       signal?: "error" | "warning" | "info";
       staticChildren?: boolean;
       scrollable?: boolean;
+      ref?(face: HTMLDivElement): void;
       title?: Element;
       titleAction?: Element;
       description?: Element;
@@ -49,6 +50,7 @@ export default function Surface(
 ): Element {
   return (
     <div
+      ref={props.ref}
       class={["otk-surface", {
         "otk-surface-menu": props.density === "menu",
         "otk-surface-composer": props.density === "composer",

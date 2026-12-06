@@ -100,6 +100,11 @@ test(
       "candidate-229.txt",
     );
     await expect.poll(() => released(selecting)).toBe(true);
+    // Prompt Ledger plan section 1: V2 promotes the native Plan reminder
+    // before the queued user prompt. Give each turn its own response.
+    if (state.controller.info!.version.startsWith("2.")) {
+      await state.queue(["Native Plan reminder acknowledged."]);
+    }
     await state.queue(["The complete catalog file reached the provider."]);
     await prompt(page).press("Enter");
     await reply(
@@ -199,9 +204,9 @@ test(
       aFrames.sent.filter(({ frame }) => frame.method === "catalogs.refresh")
         .length
     ).toBe(1);
-    await expect(page.locator(".otk-agent-picker [role=status]")).toHaveCount(
-      0,
-    );
+    // CodeRabbit #391: the polite live region stays mounted when settled.
+    await expect(page.locator(".otk-agent-picker [role=status]:visible"))
+      .toHaveCount(0);
     const baselines =
       (await state.observe<{ frames: { t: string; epoch?: number }[] }>())
         .frames.filter((frame) => frame.t === "inbox.snapshot");

@@ -111,6 +111,9 @@ test(
       await openSession(state, page, session.id);
       await pick("plan");
       await footer("plan", "low");
+      // Prompt Ledger plan section 1: the stock V2 selection hook can
+      // promote a synthetic Steer reminder ahead of the queued prompt.
+      await queue(["Native Plan reminder acknowledged."]);
       await approval();
       await queue(["Plan approved."]);
       await send("P5 finish planning");
@@ -123,6 +126,7 @@ test(
       await nativeUser("P5 finish planning", "plan", "low");
       await pick("build");
       await footer("build", "high");
+      await queue(["Native Build reminder acknowledged."]);
       await queue(["Implementation selected."]);
       await send("P5 implement the approved plan");
       await reply(state, page, session.id, "Implementation selected.");
@@ -141,6 +145,7 @@ test(
         await footer("build", "high");
       }
       await pick("plan");
+      await queue(["Native Plan reminder acknowledged again."]);
       await queue(["Explicit plan selected."]);
       await send("P5 continue in plan");
       await reply(state, page, session.id, "Explicit plan selected.");
