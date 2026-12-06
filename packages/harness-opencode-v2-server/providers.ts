@@ -106,8 +106,12 @@ export class V2Providers implements ProvidersCapability {
       const client = this.client();
       const location = directory ? { directory } : undefined;
       const [integrations, mcp] = await Promise.all([
-        client.read((api) => api.integration.list({ location }), signal),
-        client.read((api) => api.mcp.list({ location }), signal),
+        client.read(
+          (api) => api.integration.list({ location }),
+          signal,
+          "interactive",
+        ),
+        client.read((api) => api.mcp.list({ location }), signal, "interactive"),
       ]);
       const values = new Map(integrations.data.map((row) => [row.id, row]));
       const mcpIDs = new Set<string>();
@@ -122,6 +126,7 @@ export class V2Providers implements ProvidersCapability {
           const result = await client.read(
             (api) => api.integration.get({ integrationID: id, location }),
             signal,
+            "interactive",
           );
           values.set(id, result.data);
         }
@@ -173,6 +178,7 @@ export class V2Providers implements ProvidersCapability {
               (await client.read(
                 (api) => api.integration.command.status(attempt),
                 signal,
+                "interactive",
               )).data.status
             ),
           complete: () =>
@@ -232,6 +238,7 @@ export class V2Providers implements ProvidersCapability {
             (await client.read(
               (api) => api.integration.oauth.status(attempt),
               signal,
+              "interactive",
             )).data.status
           ),
         complete: (code, op) =>
@@ -254,6 +261,7 @@ export class V2Providers implements ProvidersCapability {
         (api) =>
           api.integration.get({ integrationID: input.integrationID, location }),
         operation?.signal,
+        "interactive",
       );
       if (
         !data.connections.some((row) =>

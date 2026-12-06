@@ -67,6 +67,7 @@ export function projectEditor(
         projectID: expected ? "" : (await c.read(
           (api) => api.location.get({ location: { directory } }, { signal }),
           signal,
+          "interactive",
         )).project.id,
         fields: [...fields],
       };

@@ -272,7 +272,7 @@ async function isolatedCatalog(
     native.harness,
     fetch,
     undefined,
-    (signal) => bridge.admission(signal),
+    (signal, lane) => bridge.admission(signal, lane),
   );
   return { lease, client, servingCalls, companionCalls };
 }
@@ -300,6 +300,7 @@ test("V1 held companion model read leaves serving messages and catalogs runnable
       "companion",
     );
     messageRead = client.json(messagesPath, {
+      lane: "interactive",
       query: { directory, limit: 10 },
       signal: controller.signal,
     });

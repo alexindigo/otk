@@ -43,6 +43,7 @@ export function agents(
         ? await catalogs.get(query.directory, "agents", signal)
         : mapAgents(
           await client.json<Agent[]>("/agent", {
+            lane: "interactive",
             query,
             signal,
           }),
@@ -71,7 +72,7 @@ export async function agentColors(
 ): Promise<Map<string, AgentColor>> {
   const agents = await client.json<{ name: string; color?: string | null }[]>(
     "/agent",
-    { query: { directory }, signal },
+    { lane: "interactive", query: { directory }, signal },
   );
   return new Map(agents.flatMap((agent) => {
     const color = agentColor(agent.color);

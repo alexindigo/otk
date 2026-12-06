@@ -50,7 +50,7 @@ export function projectEditor(
     if (schema?.generation === current) return schema.fields;
     const doc = await client.json<Parameters<typeof writableProjectFields>[0]>(
       "/doc",
-      { signal },
+      { lane: "interactive", signal },
     );
     const fields = writableProjectFields(doc);
     if (current === generation()) schema = { generation: current, fields };
@@ -103,6 +103,7 @@ export function projectEditor(
       const baseline = project ? snapshot(project, directory, writable) : {
         directory,
         projectID: (await client.json<{ id: string }>("/project/current", {
+          lane: "interactive",
           query: { directory },
           signal,
         })).id,
@@ -120,6 +121,7 @@ export function projectEditor(
         const project = await client.json<NativeProject>(
           `/project/${encodeURIComponent(target.projectID)}`,
           {
+            lane: "interactive",
             method: "PATCH",
             query: { directory: target.directory },
             operation,

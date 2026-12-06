@@ -133,7 +133,7 @@ export class V2Client {
     readonly fetcher: typeof fetch = fetch,
     readonly admission?: (
       signal: AbortSignal,
-      lane?: import("@otk/harness").NativeReadLane,
+      lane: import("@otk/harness").NativeReadLane,
     ) => Promise<() => void>,
     readonly wait: <T>(value: Promise<T>, join?: boolean) => Promise<T> = (
       value,
@@ -315,8 +315,8 @@ export class V2Client {
   /** All finite native reads share cancellation and certainty at this boundary. */
   async read<T>(
     run: (api: OpenCodeClient) => Promise<T>,
-    signal?: AbortSignal,
-    lane?: import("@otk/harness").NativeReadLane,
+    signal: AbortSignal | undefined,
+    lane: import("@otk/harness").NativeReadLane,
     bound?: (response: Response) => Response,
   ): Promise<T> {
     this.#checkConnection();
@@ -337,7 +337,6 @@ export class V2Client {
           this.#effects.exit(() =>
             this.#reads.run(context, () => run(this.#api))
           ),
-        true,
         lane,
       ));
       this.#checkConnection();

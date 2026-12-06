@@ -84,8 +84,8 @@ export class CatalogExecutor implements ProviderReadPort {
     );
   }
   /** Serving reads borrow the same permission and joined preemption owner. */
-  admission(signal: AbortSignal): Promise<() => void> {
-    return this.#readAdmission().acquire(signal, true);
+  admission(signal: AbortSignal, lane: NativeReadLane): Promise<() => void> {
+    return this.#readAdmission().acquire(signal, true, undefined, lane);
   }
   async read<K extends keyof ProviderReadKinds>(
     kind: K,
@@ -105,7 +105,7 @@ export class CatalogExecutor implements ProviderReadPort {
     try {
       return await scheduler.execute(
         async (signal, execution) => {
-          const acquire = (signal: AbortSignal, lane?: NativeReadLane) =>
+          const acquire = (signal: AbortSignal, lane: NativeReadLane) =>
             admission.acquire(
               signal,
               execution.priority === "interactive",
@@ -160,7 +160,13 @@ export class CatalogExecutor implements ProviderReadPort {
             ...catalogReaders(
               client,
               acquire,
-              (signal) => metadata.acquire(signal, options.priority === "user"),
+              (signal, lane) =>
+                metadata.acquire(
+                  signal,
+                  options.priority === "user",
+                  undefined,
+                  lane,
+                ),
             ),
             ...history.reader(
               this.cfg.attachments,

@@ -113,6 +113,7 @@ Deno.test("V2 held model catalog does not block native digest source proof", asy
       await client.read(
         (api) => api.project.list({ archived: true }, { signal: proof.signal }),
         proof.signal,
+        "interactive",
       ),
       [],
     );
@@ -121,7 +122,7 @@ Deno.test("V2 held model catalog does not block native digest source proof", asy
     assertEquals(catalog.providers[0].models[0].contextLimit, 200000);
     assertEquals(lanes, [
       "isolated",
-      undefined,
+      "interactive",
       "isolated",
       "isolated",
       "isolated",

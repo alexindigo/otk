@@ -45,6 +45,7 @@ export function resources(
           }
         >
       >("/experimental/resource", {
+        lane: "interactive",
         query: { directory: await directory.resolve(sessionID, signal) },
         signal,
       });

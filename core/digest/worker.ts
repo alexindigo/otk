@@ -27,7 +27,7 @@ import type { FromWorker, ToWorker } from "./protocol.ts";
 import { helper, snapshot, usage, write } from "./storage.ts";
 import { DigestRequests } from "./requests.ts";
 import { sqliteBusy, sqliteRetry } from "./sqlite-lock.ts";
-import { DigestReadGate } from "./read-gate.ts";
+import { DigestReadGate, digestReadLane } from "./read-gate.ts";
 import {
   DigestPublicationOrder,
   type DigestPublicationReservation,
@@ -651,15 +651,19 @@ async function start(
           },
           ioWait: nativeWait,
           retryable: sqliteBusy,
-          admission: (signal, lane) =>
-            nativeReadsGate.acquire(
+          admission: (signal, lane) => {
+            const context = execution.getStore();
+            const interactive = context?.turn.priority === "interactive";
+            return nativeReadsGate.acquire(
               signal,
-              execution.getStore()?.turn.priority === "interactive",
+              interactive,
               () =>
                 scheduler!.interruptIO(signal),
-              lane,
-              execution.getStore()?.promotion,
-            ),
+              digestReadLane(lane, interactive),
+              context?.promotion,
+              digestReadLane(lane, true),
+            );
+          },
           work: (ms) => execution.getStore()?.turn.charge(ms),
         },
         message.diagnostics
@@ -964,7 +968,7 @@ function handle(message: ToWorker): void {
     servingReads.set(message.id, value);
     void nativeReadsGate.acquire(
       controller.signal,
-      true,
+      message.lane !== "background",
       undefined,
       message.lane,
     ).then((release) => {
@@ -1454,7 +1458,7 @@ function handle(message: ToWorker): void {
             wait,
           ),
       ),
-    message.t === "catalog"
+    message.t === "catalog" || message.t === "projects"
       ? "attention"
       : message.t === "read" && message.priority !== "user"
       ? message.priority

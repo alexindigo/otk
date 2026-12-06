@@ -286,6 +286,7 @@ export class V2Pending {
           messageID: source.messageID,
         }, { signal }),
       signal,
+      "interactive",
     );
     const tool = message.type === "assistant"
       ? message.content.find((part) =>
@@ -351,6 +352,7 @@ export class V2Pending {
       const rows = await this.client().read(
         (api) => api.form.list({ location: pending.location }),
         operation?.signal,
+        "interactive",
       );
       if (rows.data.some((row) => row.id === id)) throw error;
     }
