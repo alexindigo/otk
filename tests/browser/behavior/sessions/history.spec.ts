@@ -88,10 +88,9 @@ test("sessions.history-hands-project-focus-to-current-row", tags, async ({
       project(page, previous.directory).locator(".otk-sidebar-control"),
     )
       .toHaveCSS("opacity", "0");
-    await expect.soft(control(next)).toBeFocused();
-    await expect.poll(() =>
-      control(next).evaluate((el) => el.matches(":focus-visible"))
-    ).toBe(true);
+    // D127: the newly visible composer owns focus, not the history row.
+    await expect(control(next)).not.toBeFocused();
+    await expect(page.locator("#otk-prompt-input")).toBeFocused();
   }
 });
 
@@ -166,11 +165,12 @@ for (const surface of ["tab", "session"] as const) {
     await page.goBack();
     await selected(page, a);
     await expect.soft(two).not.toBeFocused();
-    await expect.soft(one).toBeFocused();
+    // D127: on revealing an editable composer, history no longer owns focus.
+    await expect(page.locator("#otk-prompt-input")).toBeFocused();
     await page.goForward();
     await selected(page, b);
     await expect.soft(one).not.toBeFocused();
-    await expect.soft(two).toBeFocused();
+    await expect(page.locator("#otk-prompt-input")).toBeFocused();
   });
 }
 
@@ -204,7 +204,9 @@ test.describe("trail focus", () => {
     await expect.soft(child).toBeFocused();
     await page.goForward();
     await expect(page).toHaveURL(new RegExp(`${main}$`));
-    await expect(parent).toBeFocused();
+    // The folded helper has no editable composer; the root does (D127).
+    await expect(parent).not.toBeFocused();
+    await expect(page.locator("#otk-prompt-input")).toBeFocused();
   });
 });
 

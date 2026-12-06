@@ -2,7 +2,7 @@
 import { META_SEPARATOR, sessionComposerLink, taskHelpers } from "@otk/client";
 import "./ComposerTakeovers.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
-import { createEffect, createMemo, type Element, Show } from "solid-js";
+import { createMemo, type Element, Show } from "solid-js";
 import { useUiRegistries } from "../registries/context.tsx";
 import { useSessionPorts } from "../registries/session.tsx";
 import ContentSlot from "./ContentSlot.tsx";
@@ -95,9 +95,6 @@ export default function ComposerTakeovers(
         }),
     }))
   );
-  createEffect(active, (open, previous) => {
-    if (!open && previous) keyboard?.focusOwner.composer("takeover-closed");
-  });
   const hasComposer = () => !!props.children;
   // Public layout state: the session pane may center its empty prompt, but
   // an active takeover is session content and occupies the docked slot.
