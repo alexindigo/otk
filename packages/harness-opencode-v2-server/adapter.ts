@@ -754,6 +754,7 @@ export class OpencodeV2ServerAdapter implements Harness {
     const reparented = this.#pendingAttention.reparent(entry);
     const pending = this.#pendingAttention.get(entry.id);
     const nativeID = ids.decode(entry.id), run = this.#running.get(nativeID);
+    const terminalShells = this.#shells.terminals(nativeID);
     const runID = run === undefined ? undefined : `execution:${run}`;
     const startedAt = runID
       ? [entry, this.#index.getMetadata(entry.id)].map((row) =>
@@ -772,6 +773,8 @@ export class OpencodeV2ServerAdapter implements Harness {
             ...this.#shells.keys(nativeID),
           ],
           fresh: this.#activityCurrent,
+          shellsComplete: this.#activityCurrent,
+          ...(terminalShells.length ? { terminalShells } : {}),
           items: [
             ...(runID
               ? [{

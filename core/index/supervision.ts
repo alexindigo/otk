@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  type EvidenceInventory,
   type IndexMetadata,
   sessionTransition,
   type Supervision,
@@ -18,8 +19,100 @@ function deliveredTerminal(entry: IndexMetadata, terminal: number): boolean {
       : true);
 }
 /** Fresh positive evidence as the interpreter counts it; absence is zero. */
-export interface SessionInputs {
-  work: boolean;
+type NativeWorkItem = NonNullable<EvidenceInventory["items"]>[number];
+export type WorkRecord =
+  & (NativeWorkItem | {
+    id: string;
+    kind: "continuation";
+    startedAt?: never;
+  })
+  & { state: "active" | "terminal" | "stale" };
+type PtyRecord = { id: number; kind: "pty"; state: "active" };
+
+/** Terminal evidence beats a duplicate start of the same work identity. */
+export function sessionWork(records: readonly (WorkRecord | PtyRecord)[]) {
+  const retired = new Set(
+    records.filter((item) => item.state === "terminal")
+      .map(({ kind, id }) => `${kind}:${id}`),
+  );
+  const items = new Map<string, WorkRecord>();
+  const dependencies = new Set<number>();
+  for (const record of records) {
+    if (record.kind === "pty") {
+      dependencies.add(record.id);
+      continue;
+    }
+    const key = `${record.kind}:${record.id}`;
+    if (record.state === "active" && !retired.has(key)) items.set(key, record);
+  }
+  const live = [...items.values()];
+  const starts = live.flatMap(({ startedAt }) =>
+    startedAt === undefined ? [] : [startedAt]
+  );
+  return {
+    work: live.length > 0,
+    items: live,
+    start: starts.length ? Math.min(...starts) : undefined,
+    dependencies: dependencies.size,
+  };
+}
+
+function activityRecords(entry: IndexMetadata): WorkRecord[] {
+  const activity = entry.activity;
+  const inventory = activity?.work;
+  const detailed = new Map(inventory?.items?.map((item) => [item.id, item]));
+  return [
+    ...(inventory?.fresh
+      ? inventory.keys.map((id): WorkRecord => ({
+        ...(detailed.get(id) ?? {
+          id,
+          kind: "execution",
+          label: "Execution",
+          title: entry.title,
+        }),
+        state: "active",
+      }))
+      : []),
+    ...(inventory?.fresh
+      ? (inventory.terminalShells ?? []).map((id): WorkRecord => ({
+        id,
+        kind: "shell",
+        label: "Shell",
+        title: entry.title,
+        state: "terminal",
+      }))
+      : []),
+    ...(activity?.completion?.continuation?.map((id): WorkRecord => ({
+      id,
+      kind: "continuation",
+      state: "active",
+    })) ?? []),
+  ];
+}
+
+/** Use the same shell records as the activity projection; only a complete
+ * roster can prove absence, but recovery can also join a named endpoint. */
+export function shellEnded(
+  entry: IndexMetadata | undefined,
+  shellID: string,
+  requireComplete: boolean,
+): boolean {
+  const inventory = entry?.activity?.work;
+  if (
+    entry?.activityAuthority !== "current" || entry.deleted ||
+    !inventory?.fresh || requireComplete && !inventory.shellsComplete
+  ) return false;
+  const records = activityRecords(entry);
+  if (
+    records.some((record) =>
+      record.kind === "shell" && record.id === shellID &&
+      record.state === "terminal"
+    )
+  ) return true;
+  return inventory.shellsComplete === true && !inventory.keys.includes(shellID);
+}
+
+export interface SessionInputs extends ReturnType<typeof sessionWork> {
   continuation?: boolean;
   /** Own pending permissions left after the approval policy. */
   permissions: readonly string[];
@@ -73,7 +166,7 @@ export class SessionSupervision {
     acknowledged: number,
     retainedTerminal = 0,
     inputs = this.inputs(entry),
-    operation?: "working" | "blocked",
+    operation?: "blocked",
     opened = false,
   ): Supervision & ReturnType<typeof sessionTransition> & {
     nativeActive: boolean;
@@ -121,20 +214,30 @@ export class SessionSupervision {
       ...(outcome ? { outcome } : {}),
     };
   }
-  inputs(entry: IndexMetadata): SessionInputs {
+  inputs(
+    entry: IndexMetadata,
+    terminals: readonly number[] = [],
+  ): SessionInputs {
     const evidence = entry.activity;
+    const ptys = terminals.map((id): PtyRecord => ({
+      id,
+      kind: "pty",
+      state: "active",
+    }));
     if (!this.#fresh(entry)) {
-      return { work: false, permissions: [], questions: 0 };
+      return { ...sessionWork(ptys), permissions: [], questions: 0 };
     }
     const keys = evidence?.permissions?.fresh ? evidence.permissions.keys : [];
     const selected = keys.length && this.#permissions
       ? new Set(this.#permissions(entry.id, keys))
       : undefined;
     const permissions = selected ? keys.filter((id) => selected.has(id)) : keys;
-    const continuation = !!evidence?.completion?.continuation?.length;
+    const projection = sessionWork([...activityRecords(entry), ...ptys]);
+    const continuation = projection.items.some(({ kind }) =>
+      kind === "continuation"
+    );
     return {
-      work: continuation ||
-        !!(evidence?.work?.fresh && evidence.work.keys.length),
+      ...projection,
       ...(continuation ? { continuation } : {}),
       permissions,
       questions: evidence?.inputs?.fresh ? evidence.inputs.keys.length : 0,

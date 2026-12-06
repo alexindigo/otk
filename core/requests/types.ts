@@ -29,6 +29,8 @@ export interface RpcExecutionPolicy<P, R> {
   ordering?: "target";
   /** The feature can resolve a lost effect response by native identity. */
   reconcileUnknown?: boolean;
+  /** Upgrade handling for a stored intent whose input was not dispatched. */
+  recoverOnStart?(record: Readonly<RequestRecord>): boolean;
   /** A settled watch can retain an explicitly releasable operation lifetime. */
   lifetime?: "request";
   scope(
