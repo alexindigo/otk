@@ -167,6 +167,11 @@ export class Seen extends MetadataChanges<SeenChange> {
     ).get(key(user), key(session));
     return row ? Number(row.open_generation) : undefined;
   }
+  explicitlyClosed(user: string, session: string): boolean {
+    return !!this.db.connection.prepare(
+      "SELECT 1 FROM session_seen WHERE user=? AND session=? AND opened=0 AND open_generation>0",
+    ).get(key(user), key(session));
+  }
   acknowledgeMany(
     user: string,
     entries: readonly { session: string; terminal: number; runID?: string }[],

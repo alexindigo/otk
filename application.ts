@@ -349,6 +349,28 @@ export async function startApplication(
         entries: (directory) => index.catalog(directory),
         status: (id) => inbox.navigationStatus(id),
         open: (id) => inbox.sessionIsOpen(id),
+        openMark: (id) => inbox.sessionOpenMark(id),
+        owner(id) {
+          const owner = ownership.get(id);
+          if (!owner) return instances.size === 1 ? "ready" : "pending";
+          const runtime = instances.get(owner);
+          if (!runtime?.publication().active()) return "unavailable";
+          if (runtime.serving) return "ready";
+          const status = runtime.container?.status;
+          return status === "stopped" || status === "error" ||
+              status === "needs-recovery"
+            ? "unavailable"
+            : "pending";
+        },
+        deleted(id) {
+          const instanceID = ownership.get(id);
+          return !!index.getMetadata(id)?.deleted || !!instanceID &&
+              heldTranscripts.directory.generation({
+                  instanceID,
+                  sessionID: id,
+                }) ===
+                undefined;
+        },
       }),
     );
     sources.push(

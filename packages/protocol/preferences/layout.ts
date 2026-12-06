@@ -105,10 +105,23 @@ export function treeLayoutKey(target: SessionTreeTarget): string {
 export interface LayoutPreferences {
   shellLayout: ShellLayout;
 }
+export type RememberedOutcome =
+  | "selected"
+  | "closed"
+  | "notOpened"
+  | "outOfProject"
+  | "deleted"
+  | "unproven"
+  | "ownerUnavailable";
+
+export interface ProjectDefault {
+  destination: string | null;
+  remembered?: RememberedOutcome;
+}
 export interface LayoutRpcMethods {
   "navigation.default": {
     params: { directory: string; preferred?: string; attention?: boolean };
-    result: string | null;
+    result: ProjectDefault;
   };
   "layout.patch": {
     params: Partial<ShellLayout> & { expectedLayout?: LayoutRevision };

@@ -435,6 +435,14 @@ export class InboxFeature implements FrameSource {
     return !!this.#opened.get(this.user)?.has(id) &&
       (!task || !this.#tasks.get(task)?.closed);
   }
+  sessionOpenMark(id: string): "open" | "closed" | "notOpened" {
+    const task = this.index.hierarchy.node(id)?.taskID;
+    if (task && this.#tasks.get(task)?.closed) return "closed";
+    if (this.sessionIsOpen(id)) return "open";
+    return this.stores.seen.explicitlyClosed(this.user, id)
+      ? "closed"
+      : "notOpened";
+  }
   navigationStatus(id: string): import("@otk/protocol").ProjectStatus {
     this.#identity();
     const value = this.states.get(entityKey("session", id));

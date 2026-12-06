@@ -160,7 +160,7 @@ export interface ServerResources {
     project: ProjectSelection,
     preferred?: string,
     attention?: boolean,
-  ): Promise<string | undefined>;
+  ): Promise<import("@otk/protocol").ProjectDefault>;
   /** Presentation routing only; native/persisted directories remain unchanged. */
   projectDirectory?(
     sidecar: string,
@@ -1515,7 +1515,7 @@ export function createServerResources(o: {
         directory: project.directory,
         preferred,
         ...(attention ? { attention: true } : {}),
-      }) ?? undefined;
+      });
     },
     projectDirectory: (sidecar, directory, repoID) =>
       projectOwner(sidecar).resolve(directory, repoID),
