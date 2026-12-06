@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ComponentProps } from "solid-js";
+import { type ComponentProps, createMemo } from "solid-js";
 import PrimaryAction from "../../PrimaryAction.tsx";
 import { SendIcon, StopIcon } from "../../ChromeIcons.tsx";
 import { submitFace } from "../composer-rules.ts";
@@ -14,7 +14,7 @@ export default function SubmitControl(props: {
   description?: string;
   onInvoke(): void;
 }) {
-  const face = () => submitFace(props.join, props.stop);
+  const face = createMemo(() => submitFace(props.join, props.stop));
   function icon() {
     switch (face().kind) {
       case "join":
