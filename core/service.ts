@@ -277,6 +277,9 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
     const ownership = options.ownership ??
       new OwnershipMap(new SessionOwners(store), diagnostic);
     index.bindProjectOwners(ownership, instance.descriptor.id);
+    // The index's accepted lifetime change opens or closes a held generation:
+    // a deletion fences old reads and writes, an authoritative resurrection
+    // opens a new generation instead of reusing the old one.
     const stopTranscriptObservation = index.observe(
       function observeTranscriptTerminal(entry, previous) {
         const held = options.heldTranscripts;
@@ -291,7 +294,11 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
           : idle
           ? "idle"
           : undefined;
-        if (!terminal && (!held || !deletionChanged)) return;
+        // An accepted live row is also native evidence that the session
+        // exists: it reopens a session native had called missing.
+        const reopened = !!held && !deleted && !deletionChanged &&
+          held.directory.isMissing(entry.id);
+        if (!terminal && (!held || !deletionChanged) && !reopened) return;
         const instanceID = ownership.get(entry.id);
         if (instanceID === undefined) return;
         // Number the last trusted text before deleting the held copy or
@@ -305,11 +312,16 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
           const key = { instanceID, sessionID: entry.id };
           if (deleted) held.store.purge(key);
           else held.directory.accept(key, false);
+        } else if (held && reopened) {
+          held.directory.found({ instanceID, sessionID: entry.id });
         }
       },
     );
     sources.push({ listen: () => () => {}, close: stopTranscriptObservation });
     rpc.bindSessions(instances, ownership);
+    if (options.heldTranscripts) {
+      rpc.bindDirectory(options.heldTranscripts.directory);
+    }
     const coordinator = requests = new RequestCoordinator({
       registry: rpc,
       receipts: new StorageRequests(new Requests(store)),

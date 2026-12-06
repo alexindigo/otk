@@ -59,7 +59,7 @@ function execution<P extends { sessionID: string }>(
         const target = recoveryTarget(ctx, record, expected.sessionID);
         const harness = target.harness;
         const restore = harness.capabilities.restore;
-        const current = await harness.core.getSession(
+        const current = await ctx.sessionReads.for(target).getSession(
           expected.sessionID,
           operation.signal,
         );

@@ -32,4 +32,5 @@ export { ignoredFiles } from "./ignored-files.ts";
 export { CatalogFiles } from "./catalog-files.ts";
 export { ProviderHistory } from "./history-client.ts";
 export { type ErrorRequest, SessionErrors } from "./session-errors.ts";
+export { isSessionNotFound, markSessionNotFound } from "./session-not-found.ts";
 export * from "./turn-timing.ts";

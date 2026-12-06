@@ -5,7 +5,7 @@ import {
   OperationFailure,
   promptPost,
 } from "@otk/protocol";
-import { HarnessError } from "@otk/harness";
+import { HarnessError, isSessionNotFound } from "@otk/harness";
 import { V2Client, V2HttpFailure, V2MissingSession } from "../client.ts";
 const service = {
   endpoint: { url: "http://127.0.0.1:42" },
@@ -247,6 +247,8 @@ Deno.test("V2 finite-read owner classifies missing, authentication and unavailab
     V2MissingSession,
   );
   assertEquals(missing.message.includes("ses_missing"), false);
+  // Native's missing-session verdict is marked for the Session Directory.
+  assertEquals(isSessionNotFound(missing), true);
   await assertRejects(
     () =>
       read(() =>

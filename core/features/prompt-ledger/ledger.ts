@@ -529,7 +529,7 @@ export class PromptLedger implements FrameSource {
           target.sessionAdmission &&
           !target.sessionAdmission.owns(input.sessionID)
         ) {
-          const reading = target.harness.core.identities(
+          const reading = ctx.sessionReads.for(target).identities(
             [input.sessionID],
             ctx.execution?.signal,
           );
@@ -998,13 +998,13 @@ export class PromptLedger implements FrameSource {
     const { sessionID: id, messageID } = row;
     const signal = this.#stop.signal;
     const wasIdle = this.#idle(id);
-    const core = target.harness.core;
+    const reads = this.rpc.context.sessionReads.for(target);
     let before: MessageCursor | undefined;
     let found = false, replied = false;
     do {
       const opts = { before };
-      const page = await (core.snapshotMessages?.(id, opts, signal) ??
-        core.listMessages(id, opts, signal));
+      const page = await (reads.snapshotMessages?.(id, opts, signal) ??
+        reads.listMessages(id, opts, signal));
       signal.throwIfAborted();
       for (const message of page.items) {
         if (message.id === messageID && message.role === "user") found = true;
@@ -1032,8 +1032,10 @@ export class PromptLedger implements FrameSource {
     wait: <T>(result: Promise<T>) => Promise<T>,
     signal: AbortSignal,
   ): Promise<{ boundary: string | null } | undefined> {
-    const core = target.harness.core;
-    const session = await wait(core.getSession(row.sessionID, signal, "send"));
+    const reads = this.rpc.context.sessionReads.for(target);
+    const session = await wait(
+      reads.getSession(row.sessionID, signal, "send"),
+    );
     const owner = row.branchScope
       ? JSON.parse(row.branchScope) as BranchScope
       : undefined;
@@ -1187,6 +1189,7 @@ export class PromptLedger implements FrameSource {
     delivery: PromptDeliveryCapability,
   ): Promise<void> {
     const signal = this.#stop.signal, id = row.sessionID;
+    const reads = this.rpc.context.sessionReads.for(target);
     const decide = () => {
       const rows = this.#store.live(id);
       const position = rows.findIndex((r) => r.messageID === row.messageID);
@@ -1222,7 +1225,7 @@ export class PromptLedger implements FrameSource {
         async function checkAtPost(): Promise<void> {
           await assertPromptBranchCurrent(
             checked!.boundary,
-            () => target.harness.core.getSession(id, signal, "send"),
+            () => reads.getSession(id, signal, "send"),
             signal,
           );
         }

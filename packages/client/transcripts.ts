@@ -12,6 +12,7 @@ import type { SidecarConnection } from "./connection.ts";
 import { sessionKey } from "./index.ts";
 import type { IndexChanges } from "./index.ts";
 import { createTranscript, type TranscriptOwner } from "./transcript.ts";
+import { createSessionVerdicts } from "./session-verdicts.ts";
 import { createState, type StateFactory } from "./state.ts";
 
 export type {
@@ -128,6 +129,12 @@ export function createTranscripts(o: {
     release(): void;
   }>();
   let scopeWarm = new Map<string, BodyTarget>(), applying = false;
+  // The sidecar's Session Directory refusals: a refused session leaves warm
+  // supervision at once (it stays visible) and is never read again here.
+  const verdicts = createSessionVerdicts(o.entry, (target) => {
+    supervision.get(target.sidecarId)?.retained.delete(target.sessionID);
+    if (!applying) queueMicrotask(() => !stopped && applyTemperature(target));
+  });
   const policy = (server: string) =>
     policies.get(server) ?? o.connection(server).messages;
   const rank = (id: string) => priorities.get(id) ?? Infinity;
@@ -218,6 +225,7 @@ export function createTranscripts(o: {
           o.disclosures,
           o.retireScope,
           o.reportOperation,
+          verdicts,
         ),
       };
       resources.set(key(target), value);
@@ -232,7 +240,10 @@ export function createTranscripts(o: {
     // sidecar and adds selection to those canonical verdicts.
     const retained = !!o.entities && (selected ||
       supervision.get(target.sidecarId)?.retained.has(target.sessionID));
-    if (o.entry(target.sidecarId, target.sessionID)?.deleted) {
+    if (
+      o.entry(target.sidecarId, target.sessionID)?.deleted ||
+      !selected && verdicts.refused(target) !== undefined
+    ) {
       resources.get(id)?.owner.temperature("cold", false);
       return;
     }
@@ -280,7 +291,9 @@ export function createTranscripts(o: {
         for (const id of pending) {
           const keep = (next?.has(id) ??
             entityRetainsTranscript(entities.get(entityKey("session", id)))) &&
-            !o.entry(server, id)?.deleted;
+            !o.entry(server, id)?.deleted &&
+            verdicts.refused({ sidecarId: server, sessionID: id }) ===
+              undefined;
           if (keep === retained.has(id)) continue;
           if (keep) retained.add(id);
           else retained.delete(id);

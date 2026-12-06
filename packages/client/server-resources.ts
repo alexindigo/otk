@@ -1099,6 +1099,7 @@ export function createServerResources(o: {
     factory,
     index: o.index,
     error: o.error,
+    reportOperation: o.reportOperation,
     pageReady: o.pageReady,
     server,
     connection: (id) => sidecars.connection(id),
