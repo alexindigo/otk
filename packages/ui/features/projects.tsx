@@ -18,6 +18,7 @@ import PreferenceControls, {
 } from "../components/PreferenceControls.tsx";
 import { registerProjectSettings } from "./project-settings.tsx";
 import { retainForReload } from "../state/reload.tsx";
+import { choicePaint, unsettled } from "../components/Unsettled.tsx";
 
 export function registerProjectDialogs(dialogs: DialogRegistry): void {
   registerProjectSettings(dialogs);
@@ -154,6 +155,10 @@ const autoProgramsHelp =
 /** Server-scoped templates and host-owned project controls live with inbox UI. */
 export function ProjectSettings(props: {
   programs: ServerResources["programs"];
+  chooseAuto: ServerResources["chooseAutoPrograms"];
+  requestedAuto: ServerResources["requestedAutoPrograms"];
+  chooseTemplates: ServerResources["chooseTemplates"];
+  requestedTemplates: ServerResources["requestedTemplates"];
 }): import("solid-js").Element {
   const shell = useShellPorts();
   const { commands } = useCommandPorts();
@@ -169,7 +174,7 @@ export function ProjectSettings(props: {
         <For each={shell.servers()} keyed={(s) => s.id}>
           {(s) => {
             const replica = () => props.programs(s().id);
-            const [saving, setSaving] = createSignal(false);
+            const requested = () => props.requestedAuto(s().id);
             const ready = () => s().status === "connected" && replica().ready;
             return (
               <SettingsToggle
@@ -178,24 +183,11 @@ export function ProjectSettings(props: {
                   : autoProgramsLabel}
                 tooltip={autoProgramsHelp}
                 role="switch"
-                checked={replica().auto}
+                checked={requested() ?? replica().auto}
+                unsettled={requested() !== undefined}
                 disabled={!ready()}
-                onChange={async (value) => {
-                  if (!ready() || saving()) return;
-                  const id = s().id;
-                  const programs = replica();
-                  setSaving(true);
-                  try {
-                    const { revision } = await shell.connection(id).rpc.call(
-                      "programs.auto",
-                      { value },
-                    );
-                    await programs.settled(revision);
-                  } catch (error) {
-                    shell.reportFailure?.(error);
-                  } finally {
-                    setSaving(false);
-                  }
+                onChange={(value) => {
+                  if (ready()) props.chooseAuto(s().id, value);
                 }}
               />
             );
@@ -210,24 +202,31 @@ export function ProjectSettings(props: {
               title={`${s().label} path templates`}
               submitLabel="Save templates"
               tooltip="Directory templates - save these suggestions for this server."
-              onSubmit={async (data) => {
-                await shell.connection(s().id).rpc.call("projects.templates", {
-                  templates: String(data.get("templates") ?? "").split("\n")
+              pending={props.requestedTemplates(s().id) !== undefined}
+              onSubmit={(data) => {
+                props.chooseTemplates(
+                  s().id,
+                  String(data.get("templates") ?? "").split("\n")
                     .map((
                       s,
                     ) => s.trim()).filter(Boolean),
-                });
+                );
+                return Promise.resolve();
               }}
             >
               <label>
                 One path per line; use {"{project}"}{" "}
                 for a directory name<FormTextarea
-                  name="templates"
-                  class="otk-path"
-                  readonly={s().status !== "connected"}
-                  value={shell.inbox(s().id).state.inbox.pathTemplates.join(
-                    "\n",
+                  {...unsettled(
+                    choicePaint(props.requestedTemplates(s().id) !== undefined),
+                    "otk-path",
                   )}
+                  name="templates"
+                  readonly={s().status !== "connected"}
+                  value={(props.requestedTemplates(s().id) ??
+                    shell.inbox(s().id).state.inbox.pathTemplates).join(
+                      "\n",
+                    )}
                   placeholder="~/Projects/{project}/"
                 />
               </label>

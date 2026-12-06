@@ -1,43 +1,20 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { createStore } from "solid-js";
-import {
-  DEFAULT_PREFS,
-  type PreferenceKey,
-  type Preferences,
-} from "@otk/protocol";
-import type { ServerFrame } from "@otk/protocol";
-/** Preferences follow the serving core's ordered broadcast, not optimistic writes. */
-export interface Toggles {
-  state: { prefs: Preferences; ready: boolean };
-  receive(frame: ServerFrame): void;
-  set(key: PreferenceKey, value: Preferences[PreferenceKey]): Promise<void>;
-  /** The invoking dialog owns the failure; do not also publish a menu error. */
-  save(key: PreferenceKey, value: Preferences[PreferenceKey]): Promise<void>;
-}
+import { createPreferenceChoices, type PreferenceChoices } from "@otk/client";
+import type { PreferenceKey, Preferences } from "@otk/protocol";
+import { solidState } from "../state/binding.ts";
+
+export type Toggles = PreferenceChoices;
 export function createToggles(
   persist: (
     key: PreferenceKey,
     value: Preferences[PreferenceKey],
   ) => Promise<unknown>,
-): Toggles {
-  const [state, setState] = createStore<Toggles["state"]>({
-    prefs: { ...DEFAULT_PREFS },
-    ready: false,
-  });
-  const save: Toggles["save"] = async (key, value) => {
-    // The sidecar's ordered broadcast owns state, including concurrent tabs.
-    await persist(key, value);
-  };
-  return {
-    state,
-    save,
-    receive(frame: ServerFrame): void {
-      if (frame.t !== "prefs") return;
-      setState((draft) => {
-        draft.prefs = frame.prefs;
-        draft.ready = true;
-      });
+): Omit<Toggles, "set"> & { set: Toggles["save"] } {
+  const owner = createPreferenceChoices({
+    factory: solidState,
+    async persist(key, value) {
+      await persist(key, value as Preferences[PreferenceKey]);
     },
-    set: save,
-  };
+  });
+  return { ...owner, set: owner.save };
 }

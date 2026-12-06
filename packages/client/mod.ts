@@ -84,6 +84,10 @@ export * from "./harness-commands.ts";
 export * from "./attachment-batches.ts";
 export * from "./frecency-catalogs.ts";
 export { registerPreferenceCommands } from "./preference-commands.ts";
+export {
+  createPreferenceChoices,
+  type PreferenceChoices,
+} from "./preference-choices.ts";
 export { countLabel } from "./count.ts";
 export * from "./format.ts";
 export * from "./progress.ts";
@@ -141,7 +145,21 @@ export * from "./entry-observations.ts";
 export * from "./entity-state.ts";
 export * from "./permission-notification.ts";
 export * from "./history.ts";
-export * from "./drafts.ts";
+export {
+  type Chip,
+  clearDraft,
+  createDrafts,
+  type Draft,
+  type DraftChange,
+  draftEditorDirty,
+  draftHasInput,
+  type DraftRecovery,
+  type Drafts,
+  type DraftSendCapture,
+  emptyDraft,
+  recalledPromptDraft,
+  replaceDraftContent,
+} from "./drafts.ts";
 export { sendDiagnostic } from "./diagnostics.ts";
 export * from "./branch-history.ts";
 export * from "./branch-draft-labels.ts";

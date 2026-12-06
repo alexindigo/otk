@@ -26,7 +26,7 @@ import {
   Show,
 } from "solid-js";
 import { Portal } from "@solidjs/web";
-import { DEFAULT_PREFS } from "@otk/protocol";
+import { DEFAULT_PREFS, type Preferences } from "@otk/protocol";
 import {
   canRenameProject,
   type CollectionState,
@@ -230,10 +230,12 @@ export default function Shell(
   );
   onCleanup(terminalConnections.stop);
   onCleanup(bindSourceSelectionCopy());
+  const reportModelRecencyFailure = (cause: unknown) =>
+    console.error("Recording recent models", cause);
   const recentModel = createModelRecency({
     get: () => toggles.state.prefs["models.recent"],
-    set: (value) => resources.setPreference("models.recent", value),
-    fail: (cause) => navigation.fail(cause),
+    set: resources.setRecentModels,
+    fail: reportModelRecencyFailure,
   });
   const settings = () => navigation.state.settings;
   const pane = createMemo(navigation.pane);
@@ -600,12 +602,14 @@ export default function Shell(
     registerPreferenceCommands(commands, {
       ready: () => toggles.state.ready,
       prefs: () => toggles.state.prefs,
-      set: async (key, value) => {
-        const permission = key === "notify.os" && value
-          ? notifications.os.request()
-          : undefined;
-        await toggles.set(key, value);
-        await permission;
+      set: (key, value) => {
+        if (key === "models.recent") {
+          return resources.setRecentModels(
+            value as Preferences["models.recent"],
+          ).then(() => {}, reportModelRecencyFailure);
+        }
+        toggles.set(key, value);
+        if (key === "notify.os" && value) void notifications.os.request();
       },
     }),
   );
@@ -1098,7 +1102,8 @@ export default function Shell(
               projectsReady={resources.projectsReady()}
               onOpen={openProject}
               onAttention={navigation.openAttention}
-              onInactive={resources.inactive}
+              onInactive={resources.chooseInactive}
+              requestedInactive={resources.requestedInactive}
               onMove={resources.moveProject}
               onLayout={saveLayout}
             />
@@ -1722,7 +1727,13 @@ export default function Shell(
                             onSet={(key, value) =>
                               commands.run("prefs.set", { key, value })}
                           />
-                          <ProjectSettings programs={resources.programs} />
+                          <ProjectSettings
+                            programs={resources.programs}
+                            chooseAuto={resources.chooseAutoPrograms}
+                            requestedAuto={resources.requestedAutoPrograms}
+                            chooseTemplates={resources.chooseTemplates}
+                            requestedTemplates={resources.requestedTemplates}
+                          />
                           <Show
                             when={resources.programs(LOCAL_SIDECAR)
                               .containerSettings}
@@ -1737,13 +1748,16 @@ export default function Shell(
                                     server,
                                   ) => server.id === LOCAL_SIDECAR)?.roster
                                     ?.instances.length ?? 0) > 1}
-                                  onChange={(setting) => {
-                                    void resources.setExecution(
+                                  requested={(scope) =>
+                                    resources.requestedExecution(
+                                      LOCAL_SIDECAR,
+                                      scope,
+                                    )}
+                                  onChange={(setting) =>
+                                    resources.chooseExecution(
                                       LOCAL_SIDECAR,
                                       setting,
-                                    )
-                                      .catch(fail);
-                                  }}
+                                    )}
                                   onAction={(action, target) =>
                                     resources.controlExecution(
                                       LOCAL_SIDECAR,

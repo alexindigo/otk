@@ -1,10 +1,42 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { promptBox } from "../../support/prompt.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
+import { isolatedTest } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { openLatestWork, prompt } from "../../pages/transcript.ts";
 import { receivedPrompt } from "../../fixtures/provider.ts";
 import { independentPage } from "../../pages/visual.ts";
+
+isolatedTest("visual.appearance-applies-before-the-preference-publication", {
+  tag: ["@visual"],
+}, async ({ isolatedState: state, page }) => {
+  const traffic = await wire(page);
+  await page.goto(state.url);
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const reduce = page.getByRole("checkbox", { name: "Reduced colours" });
+  await expect(reduce).toBeEnabled();
+  await expect(reduce).not.toBeChecked();
+  traffic.hold((frame, request) =>
+    frame.t === "prefs" ||
+    frame.t === "request.result" && request?.method === "prefs.set"
+  );
+  try {
+    await reduce.click();
+    await expect.poll(() =>
+      traffic.held.some(({ frame }) =>
+        (frame.prefs as { reducedColors?: boolean } | undefined)
+          ?.reducedColors === true
+      )
+    ).toBe(true);
+    await expect(reduce).toBeChecked();
+    await expect(page.locator("html")).toHaveAttribute(
+      "data-otk-reduced-colors",
+      "",
+    );
+  } finally {
+    traffic.release();
+  }
+});
 test("visual.reasoning-display-persists-broadcasts-and-retains-exact-writes", {
   tag: ["@visual", "@smoke", "@smoke.preferences"],
 }, async ({ state, page, browser }) => {
