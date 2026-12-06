@@ -35,6 +35,7 @@ import {
 import Toast from "./surface/Toast.tsx";
 import RequestAge from "./RequestAge.tsx";
 import { FailureDetailsFacts } from "./FailureContent.tsx";
+import { detailsAddFacts } from "./notice-details.ts";
 import Clock from "./Clock.tsx";
 import Popover, { type PopoverControl } from "./surface/Popover.tsx";
 import { useCommandPorts } from "../keyboard/context.tsx";
@@ -359,8 +360,7 @@ export default function Toasts(
             const detailsLocation = () =>
               location() ? notificationBody(note()) : unknownSession() ||
                 failure()?.target.label ||
-                (targetOpen() ? note().body : undefined) ||
-                "OTK";
+                (targetOpen() ? note().body : undefined);
             const titleId = createUniqueId();
             const dismiss = (
               event: MouseEvent & { currentTarget: HTMLButtonElement },
@@ -459,7 +459,23 @@ export default function Toasts(
                             </Show>
                           </NoticeRow>
                           <div class="otk-toast-controls">
-                            <Show when={!note().referenceOnly}>
+                            <Show
+                              when={detailsAddFacts({
+                                referenceOnly: note().referenceOnly,
+                                shown: [
+                                  heading(),
+                                  preview(),
+                                  location() ? subject() : name(),
+                                ],
+                                reason: body() ?? heading(),
+                                // The location row supplies these facts separately.
+                                target: location()
+                                  ? undefined
+                                  : detailsLocation(),
+                                failure: failure(),
+                                injected: !!detail(),
+                              })}
+                            >
                               <div class="otk-toast-disclosure">
                                 <Popover
                                   label="Details"
@@ -478,7 +494,7 @@ export default function Toasts(
                                 >
                                   <Show when={detailsOpen()}>
                                     <div class="otk-toast-details">
-                                      <p>{detailsLocation()}</p>
+                                      <p>{detailsLocation() || "OTK"}</p>
                                       <p>{body() ?? heading()}</p>
                                       <Show when={failure()}>
                                         {(value) => (

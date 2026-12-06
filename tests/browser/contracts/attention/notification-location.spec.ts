@@ -126,18 +126,12 @@ test("attention.notifications-name-the-background-project-and-task", {
       .boundingBox())!;
     const shortClose =
       (await short.getByRole("button", dismiss).boundingBox())!;
-    const shortDetails =
-      (await short.getByRole("button", { name: "Details", exact: true })
-        .boundingBox())!;
+    await expect(short.getByRole("button", { name: "Details", exact: true }))
+      .toHaveCount(0);
     near(
-      shortDetails.x - shortTarget.x - shortTarget.width,
+      shortClose.x - shortTarget.x - shortTarget.width,
       gap,
-      "short toast gap before Details",
-    );
-    near(
-      shortClose.x - shortDetails.x - shortDetails.width,
-      gap,
-      "short toast gap between Details and X",
+      "short toast gap between target and dismiss",
     );
     await capture("short");
 
