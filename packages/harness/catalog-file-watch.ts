@@ -22,6 +22,10 @@ export class CatalogFileWatch {
     readonly diagnostic?: (cause: unknown) => void,
     readonly watch: (paths: readonly string[]) => Deno.FsWatcher = (paths) =>
       Deno.watchFs([...paths], { recursive: false }),
+    readonly include: (path: string, watched: string) => boolean = (path) =>
+      !excludedCatalogPath(relative(root, path)),
+    readonly eligible: (path: string) => boolean = (path) =>
+      !excludedCatalogPath(path),
   ) {}
 
   get degraded(): boolean {
@@ -51,7 +55,8 @@ export class CatalogFileWatch {
   }
 
   #open(path: string, retry: boolean): void {
-    if (used >= FILE_WATCH_LIMIT || excludedCatalogPath(path)) {
+    if (used >= FILE_WATCH_LIMIT || !this.eligible(path)) {
+      this.diagnostic?.(new Error("File watch unavailable"));
       this.#degrade();
       return;
     }
@@ -80,7 +85,7 @@ export class CatalogFileWatch {
           if (this.#entries.get(path) !== close) return;
           if (event.kind === "access") continue;
           const paths = event.paths.filter((entry) =>
-            !excludedCatalogPath(relative(this.root, entry))
+            this.include(entry, path)
           );
           if (
             event.kind === "other" ||

@@ -306,6 +306,15 @@ export class ProjectSummaries {
     }
     if (!this.values.has(directory)) this.#update(directory);
   }
+  evidence(change: IdentityChange): readonly IndexMetadata[] {
+    if (!change.directories.size) return [];
+    const dirty = new Set(change.directories);
+    const affected = this.#reconcile(change, dirty);
+    this.admit?.([], change.directories);
+    this.#flush(dirty);
+    this.retain(this.#known);
+    return affected;
+  }
   retain(directories: Iterable<string>): void {
     this.#known = new Set(directories);
     this.#retained = new Set(
