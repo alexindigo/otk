@@ -22,6 +22,11 @@ import {
   type EntryChanges,
 } from "./entry-observations.ts";
 import type { SidecarConnection } from "./connection.ts";
+import type { RequestOptions } from "./requests.ts";
+import {
+  createProjectSettingChoices,
+  executionChoiceKey,
+} from "./project-setting-choices.ts";
 import type {
   ClientIndex,
   IndexChanges,
@@ -335,7 +340,23 @@ export interface ServerResources {
     action: "start" | "stop",
     target: import("@otk/protocol").ProgramContainerAction,
   ): Promise<void>;
-  setPreference(key: keyof Preferences, value: unknown): Promise<void>;
+  setPreference(
+    key: keyof Preferences,
+    value: unknown,
+    options?: RequestOptions,
+  ): Promise<Preferences>;
+  setRecentModels(value: Preferences["models.recent"]): Promise<Preferences>;
+  chooseAutoPrograms(id: string, value: boolean): void;
+  requestedAutoPrograms(id: string): boolean | undefined;
+  chooseExecution(id: string, setting: RpcParams<"execution.set">): void;
+  requestedExecution(
+    id: string,
+    scope: RpcParams<"execution.set">["scope"],
+  ): RpcParams<"execution.set"> | undefined;
+  chooseTemplates(id: string, templates: string[]): void;
+  requestedTemplates(id: string): string[] | undefined;
+  chooseInactive(target: ProjectSelection, inactive: boolean): void;
+  requestedInactive(target: ProjectSelection): boolean | undefined;
   stop(): void;
 }
 
@@ -462,6 +483,31 @@ export function createServerResources(o: {
     return order;
   }
   const programReplicas = new Map<string, ReturnType<typeof createPrograms>>();
+  const settingOwners = new Map<
+    string,
+    ReturnType<typeof createProjectSettingChoices>
+  >();
+  function settingChoices(id: string) {
+    let owner = settingOwners.get(id);
+    if (!owner) {
+      owner = createProjectSettingChoices({
+        connection: sidecars.connection(id),
+        storage: o.approvalStorage,
+        factory,
+        settled: (revision) => programs(id).settled(revision),
+        failed: (key, cause) =>
+          o.reportOperation?.(operationFailure(cause, {
+            facts: {
+              action: key,
+              actionLabel: "Saving settings",
+              target: { sidecarId: id },
+            },
+          })),
+      });
+      settingOwners.set(id, owner);
+    }
+    return owner;
+  }
   function programs(id: string) {
     let replica = programReplicas.get(id);
     if (!replica) {
@@ -1120,6 +1166,7 @@ export function createServerResources(o: {
       taskWriter(id).restore();
       nameWriter(id).restore();
     }
+    if (o.approvalStorage !== undefined) settingChoices(id).receive(frame);
     if (frame.t === "digest.progress") {
       for (const facts of frame.values) {
         progressOwner(id).receive(facts.directory ?? "", facts);
@@ -1311,12 +1358,34 @@ export function createServerResources(o: {
             { autoAccept: previous, ...expected },
           ) {
             if (!active()) throw new Error("The project server changed");
+            if (o.approvalStorage !== undefined) {
+              const policy = autoAccept === undefined ? undefined : {
+                ...target,
+                enabled: autoAccept === "on",
+                expected: previous === "on",
+              };
+              const choices = settingChoices(sidecarId);
+              if (Object.keys(patch).length) {
+                await choices.save({
+                  method: "project.update",
+                  params: { ...target, patch, expected },
+                  followingPolicy: policy,
+                });
+              } else if (policy) {
+                await choices.save({
+                  method: "permission.project.set",
+                  params: policy,
+                });
+              }
+              return;
+            }
             if (Object.keys(patch).length) {
-              await connection.rpc.call("project.update", {
+              const params = {
                 ...target,
                 patch,
                 expected,
-              });
+              };
+              await connection.rpc.call("project.update", params);
             }
             if (autoAccept !== undefined) {
               if (!active()) throw new Error("The project server changed");
@@ -1788,6 +1857,8 @@ export function createServerResources(o: {
       inboxes.delete(id);
       approvalModels.get(id)?.stop();
       approvalModels.delete(id);
+      settingOwners.get(id)?.stop();
+      settingOwners.delete(id);
       o.retirePermissionActivityDisclosures?.(id);
       projections.get(id)?.stop();
       projections.delete(id);
@@ -1834,6 +1905,13 @@ export function createServerResources(o: {
       );
     },
     async setExecution(sidecarId, setting) {
+      if (o.approvalStorage !== undefined) {
+        await settingChoices(sidecarId).save({
+          method: "execution.set",
+          params: setting,
+        });
+        return;
+      }
       const replica = programs(sidecarId);
       const result = await sidecars.connection(sidecarId).rpc.call(
         "execution.set",
@@ -1847,13 +1925,62 @@ export function createServerResources(o: {
         target,
       );
     },
-    async setPreference(key, value) {
-      await sidecars.connection(LOCAL_SIDECAR).rpc.call("prefs.set", {
+    setPreference(key, value, options) {
+      return sidecars.connection(LOCAL_SIDECAR).rpc.call("prefs.set", {
         key,
         value,
+      }, options);
+    },
+    setRecentModels(value) {
+      return api.setPreference("models.recent", value, {
+        presentation: "background",
       });
     },
+    chooseAutoPrograms(id, value) {
+      settingChoices(id).choose({ method: "programs.auto", params: { value } });
+    },
+    requestedAutoPrograms(id) {
+      const choice = settingChoices(id).requested("programs.auto");
+      return choice?.method === "programs.auto"
+        ? choice.params.value
+        : undefined;
+    },
+    chooseExecution(id, setting) {
+      settingChoices(id).choose({ method: "execution.set", params: setting });
+    },
+    requestedExecution(id, scope) {
+      const choice = settingChoices(id).requested(executionChoiceKey(scope));
+      return choice?.method === "execution.set" ? choice.params : undefined;
+    },
+    chooseTemplates(id, templates) {
+      settingChoices(id).choose({
+        method: "projects.templates",
+        params: { templates },
+      });
+    },
+    requestedTemplates(id) {
+      const choice = settingChoices(id).requested("projects.templates");
+      return choice?.method === "projects.templates"
+        ? choice.params.templates
+        : undefined;
+    },
+    chooseInactive({ sidecarId, directory }, inactive) {
+      settingChoices(sidecarId).choose({
+        method: "projects.inactive",
+        params: { directory, inactive },
+      });
+    },
+    requestedInactive({ sidecarId, directory }) {
+      const choice = settingChoices(sidecarId).requested(
+        JSON.stringify(["projects.inactive", directory]),
+      );
+      return choice?.method === "projects.inactive"
+        ? choice.params.inactive
+        : undefined;
+    },
     stop() {
+      for (const owner of settingOwners.values()) owner.stop();
+      settingOwners.clear();
       for (const replica of programReplicas.values()) replica.stop();
       programReplicas.clear();
       for (const order of orders.values()) order.stop();

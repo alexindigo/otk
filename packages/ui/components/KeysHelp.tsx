@@ -15,14 +15,14 @@ import type { DialogGuard } from "../registries/shell.ts";
 export default function KeysHelp(props: {
   keymap: Keymap;
   ready: boolean;
+  pending: boolean;
   onSave(value: Record<string, string>): Promise<void>;
   onClose(): void;
   guard?(policy: DialogGuard): void;
 }): import("solid-js").Element {
   const [revision, setRevision] = createSignal(0),
     [editing, setEditing] = createSignal(""),
-    [error, setError] = createSignal(""),
-    [pending, setPending] = createSignal(false);
+    [error, setError] = createSignal("");
   let active = true;
   props.guard?.({ dirty: () => !!editing() });
   let status: { focus(): void } | undefined, resetButton!: HTMLButtonElement;
@@ -40,8 +40,7 @@ export default function KeysHelp(props: {
   const ports = useCommandPorts();
   const report = useOperationReporter();
   const save = async (value: Record<string, string>) => {
-    if (pending() || !props.ready) return;
-    setPending(true);
+    if (!props.ready) return;
     onSettled(() => status?.focus());
     setError("");
     try {
@@ -49,8 +48,6 @@ export default function KeysHelp(props: {
       if (active) setEditing("");
     } catch (error) {
       report(error, { actionLabel: "Saving keyboard shortcuts" });
-    } finally {
-      if (active) setPending(false);
     }
   };
   const rebind = ownedCommand(ports, {
@@ -130,7 +127,7 @@ export default function KeysHelp(props: {
         item's menu. Arrow keys, Home, End and typing navigate app menu actions.
       </p>
       <ScrollRegion
-        class={["otk-keys-list", { "is-pending": pending() }]}
+        class={["otk-keys-list", { "is-pending": props.pending }]}
       >
         <For each={rows()} keyed={(row) => row.id}>
           {(row) => (
@@ -190,7 +187,7 @@ export default function KeysHelp(props: {
       </ScrollRegion>
       <ActionSlot
         class="otk-key-actions"
-        pending={pending()}
+        pending={props.pending}
         pendingLabel="Saving shortcuts..."
         control={(control) => status = control}
         focusAction={() => {

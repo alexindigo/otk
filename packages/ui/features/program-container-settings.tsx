@@ -2,6 +2,7 @@
 import { For, Show } from "solid-js";
 import { instanceLabel, type ProgramTemplate } from "@otk/protocol";
 import { otherExecutionScope, type ProgramsReplica } from "@otk/client";
+import type { ExecutionSetting } from "@otk/protocol";
 import type {
   ExecutionProfile,
   ExecutionScope,
@@ -74,6 +75,7 @@ export function ProgramExecutionSettings(props: {
   templates: readonly ProgramTemplate[];
   connected: boolean;
   showStatus: boolean;
+  requested?(scope: ExecutionScope): ExecutionSetting | undefined;
   onChange(setting: ExecutionSet): void;
   onAction(
     action: "start" | "stop",
@@ -145,6 +147,7 @@ export function ProgramExecutionSettings(props: {
           {(item) => {
             const scope = () => item().scope;
             const entry = () => props.programs.execution(scope());
+            const requested = () => props.requested?.(scope());
             const profile = () =>
               props.programs.profile(entry()?.targetProfile);
             const projects = () => props.programs.overrides(scope());
@@ -154,7 +157,9 @@ export function ProgramExecutionSettings(props: {
                   name={item().name}
                   target={
                     <ExecutionPicker
-                      setting={entry()?.desired ?? { mode: "host" }}
+                      setting={requested() ?? entry()?.desired ??
+                        { mode: "host" }}
+                      unsettled={requested() !== undefined}
                       templates={props.templates}
                       readonly={!props.connected || !entry()}
                       onChange={(setting) =>

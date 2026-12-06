@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
+import { choicePaint, unsettled } from "./Unsettled.tsx";
 import "./PreferenceControls.css" with { type: "text" };
 import { type Element, For, onCleanup, Show } from "solid-js";
 import type { ActionControl, ActionOutcome } from "@otk/client";
@@ -124,11 +125,17 @@ export function SettingsToggle(props: {
   tooltip: string;
   checked: boolean;
   disabled?: boolean;
+  unsettled?: boolean;
   role?: "switch";
   onChange(value: boolean, restore: () => void): void;
 }): Element {
+  const paint = () => unsettled(choicePaint(!!props.unsettled));
   return (
-    <label class="otk-preference-toggle">
+    <label
+      class={["otk-preference-toggle", paint()?.class]}
+      aria-busy={paint()?.["aria-busy"]}
+      style={paint()?.style}
+    >
       <Checkbox
         name={props.name}
         role={props.role}

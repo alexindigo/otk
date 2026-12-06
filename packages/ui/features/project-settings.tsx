@@ -254,6 +254,7 @@ function ProjectExecution(
                   setting={setting()}
                   templates={editor.templates}
                   inherit={target()}
+                  unsettled={editor.saving}
                   readonly={!editor.editable}
                   onChange={editor.edit}
                 />

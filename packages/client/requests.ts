@@ -45,8 +45,12 @@ export interface ChoiceAdmission {
 }
 
 export interface RequestOptions {
-  /** An exact request consumed by a feature rather than fallback feedback. */
-  presentation?: "delivery" | "delivery-result" | "feature-owned";
+  /** No fallback notice; background work also skips browser reload custody. */
+  presentation?:
+    | "delivery"
+    | "delivery-result"
+    | "feature-owned"
+    | "background";
   signal?: AbortSignal;
   intent?: ClientIntent;
   owner?: string;
@@ -148,6 +152,18 @@ function hasChoiceCustody(
     isGuardedLayoutChoice(method, params);
 }
 
+function ownsChoiceAdmission(method: string): boolean {
+  return [
+    "prefs.set",
+    "programs.auto",
+    "execution.set",
+    "projects.inactive",
+    "projects.templates",
+    "project.update",
+    "permission.project.set",
+  ].includes(method);
+}
+
 /** One long-lived sidecar owner. It never turns elapsed time into a result. */
 export class RequestTracker {
   #clientID: string;
@@ -209,7 +225,7 @@ export class RequestTracker {
           ) continue;
           if (item.phase === "failed" || item.phase === "released") continue;
           if (
-            !this.#hasReloadCustody(item.method) ||
+            !this.#hasReloadCustody(item.method, item.presentation) ||
             hasChoiceCustody(item.method, undefined, item.presentation)
           ) continue;
           const restored = this.#create({
@@ -234,22 +250,27 @@ export class RequestTracker {
       }
     }
   }
-  #hasReloadCustody(method: string): boolean {
+  #hasReloadCustody(
+    method: string,
+    presentation: OperationState["presentation"],
+  ): boolean {
     // Reads belong to their consumer and leases to their connection. Only
-    // durable operations hand off to a new document, not bootstrap work.
-    return !method.startsWith("bootstrap.") &&
+    // durable operations hand off to a new document.
+    return presentation !== "background" && !method.startsWith("bootstrap.") &&
       requestMetadata.get(method)?.reloadCustody !== "feature" &&
       (this.options.kind?.(method) ?? "mutation") === "mutation";
   }
-  #save(): void {
+  #save(changed: Pending): void {
+    if (changed.state.presentation === "background") return;
     try {
       this.options.storage?.save({
         version: 1,
         server: this.options.server ?? "",
         clientID: this.clientID,
         operations: [...this.#pending.values()].filter((item) =>
-          active(item.state) && this.#hasReloadCustody(item.state.method) &&
-          !hasChoiceCustody(
+          active(item.state) &&
+          this.#hasReloadCustody(item.state.method, item.state.presentation) &&
+          !item.choice && !hasChoiceCustody(
             item.state.method,
             item.params,
             item.state.presentation,
@@ -275,8 +296,8 @@ export class RequestTracker {
       clientID: this.clientID,
       operations: [...this.#pending.values()].filter((item) =>
         item.state.phase !== "released" &&
-        this.#hasReloadCustody(item.state.method) &&
-        !hasChoiceCustody(
+        this.#hasReloadCustody(item.state.method, item.state.presentation) &&
+        !item.choice && !hasChoiceCustody(
           item.state.method,
           item.params,
           item.state.presentation,
@@ -316,7 +337,11 @@ export class RequestTracker {
       if (saved.state.ref.clientID !== this.clientID) {
         throw new Error("Reload request custody belongs to another tab");
       }
-      if (!this.#hasReloadCustody(saved.state.method)) continue;
+      if (
+        !this.#hasReloadCustody(saved.state.method, saved.state.presentation)
+      ) {
+        continue;
+      }
       if (
         hasChoiceCustody(
           saved.state.method,
@@ -358,7 +383,7 @@ export class RequestTracker {
         this.options.diagnostic?.(cause);
       }
     }
-    this.#save();
+    this.#save(item);
     for (const listener of new Set([...item.listeners, ...this.#listeners])) {
       try {
         listener();
@@ -569,7 +594,8 @@ export class RequestTracker {
     options: RequestOptions = {},
   ): Operation<unknown> {
     const intent = options.intent ?? this.intent();
-    const choice = hasChoiceCustody(method, params, options.presentation)
+    const choice = (hasChoiceCustody(method, params, options.presentation) ||
+        options.presentation === "feature-owned" && ownsChoiceAdmission(method))
       ? options.choice
       : undefined;
     const admission = choice?.admission;
@@ -648,9 +674,9 @@ export class RequestTracker {
     const release = () => item.operation.release();
     options.signal?.addEventListener("abort", release, { once: true });
     item.cleanup = () => options.signal?.removeEventListener("abort", release);
-    this.#save();
+    this.#save(item);
     if (options.signal?.aborted) item.operation.release();
-    else if (admission && requestMetadata.get(method)?.choiceCustody) {
+    else if (admission) {
       if (this.#connected) item.operation.retry();
       // While disconnected, connect joins this same tracked operation.
     } else this.#send({ t: "request", ref, method, params: item.params });
@@ -916,7 +942,10 @@ export class RequestTracker {
       }
     }
     this.#publish(item);
-    if (item.state.phase === "succeeded") this.#pending.delete(event.ref.key);
+    if (
+      item.state.phase === "succeeded" ||
+      item.state.phase === "failed" && item.state.presentation === "background"
+    ) this.#pending.delete(event.ref.key);
   }
   operations(owner?: string): Operation<unknown>[] {
     return [...this.#pending.values()].filter((item) =>
@@ -975,7 +1004,7 @@ export class RequestTracker {
       if (evidence === "absent" || evidence === "orphan") {
         item.operation.release();
         this.#pending.delete(item.state.ref.key);
-        this.#save();
+        this.#save(item);
       } else {
         item.state = { ...item.state, connection: "connected" };
         this.#publish(item);

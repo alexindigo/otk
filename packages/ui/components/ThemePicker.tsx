@@ -16,6 +16,7 @@ import ButtonFace from "./ButtonFace.tsx";
 export default function ThemePicker(props: {
   theme: ThemeEngine;
   ready: boolean;
+  pending: boolean;
   systemLightTheme: string;
   onSave(id: string): Promise<void>;
   onSystemLightSave(id: string): Promise<void>;
@@ -24,9 +25,8 @@ export default function ThemePicker(props: {
   guard?(policy: DialogGuard): void;
 }): Element {
   const [selected, setSelected] = createSignal(
-      props.theme.snapshot().committed,
-    ),
-    [pending, setPending] = createSignal(false);
+    props.theme.snapshot().committed,
+  );
   props.guard?.({
     dirty: () => selected() !== props.theme.snapshot().committed,
   });
@@ -56,7 +56,7 @@ export default function ThemePicker(props: {
     category: "Display",
     arguments: { type: "string" },
     run: (_ctx, id: string) => {
-      if (pending()) return;
+      if (props.pending) return;
       preview?.select(id);
       setSelected(id);
     },
@@ -76,16 +76,13 @@ export default function ThemePicker(props: {
     title: "Save theme",
     category: "Display",
     run: async () => {
-      if (pending() || !props.ready) return;
-      setPending(true);
+      if (props.pending || !props.ready) return;
       onSettled(() => status?.focus());
       try {
         await props.onSave(selected());
         if (active) cancel();
       } catch (error) {
         fail(error);
-      } finally {
-        if (active) setPending(false);
       }
     },
   });
@@ -102,7 +99,7 @@ export default function ThemePicker(props: {
         Preview a theme. Save to use it in connected tabs.
       </p>
       <div
-        class={["otk-theme-choices", { "is-pending": pending() }]}
+        class={["otk-theme-choices", { "is-pending": props.pending }]}
         role="group"
         aria-label="Theme choices"
       >
@@ -127,20 +124,9 @@ export default function ThemePicker(props: {
           name="systemLightTheme"
           label="Light theme used by System"
           value={props.systemLightTheme}
-          pending={!props.ready || pending()}
-          onValue={async (id) => {
-            if (!props.ready || pending()) return;
-            setPending(true);
-            onSettled(() => status?.focus());
-            try {
-              await props.onSystemLightSave(id);
-            } catch (error) {
-              fail(error);
-            } finally {
-              if (active) {
-                setPending(false);
-              }
-            }
+          pending={!props.ready}
+          onValue={(id) => {
+            if (props.ready) void props.onSystemLightSave(id).catch(fail);
           }}
           options={lightThemes.map((theme) => ({
             value: theme.id,
@@ -166,7 +152,7 @@ export default function ThemePicker(props: {
           Cancel
         </button>
         <ActionSlot
-          pending={pending()}
+          pending={props.pending}
           pendingLabel={`Saving ${
             choices.find((choice) => choice.id === selected())?.label ?? "theme"
           }...`}
