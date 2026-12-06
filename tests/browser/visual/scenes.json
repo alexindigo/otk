@@ -64,6 +64,7 @@
     "discovered-working",
     "transcript-compaction",
     "sidebar-worktrees",
+    "sidebar-run-clock",
     "cta-add-project",
     "cta-save-task",
     "cta-add-server",
@@ -4269,6 +4270,26 @@
           739,
           32,
           32
+        ]
+      ]
+    },
+    "sidebar-run-clock@1280": {
+      "sidebar": [
+        [
+          0,
+          0,
+          248,
+          800
+        ]
+      ]
+    },
+    "sidebar-run-clock@600": {
+      "sidebar": [
+        [
+          0,
+          0,
+          200,
+          800
         ]
       ]
     },
