@@ -74,7 +74,7 @@ async function buildTransition(page: Page) {
 const action = (
   state: TestState,
   action: "hold" | "release" | "freeze" | "thaw",
-  target?: "question-answered-native",
+  target?: "question-answered-native" | "sidebar-run-clock",
 ) =>
   state.controller.call("scenario", {
     lease: state.lease.lease,
@@ -142,12 +142,13 @@ async function captureCanonical(
     await state.product("prefs.set", { key: "theme", value: "otk-dark" });
     await state.product("prefs.set", { key: "animationsOff", value: true });
   }
-  const worktreeSidebar = scene === "sidebar-worktrees";
+  const narrowSidebar = scene === "sidebar-worktrees" ||
+    scene === "sidebar-run-clock";
   await state.product("layout.patch", {
     leftCollapsed: width === 600 && scene !== "project-inactive-held" &&
-      !worktreeSidebar,
+      !narrowSidebar,
     rightCollapsed: true,
-    leftWidth: worktreeSidebar && width === 600 ? 200 : 248,
+    leftWidth: narrowSidebar && width === 600 ? 200 : 248,
     rightWidth: 320,
     rightView: "sessions",
   });
@@ -428,6 +429,16 @@ async function captureCanonical(
         await page.evaluate(() =>
           (document.activeElement as HTMLElement)?.blur()
         );
+      });
+    case "sidebar-run-clock":
+      return await shot(["sidebar"], async () => {
+        await visitProject();
+        await open(parent);
+        await action(state, "hold", "sidebar-run-clock");
+        // 2.273 / D79: capture a working row and its muted run clock.
+        await expect(projectRow()).toHaveAttribute("data-rollup", "working");
+        await expect(projectVisit()).toHaveAttribute("data-tone", "muted");
+        await expect(projectVisit()).toBeVisible();
       });
     case "sidebar-worktrees":
       return await shot(["sidebar"], async () => {
