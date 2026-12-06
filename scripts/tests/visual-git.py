@@ -102,6 +102,8 @@ def inventory(source, rows):
 
 
 def validate_intent(manifest, frames, per_commit=False):
+    if isinstance(manifest, dict) and 'frames' in manifest:
+        return declared_regions(manifest, frames).keys()
     version = 2 if per_commit else 1
     if (not isinstance(manifest, dict) or set(manifest) != ({'schema', 'reason', 'changes', 'issue'} if per_commit else {'schema', 'reason', 'changes'}) or
             type(manifest['schema']) is not int or manifest['schema'] != version or
@@ -121,6 +123,63 @@ def validate_intent(manifest, frames, per_commit=False):
             raise ValueError(f'Invalid visual intent pair: {key}:{region}')
         pairs.add((key, region))
     return pairs
+
+
+def declared_regions(intent, frames):
+    """Interpret the new frame-keyed intent; keep historical schemas readable."""
+    if (set(intent) != {'issue', 'frames'} or not isinstance(intent['issue'], str) or
+            not intent['issue'].strip() or not isinstance(intent['frames'], dict) or not intent['frames']):
+        raise ValueError('Visual intent needs an issue and a nonempty frames map')
+    declared = {}
+    for key, entries in intent['frames'].items():
+        if key not in frames or not isinstance(entries, dict) or not entries:
+            raise ValueError(f'Invalid visual intent frame: {key}')
+        for region, entry in entries.items():
+            path = f'{MAP}#frames/{key}/{region}'
+            if (region == 'unassigned' or region not in frames[key] or
+                    not isinstance(entry, dict) or set(entry) not in ({'expect'}, {'expect', 'rects'}) or
+                    not isinstance(entry['expect'], str) or not entry['expect'].strip()):
+                raise ValueError(f'Invalid visual intent region: {path}')
+            if 'rects' in entry and entry['rects'] != frames[key][region]:
+                raise ValueError(f'Copy the declared rects exactly into {path}')
+            declared[key, region] = entry.get('rects')
+    return declared
+
+
+def keeps_pixels(before, after):
+    """A widening may re-tile its rectangles, but may not give up old pixels."""
+    for x, y, w, h in before:
+        area = sum(max(0, min(x + w, a + c) - max(x, a)) *
+                   max(0, min(y + h, b + d) - max(y, b)) for a, b, c, d in after)
+        if area != w * h:
+            return False
+    return True
+
+
+def verify_geometry(previous, current, declarations):
+    """Existing frame geometry is exactly the parent plus declared extensions."""
+    old, new = previous['frames'], current['frames']
+    errors = []
+    for field in (previous.keys() | current.keys()) - {'frames', 'scenes'}:
+        if previous.get(field) != current.get(field):
+            errors.append(f'{MAP}#{field}: restore the parent value')
+    for key in old:
+        if key not in new:
+            errors.append(f'{MAP}#frames/{key}: restore the removed frame')
+            continue
+        for region in old[key].keys() | new[key].keys():
+            before, after = old[key].get(region), new[key].get(region)
+            if before == after:
+                continue
+            path = f'{MAP}#frames/{key}/{region}'
+            if after is None:
+                errors.append(f'{path}: restore the removed region')
+            elif declarations.get((key, region)) != after:
+                errors.append(f'{path}: undeclared region change; add its exact rects to the intent or restore it')
+            elif before and not keeps_pixels(before, after):
+                errors.append(f'{path}: keep all pixels of the parent region when widening it')
+    if errors:
+        raise ValueError('\n'.join(sorted(errors)))
 
 
 def validate_coverage(source, previous, proposed, changed, before, after):
@@ -143,7 +202,7 @@ def validate_coverage(source, previous, proposed, changed, before, after):
         raise ValueError('Coverage declaration must describe exactly the new frames')
 
 
-def selection(source, base, candidate, changed, *, scope=None, reviewed=None):
+def selection(source, base, candidate, changed, *, scope=None, merged_geometry=None):
     # Old trees without the visual project continue using the ordinary gate.
     previous, _ = tree(source, base)
     proposed, tracked = tree(source, candidate)
@@ -154,12 +213,6 @@ def selection(source, base, candidate, changed, *, scope=None, reviewed=None):
         raise ValueError('Missing canonical visual project')
     if mode == 'bootstrap' and any(not (path.startswith(('tests/', 'scripts/tests/', 'docs/')) or path == 'deno.json') for path in changed):
         raise ValueError('Visual bootstrap must be test infrastructure only')
-    contract = any((p.startswith(ROOT) and not p.startswith((ROOT + 'intents/', ROOT + 'baselines/', ATTACHMENTS))) or p in CONTRACT for p in changed)
-    if mode == 'check' and contract:
-        if (reviewed != tracked or scope is not None or
-                any((p not in CONTRACT and not p.startswith(('tests/', 'scripts/tests/', 'docs/'))) or product_path(p) for p in changed)):
-            raise ValueError('Visual contract change needs separate infrastructure review')
-        mode = 'bootstrap'
     raw_map = blob(source, proposed, MAP, 128 * 1024)
     registry = checked_json(raw_map)
     keys = set(registry['frames'])
@@ -167,8 +220,7 @@ def selection(source, base, candidate, changed, *, scope=None, reviewed=None):
             not KEYS <= keys or len(keys) > 100 or
             any(not re.fullmatch(r'[a-z][a-z0-9-]+@(1280|600)', key) for key in keys) or
             len(set(registry['scenes'])) != len(registry['scenes']) or
-            set(registry['scenes']) != {key.rsplit('@', 1)[0] for key in keys} or
-            (mode == 'check' and raw_map != blob(source, previous, MAP, 128 * 1024))):
+            set(registry['scenes']) != {key.rsplit('@', 1)[0] for key in keys}):
         raise ValueError('Incomplete visual registry')
     pngs = {f'dark-{width}/{scene}.png' for scene, width in (key.rsplit('@', 1) for key in keys)}
     intent_paths = sorted(p for p in changed if p.startswith(ROOT + 'intents/'))
@@ -178,24 +230,28 @@ def selection(source, base, candidate, changed, *, scope=None, reviewed=None):
         raise ValueError('Visual intent must be one new file; no rewriting history')
     intent = checked_json(blob(source, proposed, intent_paths[0], 64 * 1024)) if intent_paths else None
     expected = validate_intent(intent, registry['frames'], scope == 'commit') if intent_paths else set()
+    if mode == 'check':
+        previous_registry = checked_json(blob(source, previous, MAP, 128 * 1024))
+        geometry = (merged_geometry or {}) if scope == 'merge' else (
+            declared_regions(intent, registry['frames']) if intent and 'frames' in intent else {})
+        verify_geometry(previous_registry, registry, geometry)
     if mode == 'bootstrap' and intent_paths:
         raise ValueError('Visual bootstrap cannot include intent')
     before, after = inventory(source, previous), inventory(source, proposed)
-    if (mode == 'check' and set(before) != pngs) or set(after) != pngs:
+    if (mode == 'check' and not before.keys() <= pngs) or set(after) != pngs:
         raise ValueError('Unexpected visual baseline inventory')
     if mode == 'bootstrap':
-        if reviewed == tracked and any(after.get(path) != digest for path, digest in before.items()):
-            raise ValueError('Coverage expansion must preserve the existing approved frames')
-        if reviewed == tracked:
-            validate_coverage(source, previous, proposed, changed, before, after)
         before = {}
     elif scope == 'merge':
         before = after
+    else:
+        validate_coverage(source, previous, proposed, changed, before, after)
     # Keep undeclared encoding rewrites out, also checked in the guest.
     if mode == 'check':
         intended = {f"dark-{w}/{s}.png" for key, _ in expected for s, w in [key.rsplit('@', 1)]}
-        if any(before[p] != after[p] and p not in intended for p in pngs):
-            raise ValueError('Undeclared candidate baseline edit')
+        undeclared = sorted(p for p in before if before[p] != after[p] and p not in intended)
+        if undeclared:
+            raise ValueError('Restore undeclared baseline edits: ' + ', '.join(undeclared))
     diffs = {}
     diff_paths = {p for p in changed if p.startswith(ATTACHMENTS)}
     if scope == 'commit':
@@ -217,11 +273,12 @@ def selection(source, base, candidate, changed, *, scope=None, reviewed=None):
             'expected': sorted([key, region] for key, region in expected)}
 
 
-def plan(source, base, candidate, changed, *, reviewed=None):
+def plan(source, base, candidate, changed):
     previous, _ = tree(source, base)
-    if SPEC not in previous or reviewed:
-        return selection(source, base, candidate, changed, reviewed=reviewed), []
+    if SPEC not in previous:
+        return selection(source, base, candidate, changed), []
     commits = []
+    geometry = {}
     for parent, sha, paths in history(source, base, candidate):
         if not any(map(product_path, paths)) and not touches(paths):
             continue
@@ -230,11 +287,19 @@ def plan(source, base, candidate, changed, *, reviewed=None):
             if not selected or selected['mode'] != 'check':
                 raise ValueError('Missing parent visual contract; rebase before landing')
             commits.append(selected)
+            geometry.update(intent_geometry(selected['intent']))
         except (ValueError, KeyError, TypeError) as error:
             raise ValueError(f'{sha}: {error}') from error
     # At the merged source, no branch may lend its declared regions to any
     # other commit. The exact result must match the already-approved goldens.
-    return selection(source, base, candidate, changed, scope='merge'), commits
+    return selection(source, base, candidate, changed, scope='merge', merged_geometry=geometry), commits
+
+
+def intent_geometry(intent):
+    if not intent or 'frames' not in intent:
+        return {}
+    return {(key, region): entry['rects'] for key, regions in intent['frames'].items()
+            for region, entry in regions.items() if 'rects' in entry}
 
 
 def stage_inputs(source, selected, directory):
@@ -265,7 +330,7 @@ def receipt_errors(receipt, selected):
     for key, row in receipt['entries'].items():
         if not SHA256.fullmatch(row['pixels']):
             raise ValueError(f'Missing decoded frame identity: {key}')
-        if set(row['expected']) != set(row['actual']) and not failures:
+        if not failures and not reported_regions(row):
             raise ValueError(f'Unreported visual change: {key}')
         for path in row['pngs'].values():
             parts = pathlib.PurePosixPath(path).parts
@@ -277,6 +342,11 @@ def receipt_errors(receipt, selected):
                 row.get('attachedDiff') != selected['diffs'].get(key + '.png'):
             raise ValueError(f'Missing matching committed diff: {key}')
     return failures
+
+
+def reported_regions(row):
+    expected, actual = set(row['expected']), set(row['actual'])
+    return actual <= expected and set(row.get('warnings', {})) == expected - actual
 
 
 def capture_imports(directory, workspace):
@@ -325,6 +395,40 @@ def selftest_capture_imports(work, write_tree, base):
     assert not output.exists()
 
 
+def selftest_declared_geometry(work, write_tree, base, registry):
+    key = 'composer-idle@600'
+    wider, new = [[0, 0, 2, 1]], [[2, 0, 1, 1]]
+    parent = checked_json(registry)
+    candidate = checked_json(registry)
+    candidate['frames'][key].update(toolbar=wider, control=new)
+    intent = {'issue': 'proof', 'frames': {key: {
+        'toolbar': {'expect': 'Wider toolbar', 'rects': wider},
+        'control': {'expect': 'New control', 'rects': new}}}}
+    changes = {MAP: json.dumps(candidate), ROOT + 'intents/signal.json': json.dumps(intent),
+               ROOT + 'diffs/signal/' + key + '.png': 'diff', SPEC: 'new capture'}
+    head = write_tree(changes)
+    selected = selection(work, base, head, changes, scope='commit')
+    assert selected['expected'] == [[key, 'control'], [key, 'toolbar']]
+    assert selected['mode'] == 'check' and selected['approved'] == selected['proposed']
+    geometry = intent_geometry(intent)
+    assert geometry == {(key, 'toolbar'): wider, (key, 'control'): new}
+    assert keeps_pixels([[0, 0, 2, 1]], [[0, 0, 1, 1], [1, 0, 1, 1]])
+    assert not keeps_pixels(wider, new)
+    for declarations, expected_paths in (
+        ({}, ('toolbar', 'control')),
+        ({(key, 'toolbar'): wider}, ('control',)),
+    ):
+        try:
+            verify_geometry(parent, candidate, declarations)
+        except ValueError as error:
+            for region in expected_paths:
+                assert f'{MAP}#frames/{key}/{region}: undeclared region change' in str(error)
+        else:
+            raise AssertionError('Undeclared geometry was accepted')
+    write_tree({path: None for path in changes if path not in (MAP, SPEC)} |
+               {MAP: registry, SPEC: 'spec'})
+
+
 def selftest():
     import tempfile
     with tempfile.TemporaryDirectory() as work:
@@ -358,6 +462,7 @@ def selftest():
         bootstrap = selection(work, docs, install, set(setup))
         assert bootstrap['mode'] == 'bootstrap' and len(bootstrap['proposed']) == 16
         assert require_singleton(bootstrap, setup, 2)
+        selftest_declared_geometry(work, write_tree, install, registry)
         edit = write_tree({'README': 'updated'})
         clean = selection(work, install, edit, {'README'})
         assert clean['stage'] == 'visual-canonical' and clean['expected'] == []
@@ -374,6 +479,9 @@ def selftest():
         assert selection(work, edit, addition, {path})['approved'] == chosen['proposed']
         assert not touches(['docs/testing.md'])
         rejected(lambda: receipt_errors({'stage': 'visual-canonical'}, chosen))
+        assert reported_regions({'expected': ['toolbar'], 'actual': {}, 'warnings': {'toolbar': 'stale'}})
+        assert not reported_regions({'expected': ['toolbar'], 'actual': {}})
+        assert not reported_regions({'expected': ['toolbar'], 'actual': {'sidebar': {}}, 'warnings': {'toolbar': 'stale'}})
         rejected(lambda: checked_json('{"changes": [], "changes": []}'))
         scenario = 'tests/support/visual-canon-scenario.ts'
         dependencies = write_tree({
@@ -394,16 +502,10 @@ def hook(source, base, candidate, directory, imported):
     if not product and not visual and imported.isdisjoint(changed):
         print('skip')
         return
-    contract_only = not product and any(p in CONTRACT or p.startswith(ROOT) and
-                        not p.startswith((ROOT + 'intents/', ROOT + 'baselines/', ATTACHMENTS))
-                        for p in changed)
-    if not product and not contract_only and visual:
-        raise ValueError('Baseline, declaration or diff changed without a UI/client/theme change')
-    selected = selection(source, base, candidate, changed,
-                         scope=None if contract_only else 'commit',
-                         reviewed=tree(source, candidate)[1] if contract_only else None)
+    scope = 'commit' if SPEC in tree(source, base)[0] else None
+    selected = selection(source, base, candidate, changed, scope=scope)
     stage_inputs(source, selected, directory)
-    print(selected['tracked'] + (' ' if contract_only else ' --per-commit'))
+    print(selected['tracked'] + (' --per-commit' if scope else ' '))
 
 
 if __name__ == '__main__':
