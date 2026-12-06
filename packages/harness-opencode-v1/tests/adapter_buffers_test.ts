@@ -220,11 +220,17 @@ for (
             });
             await waitFor(() => buffers.size === 0);
             await new Promise((resolve) => setTimeout(resolve, 75));
-            assertEquals(
-              ops.slice(before).filter((op) => op.op === "part.blocks").length,
-              outcome === "session deleted" ? 1 : 0,
-              "Only accepted session deletion releases its tail before disposal",
+            const changes = ops.slice(before).filter((op) =>
+              op.op === "part.blocks"
             );
+            const terminal = outcome === "session deleted" ||
+              outcome === "generation reset";
+            assertEquals(changes.length, terminal ? 1 : 0);
+            if (terminal) {
+              assert(
+                JSON.stringify(changes[0].blocks).includes("pending tail"),
+              );
+            }
             break;
           }
         }

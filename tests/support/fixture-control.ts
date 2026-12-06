@@ -182,13 +182,15 @@ export const profiles = {
   "fail-teardown": "v1",
 } as const;
 export type Profile = keyof typeof profiles;
-const renderEndTargets = [
+export const renderEndTargets = [
   "complete",
   "aborted",
   "error",
-  "idle",
   "delete",
+  "idle",
+  "owner-loss",
 ] as const;
+export type RenderEnding = typeof renderEndTargets[number];
 export interface Commands {
   start: { profile: Profile; version: string };
   beginTest: { identity: string };
@@ -280,7 +282,7 @@ export interface Commands {
       | "trail-decisions"
       | "trail-delivery"
       | "trail-overflow"
-      | (typeof renderEndTargets)[number];
+      | RenderEnding;
   };
   stop: Record<string, never>;
 }

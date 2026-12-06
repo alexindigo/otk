@@ -60,7 +60,10 @@ export interface HarnessSink {
   ): boolean;
   content(sessionID: string, op: ContentOp, clock?: ContentClock): void;
   /** Storage-only native mutation; does not create a subscription or a frame. */
-  heldContent?(sessionID: string, op: ContentOp): void;
+  heldContent?(
+    sessionID: string,
+    op: import("./transcript-publication.ts").TranscriptObservation,
+  ): void;
   /** An authoritative change without a renderable replacement yet. */
   heldRepair?(sessionID: string, target: HeldRepair): void;
   bootstrapComplete(): void;

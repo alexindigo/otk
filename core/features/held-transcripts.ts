@@ -1,15 +1,33 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   compareMessages,
-  type ContentOp,
   isAssistantTerminal,
   type Message,
   MESSAGE_WINDOW_SIZE,
-  type MessagePage,
   reduceMessage,
 } from "@otk/protocol";
 import type { HeldTranscriptKey, HeldTranscripts } from "@otk/store";
 import type { HeldRepair } from "@otk/harness";
+import {
+  heldOperation,
+  heldPageItems,
+  type RawHeldContent,
+  type RawHeldPage,
+} from "../held-transcript-input.ts";
+
+function decodeHeld(body: string): Message {
+  const message = JSON.parse(body) as Message;
+  // A legacy row may contain an old published prefix. It has no append
+  // authority on this (or any future) connection.
+  return {
+    ...message,
+    parts: message.parts.map((part) => {
+      if (part.kind !== "text" && part.kind !== "reasoning") return part;
+      const { stream: _stream, pending: _pending, ...settled } = part;
+      return settled;
+    }),
+  };
+}
 
 /** Compose the protocol codec with the sidecar's one durable window owner. */
 export class HeldTranscriptWindow {
@@ -20,10 +38,10 @@ export class HeldTranscriptWindow {
   }
 
   messages(key: HeldTranscriptKey): Message[] {
-    return this.store.read(key).map(({ body }) => JSON.parse(body) as Message);
+    return this.store.read(key).map(({ body }) => decodeHeld(body));
   }
 
-  save(
+  #save(
     key: HeldTranscriptKey,
     messages: Message[],
     generation = this.directory.generation(key),
@@ -52,47 +70,45 @@ export class HeldTranscriptWindow {
     );
   }
 
-  newest(key: HeldTranscriptKey, page: MessagePage, generation: number): void {
-    const first = page.items[0];
-    const ids = new Set(page.items.map(({ id }) => id));
+  newest(key: HeldTranscriptKey, page: RawHeldPage, generation: number): void {
+    if (!this.directory.current(key, generation)) return;
+    const previous = this.messages(key);
+    const items = heldPageItems(page, previous);
+    const first = items[0];
+    const ids = new Set(items.map(({ id }) => id));
     const older = page.older === null
       ? []
-      : this.messages(key).filter((row) =>
+      : previous.filter((row) =>
         !ids.has(row.id) && (!first || compareMessages(row, first) < 0)
       );
-    this.save(key, [...older, ...page.items], generation);
+    this.#save(key, [...older, ...items], generation);
   }
 
-  content(key: HeldTranscriptKey, op: ContentOp, existing = false): void {
-    // Native adapters deliver the cut via heldRepair before they acquire the
-    // optional revert detail. Do not reapply the cut to that trimmed window.
-    if (
-      op.op !== "message.upsert" && op.op !== "message.remove" &&
-      op.op !== "message.clock" && op.op !== "part.upsert" &&
-      op.op !== "part.remove" && op.op !== "part.blocks" &&
-      op.op !== "task.progress"
-    ) return;
+  content(
+    key: HeldTranscriptKey,
+    input: RawHeldContent,
+    existing = false,
+  ): void {
+    const op = heldOperation(input);
+    if (op.op !== "message.upsert" && op.op !== "message.remove") {
+      this.store.update(key, op.messageID, (body) => {
+        const previous = decodeHeld(body);
+        const next = reduceMessage(previous, op);
+        return next === previous ? body : JSON.stringify(next);
+      });
+      return;
+    }
     const id = op.op === "message.upsert" ? op.message.id : op.messageID;
     const messages = this.messages(key);
     const at = messages.findIndex((row) => row.id === id);
     if (at < 0 && existing) return;
     const previous = messages[at];
-    let next: Message | undefined;
-    try {
-      next = reduceMessage(previous, op);
-    } catch (error) {
-      // Without the exact stream base the delta cannot be spliced. The live
-      // client retains its own recovery path; the held row is not current.
-      if (
-        op.op !== "part.blocks" || !(error instanceof Error) ||
-        error.message !== "stream-gap"
-      ) throw error;
-    }
+    const next = reduceMessage(previous, op);
     if (next === previous) return;
     if (at < 0 && next) messages.push(next);
     else if (at >= 0 && next) messages[at] = next;
     else if (at >= 0) messages.splice(at, 1);
-    this.save(key, messages);
+    this.#save(key, messages);
   }
 
   invalidate(key: HeldTranscriptKey, target: HeldRepair): void {
@@ -113,6 +129,6 @@ export class HeldTranscriptWindow {
       const at = messages.findIndex(({ id }) => id === target.boundaryID);
       remaining = at < 0 ? [] : messages.slice(0, at);
     }
-    if (remaining.length !== messages.length) this.save(key, remaining);
+    if (remaining.length !== messages.length) this.#save(key, remaining);
   }
 }

@@ -541,6 +541,7 @@ export class OpencodeV2ServerAdapter implements Harness {
         }
       },
       stop: async () => {
+        publication.ownerLost();
         // Retire the publication port synchronously before joining any read.
         this.#sink = undefined;
         await this.#deliveries?.stop();

@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  type Harness,
-  HarnessError,
-  type HarnessSink,
-  type TranscriptIngress,
-} from "@otk/harness";
+import { type Harness, HarnessError, type HarnessSink } from "@otk/harness";
+import type { TranscriptPublication } from "./transcript-publication.ts";
 import { resolve } from "@std/path";
 import type { InstanceDigest } from "./digest/runtime.ts";
 import type { InstancePublication, OwnershipMap } from "./index/ownership.ts";
@@ -69,7 +65,15 @@ type ContainerState = {
   failure?: PublicFailure;
   existingSessionsOnly?: boolean;
 };
-type TranscriptTerminalPort = Pick<TranscriptIngress, "sessionEnded">;
+type TranscriptPort = Pick<
+  TranscriptPublication,
+  | "bindRetention"
+  | "retain"
+  | "rawPage"
+  | "heldPreview"
+  | "ownerLost"
+  | "sessionEnded"
+>;
 
 /** One adapter lifetime, irrespective of native connect/reconnect state. */
 export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
@@ -90,6 +94,7 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
   }
   set connectionState(state: HarnessState) {
     if (this.#connectionState === state) return;
+    if (this.#connectionState === "connected") this.settleTranscript();
     this.#connectionState = state;
     this.#providerGeneration = randomID();
   }
@@ -113,7 +118,7 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
     readonly descriptor: D,
     readonly harness: Harness,
     readonly digest?: InstanceDigest,
-    private readonly transcript?: TranscriptTerminalPort,
+    readonly transcript?: TranscriptPort,
   ) {}
 
   get generation(): number {
@@ -198,8 +203,15 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
   }
 
   retirePublications(): void {
+    this.settleTranscript();
     this.#inventoryListeners.clear();
     this.#publicationLifetime.abort();
+  }
+
+  settleTranscript(): void {
+    if (this.#status !== "idle" && this.publication().active()) {
+      this.transcript?.ownerLost();
+    }
   }
 
   observeSessionTerminal(id: string, state: "idle" | "deleted"): void {
@@ -238,6 +250,7 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
       if (this.status === "starting") this.#status = "started";
     } catch (error) {
       if (this.status === "starting") {
+        this.settleTranscript();
         this.#status = "failed";
         const reason = error instanceof FailureCause ||
             error instanceof OperationFailure
@@ -301,7 +314,7 @@ export class InstanceRegistry<D extends InstanceIdentity = InstanceIdentity> {
     harness: Harness,
     digest?: InstanceDigest,
     readonly expandable = false,
-    transcript?: TranscriptTerminalPort,
+    transcript?: TranscriptPort,
   ) {
     this.default = this.add(descriptor, harness, digest, transcript);
   }
@@ -310,7 +323,7 @@ export class InstanceRegistry<D extends InstanceIdentity = InstanceIdentity> {
     descriptor: D,
     harness: Harness,
     digest?: InstanceDigest,
-    transcript?: TranscriptTerminalPort,
+    transcript?: TranscriptPort,
   ): InstanceRuntime<D> {
     if (this.#records.has(descriptor.id)) {
       throw new Error(`Duplicate instance: ${descriptor.id}`);
@@ -364,7 +377,7 @@ export class InstanceRegistry<D extends InstanceIdentity = InstanceIdentity> {
   /** Small / standalone compositions have no native startup configuration. */
   static standalone(
     harness: Harness,
-    transcript?: TranscriptTerminalPort,
+    transcript?: TranscriptPort,
   ): InstanceRegistry {
     return new InstanceRegistry(
       {

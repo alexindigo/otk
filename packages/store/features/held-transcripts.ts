@@ -60,6 +60,30 @@ export class HeldTranscripts {
     ).all(instanceID, sessionID) as unknown as HeldTranscriptBody[];
   }
 
+  /** A part mutation cannot change window membership or ordering. */
+  update(
+    key: HeldTranscriptKey,
+    id: string,
+    change: (body: string) => string,
+  ): void {
+    const { instanceID, sessionID } = key;
+    const table = this.db.connection;
+    const row = table.prepare(
+      `SELECT body, generation FROM held_transcript_messages
+       WHERE instance_id = ? AND session_id = ? AND message_id = ?`,
+    ).get(instanceID, sessionID, id);
+    if (typeof row?.body !== "string") return;
+    const next = change(row.body);
+    if (row.body === next) return;
+    this.db.write(() => {
+      if (!this.current(key, Number(row.generation))) return;
+      table.prepare(
+        `UPDATE held_transcript_messages SET body = ?
+         WHERE instance_id = ? AND session_id = ? AND message_id = ?`,
+      ).run(next, instanceID, sessionID, id);
+    });
+  }
+
   replace(
     { instanceID, sessionID }: HeldTranscriptKey,
     entries: readonly HeldTranscriptEntry[],

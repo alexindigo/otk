@@ -1061,6 +1061,7 @@ export class OpencodeV1Adapter implements Harness {
   }
   #stop(): Promise<void> {
     if (this.#stopping) return this.#stopping;
+    this.publication.ownerLost();
     this.#run?.controller.abort();
     this.#controller?.abort();
     this.#stopping = this.#shutdown().finally(() => {
@@ -1734,6 +1735,12 @@ export class OpencodeV1Adapter implements Harness {
     return !this.#stopped && this.#controller === controller &&
       !controller.signal.aborted;
   }
+  #disconnect(controller: AbortController): void {
+    if (this.#controller === controller && !controller.signal.aborted) {
+      this.publication.disconnect();
+    }
+    controller.abort();
+  }
   async #loop(signal: AbortSignal): Promise<void> {
     const backoff = new Backoff(this.cfg.harness.reconnectmax);
     while (!signal.aborted) {
@@ -1746,11 +1753,10 @@ export class OpencodeV1Adapter implements Harness {
         this.#selectionIntents.clear();
         this.#releaseRevert();
         this.#tasks.release();
-        this.publication.disconnect();
       }, { once: true });
       const watchdog = new Watchdog(
         this.cfg.harness.heartbeattimeout * 1000,
-        () => controller.abort(),
+        () => this.#disconnect(controller),
         this.#watchdogTimers,
       );
       let chain = Promise.resolve(), bootstrapping = false, ready = false;
@@ -1805,7 +1811,7 @@ export class OpencodeV1Adapter implements Harness {
                 if (this.#current(controller)) {
                   this.diagnostic("warn", "bootstrap", error);
                 }
-                controller.abort();
+                this.#disconnect(controller);
               });
             } else if (event.payload.type !== "server.heartbeat") {
               if (!ready) {
@@ -1845,7 +1851,7 @@ export class OpencodeV1Adapter implements Harness {
           },
           (error) => this.diagnostic("warn", "harness event", error),
           () => {
-            if (bootstrapping && !ready) controller.abort();
+            if (bootstrapping && !ready) this.#disconnect(controller);
           },
         );
       } catch (error) {
@@ -1854,7 +1860,7 @@ export class OpencodeV1Adapter implements Harness {
         }
       } finally {
         watchdog.stop();
-        controller.abort();
+        this.#disconnect(controller);
         await chain;
         await review;
         buffered.length = 0;
@@ -2607,6 +2613,7 @@ export class OpencodeV1Adapter implements Harness {
       }
     }
     if (type === "server.instance.disposed") {
+      this.publication.ownerLost();
       this.publication.release();
       this.#transcript.invalidate();
       this.#abortCommands();
@@ -2618,7 +2625,7 @@ export class OpencodeV1Adapter implements Harness {
         await this.#bootstrap(controller);
       } catch (error) {
         // A failed authoritative bootstrap remains a connection-level failure.
-        controller.abort();
+        this.#disconnect(controller);
         throw error;
       }
       if (this.#current(controller)) sink.bootstrapComplete();
@@ -3129,6 +3136,9 @@ export class OpencodeV1Adapter implements Harness {
       });
       return;
     }
+    const cutoff = this.#reverts.get(sessionID),
+      messageID = info?.id || raw?.messageID || String(p.messageID || "");
+    if (cutoff && messageID && messageID >= cutoff) return;
     if (
       type === "message.updated" && info?.role === "assistant" &&
       !assistantSettled(info)
@@ -3310,9 +3320,6 @@ export class OpencodeV1Adapter implements Harness {
       }
       return;
     }
-    const cutoff = this.#reverts.get(sessionID),
-      messageID = info?.id || raw?.messageID || String(p.messageID || "");
-    if (cutoff && messageID && messageID >= cutoff) return;
     const content = (op: ContentOp) => {
       if (this.#current(controller) && this.publication.subscribed(sessionID)) {
         sink.content(sessionID, op);

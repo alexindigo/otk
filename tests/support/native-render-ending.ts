@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { type Info, mapMessage, type RawPart } from "@otk/harness-opencode-v1";
 import { partID as v2PartID } from "@otk/harness-opencode-v2-server";
+import {
+  type RenderEnding as RenderTarget,
+  renderEndTargets,
+} from "./fixture-control.ts";
 
-export type RenderEnding = "complete" | "aborted" | "error" | "delete" | "idle";
+export type RenderEnding = Exclude<RenderTarget, "owner-loss">;
 
 export interface NativeRenderEvent {
   type: string;
@@ -112,12 +116,11 @@ function v1RenderSourceRef(info: Info, part: RawPart) {
   return mapped && "source" in mapped ? mapped.source?.ref : undefined;
 }
 
-/** An isolated test can observe the raw native input, then let exactly one
- * stock terminal fact through the adapter's ordinary event ingress. Suppressed
- * events are never replayed after idle or delete. */
+/** Observe raw input, then admit one stock terminal fact or cut the SSE owner
+ * without admitting any terminal fact. Suppressed events are not replayed. */
 export function nativeRenderEndingControl() {
   let sessionID: string | undefined;
-  let target: RenderEnding | undefined;
+  let target: RenderTarget | undefined;
   let terminal: { type: string; error?: unknown } | undefined;
   let earlyTerminal: string | undefined;
   const deltas: NonNullable<ReturnType<typeof nativeRenderDelta>>[] = [];
@@ -141,17 +144,8 @@ export function nativeRenderEndingControl() {
         `Native reply had already started settling: ${earlyTerminal}`,
       );
     }
-    switch (ending) {
-      case "complete":
-      case "aborted":
-      case "error":
-      case "idle":
-      case "delete":
-        target = ending;
-        return;
-      default:
-        throw new Error("Unknown native render terminal");
-    }
+    target = renderEndTargets.find((candidate) => candidate === ending);
+    if (!target) throw new Error("Unknown native render terminal");
   }
 
   function drop(event: NativeRenderEvent): boolean {
@@ -204,6 +198,7 @@ export function nativeRenderEndingControl() {
     arm,
     drop,
     release,
+    blocksEventStream: () => target === "owner-loss",
     observe: () => ({
       sessionID,
       target,

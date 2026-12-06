@@ -990,10 +990,19 @@ Deno.test("final application entries compose public kit modules and keep reflect
     ),
     ["@otk/store"],
   );
+  const instances = await read("core/instances.ts");
+  // The instance holds an injected core port, not a runtime dependency on the
+  // publication implementation. Keep all other composition edges explicit.
+  assert(
+    instances.includes(
+      'import type { TranscriptPublication } from "./transcript-publication.ts";',
+    ),
+  );
   assertEquals(
-    imports(await read("core/instances.ts")),
+    imports(instances),
     [
       "@otk/harness",
+      "./transcript-publication.ts",
       "@std/path",
       "./digest/runtime.ts",
       "./index/ownership.ts",

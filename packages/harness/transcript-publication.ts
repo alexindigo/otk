@@ -35,6 +35,8 @@ export interface TranscriptIngress {
     decoratePart?: (part: Part, messageID: string) => Part,
   ): void;
   publish(id: string, op: TranscriptObservation): void;
+  /** Apply a delivered native mutation to already held rows without fanout. */
+  retain(id: string, op: TranscriptObservation): void;
   open(
     id: string,
     messageID: string,
@@ -96,6 +98,7 @@ export interface TranscriptIngress {
   outputEnd(messageID: string): number | undefined;
   subscribed(id: string): boolean;
   subscriptions(id: string, count: number): void;
+  ownerLost(): void;
   disconnect(): void;
   rebind(retained: Retained): void;
   resetClock(id?: string): void;
