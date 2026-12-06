@@ -214,9 +214,9 @@ test.describe("native picker choices", () => {
         exact: true,
       }),
     ).toBeVisible();
-    await expect(page.locator(".otk-model-picker [role=status]")).toHaveCount(
-      0,
-    );
+    // CodeRabbit #391: the polite live region stays mounted when settled.
+    await expect(page.locator(".otk-model-picker [role=status]:visible"))
+      .toHaveCount(0);
     const reads = () =>
       frames.sent.filter(({ frame }) =>
         ["models.list", "catalogs.watch", "catalogs.refresh"].includes(

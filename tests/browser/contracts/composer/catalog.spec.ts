@@ -255,7 +255,9 @@ for (
           await open();
           await picker.getByRole("button", { name: "Retry", exact: true })
             .click();
-          await expect(picker.locator("[role=alert], [role=status]"))
+          // CodeRabbit #391: Retry settles the status without unmounting its
+          // polite live region. The picker still must not render an alert.
+          await expect(picker.locator("[role=alert], [role=status]:visible"))
             .toHaveCount(0);
           await expect(picker.locator(".otk-picker-name > span").first())
             .toHaveText("Available model");
