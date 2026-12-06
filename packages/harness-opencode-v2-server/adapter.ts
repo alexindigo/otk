@@ -762,6 +762,7 @@ export class OpencodeV2ServerAdapter implements Harness {
             ...this.#shells.keys(nativeID),
           ],
           fresh: this.#activityCurrent,
+          shellsComplete: this.#activityCurrent,
           items: [
             ...(runID
               ? [{
