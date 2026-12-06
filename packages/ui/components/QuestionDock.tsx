@@ -443,7 +443,7 @@ function Request(
               </button>
               <PrimaryAction
                 state={primaryState()}
-                class="otk-primary otk-pill otk-question-primary"
+                class="otk-pill otk-question-primary"
                 ref={(element) => {
                   advance = element;
                 }}

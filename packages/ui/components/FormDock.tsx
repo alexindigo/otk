@@ -157,7 +157,7 @@ export default function FormDock(
                   tooltip={form.state.review
                     ? "Form answers - send the reviewed answers to the requester."
                     : "Form answers - review your entries before sending."}
-                  class="otk-primary otk-pill"
+                  class="otk-pill"
                   onInvoke={() => void answer()}
                 />
                 <Show
