@@ -4,10 +4,13 @@ import { resolve } from "@std/path";
 import type { InstanceDigest } from "./digest/runtime.ts";
 import type { InstancePublication, OwnershipMap } from "./index/ownership.ts";
 import {
+  FailureCause,
   type HarnessInstance,
   type HarnessState,
+  OperationFailure,
   type ProgramContainerStatus,
   type PublicFailure,
+  publicFailureReason,
   randomID,
 } from "@otk/protocol";
 
@@ -56,14 +59,15 @@ type StartResource = {
   stop(): Promise<void>;
 };
 type ResourceStatus = "attempted" | "started";
+type ContainerState = {
+  status: ProgramContainerStatus;
+  failure?: PublicFailure;
+  existingSessionsOnly?: boolean;
+};
 
 /** One adapter lifetime, irrespective of native connect/reconnect state. */
 export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
-  container?: {
-    status: ProgramContainerStatus;
-    failure?: PublicFailure;
-    existingSessionsOnly?: boolean;
-  };
+  container?: ContainerState;
 
   /** Connection readiness and admission lifetime are separate. Dormant
    * profiles may still serve cached reads but never acquire active inventory. */
@@ -97,6 +101,7 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
     { resource: StartResource; status: ResourceStatus }
   >();
   #stopping?: Promise<void>;
+  #startFailure?: OperationFailure;
 
   constructor(
     readonly descriptor: D,
@@ -110,6 +115,32 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
   get status(): InstanceStatus {
     return this.#status;
   }
+  /** Connected is the adapter's post-bootstrap edge, not merely start() returning. */
+  get nativeReady(): boolean {
+    return this.#status === "started" && this.serving &&
+      this.connectionState === "connected";
+  }
+
+  nativeUnavailable(): OperationFailure | undefined {
+    if (this.#startFailure) return this.#startFailure;
+    const container = this.container;
+    if (
+      this.publicationSignal.aborted || container &&
+        container.status !== "starting" && container.status !== "restarting" &&
+        container.status !== "running"
+    ) {
+      return this.#nativeRejection(container?.failure?.facts?.reason);
+    }
+  }
+
+  #nativeRejection(
+    reason = "The requested harness instance is not ready. No work was sent.",
+  ) {
+    return new OperationFailure("rejected", "instance.unavailable", undefined, {
+      reason: publicFailureReason(reason),
+    });
+  }
+
   get initialInventoryPending(): boolean {
     return !!this.digest && !this.#initialInventory;
   }
@@ -193,7 +224,24 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
       });
       if (this.status === "starting") this.#status = "started";
     } catch (error) {
-      if (this.status === "starting") this.#status = "failed";
+      if (this.status === "starting") {
+        this.#status = "failed";
+        const reason = error instanceof FailureCause ||
+            error instanceof OperationFailure
+          ? error.facts?.reason
+          : undefined;
+        this.#startFailure = new OperationFailure(
+          "rejected",
+          "instance.start-failed",
+          error,
+          {
+            reason: publicFailureReason(
+              reason ??
+                "The requested harness instance failed to start. No work was sent.",
+            ),
+          },
+        );
+      }
       throw error;
     }
   }
