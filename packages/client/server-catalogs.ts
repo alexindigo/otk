@@ -4,9 +4,15 @@ import {
   type CommandOption,
   createCatalogCodecs,
   LEGACY_CATALOG_INSTANCE,
+  type PublicFailure,
   type ServerFrame,
 } from "@otk/protocol";
 import type { SidecarConnection } from "./connection.ts";
+import {
+  operationFailure,
+  type OperationReportPort,
+} from "./failure-features.ts";
+import { RequestFailure } from "./failures.ts";
 import type { ClientIndex } from "./index.ts";
 import type { ProjectSelection } from "./project-navigation.ts";
 import type { Selection } from "./session.ts";
@@ -24,10 +30,56 @@ import {
   type FrecencyCatalogLease,
 } from "./frecency-catalogs.ts";
 
+/** A directory catalog's notices go through the Notice Center (addendum 2):
+ * raised from the kind's published failure, whose identity the sidecar keeps
+ * across its retries, and retired when that failure clears. */
+export function catalogNotices(
+  sidecarId: string,
+  report: OperationReportPort,
+): (
+  directory: string,
+  scope: string,
+  failure: PublicFailure | undefined,
+) => void {
+  const live = new Map<string, () => void>();
+  return (directory, scope, failure) => {
+    const key = JSON.stringify([directory, scope]);
+    live.get(key)?.();
+    live.delete(key);
+    if (!failure) return;
+    const retire = report(operationFailure(
+      new RequestFailure({
+        ...failure,
+        facts: {
+          actionLabel: scope === "watch"
+            ? "Preparing project choices"
+            : `Loading ${scope}`,
+          target: { sidecarId, directory },
+          ...failure.facts,
+        },
+      }),
+      {
+        notice: {
+          cause: JSON.stringify(["catalog", sidecarId, failure.diagnosticID]),
+          revision: failure.diagnosticID,
+        },
+      },
+    ));
+    if (retire) live.set(key, retire);
+  };
+}
+
+/** A read attempt's failure is evidence; the notice follows the catalog. */
+function catalogDiagnostic(cause: unknown): void {
+  console.warn("Catalog read failed", cause);
+}
+
 export function createServerCatalogs(o: {
   factory: StateFactory;
   index: Pick<ClientIndex, "getMetadata">;
   error?: (cause: unknown) => void;
+  /** The Notice Center's delivery for catalog notices. */
+  reportOperation?: OperationReportPort;
   pageReady?: (
     project: ProjectSelection,
     release: () => void,
@@ -68,7 +120,10 @@ export function createServerCatalogs(o: {
       owner = createDirectoryCatalogs({
         codecs: createCatalogCodecs(),
         factory,
-        diagnostic: o.error,
+        diagnostic: o.reportOperation ? catalogDiagnostic : o.error,
+        ...(o.reportOperation
+          ? { noticed: catalogNotices(id, o.reportOperation) }
+          : {}),
         supportsChoice: (kind) => {
           const value = server(id);
           const capabilities = value?.roster
@@ -152,7 +207,7 @@ export function createServerCatalogs(o: {
         if (visibleCatalog?.directory !== lease) return;
         void lease.warm(["models", "agents", "commands", "skills"]).catch((
           cause,
-        ) => o.error?.(cause));
+        ) => (o.reportOperation ? catalogDiagnostic : o.error)?.(cause));
       };
       const stopReady = (o.pageReady ?? ((_project, ready) => ready()))(
         project,
