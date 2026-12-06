@@ -84,6 +84,10 @@ test("D113: hydrate cannot delay foreground interactive or bulk admission", asyn
   }
 });
 
+test("D113: retained list serves the foreground without native inventory", () => {
+  assertEquals(digestRequestPriority({ t: "retained.list" }), "interactive");
+});
+
 test("digest request priority preserves provider read intent", () => {
   for (
     const priority of ["user", "attention", "visible", "background"] as const

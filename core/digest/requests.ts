@@ -16,6 +16,7 @@ type ScheduledDigestCommand =
       | "deleted"
       | "transcript"
       | "detail"
+      | "retained.list"
       | "deleteIntent";
   };
 
@@ -33,6 +34,7 @@ export function digestRequestPriority(
     case "deleted":
     case "transcript":
     case "detail":
+    case "retained.list":
     case "deleteIntent":
       return "interactive";
   }

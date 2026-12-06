@@ -645,6 +645,19 @@ export class DigestBridge implements DigestPort {
       },
     );
   }
+  async retainedList(
+    input: import("@otk/protocol").SessionListInput,
+    signal: AbortSignal,
+  ): Promise<SessionMetadata[]> {
+    signal.throwIfAborted();
+    await this.start();
+    return await this.#request(
+      { t: "retained.list", input },
+      signal,
+      (message) =>
+        message.t === "retained.list" ? { value: message.items } : undefined,
+    );
+  }
   async read<K extends keyof ProviderReadKinds>(
     kind: K,
     input: ProviderReadKinds[K]["input"],

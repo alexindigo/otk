@@ -48,6 +48,11 @@ import {
 } from "./harness-selection.ts";
 import { ProgramContainerRuntime } from "./core/features/program-container-runtime.ts";
 import { operationDiagnostic } from "./core/requests/failures.ts";
+import {
+  startupDigestIdle,
+  type StartupPhase,
+  startupPhases,
+} from "./core/startup-phases.ts";
 let memo: ServiceConfig | undefined;
 export function config(): ServiceConfig {
   return memo ??= loadConfig({
@@ -61,10 +66,13 @@ export async function start(
   diagnostics?: ServingDiagnostics,
   signal?: AbortSignal,
   diagnostic: DiagnosticSink = diagnosticsLog(cfg.log.level),
+  phase?: StartupPhase,
 ): Promise<CoreServer> {
   const env = Deno.env.toObject();
   const templates = await loadContainerTemplates(env);
+  phase?.("templates-loaded");
   const selected = await selectHarness(cfg.harness, env, signal);
+  phase?.("harness-selected");
   const instance = describeInstance(cfg, selected, env);
   const index = new IndexStore(diagnostics?.section);
   let instances: InstanceRegistry<InstanceDescriptor>;
@@ -149,6 +157,15 @@ export async function start(
       diagnostic,
       diagnostics,
     );
+    if (instance.id === "host" && phase) {
+      const stopProgress = digest.bridge.observeProgress(
+        function progress(values) {
+          if (!startupDigestIdle(values)) return;
+          phase?.("digest-first-idle-sample");
+          stopProgress();
+        },
+      );
+    }
     let dispatchReportAt = 0;
     const makeInner = () =>
       new OpencodeV2ServerAdapter(
@@ -175,8 +192,12 @@ export async function start(
             diagnostic("info", `native dispatch (${instance.id})`, pressure);
           }
         },
+        descriptorPhase(instance.id),
       );
     return { digest, makeInner };
+  }
+  function descriptorPhase(id: string): StartupPhase | undefined {
+    return id === "host" ? phase : undefined;
   }
   const upgrades = instance.kind === "opencode-v1"
     ? (() => {
@@ -292,6 +313,7 @@ export async function start(
     }
   }
   programContainers.projectLegacyFailure(instances!);
+  phase?.("instances-discovered");
   return await startApplication(
     cfg,
     instances!,
@@ -303,6 +325,7 @@ export async function start(
       diagnostics: diagnostics?.section,
       diagnostic,
       signal,
+      phase,
     },
   );
 }
@@ -327,6 +350,7 @@ if (import.meta.main && Deno.args[0] === "bind-legacy-other") {
   let app: CoreServer | undefined;
   let stopping: Promise<void> | undefined;
   let diagnostic = diagnosticsLog("info");
+  const phase = startupPhases((...args) => diagnostic(...args));
   const fail = (error: unknown) => {
     diagnostic("warn", "OTK", error);
     Deno.exitCode = 1;
@@ -343,7 +367,8 @@ if (import.meta.main && Deno.args[0] === "bind-legacy-other") {
   try {
     const cfg = config();
     diagnostic = diagnosticsLog(cfg.log.level);
-    app = await start(cfg, undefined, lifetime.signal, diagnostic);
+    phase("config-loaded");
+    app = await start(cfg, undefined, lifetime.signal, diagnostic, phase);
     const roots = cfg.images.roots;
     diagnostic(
       "info",
