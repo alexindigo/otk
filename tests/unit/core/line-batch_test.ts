@@ -2,7 +2,7 @@
 import { assert, assertEquals } from "@std/assert";
 import type { AssistantMessage, ContentOp } from "@otk/protocol";
 import { markdown, StreamBuffers } from "@otk/content";
-import { ManualClock } from "../../../tests/support/manual-clock.ts";
+import { ManualClock } from "../../support/manual-clock.ts";
 
 const part = {
   kind: "text" as const,
@@ -45,7 +45,7 @@ Deno.test("transport suspension retains trusted source, retires timers and rebin
   }
 });
 
-Deno.test("live buffers publish complete lines while the raw source retains the partial line", () => {
+Deno.test("lineBatch publishes complete lines while the raw source retains the partial line", () => {
   const clock = new ManualClock();
   using _timers = clock.install();
   const buffers = new StreamBuffers(), events: ContentOp[] = [];

@@ -16,7 +16,7 @@ import {
 } from "@otk/harness-opencode-v1";
 import { createOpencodeV1Upgrade } from "./core/features/session-ids.ts";
 import { createOpencodeV2Upgrade } from "./core/features/opencode-v2-upgrade.ts";
-import { StreamBuffers } from "@otk/content";
+import { TranscriptPublication } from "./core/transcript-publication.ts";
 import { IndexStore } from "./core/index/store.ts";
 import { InstanceDigest } from "./core/digest/runtime.ts";
 import type { ServingDiagnostics } from "./core/diagnostics.ts";
@@ -78,7 +78,7 @@ export async function start(
   let instances: InstanceRegistry<InstanceDescriptor>;
   const bindProfile = (profile: DockerProfile) => {
     const descriptor = describeContainer(cfg.state.path, profile, env);
-    const { digest, makeInner } = v2(descriptor);
+    const { digest, makeInner, transcript } = v2(descriptor);
     const lifecycle = createDockerHarness({
       config: descriptor.docker,
       statePath: cfg.state.path,
@@ -92,7 +92,7 @@ export async function start(
       ? { kind: "other", id: OTHER_CONTAINER_PROGRAM }
       : profile.owner;
     return programContainers.add({
-      instance: instances.add(descriptor, lifecycle, digest),
+      instance: instances.add(descriptor, lifecycle, digest, transcript),
       lifecycle,
       scope,
       generation: profile.generation,
@@ -167,6 +167,7 @@ export async function start(
       );
     }
     let dispatchReportAt = 0;
+    const transcript = new TranscriptPublication(cfg.messages);
     const makeInner = () =>
       new OpencodeV2ServerAdapter(
         {
@@ -177,6 +178,7 @@ export async function start(
           catalogs: cfg.catalogs,
           attachments: cfg.attachments,
         },
+        transcript,
         "initialService" in native ? native.initialService : undefined,
         (error) => diagnostic("warn", `opencode V2 (${instance.id})`, error),
         fetch,
@@ -194,7 +196,7 @@ export async function start(
         },
         descriptorPhase(instance.id),
       );
-    return { digest, makeInner };
+    return { digest, makeInner, transcript };
   }
   function descriptorPhase(id: string): StartupPhase | undefined {
     return id === "host" ? phase : undefined;
@@ -220,9 +222,10 @@ export async function start(
         diagnostic,
         diagnostics,
       );
+      const transcript = new TranscriptPublication(cfg.messages);
       const backend = new OpencodeV1Adapter(
         { ...cfg, harness: instance.native },
-        new StreamBuffers(),
+        transcript,
         fetch,
         digest.bridge,
         diagnostic,
@@ -232,16 +235,18 @@ export async function start(
         backend,
         digest,
         true,
+        transcript,
       );
       return [createOpencodeV1Upgrade(opencodeV1SessionID.legacy)];
     })()
     : (() => {
-      const { digest, makeInner } = v2(instance);
+      const { digest, makeInner, transcript } = v2(instance);
       instances = new InstanceRegistry<InstanceDescriptor>(
         instance,
         makeInner(),
         digest,
         true,
+        transcript,
       );
       return [createOpencodeV2Upgrade(digest.bridge, {
         source: (value) => {

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../support/transcript-publication.ts";
 import {
   assert,
   assertEquals,
@@ -49,6 +50,7 @@ Deno.test({
           harness: settings.harness,
           messages: settings.messages,
         },
+        testPublication(settings.messages),
         undefined,
         () => {},
         async (input, init) => {
@@ -199,6 +201,7 @@ Deno.test({
           harness: settings.harness,
           messages: settings.messages,
         },
+        testPublication(settings.messages),
         undefined,
         () => {},
         (input, init) => {
@@ -380,6 +383,7 @@ Deno.test({
           harness: settings.harness,
           messages: settings.messages,
         },
+        testPublication(settings.messages),
         await discoverV2(native.serviceFile),
         (error) => errors.push(String(error)),
         async (input, init) => {
@@ -484,7 +488,7 @@ Deno.test({
         serviceFile: native.serviceFile,
         harness: settings.harness,
         messages: settings.messages,
-      });
+      }, testPublication(settings.messages));
       resources().defer("V2 API-only adapter", () => apiOnly.core.stop());
       await apiOnly.core.start({
         ...sink,
@@ -599,7 +603,7 @@ Deno.test({
         serviceFile: native.serviceFile,
         harness: settings.harness,
         messages: settings.messages,
-      });
+      }, testPublication(settings.messages));
       resources().defer("V2 ancestry adapter", () => adapter.core.stop());
       await adapter.core.start({
         index,
@@ -741,6 +745,7 @@ Deno.test({
           harness: settings.harness,
           messages: settings.messages,
         },
+        testPublication(settings.messages),
         undefined,
         () => {},
         async (input, init) => {
@@ -863,6 +868,7 @@ Deno.test({
           harness: settings.harness,
           messages: settings.messages,
         },
+        testPublication(settings.messages),
         undefined,
         (error) => {
           if (error instanceof OperationFailure) unavailable++;

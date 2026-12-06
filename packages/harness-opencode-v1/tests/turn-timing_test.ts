@@ -1,53 +1,57 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assertEquals } from "@std/assert";
 import { TurnTimingAccumulator } from "@otk/harness";
 import { timingEvidence } from "../turn-timing.ts";
 import { mapMessage } from "../map.ts";
 import { OpencodeV1Adapter } from "../adapter.ts";
-import { StreamBuffers } from "@otk/content";
 import { cfg } from "../../../tests/support/config.ts";
 
 Deno.test("V1 terminal page without an end does not install a recovering stream", async () => {
-  const adapter = new OpencodeV1Adapter(cfg(), new StreamBuffers(), (input) => {
-    const path = new URL(String(input)).pathname;
-    if (path === "/session/s") {
-      return Promise.resolve(
-        Response.json({
-          id: "s",
-          directory: "/p",
-          projectID: "p",
-          title: "S",
-          time: { created: 1, updated: 2 },
-        }),
-      );
-    }
-    return Promise.resolve(Response.json(
-      path.endsWith("/message")
-        ? [{
-          info: {
-            id: "m",
-            sessionID: "s",
-            role: "assistant",
-            agent: "build",
-            providerID: "p",
-            modelID: "m",
-            time: { created: 1 },
-            error: {
-              name: "MessageAbortedError",
-              data: { message: "Interrupted" },
+  const adapter = new OpencodeV1Adapter(
+    cfg(),
+    testPublication(cfg().messages),
+    (input) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/session/s") {
+        return Promise.resolve(
+          Response.json({
+            id: "s",
+            directory: "/p",
+            projectID: "p",
+            title: "S",
+            time: { created: 1, updated: 2 },
+          }),
+        );
+      }
+      return Promise.resolve(Response.json(
+        path.endsWith("/message")
+          ? [{
+            info: {
+              id: "m",
+              sessionID: "s",
+              role: "assistant",
+              agent: "build",
+              providerID: "p",
+              modelID: "m",
+              time: { created: 1 },
+              error: {
+                name: "MessageAbortedError",
+                data: { message: "Interrupted" },
+              },
             },
-          },
-          parts: [{
-            id: "p",
-            messageID: "m",
-            sessionID: "s",
-            type: "text",
-            text: "Interrupted body.",
-          }],
-        }]
-        : [],
-    ));
-  });
+            parts: [{
+              id: "p",
+              messageID: "m",
+              sessionID: "s",
+              type: "text",
+              text: "Interrupted body.",
+            }],
+          }]
+          : [],
+      ));
+    },
+  );
   try {
     const page = await adapter.core.listMessages("opcv1-s", {});
     const message = page.items[0];

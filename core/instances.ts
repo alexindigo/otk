@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type Harness, HarnessError, type HarnessSink } from "@otk/harness";
+import {
+  type Harness,
+  HarnessError,
+  type HarnessSink,
+  type TranscriptIngress,
+} from "@otk/harness";
 import { resolve } from "@std/path";
 import type { InstanceDigest } from "./digest/runtime.ts";
 import type { InstancePublication, OwnershipMap } from "./index/ownership.ts";
@@ -64,6 +69,7 @@ type ContainerState = {
   failure?: PublicFailure;
   existingSessionsOnly?: boolean;
 };
+type TranscriptTerminalPort = Pick<TranscriptIngress, "sessionEnded">;
 
 /** One adapter lifetime, irrespective of native connect/reconnect state. */
 export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
@@ -107,6 +113,7 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
     readonly descriptor: D,
     readonly harness: Harness,
     readonly digest?: InstanceDigest,
+    private readonly transcript?: TranscriptTerminalPort,
   ) {}
 
   get generation(): number {
@@ -193,6 +200,12 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
   retirePublications(): void {
     this.#inventoryListeners.clear();
     this.#publicationLifetime.abort();
+  }
+
+  observeSessionTerminal(id: string, state: "idle" | "deleted"): void {
+    if (this.#status !== "idle" && this.publication().active()) {
+      this.transcript?.sessionEnded(id, state);
+    }
   }
 
   /** Register cleanup before an upgrade can acquire any adapter resource. */
@@ -288,14 +301,16 @@ export class InstanceRegistry<D extends InstanceIdentity = InstanceIdentity> {
     harness: Harness,
     digest?: InstanceDigest,
     readonly expandable = false,
+    transcript?: TranscriptTerminalPort,
   ) {
-    this.default = this.add(descriptor, harness, digest);
+    this.default = this.add(descriptor, harness, digest, transcript);
   }
 
   add(
     descriptor: D,
     harness: Harness,
     digest?: InstanceDigest,
+    transcript?: TranscriptTerminalPort,
   ): InstanceRuntime<D> {
     if (this.#records.has(descriptor.id)) {
       throw new Error(`Duplicate instance: ${descriptor.id}`);
@@ -318,7 +333,12 @@ export class InstanceRegistry<D extends InstanceIdentity = InstanceIdentity> {
         }
       }
     }
-    const instance = new InstanceRuntime(descriptor, harness, digest);
+    const instance = new InstanceRuntime(
+      descriptor,
+      harness,
+      digest,
+      transcript,
+    );
     this.#records.set(descriptor.id, instance);
     for (const added of this.#added) added(instance);
     return instance;
@@ -342,7 +362,10 @@ export class InstanceRegistry<D extends InstanceIdentity = InstanceIdentity> {
   }
 
   /** Small / standalone compositions have no native startup configuration. */
-  static standalone(harness: Harness): InstanceRegistry {
+  static standalone(
+    harness: Harness,
+    transcript?: TranscriptTerminalPort,
+  ): InstanceRegistry {
     return new InstanceRegistry(
       {
         id: "standalone",
@@ -350,6 +373,9 @@ export class InstanceRegistry<D extends InstanceIdentity = InstanceIdentity> {
         pluginNamespace: harness.core.kind,
       },
       harness,
+      undefined,
+      false,
+      transcript,
     );
   }
 }

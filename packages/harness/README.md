@@ -65,6 +65,13 @@ database or UI dependency. `DigestPort.transcriptMetadata` is a cancellable
 scalar-only worker read for the latest user header, requested turn boundaries
 and optional rollback creation clock.
 
+Composition injects one `TranscriptIngress` per native producer. It receives raw
+streaming text and accepted lifecycles before numbering operations. Adapters
+still decide which native records, reads and recoveries are authoritative. An
+HTTP checkpoint can replace the published view but cannot authorize a native
+delta append. Browser events, page overlays and reconnect suffixes all use the
+producer's same publication checkpoint.
+
 `ContentReplay.version(id)` supplies the producer generation and
 session-boundary revision on every page. `invalidate(id?)` advances that ordered
 version, retires captures and returns the notice for `HarnessSink.invalidate`.

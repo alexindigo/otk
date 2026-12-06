@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import type { ContentOp } from "@otk/protocol";
 import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
-import { StreamBuffers } from "@otk/content";
 import { requireCapability } from "@otk/harness";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
@@ -76,7 +76,11 @@ test("native pending permission events own normalized family reads and removal w
       ),
     );
   };
-  const adapter = new Opencode1Adapter(settings, new StreamBuffers(), fetcher),
+  const adapter = new Opencode1Adapter(
+      settings,
+      testPublication(settings.messages),
+      fetcher,
+    ),
     ops: ContentOp[] = [];
   const emit = (type: string, properties: Record<string, unknown>) =>
     stream.enqueue(

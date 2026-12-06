@@ -242,20 +242,38 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
     const ownership = options.ownership ??
       new OwnershipMap(new SessionOwners(store), diagnostic);
     index.bindProjectOwners(ownership, instance.descriptor.id);
-    // The index's accepted lifetime change opens or closes a held generation:
-    // a deletion fences old reads and writes, an authoritative resurrection
-    // opens a new generation instead of reusing the old one.
-    const stopHeld = index.observe((entry, previous) => {
-      const held = options.heldTranscripts;
-      if (!held || !!entry.deleted === !!previous?.deleted) return;
-      const instanceID = ownership.get(entry.id);
-      if (instanceID) {
-        const key = { instanceID, sessionID: entry.id };
-        if (entry.deleted) held.store.purge(key);
-        else held.directory.accept(key, false);
-      }
-    });
-    sources.push({ listen: () => () => {}, close: stopHeld });
+    const stopTranscriptObservation = index.observe(
+      function observeTranscriptTerminal(entry, previous) {
+        const held = options.heldTranscripts;
+        const deleted = !!entry.deleted;
+        const deletionChanged = deleted !== !!previous?.deleted;
+        const idle = !deleted && previous && !previous.deleted &&
+          entry.status === "idle" && entry.activityAuthority === "current" &&
+          (previous.status !== "idle" ||
+            previous.activityAuthority !== "current");
+        const terminal = deleted && deletionChanged
+          ? "deleted"
+          : idle
+          ? "idle"
+          : undefined;
+        if (!terminal && (!held || !deletionChanged)) return;
+        const instanceID = ownership.get(entry.id);
+        if (instanceID === undefined) return;
+        // Number the last trusted text before deleting the held copy or
+        // allowing the index to enqueue the accepted terminal change.
+        if (
+          terminal && (entry.owner === undefined || entry.owner === instanceID)
+        ) {
+          instances.get(instanceID)?.observeSessionTerminal(entry.id, terminal);
+        }
+        if (held && deletionChanged) {
+          const key = { instanceID, sessionID: entry.id };
+          if (deleted) held.store.purge(key);
+          else held.directory.accept(key, false);
+        }
+      },
+    );
+    sources.push({ listen: () => () => {}, close: stopTranscriptObservation });
     rpc.bindSessions(instances, ownership);
     const coordinator = requests = new RequestCoordinator({
       registry: rpc,

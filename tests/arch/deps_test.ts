@@ -1011,7 +1011,6 @@ Deno.test("final application entries compose public kit modules and keep reflect
     // V0 adds a second selected native adapter; application remains the root.
     [
       "@otk/harness-opencode-v1",
-      "@otk/content",
       "@otk/harness-opencode-v2-server",
       "@otk/harness-opencode-docker",
       "@otk/protocol",

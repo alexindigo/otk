@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assert, assertEquals } from "@std/assert";
 import { createTranscriptProjection } from "@otk/client";
 import type { ContentOp, MessagePolicy } from "@otk/protocol";
@@ -81,6 +82,7 @@ function fixture(
     },
   };
   const value = new Transcript({
+    publication: testPublication(),
     client: () => client,
     policy,
     facts: async () => {
@@ -189,13 +191,12 @@ Deno.test("V2 Source recovery keeps a longer native checkpoint instead of substi
   try {
     const page = await f.value.page(sessionID),
       message = page.items.find((m) => m.id === finalID)!;
-    f.value.buffers.upsert(sessionID, finalID, {
+    f.value.publication.open(sessionID, finalID, {
       id: `${finalID}:text:0`,
       kind: "text",
-      blocks: [],
       synthetic: false,
     }, "Projection");
-    f.value.buffers.rebind(() => "recovery");
+    f.value.publication.rebind(() => {});
     const source = await f.value.source(
       sessionID,
       message.source!.ref!,
