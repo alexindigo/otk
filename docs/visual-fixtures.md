@@ -50,6 +50,13 @@ requires the actual parent target, the pending button, and the still-running
 reply. It uses the existing toolbar bounds and seeds the visible project visit
 at 1280 px.
 
+The `cta-*` scenes open the actual primary-action surfaces. The coverage
+declaration identifies the action shown in each frame. Authentication uses
+isolated sidecars with test-only settings; the provider dialogs use the public
+provider capability. The terminal command is staged, not executed. The CTA
+region is confined to the action button and its focus outline; the rest of the
+frame remains checked.
+
 The `display-dialog` and `image-dialog` region maps cover the frame and shadow
 at both the original top alignment and the centered position. Where the dialog
 shadow overlaps the crumbs or right panel, the dialog owns those pixels.

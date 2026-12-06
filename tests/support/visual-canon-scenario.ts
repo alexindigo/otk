@@ -37,6 +37,7 @@ import { compactedMessages } from "./visual-compaction.ts";
 import { seedRecoveredRetry } from "./visual-recovered-retry.ts";
 import { failedRunMessages } from "./visual-run-failed.ts";
 import { sidebarWorktreeSeeds } from "./visual-worktrees.ts";
+import { visualCtaProvider } from "./visual-cta-provider.ts";
 import {
   visualCompletionCommands,
   visualCompletionFiles,
@@ -86,14 +87,17 @@ const question = {
 
 /** An isolated deterministic harness behind the same shipped app and RPCs. */
 export async function visualCanonScenario(
-  profile: "canonical" | "completion" | "desktop" = "canonical",
+  profile: "canonical" | "completion" | "desktop" | "cta" = "canonical",
 ) {
   const root = await fixture();
   const rich = profile === "desktop";
+  const cta = profile === "cta";
+  const originIsPrinted = cta &&
+    Deno.env.get("OTK_TEST_STACK_ID")?.endsWith("-visual-cta-add-server@1280");
   const completionCatalog = profile === "completion";
   const now = () => VISUAL_TIME - 1_000;
   let environment: Readonly<Record<string, string>> | undefined;
-  if (rich) {
+  if (rich || cta) {
     // This controller is a dedicated process for the desktop visual fixture.
     // Fix the wall clock before constructing the real stores so a real
     // projects.visit RPC uses the same time as the seeded visit. Keep actual
@@ -278,29 +282,30 @@ export async function visualCanonScenario(
     }],
   };
   const childMessages: Message[] = [childPrompt];
+  const parentMessages: Message[] = [{
+    id: "visual-parent-message",
+    sessionID: VISUAL_PARENT,
+    role: "user",
+    time: { created: VISUAL_TIME - 300_000 },
+    agent: "build",
+    model: selection,
+    variant: "high",
+    parts: [{
+      id: "visual-parent-text",
+      kind: "text",
+      synthetic: false,
+      blocks: [{
+        b: "paragraph",
+        inline: [{ i: "text", text: "Transcript for otk" }],
+      }],
+    }],
+  }];
   const f = await inboxBrowserFixture(
     root,
     [],
     {
       [VISUAL_REVIEW]: richMessages,
-      [VISUAL_PARENT]: [{
-        id: "visual-parent-message",
-        sessionID: VISUAL_PARENT,
-        role: "user",
-        time: { created: VISUAL_TIME - 300_000 },
-        agent: "build",
-        model: selection,
-        variant: "high",
-        parts: [{
-          id: "visual-parent-text",
-          kind: "text",
-          synthetic: false,
-          blocks: [{
-            b: "paragraph",
-            inline: [{ i: "text", text: "Transcript for otk" }],
-          }],
-        }],
-      }],
+      [VISUAL_PARENT]: parentMessages,
       [VISUAL_CHILD]: childMessages,
     },
     undefined,
@@ -322,7 +327,8 @@ export async function visualCanonScenario(
     {
       environment,
       now,
-      programContainers: rich
+      port: originIsPrinted ? 46245 : undefined,
+      programContainers: rich || cta
         ? new ProgramContainerRuntime(
           "debian",
           [{
@@ -375,6 +381,11 @@ export async function visualCanonScenario(
         }
       },
       capabilities: {
+        ...(cta
+          ? {
+            providers: visualCtaProvider(Date.now() + 60 * 60 * 1000),
+          }
+          : {}),
         promptDelivery: true,
         permissions: {
           listPermissions: (sessionID) =>
@@ -646,6 +657,7 @@ export async function visualCanonScenario(
           nativeQuestion = false;
           answered = undefined;
           childMessages.splice(0, childMessages.length, childPrompt);
+          parentMessages.splice(1);
           if (desktop && richMessages.length > 2) {
             richMessages.length = 2;
             f.update(VISUAL_REVIEW, { status: "idle" });
@@ -662,6 +674,35 @@ export async function visualCanonScenario(
           return await client.rpc(frame.params.method, frame.params.params);
         case "observe":
           return { demands: [...demands] };
+        case "auxiliary": {
+          if (!cta) {
+            throw new Error("Authentication pose requires the CTA profile");
+          }
+          const kind = frame.params.kind;
+          if (kind !== "setup" && kind !== "password") {
+            throw new Error("Unsupported canonical authentication pose");
+          }
+          const auth = kind === "setup" ? { type: "" } : {
+            type: "password",
+            username: "tester",
+            password: "visual-fixture-password",
+            secretkey: "visual-fixture-key-000000000000000",
+          };
+          const authRoot = await resources().tempDir("visual-auth-");
+          const peer = await inboxBrowserFixture(
+            authRoot,
+            [],
+            {},
+            undefined,
+            undefined,
+            {
+              auth,
+              capabilities: {},
+              now,
+            },
+          );
+          return { url: peer.url };
+        }
         case "scenario": {
           const action = frame.params.action;
           if (action === "seed-visual-compaction") {
@@ -693,6 +734,25 @@ export async function visualCanonScenario(
               await client.rpc("projects.visit", { directory, active: true });
             }
             return worktrees;
+          }
+          if (frame.params.target === "visual-terminal-paste") {
+            if (!cta) throw new Error("Terminal pose requires the CTA profile");
+            parentMessages.push({
+              ...reviewReply,
+              id: "terminal-paste-reply",
+              sessionID: VISUAL_PARENT,
+              replyTo: "visual-parent-message",
+              parts: [{
+                id: "terminal-paste-text",
+                kind: "text",
+                synthetic: false,
+                blocks: [{
+                  b: "paragraph",
+                  inline: [{ i: "code", text: "printf review" }],
+                }],
+              }],
+            });
+            return null;
           }
           if (frame.params.sessionID === VISUAL_CHILD && action === "succeed") {
             await seedRecoveredRetry(

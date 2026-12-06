@@ -74,10 +74,14 @@ export class Controller {
   }
   async start(profile: Profile = "ordinary"): Promise<this> {
     await mkdir(this.root, { recursive: true });
+    const nativeVisual = profile === "project-settings" &&
+      this.identity === "visual-cta-save-project@1280";
     if (
       this.#container && profile !== "contract-visual-canon" &&
       profile !== "contract-visual-completion" &&
-      profile !== "contract-visual-desktop"
+      profile !== "contract-visual-cta" &&
+      profile !== "contract-visual-desktop" &&
+      !nativeVisual
     ) {
       throw new Error(
         "The hook container serves only the canonical visual profile",
@@ -89,7 +93,15 @@ export class Controller {
         JSON.stringify({ unit: this.unit, root: this.root }) + "\n",
       );
     }
-    const environment = Object.entries(process.env).filter(([key, value]) =>
+    // Canonical visuals prepare web assets only. The native project fixture
+    // uses its existing source-sidecar route, not an empty binary pathname.
+    const { OTK_TEST_BINARY: preparedBinary, ...rest } = process.env;
+    const fixtureEnvironment = nativeVisual && !preparedBinary
+      ? rest
+      : process.env;
+    const environment = Object.entries(fixtureEnvironment).filter((
+      [key, value],
+    ) =>
       value !== undefined && (
         key.startsWith("OTK_TEST_") ||
         ["PATH", "TMPDIR", "PLAYWRIGHT_BROWSERS_PATH", "DENO_DIR", "HOME"]
@@ -106,7 +118,7 @@ export class Controller {
       ? spawn(controller[0], controller.slice(1), {
         cwd: join(process.cwd(), "../.."),
         env: {
-          ...process.env,
+          ...fixtureEnvironment,
           OTK_TEST_CONTROLLER_RECORD: join(this.root, "owned.json"),
           OTK_TEST_STACK_ID: `${process.env.OTK_TEST_RUN}-${this.identity}`,
           OTK_TEST_LOG_ROOT: this.root,

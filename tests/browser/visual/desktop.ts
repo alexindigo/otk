@@ -16,7 +16,13 @@ import {
 } from "../pages/terminal.ts";
 import { type Rect, withRegisteredTaskStrip } from "./regions.ts";
 import { registry, type visualRun } from "./artifacts.ts";
-import { hiddenRequest, hideRequest, viewConversation } from "./fixtures.ts";
+import {
+  hiddenRequest,
+  hideRequest,
+  measureButtonRegions,
+  surfaceRegion,
+  viewConversation,
+} from "./fixtures.ts";
 import { holdChoice } from "./hold-choice.ts";
 import {
   VISUAL_DISCOVERED,
@@ -49,6 +55,7 @@ export const desktopScenes = new Set([
   "transcript-error",
   "settings-programs",
   "settings-execution",
+  "cta-save-execution",
   "settings-program-execution-held",
   "settings-project-execution-held",
   "form-dock",
@@ -142,8 +149,12 @@ export async function desktopScene(
         await ready();
         await settle(page);
         await expect(page.locator(".is-scrolling")).toHaveCount(0);
-        expect(Object.keys(registered).sort())
+        expect(
+          Object.keys(registered).filter(surfaceRegion)
+            .sort(),
+        )
           .toEqual(Object.keys(measured).sort());
+        await measureButtonRegions(page, registered, bounds);
         for (const [id, locator] of Object.entries(measured)) {
           await expect(locator).toBeInViewport();
           const { x, y, width, height } = (await locator.boundingBox())!;
@@ -706,11 +717,18 @@ export async function desktopScene(
         await blur();
       });
     }
+    case "cta-save-execution":
     case "settings-execution":
     case "settings-project-execution-held": {
       const dialog = page.getByRole("dialog", { name: /^Project settings:/ });
+      const save = dialog.getByRole("button", {
+        name: "Save execution",
+        exact: true,
+      });
       return await shot(
-        { "settings-dialog": dialog },
+        scene === "cta-save-execution"
+          ? { "primary-cta": save }
+          : { "settings-dialog": dialog },
         async () => {
           const held = scene === "settings-project-execution-held"
             ? await holdChoice(page, "execution.set")
@@ -734,19 +752,20 @@ export async function desktopScene(
           await expect(
             execution.getByText("Overridden by this project", { exact: true }),
           ).toBeVisible();
-          if (held) {
+          if (held || scene === "cta-save-execution") {
             await execution.getByRole("button", { name: /New sessions run on/ })
               .click();
             await page.getByRole("option", { name: /^Same as program\b/ })
               .click();
-            await execution.getByRole("button", {
-              name: "Save execution",
-              exact: true,
-            }).click();
-            await held().toMatchObject({
-              scope: { kind: "project" },
-              mode: "inherit",
-            });
+            if (!held) {
+              await expect(save).toBeEnabled();
+            } else {
+              await save.click();
+              await held().toMatchObject({
+                scope: { kind: "project" },
+                mode: "inherit",
+              });
+            }
           }
           await blur();
         },

@@ -28,6 +28,7 @@ export const profiles = {
   "contract-visual-canon": "neutral",
   "contract-visual-completion": "neutral",
   "contract-visual-desktop": "neutral",
+  "contract-visual-cta": "neutral",
   "contract-themes": "v1",
   "contract-visual-styles": "neutral",
   "contract-visual-provider-ports": "neutral",
@@ -251,6 +252,7 @@ export interface Commands {
       | "permission-read"
       | "model-catalog"
       | "question-answered-native"
+      | "visual-terminal-paste"
       | "delayed-native-read"
       | "delayed-native-agents"
       | "native-inventory"
@@ -516,6 +518,7 @@ export function request(value: unknown): ControlRequest {
           "permission-read",
           "model-catalog",
           "question-answered-native",
+          "visual-terminal-paste",
           "delayed-native-read",
           "delayed-native-agents",
           "native-inventory",
