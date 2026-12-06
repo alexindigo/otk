@@ -1,9 +1,64 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals, assertRejects, assertStrictEquals } from "@std/assert";
 import { createDirectoryCatalogs } from "../directory-catalogs.ts";
 import { createCatalogCodecs } from "@otk/protocol";
 import { catalogPending, catalogReadFeedback } from "../catalog-resource.ts";
 import type { CatalogChunk, CatalogPublication } from "@otk/protocol";
+
+Deno.test("a completed catalog kind survives replayed metadata and chunks at its revision", async () => {
+  const header: CatalogPublication = {
+    directory: "/p",
+    instance: "host",
+    generation: "g",
+    revision: 1,
+    paths: { style: "posix", separator: "/" },
+    values: { agents: { state: "digesting", revision: 1 } },
+  };
+  const owner = createDirectoryCatalogs({
+    watch: () => ({ result: Promise.resolve(header), release() {} }),
+    refresh: () => Promise.resolve(),
+    demand: () => Promise.resolve(),
+    codecs: createCatalogCodecs(),
+  });
+  const lease = owner.acquire("/p");
+  const agents = lease.view("agents");
+  const chunk: CatalogChunk = {
+    t: "catalog.chunk",
+    directory: "/p",
+    instance: "host",
+    generation: "g",
+    revision: 1,
+    transfer: "agents",
+    kind: "agents",
+    part: 0,
+    last: true,
+    items: [{ name: "Build", primary: true, mention: true }],
+  };
+  try {
+    await lease.ready();
+    owner.receive(chunk);
+    const complete = agents.state.value;
+    assertEquals(agents.state.tag, "ready");
+    owner.receive({ t: "catalog.snapshot", catalog: structuredClone(header) });
+    assertEquals(agents.state.tag, "ready");
+    assertStrictEquals(agents.state.value, complete);
+    owner.receive(structuredClone(chunk));
+    assertStrictEquals(agents.state.value, complete);
+    owner.receive({
+      t: "catalog.snapshot",
+      catalog: {
+        ...header,
+        revision: 2,
+        values: { agents: { state: "digesting", revision: 2 } },
+      },
+    });
+    assertEquals(agents.state.tag, "refreshing");
+    assertStrictEquals(agents.state.value, complete);
+  } finally {
+    lease.release();
+    owner.stop();
+  }
+});
 
 Deno.test("catalog Retry ignores a superseded unavailable read", async () => {
   const unavailable = (revision: number): CatalogPublication => ({

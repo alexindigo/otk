@@ -37,7 +37,7 @@ Deno.test("a mid-coalescing checkpoint aligns both existing and new viewers with
     buffers.append("p", "one", emit);
     buffers.append("p", " two", emit);
     buffers.checkpoint("s", emit);
-    second = { ...emptyContent(), messages: [buffers.overlay(message)] };
+    second = { ...emptyContent(), messages: [buffers.overlay(message, true)] };
     const base = buffers.snapshot("p")!.part.stream!.version;
     buffers.append("p", " three\n", emit);
     buffers.append("p", "\nLast.", emit);
@@ -46,6 +46,12 @@ Deno.test("a mid-coalescing checkpoint aligns both existing and new viewers with
     assert(delta?.op === "part.blocks");
     assertEquals(delta.baseVersion, base);
     assert(delta.stream.version > base);
+    for (const state of [first, second]) {
+      const text = state.messages[0].parts[0];
+      assert(text.kind === "text");
+      assertEquals(text.blocks, markdown("# First\n\none two three\n\n"));
+    }
+    buffers.flushSession("s", emit);
     for (const state of [first, second]) {
       const text = state.messages[0].parts[0];
       assert(text.kind === "text");

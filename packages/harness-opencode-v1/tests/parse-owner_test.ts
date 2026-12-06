@@ -77,7 +77,7 @@ Deno.test("native active pages borrow event checkpoints before parsing their HTT
   buffers.epoch(id, replay.clock(id).epoch);
   buffers.subscriptions(id, 1);
   buffers.upsert(id, raw.messageID, mapStreamingShell(raw), raw.text!);
-  const parsed = buffers.snapshot(raw.id)!.part.blocks;
+  const parsed = buffers.snapshot(raw.id, id, raw.messageID, true)!.part.blocks;
   let textReads = 0;
   const fetched = {
     ...raw,

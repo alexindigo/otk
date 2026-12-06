@@ -192,6 +192,8 @@ function rowItem(source: ViewSource, jsx: t.JSXOpeningElement) {
   const fn = source.function(jsx);
   if (!fn) return false;
   const input = parameter(fn, 0);
+  const ownedItem = call(use) && !use.arguments.length &&
+    reads(source, use.callee, input);
   const parent = source.parent.get(fn);
   if (parent?.type !== "JSXExpressionContainer") return false;
   const site = source.parent.get(parent);
@@ -223,8 +225,7 @@ function rowItem(source: ViewSource, jsx: t.JSXOpeningElement) {
       call(each) && member(each.callee) &&
         source.key(each.callee) === "filter" &&
         reads(source, each.callee.object, props, "items");
-    return sameItems && call(use) && !use.arguments.length &&
-      reads(source, use.callee, input);
+    return sameItems && ownedItem;
   }
   if (
     !imported(source, opening.name, dir + "OverflowRow.tsx", "default") ||
@@ -236,11 +237,9 @@ function rowItem(source: ViewSource, jsx: t.JSXOpeningElement) {
       "actions.onVisible",
     )
   ) return false;
-  return direct
-    ? ["measure", "compactMeasure"].includes(property(site.name) ?? "") &&
-      field(source, opening, property(site.name)!) === fn &&
-      reads(source, use, input)
-    : call(use) && !use.arguments.length && reads(source, use.callee, input);
+  return ownedItem && (!direct ||
+    ["measure", "compactMeasure"].includes(property(site.name) ?? "") &&
+      field(source, opening, property(site.name)!) === fn);
 }
 
 function approvedInputs(source: ViewSource) {

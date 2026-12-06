@@ -766,7 +766,7 @@ export class Transcript {
         id,
         (sessionID, event) => replay.publish(sessionID, event),
       );
-      items = items.map((message) => buffers.overlay(message));
+      items = items.map((message) => buffers.overlay(message, true));
       const sealed = capture.seal();
       // A synchronous source checkpoint supersedes every captured suffix for
       // that part. Never replay a suffix over freshly parsed HTTP blocks.

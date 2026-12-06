@@ -68,3 +68,29 @@ Deno.test("the canonical index publishes changed identities and structural readi
     "Rejected frames cannot install change authority",
   );
 });
+
+Deno.test("warm index publications retain unchanged record references", () => {
+  const index = createIndex();
+  const b = shellEntry("b"), a = shellEntry("a");
+  index.receive("s", { t: "index.snapshot", rev: 1, entries: [a, b] });
+  const previous = index.get("s", "a");
+  assert(index.receive("s", {
+    t: "index.snapshot",
+    rev: 2,
+    entries: [a, { ...b, title: "Changed" }],
+  }));
+  assert(index.get("s", "a") === previous);
+  assertEquals(index.changes("s")?.ids, ["b"]);
+  assert(index.receive("s", {
+    t: "index.patch",
+    rev: 3,
+    ops: [{ op: "upsert", entry: a }],
+  }));
+  assert(index.get("s", "a") === previous);
+  assertEquals(index.changes("s"), {
+    revision: 3,
+    ids: [],
+    metadata: [],
+    structural: false,
+  });
+});
