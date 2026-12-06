@@ -2,7 +2,6 @@
 import type { PromptPart } from "@otk/protocol";
 import { assertEquals } from "@std/assert";
 import * as primary from "../primary-action.ts";
-import { createSessionDelivery } from "../session-delivery.ts";
 import { ManualClock } from "../../../tests/support/manual-clock.ts";
 
 const ready = {
@@ -365,12 +364,8 @@ for (const source of ["enter", "button"] as const) {
     const notices: string[] = [], payloads: string[] = [];
     let commands = 0, stops = 0;
     let draft = "first message";
-    const delivery = createSessionDelivery({
-      target: { sidecarId: "local", sessionID: "opcv2-ses_send" },
-      title: () => "Captured session",
-      transcript: () => undefined,
-      clock: { set: () => 0, clear: () => {} },
-    });
+    // The send port's receipts: the ledger's answer for each admitted Send.
+    const receipts: string[] = [];
     const owner = primary.createComposerAction({
       clock,
       facts: (draft) => ({ ...ready, content: !!draft, running: true }),
@@ -385,13 +380,9 @@ for (const source of ["enter", "button"] as const) {
       prepare: () => Promise.resolve(),
       send: async (captured) => {
         payloads.push(captured);
-        void delivery.send(async (dispatch) => {
-          dispatch();
-          called.resolve();
-          await ack.promise;
-          return { messageID: "native-user-id", state: "queued" };
-        });
+        called.resolve();
         await ack.promise;
+        receipts.push("waiting");
       },
       stop: () => {
         stops++;
@@ -430,16 +421,13 @@ for (const source of ["enter", "button"] as const) {
       await first;
       assertEquals(owner.state.label, "Stop");
       assertEquals(owner.state.pending, false);
-      assertEquals(
-        delivery.state.receipts.some((r) => r.phase === "queued"),
-        true,
-      );
+      assertEquals(receipts, ["waiting"]);
       draft = "second message";
       assertEquals(owner.state.available, true);
       assertEquals(owner.state.reason, undefined);
       assertEquals(payloads, ["first message"]);
     } finally {
-      delivery.stop();
+      ack.resolve();
     }
   });
 }

@@ -388,3 +388,43 @@ Deno.test("ledger upgrade maps every outbox state to its recorded evidence and k
     Deno.removeSync(path, { recursive: true });
   }
 });
+
+Deno.test("a record keeps its kind; records written before migration 004 are prompts", () => {
+  const path = Deno.makeTempDirSync();
+  const schema = promptLedgerMigrations;
+  const open = (versions?: number) =>
+    new OtkDb(path, [
+      versions
+        ? { ...schema, migrations: schema.migrations.slice(0, versions) }
+        : schema,
+    ], { busyms: 1000 });
+  const input = (messageID: string) => ({
+    sessionID: "s",
+    messageID,
+    intent: "queue" as const,
+    createdAt: 1,
+    payload: messageID,
+    fingerprint: messageID,
+  });
+  try {
+    // A row written by the version before migration 004, in its own columns.
+    const before = open(3);
+    before.connection.prepare(
+      `INSERT INTO prompt_ledger(session_id,message_id,intent,created_at,fingerprint,payload,phase,state)
+       VALUES('s','old','queue',1,'old','old','admitted','{"phase":"admitted"}')`,
+    ).run();
+    before.close();
+    const db = open();
+    const ledger = new PromptLedgerStore<LedgerState>(db);
+    ledger.admit({ ...input("cmd"), kind: "command" });
+    ledger.admit({ ...input("sh"), kind: "shell" });
+    assertEquals(ledger.live("s").map((row) => [row.messageID, row.kind]), [
+      ["old", "prompt"],
+      ["cmd", "command"],
+      ["sh", "shell"],
+    ]);
+    db.close();
+  } finally {
+    Deno.removeSync(path, { recursive: true });
+  }
+});

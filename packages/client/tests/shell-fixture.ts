@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { inboxStatus } from "./supervision-fixture.ts";
+import { createPromptRecords } from "../prompt-record.ts";
 import * as client from "@otk/client";
 import { fixtureEntries, fixtureSnapshot } from "./supervision-fixture.ts";
 import { NavigationDefault } from "../../../core/features/navigation-default.ts";
@@ -297,6 +298,8 @@ export function shellFixture(
     calls,
     entries,
     servers,
+    // Every composer send is a prompt record first (D116/D117).
+    prompts: createPromptRecords({ save() {}, publish() {} }),
     reply: (next: typeof reply) => {
       reply = next;
     },

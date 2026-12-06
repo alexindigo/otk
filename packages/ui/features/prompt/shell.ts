@@ -1,6 +1,21 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { PromptRegistry } from "../../registries/prompt.ts";
+import type { PromptChoices, PromptRegistry } from "../../registries/prompt.ts";
+import type { ComposerInput, PromptPart } from "@otk/protocol";
 import { ownedCommand } from "../../keyboard/context.tsx";
+/** The shell command a shell-mode draft stands for. */
+export function shellComposerInput(
+  parts: readonly PromptPart[],
+  selection: Pick<PromptChoices, "agent" | "model">,
+): Extract<ComposerInput, { kind: "shell" }> {
+  return {
+    kind: "shell",
+    command: parts.flatMap((part) => part.kind === "text" ? [part.text] : [])
+      .join("\n"),
+    agent: selection.agent,
+    model: selection.model,
+  };
+}
+
 export function registerShellPrompt(prompt: PromptRegistry): void {
   prompt.register({
     id: "shell",
@@ -11,9 +26,7 @@ export function registerShellPrompt(prompt: PromptRegistry): void {
       "props",
       "change",
       "focused",
-      "submit",
-      "rpc",
-      "sessionID",
+      "send",
       "supports",
       "selection",
       "fail",
@@ -47,22 +60,9 @@ export function registerShellPrompt(prompt: PromptRegistry): void {
       return {
         async submit(draft, parts, selection, capture) {
           if (draft.mode !== "shell") return false;
-          await ctx.submit(
-            (options, dispatch, messageID) => {
-              dispatch();
-              return ctx.rpc("session.shell", {
-                sessionID: ctx.sessionID(),
-                messageID,
-                command: parts.filter((p) => p.kind === "text").map((p) =>
-                  p.text
-                )
-                  .join("\n"),
-                agent: selection.agent,
-                model: selection.model,
-              }, options);
-            },
+          await ctx.send(
+            shellComposerInput(parts, selection),
             "composer",
-            undefined,
             capture,
           );
           return true;

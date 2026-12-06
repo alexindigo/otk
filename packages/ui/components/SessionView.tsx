@@ -30,7 +30,7 @@ import ActivityGroup from "./ActivityGroup.tsx";
 import RecordList from "./RecordList.tsx";
 import RecordKinds from "./RecordKinds.tsx";
 import { draftHasInput, recordKindDisclosure } from "@otk/client";
-import { activeProgressRecord } from "@otk/client";
+import { activeProgressRecord, commandProgress } from "@otk/client";
 import { PathProvider } from "./PathProvider.tsx";
 import Prompt from "./Prompt.tsx";
 import ComposerTakeovers from "./ComposerTakeovers.tsx";
@@ -500,9 +500,7 @@ export default function SessionView(props: {
     </Show>
   );
   // The transcript may have no rows before the owner can prove it is empty.
-  const noRows = createMemo(() =>
-    !renderableRowCount() && !sessionPorts?.delivery?.state.receipts.length
-  );
+  const noRows = createMemo(() => !renderableRowCount());
   const destination = () => sessionPorts?.composerTarget?.();
   const transcriptBusy = () =>
     props.loading || props.paging ||
@@ -840,11 +838,8 @@ export default function SessionView(props: {
           }
           : undefined,
       );
-      // The user's own Send follows the conversation: a normal prompt from
-      // the ledger view, a command or shell from its delivery owner.
-      const sends = () =>
-        (sessionPorts?.delivery?.state.follow ?? 0) +
-        (sessionPorts?.ledger?.follow ?? 0);
+      // The user's own Send follows the conversation, whatever its kind.
+      const sends = () => sessionPorts?.ledger?.follow ?? 0;
       let sendRevision = sends();
       const onSend = () => {
         const next = sends();
@@ -853,27 +848,14 @@ export default function SessionView(props: {
         props.transcript?.interaction.anchor(null);
         following?.acceptedSend();
       };
-      const releaseDelivery = sessionPorts?.delivery?.subscribe(onSend);
-      const releaseLedger = sessionPorts?.ledger?.subscribe(onSend);
-      const releaseSends = () => {
-        releaseDelivery?.();
-        releaseLedger?.();
-      };
+      const releaseSends = sessionPorts?.ledger?.subscribe(onSend);
       publishHistory();
       setGeometry(following.snapshot());
       const releaseGeometry = following.subscribeSnapshot(setGeometry);
       source = sourceViewport(
         list,
         () => projection().messageIDs,
-        (range) => {
-          props.transcript?.viewport(range);
-          if (range) {
-            const ids = projection().messageIDs;
-            sessionPorts?.delivery?.presented(
-              ids.slice(ids.indexOf(range.first), ids.indexOf(range.last) + 1),
-            );
-          }
-        },
+        (range) => props.transcript?.viewport(range),
       );
       for (const [element, region] of regions) {
         region.release = source.attach(element, region.id);
@@ -1227,11 +1209,6 @@ export default function SessionView(props: {
                                                           : undefined}
                                                         work={work()}
                                                         send={reply().send}
-                                                        delivery={sessionPorts
-                                                          ?.delivery
-                                                          ?.presentation(
-                                                            message().id,
-                                                          )}
                                                         prompt={sessionPorts
                                                           ?.ledger}
                                                         sourceTime={(id) =>
@@ -1432,7 +1409,9 @@ export default function SessionView(props: {
                       onSubmit={props.onPrompt}
                       onStop={props.onStop}
                       progress={() => failures().composerProgress}
-                      commandProgress={() => failures().composerCommandProgress}
+                      commandProgress={() =>
+                        failures().composerCommandProgress ??
+                          commandProgress(sessionPorts?.ledger)}
                     />
                   </div>
                 </div>

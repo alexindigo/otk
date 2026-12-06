@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { isCancellation, type PublicFailure, randomID } from "@otk/protocol";
-import { FeedbackFailure, RequestFailure } from "./failures.ts";
+import { type Feedback, FeedbackFailure, RequestFailure } from "./failures.ts";
 import { presentFailure } from "./failure-features.ts";
+
+/** A send's notice: Stop's recovered prompts and their secondary action. */
+export type SendNotice = Feedback & { secondaryAction?: Feedback["action"] };
 
 /** Native admission, refusal and observation never collapse into void success. */
 export type SendOutcome =

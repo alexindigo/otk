@@ -5,7 +5,8 @@ import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { seed, tool } from "../../pages/attention.ts";
-import { messages, reply } from "../../pages/composer.ts";
+// Prompt ledger (landing 1): no bare "Queued"; the bubble names its reason.
+import { messages, reply, waitingLabel } from "../../pages/composer.ts";
 import { send, stop } from "../../pages/primary-action.ts";
 import {
   expectNoticeGeometry,
@@ -121,7 +122,7 @@ for (const source of ["enter", "click"] as const) {
         await expect(
           page.locator("[data-role=user]").filter({
             hasText: "Second draft while receipt is held",
-          }).getByText("Queued", { exact: true }),
+          }).getByText(waitingLabel),
         ).toBeVisible();
         // Packet 1 holds the second prompt in the durable outbox, not the tab.
         expect(sends()).toHaveLength(2);
@@ -195,7 +196,7 @@ for (const source of ["enter", "click"] as const) {
     await expect(
       page.locator("[data-role=user]").filter({
         hasText: "New message during native delegation",
-      }).getByText("Queued", { exact: true }),
+      }).getByText(waitingLabel),
     ).toBeVisible();
     expect(sends()).toHaveLength(2);
     expect(JSON.stringify(await messages(state, parent.id)))

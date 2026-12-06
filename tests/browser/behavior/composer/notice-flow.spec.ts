@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expectPrompt } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
+import { deliveryNoticeAction } from "../../pages/delivery-notice.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { prompt } from "../../pages/composer.ts";
@@ -11,11 +12,13 @@ test("composer.notice-flow-keeps-transcript-tail-uncovered", {
 }, async ({ isolatedState: state, page }, info) => {
   test.setTimeout(120_000);
   // A missing native command need not give V1 a definite RPC rejection.
-  // Exercise this layout with a deterministic pre-native refusal on both lanes.
+  // Exercise this layout with a deterministic pre-native refusal on both lanes
+  // (prompt-ledger plan, addendum 1: a command is a ledger enqueue).
   await wire(
     page,
     (frame) =>
-      frame.method === "session.command"
+      frame.method === "session.outbox.enqueue" &&
+        (frame.params as { kind?: string } | undefined)?.kind === "command"
         ? {
           ...frame,
           method: "test.refused-notice-probe",
@@ -45,16 +48,17 @@ test("composer.notice-flow-keeps-transcript-tail-uncovered", {
   ).toBe(0);
   await prompt(page).fill("/probe retain this draft");
   await prompt(page).press("Enter");
-  const notice = page.locator(".otk-toast");
-  await expect(notice).toHaveCount(1);
-  await expect(notice).toContainText(
-    "Unknown method: test.refused-notice-probe",
-  );
+  // The refused command is its own Not sent bubble (D116); Edit puts the
+  // exact draft back. No toast or composer alert repeats it.
+  const refused = page.locator("[data-role=user]").filter({
+    hasText: "/probe retain this draft",
+  });
+  await expect(refused).toContainText("Not sent");
+  await expect(page.locator(".otk-toast")).toHaveCount(0);
   await expect(page.locator(".otk-composer-notice [role=alert]")).toHaveCount(
     0,
   );
-  await notice.getByRole("button", { name: "Dismiss notification" }).click();
-  await expect(notice).toHaveCount(0);
+  await (await deliveryNoticeAction(refused, "Edit")).click();
   await expectPrompt(prompt(page), "/probe retain this draft");
   for (const width of [1440, 760]) {
     await page.setViewportSize({ width, height: 900 });

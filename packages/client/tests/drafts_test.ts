@@ -4,7 +4,8 @@ import { createDrafts, emptyDraft } from "../drafts.ts";
 import { createState } from "../state.ts";
 import { serialize } from "../draft-content.ts";
 import { prepareAttachments } from "../attachment-batches.ts";
-import type { SendOutcome } from "../send-outcome.ts";
+import type { Draft } from "../drafts.ts";
+import type { LocalPromptRecord } from "../prompt-record.ts";
 
 Deno.test("a command refusal can restore its input using the empty draft identity it installed", () => {
   const drafts = createDrafts(createState, {
@@ -20,118 +21,112 @@ Deno.test("a command refusal can restore its input using the empty draft identit
   assertStrictEquals(drafts.current("session"), original);
 });
 
-Deno.test("committed custody survives until withdrawn or started", () => {
-  const drafts = createDrafts();
-  const write = drafts.writer("session");
-  const draft = write((value) => ({ ...value, input: "Kept until start" }));
-  const settle = drafts.captureSend("session", draft).take("send", () => {})!;
-  settle({ kind: "committed", messageID: "send" });
-  assertEquals(drafts.current("session").input, "");
-  settle(
-    { kind: "withdrawn", messageID: "send", native: "withdrawn" } as Parameters<
-      typeof settle
-    >[0],
-  );
-  assertEquals(drafts.current("session").input, "Kept until start");
-  write((value) => ({ ...value, input: "Newer" }));
-  settle(
-    { kind: "withdrawn", messageID: "send", native: "withdrawn" } as Parameters<
-      typeof settle
-    >[0],
-  );
-  assertEquals(drafts.current("session").input, "Newer");
-});
-
-Deno.test("a late start does not retire newer input parked by Recover draft", () => {
-  const drafts = createDrafts();
-  const write = drafts.writer("session");
-  const draft = write((value) => ({ ...value, input: "Original" }));
-  const settle = drafts.captureSend("session", draft).take("send", () => {})!;
-  settle({ kind: "unconfirmed", reason: "Not confirmed", stop: true });
-  write((value) => ({ ...value, input: "Newer" }));
-  drafts.recoveries("session")[0].run();
-  settle({ kind: "started", messageID: "send" });
-  assertEquals(drafts.current("session").input, "Original");
-  assertEquals(drafts.recoveries("session")[0].draft.input, "Newer");
-});
-
-const withdrawn: SendOutcome = {
-  kind: "withdrawn",
-  messageID: "discard",
-  native: "withdrawn",
-};
-
-for (
-  const [kind, outcome] of [
-    ["withdrawn", withdrawn],
-    ["stop-unconfirmed", {
-      kind: "unconfirmed",
-      reason: "No stop result",
-      stop: true,
+// Send custody moved to prompt records (D117). An older checkpoint's custody
+// is upgraded once; the prompt owner then resolves it by native evidence.
+Deno.test("an older checkpoint's send custody becomes Sending prompt records; its kept copies stay recoveries", () => {
+  const key = "server/session";
+  const original: Draft = {
+    input: "  keep exact\nraw text ",
+    mode: "shell",
+    agent: "build",
+    variant: undefined,
+    editor: { text: "unsaved editor bytes" },
+    chips: [{
+      id: "attachment",
+      label: "file",
+      part: { kind: "text", text: "attached bytes" },
     }],
-    ["uncertain", { kind: "unconfirmed", reason: "No send result" }],
-  ] as const satisfies readonly (readonly [string, SendOutcome])[]
-) {
-  Deno.test(`discard ${kind} drops only the chosen kept copy across reload`, () => {
-    const drafts = createDrafts();
-    const write = drafts.writer("session");
-    const edit = (input: string) => write((value) => ({ ...value, input }));
-    let checks = 0;
-    const settle = drafts.captureSend("session", edit("Discard this copy"))
-      .take("discard", () => checks++)!;
-    edit("Keep this parked draft");
-    settle(outcome);
-    const park = drafts.captureSend("session", drafts.current("session"))
-      .take("keep", () => {})!;
-    edit("Keep typing here");
-    park({ ...withdrawn, messageID: "keep" });
-
-    const [discard, keep] = drafts.recoveries("session");
-    discard.discard();
-    discard.run(); // A stale Recover/Check send action cannot run.
-    assertEquals(checks, 0);
-    assertEquals(drafts.recoveries("session"), [keep]);
-    assertEquals(drafts.current("session").input, "Keep typing here");
-
-    const saved = JSON.stringify(drafts.snapshot());
-    assertEquals(saved.includes("Discard this copy"), false);
-    const restored = createDrafts();
-    restored.restore(JSON.parse(saved));
-    if (kind !== "withdrawn") {
-      assertEquals(restored.pendingSends().map(({ messageID }) => messageID), [
-        "discard",
-      ]);
-      restored.resumeSend("session", "discard", () => checks++)!(withdrawn);
-    }
-    assertEquals(restored.pendingSends(), []);
-    assertEquals(restored.current("session").input, "Keep typing here");
-    assertEquals(
-      restored.recoveries("session").map(({ draft }) => draft.input),
-      ["Keep this parked draft"],
-    );
+  };
+  const text = (input: string) => ({ ...emptyDraft(), input });
+  const legacy = {
+    drafts: [[key, text("Open draft")]],
+    sends: [{
+      key,
+      revision: 3,
+      items: [
+        ["msg_waitingwaitingwaiting", { draft: original, waiting: true }],
+        ["msg_uncertainuncertainunc", {
+          draft: text("Unconfirmed"),
+          waiting: false,
+          offer: { kind: "uncertain" },
+        }],
+        ["msg_withdrawnwithdrawnwit", {
+          draft: text("Withdrawn"),
+          waiting: false,
+          offer: { kind: "recoverable", cause: "withdrawn" },
+        }],
+        ["recall:msg_recalledrecalledrec", {
+          draft: text("Recall copy"),
+          waiting: false,
+          offer: { kind: "recoverable" },
+        }],
+        ["deleted:1", {
+          draft: text("Deleted session draft"),
+          waiting: false,
+          offer: { kind: "recoverable", cause: "deleted-close" },
+        }],
+        // Custody with nothing to keep: no record, no recovery.
+        ["msg_emptyemptyemptyemptye", { waiting: true }],
+      ],
+    }],
+    reverts: (createDrafts().snapshot() as { reverts: unknown }).reverts,
+  };
+  const drafts = createDrafts(createState, {
+    scope: "legacy-checkpoint",
+    unavailable() {},
+    savePrompts() {},
   });
-}
-
-Deno.test("discarding after Recover draft only drops the copy still parked", () => {
-  const drafts = createDrafts();
-  const write = drafts.writer("session");
-  const first = write((draft) => ({ ...draft, input: "Restored to composer" }));
-  const settle = drafts.captureSend("session", first).take(
-    "discard",
-    () => {},
-  )!;
-  write((draft) => ({ ...draft, input: "Parked by Recover draft" }));
-  settle(withdrawn);
-  drafts.recoveries("session")[0].run();
+  // As the reload codec decodes it: explicit Default (`variant: undefined`)
+  // survives.
+  drafts.restore(structuredClone(legacy));
+  // Restore only reads; until adoption the old custody stays in its key.
   assertEquals(
-    drafts.recoveries("session")[0].draft.input,
-    "Parked by Recover draft",
+    drafts.prompts!.snapshot().filter((row) => row.phase !== "draft"),
+    [],
   );
-  drafts.recoveries("session")[0].discard();
-  const restored = createDrafts();
-  restored.restore(JSON.parse(JSON.stringify(drafts.snapshot())));
-  assertEquals(restored.current("session").input, "Restored to composer");
-  assertEquals(restored.recoveries("session"), []);
+  assertEquals(JSON.stringify(drafts.snapshot()).includes("waiting"), true);
+  drafts.adoptLegacySends();
+  const rows = (drafts.prompts!.snapshot() as LocalPromptRecord[]).filter((
+    row,
+  ) => row.phase !== "draft");
+  assertEquals(
+    rows.map(({ messageID, session, phase }) => [messageID, session, phase]),
+    [
+      ["msg_waitingwaitingwaiting", key, "sending"],
+      ["msg_uncertainuncertainunc", key, "sending"],
+      ["msg_withdrawnwithdrawnwit", key, "sending"],
+    ],
+  );
+  // The exact draft, including its mode, editor bytes and explicit Default.
+  assertEquals(rows[0].content, original);
+  assertEquals(Object.hasOwn(rows[0].content, "variant"), true);
+  assertEquals(drafts.current(key).input, "Open draft");
+  assertEquals(
+    drafts.recoveries(key).map(({ kind, cause, draft }) => [
+      kind,
+      cause,
+      draft.input,
+    ]),
+    [
+      ["recoverable", undefined, "Recall copy"],
+      ["recoverable", "deleted-close", "Deleted session draft"],
+    ],
+  );
+  // Nothing of the old custody is written back.
+  assertEquals(
+    JSON.stringify(drafts.snapshot()).includes("waiting"),
+    false,
+  );
+});
+
+Deno.test("discarding a kept copy never replaces newer draft input", () => {
+  const drafts = createDrafts(), key = "local/opcv2-ses_test";
+  drafts.parkDeleted(key, ["Stored copy"]);
+  drafts.writer(key)((draft) => ({ ...draft, input: "Newer" }));
+  const [stored] = drafts.recoveries(key);
+  stored.discard();
+  assertEquals(drafts.current(key).input, "Newer");
+  assertEquals(drafts.recoveries(key), []);
 });
 
 Deno.test("parked deleted text restores without a send and Recover exchanges the entire current draft", () => {
@@ -141,7 +136,6 @@ Deno.test("parked deleted text restores without a send and Recover exchanges the
   drafts.parkDeleted(key, ["multiline\ntext\n", "other request"]);
   const restored = createDrafts();
   restored.restore(JSON.parse(JSON.stringify(drafts.snapshot())));
-  assertEquals(restored.pendingSends(), []);
   const current = {
     ...emptyDraft(),
     input: "Keep this input too",
@@ -150,7 +144,6 @@ Deno.test("parked deleted text restores without a send and Recover exchanges the
   restored.writer(key)(current);
   const [first, second] = restored.recoveries(key);
   assertEquals(first.cause, "deleted-close");
-  assertEquals(restored.resumeSend(key, first.id, () => {}), undefined);
   first.run();
   first.run();
   first.discard();
@@ -163,7 +156,7 @@ Deno.test("parked deleted text restores without a send and Recover exchanges the
   assertEquals(restored.current(key), current);
 });
 
-Deno.test("deleted Close fences stale writers and sends while retaining late attachment completion", () => {
+Deno.test("deleted Close fences stale writers while retaining late attachment completion", () => {
   const drafts = createDrafts(), key = "deleted";
   const write = drafts.writer(key);
   const pending = write({
@@ -176,10 +169,8 @@ Deno.test("deleted Close fences stale writers and sends while retaining late att
       pending: true,
     }],
   });
-  const send = drafts.captureSend(key, pending);
   drafts.parkDeleted(key);
   write({ ...emptyDraft(), input: "Stale unmount" });
-  assertEquals(send.take("late", () => {}), undefined);
   const [parked] = drafts.recoveries(key);
   write((draft) => ({
     ...draft,
@@ -197,7 +188,6 @@ Deno.test("deleted Close fences stale writers and sends while retaining late att
   parked.run();
   assertEquals(drafts.current(key).input, pending.input);
   assertEquals(drafts.recoveries(key), []);
-  assertEquals(drafts.pendingSends(), []);
 });
 
 Deno.test("draft writers retain session ownership, attachments and invocation-current identity across delayed painting", () => {

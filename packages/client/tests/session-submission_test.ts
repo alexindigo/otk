@@ -2,42 +2,21 @@
 import { assertEquals } from "@std/assert";
 import {
   createInbox,
-  createSessionDelivery,
   createSessionSubmission,
   createTabs,
-  createTranscriptProjection,
   type InboxRpc,
   IntentGroup,
   ledgerOutcome,
   RequestTracker,
   type TabInput,
 } from "@otk/client";
-import type { TranscriptOwner } from "../transcript.ts";
 import type { RequestControl, TaskRecord } from "@otk/protocol";
 
-function delivery(sessionID = "original", messageID = "submitted") {
-  const projection = createTranscriptProjection();
-  projection.merge([{
-    id: messageID,
-    sessionID,
-    role: "user",
-    time: { created: 1 },
-    parts: [],
-  }]);
-  return createSessionDelivery({
-    target: { sidecarId: "server", sessionID },
-    title: () => "Submission",
-    transcript: () =>
-      ({
-        projection,
-        state: { clock: { epoch: "source", seq: 1 } },
-        subscribe: () => () => {},
-        pin: () => () => {},
-      }) as unknown as TranscriptOwner,
-    clock: { set() {}, clear() {} },
-  });
-}
-const receipt = { messageID: "submitted", state: "accepted" as const };
+// Every composer send is admitted into the Prompt Ledger (addendum 1): the
+// action's result is the ledger's receipt for the same identity.
+const receipt = {
+  outbox: { messageID: "submitted", state: { phase: "admitted" as const } },
+};
 
 Deno.test("composed Send dispatches under the fresh welcome after restart during admission", async () => {
   const sent: RequestControl[] = [];
@@ -72,7 +51,7 @@ Deno.test("composed Send dispatches under the fresh welcome after restart during
         seq: 1,
         outcome: {
           ok: true,
-          result: { messageID: "composed", state: "accepted" },
+          result: { messageID: "composed", state: { phase: "admitted" } },
         },
       });
     },
@@ -83,7 +62,6 @@ Deno.test("composed Send dispatches under the fresh welcome after restart during
   const admitted = Promise.withResolvers<void>();
   const submit = createSessionSubmission({
     sessionID: "opcv2-ses_composed",
-    delivery: delivery("opcv2-ses_composed", "composed"),
     group: () => new IntentGroup(tracker.intent()),
     directory: () => directory.promise,
     inbox: { visit: () => Promise.resolve() },
@@ -92,21 +70,24 @@ Deno.test("composed Send dispatches under the fresh welcome after restart during
       return await action();
     },
   });
-  const send = submit((options, dispatch) => {
+  const send = submit(async (options, dispatch, messageID) => {
     dispatch();
-    return tracker.start("session.prompt", {
-      sessionID: "opcv2-ses_composed",
-      mode: "normal",
-      parts: [{ kind: "text", text: "Composed before restart" }],
-    }, options).result;
-  });
+    return {
+      outbox: await tracker.start("session.outbox.enqueue", {
+        sessionID: "opcv2-ses_composed",
+        messageID,
+        mode: "normal",
+        parts: [{ kind: "text", text: "Composed before restart" }],
+      }, options).result,
+    };
+  }, "composed");
   assertEquals(sent, []);
   tracker.disconnect();
   current = "fresh-window";
   tracker.connect({ id: current, expiresAt: Date.now() + 100000 }, 8);
   directory.resolve("/original");
   admitted.resolve();
-  assertEquals(await send, { kind: "committed", messageID: "composed" });
+  assertEquals(await send, { kind: "accepted", messageID: "composed" });
   assertEquals(
     sent.filter((frame) => frame.t === "request").map((frame) =>
       frame.ref.window
@@ -171,7 +152,6 @@ Deno.test("session submission dispatches while project bookkeeping waits for dir
   const visited = Promise.withResolvers<void>();
   const submit = createSessionSubmission({
     sessionID: "original",
-    delivery: delivery(),
     directory: () => directory.promise,
     inbox: {
       visit: () => {
@@ -185,10 +165,10 @@ Deno.test("session submission dispatches while project bookkeeping waits for dir
     f.calls.push("submitted to original");
     return Promise.resolve(receipt);
   };
-  const completed = submit(action);
+  const completed = submit(action, "submitted");
   assertEquals(f.calls, ["submitted to original"]);
   directory.resolve("/original");
-  assertEquals(await completed, { kind: "committed", messageID: "submitted" });
+  assertEquals(await completed, { kind: "accepted", messageID: "submitted" });
   await visited.promise;
 });
 
@@ -196,7 +176,6 @@ Deno.test("session submission does not attempt task creation even when explicitl
   const f = fixture();
   const submit = createSessionSubmission({
     sessionID: "original",
-    delivery: delivery(),
     directory: () => Promise.resolve("/original"),
     inbox: f.inbox,
   });
@@ -206,7 +185,7 @@ Deno.test("session submission does not attempt task creation even when explicitl
     admitted++;
     return Promise.resolve(receipt);
   };
-  assertEquals((await submit(action)).kind, "committed");
+  assertEquals((await submit(action, "submitted")).kind, "accepted");
   assertEquals(admitted, 1);
   for (let i = 0; i < 12 && !f.calls.length; ++i) await Promise.resolve();
   assertEquals(f.calls.map((value) => (value as unknown[])[0]), [
@@ -218,17 +197,19 @@ Deno.test("session submission preserves action errors without visits and retries
   const f = fixture();
   const submit = createSessionSubmission({
     sessionID: "original",
-    delivery: delivery(),
     directory: () => Promise.resolve("/original"),
     inbox: f.inbox,
   });
   assertEquals(
-    (await submit(() => Promise.reject(new Error("Native rejection")))).kind,
+    (await submit(
+      () => Promise.reject(new Error("Native rejection")),
+      "submitted",
+    )).kind,
     "refused",
   );
   assertEquals(f.calls, []);
-  assertEquals(await submit(() => Promise.resolve(receipt)), {
-    kind: "committed",
+  assertEquals(await submit(() => Promise.resolve(receipt), "submitted"), {
+    kind: "accepted",
     messageID: "submitted",
   });
   for (let i = 0; i < 12 && !f.calls.length; ++i) await Promise.resolve();
@@ -243,7 +224,6 @@ Deno.test("session submission reports directory failure without dropping native 
   const reported = Promise.withResolvers<unknown>();
   const submit = createSessionSubmission({
     sessionID: "original",
-    delivery: delivery(),
     directory: () => Promise.reject(new Error("No directory")),
     inbox: f.inbox,
     report: reported.resolve,
@@ -252,8 +232,8 @@ Deno.test("session submission reports directory failure without dropping native 
   const outcome = await submit(() => {
     admitted = true;
     return Promise.resolve(receipt);
-  });
-  assertEquals(outcome.kind, "committed");
+  }, "submitted");
+  assertEquals(outcome.kind, "accepted");
   assertEquals(admitted, true);
   assertEquals((await reported.promise as Error).message, "No directory");
   assertEquals(f.calls, []);

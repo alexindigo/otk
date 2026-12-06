@@ -379,7 +379,7 @@ export interface RpcMethods
   };
   "session.prompt": { params: PromptInput; result: PromptReceipt | null };
   "session.outbox.enqueue": {
-    params: import("./prompt-outbox.ts").OutboxPrompt;
+    params: import("./prompt-outbox.ts").OutboxInput;
     result: import("./prompt-outbox.ts").OutboxWriteReceipt;
   };
   "session.outbox.recall": {
@@ -392,7 +392,7 @@ export interface RpcMethods
   };
   "session.outbox.input": {
     params: import("./prompt-outbox.ts").OutboxID;
-    result: import("./prompt-outbox.ts").OutboxPrompt | null;
+    result: import("./prompt-outbox.ts").OutboxInput | null;
   };
   "session.outbox.stopped": { params: { sessionID: string }; result: string[] };
   "session.outbox.status": {

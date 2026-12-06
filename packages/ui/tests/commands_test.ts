@@ -155,19 +155,8 @@ Deno.test("registered slash aliases retain canonical native names and MCP source
     supports: () => true,
     sessionID: () => "session",
     attachments: (parts: unknown[]) => Promise.resolve(parts),
-    submit: async (action: Parameters<PromptContext["submit"]>[0]) => {
-      await action(undefined, () => {}, "msg_fixture");
-      return { kind: "committed", messageID: "msg_fixture" };
-    },
-    rpc: (method: string, params: Record<string, unknown>) => {
-      if (method === "commands.list") {
-        return Promise.resolve([{
-          name: "probe",
-          description: "Native probe",
-          source: "mcp",
-          aliases: ["shortcut"],
-        }]);
-      }
+    // Every composer send is a ledger record (addendum 1).
+    send: (params: Record<string, unknown>) => {
       invoked.push([
         params.command,
         params.arguments,
@@ -176,7 +165,7 @@ Deno.test("registered slash aliases retain canonical native names and MCP source
         params.model,
         params.variant,
       ]);
-      return Promise.resolve();
+      return Promise.resolve({ kind: "accepted", messageID: "msg_fixture" });
     },
     props: {
       connected: true,
@@ -503,10 +492,10 @@ Deno.test("palette native slash waits for composer readiness and sends the curre
     supports: () => true,
     sessionID: () => "session",
     attachments: (parts: unknown[]) => Promise.resolve(parts),
-    submit: async (action: Parameters<PromptContext["submit"]>[0]) => {
-      await action(undefined, () => {}, "msg_fixture");
-      return { kind: "committed", messageID: "msg_fixture" };
-    },
+    send: (
+      params: unknown,
+    ) => (received.push(params),
+      Promise.resolve({ kind: "accepted", messageID: "msg_fixture" })),
     ready: () => pending,
     change: (change: (value: typeof draft) => typeof draft) => change(draft),
     nextSelection: () =>
@@ -527,10 +516,6 @@ Deno.test("palette native slash waits for composer readiness and sends the curre
           }],
         },
       }),
-    rpc: (method: string, params: unknown) =>
-      method === "commands.list"
-        ? Promise.resolve([{ name: "probe", source: "server", aliases: [] }])
-        : (received.push(params), Promise.resolve()),
     props: { connected: true, value: draft },
     fail: (error: unknown) => {
       throw error;
@@ -550,8 +535,7 @@ Deno.test("palette native slash waits for composer readiness and sends the curre
     finish();
     await sent;
     assertEquals(received, [{
-      sessionID: "session",
-      messageID: "msg_fixture",
+      kind: "command",
       command: "probe",
       arguments: "",
       agent: "review",
@@ -584,13 +568,9 @@ Deno.test("overlapping prompt construction defers command ownership until the pr
       supports: () => true,
       sessionID: () => sessionID,
       attachments: (parts: unknown[]) => Promise.resolve(parts),
-      submit: async (action: Parameters<PromptContext["submit"]>[0]) => {
-        await action(undefined, () => {}, "msg_fixture");
-        return { kind: "committed", messageID: "msg_fixture" };
-      },
-      rpc: () => {
+      send: () => {
         received.push(sessionID);
-        return Promise.resolve();
+        return Promise.resolve({ kind: "accepted", messageID: "msg_fixture" });
       },
       props: { connected: true },
     } as unknown as PromptContext;

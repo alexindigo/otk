@@ -71,12 +71,20 @@ Deno.test("submission allocates distinct send and visit keys before asynchronous
     if (options.length === 2) bookkeeping.resolve();
     return call(method, params, input);
   };
+  f.reply((_id, method, params) =>
+    Promise.resolve(
+      method === "session.outbox.enqueue"
+        ? {
+          messageID: (params as { messageID: string }).messageID,
+          state: { phase: "admitted" },
+        }
+        : null,
+    )
+  );
   const actions = createSessionActions(f);
-  await actions.submission({ sidecarId: "local", sessionID: "selected" })(
-    (input, dispatch) => {
-      dispatch();
-      return rpc.call("session.abort", { sessionID: "selected" }, input);
-    },
+  await actions.send(
+    { sidecarId: "local", sessionID: "selected" },
+    { kind: "shell", command: "ls" },
   );
   await bookkeeping.promise;
   assertEquals(options.length, 2);

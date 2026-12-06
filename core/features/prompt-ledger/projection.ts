@@ -49,6 +49,22 @@ export function ledgerResendable(
     facts.idle && !facts.checkable && !resentAs;
 }
 
+/** D119: a command whose adapter cannot keep its message ID, or a shell
+ * command native records as its own activity, has native's record as its
+ * bubble once it is handed over. Before that, and after a failure or an
+ * interrupted handoff, the record's own bubble speaks. */
+export function nativeBubble(
+  row: Pick<Row, "kind" | "state">,
+  delivery: Pick<PromptDeliveryCapability, "commandIdentity" | "shellPrompt">,
+): boolean {
+  const { phase } = row.state;
+  const native = row.kind === "command" && !delivery.commandIdentity ||
+    row.kind === "shell" && !delivery.shellPrompt;
+  return native &&
+    (phase === "handed" || phase === "accepted" || phase === "started" ||
+      phase === "settled" && row.state.result === "ok");
+}
+
 export function ledgerItem(
   row: Row,
   parts: OutboxPrompt["parts"],
@@ -59,6 +75,7 @@ export function ledgerItem(
     messageID: row.messageID,
     createdAt: row.createdAt,
     intent: row.intent,
+    ...(row.kind === "prompt" ? {} : { kind: row.kind }),
     state: row.state,
     parts: parts.map((part) =>
       part.kind === "file" && part.source === "upload"
@@ -80,6 +97,7 @@ export function ledgerItem(
     ...(row.blockedBoundary ? { consentBoundary: row.blockedBoundary } : {}),
     ...(row.linkedTo ? { linkedTo: row.linkedTo } : {}),
     ...(resentAs ? { resentAs } : {}),
+    ...(nativeBubble(row, facts.delivery) ? { nativeBubble: true } : {}),
   };
 }
 

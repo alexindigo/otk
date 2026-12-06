@@ -19,6 +19,7 @@ import {
   promptRecordInputs,
   restoredPromptDisposition,
 } from "../prompt-record.ts";
+import { createPromptReloadReconciliation } from "../prompt-record.ts";
 
 Deno.test("the first edit allocates the ID and later edits use it; Send cannot restore a separate draft", () => {
   const owner = createPromptRecords({ save() {}, publish() {} });
@@ -543,4 +544,89 @@ Deno.test("reload: the prompt owner decides custody from the evidence; a deleted
     restoredPromptDisposition(record("sending"), { state: "current" }),
     "restore",
   );
+});
+
+Deno.test("a draftless send is an unacknowledged intent; an upgraded send never replaces a record", () => {
+  const saved: PromptRecord[][] = [];
+  const owner = createPromptRecords({
+    save: (rows) => saved.push([...rows]),
+    publish() {},
+  });
+  const content = { ...emptyDraft(), input: "/review now" };
+  const intent = owner.sendIntent("local/tstv1-s", content);
+  assertEquals([intent.phase, intent.session, intent.content], [
+    "sending",
+    "local/tstv1-s",
+    content,
+  ]);
+  assert(/^msg_/.test(intent.messageID));
+  // It is not the composer's draft.
+  assertEquals(owner.draft("local/tstv1-s"), undefined);
+  assertEquals(owner.receipt(intent.messageID), true);
+  assertEquals(owner.get(intent.messageID), undefined);
+
+  const legacy = {
+    messageID: "msg_legacylegacylegacyleg",
+    session: "local/tstv1-s",
+    phase: "not-sent" as const,
+    content: { ...emptyDraft(), input: "old send" },
+  };
+  assertEquals(owner.adopt(legacy), true);
+  assertEquals(owner.get(legacy.messageID)?.phase, "sending");
+  assertEquals(owner.adopt({ ...legacy, content: emptyDraft() }), false);
+  assertEquals(
+    (owner.get(legacy.messageID) as LocalPromptRecord).content.input,
+    "old send",
+  );
+});
+
+Deno.test("restoring saved records keeps sends adopted earlier in the same load", () => {
+  const owner = createPromptRecords({ save() {}, publish() {} });
+  const adopted = {
+    messageID: "msg_adoptedadoptedadopted",
+    session: "local/tstv1-s",
+    phase: "sending" as const,
+    content: { ...emptyDraft(), input: "kept" },
+  };
+  owner.adopt(adopted);
+  const saved: LocalPromptRecord = {
+    messageID: "msg_savedsavedsavedsavedsa",
+    session: "local/tstv1-s",
+    phase: "not-sent",
+    content: { ...emptyDraft(), input: "saved" },
+  };
+  owner.restore([saved, { ...adopted, phase: "not-sent" }]);
+  assertEquals(
+    owner.snapshot().map((row) => [row.messageID, row.phase]),
+    [[adopted.messageID, "not-sent"], [saved.messageID, "not-sent"]],
+  );
+});
+
+// Moved from reload-sends_test.ts (D113): the prompt owner restores itself.
+Deno.test("offline prompt custody is visible without reinstating delivery authority", () => {
+  const target = { sidecarId: "local", sessionID: "opcv2-ses_test" };
+  const queued = "msg_12345678901234567891";
+  const row: LocalPromptRecord = {
+    messageID: queued,
+    session: `${target.sidecarId}/${target.sessionID}`,
+    content: { input: "Still held", chips: [], mode: "normal" },
+    phase: "sending",
+  };
+  const projected: string[] = [], restored: string[] = [];
+  const owner = createPromptReloadReconciliation({
+    snapshot: () => [row],
+    current: () => row,
+    project: (_target, prompt) => projected.push(prompt.messageID),
+    orphan() {
+      throw new Error("Unreachable is not deleted");
+    },
+    restore: (_target, prompt) => restored.push(prompt.messageID),
+  });
+  owner.read();
+  owner.reconcile(() => ({ state: "unavailable" }), target.sidecarId);
+  assertEquals(projected, [queued]);
+  assertEquals(restored, []);
+  owner.reconcile(() => ({ state: "settled" }), target.sidecarId);
+  assertEquals(restored, [queued]);
+  assertEquals([...owner.records()], []);
 });

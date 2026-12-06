@@ -6,6 +6,17 @@ import type { wire } from "../fixtures/wire.ts";
 import { send } from "./primary-action.ts";
 
 export const prompt = promptBox;
+/** Prompt ledger: no bare "Queued"; a waiting prompt names its reason. */
+export const waitingLabel = new RegExp(
+  "^(Waiting in opencode's queue|Sends when the current reply finishes|" +
+    "Waiting for a turn boundary to switch model or agent|" +
+    "Waiting for this session's current operation to finish|" +
+    "Waiting for opencode to reconnect|Waiting for an earlier prompt|" +
+    "Waiting for the pending question or permission|" +
+    "Waiting for this session to become available|" +
+    "Waiting for this session's current status)",
+);
+
 export const chips = (page: Page) => page.locator(".otk-prompt-pill");
 export const pendingChips = (page: Page) =>
   chips(page).and(page.locator("[aria-busy=true]"));

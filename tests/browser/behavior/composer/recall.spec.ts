@@ -4,18 +4,16 @@ import { send } from "../../pages/primary-action.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { isolatedTest } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
-import { chips, messages, prompt, reply } from "../../pages/composer.ts";
+import {
+  chips,
+  messages,
+  prompt,
+  reply,
+  waitingLabel,
+} from "../../pages/composer.ts";
 import { settledNativeReply } from "../../pages/transcript.ts";
 import { readdir, readFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
-
-/** Prompt ledger: no bare "Queued"; a waiting prompt names its reason. */
-const waitingLabel = new RegExp(
-  "^(Waiting in opencode's queue|Sends when the current reply finishes|" +
-    "Waiting for a turn boundary to switch model or agent|" +
-    "Waiting for this session's current operation to finish|" +
-    "Waiting for opencode to reconnect|Waiting for an earlier prompt)",
-);
 
 const image =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";

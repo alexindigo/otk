@@ -136,7 +136,6 @@ export function sessionPorts(o: {
     status: (id) => lamp(entities(), entityKey("session", id)),
     location: (id) => actions.location(target, id),
     liveWork,
-    delivery: actions.delivery(target),
     ledger: actions.ledger(target),
     shells,
     terminalBox: () => terminalBoxFor(connection, target.sessionID, solidState),
@@ -205,7 +204,8 @@ export function sessionPorts(o: {
     prefs: o.prefs,
     dirty: (owner, dirty, input) => o.guard.mark(owner, dirty, input),
     act: (action) => actions.act(target, action),
-    submit: actions.submission(target),
+    send: (input, origin, capture) =>
+      actions.send(target, input, origin, capture),
     history: () => loadHistory(resources.historySources()),
     attachments: (parts) => actions.attachments(parts, target.sidecarId),
     compact: (model) => actions.compact(target, model),
