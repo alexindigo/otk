@@ -72,6 +72,8 @@ export interface SessionEvidence {
   run?: { startedAt: number; endedAt?: number };
   /** Positive fresh work evidence, including when a blocker wins. */
   work: boolean;
+  /** Identities that contributed to own work, never operation receipts. */
+  workIDs?: readonly string[];
   /** Fresh own native execution, separate from shells and OTK operations. */
   nativeRun?: true;
   permissions: number;

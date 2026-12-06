@@ -29,6 +29,9 @@ import type {
   HistoryAttachment,
   HistoryAttachmentRef,
 } from "./capabilities/history.ts";
+export interface ShellStopResult {
+  state: "stopped" | "already-ended";
+}
 export const coreRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
   "storage.reconcile": {
     kind: "read",
@@ -407,7 +410,7 @@ export interface RpcMethods
   "session.shell": { params: ShellInput; result: SubmissionReceipt };
   "shell.terminate": {
     params: { sessionID: string; shellID: string };
-    result: null;
+    result: ShellStopResult;
   };
   "session.command": {
     params: Omit<CommandInput, "arguments"> & { arguments?: string };
@@ -539,7 +542,7 @@ export interface CoreRequestReceipts {
     variant?: string;
   };
   "shell-settled": { completed: true; submission?: SubmissionReceipt };
-  "shell-terminated": { completed: true };
+  "shell-terminated": { completed: true; state?: ShellStopResult["state"] };
   "command-settled": { completed: true; submission?: SubmissionReceipt };
   "interrupt-sent": { completed: true };
   "prompt-withdrawal": WithdrawReceipt;
