@@ -69,7 +69,7 @@ export class ProjectEvidenceReconciler {
     return this.#entries.get(directory)?.state ?? "unavailable";
   }
 
-  roster(directories: readonly string[]): void {
+  roster(directories: readonly string[], retryDegradedWatch = true): void {
     if (this.#closed) return;
     const keep = new Set(directories);
     for (const [directory, entry] of this.#entries) {
@@ -86,7 +86,9 @@ export class ProjectEvidenceReconciler {
         const changed =
           JSON.stringify(current.request) !== JSON.stringify(request);
         current.request = request;
-        if (changed || current.watch.degraded) this.#queue(current);
+        if (changed || retryDegradedWatch && current.watch.degraded) {
+          this.#queue(current);
+        }
       } else {
         const entry: Entry = {
           directory,
