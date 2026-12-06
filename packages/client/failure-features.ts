@@ -35,7 +35,6 @@ import {
   publicFailureReason,
 } from "@otk/protocol";
 import { hashFor, type Selection } from "./session.ts";
-import type { SessionDelivery } from "./session-delivery.ts";
 import type { TranscriptState } from "./transcript.ts";
 import { sessionTitle } from "./session-title.ts";
 import { projectHash } from "./project-navigation.ts";
@@ -737,13 +736,14 @@ export function sessionFailurePlacement(input: {
     gaps?: readonly { failure?: FailureValue }[];
   };
   pageFailure?: string | FailureValue;
-  delivery?: Pick<SessionDelivery, "ownsFailure"> & {
-    state: Pick<SessionDelivery["state"], "receipts">;
-  };
+  /** The session's prompt bubbles own the failures they show. */
+  ledger?: Pick<
+    import("./prompt-ledger-view.ts").PromptLedgerView,
+    "ownsFailure"
+  >;
   retry?(): void;
 }): SessionFailurePlacement {
-  const { target, diagnostics, local, transcript, pageFailure, delivery } =
-    input;
+  const { target, diagnostics, local, transcript, pageFailure, ledger } = input;
   const observations = (diagnostics?.observations ?? []).filter((item) => {
     if (item.cleared || item.source !== "event" || !item.failure) return false;
     const { facts, diagnosticID } = item.failure;
@@ -760,7 +760,7 @@ export function sessionFailurePlacement(input: {
       facts.target.sessionID === target.sessionID) &&
       (!facts?.target?.sidecarId ||
         facts.target.sidecarId === target.sidecarId) &&
-      !delivery?.ownsFailure(diagnosticID);
+      !ledger?.ownsFailure(diagnosticID);
   });
   const hasRecord = (id: string) => transcript.messageIDs.includes(id);
   const composer = sessionComposerFeedback(
@@ -807,7 +807,7 @@ export function sessionFailurePlacement(input: {
     takeoverFeedback: composer,
     sessionRecord: feedback && diagnostics &&
       { feedback, revision: diagnostics.revision },
-    emptyPage: pageFailure && !hasRows && !delivery?.state.receipts.length
+    emptyPage: pageFailure && !hasRows
       ? pageReadout("Missing messages - retry loading the conversation.")
       : undefined,
     earlierPage: pageFailure && hasRows &&

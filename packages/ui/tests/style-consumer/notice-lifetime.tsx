@@ -188,10 +188,7 @@ export default function NoticeLifetime(props: { structured?: boolean } = {}) {
     prefs: () => DEFAULT_PREFS,
     dirty() {},
     act: (action) => action(),
-    submit: async (action) => {
-      await action(undefined, () => {}, "msg_fixture");
-      return { kind: "committed", messageID: "msg_fixture" };
-    },
+    send: () => Promise.resolve({ kind: "accepted", messageID: "msg_fixture" }),
     history: () => Promise.resolve([]),
     attachments: (parts) => Promise.resolve(parts),
     feedback,

@@ -17,18 +17,42 @@ import {
   trigger,
 } from "../../components/prompt/autocomplete.ts";
 import { editDraft } from "../../components/prompt/model.ts";
-import type { CommandOption, PromptPart, SkillOption } from "@otk/protocol";
-/** Shared native submission path for catalog commands and explicit skill selections. */
-export function submitPromptCommand(
-  ctx: PromptContext<
-    | "submit"
-    | "ready"
-    | "nextSelection"
-    | "change"
-    | "attachments"
-    | "rpc"
-    | "sessionID"
-  >,
+import type {
+  CommandOption,
+  ComposerInput,
+  PromptPart,
+  SkillOption,
+} from "@otk/protocol";
+/** The command input a catalog command or skill selection stands for. */
+export function commandComposerInput(
+  command: Pick<CommandOption, "name">,
+  args: {
+    arguments?: string;
+    parts?: Extract<PromptPart, { kind: "file" }>[];
+    skill?: Pick<SkillOption, "name" | "id">;
+  },
+  selection: PromptChoices,
+): Extract<ComposerInput, { kind: "command" }> {
+  return {
+    kind: "command",
+    command: command.name,
+    ...(args.skill
+      ? {
+        skill: {
+          name: args.skill.name,
+          ...(args.skill.id ? { id: args.skill.id } : {}),
+        },
+      }
+      : {}),
+    arguments: args.arguments ?? "",
+    ...selection,
+    parts: args.parts ?? [],
+  };
+}
+
+/** Shared ledger send for catalog commands and explicit skill selections. */
+export async function submitPromptCommand(
+  ctx: PromptContext<"send" | "ready" | "nextSelection" | "change">,
   command: CommandOption,
   args: {
     arguments?: string;
@@ -39,34 +63,12 @@ export function submitPromptCommand(
   origin: import("@otk/protocol").RequestOrigin = "composer",
   capture?: DraftSendCapture,
 ): Promise<SendOutcome> {
-  return ctx.submit(
-    async (options, dispatch, messageID) => {
-      if (!args.selection) await ctx.ready();
-      const selection = args.selection ??
-        ctx.nextSelection(ctx.change((draft) => draft)).input;
-      const parts = (await ctx.attachments(args.parts ?? [])).filter((
-        part,
-      ): part is Extract<PromptPart, { kind: "file" }> => part.kind === "file");
-      dispatch();
-      return await ctx.rpc("session.command", {
-        sessionID: ctx.sessionID(),
-        messageID,
-        command: command.name,
-        ...(args.skill
-          ? {
-            skill: {
-              name: args.skill.name,
-              ...(args.skill.id ? { id: args.skill.id } : {}),
-            },
-          }
-          : {}),
-        arguments: args.arguments ?? "",
-        ...selection,
-        parts,
-      }, options);
-    },
+  if (!args.selection) await ctx.ready();
+  const selection = args.selection ??
+    ctx.nextSelection(ctx.change((draft) => draft)).input;
+  return await ctx.send(
+    commandComposerInput(command, args, selection),
     origin,
-    undefined,
     capture,
   );
 }
@@ -84,12 +86,9 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
       "fail",
       "change",
       "settleDraft",
-      "submit",
+      "send",
       "ready",
       "nextSelection",
-      "attachments",
-      "rpc",
-      "sessionID",
     ],
     create: (ctx) => {
       const catalog = ctx.directoryCatalog?.view("commands");

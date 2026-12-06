@@ -10,6 +10,8 @@ export type WaitReason =
   | "activity-unknown"
   | "waiting-for-user"
   | "earlier-prompt"
+  /** A shell command runs; native would not order input after it. */
+  | "shell-running"
   | "current-reply"
   | "selection-change"
   | "branch-check"
@@ -18,7 +20,12 @@ export type WaitReason =
 /** Native inbox entries ahead of this prompt, by kind, never a prediction. */
 export type AheadKind = "notification" | "prompt" | "control";
 export type AdmissionEvidence = "native-inbox" | "native-history";
-export type StartEvidence = "native-promotion" | "native-reply";
+/** `adapter-completed`: the adapter ran the work but native gave it no
+ * identity OTK can match (a command on opencode 2.x). */
+export type StartEvidence =
+  | "native-promotion"
+  | "native-reply"
+  | "adapter-completed";
 export type UnknownEvidence =
   | "handoff-interrupted"
   | "no-receipt"
@@ -161,6 +168,7 @@ const waitText: Record<WaitReason, string> = {
   "waiting-for-user": "Waiting for the pending question or permission",
   // Behind a handoff in flight, or behind an earlier prompt's own hold.
   "earlier-prompt": "Waiting for an earlier prompt",
+  "shell-running": "Waiting for the shell command to finish",
   "current-reply":
     "Sends when the current reply finishes (opencode 1.x can't queue). Recall works until then.",
   "selection-change": "Waiting for a turn boundary to switch model or agent",

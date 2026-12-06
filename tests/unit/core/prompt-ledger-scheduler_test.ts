@@ -7,6 +7,8 @@ import type {
 } from "@otk/protocol";
 import {
   decideDelivery,
+  handedAtOnce,
+  inFlightReason,
   inherited,
   nativeIdle,
   type SchedulingRecord,
@@ -17,12 +19,16 @@ const v2: PromptDeliveryCapability = {
   steer: true,
   recall: "native-pending",
   interruptScope: "session-and-attached-work",
+  commandIdentity: false,
+  shellPrompt: false,
 };
 const v1: PromptDeliveryCapability = {
   queue: "after-idle",
   steer: false,
   recall: "before-handoff",
   interruptScope: "session-and-task-jobs",
+  commandIdentity: true,
+  shellPrompt: true,
 };
 
 function metadata(
@@ -248,4 +254,64 @@ Deno.test("V1's qualified idle ignores nothing native and nothing of OTK's own",
     false,
   );
   assertEquals(nativeIdle(undefined), false);
+});
+
+Deno.test("a command or shell record is handed at once, past a reply, the queue and a question", () => {
+  const asking = metadata("busy", {
+    attention: {
+      permissions: 1,
+      questions: 0,
+      childPermissions: 0,
+      childQuestions: 0,
+    },
+  });
+  const held = record("a", { phase: "waiting", reason: "current-reply" });
+  for (const kind of ["command", "shell"] as const) {
+    const now = { ...record(kind), kind };
+    for (const capability of [v1, v2]) {
+      assertEquals(decideDelivery(now, [held], capability, facts(asking)), {
+        kind: "hand",
+        mode: "idle",
+      });
+    }
+    // Still one operation in flight per session, and only while connected.
+    assertEquals(
+      decideDelivery(
+        now,
+        [record("a", {
+          phase: "handed",
+          evidence: "in-flight",
+        })],
+        v2,
+        facts(helpers),
+      ),
+      { kind: "hold", reason: "earlier-prompt" },
+    );
+    assertEquals(
+      decideDelivery(now, [], v1, { ...facts(helpers), connected: false }),
+      { kind: "hold", reason: "disconnected" },
+    );
+  }
+  assertEquals(handedAtOnce({ kind: "prompt" }), false);
+  assertEquals(handedAtOnce({}), false);
+});
+
+Deno.test("a prompt behind a running shell command waits, named, on both lanes; behind it the next one inherits", () => {
+  const shell = {
+    ...record("sh", { phase: "handed", evidence: "in-flight" }),
+    kind: "shell" as const,
+  };
+  for (const capability of [v1, v2]) {
+    assertEquals(
+      decideDelivery(record("p"), [shell], capability, facts(metadata("idle"))),
+      { kind: "hold", reason: "shell-running" },
+    );
+  }
+  assertEquals(inFlightReason(shell), "shell-running");
+  assertEquals(inFlightReason({ kind: "command" }), "earlier-prompt");
+  assertEquals(inFlightReason({}), "earlier-prompt");
+  assertEquals(
+    inherited({ phase: "waiting", reason: "shell-running" }),
+    "shell-running",
+  );
 });

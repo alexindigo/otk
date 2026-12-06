@@ -10,9 +10,6 @@ import {
 } from "@otk/client";
 import FeedbackStatus from "./FeedbackStatus.tsx";
 import ReplyRunStatus from "./ReplyRunStatus.tsx";
-import NoticeFrame, { NoticeRow } from "./NoticeFrame.tsx";
-import { renderNoticeRecord } from "./notice-record-layout.tsx";
-import { ActivityIcon } from "./ChromeIcons.tsx";
 import { createMemo, For, onSettled, Show } from "solid-js";
 import {
   type MessagePresentation,
@@ -24,9 +21,8 @@ import WorkStrip from "./WorkStrip.tsx";
 import { InlineWorkFailureGroup } from "./WorkFailureGroup.tsx";
 import ActionButton from "./ActionButton.tsx";
 import EntityPill from "./EntityPill.tsx";
-import ChromeMeta, { MetaItem } from "./ChromeMeta.tsx";
+import { MetaItem } from "./ChromeMeta.tsx";
 import TimeValue from "./TimeValue.tsx";
-import ActivityIndicator from "./ActivityIndicator.tsx";
 import { ContentWindow, type VirtualListControl } from "./VirtualList.tsx";
 import ResponseProgress from "./ResponseProgress.tsx";
 import TurnUsage from "./TurnUsage.tsx";
@@ -104,9 +100,8 @@ export default function Message(
     lastID?: string;
     pending?: boolean;
     send?: import("@otk/client").TranscriptReply["send"];
-    delivery?: import("@otk/client").SendPresentation;
     /** The session's Prompt Ledger projection, for this prompt's bubble. */
-    prompt?: import("@otk/client").PromptLedgerView;
+    prompt?: Pick<import("@otk/client").PromptLedgerView, "view" | "run">;
     recovery?: "recovering" | "unavailable";
     onRetryRecovery?(): void;
     metadata?: import("@otk/protocol").AssistantMessage | null;
@@ -277,13 +272,12 @@ export default function Message(
         ? undefined
         : props.copySource?.(props.message.id, projectText),
   );
-  // A prompt's one view: the ledger's record, else its history. A legacy
-  // command or shell send keeps its own delivery presentation.
+  // A prompt's one view, whatever its kind: the ledger's record, else its
+  // history (D116).
   const promptBubble = () => {
     if (!prompt()) return;
     const owned = props.prompt?.view(props.message.id, text());
     if (owned) return owned;
-    if (props.delivery) return;
     return historyPromptView({
       text: text(),
       nativePending: props.message.role === "user" &&
@@ -318,12 +312,9 @@ export default function Message(
         )),
       lastID: props.lastID ?? props.message.id,
       completed: isAssistantTerminal(props.message),
-      queued: !!sendLabel() || props.queued,
-      recall: props.delivery?.recalling ? undefined : props.delivery?.recall,
+      queued: !!props.queued,
     };
   };
-  const sendLabel = () =>
-    props.delivery?.label ?? (props.queued ? "Queued" : undefined);
   const presentation = createMemo(() =>
     props.presentation ??
       messagePresentation(
@@ -367,12 +358,11 @@ export default function Message(
         onFocusIn={copy.prepare}
         data-message={props.message.id}
         data-role={props.message.role}
-        data-send-state={promptBubble()?.sendState === "failed" ||
-            props.delivery?.phase === "failed" ||
-            props.delivery?.phase === "unconfirmed"
+        data-send-state={promptBubble()?.sendState === "failed"
           ? "failed"
           : props.send?.phase}
         data-send-key={props.send?.intent.key}
+        aria-description={promptBubble()?.description}
         tabindex="-1"
       >
         <For each={frames()} keyed={(frame) => frame.id}>
@@ -449,43 +439,6 @@ export default function Message(
               readOnly={props.readOnly}
               run={runPrompt}
             />
-          )}
-        </Show>
-        <Show when={prompt() && !promptBubble()}>
-          <MessageFooter
-            class="otk-user-meta"
-            at={props.message.time.created}
-            actions={!props.readOnly && !props.delivery?.consent &&
-                (!sendLabel() || props.delivery?.recall)
-              ? { kind: "prompt", target: target() }
-              : undefined}
-          >
-            <Show when={sendLabel()}>
-              <ChromeMeta
-                class={sendLabel() === "Queued"
-                  ? "otk-send-meta otk-queued"
-                  : "otk-send-meta"}
-              >
-                <Show when={sendLabel() === "Sending"}>
-                  <ActivityIndicator small decorative />
-                </Show>
-                {sendLabel()}
-              </ChromeMeta>
-            </Show>
-          </MessageFooter>
-        </Show>
-        <Show when={!props.readOnly && props.delivery?.consent}>
-          {(notice) => (
-            <NoticeFrame>
-              <NoticeRow
-                icon={ActivityIcon}
-                recordLayout={renderNoticeRecord}
-                role="status"
-                actions={notice().actions}
-              >
-                {notice().text}
-              </NoticeRow>
-            </NoticeFrame>
           )}
         </Show>
         <Show

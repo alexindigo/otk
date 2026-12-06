@@ -3,7 +3,13 @@
  * own unacknowledged intents. It owns no delivery state: the ledger's frames
  * and the browser's prompt records are the facts; this feeds the transcript's
  * pending rows and derives each bubble from them. */
-import type { OutboxFrame, OutboxItem, UserMessage } from "@otk/protocol";
+import {
+  coreRequestMetadata,
+  type OutboxFrame,
+  type OutboxItem,
+  type PublicFailure,
+  type UserMessage,
+} from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
 import { pendingMessage, type PendingSend } from "./pending-send.ts";
 import type { LocalPromptRecord } from "./prompt-record.ts";
@@ -43,10 +49,18 @@ export interface PromptLedgerView {
   owns(messageID: string): boolean;
   /** This tab sent the prompt (D87: only it reports the prompt's rejection). */
   submitted(messageID: string): boolean;
+  /** The ledger rejected a record: its bubble shows the failure. */
+  rejected(messageID: string, failure: PublicFailure): void;
+  /** A failure one of this session's bubbles shows; no other outlet repeats
+   * it (moved here from the legacy delivery owner, D113). */
+  ownsFailure(diagnosticID: string): boolean;
   view(messageID: string, text: string): PromptView | undefined;
   run(messageID: string, action: PromptActionKey): void;
   /** Prompts that have not reached native: Stop takes them back. */
   unstarted(): readonly string[];
+  /** Commands and shell commands native is running now (handed over, not
+   * yet answered): the composer's Stop face and its progress read these. */
+  running(): readonly string[];
   readonly revision: number;
   /** Counts this tab's new Sends: the transcript follows the user's own. */
   readonly follow: number;
@@ -75,6 +89,7 @@ export function createPromptLedgerView(input: {
   // Acknowledging local input or removing a display row does not finish
   // recency bookkeeping. Only the matching native history can do that.
   const awaitingModel = new Set<string>();
+  const rejections = new Map<string, string>();
   // Row readers and the composer observe different facts. A delivery label
   // update must not wake other bubbles or republish the Stop membership.
   const binding = (input.factory ?? createState)({
@@ -82,6 +97,7 @@ export function createPromptLedgerView(input: {
     follow: 0,
     byID: Object.create(null) as Record<string, number>,
     unstarted: [] as readonly string[],
+    running: [] as readonly string[],
   });
   const views = new Map<
     string,
@@ -106,6 +122,7 @@ export function createPromptLedgerView(input: {
   function changed(ids: readonly string[]): void {
     if (!ids.length) return;
     const next = unstartedIDs();
+    const running = runningCommands(rows.values());
     binding.update((value) => {
       value.revision++;
       for (const id of ids) {
@@ -121,6 +138,12 @@ export function createPromptLedgerView(input: {
         next.some((id, index) => id !== value.unstarted[index])
       ) {
         value.unstarted = next;
+      }
+      if (
+        running.length !== value.running.length ||
+        running.some((id, index) => id !== value.running[index])
+      ) {
+        value.running = running;
       }
     });
   }
@@ -143,6 +166,17 @@ export function createPromptLedgerView(input: {
         : { ...message, time: { created } },
     };
   }
+  /** Project a record's pending row, unless native's own message is its
+   * bubble (D119): then a row still on screen is withdrawn. */
+  function project(item: OutboxItem): void {
+    if (item.nativeBubble) {
+      if (!transcript?.projection.committed(item.messageID)) {
+        transcript?.cancelSend?.(item.messageID);
+      }
+      return;
+    }
+    show(item.messageID, entry(item.messageID, item.parts, item.createdAt));
+  }
   /** Project a pending row. A record whose input the ledger already released
    * (it started) never replaces the text on screen. */
   function show(messageID: string, pending: PendingSend): void {
@@ -157,6 +191,11 @@ export function createPromptLedgerView(input: {
     const same = previous === item ||
       JSON.stringify(previous) === JSON.stringify(item);
     if (!same) rows.set(id, item);
+    // D119: native's own record is this record's bubble.
+    if (item.nativeBubble) {
+      project(item);
+      return !same;
+    }
     if (
       !transcript?.projection.entry(id)?.send ||
       (!same && (previous?.createdAt !== item.createdAt ||
@@ -186,9 +225,7 @@ export function createPromptLedgerView(input: {
     if (next === transcript) return;
     release?.();
     transcript = next;
-    for (const row of rows.values()) {
-      show(row.messageID, entry(row.messageID, row.parts, row.createdAt));
-    }
+    for (const row of rows.values()) project(row);
     for (const id of locals) {
       const record = input.localRecord(id);
       if (record) local(record);
@@ -265,6 +302,15 @@ export function createPromptLedgerView(input: {
       return binding.state.follow;
     },
     subscribe: binding.subscribe,
+    rejected(messageID, failure) {
+      if (rejections.get(messageID) === failure.diagnosticID) return;
+      rejections.set(messageID, failure.diagnosticID);
+      changed([messageID]);
+    },
+    ownsFailure(diagnosticID) {
+      void binding.state.revision;
+      return [...rejections.values()].includes(diagnosticID);
+    },
     frame(items, settled) {
       bind();
       const ids = new Set(items.map((item) => item.messageID));
@@ -365,6 +411,9 @@ export function createPromptLedgerView(input: {
           return;
       }
     },
+    running() {
+      return binding.state.running;
+    },
     unstarted() {
       return binding.state.unstarted;
     },
@@ -375,4 +424,23 @@ export function createPromptLedgerView(input: {
       void stopped;
     },
   };
+}
+
+/** The command and shell records whose handoff is in flight: native is
+ * running them, and the composer offers Stop. */
+export function runningCommands(items: Iterable<OutboxItem>): string[] {
+  return [...items].filter((item) =>
+    (item.kind === "command" || item.kind === "shell") &&
+    item.state.phase === "handed"
+  ).map(({ messageID }) => messageID);
+}
+
+/** The composer's progress for a running command, worded as its request
+ * always was. */
+export function commandProgress(
+  view: Pick<PromptLedgerView, "running"> | undefined,
+): string | undefined {
+  return view?.running().length
+    ? coreRequestMetadata["session.command"].pending
+    : undefined;
 }

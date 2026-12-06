@@ -7,7 +7,7 @@ import type { BranchScope } from "./saved-branches.ts";
 /** The feature key predates the ledger; installed databases record it. */
 export const promptLedgerMigrations: FeatureMigrations = {
   feature: "prompt-outbox",
-  migrations: [1, 2, 3].map((version) => ({
+  migrations: [1, 2, 3, 4].map((version) => ({
     version,
     sql: new URL(
       `./migrations/prompt-outbox/00${version}.sql`,
@@ -26,6 +26,7 @@ export interface LedgerInput {
   sessionID: string;
   messageID: string;
   intent: "queue" | "steer";
+  kind?: "prompt" | "command" | "shell";
   createdAt: number;
   payload: string;
   fingerprint: string;
@@ -38,6 +39,7 @@ export interface LedgerRow<S extends StoredLedgerState = StoredLedgerState> {
   sessionID: string;
   messageID: string;
   intent: "queue" | "steer";
+  kind: "prompt" | "command" | "shell";
   createdAt: number;
   fingerprint: string;
   /** Present while the ledger keeps the prompt's input. */
@@ -50,7 +52,7 @@ export interface LedgerRow<S extends StoredLedgerState = StoredLedgerState> {
 }
 
 const columns = `
-  session_id AS sessionID, message_id AS messageID, intent,
+  session_id AS sessionID, message_id AS messageID, intent, kind,
   created_at AS createdAt, fingerprint, payload AS payloadRef, state,
   branch_scope AS branchScope, blocked_boundary AS blockedBoundary,
   consent_boundary AS consentBoundary, linked_to AS linkedTo`;
@@ -125,11 +127,12 @@ export class PromptLedgerStore<
         ) {
           this.db.connection.prepare(`
             UPDATE prompt_ledger SET position=(SELECT COALESCE(MAX(position),0)+1 FROM prompt_ledger),
-              intent=?, created_at=?, fingerprint=?, payload=?, phase='admitted', state=?,
+              intent=?, kind=?, created_at=?, fingerprint=?, payload=?, phase='admitted', state=?,
               branch_scope=?, blocked_boundary=NULL, consent_boundary=?, linked_to=NULL
             WHERE session_id=? AND message_id=?
           `).run(
             input.intent,
+            input.kind ?? "prompt",
             input.createdAt,
             input.fingerprint,
             this.#files.write(input.payload),
@@ -147,12 +150,13 @@ export class PromptLedgerStore<
       }
       if (input.afterRecall !== undefined) return;
       this.db.connection.prepare(`
-        INSERT INTO prompt_ledger(session_id,message_id,intent,created_at,fingerprint,payload,phase,state,branch_scope,consent_boundary,linked_to)
-        VALUES(?,?,?,?,?,?,'admitted',?,?,?,?)
+        INSERT INTO prompt_ledger(session_id,message_id,intent,kind,created_at,fingerprint,payload,phase,state,branch_scope,consent_boundary,linked_to)
+        VALUES(?,?,?,?,?,?,?,'admitted',?,?,?,?)
       `).run(
         input.sessionID,
         input.messageID,
         input.intent,
+        input.kind ?? "prompt",
         input.createdAt,
         input.fingerprint,
         this.#files.write(input.payload),

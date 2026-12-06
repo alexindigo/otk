@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { type Harness, HarnessError } from "@otk/harness";
-import type { PromptPart } from "@otk/protocol";
+import type { CommandInput, PromptPart } from "@otk/protocol";
 import type { RpcRegistry } from "../ws/registry.ts";
 import { object, sessionID, text } from "../ws/params.ts";
 import { promptParts } from "./prompt-parts.ts";
@@ -15,6 +15,45 @@ import {
   skillReceipt,
   submissionReceipt,
 } from "./session-receipts.ts";
+
+/** One parser for a command's input, shared by `session.command` and the
+ * ledger's command records. */
+export function commandInput(p: Record<string, unknown>): CommandInput {
+  const model = p.model === undefined ? undefined : object(p.model),
+    skill = p.skill === undefined ? undefined : object(p.skill),
+    parts = p.parts === undefined ||
+        (Array.isArray(p.parts) && p.parts.length === 0)
+      ? []
+      : promptParts(p.parts);
+  if (parts.some((part) => part.kind !== "file")) {
+    throw new HarnessError(
+      "params",
+      "Commands accept file attachments only",
+    );
+  }
+  return {
+    sessionID: sessionID(p)!,
+    ...(p.messageID === undefined ? {} : { messageID: text(p, "messageID")! }),
+    command: text(p, "command")!,
+    ...(skill
+      ? {
+        skill: { name: text(skill, "name")!, id: text(skill, "id", true) },
+      }
+      : {}),
+    arguments: text(p, "arguments", true) ?? "",
+    agent: text(p, "agent", true),
+    variant: text(p, "variant", true),
+    parts: parts as Extract<PromptPart, { kind: "file" }>[],
+    ...(model
+      ? {
+        model: {
+          provider: text(model, "provider")!,
+          model: text(model, "model")!,
+        },
+      }
+      : {}),
+  };
+}
 
 export function register(rpc: RpcRegistry, standalone?: Harness): void {
   if (standalone && !standalone.capabilities.commands) return;
@@ -43,44 +82,7 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
           ? selectionReceipt.validate(value)
           : receipt.validate(value),
     },
-    params(p) {
-      const model = p.model === undefined ? undefined : object(p.model),
-        skill = p.skill === undefined ? undefined : object(p.skill),
-        parts = p.parts === undefined ||
-            (Array.isArray(p.parts) && p.parts.length === 0)
-          ? []
-          : promptParts(p.parts);
-      if (parts.some((part) => part.kind !== "file")) {
-        throw new HarnessError(
-          "params",
-          "Commands accept file attachments only",
-        );
-      }
-      return {
-        sessionID: sessionID(p)!,
-        ...(p.messageID === undefined
-          ? {}
-          : { messageID: text(p, "messageID")! }),
-        command: text(p, "command")!,
-        ...(skill
-          ? {
-            skill: { name: text(skill, "name")!, id: text(skill, "id", true) },
-          }
-          : {}),
-        arguments: text(p, "arguments", true) ?? "",
-        agent: text(p, "agent", true),
-        variant: text(p, "variant", true),
-        parts: parts as Extract<PromptPart, { kind: "file" }>[],
-        ...(model
-          ? {
-            model: {
-              provider: text(model, "provider")!,
-              model: text(model, "model")!,
-            },
-          }
-          : {}),
-      };
-    },
+    params: commandInput,
     handler: (ctx, input) => {
       const target = ctx.sessionTarget(input.sessionID);
       const port = capability(target, "commands");

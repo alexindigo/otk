@@ -3,11 +3,13 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { prompt, questions, tool } from "../../pages/attention.ts";
+// Prompt ledger (landing 1): no bare "Queued"; the bubble names its reason.
 import {
   holdUploads,
   messages,
   pendingChips,
   upload,
+  waitingLabel,
 } from "../../pages/composer.ts";
 import { settledNativeReply } from "../../pages/transcript.ts";
 
@@ -39,7 +41,7 @@ for (const variant of ["normal", "checkpoint-quota", "file-reading"] as const) {
     const row = page.locator("[data-message][data-role=user]").filter({
       hasText: text,
     });
-    const queued = row.getByText("Queued", { exact: true });
+    const queued = row.getByText(waitingLabel);
     await expect(queued).toBeVisible();
     const messageID = (await row.getAttribute("data-message"))!;
     const native = async () =>

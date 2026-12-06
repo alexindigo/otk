@@ -22,6 +22,14 @@ export interface PromptDeliveryCapability {
     | "session-and-task-jobs"
     | "session-and-attached-work"
     | "session";
+  /** A command keeps the message ID OTK gives it, so its ledger record and
+   * native's message are one identity. When false, native's message is the
+   * command's bubble once it is handed over. */
+  commandIdentity: boolean;
+  /** Native records a shell command as a user message with OTK's ID. When
+   * false, native records it as its own activity record, which is then the
+   * shell command's bubble once it is handed over. */
+  shellPrompt: boolean;
 }
 
 /** A port that declares nothing gets OTK's own queue and no native extras. */
@@ -30,6 +38,8 @@ export const localPromptDelivery: PromptDeliveryCapability = {
   steer: false,
   recall: "before-handoff",
   interruptScope: "session",
+  commandIdentity: true,
+  shellPrompt: true,
 };
 
 export interface PromptCapability {
