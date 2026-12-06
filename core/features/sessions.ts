@@ -16,6 +16,9 @@ import {
 } from "@otk/protocol";
 import { projectPath } from "./project-scan.ts";
 import {
+  localExecution,
+  localWrite,
+  metadataReceipt,
   nativeEffect,
   nativeExecution,
   readExecution,
@@ -32,6 +35,23 @@ import type { SessionHierarchy } from "../index/session-hierarchy.ts";
 import { pinTarget, receiptTarget } from "./placed-target.ts";
 import type { HeldTranscriptWindow } from "./held-transcripts.ts";
 import { rawHeldPage } from "../held-transcript-input.ts";
+import { sessionMissing } from "../index/session-reads.ts";
+
+declare module "@otk/protocol" {
+  interface RequestReceipts {
+    "session-missing-acknowledged": boolean;
+  }
+}
+
+const missingAcknowledgedReceipt = metadataReceipt(
+  "session-missing-acknowledged",
+  (value) => {
+    if (typeof value !== "boolean") {
+      throw new TypeError("Invalid notice acknowledgement receipt");
+    }
+    return value;
+  },
+);
 
 export function register(
   rpc: RpcRegistry,
@@ -308,6 +328,35 @@ export function register(
         }),
       ),
   });
+  // A notice dismissal is stored on its cause: this Directory verdict.
+  rpc.register("sessions.acknowledgeMissing", {
+    execution: localExecution(
+      (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
+      missingAcknowledgedReceipt,
+    ),
+    params: (p) => {
+      const revision = text(p, "revision");
+      if (!revision || !/^\d+$/.test(revision)) {
+        throw new HarnessError("params", "Invalid notice revision");
+      }
+      return { sessionID: sessionID(p)!, revision };
+    },
+    handler: (ctx, { sessionID, revision }) => {
+      const instanceID = held &&
+        ctx.sessionTarget(sessionID).sessionAdmission?.instanceID;
+      return localWrite(
+        ctx,
+        (tx) =>
+          !!instanceID &&
+          held!.directory.acknowledge(
+            { instanceID, sessionID },
+            Number(revision),
+            tx,
+          ),
+        missingAcknowledgedReceipt,
+      );
+    },
+  });
   rpc.register("session.messages", {
     execution: readExecution((p: { sessionID: string }) => ({
       sessionID: p.sessionID,
@@ -359,10 +408,8 @@ export function register(
             (generation === undefined ||
               !held!.directory.current(key, generation))
           ) {
-            throw new HarnessError(
-              "session",
-              "That session is no longer available.",
-            );
+            // The Directory closed this lifetime: one terminal refusal.
+            throw sessionMissing(held!.directory.verdict(key));
           }
         };
         requireCurrent();

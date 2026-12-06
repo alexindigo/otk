@@ -407,6 +407,7 @@ test("single harness application RPC methods and welcome wire", async () => {
       "session.get",
       "session.messages",
       "sessions.acknowledge",
+      "sessions.acknowledgeMissing",
       "sessions.finishes",
       "sessions.identities",
       "sessions.list",

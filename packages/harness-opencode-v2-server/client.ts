@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { OpenCode, type OpenCodeClient } from "@opencode/client";
-import { HarnessError, NativeReadiness } from "@otk/harness";
+import {
+  HarnessError,
+  markSessionNotFound,
+  NativeReadiness,
+} from "@otk/harness";
 import {
   FailureCause,
   type FailureFacts,
@@ -19,6 +23,8 @@ export class V2MissingSession extends HarnessError {
       "That session is no longer available.",
       facts ?? { reason: "That session is no longer available.", status: 404 },
     );
+    // Built only from native's SessionNotFoundError.
+    markSessionNotFound(this);
   }
 }
 export class V2HttpFailure extends FailureCause {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { entityKey, randomID } from "@otk/protocol";
+import { entityKey, randomID, sessionMissingReason } from "@otk/protocol";
 import { type EntityStateStore, sessionRunning } from "./entity-state.ts";
 import {
   type ClockedContent,
@@ -20,6 +20,7 @@ import {
 } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
 import { RequestFailure, retireFailureOccurrence } from "./failures.ts";
+import { isSessionMissing, type SessionVerdicts } from "./session-verdicts.ts";
 import { createReplyCopySource, exactReplyBody } from "./reply-copy-source.ts";
 import { createProgress, type ProgressDisplay } from "./progress.ts";
 import {
@@ -202,6 +203,33 @@ const missingMessage = () =>
     retry: "none",
     diagnosticID: randomID(),
   });
+/** A read failure's notice cause: what failed, whatever the attempt. The
+ * Session Directory's refusal carries its revision, and a dismissal is stored
+ * on the Directory against it. */
+export function readFailureNotice(
+  cause: unknown,
+  actionLabel: string,
+  acknowledgeMissing: (revision: string) => void,
+): {
+  cause: string;
+  revision?: string;
+  acknowledge?: () => void;
+  reason?: (count: number) => string;
+} {
+  const failure = cause instanceof RequestFailure ? cause.failure : undefined;
+  const notice = {
+    cause: JSON.stringify(["read", failure?.code ?? "local", actionLabel]),
+  };
+  const revision = isSessionMissing(cause)
+    ? failure?.facts?.revision
+    : undefined;
+  return revision === undefined ? notice : {
+    ...notice,
+    revision,
+    acknowledge: () => acknowledgeMissing(revision),
+    reason: sessionMissingReason,
+  };
+}
 export function createTranscript(
   target: BodyTarget,
   connection: (id: string) => SidecarConnection,
@@ -214,12 +242,53 @@ export function createTranscript(
   disclosures?: Disclosures,
   retireScope?: (scope: string) => void,
   reportOperation?: import("./failure-features.ts").OperationReportPort,
+  verdicts?: SessionVerdicts,
 ): TranscriptOwner {
-  const reportReadFailure = (cause: unknown, actionLabel: string) => {
-    reportOperation?.(
-      operationFailure(cause, { facts: { actionLabel, target } }),
-    );
+  // This transcript owns its read failures (plan decision 3): one notice
+  // cause per failure kind, retired when a read of this session succeeds.
+  let readNotice: (() => void) | undefined;
+  const retireReadNotice = () => {
+    readNotice?.();
+    readNotice = undefined;
   };
+  const reportReadFailure = (cause: unknown, actionLabel: string) => {
+    readNotice?.();
+    readNotice = reportOperation?.(
+      operationFailure(cause, {
+        facts: {
+          actionLabel,
+          target: {
+            ...target,
+            label: entry(target.sidecarId, target.sessionID)?.title,
+          },
+        },
+        notice: readFailureNotice(
+          cause,
+          actionLabel,
+          (revision) =>
+            void connection(target.sidecarId).rpc.call(
+              "sessions.acknowledgeMissing",
+              { sessionID: target.sessionID, revision },
+            ).catch(() => {}),
+        ),
+      }),
+    ) || undefined;
+    // The Session Directory closed this session: stop every read of it.
+    if (isSessionMissing(cause)) {
+      verdicts?.refuse(target, cause);
+      stopReading();
+    }
+  };
+  /** No recovery, resubscription or reacquisition after a refusal. */
+  function stopReading(): void {
+    clearTimeout(retry);
+    retry = undefined;
+    recoveryAttempted = true;
+    if (selected && subscribed) {
+      connection(selected.sidecarId).subscribe(selected.sessionID, false);
+    }
+    subscribed = false;
+  }
   const reportNotices = (info: ContentSession) => {
     for (const notice of info.notices ?? []) {
       const options = {
@@ -1078,6 +1147,17 @@ export function createTranscript(
     if (entry(selected.sidecarId, selected.sessionID)?.deleted) {
       return;
     }
+    const refusal = verdicts?.refused(selected);
+    if (refusal !== undefined) {
+      stopReading();
+      setState((draft) => {
+        draft.loading = false;
+        draft.continuity = "missing";
+        draft.load = undefined;
+        draft.pageError = draft.error = refusal;
+      });
+      return;
+    }
     const recovering = missing;
     initialResync = false;
     const target = selected, id = generation, request = ++load;
@@ -1167,6 +1247,7 @@ export function createTranscript(
       }
       if (boundaryRead) boundaryRead.painted = true;
       finishCoverage();
+      retireReadNotice();
     } catch (error) {
       if (!current(id, request)) return;
       reportReadFailure(error, "Loading messages");
@@ -1185,6 +1266,7 @@ export function createTranscript(
         draft.error = failureValue(error);
         draft.pageError = draft.error;
       });
+      if (isSessionMissing(error)) return;
       if (resynced) {
         retriedVersion = minimum;
         queueMicrotask(() => {
@@ -1365,6 +1447,11 @@ export function createTranscript(
       }
     });
     if (selection && !deleted?.deleted) {
+      // A session the Directory refused is shown failed without a read.
+      if (verdicts?.refused(selection) !== undefined) {
+        void reacquireNewest("open");
+        return;
+      }
       connection(selection.sidecarId).subscribe(
         selection.sessionID,
         true,
@@ -2278,6 +2365,7 @@ export function createTranscript(
           }
           if (boundaryRead) boundaryRead.painted = true;
           finishCoverage();
+          retireReadNotice();
           if (!again || next == null) return;
           lease = acquired.leasePage();
           boundary.release();

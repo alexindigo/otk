@@ -776,7 +776,7 @@ export class PermissionFeature implements FrameSource {
           (input.enabled === false && !identity && !deleted() &&
             !this.#policies.session.has(input.sessionID))
         ) {
-          const ready = ctx.sessionTarget(input.sessionID).harness.core
+          const ready = ctx.sessionReads.for(ctx.sessionTarget(input.sessionID))
             .identities(
               [input.sessionID],
               ctx.execution?.signal,

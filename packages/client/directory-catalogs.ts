@@ -75,6 +75,8 @@ interface Resource {
   controller: AbortController;
   demands: Map<keyof DirectoryCatalogKinds, DemandRecord>;
   readFailures: Map<keyof DirectoryCatalogKinds, CatalogReadFailure>;
+  /** The failure identity last announced per kind (or "watch"). */
+  noticed: Map<string, string>;
   staging: Map<
     Kind,
     {
@@ -88,6 +90,16 @@ interface Resource {
   retired: Set<string>;
 }
 /** One demanded directory resource; volatile values and builders leave with its final borrower. */
+/** A kind's failure as the notice sees it: the sidecar's published failure
+ * (one identity across its retries) wins over this tab's read attempt. */
+export function kindFailure(
+  value: CatalogValue<unknown> | undefined,
+  read: PublicFailure | undefined,
+): PublicFailure | undefined {
+  if (value?.state === "unavailable" && value.failure) return value.failure;
+  return read;
+}
+
 export function createDirectoryCatalogs(o: {
   watch(
     directory: string,
@@ -110,6 +122,13 @@ export function createDirectoryCatalogs(o: {
   supportsChoice?(kind: keyof DirectoryCatalogKinds): boolean;
   factory?: StateFactory;
   diagnostic?(cause: unknown): void;
+  /** The directory's failure for one kind (or its watch) changed: the notice
+   * follows this state, never a single read attempt (addendum 2). */
+  noticed?(
+    directory: string,
+    scope: string,
+    failure: PublicFailure | undefined,
+  ): void;
 }): ClientDirectoryCatalogs {
   const resources = new Map<string, Resource>();
   let stopped = false;
@@ -347,6 +366,35 @@ export function createDirectoryCatalogs(o: {
       }
     }
   };
+  /** Announce each kind's current failure once per identity. */
+  const syncNotices = (r: Resource) => {
+    if (!o.noticed) return;
+    const next = new Map<string, PublicFailure>();
+    if (r.alive) {
+      if (r.current.watchFailure) next.set("watch", r.current.watchFailure);
+      const kinds = new Set<keyof DirectoryCatalogKinds>([
+        ...Object.keys(r.current.catalog?.values ?? {}) as Kind[],
+        ...r.readFailures.keys(),
+      ]);
+      for (const kind of kinds) {
+        const failure = kindFailure(
+          r.current.catalog?.values[kind],
+          r.readFailures.get(kind)?.failure,
+        );
+        if (failure) next.set(kind, failure);
+      }
+    }
+    for (const [scope, id] of r.noticed) {
+      if (next.get(scope)?.diagnosticID === id) continue;
+      r.noticed.delete(scope);
+      if (!next.has(scope)) o.noticed(r.directory, scope, undefined);
+    }
+    for (const [scope, failure] of next) {
+      if (r.noticed.get(scope) === failure.diagnosticID) continue;
+      r.noticed.set(scope, failure.diagnosticID);
+      o.noticed(r.directory, scope, failure);
+    }
+  };
   const retire = (r: Resource) => {
     r.alive = false;
     r.version++;
@@ -449,11 +497,14 @@ export function createDirectoryCatalogs(o: {
           controller: new AbortController(),
           demands: new Map(),
           readFailures: new Map(),
+          noticed: new Map(),
           refreshes: new Map(),
-          notify: () =>
+          notify: () => {
             store.update((s) => {
               s.revision++;
-            }),
+            });
+            syncNotices(r!);
+          },
           subscribe: (f) => store.subscribe(f),
         };
         resources.set(directory, r);
