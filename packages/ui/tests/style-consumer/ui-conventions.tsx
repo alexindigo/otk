@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { For, onCleanup, onSettled } from "solid-js";
-import { createDisclosures } from "@otk/client";
+import {
+  createDisclosures,
+  type PromptLedgerView,
+  promptView,
+  type PromptViewSource,
+} from "@otk/client";
+import type { LedgerState } from "@otk/protocol";
 import { solidState } from "../../state/binding.ts";
 import {
   createEntityStateStore,
@@ -135,6 +141,36 @@ function SubagentTimes() {
       />
     </section>
   );
+}
+
+/** One record's bubble as the ledger view presents it: the same
+ * `promptView()` the session uses, fed a fixed ledger state or a browser
+ * record. */
+function sceneLedger(
+  state?: LedgerState,
+  local?: PromptViewSource["local"],
+  kind?: "command" | "shell",
+): Pick<PromptLedgerView, "view" | "run"> {
+  return {
+    view: (messageID, text) =>
+      promptView({
+        text,
+        ...(local ? { local } : {}),
+        ...(state
+          ? {
+            ledger: {
+              messageID,
+              createdAt: at,
+              intent: "queue",
+              ...(kind ? { kind } : {}),
+              parts: [{ kind: "text", text }],
+              state,
+            },
+          }
+          : {}),
+      }),
+    run() {},
+  };
 }
 
 /** Controlled inputs go through the same owners as app data, not copied markup. */
@@ -306,9 +342,15 @@ export default function UiConventions() {
                   permissions={[]}
                   queued={false}
                   onOpenChild={() => {}}
-                  delivery={outcome() === "unknown"
-                    ? { phase: "unconfirmed" }
-                    : { phase: "failed", label: "Not sent" }}
+                  prompt={sceneLedger(
+                    outcome() === "unknown"
+                      ? { phase: "unknown", evidence: "no-receipt" }
+                      : {
+                        phase: "settled",
+                        result: "failed",
+                        reason: "The provider refused the request",
+                      },
+                  )}
                 />
               </>
             );

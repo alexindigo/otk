@@ -4,7 +4,7 @@ import { assert, assertFalse } from "@std/assert";
 const source = (path: string) =>
   Deno.readTextFile(new URL(`../../${path}`, import.meta.url));
 
-Deno.test("send presentation is projected by delivery, not reconstructed by composer and transcript consumers", async () => {
+Deno.test("send presentation is projected by the ledger view, not reconstructed by composer and transcript consumers", async () => {
   const [submit, shell, message, session, slash, command, skill, feedback] =
     await Promise.all([
       "packages/client/session-submission.ts",
@@ -26,5 +26,5 @@ Deno.test("send presentation is projected by delivery, not reconstructed by comp
   }
   assert(/presentation:\s*"delivery-result"/.test(submit));
   assert(/if \(state\.presentation === "delivery"\) return;/.test(feedback));
-  assert(/\.presentation\(\s*message\(\)\.id,?\s*\)/.test(session));
+  assert(/prompt=\{sessionPorts\s*\?\.ledger\}/.test(session));
 });

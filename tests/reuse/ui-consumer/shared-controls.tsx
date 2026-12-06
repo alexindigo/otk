@@ -8,6 +8,7 @@ import {
 } from "solid-js";
 import {
   age,
+  clearDraft,
   CommandHub,
   createDisclosures,
   createDrafts,
@@ -21,13 +22,12 @@ import {
   exactCount,
   type MergedEntry,
   NotificationHub,
-  type Operation,
   operationFailureNote,
   type OperationReportPort,
-  type SessionDelivery,
   type SidecarState,
 } from "@otk/client";
 import {
+  ascendingID,
   booleanPreference,
   createPreferences,
   DEFAULT_PREFS,
@@ -36,10 +36,10 @@ import {
   type InboxSnapshot,
   type Message as RecordMessage,
   type NativeSourceView,
+  type OutboxWriteReceipt,
   type PreferenceKey,
   type Preferences,
   type ShellLayout,
-  type SubmissionReceipt,
   type ToolBase,
 } from "@otk/protocol";
 import {
@@ -943,10 +943,8 @@ export function InteractionFailures(
               prefs: () => DEFAULT_PREFS,
               dirty() {},
               act: (action) => action(),
-              submit: async (action) => {
-                await action(undefined, () => {}, "msg_fixture");
-                return { kind: "committed", messageID: "msg_fixture" };
-              },
+              send: () =>
+                Promise.resolve({ kind: "accepted", messageID: "msg_fixture" }),
               history: () => Promise.resolve([]),
               attachments: (parts) => Promise.resolve(parts),
             }}
@@ -1039,25 +1037,19 @@ export function ErrorBoundaries(props: { onTheme(id: string): void }): Element {
   );
 }
 
-// This alternate consumer has no native transcript. Model the successful
-// delivery boundary, while the real submission and draft owners do the work.
-export const deliverFixturePrompt: SessionDelivery["send"] = async (
-  action,
-  _entry,
-  id = "msg_fixture",
-  custody,
-) => {
-  await action(
-    Object.assign(() => custody?.admit?.(id, () => {}), {
-      track: (
-        operation: Operation<SubmissionReceipt | null>,
-      ) => operation.result,
-    }),
-  );
-  const outcome = { kind: "committed", messageID: id } as const;
-  custody?.outcome(outcome);
-  return outcome;
-};
+// This alternate consumer has no native transcript or Prompt Ledger. Model
+// the ledger's receipt for an admitted Send; the real submission owner does
+// the work, and the consumer clears its own draft once the Send is accepted.
+export function fixtureLedgerReceipt(
+  messageID: string,
+): { outbox: OutboxWriteReceipt } {
+  return {
+    outbox: {
+      messageID,
+      state: { phase: "started", evidence: "native-reply" },
+    },
+  };
+}
 
 export function SecondaryFailures(
   props: { onTheme(id: string): void },
@@ -1075,7 +1067,6 @@ export function SecondaryFailures(
   );
   const submit = createSessionSubmission({
     sessionID: "probe",
-    delivery: { send: deliverFixturePrompt },
     directory: () => Promise.resolve("/project"),
     inbox,
     report: (error) => setDiagnostic(errorMessage(error)),
@@ -1129,7 +1120,7 @@ export function SecondaryFailures(
               prefs: () => DEFAULT_PREFS,
               dirty: () => {},
               act: (action) => inbox.act("/project", action),
-              submit,
+              send: () => Promise.reject(new Error("No command expected")),
               history: () => Promise.resolve([]),
               attachments: (parts) => Promise.resolve(parts),
               rpc: () => Promise.reject(new Error("Unexpected RPC")),
@@ -1141,19 +1132,19 @@ export function SecondaryFailures(
               captureSend={(draft) => drafts.captureSend("probe", draft)}
               connected
               onSubmit={async (_parts, _mode, _selection, capture) => {
-                await submit(
+                const outcome = await submit(
                   (_options, dispatch, messageID) => {
                     dispatch();
                     setSent((value) => value + 1);
-                    return Promise.resolve({
-                      messageID,
-                      state: "accepted",
-                    });
+                    return Promise.resolve(fixtureLedgerReceipt(messageID));
                   },
+                  ascendingID("msg"),
                   "composer",
-                  undefined,
                   capture,
                 );
+                if (outcome.kind === "accepted") {
+                  drafts.writer("probe")(clearDraft);
+                }
               }}
               activity={() => ({ running: false, unstarted: 0 })}
               onStop={() => Promise.resolve()}
@@ -1420,10 +1411,8 @@ export default function SharedControls(
             prefs,
             dirty: () => {},
             act: (action) => action(),
-            submit: async (action) => {
-              await action(undefined, () => {}, "msg_fixture");
-              return { kind: "committed", messageID: "msg_fixture" };
-            },
+            send: () =>
+              Promise.resolve({ kind: "accepted", messageID: "msg_fixture" }),
             history: () => Promise.resolve([]),
             attachments: (parts) => Promise.resolve(parts),
             rpc: () => Promise.reject(new Error("Unexpected RPC")),

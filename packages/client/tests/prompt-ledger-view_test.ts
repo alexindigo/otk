@@ -6,8 +6,12 @@ import {
   assertStrictEquals,
 } from "@std/assert";
 import type { LedgerState, OutboxItem, UserMessage } from "@otk/protocol";
-import { createPromptLedgerView } from "../prompt-ledger-view.ts";
-import { promptView, recallLimit } from "../prompt-view.ts";
+import {
+  commandProgress,
+  createPromptLedgerView,
+  runningCommands,
+} from "../prompt-ledger-view.ts";
+import { deliveryLabel, promptView, recallLimit } from "../prompt-view.ts";
 import { createTranscriptProjection } from "../transcript-projection.ts";
 import type { TranscriptOwner } from "../transcript.ts";
 import { emptyDraft } from "../drafts.ts";
@@ -411,6 +415,7 @@ Deno.test("every action is present in every state; only enablement and its reaso
   assertEquals(views[2].actions.recall.enabled, true);
   assertEquals(views[3].actions.sendAgain.enabled, true);
   assert(views[3].notice?.includes("may create a duplicate"));
+  // D116: unknown delivery keeps Recover draft.
   assertEquals(views[3].actions.recoverDraft.enabled, true);
 });
 
@@ -550,4 +555,97 @@ Deno.test("only a prompt waiting for its turn is marked queued; sending, started
   );
   assertEquals(!!promptView({ text: "t", nativePending: true }).waiting, true);
   assertEquals(!!promptView({ text: "t" }).waiting, false);
+});
+
+// Moved from the legacy delivery owner's ownsFailure (D113).
+Deno.test("a rejected record's bubble owns its failure; no other outlet repeats it", () => {
+  const view = createPromptLedgerView({
+    target: { sidecarId: "local", sessionID: "opcv2-ses_view" },
+    transcript: () => undefined,
+    localRecord: () => undefined,
+    nativeRecall: () => true,
+    ports: {} as Parameters<typeof createPromptLedgerView>[0]["ports"],
+  });
+  const failure = {
+    code: "native.refused",
+    retry: "new-intent",
+    diagnosticID: "refused-command",
+  } as const;
+  assertEquals(view.ownsFailure("refused-command"), false);
+  view.rejected("msg_rejectedrejectedrejec", failure);
+  assertEquals(view.ownsFailure("refused-command"), true);
+  assertEquals(view.ownsFailure("unrelated"), false);
+  // The bubble keeps it after its row leaves the ledger's frame.
+  view.frame([]);
+  assertEquals(view.ownsFailure("refused-command"), true);
+  view.stop();
+});
+
+Deno.test("D119: a handed command whose adapter cannot keep its ID leaves its row to native's message", () => {
+  const { view, projection } = fixture();
+  const id = "msg_commandcommandcommand";
+  try {
+    view.frame([item(id, { phase: "admitted" }, { kind: "command" })]);
+    assertEquals(projection.entry(id)?.send?.message.id, id);
+    view.frame([
+      item(id, { phase: "handed", evidence: "in-flight" }, {
+        kind: "command",
+        nativeBubble: true,
+      }),
+    ]);
+    assertEquals(projection.entry(id)?.send, undefined);
+  } finally {
+    view.stop();
+  }
+});
+
+Deno.test("a command or shell command native is running keeps the composer's Stop and progress", () => {
+  const handed = { phase: "handed", evidence: "in-flight" } as const;
+  const items = [
+    item("msg_shellshellshellshellsh", handed, { kind: "shell" }),
+    item("msg_promptpromptpromptpro", handed),
+    item("msg_commandcommandcommand", {
+      phase: "started",
+      evidence: "native-reply",
+    }, {
+      kind: "command",
+    }),
+  ];
+  assertEquals(runningCommands(items), ["msg_shellshellshellshellsh"]);
+  assertEquals(commandProgress({ running: () => ["x"] }), "Running command");
+  assertEquals(commandProgress({ running: () => [] }), undefined);
+  assertEquals(commandProgress(undefined), undefined);
+});
+
+// Axiom 4 (user feedback on landing 1): "Started" on a settled prompt means
+// nothing to the person. Only states that need attention are labeled.
+Deno.test("a started prompt shows no delivery label; its state stays in the description", () => {
+  for (
+    const evidence of [
+      "native-reply",
+      "native-promotion",
+      "adapter-completed",
+    ] as const
+  ) {
+    const view = promptView({
+      ledger: item("a", { phase: "started", evidence }),
+      text: "t",
+    });
+    assertEquals(view.label, undefined);
+    assertEquals(view.description, "Started");
+  }
+  assertEquals(
+    deliveryLabel({ phase: "settled", result: "ok", reason: "" }),
+    undefined,
+  );
+  assertEquals(deliveryLabel({ phase: "withdrawn", by: "recall" }), undefined);
+  // Still labeled while it needs attention.
+  assertEquals(
+    deliveryLabel({ phase: "accepted", evidence: "native-inbox" }),
+    "Waiting in opencode's queue",
+  );
+  assertEquals(
+    deliveryLabel({ phase: "waiting", reason: "shell-running" }),
+    "Waiting for the shell command to finish",
+  );
 });

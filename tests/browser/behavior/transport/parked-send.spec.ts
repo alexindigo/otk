@@ -2,12 +2,21 @@
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
-import { messages, prompt, sendPrompt } from "../../pages/composer.ts";
+// Prompt ledger (landing 1): no bare "Queued"; the bubble names its reason,
+// or that OTK has it.
+import {
+  messages,
+  prompt,
+  sendPrompt,
+  waitingLabel,
+} from "../../pages/composer.ts";
 import { expectPrompt } from "../../support/prompt.ts";
 
 test.use({ profile: "transport-parked-send" });
 // Addendum 7 moves the hold from the browser preflight to server forwarding.
 // The parked-requests integration tests still exercise a parked RPC read.
+const heldLabel = new RegExp(`${waitingLabel.source}|^Received by OTK`);
+
 test("transport.reconnect-settles-a-send-with-held-forward-check", {
   tag: ["@transport", "@sessions", "@messages"],
 }, async ({ isolatedState: state, page }) => {
@@ -42,7 +51,7 @@ test("transport.reconnect-settles-a-send-with-held-forward-check", {
   let messageID: string | null;
   try {
     await sendPrompt(page);
-    await expect(queued.getByText("Queued", { exact: true })).toBeVisible();
+    await expect(queued.getByText(heldLabel)).toBeVisible();
     messageID = await queued.getAttribute("data-message");
     await expectPrompt(page, "");
     expect(
@@ -60,7 +69,7 @@ test("transport.reconnect-settles-a-send-with-held-forward-check", {
         frame.t === "harness" && frame.state === "reconnecting"
       )
     ).toBe(true);
-    await expect(queued.getByText("Queued", { exact: true })).toBeVisible();
+    await expect(queued.getByText(heldLabel)).toBeVisible();
     expect(await messages(state, session.id)).toEqual([]);
     expect(sent("session.prompt")).toHaveLength(0);
   } finally {

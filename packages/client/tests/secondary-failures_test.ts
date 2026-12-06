@@ -21,23 +21,11 @@ Deno.test("successful session actions and submissions retain their result when v
       },
     });
     let submitted = 0;
-    const value = { messageID: "submitted", state: "accepted" as const };
+    const value = {
+      outbox: { messageID: "submitted", state: { phase: "admitted" as const } },
+    };
     const submit = createSessionSubmission({
       sessionID: "s",
-      delivery: {
-        send: async (action) => {
-          await action(
-            Object.assign(() => {}, {
-              track: (
-                operation: import("../requests.ts").Operation<
-                  import("@otk/protocol").SubmissionReceipt | null
-                >,
-              ) => operation.result,
-            }),
-          );
-          return { kind: "committed", messageID: "submitted" };
-        },
-      },
       directory: () => Promise.resolve("/p"),
       inbox,
       report: console.error,
@@ -46,8 +34,8 @@ Deno.test("successful session actions and submissions retain their result when v
       await submit(() => {
         submitted++;
         return Promise.resolve(value);
-      }),
-      { kind: "committed", messageID: "submitted" },
+      }, "submitted"),
+      { kind: "accepted", messageID: "submitted" },
     );
     for (const action of ["approval", "answer", "interrupt"]) {
       assertEquals(
