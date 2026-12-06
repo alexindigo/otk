@@ -10,6 +10,8 @@ import type {
   UsageTime,
   UsageTotal,
 } from "@otk/protocol";
+import { countLabel } from "./count.ts";
+import { exactCount } from "./format.ts";
 
 export interface UsageCategory {
   label: string;
@@ -144,6 +146,32 @@ export function usageTokens(tokens: number | null): string {
     notation: "compact",
     maximumFractionDigits: 1,
   }).format(tokens);
+}
+
+export interface TokenCount {
+  display: string;
+  label: string;
+}
+
+/** Keep visible numbers and the spoken unit tied to the same reported value. */
+export function tokenCount(
+  value: number,
+  mode: "compact" | "exact" | "compact-audited" = "exact",
+  to?: number,
+): TokenCount {
+  const format = mode === "exact" ? exactCount : usageTokens;
+  const display = to === undefined
+    ? format(value)
+    : `${format(value)} to ${format(to)}`;
+  const spoken = mode !== "compact-audited"
+    ? display
+    : to === undefined
+    ? exactCount(value)
+    : `${exactCount(value)} to ${exactCount(to)}`;
+  return {
+    display,
+    label: countLabel(to ?? value, "token", undefined, spoken),
+  };
 }
 const costFormats = {
   display: new Intl.NumberFormat("en-US", {

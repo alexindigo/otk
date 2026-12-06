@@ -69,10 +69,6 @@ export function mapIndex(session: Session): SessionMetadata {
   };
 }
 import { reportedNumber, reportedTokens } from "./usage-values.ts";
-const compactTokenCount = new Intl.NumberFormat("en-US", {
-  notation: "compact",
-  maximumFractionDigits: 1,
-});
 /** Native termination evidence is separate from endpoint availability. */
 export function assistantSettled(
   info: Pick<Info, "time" | "error" | "finish">,
@@ -243,12 +239,9 @@ export function deriveMessage(
           ? "Compacting context"
           : "Context compacted",
         tone: state === "failed" ? "error" : "normal",
-        detail: state === "failed"
-          ? info.error?.data.message
-          : state === "completed" && input + output > 0
-          ? `${compactTokenCount.format(input)} to ${
-            compactTokenCount.format(output)
-          } tokens`
+        detail: state === "failed" ? info.error?.data.message : undefined,
+        tokenRange: state === "completed" && input + output > 0
+          ? { from: input, to: output }
           : undefined,
         body: markdown(part.text ?? ""),
         parameters: [

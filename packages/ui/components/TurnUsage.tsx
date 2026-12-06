@@ -8,6 +8,7 @@ import {
 } from "@otk/client";
 import Popover, { type PopoverControl } from "./surface/Popover.tsx";
 import UsageDetail from "./UsageDetail.tsx";
+import { MetaText } from "./ChromeMeta.tsx";
 /** Cheap index summary; only opening acquires the injected detail lifetime. */
 export default function TurnUsage(props: {
   usage: NonNullable<MessagePresentation["usage"]>;
@@ -26,7 +27,9 @@ export default function TurnUsage(props: {
   const labels = () => turnUsageLabel(props.usage, props.showCost);
   const summaryLabel = () => (
     <>
-      <span class="otk-turn-usage-full">{labels().summary}</span>
+      <span class="otk-turn-usage-full">
+        <MetaText items={labels().parts} />
+      </span>
       <span
         class="otk-turn-usage-compact"
         data-label="Usage"

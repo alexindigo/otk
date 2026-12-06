@@ -396,11 +396,11 @@ Deno.test("NT3 compaction lifecycle is plugin-owned, usage is request usage, and
     // Only a real failure keeps its cause on the row.
     assertEquals(
       p.activity?.detail,
-      tone === "error"
-        ? "The usage limit has been reached"
-        : active
-        ? undefined
-        : "439.7K to 2.9K tokens",
+      tone === "error" ? "The usage limit has been reached" : undefined,
+    );
+    assertEquals(
+      p.activity?.tokenRange,
+      tone === "error" || active ? undefined : { from: 439700, to: 2900 },
     );
     assertEquals(p.content, extra.status === "failed" ? undefined : true);
     assert(p.activity?.body?.length);
@@ -416,6 +416,7 @@ Deno.test("NT3 compaction lifecycle is plugin-owned, usage is request usage, and
     const p = activity({ ...base, tokens, status: "completed" });
     assertEquals(p.activity?.title, "Context compacted");
     assertEquals(p.activity?.detail, undefined);
+    assertEquals(p.activity?.tokenRange, undefined);
   }
 });
 Deno.test("NT3 active retry is not historical bookkeeping and its cause stays visible", () => {
