@@ -25,6 +25,7 @@ import { IndexStore } from "../../../core/index/store.ts";
 import { OwnershipMap } from "../../../core/index/ownership.ts";
 import { InstanceRegistry } from "../../../core/instances.ts";
 import { cfg } from "../../support/config.ts";
+import { digestWorkerFault } from "../../support/digest-worker-fault.ts";
 import { waitFor } from "../../support/opencode.ts";
 import { resources, tempDir, test } from "../../support/resources.ts";
 
@@ -167,6 +168,7 @@ test("legacy digest files reopen through owner lanes; a same-codec worker crash 
       diagnostic,
       { section() {}, admission: (id) => admissions.push(id) },
     );
+  const failWorker = digestWorkerFault();
   const primary = build(host), secondary = build(other);
   const backend = (digest: InstanceDigest) =>
     harness(async (ids, signal) => {
@@ -265,30 +267,18 @@ test("legacy digest files reopen through owner lanes; a same-codec worker crash 
 
     const peer = structuredClone(index.get(otherKey));
     const peerWorker = secondary.bridge.start();
-    const stop = index.observeDigest((id) => {
-      if (id === hostKey && index.get(id)?.digest.stale) {
-        primary.bridge.release("fault");
-      }
-    });
-    try {
-      // Trigger an actual uncaught worker error through the existing test seam.
-      Reflect.apply(primary.bridge.scope, primary.bridge, ["fault", {
-        sessions: undefined,
-      }]);
-      await waitFor(
-        () => admissions.filter((id) => id === "host").length,
-        (count) => count === 2,
-      );
-      await primary.bridge.hydrate([hostKey], signal, true);
-      assertEquals(turns(hostKey), 3);
-      assertEquals(index.get(otherKey), peer);
-      assertEquals(secondary.bridge.start(), peerWorker);
-      assertEquals(admissions.filter((id) => id === "other"), ["other"]);
-      assert(warnings.includes("session digest (host)"));
-      assert(!warnings.includes("session digest (other)"));
-    } finally {
-      stop();
-    }
+    failWorker(host.id);
+    await waitFor(
+      () => admissions.filter((id) => id === "host").length,
+      (count) => count === 2,
+    );
+    await primary.bridge.hydrate([hostKey], signal, true);
+    assertEquals(turns(hostKey), 3);
+    assertEquals(index.get(otherKey), peer);
+    assertEquals(secondary.bridge.start(), peerWorker);
+    assertEquals(admissions.filter((id) => id === "other"), ["other"]);
+    assert(warnings.includes("session digest (host)"));
+    assert(!warnings.includes("session digest (other)"));
   } finally {
     releaseHost();
     releaseOther();

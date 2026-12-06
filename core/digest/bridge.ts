@@ -3,6 +3,7 @@ import type {
   DigestPolicy,
   DigestPort,
   DigestPublication,
+  DigestScope,
   DirtySession,
   ProviderReadCodecs,
   ProviderReadKinds,
@@ -94,10 +95,7 @@ export class DigestBridge implements DigestPort {
   #connection = 0;
   #timers = new Set<ReturnType<typeof setTimeout>>();
   #retry?: ReturnType<typeof setTimeout>;
-  #scopes = new Map<
-    string,
-    { directory?: string; sessions: string[]; pendingPage?: boolean }
-  >();
+  #scopes = new Map<string, DigestScope>();
   #interactive = new Set<string>();
   #requestedAt = -Infinity;
   #discoveryProjects = new Map<string, boolean>();
@@ -978,10 +976,7 @@ export class DigestBridge implements DigestPort {
       (message) => message.t === "accepted" ? { value: undefined } : undefined,
     );
   }
-  scope(
-    owner: string,
-    value: { directory?: string; sessions: string[]; pendingPage?: boolean },
-  ): void {
+  scope(owner: string, value: DigestScope): void {
     if (this.#stop) return;
     this.#scopes.set(owner, structuredClone(value));
     if (this.#worker) this.#post({ t: "scope", owner, ...value });
