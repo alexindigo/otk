@@ -120,6 +120,7 @@ Deno.test("terminal dependency facts reach the scoped entity owner without chang
   let listener: (change: TerminalChange) => void = () => {};
   const source = {
     counts: {
+      ownedSessions: new Map<string, number>(),
       sessions: new Map<string, number>(),
       checkouts: new Map<string, number>(),
     },
@@ -140,26 +141,47 @@ Deno.test("terminal dependency facts reach the scoped entity owner without chang
   const projection = feature.open(() => view, "dependency-view", () => leased);
   const frames: ServerFrame[] = [];
   projection.listen((frame) => frames.push(frame));
-  const publish = async (running: number) => {
+  const publish = async (running: number, count = running) => {
+    const changedCheckouts =
+      (source.counts.checkouts.get("/p") ?? 0) === running ? [] : ["/p"];
     source.counts = {
+      ownedSessions: new Map(count ? [[id, count]] : []),
       sessions: new Map(running ? [[id, running]] : []),
       checkouts: new Map(running ? [["/p", running]] : []),
     };
     listener({
       ...source.counts,
       changedSessions: [id],
-      changedCheckouts: ["/p"],
+      changedCheckouts,
     });
     await new Promise((resolve) => setTimeout(resolve, 0));
   };
   try {
     await projection.snapshot!();
+    await publish(0, 1);
+    const ownTerminals = () =>
+      feature.states.get(entityKey("session", id))?.terminals;
+    assertEquals(ownTerminals(), { count: 1, running: 0 });
+    assertEquals(index.hierarchy.node(id)?.mandatory, false);
+    assertEquals(feature.summaries.values.get("/p")?.status, "none");
+    await publish(0);
+    assertEquals(ownTerminals(), { count: 0, running: 0 });
+    assertEquals(
+      frames.flatMap((frame) => frame.t === "inbox.patch" ? frame.ops : [])
+        .flatMap((op) =>
+          op.op === "entity.upsert" && op.value.id === id
+            ? [op.value.terminals]
+            : []
+        ).slice(-2),
+      [{ count: 1, running: 0 }, { count: 0, running: 0 }],
+    );
     await publish(2);
     assertEquals(feature.keys(view), [id]);
     assertEquals(feature.keys({ ...view, directory: "/away" }), []);
     assertEquals(index.hierarchy.node(id)?.mandatory, true);
     const session = feature.states.get(entityKey("session", id));
     assertEquals([session?.state, session?.dependencies], ["none", 2]);
+    assertEquals(ownTerminals(), { count: 2, running: 2 });
     assertEquals(feature.summaries.values.get("/p")?.status, "dependencies");
     assertEquals(
       feature.states.get(entityKey("project", "/p"))?.dependencies,

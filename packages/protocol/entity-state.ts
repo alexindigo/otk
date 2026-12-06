@@ -116,6 +116,8 @@ export interface EntityState {
   openedAt?: number;
   /** Running PTYs; separate from the session's own native activity. */
   dependencies?: number;
+  /** Live terminals owned by this session, independent of dock visibility. */
+  terminals?: { count: number; running: number };
   /** Aggregate work evidence, even when another state wins the lamp (D78). */
   liveWork?: true;
   /** Oldest proven start among the aggregate's live member executions or shells. */
