@@ -8,35 +8,20 @@ import { DisplayPreferences } from "../components/DisplayMenu.tsx";
 import { useCommandPorts } from "../keyboard/context.tsx";
 import { useShellPorts } from "../shell/context.tsx";
 import type { DialogRegistry } from "../registries/shell.ts";
-import type { CommandHub } from "@otk/client";
 import { dialogAction } from "../components/surface/dialog-action.ts";
+import {
+  acceptConfirmation,
+  type Confirmation,
+  endConfirmation,
+} from "./confirm-action.ts";
 
-interface Confirmation {
-  message: string;
-  title?: string;
-  action?: string;
-  destructive?: boolean;
-  resolve(accepted: boolean): void;
-}
-
-export function confirmAction(
-  commands: CommandHub,
-  message: string,
-  options?: Pick<Confirmation, "title" | "action" | "destructive">,
-): Promise<boolean> {
-  const { promise, resolve } = Promise.withResolvers<boolean>();
-  void commands.run("dialog.open", {
-    id: "confirm-action",
-    input: { message, resolve, ...options } satisfies Confirmation,
-  }).catch(() => resolve(false));
-  return promise;
-}
+export { confirmAction } from "./confirm-action.ts";
 
 export function registerCommandDialogs(dialogs: DialogRegistry): void {
   dialogs.register<Confirmation>({
     id: "confirm-action",
     title: (input) => input.title ?? "Confirm action",
-    ended: (input) => input.resolve(false),
+    ended: endConfirmation,
     component: ({ input }) => <p>{input.message}</p>,
     actions: ({ input, close, initialFocus }) => (
       <>
@@ -53,10 +38,7 @@ export function registerCommandDialogs(dialogs: DialogRegistry): void {
           class="otk-pill"
           appearance={input.destructive ? "danger-primary" : "primary"}
           tooltip="Confirmation - take the action described here."
-          action={dialogAction(() => {
-            input.resolve(true);
-            close();
-          })}
+          action={dialogAction(() => acceptConfirmation(input, close))}
         >
           {input.action ?? "Continue"}
         </ActionButton>

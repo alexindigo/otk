@@ -140,6 +140,7 @@ for (const prefix of ["opcv1", "opcv2"]) {
       guard,
       drafts,
       confirm: () => true,
+      forkReplyTime: String,
       presence: () => ({ focused: true, visible: true }),
       environment: {
         location,

@@ -1,8 +1,19 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
-import { dialogDismissal, draftEditorDirty, permitDiscard } from "@otk/client";
+import { assert, assertEquals } from "@std/assert";
+import {
+  CommandHub,
+  dialogDismissal,
+  draftEditorDirty,
+  permitDiscard,
+} from "@otk/client";
 import { dialogAction } from "../components/surface/dialog-action.ts";
 import { createBackdropGesture } from "../components/surface/backdrop-gesture.ts";
+import {
+  acceptConfirmation,
+  confirmAction,
+  type Confirmation,
+  endConfirmation,
+} from "../features/confirm-action.ts";
 
 Deno.test("only a complete primary gesture on the backdrop can request dismissal", () => {
   const gesture = createBackdropGesture(), invocation = {};
@@ -34,6 +45,34 @@ Deno.test("confirmation actions publish their local result immediately", async (
   const result = dialogAction(() => shown = true).run();
   assertEquals(shown, true);
   assertEquals(await result, { kind: "shown" });
+});
+
+Deno.test("shared confirmAction keeps explicit consent through close and defaults to cancellation on dismissal", async () => {
+  const commands = new CommandHub();
+  let input: Confirmation | undefined;
+  commands.register({
+    id: "dialog.open",
+    title: "Open dialog",
+    category: "Dialogs",
+    arguments: { type: "object", properties: { id: { type: "string" } } },
+    run(_ctx, request: { id: string; input: Confirmation }) {
+      assertEquals(request.id, "confirm-action");
+      input = request.input;
+    },
+  });
+  const cancelled = confirmAction(commands, "Cancel with Escape");
+  assert(input);
+  endConfirmation(input);
+  assertEquals(await cancelled, false);
+
+  const confirmed = confirmAction(commands, "Activate the confirmation button");
+  const acceptedInput = input;
+  assert(acceptedInput);
+  assertEquals(acceptedInput.message, "Activate the confirmation button");
+  await dialogAction(() =>
+    acceptConfirmation(acceptedInput, () => endConfirmation(acceptedInput))
+  ).run();
+  assertEquals(await confirmed, true);
 });
 
 Deno.test("dialog dismissal never discards implicitly or interrupts pending removal", () => {
