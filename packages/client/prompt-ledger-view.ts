@@ -68,8 +68,10 @@ export function createPromptLedgerView(input: {
   const rows = new Map<string, OutboxItem>();
   const locals = new Set<string>();
   const acting = new Set<string>();
-  const recorded = new Set<string>();
   const mine = new Set<string>();
+  // Acknowledging local input or removing a display row does not finish
+  // recency bookkeeping. Only the matching native history can do that.
+  const awaitingModel = new Set<string>();
   // Row readers and the composer observe different facts. A delivery label
   // update must not wake other bubbles or republish the Stop membership.
   const binding = (input.factory ?? createState)({
@@ -160,13 +162,14 @@ export function createPromptLedgerView(input: {
     return !same;
   }
   function observe(): void {
-    for (const id of [...rows.keys(), ...locals]) {
+    for (const id of awaitingModel) {
       const message = transcript?.projection.state.messagesByID[id];
       if (
-        message?.role === "user" && transcript?.projection.committed(id) &&
-        message.model && !recorded.has(id)
+        message?.role === "user" && !message.inbox && message.model &&
+        message.sessionID === input.target.sessionID &&
+        transcript?.projection.committed(id)
       ) {
-        recorded.add(id);
+        awaitingModel.delete(id);
         try {
           input.committed?.(message);
         } catch (cause) {
@@ -190,6 +193,17 @@ export function createPromptLedgerView(input: {
     release = next?.subscribe(observe);
   }
   const intents = new Map<string, ClientIntent>();
+  function trackSubmitted(record: LocalPromptRecord, intent?: ClientIntent) {
+    const id = record.messageID;
+    // Rebinding can project the same local record again. Only the first
+    // observation or a new Send after recall starts a bookkeeping obligation.
+    if (
+      input.committed && record.phase === "sending" &&
+      (!mine.has(id) || (intent && intents.get(id)?.key !== intent.key))
+    ) awaitingModel.add(id);
+    mine.add(id);
+    if (intent) intents.set(id, intent);
+  }
   function local(record: LocalPromptRecord, intent?: ClientIntent): void {
     bind();
     const id = record.messageID;
@@ -197,8 +211,8 @@ export function createPromptLedgerView(input: {
     if (intent && !mine.has(id)) {
       binding.update((value) => value.follow++);
     }
-    mine.add(id);
-    if (intent) intents.set(id, intent);
+    trackSubmitted(record, intent);
+    observe();
     if (rows.has(id) || transcript?.projection.committed(id)) return;
     locals.add(id);
     // The browser's prompt record owns this text; the row is its projection.
@@ -242,8 +256,9 @@ export function createPromptLedgerView(input: {
         touched.push(id);
         const final = settled?.find((row) => row.messageID === id)?.state;
         // Recalled input moved back to the composer; it is no longer a bubble.
-        if (final?.phase === "withdrawn" && !locals.has(id)) {
-          transcript?.cancelSend?.(id);
+        if (final?.phase === "withdrawn") {
+          awaitingModel.delete(id);
+          if (!locals.has(id)) transcript?.cancelSend?.(id);
         }
       }
       for (const item of items) {

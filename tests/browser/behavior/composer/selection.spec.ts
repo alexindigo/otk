@@ -164,6 +164,9 @@ test.describe("native picker choices", () => {
       model: { provider: "fake2", model: "scripted" },
       variant: "high",
     };
+    // Selection and favouriting alone do not put a model in Recent.
+    expect((await state.product("prefs.get", {}))["models.recent"])
+      .not.toContainEqual(selected.model);
     await queue(state, "Selected provider replied.");
     await prompt(page).fill("PICKER-NORMAL selected model");
     await prompt(page).press("Enter");
@@ -348,10 +351,13 @@ test.describe("native picker choices", () => {
     await page.locator("input[name=command-search]").fill("Choose agent");
     await page.locator('[data-command="agent.choose"]').click();
     await expect(page.locator("dialog[open]")).toHaveCount(0);
-    await expect(page.locator(".otk-agent-picker .otk-popover-panel"))
-      .toBeVisible();
+    const agentPanel = page.locator(".otk-agent-picker .otk-popover-panel");
+    await expect(agentPanel).toBeVisible();
     await page.keyboard.press("Escape");
-    await expect(page.locator(".otk-agent-picker > button")).toBeFocused();
+    await expect(agentPanel).toBeHidden();
+    // D127: the palette hid the editor; after the picker closes, the revealed
+    // composer owns focus. Escape still dismisses the picker by keyboard.
+    await expect(prompt(page)).toBeFocused();
   });
 });
 
