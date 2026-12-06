@@ -4,6 +4,7 @@ import { RequestFailure } from "@otk/client";
 import type { Harness } from "@otk/harness";
 import { startApplication } from "../../../application.ts";
 import { InstanceRegistry } from "../../../core/instances.ts";
+import { startInstance } from "../../../core/service.ts";
 import { WsClient } from "../../support/ws-client.ts";
 import { test } from "../../support/resources.ts";
 import { stub } from "./rpc_test.ts";
@@ -80,6 +81,10 @@ test("capability effects use the owner rather than the registered default port",
       },
     },
   });
+  other.core.start = (sink) => {
+    sink.connection("connected");
+    return Promise.resolve();
+  };
   const instances = new InstanceRegistry({ id: "host", kind: "stub" }, host);
   const runtime = instances.add({ id: "other", kind: "stub" }, other);
   const config = await settings();
@@ -89,6 +94,7 @@ test("capability effects use the owner rather than the registered default port",
   });
   const ws = new WsClient(`http://127.0.0.1:${app.server.addr.port}`);
   try {
+    await startInstance(runtime, app.index, app.ownership, app.connections);
     assert(app.ownership.scope(runtime.publication()).claim(id));
     await ws.connect();
     assertEquals(await ws.rpc("session.prompt", prompt), null);

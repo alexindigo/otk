@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects } from "@std/assert";
+import type { HarnessSink } from "@otk/harness";
 import { OperationFailure, type RequestEvent } from "@otk/protocol";
 import {
   OtkDb,
@@ -23,6 +24,7 @@ import { cfg, fixture } from "./support.ts";
 
 test("capability recovery reopens the original owner and settles Restore without redispatch", async () => {
   const trace: unknown[] = [];
+  let disconnect = () => {};
   const id = "tstv1-restored";
   const db = new OtkDb(await fixture(), [
     requestsMigrations,
@@ -56,6 +58,7 @@ test("capability recovery reopens the original owner and settles Restore without
           kind: "session-boundary-intent",
           value: { sessionID: id, messageID: null, mode: "restore", after: 42 },
         });
+        disconnect();
         throw new OperationFailure(
           "unknown",
           "native.connection",
@@ -92,6 +95,10 @@ test("capability recovery reopens the original owner and settles Restore without
   }
   let app = compose();
   try {
+    await app.runtime.start({} as HarnessSink);
+    app.runtime.connectionState = "connected";
+    const owner = app.runtime;
+    disconnect = () => owner.connectionState = "reconnecting";
     assert(app.ownership.scope(app.runtime.publication()).claim(id));
     await app.coordinator.start();
     const ref = {
@@ -124,6 +131,7 @@ test("capability recovery reopens the original owner and settles Restore without
     );
     const diagnostics = app.diagnostics;
     await app.coordinator.stop();
+    await owner.stop();
     app = compose();
     assertEquals(app.ownership.get(id), "other");
     await app.coordinator.start();
@@ -178,6 +186,8 @@ test("capability effects prove a cold owner before the fence and do not dispatch
   registerPrompt(registry);
   registry.bindSessions(instances, ownership);
   try {
+    await instances.default.start({} as HarnessSink);
+    instances.default.connectionState = "connected";
     assertEquals(ownership.get(id), undefined);
     const run = registry.prepare("session.abort", { sessionID: id });
     await assertRejects(() =>
@@ -198,6 +208,7 @@ test("capability effects prove a cold owner before the fence and do not dispatch
     assertEquals(trace, [["identities", [id]]]);
     assertEquals(calls, 0);
   } finally {
+    await instances.default.stop();
     db.close();
   }
 });
