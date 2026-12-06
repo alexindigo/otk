@@ -3,12 +3,16 @@ import {
   type BranchHistory,
   commandFailureFacts,
   type CommandHub,
+  createNoticeCenter,
   type Disclosures,
   type EntityStateStore,
   type EntryChanges,
   LOCAL_SIDECAR,
   type Note,
   noteServerNotice,
+  NOTICE_DISMISS,
+  noticeCause,
+  noticeTarget,
   notificationFailure,
   NotificationHub,
   notificationPolicy,
@@ -144,6 +148,24 @@ export function applicationNotifications(input: {
   const receiptsByOccurrence = new Map<string, Note>();
   const recovery = new Map<string, NonNullable<OperationReport["recover"]>>();
   const localReceipts = new WeakSet<object>();
+  // Plan decision 3: the Notice Center decides how many notices a cause is;
+  // this adapter is its only delivery.
+  const centerNotes = new Map<string, Note>();
+  const center = createNoticeCenter({
+    deliver(cause, note) {
+      const previous = centerNotes.get(cause);
+      if (!note) {
+        centerNotes.delete(cause);
+        if (previous) hub.retract(previous.id);
+        return;
+      }
+      centerNotes.set(
+        cause,
+        (previous && hub.replace(previous, note)) ?? hub.publish(note),
+      );
+    },
+  });
+  const diagnosed = new Set<string>();
   const report: OperationReportPort = (value: OperationReport) => {
     const { cause } = value;
     const object = cause !== null && typeof cause === "object"
@@ -152,6 +174,27 @@ export function applicationNotifications(input: {
     if (object && localReceipts.has(object) && !value.recover) return;
     const note = operationFailureNote(value);
     if (!note) return;
+    const causeKey = noticeCause(value);
+    if (causeKey) {
+      if (object) localReceipts.add(object);
+      const failure = notificationFailure(note)?.value;
+      if (failure && !diagnosed.has(failure.diagnosticID)) {
+        diagnosed.add(failure.diagnosticID);
+        reportOperationDiagnostic(failure, value);
+      }
+      const decorated = decorate(note, value);
+      const where = noticeTarget(decorated);
+      return center.raise(causeKey, {
+        target: where.key,
+        label: where.label,
+        revision: value.notice?.revision ?? failure?.diagnosticID ??
+          note.dismissalKey ?? note.id,
+        note: decorated,
+        acknowledged: failure?.facts?.acknowledged === true,
+        acknowledge: value.notice?.acknowledge,
+        reason: value.notice?.reason,
+      });
+    }
     const previous = receiptsByOccurrence.get(note.id);
     // The request can publish before its feature owner supplies recovery.
     // Enrich the same delivered receipt; do not create a second notification.
@@ -160,27 +203,11 @@ export function applicationNotifications(input: {
       (!value.recover || recovery.has(note.id))
     ) return;
     if (object) localReceipts.add(object);
-    const target = note.operation;
-    const location = target && input.locate?.({
-      sidecar: target.sidecarId ?? LOCAL_SIDECAR,
-      session: target.sessionID,
-    }, target);
     const failure = notificationFailure(note);
     if (failure && !previous) {
       reportOperationDiagnostic(failure.value, value);
     }
-    const record = failure?.value.facts?.record;
-    const reveal = record && target?.sessionID && input.revealRecord
-      ? {
-        label: "Show error",
-        command: "notification.reveal-record",
-        args: {
-          sidecarId: target.sidecarId ?? LOCAL_SIDECAR,
-          sessionID: target.sessionID,
-          messageID: record.messageID,
-        },
-      }
-      : undefined;
+    const decorated = decorate(note, value);
     if (value.recover) recovery.set(note.id, value.recover);
     if (value.discard) recovery.set(`${note.id}/discard`, value.discard);
     const dismissAction = value.dismiss && {
@@ -195,15 +222,10 @@ export function applicationNotifications(input: {
       });
     }
     const next = {
-      ...note,
-      ...(value.referenceOnly && reveal
-        ? { body: failure?.reason, detail: undefined, referenceOnly: true }
-        : {}),
-      location,
+      ...decorated,
       dismissAction,
       actions: [
-        ...note.actions,
-        ...(reveal ? [reveal] : []),
+        ...decorated.actions,
         ...(value.recover
           ? [{
             label: value.recover.label,
@@ -236,7 +258,55 @@ export function applicationNotifications(input: {
       hub.retract(note.id);
     };
   };
+  /** Location and the link to a retained record, shared by every notice. */
+  function decorate(note: Note, value: OperationReport): Note {
+    const target = note.operation;
+    const location = target && input.locate?.({
+      sidecar: target.sidecarId ?? LOCAL_SIDECAR,
+      session: target.sessionID,
+    }, target);
+    const failure = notificationFailure(note);
+    const record = failure?.value.facts?.record;
+    const reveal = record && target?.sessionID && input.revealRecord
+      ? {
+        label: "Show error",
+        command: "notification.reveal-record",
+        args: {
+          sidecarId: target.sidecarId ?? LOCAL_SIDECAR,
+          sessionID: target.sessionID,
+          messageID: record.messageID,
+        },
+      }
+      : undefined;
+    return {
+      ...note,
+      ...(value.referenceOnly && reveal
+        ? { body: failure?.reason, detail: undefined, referenceOnly: true }
+        : {}),
+      location,
+      actions: [...note.actions, ...(reveal ? [reveal] : [])],
+    };
+  }
   const enrich = (sidecar: string) => {
+    center.update((contribution) => {
+      const target = contribution.note.operation;
+      if (!target || (target.sidecarId ?? LOCAL_SIDECAR) !== sidecar) {
+        return contribution;
+      }
+      const location = input.locate?.(
+        { sidecar, session: target.sessionID },
+        target,
+      );
+      if (
+        !location ||
+        JSON.stringify(location) === JSON.stringify(contribution.note.location)
+      ) return contribution;
+      return {
+        ...contribution,
+        label: contribution.label ?? location.session,
+        note: { ...contribution.note, location },
+      };
+    });
     for (const [key, previous] of receiptsByOccurrence) {
       const target = previous.operation;
       if (!target || target.sidecarId !== sidecar || !hub.current(previous)) {
@@ -271,6 +341,10 @@ export function applicationNotifications(input: {
   const hub = new NotificationHub(
     notificationPolicy(context),
     (id, args) => {
+      if (id === NOTICE_DISMISS && typeof args === "string") {
+        center.dismiss(args);
+        return Promise.resolve();
+      }
       if (id === "notification.recover-operation" && typeof args === "string") {
         return Promise.resolve(recovery.get(args)?.run());
       }
@@ -636,6 +710,11 @@ export function applicationNotifications(input: {
       }
     },
     remove(sidecar: string) {
+      center.update((contribution) =>
+        (contribution.note.operation?.sidecarId ?? LOCAL_SIDECAR) === sidecar
+          ? undefined
+          : contribution
+      );
       for (const [key, receipt] of receiptsByOccurrence) {
         if (receipt.operation?.sidecarId === sidecar) {
           recovery.delete(key);
@@ -663,6 +742,8 @@ export function applicationNotifications(input: {
       };
     },
     stop() {
+      center.update(() => undefined);
+      diagnosed.clear();
       receiptsByOccurrence.clear();
       recovery.clear();
       stopBranches?.();

@@ -11,6 +11,8 @@ export interface SessionDirectoryKey {
 export interface DirectoryVerdict {
   state: "live" | "deleted" | "missing";
   generation: number;
+  /** A notice about this verdict was dismissed. */
+  acknowledged?: true;
 }
 
 /** Durable native lifetimes. A resurrection never reuses a pre-delete token.
@@ -31,12 +33,17 @@ export class SessionDirectory {
 
   verdict({ instanceID, sessionID }: SessionDirectoryKey): DirectoryVerdict {
     const row = this.db.connection.prepare(
-      `SELECT generation, deleted, missing FROM session_directory_generations
+      `SELECT generation, deleted, missing, acknowledged
+       FROM session_directory_generations
        WHERE instance_id=? AND session_id=?`,
     ).get(instanceID, sessionID);
+    const generation = Number(row?.generation ?? 0);
     return {
       state: row?.deleted ? "deleted" : row?.missing ? "missing" : "live",
-      generation: Number(row?.generation ?? 0),
+      generation,
+      ...(row?.acknowledged != null && Number(row.acknowledged) === generation
+        ? { acknowledged: true as const }
+        : {}),
     };
   }
 
@@ -126,6 +133,25 @@ export class SessionDirectory {
       if ((JSON.parse(key) as string[])[1] === sessionID) return true;
     }
     return false;
+  }
+
+  /** Store a notice dismissal on this exact missing verdict. */
+  acknowledge(
+    { instanceID, sessionID }: SessionDirectoryKey,
+    generation: number,
+    tx?: StoreWrite,
+  ): boolean {
+    let changed = 0;
+    this.db.write(() => {
+      changed = Number(
+        this.db.connection.prepare(
+          `UPDATE session_directory_generations SET acknowledged=?
+           WHERE instance_id=? AND session_id=? AND generation=?
+             AND missing=1 AND deleted=0`,
+        ).run(generation, instanceID, sessionID, generation).changes,
+      );
+    }, tx);
+    return changed > 0;
   }
 
   /** Every session native has said does not exist. */

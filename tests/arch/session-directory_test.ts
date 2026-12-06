@@ -120,3 +120,34 @@ Deno.test("D85: the browser reads message pages only in the transcript owner", a
   }
   assertEquals(offenders, []);
 });
+
+/** Publishing into the notification hub. */
+export function hubPublishes(text: string): string[] {
+  return [
+    ...text.matchAll(
+      /\bnew\s+NotificationHub\b|\b\w*[hH]ub\s*\??\.\s*(?:publish|replace)\s*\(/g,
+    ),
+  ].map((match) => match[0]);
+}
+
+Deno.test("D85 Notice Center check recognizes hub publishers", () => {
+  assertEquals(hubPublishes(`hub.publish(note)`), ["hub.publish("]);
+  assertEquals(hubPublishes(`this.hub?.replace(a, b)`), ["hub?.replace("]);
+  assertEquals(hubPublishes(`const h = new NotificationHub(p)`), [
+    "new NotificationHub",
+  ]);
+  assertEquals(hubPublishes(`ctx.request?.publish?.(frame)`), []);
+});
+
+Deno.test("D85: only the Notice Center's module publishes notices", async () => {
+  const offenders: string[] = [];
+  for (const [file, text] of await productionSources()) {
+    if (
+      !/^(packages\/client|packages\/ui|web\/src)\//.test(file) ||
+      file === "packages/ui/shell/notifications.ts" ||
+      file === "packages/client/notifications.ts"
+    ) continue;
+    for (const call of hubPublishes(text)) offenders.push(`${file}: ${call}`);
+  }
+  assertEquals(offenders, []);
+});

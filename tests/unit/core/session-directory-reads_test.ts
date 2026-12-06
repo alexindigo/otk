@@ -197,3 +197,25 @@ Deno.test("reads bound to a routed target use the same guard", async () => {
     t.close();
   }
 });
+
+Deno.test("a refusal carries its verdict's revision and stored dismissal", async () => {
+  const t = setup([]);
+  const key = { instanceID: "native", sessionID: "ses_gone" };
+  try {
+    t.scope.owned.add("ses_gone");
+    const first = await assertRejects(
+      () => t.reads.getSession("ses_gone"),
+      ExecutionFailure,
+    );
+    assertEquals(first.failure.facts?.revision, "1");
+    assertEquals(first.failure.facts?.acknowledged, undefined);
+    t.directory.acknowledge(key, 1);
+    const later = await assertRejects(
+      () => t.reads.getSession("ses_gone"),
+      ExecutionFailure,
+    );
+    assertEquals(later.failure.facts?.acknowledged, true);
+  } finally {
+    t.close();
+  }
+});

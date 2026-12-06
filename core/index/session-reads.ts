@@ -6,7 +6,11 @@ import {
   type SessionIdentity,
   type SessionListResult,
 } from "@otk/harness";
-import type { SessionDirectory, SessionDirectoryKey } from "@otk/store";
+import type {
+  DirectoryVerdict,
+  SessionDirectory,
+  SessionDirectoryKey,
+} from "@otk/store";
 import {
   OperationFailure,
   requestFingerprint,
@@ -75,14 +79,17 @@ export type GuardedReads =
   & Partial<Pick<HarnessCore, "snapshotMessages">>;
 
 /** The Session Directory's refusal: the session was deleted, or native said
- * it does not exist. Terminal for the read; nothing retries it. */
-export function sessionMissing(): ExecutionFailure {
+ * it does not exist. Terminal for the read; nothing retries it. The verdict's
+ * generation is the revision a notice dismissal is stored against. */
+export function sessionMissing(verdict?: DirectoryVerdict): ExecutionFailure {
   return new ExecutionFailure({
     code: "session.missing",
     retry: "none",
     facts: {
       reason: sessionMissingReason(1),
       outcome: "rejected",
+      ...(verdict ? { revision: String(verdict.generation) } : {}),
+      ...(verdict?.acknowledged ? { acknowledged: true as const } : {}),
     },
   });
 }
@@ -119,11 +126,12 @@ export class SessionReads {
   ): Promise<SessionDirectoryKey | undefined> {
     const key = this.#key(source, id);
     if (!key) return;
-    if (this.directory!.verdict(key).state !== "live") throw sessionMissing();
+    const verdict = this.directory!.verdict(key);
+    if (verdict.state !== "live") throw sessionMissing(verdict);
     if (source.admission!.owns(id)) return key;
     if (!(await this.#probe(source, id))) {
       this.directory!.missing(key);
-      throw sessionMissing();
+      throw sessionMissing(this.directory!.verdict(key));
     }
     return key;
   }
@@ -166,7 +174,7 @@ export class SessionReads {
     } catch (cause) {
       if (key && isSessionNotFound(cause)) {
         this.directory!.missing(key);
-        throw sessionMissing();
+        throw sessionMissing(this.directory!.verdict(key));
       }
       throw cause;
     }

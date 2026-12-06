@@ -72,3 +72,20 @@ Deno.test("the missing cache survives a new owner of the same database", () => {
     Deno.removeSync(path, { recursive: true });
   }
 });
+
+Deno.test("a notice dismissal is stored on the exact missing verdict", () =>
+  directory((d) => {
+    assertEquals(d.acknowledge(key, 0), false, "nothing missing to dismiss");
+    d.missing(key);
+    assertEquals(d.acknowledge(key, 0), false, "an older verdict");
+    assertEquals(d.acknowledge(key, 1), true);
+    assertEquals(d.verdict(key), {
+      state: "missing",
+      generation: 1,
+      acknowledged: true,
+    });
+    // The session returns and goes missing again: a new verdict alerts.
+    d.found(key);
+    d.missing(key);
+    assertEquals(d.verdict(key), { state: "missing", generation: 3 });
+  }));

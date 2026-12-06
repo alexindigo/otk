@@ -384,9 +384,9 @@ for (const witness of ["visible", "load", "failed", "catchup"] as const) {
         gap.getByText("Earlier messages not loaded", { exact: true }),
       )
         .toBeVisible();
-      const failure = page.locator(
-        '.otk-toast[data-note="operation/local/gap-bridge-test"]',
-      );
+      // Plan decision 3: the transcript owns this read failure's one notice.
+      const failure = page.locator('.otk-toast[data-note^="notice/"]')
+        .filter({ hasText: "Loading messages failed" });
       await expect(failure).toHaveCount(1);
       await expect(gap.locator(".otk-failure-signal, .otk-failure-content"))
         .toHaveCount(0);
