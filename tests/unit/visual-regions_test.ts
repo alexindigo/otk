@@ -8,6 +8,8 @@ import {
   type Regions,
   regionVerdict,
   type Registry,
+  spillSignal,
+  staleRegions,
   validateRegions,
   withRegisteredTaskStrip,
 } from "../browser/visual/regions.ts";
@@ -75,15 +77,21 @@ Deno.test("one pixel outside a declaration fails even with an exact replacement"
   );
 });
 
-Deno.test("unused declarations and invalid baseline updates fail", () => {
+Deno.test("unused declarations warn; invalid baseline updates still fail", () => {
   assertEquals(
     regionVerdict({}, new Set(["toolbar"]), {
       edited: false,
       matchesCapture: true,
     }),
-    [
-      { id: "toolbar", reason: "expected-but-unchanged" },
-    ],
+    [],
+  );
+  assertEquals(staleRegions({}, new Set(["toolbar"])), ["toolbar"]);
+  assertEquals(
+    staleRegions(
+      { toolbar: { bounds: [0, 0, 1, 1], count: 1 } },
+      new Set(["toolbar"]),
+    ),
+    [],
   );
   for (
     const [expected, edited, matchesCapture, reason] of [
@@ -97,6 +105,45 @@ Deno.test("unused declarations and invalid baseline updates fail", () => {
       ) => e.reason === reason),
     );
   }
+});
+
+Deno.test("spill signal names the changed pixels, diff and intersecting capture elements", () => {
+  assertEquals(
+    spillSignal(
+      { count: 2, bounds: [1, 2, 3, 4] },
+      "visual/example@2-diff.png",
+      {
+        neighbor: [4, 2, 3, 1],
+        button: [1, 1, 1, 2],
+      },
+    ),
+    "undeclared: 2 changed pixels; bounds [1, 2, 3, 4]; diff visual/example@2-diff.png; capture elements button; restore the unrelated UI, or declare this area if the change is intentional",
+  );
+});
+
+Deno.test("frame intent validates the same geometry used for pixel comparison", () => {
+  const map = { "example@2": regions };
+  const intent = {
+    issue: "proof",
+    frames: {
+      "example@2": {
+        toolbar: { expect: "Toolbar change", rects: regions.toolbar },
+        sidebar: { expect: "Sidebar change" },
+      },
+    },
+  };
+  assertEquals(
+    parseIntent(intent, map).get("example@2"),
+    new Set(["toolbar", "sidebar"]),
+  );
+  const mismatched = {
+    "example@2": { ...regions, toolbar: [[0, 0, 2, 1]] },
+  } as const;
+  assertThrows(
+    () => parseIntent(intent, mismatched),
+    Error,
+    "example@2/toolbar",
+  );
 });
 
 Deno.test("invalid geometry and frame lengths cannot compare green", () => {
