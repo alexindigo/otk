@@ -104,8 +104,9 @@ function ledgerView(source: PromptViewSource, item: OutboxItem): PromptView {
       "Recall",
       recallLimit(state, source.nativeRecall) ?? "Not available now",
     );
-  const recover = (failed || state.phase === "unknown") && !acting &&
-    !item.resentAs;
+  // D116: Edit moves a definitively refused record back to draft. Recover
+  // draft remains a separate affordance while native delivery is unknown.
+  const recover = state.phase === "unknown" && !acting && !item.resentAs;
   const notice = failed
     ? `Not sent: ${state.reason}`
     : consent
