@@ -357,7 +357,7 @@ export class InboxFeature implements FrameSource {
     >,
   ): void {
     this.#terminalSource = source;
-    this.states.terminalOwners((id) => source.runningIDs(id));
+    this.states.terminalOwners(source);
     const changed = (change: TerminalChange) => {
       if (this.#closed || this.#dependencyAbort.signal.aborted) return;
       if (change.changedCheckouts.length) {
@@ -420,7 +420,7 @@ export class InboxFeature implements FrameSource {
     this.#stops.push(source.listen(changed));
     changed({
       ...source.counts,
-      changedSessions: [...source.counts.sessions.keys()],
+      changedSessions: [...source.counts.ownedSessions.keys()],
       changedCheckouts: [...source.counts.checkouts.keys()],
     });
   }

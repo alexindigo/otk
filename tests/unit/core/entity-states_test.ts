@@ -22,7 +22,10 @@ import {
   type ServerFrame,
   taskEntityID,
 } from "@otk/protocol";
-import { EntityStates } from "../../../core/index/entity-states.ts";
+import {
+  EntityStates,
+  sessionTerminals,
+} from "../../../core/index/entity-states.ts";
 import { SessionSupervision } from "../../../core/index/supervision.ts";
 import { InboxFeature } from "../../../core/features/inbox.ts";
 import { ProjectSummaries } from "../../../core/index/project-summaries.ts";
@@ -47,6 +50,20 @@ const base: IndexMetadata = {
   },
 };
 const keys = (...values: string[]) => ({ keys: values, fresh: true });
+
+test("sessionTerminals publishes only the requested owner's live and running counts", () => {
+  const inventory = {
+    counts: {
+      ownedSessions: new Map([["idle", 1], ["mixed", 3]]),
+      sessions: new Map([["mixed", 2]]),
+      checkouts: new Map([["/p", 2]]),
+    },
+  };
+  assertEquals(sessionTerminals(undefined, "idle"), { count: 0, running: 0 });
+  assertEquals(sessionTerminals(inventory, "absent"), { count: 0, running: 0 });
+  assertEquals(sessionTerminals(inventory, "idle"), { count: 1, running: 0 });
+  assertEquals(sessionTerminals(inventory, "mixed"), { count: 3, running: 2 });
+});
 
 test("one publication packet derives and publishes one final Discovered roster", () => {
   const { states, put, published } = owner();
@@ -355,7 +372,15 @@ test("composer link owns native work and task helper activity independently of l
 test("terminal dependencies stay independent of freshness and session lamps", () => {
   const o = owner();
   let running = [1, 2];
-  o.states.terminalOwners(() => running);
+  o.states.terminalOwners({
+    get counts() {
+      const sessions = new Map(
+        running.length ? [[base.id, running.length]] : [],
+      );
+      return { ownedSessions: sessions, sessions, checkouts: new Map() };
+    },
+    runningIDs: () => running,
+  });
   o.supervision.freshness(false);
   const native = o.put(base);
   assertEquals(native.state, "none");
