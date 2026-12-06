@@ -76,13 +76,18 @@ test("attention.sidebar-timers-use-run-and-visit-clocks", {
     await expect(run).toHaveAttribute("data-tone", "muted");
     const taskRun = page.locator(`[data-session-group="${task.id}"] time`);
     await expect(taskRun).toHaveAttribute("data-tone", "muted");
-    await expect(run).toHaveText("Run now");
+    // 2.273: only the duration is visible; assistive technology names the run.
+    await expect(run).toHaveText("now");
+    await expect(run).toHaveAccessibleName("Running, just started");
     await page.clock.fastForward(60_000);
-    await expect(run).toHaveText("Run 1m");
-    await expect(taskRun).toHaveText("Run 1m");
+    for (const shown of [run, taskRun]) {
+      await expect(shown).toHaveText("1m");
+      await expect(shown).toHaveAccessibleName("Running for 1 minute");
+    }
     await page.clock.fastForward(3_540_000);
     for (const shown of [run, taskRun]) {
-      await expect(shown).toHaveText("Run 1h");
+      await expect(shown).toHaveText("1h");
+      await expect(shown).toHaveAccessibleName("Running for 1 hour");
     }
     await expect(timer(yellow)).toHaveText("1h");
     await expect(timer(yellow)).toHaveAttribute("datetime", yellowVisit!);
@@ -183,8 +188,11 @@ test.describe("native sidebar shell clock", () => {
         await expect(row).toHaveAttribute("data-rollup", "working");
         await expect(clock).toBeVisible();
       }
-      await expect(clock).toHaveText(/^Run /);
-      await expect(clock).toHaveAttribute("aria-label", /^Run: /);
+      // 2.273: a shell-only run uses the same visible and accessible labels.
+      await expect(clock).toHaveText(/^(?:now|\d+[dhm](?: \d+[hm])?)$/);
+      await expect(clock).toHaveAccessibleName(
+        /^Running(?:, just started| for .+)$/,
+      );
       await expect(clock.locator("..")).toHaveAttribute(
         "title",
         /oldest active run.*not time spent working/,
