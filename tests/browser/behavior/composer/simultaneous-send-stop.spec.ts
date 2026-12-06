@@ -60,8 +60,12 @@ test("composer.one-submit-control-queues-and-stops-during-a-reply", {
     await send.click();
     const sent = page.locator("[data-role=user]").filter({ hasText: followUp });
     await expect(sent.getByText(followUp, { exact: true })).toBeVisible();
-    await expect(sent.getByText("Queued", { exact: true })).toBeVisible();
-    // Packet 1: both prompts are admitted; only the first has reached native.
+    const waiting = state.controller.info!.version.startsWith("1.")
+      ? "Sends when the current reply finishes (opencode 1.x can't queue). Recall works until then."
+      // V2 queues natively unless selection must wait for a turn boundary.
+      : /^(Waiting in opencode's queue|Waiting for a turn boundary to switch model or agent)$/;
+    await expect(sent.getByText(waiting, { exact: true })).toBeVisible();
+    // Both prompts are admitted; only the first has reached the provider.
     expect(
       frames.sent.filter(({ frame }) =>
         frame.method === "session.outbox.enqueue"
