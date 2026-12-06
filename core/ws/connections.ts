@@ -40,6 +40,7 @@ import { object, sessionID } from "./params.ts";
 import type { RpcRegistry } from "./registry.ts";
 import type { SectionObserver } from "../diagnostics.ts";
 import type { RequestCoordinator } from "../requests/coordinator.ts";
+import { startupFramePhase, type StartupPhase } from "../startup-phases.ts";
 import { ExecutionFailure, publicFailure } from "../requests/failures.ts";
 import type { InstanceRuntime } from "../instances.ts";
 import { layoutCommits } from "../features/layout-commits.ts";
@@ -90,6 +91,7 @@ export interface ConnectionRequests {
   policy: ClientRequestPolicy;
   helloms: number;
   requested?: () => void;
+  phase?: StartupPhase;
   attachments?: import("@otk/protocol").AttachmentPolicy;
   projectOrder?: {
     readonly revision: number;
@@ -243,6 +245,10 @@ export class Connections {
       const start = performance.now(), serialized = JSON.stringify(frame);
       this.diagnostics?.(`serialize:${frame.t}`, performance.now() - start);
       connection.ws.send(serialized);
+      if (this.requests.phase) {
+        const phase = startupFramePhase(frame);
+        if (phase) this.requests.phase(phase);
+      }
       if (frame.t === "projects.order") {
         connection.orderRevision = frame.revision;
       } else if (frame.t === "programs") {

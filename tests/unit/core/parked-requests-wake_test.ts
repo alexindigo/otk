@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
-import type { Harness } from "@otk/harness";
+import {
+  DirectoryCatalogs,
+  type Harness,
+  type ProviderReadPort,
+} from "@otk/harness";
 import {
   ascendingID,
   OperationFailure,
@@ -191,6 +195,94 @@ test("wake remembers a reconnect edge before an unavailable attempt unwinds", as
     assertEquals(events.at(-1)?.t, "request.result");
   } finally {
     await close();
+  }
+});
+
+test("D113: catalog replay across a readiness edge reports one outage", async () => {
+  const { registry, coordinator, request, events, close } = await setup();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const ready = { providers: [], defaultState: "unknown" as const };
+  let attempts = 0;
+  let status: number | undefined = 503;
+  const diagnostics: string[] = [];
+  const catalogs = new DirectoryCatalogs({
+    read: async () => {
+      if (++attempts === 1) {
+        entered.resolve();
+        await release.promise;
+      }
+      if (status === undefined) return ready;
+      throw new OperationFailure(
+        "unavailable",
+        "native.unavailable",
+        undefined,
+        { reason: "Fixture catalog unavailable", status },
+      );
+    },
+    release() {},
+  } as unknown as ProviderReadPort, {
+    pending: 4,
+    diagnostic(cause) {
+      assert(cause instanceof OperationFailure);
+      diagnostics.push(cause.diagnosticID);
+    },
+  });
+  const lease = catalogs.acquire("/project");
+  const failures: string[] = [];
+  const unwatch = lease.subscribe(() => {
+    const state = lease.snapshot().values.models;
+    if (state?.state === "unavailable" && state.failure) {
+      failures.push(state.failure.diagnosticID);
+    }
+  });
+  registry.register("test.parked", {
+    params: (p) => ({ owner: String(p.owner) }),
+    execution: readExecution(() => ({})),
+    handler: (_ctx, { owner }) =>
+      withHarnessFailure(owner, async () => {
+        await lease.get("models");
+        return owner;
+      }),
+  });
+  try {
+    await request("test.parked", { owner: "host" });
+    await entered.promise;
+    coordinator.wake("host", "connected-after-demand-started");
+    release.resolve();
+    await coordinator.idle();
+    assertEquals(attempts, 2, "The readiness edge must still replay the read");
+    assertEquals(failures.length, 2, "Both read failures inform the picker");
+    assertEquals(lease.snapshot().values.models?.state, "unavailable");
+    assertEquals(
+      events.filter((event) =>
+        event.t === "request.progress" &&
+        event.progress.code === "backend-unavailable"
+      ).length,
+      2,
+    );
+    assertEquals(new Set(failures).size - 1, 0, "Duplicate sticky notice keys");
+    assertEquals(new Set(diagnostics).size, 2, "Keep both attempt diagnostics");
+    assertEquals(failures[0], diagnostics[0], "Notice retains its source ID");
+
+    status = 502;
+    await lease.get("models").catch(() => {});
+    assert(failures.at(-1) !== failures[0], "A different cause has a new key");
+    status = undefined;
+    assertEquals(await lease.get("models"), ready);
+    status = 503;
+    catalogs.invalidate("/project", ["models"]);
+    await lease.get("models").catch(() => {});
+    assert(
+      failures.at(-1) !== failures[0],
+      "Recovery ends the previous outage",
+    );
+  } finally {
+    release.resolve();
+    unwatch();
+    lease.release();
+    await close();
+    await catalogs.stop();
   }
 });
 

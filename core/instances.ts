@@ -88,7 +88,9 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
     return this.#providerGeneration;
   }
   #generation = 0;
-  #publicationsRetired = false;
+  #initialInventory = false;
+  #inventoryListeners = new Set<() => void>();
+  #publicationLifetime = new AbortController();
   #status: InstanceStatus = "idle";
   #resources = new Map<
     string,
@@ -108,6 +110,34 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
   get status(): InstanceStatus {
     return this.#status;
   }
+  get initialInventoryPending(): boolean {
+    return !!this.digest && !this.#initialInventory;
+  }
+  get publicationSignal(): AbortSignal {
+    return this.#publicationLifetime.signal;
+  }
+
+  inventoryComplete(): void {
+    if (this.#initialInventory || this.publicationSignal.aborted) return;
+    this.#initialInventory = true;
+    const listeners = this.#inventoryListeners;
+    this.#inventoryListeners = new Set();
+    for (const complete of listeners) {
+      if (this.publicationSignal.aborted) break;
+      complete();
+    }
+  }
+  /** One notification for this adapter lifetime, not each reconnect. */
+  onInitialInventoryComplete(complete: () => void): () => void {
+    if (!this.publication().active()) return () => {};
+    if (this.#initialInventory) {
+      complete();
+      return () => {};
+    }
+    const listeners = this.#inventoryListeners;
+    listeners.add(complete);
+    return () => listeners.delete(complete);
+  }
   resourceStatus(name: string): ResourceStatus | undefined {
     return this.#resources.get(name)?.status;
   }
@@ -121,7 +151,7 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
       instanceID: this.descriptor.id,
       generation,
       active: () =>
-        !this.#publicationsRetired &&
+        !this.publicationSignal.aborted &&
         (this.#status === "idle"
           ? this.#generation + 1 === generation
           : this.#generation === generation &&
@@ -130,7 +160,8 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
   }
 
   retirePublications(): void {
-    this.#publicationsRetired = true;
+    this.#inventoryListeners.clear();
+    this.#publicationLifetime.abort();
   }
 
   /** Register cleanup before an upgrade can acquire any adapter resource. */

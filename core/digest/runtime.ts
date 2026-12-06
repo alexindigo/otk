@@ -110,6 +110,13 @@ export class InstanceDigest {
   }
 }
 
+type InboxReplay = {
+  signal: AbortSignal;
+  keys: Set<string>;
+  reads: number;
+  release(): void;
+};
+
 /** Shared consumers use durable ownership, never provider kind or an ID prefix. */
 export function bindInstanceDigests(
   instances: InstanceRegistry,
@@ -126,7 +133,10 @@ export function bindInstanceDigests(
     bridges.set(instance.descriptor.id, digest.bridge);
   };
   for (const instance of instances.values()) add(instance);
-  const close = instances.onAdd(add);
+  const stopAdding = instances.onAdd(add);
+  const closed = new AbortController();
+  const lifetime = AbortSignal.any([closed.signal, signal]);
+  const pending = new WeakMap<InstanceRuntime, Map<AbortSignal, InboxReplay>>();
   // Legacy cold links and retained references may predate durable ownership.
   // In a singleton the sole native inventory can prove them; multi-instance
   // reads must never probe a guessed owner. No lookup itself claims the ID.
@@ -134,6 +144,102 @@ export function bindInstanceDigests(
     ownership.get(id) ??
       (instances.size === 1 ? instances.default.descriptor.id : undefined);
   const digestFor = (id: string) => bridges.get(owner(id) ?? "");
+  function inboxReplay(
+    instance: InstanceRuntime,
+    bridge: DigestBridge,
+    request: AbortSignal,
+  ): InboxReplay {
+    const views = pending.get(instance) ?? new Map<AbortSignal, InboxReplay>();
+    pending.set(instance, views);
+    const active = views.get(request);
+    if (active) return active;
+
+    const replaySignal = AbortSignal.any([
+      lifetime,
+      request,
+      instance.publicationSignal,
+    ]);
+    let unsubscribe: (() => void) | undefined;
+    const keys = new Set<string>();
+    const entry: InboxReplay = {
+      signal: replaySignal,
+      keys,
+      reads: 0,
+      release,
+    };
+    function cleanup() {
+      unsubscribe?.();
+      replaySignal.removeEventListener("abort", cleanup);
+      views.delete(request);
+      keys.clear();
+    }
+    async function replay() {
+      while (keys.size && instance.serving && !replaySignal.aborted) {
+        const missing: string[] = [];
+        let count = 0;
+        for (const id of keys) {
+          keys.delete(id);
+          if (!index.getMetadata(id) && owner(id) === instance.descriptor.id) {
+            missing.push(id);
+          }
+          if (++count === bridge.publishrows) break;
+        }
+        if (missing.length) {
+          await instance.harness.core.hydrate?.(missing, replaySignal);
+        } else if (keys.size) {
+          // Inventory can satisfy an entire chunk; still yield before the next.
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        }
+      }
+    }
+    function release() {
+      // Completion may race retained reads already in flight for this view.
+      if (entry.reads || replaySignal.aborted) return;
+      if (!keys.size) return cleanup();
+      if (instance.initialInventoryPending) return;
+      // Bootstrap and the socket baseline never join the native replay.
+      void Promise.resolve().then(replay).catch((error) => {
+        if (!replaySignal.aborted && !isCancellation(error)) {
+          diagnostic(
+            "warn",
+            `session digest (${instance.descriptor.id})`,
+            error,
+          );
+        }
+      }).finally(cleanup);
+    }
+    if (!replaySignal.aborted) {
+      views.set(request, entry);
+      replaySignal.addEventListener("abort", cleanup, { once: true });
+      unsubscribe = instance.onInitialInventoryComplete(release);
+    }
+    return entry;
+  }
+  async function hydrateInboxOwner(
+    instance: InstanceRuntime,
+    keys: readonly string[],
+    requestSignal?: AbortSignal,
+  ): Promise<void> {
+    const bridge = instance.digest?.bridge;
+    if (!instance.initialInventoryPending || !bridge) {
+      return instance.harness.core.hydrate?.(keys, requestSignal);
+    }
+    const entry = inboxReplay(instance, bridge, requestSignal ?? signal);
+    entry.reads++;
+    try {
+      entry.signal.throwIfAborted();
+      await bridge.hydrate(keys, entry.signal, true);
+      // Inventory is not exhaustive (e.g. V1 root scans omit children).
+      // Defer only misses, never turn an unknown key into an empty row.
+      entry.signal.throwIfAborted();
+      for (const id of keys) {
+        if (!index.getMetadata(id)) entry.keys.add(id);
+      }
+    } finally {
+      entry.reads--;
+      entry.release();
+    }
+  }
   if (bridges.size) {
     index.turnLoader = (id) => {
       const bridge = digestFor(id);
@@ -151,7 +257,10 @@ export function bindInstanceDigests(
   }
   return {
     bridges,
-    close,
+    close: () => {
+      closed.abort();
+      stopAdding();
+    },
     owner,
     attention: (id: string) => digestFor(id)?.attention(id),
     async hydrate(ids: readonly string[], signal?: AbortSignal) {
@@ -159,7 +268,7 @@ export function bindInstanceDigests(
       for (const id of ids) {
         const key = owner(id);
         const instance = key === undefined ? undefined : instances.get(key);
-        if (!instance?.serving || !instance.harness.core.hydrate) continue;
+        if (!instance?.serving) continue;
         const group = groups.get(instance);
         if (group) group.push(id);
         else groups.set(instance, [id]);
@@ -167,7 +276,7 @@ export function bindInstanceDigests(
       await Promise.all(
         [...groups].map(async ([instance, keys]) => {
           try {
-            await instance.harness.core.hydrate!(keys, signal);
+            await hydrateInboxOwner(instance, keys, signal);
           } catch (error) {
             // A failed worker cannot discard the other owners' inbox state.
             if (instances.size === 1 || signal?.aborted) throw error;

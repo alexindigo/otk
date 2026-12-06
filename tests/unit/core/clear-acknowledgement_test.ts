@@ -119,6 +119,7 @@ function open(
   feature.approvalAttention(
     (_id, keys) => keys,
     () => () => {},
+    () => [],
   );
   index.projectAuthority("current");
   index.reset(rows);
@@ -147,6 +148,40 @@ const deliveredFailure = row(failure, {
     outcome: "failed",
     delivered: { parentID: root, receipt: "error", terminal: 22 },
   },
+});
+
+test("approval policy changes reproject only sessions with pending asks", async () => {
+  const pending = row(waiting, {
+    activity: { permissions: { keys: ["ask"], fresh: true } },
+  });
+  pending.attention.permissions = 1;
+  const app = open(await fixture(), [row(root), pending]);
+  try {
+    let notify = () => {};
+    let automatic = true;
+    app.feature.approvalAttention(
+      (_id, keys) => automatic ? [] : keys,
+      (changed) => {
+        notify = changed;
+        return () => {};
+      },
+      () => [waiting],
+    );
+    const projected = new Set<string>();
+    const session = app.feature.states.session.bind(app.feature.states);
+    app.feature.states.session = (entry, ...args) => {
+      projected.add(entry.id);
+      return session(entry, ...args);
+    };
+    assertEquals(app.state(waiting)?.cause === "permission", false);
+    automatic = false;
+    notify();
+    assertEquals([...projected], [waiting]);
+    app.clock.runNext();
+    assertEquals(app.state(waiting)?.cause, "permission");
+  } finally {
+    app.close();
+  }
 });
 
 test("session and bulk acknowledgements retain their captured user over a held validation", async () => {

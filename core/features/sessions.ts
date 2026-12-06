@@ -190,16 +190,19 @@ export function register(
         });
       }
     }
-    const value = await acquired.read(signal);
-    await hierarchy?.prepare(
-      value.items,
-      ctx.sessionReads.identities,
-      signal,
-    );
+    const retained = await ctx.sessionReads.retainedList(input, signal);
+    const value = retained ?? await acquired.read(signal);
+    if (!retained) {
+      await hierarchy?.prepare(
+        value.items,
+        ctx.sessionReads.identities,
+        signal,
+      );
+    }
     signal.throwIfAborted();
     // A bounded native page can prove a root before background indexing finds
     // it. Admit it to the same roster rather than publishing a list-only root.
-    if (hierarchy && admitDiscovered) {
+    if (!retained && hierarchy && admitDiscovered) {
       admitDiscovered(
         value.items.filter((row) =>
           isDiscoveredRoot(hierarchy.node(row.id), row.id)
@@ -226,10 +229,10 @@ export function register(
         ...load,
         generation: value.generation,
         revision: revision + 1,
-        state: "complete",
+        state: retained ? "loading" : "complete",
       },
     };
-    lists.set(key, result);
+    if (!retained) lists.set(key, result);
     return result;
   };
   rpc.register("sessions.list", {

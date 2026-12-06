@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { ProviderReadPort } from "./provider-reads.ts";
-import { FailureCause, preserveFailure } from "@otk/protocol";
+import { FailureCause, OperationFailure, preserveFailure } from "@otk/protocol";
 import type {
   CatalogDemand,
   CatalogDemandIntent,
   CatalogValue,
   DirectoryCatalog,
   DirectoryCatalogKinds,
+  PublicFailure,
 } from "@otk/protocol";
 import { CatalogFiles } from "./catalog-files.ts";
 import { CatalogFileWatch } from "./catalog-file-watch.ts";
+import { HarnessError } from "./types.ts";
 
 type Acquire<K extends keyof DirectoryCatalogKinds> = (
   directory: string,
@@ -39,6 +41,7 @@ export type CatalogContributions = {
 };
 interface KindState {
   state: CatalogValue<unknown>;
+  publishedFailure?: { causeKey: string; diagnosticID: string };
   dirty: boolean;
   work?: Promise<unknown>;
   intent: CatalogDemandIntent;
@@ -104,6 +107,37 @@ function cancellable<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
 }
 function detached<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
   return cancellable(work, signal).then((value) => structuredClone(value));
+}
+/** A catalog notice spans retries, but the thrown failure still identifies its attempt. */
+function catalogFailureForPublication(
+  item: KindState,
+  cause: unknown,
+): PublicFailure {
+  const failure = preserveFailure(cause, {
+    code: "native.unavailable",
+    retry: "same-intent",
+    diagnosticID: crypto.randomUUID(),
+  });
+  const { status, reason } = failure.facts ?? {};
+  // A generic unavailable outcome alone cannot distinguish otherwise unknown causes.
+  if (status === undefined && !reason) {
+    item.publishedFailure = undefined;
+    return failure;
+  }
+  const causeKey = JSON.stringify([
+    cause instanceof OperationFailure || cause instanceof HarnessError
+      ? cause.code
+      : undefined,
+    cause instanceof OperationFailure ? cause.outcome : failure.facts?.outcome,
+    status,
+    reason,
+  ]);
+  const previous = item.publishedFailure;
+  const published = previous?.causeKey === causeKey
+    ? previous
+    : { causeKey, diagnosticID: failure.diagnosticID };
+  item.publishedFailure = published;
+  return { ...failure, diagnosticID: published.diagnosticID };
 }
 /** One canonical volatile value per directory/kind, borrowed by every consumer. */
 export class DirectoryCatalogs {
@@ -511,6 +545,7 @@ export class DirectoryCatalogs {
               deadline.signal,
             );
             attempt.throwIfAborted();
+            current.publishedFailure = undefined;
             // Invalidation queues a new read, but a complete value is still
             // last-good. Never discard first fill merely because refresh is due.
             if (!current.dirty || snapshotKind(kind)) {
@@ -538,11 +573,7 @@ export class DirectoryCatalogs {
               ...current.state,
               state: "unavailable",
               transferState: undefined,
-              failure: preserveFailure(cause, {
-                code: "native.unavailable",
-                retry: "same-intent",
-                diagnosticID: crypto.randomUUID(),
-              }),
+              failure: catalogFailureForPublication(current, cause),
             };
             this.#publish(resource);
             this.options.diagnostic?.(cause);
@@ -636,6 +667,7 @@ export class DirectoryCatalogs {
     const resource = this.#resources.get(directory),
       item = resource?.kinds.get(kind);
     if (!resource || !item) return;
+    item.publishedFailure = undefined;
     item.state = {
       state: "ready",
       revision: item.state.revision + 1,
@@ -667,9 +699,11 @@ export class DirectoryCatalogs {
       for (const item of resource.kinds.values()) {
         item.dirty = true;
         item.work = undefined;
+        item.publishedFailure = undefined;
         item.state = {
           ...item.state,
           state: "digesting",
+          failure: undefined,
           transferState: item.state.value === undefined
             ? undefined
             : "refreshing",
