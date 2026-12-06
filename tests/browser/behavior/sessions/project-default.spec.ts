@@ -86,7 +86,7 @@ test("sessions.project-memory-precedes-attention-and-defaults-are-visible", {
       directory,
       preferred: "tstv1-remembered-child",
     })
-  ).toBe("tstv1-remembered-child");
+  ).toEqual({ destination: "tstv1-remembered-child", remembered: "selected" });
   // Record real viewing, rather than racing an external preference write against
   // the currently open session's own last-viewed bookkeeping.
   await page.goto(`${state.url}/#/local/tstv1-otk/tstv1-remembered-child`);
@@ -111,7 +111,7 @@ test("sessions.project-memory-precedes-attention-and-defaults-are-visible", {
       directory,
       preferred: "tstv1-remembered-child",
     })
-  ).toBe("tstv1-remembered-child");
+  ).toEqual({ destination: "tstv1-remembered-child", remembered: "selected" });
   await page.locator(
     `.otk-project-row[data-project=${
       JSON.stringify(directory)
@@ -167,9 +167,34 @@ test("sessions.project-memory-precedes-attention-and-defaults-are-visible", {
   await remember("tstv1-missing");
   await page.goto("about:blank");
   await page.goto(projectURL);
+  await expect(page.getByRole("button", { name: "Retry", exact: true }))
+    .toBeVisible();
+  await expect(page).toHaveURL(projectURL);
+  await expect(
+    page.locator(".otk-toast-title").filter({ hasText: /remembered session/i }),
+  ).toHaveCount(0);
+  expect(
+    (await state.product("prefs.get", {})).shellLayout.projectLocations?.find(
+      (p) => p.directory === directory,
+    )?.sessionID,
+  ).toBe("tstv1-missing");
+  await page.goto("about:blank");
+  await state.product("sessions.opened", {
+    sessionID: "tstv1-remembered-child",
+    opened: false,
+  });
+  await remember("tstv1-remembered-child");
+  await page.goto(projectURL);
+  await selected("tstv1-newest-root");
+  await expect(
+    page.locator(".otk-toast-title").filter({ hasText: /remembered session/i }),
+  ).toHaveCount(0);
+  await page.goto("about:blank");
+  await remember("tstv1-atmosphera");
+  await page.goto(projectURL);
   await selected("tstv1-newest-root");
   const note = page.locator(".otk-toast").filter({
-    hasText: "The remembered session is no longer available",
+    hasText: "The remembered session is in another project",
   });
   await expect(note).toBeVisible();
   await expect(page.locator(".otk-selection-notice")).toHaveCount(0);

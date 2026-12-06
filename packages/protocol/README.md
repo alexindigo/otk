@@ -24,6 +24,9 @@ Protocol 30 changes `programs.assign` with `program: null` to clear the explicit
 choice instead of pinning the project to Other. The server resolves the
 effective membership; a project in Other has no entry in `members`.
 
+Protocol 31 makes `navigation.default` return a destination and the reason the
+remembered location was kept or replaced, rather than a bare session ID.
+
 `PROTOCOL_VERSION` changes only for incompatible wire changes. New optional
 fields and ignorable additive messages do not require a bump while existing
 consumers retain their contract. The optional entity map and ignored entity

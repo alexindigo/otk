@@ -34,7 +34,8 @@ import {
   dockerSidecar,
   storeContainer,
 } from "../support/opencode-docker.ts";
-import { waitFor } from "../support/opencode.ts";
+import { OpencodeTest, waitFor } from "../support/opencode.ts";
+import { nativeVersion } from "../support/provider-cache.ts";
 import { resources, tempDir, withResources } from "../support/resources.ts";
 import { WsClient } from "../support/ws-client.ts";
 import type { TerminalInfo } from "@otk/protocol";
@@ -42,8 +43,8 @@ import { verifyProviderRelay } from "./provider-relay.ts";
 import { SidecarTest } from "../support/sidecar.ts";
 import { OpencodeV2Test } from "../support/opencode-v2.ts";
 
-Deno.test("One OTK serves host and two container programs on one checkout", () =>
-  withResources("multi-harness docker lifetime", async () => {
+function mixedCheckout(remembered: boolean): Promise<void> {
+  return withResources("multi-harness docker lifetime", async () => {
     assertEquals(Deno.env.get("OTK_DOCKER_TEST_DISPOSABLE"), "1");
     const links = await new Deno.Command("ip", {
       args: ["-o", "-4", "addr", "show", "scope", "global"],
@@ -53,7 +54,9 @@ Deno.test("One OTK serves host and two container programs on one checkout", () =
     )?.[1];
     assert(lan);
     const hostModel = new FakeLlm(), model = new FakeLlm(lan);
-    const native = await OpencodeV2Test.start(hostModel);
+    const native = nativeVersion.startsWith("1.")
+      ? await OpencodeTest.start(hostModel)
+      : await OpencodeV2Test.start(hostModel);
     const project = native.directory;
     // Native discovery has already captured its private state and DB. Both
     // Podman callers must use the guest's actual rootless store; this fixture
@@ -170,7 +173,9 @@ Deno.test("One OTK serves host and two container programs on one checkout", () =
       item.directories.includes(project)
     )!.id;
     const makeProgram = async (name: string) => {
-      const { id } = await ws.rpc<{ id: string }>("programs.create", { name });
+      const { id } = await ws.rpc<{ id: string }>("programs.create", {
+        name,
+      });
       await ws.rpc("execution.set", {
         scope: { kind: "program", id },
         mode: "container",
@@ -178,9 +183,92 @@ Deno.test("One OTK serves host and two container programs on one checkout", () =
       });
       return id;
     };
-    const left = await makeProgram("Left"), right = await makeProgram("Right");
+    const left = await makeProgram("Left"),
+      right = await makeProgram("Right");
     const assign = (program: string) =>
       ws.rpc("programs.assign", { project: projectID, program });
+    if (remembered) {
+      const draft = "Keep this host draft after execution placement changes.";
+      await ws.rpc("tasks.create", {
+        directory: project,
+        name: "Remembered host",
+        sessions: [host.id],
+      });
+      await ws.rpc("sessions.opened", { sessionID: host.id, opened: true });
+      await ws.rpc("layout.patch", {
+        rightCollapsed: false,
+        rightView: "sessions",
+      });
+      const seen = join(native.root, "remembered-browser-ready");
+      const created = join(native.root, "remembered-container-ready");
+      const deleteRequest = join(native.root, "remembered-delete-request");
+      const deleted = join(native.root, "remembered-deleted");
+      const child = new Deno.Command("node", {
+        args: [
+          fromFileUrl(new URL("./remembered-browser.mjs", import.meta.url)),
+          app.url,
+          project,
+          host.id,
+          draft,
+          seen,
+          created,
+          deleteRequest,
+          deleted,
+        ],
+        stdout: "inherit",
+        stderr: "inherit",
+        signal: AbortSignal.timeout(240_000),
+      }).spawn();
+      const done = child.status.then((status) => {
+        assert(status.success, "Mixed-owner project browser failed");
+      });
+      try {
+        await Promise.race([
+          done.then(() => {
+            throw new Error("Browser finished before the placement switch");
+          }),
+          waitFor(() => Deno.stat(seen), (entry) => entry.isFile),
+        ]);
+        await assign(left);
+        const second = await create("Dev agents root");
+        assert(second.owner && second.owner !== "host");
+        await ws.rpc("sessions.opened", {
+          sessionID: second.id,
+          opened: true,
+        });
+        await Deno.writeTextFile(created, second.id);
+        await Promise.race([
+          done.then(() => {
+            throw new Error("Browser finished before deletion");
+          }),
+          waitFor(() => Deno.stat(deleteRequest), (entry) => entry.isFile),
+        ]);
+        await ws.rpc("session.delete", { sessionID: host.id });
+        await ws.rpc("layout.location", {
+          sidecarId: "local",
+          directory: project,
+          sessionID: host.id,
+        });
+        assertEquals(
+          await ws.rpc("navigation.default", {
+            directory: project,
+            preferred: host.id,
+          }),
+          { destination: second.id, remembered: "deleted" },
+        );
+        await Deno.writeTextFile(deleted, "deleted\n");
+        await done;
+      } finally {
+        if (!(await Deno.stat(deleted).catch(() => undefined))) {
+          try {
+            child.kill();
+          } catch { /* The browser already exited. */ }
+        }
+        await done.catch(() => {});
+        await ws.close();
+      }
+      return;
+    }
     await assign(left);
     assertEquals(await containerIDs(), []);
     const [one, parallel] = await Promise.all([
@@ -250,8 +338,11 @@ Deno.test("One OTK serves host and two container programs on one checkout", () =
     await podman("kill", `otk-oc-${one.owner}`);
     await transcript(two.id, "right-finished");
     await transcript(host.id, "host-finished");
-    await waitFor(() => started(`otk-oc-${one.owner}`), (value) =>
-      value !== leftBefore, 30_000);
+    await waitFor(
+      () => started(`otk-oc-${one.owner}`),
+      (value) => value !== leftBefore,
+      30_000,
+    );
     await transcript(one.id, "left-finished");
     assertEquals(await started(`otk-oc-${two.owner}`), rightBefore);
     const before = await Promise.all((await containerIDs()).map(started));
@@ -259,12 +350,18 @@ Deno.test("One OTK serves host and two container programs on one checkout", () =
     await app.restart(async () => {
       assertEquals(app.process.exitCode, 0, app.log);
       for (const id of [one.owner!, two.owner!]) {
-        const profile = await loadDockerProfile(id, app.statePath, environment);
+        const profile = await loadDockerProfile(
+          id,
+          app.statePath,
+          environment,
+        );
         const { activeServiceFile } = dockerPaths(
           dockerConfigForProfile(profile, environment),
         );
-        await assertRejects(() =>
-          Deno.stat(activeServiceFile), Deno.errors.NotFound);
+        await assertRejects(
+          () => Deno.stat(activeServiceFile),
+          Deno.errors.NotFound,
+        );
       }
       assertEquals(
         (await Promise.all((await containerIDs()).map(started))).sort(),
@@ -320,14 +417,22 @@ Deno.test("One OTK serves host and two container programs on one checkout", () =
     );
     const [after] =
       (await ws.rpc<TaskRecord[]>("tasks.list", { directory: project }))
-        .filter(({ id }) =>
-          id === task.id
-        );
+        .filter(({ id }) => id === task.id);
     assertEquals(after.sessions[0], host.id);
     assertEquals(after.sessions.length, 2);
     assertEquals((await containerIDs()).length, 3);
     await ws.close();
-  }));
+  });
+}
+
+Deno.test(
+  "One OTK serves host and two container programs on one checkout",
+  () => mixedCheckout(false),
+);
+Deno.test(
+  "Remembered host session survives changing the program execution instance",
+  () => mixedCheckout(true),
+);
 
 Deno.test("Providers sign in over real callbacks in isolated Podman and host mode", () =>
   withResources("provider relay browser", verifyProviderRelay));

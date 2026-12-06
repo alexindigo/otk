@@ -59,7 +59,8 @@ for (
         },
       });
       if (path === "attention jump") {
-        f.resources.projectSession = () => Promise.resolve("tstv1-helper");
+        f.resources.projectSession = () =>
+          Promise.resolve({ destination: "tstv1-helper" });
         f.navigation.openAttention(project);
       } else if (path !== "URL restore") {
         f.navigation.navigate({
@@ -259,7 +260,7 @@ for (
   });
 }
 
-Deno.test("missing remembered sessions use a visible default and persist the accepted replacement", async () => {
+Deno.test("unproven remembered sessions keep the location and show a retry without a notice", async () => {
   const f = fixture("", undefined, true, true, true);
   try {
     f.resources.receive("local", {
@@ -278,18 +279,17 @@ Deno.test("missing remembered sessions use a visible default and persist the acc
     });
     f.navigation.openProject({ sidecarId: "local", directory: "/p" });
     await settled();
-    assertEquals(f.session.state.selection?.sessionID, "tstv1-selected");
+    assertEquals(f.session.state.selection, undefined);
     assertEquals(
-      f.reports.map(({ kind, title, facts }) => [kind, title, facts?.reason]),
-      [[
-        "info",
-        "The remembered session is no longer available",
-        'Selected "tstv1-selected".',
-      ]],
+      f.navigation.state.pendingSelection?.sessionID,
+      "tstv1-missing",
     );
+    assertEquals(f.navigation.destinationLoad()?.phase, "unavailable");
+    assertEquals(f.reports, []);
+    assert(!f.calls.some(([, method]) => method === "layout.location"));
     f.navigation.navigate({ sidecarId: "local", sessionID: "tstv1-other" });
     await settled();
-    assertEquals(f.reports.length, 1);
+    assertEquals(f.reports, []);
     f.navigation.observeView({
       selected: { sidecarId: "local", sessionID: "tstv1-selected" },
       directory: "/p",
@@ -369,17 +369,20 @@ Deno.test("explicit session navigation reads the target task without changing me
 });
 
 Deno.test("explicit attention clicks retain their target and supersede pending project defaults", async () => {
-  const f = fixture(), held = Promise.withResolvers<string | undefined>();
+  const f = fixture(),
+    held = Promise.withResolvers<import("@otk/protocol").ProjectDefault>();
   const intents: unknown[] = [];
   f.resources.projectSession = (project, _preferred, attention) => {
     intents.push([project.directory, attention]);
-    return attention ? Promise.resolve("tstv1-failed-child") : held.promise;
+    return attention
+      ? Promise.resolve({ destination: "tstv1-failed-child" })
+      : held.promise;
   };
   try {
     f.navigation.openProject({ sidecarId: "local", directory: "/p" });
     f.navigation.openAttention({ sidecarId: "local", directory: "/p" });
     await settled();
-    held.resolve("tstv1-selected");
+    held.resolve({ destination: "tstv1-selected" });
     await settled();
     assertEquals(intents, [["/p", undefined], ["/p", true]]);
     assertEquals(f.session.state.selection?.sessionID, "tstv1-failed-child");
@@ -453,15 +456,18 @@ Deno.test("project return and cold restore preserve remembered sessions despite 
 });
 
 Deno.test("late default results and failures cannot supersede later navigation or settings", async () => {
-  const f = fixture(), held = Promise.withResolvers<string | undefined>();
+  const f = fixture(),
+    held = Promise.withResolvers<import("@otk/protocol").ProjectDefault>();
   try {
     f.resources.projectSession = () => held.promise;
     f.navigation.openProject({ sidecarId: "local", directory: "/p" });
     f.navigation.navigate({ sidecarId: "local", sessionID: "tstv1-other" });
-    held.resolve("tstv1-selected");
+    held.resolve({ destination: "tstv1-selected" });
     await settled();
     assertEquals(f.session.state.selection?.sessionID, "tstv1-other");
-    const failed = Promise.withResolvers<string | undefined>();
+    const failed = Promise.withResolvers<
+      import("@otk/protocol").ProjectDefault
+    >();
     f.resources.projectSession = () => failed.promise;
     f.navigation.openProject({ sidecarId: "local", directory: "/p" });
     f.navigation.showSettings();
@@ -481,7 +487,7 @@ Deno.test("default requests capture the clicked project before deferred UI state
   const targets: unknown[] = [];
   f.resources.projectSession = (project) => {
     targets.push({ ...project });
-    return Promise.resolve("tstv1-away");
+    return Promise.resolve({ destination: "tstv1-away" });
   };
   try {
     f.navigation.openProject({ sidecarId: "local", directory: "/away" });
@@ -704,11 +710,14 @@ for (const reopen of ["Open", "Retry"]) {
 }
 
 Deno.test("failed project default retries on welcome without a new navigation intent", async () => {
-  const f = fixture(), held = Promise.withResolvers<string | undefined>();
+  const f = fixture(),
+    held = Promise.withResolvers<import("@otk/protocol").ProjectDefault>();
   let reads = 0;
   f.resources.projectSession = () => {
     reads++;
-    return reads === 1 ? held.promise : Promise.resolve("tstv1-other");
+    return reads === 1
+      ? held.promise
+      : Promise.resolve({ destination: "tstv1-other" });
   };
   try {
     f.external("#project/local/%2Fp");
@@ -731,7 +740,7 @@ Deno.test("project destination Retry publishes loading before the next default l
   const project = { sidecarId: "local", directory: "/retry" };
   const phases: (string | undefined)[] = [];
   let lookups = 0;
-  const held = Promise.withResolvers<string | undefined>();
+  const held = Promise.withResolvers<import("@otk/protocol").ProjectDefault>();
   try {
     f.resources.projectContents = () => "loading";
     f.resources.projectSession = () =>
@@ -747,7 +756,7 @@ Deno.test("project destination Retry publishes loading before the next default l
     });
     assertEquals(phases, ["loading"]);
     assertEquals(lookups, 2);
-    held.resolve(undefined);
+    held.resolve({ destination: null });
     await settled();
     assertEquals(f.navigation.destinationLoad(), undefined);
     assertEquals(phases, ["loading"]);
@@ -760,7 +769,9 @@ Deno.test("project defaults replace the pending entry even on traversal, preserv
   const f = fixture();
   try {
     const project = { sidecarId: "local", directory: "/other" };
-    const { promise, resolve } = Promise.withResolvers<string>();
+    const { promise, resolve } = Promise.withResolvers<
+      import("@otk/protocol").ProjectDefault
+    >();
     f.resources.projectSession = () => promise;
     f.navigation.openProject(project);
     assertEquals(f.location.hash, "#project/local/%2Fother");
@@ -768,7 +779,7 @@ Deno.test("project defaults replace the pending entry even on traversal, preserv
     f.navigation.showSettings();
     assert(f.navigation.back());
     assertEquals(f.navigation.state.settings, false);
-    resolve("tstv1-selected");
+    resolve({ destination: "tstv1-selected" });
     await settled();
     assertEquals(f.location.hash, "#/local/tstv1-selected");
     assertEquals(f.navigation.state.history.at, 1);
@@ -871,7 +882,7 @@ Deno.test("completed empty project defaults are not replayed by view observation
   let reads = 0;
   f.resources.projectSession = () => {
     reads++;
-    return Promise.resolve(undefined);
+    return Promise.resolve({ destination: null });
   };
   try {
     f.external("#project/local/%2Fp");
@@ -904,7 +915,7 @@ Deno.test("failed project defaults wait for their own connection advance, not or
     reads++;
     return reads === 1
       ? Promise.reject(new Error("held generation failed"))
-      : Promise.resolve(undefined);
+      : Promise.resolve({ destination: null });
   };
   try {
     f.external("#project/local/%2Fp");
@@ -944,7 +955,7 @@ Deno.test("successful empty project default recovery clears its old lookup failu
     reads++;
     return reads === 1
       ? Promise.reject(new Error("default lookup failed"))
-      : Promise.resolve(undefined);
+      : Promise.resolve({ destination: null });
   };
   try {
     f.external("#project/local/%2Fp");
@@ -966,11 +977,14 @@ Deno.test("successful empty project default recovery clears its old lookup failu
 });
 
 Deno.test("connection advance during a pending default is joined once if that lookup then fails", async () => {
-  const f = fixture(), held = Promise.withResolvers<string | undefined>();
+  const f = fixture(),
+    held = Promise.withResolvers<import("@otk/protocol").ProjectDefault>();
   let reads = 0;
   f.resources.projectSession = () => {
     reads++;
-    return reads === 1 ? held.promise : Promise.resolve("tstv1-other");
+    return reads === 1
+      ? held.promise
+      : Promise.resolve({ destination: "tstv1-other" });
   };
   try {
     f.external("#project/local/%2Fp");
@@ -1002,7 +1016,7 @@ for (const superseded of [false, true]) {
       const targets: unknown[] = [];
       f.resources.projectSession = (target) => {
         targets.push({ ...target });
-        return Promise.resolve("tstv1-other");
+        return Promise.resolve({ destination: "tstv1-other" });
       };
       try {
         f.navigation.openProject({ sidecarId: "local", directory: "/p" });
@@ -1035,7 +1049,7 @@ Deno.test("a resolved project intent does not interrupt kept input or repeat on 
   let reads = 0;
   f.resources.projectSession = () => {
     reads++;
-    return Promise.resolve("tstv1-other");
+    return Promise.resolve({ destination: "tstv1-other" });
   };
   try {
     f.guard.mark("permissions", true);
