@@ -24,6 +24,7 @@ export function questions(
       const capture = pending.capture(dir);
       try {
         const values = (await client.json<RawQuestion[]>("/question", {
+          lane: "interactive",
           query: { directory: dir },
           signal,
         })).map(mapQuestion);
@@ -72,6 +73,7 @@ export function questions(
           answers ? "reply" : "reject"
         }`,
         {
+          lane: "interactive",
           method: "POST",
           ...(operation
             ? { classification: "effect" as const, operation }

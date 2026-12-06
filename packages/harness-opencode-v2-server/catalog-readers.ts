@@ -317,6 +317,7 @@ export function catalogReaders(
         (await client().read(
           (api) => api.agent.list({ location: { directory } }, { signal }),
           signal,
+          "interactive",
         ))
           .data,
       ),
@@ -325,6 +326,7 @@ export function catalogReaders(
         (await client().read(
           (api) => api.command.list({ location: { directory } }, { signal }),
           signal,
+          "interactive",
         ))
           .data,
       ),
@@ -333,6 +335,7 @@ export function catalogReaders(
         (await client().read(
           (api) => api.skill.list({ location: { directory } }, { signal }),
           signal,
+          "interactive",
         ))
           .data,
       ),
@@ -341,6 +344,7 @@ export function catalogReaders(
         await client().read(
           (api) => api.config.get({ location: { directory } }, { signal }),
           signal,
+          "interactive",
         ),
       ),
     "catalog.models": async ({ directory }, signal) => {
@@ -365,6 +369,7 @@ export function catalogReaders(
         (api) =>
           api.mcp.resource.catalog({ location: { directory } }, { signal }),
         signal,
+        "interactive",
       )).data.resources.map(({ name, description, mimeType, uri, server }) => ({
         name,
         description,
@@ -377,6 +382,7 @@ export function catalogReaders(
         (api) =>
           api.mcp.resource.catalog({ location: { directory } }, { signal }),
         signal,
+        "interactive",
       )).data.templates.map((
         { name, description, mimeType, uriTemplate, server },
       ) => ({ name, description, mime: mimeType, uriTemplate, server })),
@@ -391,6 +397,7 @@ export function catalogReaders(
       const entries = await client().read(
         (api) => api.file.list({ location: { directory }, path }, { signal }),
         signal,
+        "interactive",
       );
       const items = entries.data.filter((entry) =>
         basename(entry.path.replace(/\/$/, "")) !== ".git"

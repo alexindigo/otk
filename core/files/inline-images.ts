@@ -121,7 +121,12 @@ export class InlineImages {
         ? rejection(404, "session")
         : rejection(503, "image-unavailable");
     }
-    const release = await this.#reads.acquire(signal, true);
+    const release = await this.#reads.acquire(
+      signal,
+      true,
+      undefined,
+      "interactive",
+    );
     try {
       const part = attachment
         ? await this.options.attachment?.(attachment, signal)

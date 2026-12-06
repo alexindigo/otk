@@ -65,10 +65,14 @@ export async function readNativeProject(
   signal?: AbortSignal,
 ): Promise<NativeProject> {
   const current = await client.json<{ id: string }>("/project/current", {
+    lane: "interactive",
     query: { directory },
     signal,
   });
-  const projects = await client.json<NativeProject[]>("/project", { signal });
+  const projects = await client.json<NativeProject[]>("/project", {
+    lane: "interactive",
+    signal,
+  });
   const project = projects.find((project) => project.id === current.id);
   if (!project) {
     throw new HarnessError(
@@ -84,11 +88,13 @@ export async function readRepository(
   signal: AbortSignal,
 ): Promise<CatalogRepository[]> {
   const info = await client.json<{ branch?: string }>("/vcs", {
+    lane: "interactive",
     query: { directory },
     signal,
   });
   if (!info.branch) return [];
   const status = await client.json<unknown[]>("/file/status", {
+    lane: "interactive",
     query: { directory },
     signal,
   });

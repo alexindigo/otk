@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-export type NativeReadLane = "interactive" | "bulk" | "control" | "isolated";
+const lanes = [
+  "interactive",
+  "bulk",
+  "control",
+  "isolated",
+  "background",
+] as const;
+export type NativeReadLane = typeof lanes[number];
 interface Waiting {
   essential: boolean;
   lane: NativeReadLane;
@@ -12,35 +19,41 @@ interface Waiting {
 }
 /** I/O permission is distinct from executing work in the shared scheduler. */
 export class ReadAdmission {
-  #active = new Set<Waiting>();
-  #waiting: Waiting[] = [];
+  #foreground = { active: new Set<Waiting>(), waiting: [] as Waiting[] };
+  #background = { active: new Set<Waiting>(), waiting: [] as Waiting[] };
   constructor(readonly preempt?: () => void, readonly maximum = 1) {
     if (!Number.isSafeInteger(maximum) || maximum <= 0) {
       throw new TypeError("Invalid read admission limit");
     }
   }
   get optionalActive(): number {
-    return [...this.#active].filter((value) => !value.essential).length;
+    return [...this.#foreground.active, ...this.#background.active]
+      .filter((value) => !value.essential).length;
   }
   acquire(
     signal: AbortSignal,
     essential: boolean,
-    preempt?: () => void,
-    lane: NativeReadLane = "interactive",
+    preempt: (() => void) | undefined,
+    lane: NativeReadLane,
     promotion?: AbortSignal,
+    promotedLane = lane,
   ): Promise<() => void> {
+    if (!lanes.includes(lane)) {
+      return Promise.reject(new TypeError("Native read lane is required"));
+    }
     if (signal.aborted) return Promise.reject(signal.reason);
+    let pool = this.#pool(promotion?.aborted ? promotedLane : lane);
     return new Promise((resolve, reject) => {
       const request: Waiting = {
         essential: essential || promotion?.aborted === true,
-        lane,
+        lane: promotion?.aborted ? promotedLane : lane,
         preempt,
         signal,
         resolve,
         reject,
         cancel: () => {
-          const index = this.#waiting.indexOf(request);
-          if (index >= 0) this.#waiting.splice(index, 1);
+          const index = pool.waiting.indexOf(request);
+          if (index >= 0) pool.waiting.splice(index, 1);
           request.unwatch();
           reject(signal.reason);
         },
@@ -48,23 +61,35 @@ export class ReadAdmission {
       };
       const promote = () => {
         request.essential = true;
-        if (!this.#active.has(request)) {
+        if (!pool.active.has(request)) {
+          const index = pool.waiting.indexOf(request);
+          if (index < 0) return;
+          const next = this.#pool(promotedLane);
+          request.lane = promotedLane;
+          if (next !== pool) {
+            pool.waiting.splice(index, 1);
+            next.waiting.push(request);
+            pool = next;
+          }
           this.#preempt(request);
-          this.#pump();
+          this.#pump(pool);
         }
       };
       signal.addEventListener("abort", request.cancel, { once: true });
       if (!request.essential) {
         promotion?.addEventListener("abort", promote, { once: true });
       }
-      this.#waiting.push(request);
+      pool.waiting.push(request);
       this.#preempt(request);
-      this.#pump();
+      this.#pump(pool);
     });
+  }
+  #pool(lane: NativeReadLane): { active: Set<Waiting>; waiting: Waiting[] } {
+    return lane === "background" ? this.#background : this.#foreground;
   }
   #preempt(request: Waiting): void {
     if (!request.essential) return;
-    const peers = [...this.#active].filter((value) =>
+    const peers = [...this.#pool(request.lane).active].filter((value) =>
       value.lane === request.lane
     );
     if (peers.length >= this.#capacity(request.lane)) {
@@ -76,25 +101,25 @@ export class ReadAdmission {
   #capacity(lane: NativeReadLane): number {
     return lane === "interactive" ? this.maximum : 1;
   }
-  #pump(): void {
-    while (this.#waiting.length) {
+  #pump(pool: { active: Set<Waiting>; waiting: Waiting[] }): void {
+    while (pool.waiting.length) {
       const fits = (request: Waiting) =>
-        [...this.#active].filter((read) => read.lane === request.lane).length <
+        [...pool.active].filter((read) => read.lane === request.lane).length <
           this.#capacity(request.lane);
-      const priority = this.#waiting.findIndex((r) => r.essential && fits(r));
-      const next = priority < 0 ? this.#waiting.findIndex(fits) : priority;
+      const priority = pool.waiting.findIndex((r) => r.essential && fits(r));
+      const next = priority < 0 ? pool.waiting.findIndex(fits) : priority;
       if (next < 0) break;
-      const [request] = this.#waiting.splice(next, 1);
+      const [request] = pool.waiting.splice(next, 1);
       request.signal.removeEventListener("abort", request.cancel);
       if (request.signal.aborted) {
         request.unwatch();
         request.reject(request.signal.reason);
         continue;
       }
-      this.#active.add(request);
+      pool.active.add(request);
       request.resolve(() => {
         request.unwatch();
-        if (this.#active.delete(request)) this.#pump();
+        if (pool.active.delete(request)) this.#pump(pool);
       });
     }
   }

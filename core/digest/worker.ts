@@ -14,20 +14,21 @@ import {
   processStorage,
 } from "@otk/store";
 import { selectDigestProvider, type WorkerDigestSink } from "./providers.ts";
-import type { ProviderReadCodecs } from "@otk/harness";
+import type { NativeReadLane, ProviderReadCodecs } from "@otk/harness";
 import {
   type DigestDelta,
   errorMessage,
   isCancellation,
+  nativePermitWait,
   OperationFailure,
   preserveFailure,
   type SessionMetadata,
 } from "@otk/protocol";
 import type { FromWorker, ToWorker } from "./protocol.ts";
 import { helper, snapshot, usage, write } from "./storage.ts";
-import { DigestRequests } from "./requests.ts";
+import { digestRequestPriority, DigestRequests } from "./requests.ts";
 import { sqliteBusy, sqliteRetry } from "./sqlite-lock.ts";
-import { DigestReadGate } from "./read-gate.ts";
+import { DigestReadGate, digestReadLane } from "./read-gate.ts";
 import {
   DigestPublicationOrder,
   type DigestPublicationReservation,
@@ -43,6 +44,7 @@ let storageTimer: ReturnType<typeof setInterval> | undefined;
 let storageProbePending = false;
 let stopStorage: (() => void) | undefined;
 let nativeWaiting = 0;
+let nativePermitsWaiting = 0;
 let nativeUnavailable = false;
 const nativeReads: Record<string, number> = {};
 
@@ -104,10 +106,16 @@ function releaseServing(id: number): void {
   value.controller.abort();
   value.release?.();
 }
-function nativeWait<T>(readiness: Promise<T>, join = false): Promise<T> {
-  nativeWaiting++;
+function nativeWait<T>(
+  readiness: Promise<T>,
+  join = false,
+  permitLane?: NativeReadLane,
+): Promise<T> {
+  if (permitLane) nativePermitsWaiting++;
+  else nativeWaiting++;
   readiness = readiness.finally(() => {
-    nativeWaiting--;
+    if (permitLane) nativePermitsWaiting--;
+    else nativeWaiting--;
   });
   const turn = execution.getStore()?.turn;
   return turn
@@ -559,7 +567,11 @@ async function start(
           : waitingCredit.size
           ? "waiting for publication credit"
           : scheduler?.waitReason ??
-            (nativeWaiting ? "waiting for native data" : undefined),
+            (nativePermitsWaiting
+              ? nativePermitWait
+              : nativeWaiting
+              ? "waiting for native data"
+              : undefined),
       ),
     });
   }, 1000);
@@ -651,15 +663,19 @@ async function start(
           },
           ioWait: nativeWait,
           retryable: sqliteBusy,
-          admission: (signal, lane) =>
-            nativeReadsGate.acquire(
+          admission: (signal, lane) => {
+            const context = execution.getStore();
+            const interactive = context?.turn.priority === "interactive";
+            return nativeReadsGate.acquire(
               signal,
-              execution.getStore()?.turn.priority === "interactive",
+              interactive,
               () =>
                 scheduler!.interruptIO(signal),
-              lane,
-              execution.getStore()?.promotion,
-            ),
+              digestReadLane(lane, interactive),
+              context?.promotion,
+              digestReadLane(lane, true),
+            );
+          },
           work: (ms) => execution.getStore()?.turn.charge(ms),
         },
         message.diagnostics
@@ -964,7 +980,7 @@ function handle(message: ToWorker): void {
     servingReads.set(message.id, value);
     void nativeReadsGate.acquire(
       controller.signal,
-      true,
+      message.lane !== "background",
       undefined,
       message.lane,
     ).then((release) => {
@@ -1454,11 +1470,7 @@ function handle(message: ToWorker): void {
             wait,
           ),
       ),
-    message.t === "catalog"
-      ? "attention"
-      : message.t === "read" && message.priority !== "user"
-      ? message.priority
-      : "interactive",
+    digestRequestPriority(message),
     message.t === "read",
     // A read with its own native capacity does not borrow an idle batch slot.
     message.t === "read" && message.optional === true &&

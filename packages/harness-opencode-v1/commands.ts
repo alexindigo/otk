@@ -30,9 +30,10 @@ export function commands(
       const [commands, skills] = await Promise.all([
         client.json<{ name: string; description?: string; source?: string }[]>(
           "/command",
-          { query: { directory: dir }, signal },
+          { lane: "interactive", query: { directory: dir }, signal },
         ),
         client.json<{ name: string; description?: string }[]>("/skill", {
+          lane: "interactive",
           query: { directory: dir },
           signal,
         }),
@@ -46,6 +47,7 @@ export function commands(
         const native = await client.json<{ name: string; source?: string }[]>(
           "/command",
           {
+            lane: "interactive",
             query: { directory: dir },
             signal: operation?.signal,
           },
@@ -67,6 +69,7 @@ export function commands(
         "command",
         `/session/${encodeURIComponent(ids.decode(input.sessionID))}/command`,
         {
+          lane: "interactive",
           method: "POST",
           query: { directory: dir },
           classification: "effect",

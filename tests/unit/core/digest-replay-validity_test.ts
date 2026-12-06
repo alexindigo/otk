@@ -345,7 +345,7 @@ test("multipart cached replay under held credit and worker restart preserve each
         assertEquals(entry?.digest.helper?.progress.state, "known");
       }
       // Credit waits yield the executing slot and native permission stays free.
-      send({ t: "native.acquire", run, id: 4 });
+      send({ t: "native.acquire", run, id: 4, lane: "interactive" });
       await waitFor(
         () =>
           frames.some((frame) =>

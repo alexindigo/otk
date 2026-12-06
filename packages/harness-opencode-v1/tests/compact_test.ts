@@ -40,6 +40,7 @@ Deno.test("compact launches an owned unbounded summarize request with the captur
       "compact",
       "/session/s_id/summarize",
       {
+        lane: "interactive",
         method: "POST",
         query: { directory: "/captured" },
         classification: "effect",

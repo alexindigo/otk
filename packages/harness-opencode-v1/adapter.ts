@@ -235,9 +235,9 @@ export class OpencodeV1Adapter implements Harness {
       fetcher,
       undefined,
       digest?.admission
-        ? (signal) => digest.admission!(signal)
+        ? (signal, lane) => digest.admission!(signal, lane)
         : !digest
-        ? (signal) => this.#catalogExecutor!.admission(signal)
+        ? (signal, lane) => this.#catalogExecutor!.admission(signal, lane)
         : undefined,
     );
     this.#questions = new PendingQuestions(
@@ -463,7 +463,7 @@ export class OpencodeV1Adapter implements Harness {
       (id, signal) =>
         this.client.json<Session>(
           `/session/${encodeURIComponent(ids.decode(id))}`,
-          { signal },
+          { lane: "interactive", signal },
         ),
       digest
         ? (wanted, signal) =>
@@ -507,7 +507,11 @@ export class OpencodeV1Adapter implements Harness {
       raw: (id, signal) =>
         this.client.json<Session>(
           `/session/${encodeURIComponent(ids.decode(id))}`,
-          { query: { directory: this.#directory(id) }, signal },
+          {
+            lane: "interactive",
+            query: { directory: this.#directory(id) },
+            signal,
+          },
         ),
       info: async (raw, signal) => {
         const revert = await this.#revertInfo(raw, signal);
@@ -618,7 +622,7 @@ export class OpencodeV1Adapter implements Harness {
           for (const id of missing) {
             const raw = await this.client.json<Session>(
               `/session/${encodeURIComponent(ids.decode(id))}`,
-              { signal },
+              { lane: "interactive", signal },
             );
             const metadata = mapIndex(raw),
               current = this.#index.getMetadata(id);
@@ -895,7 +899,10 @@ export class OpencodeV1Adapter implements Harness {
       async (id) =>
         (await this.client.json<Session>(
           `/session/${encodeURIComponent(ids.decode(id))}`,
-          { query: { directory: await directory.resolve(id) } },
+          {
+            lane: "interactive",
+            query: { directory: await directory.resolve(id) },
+          },
         )).revert?.messageID,
       launch,
     );
@@ -911,6 +918,7 @@ export class OpencodeV1Adapter implements Harness {
             metadata = mapIndex(
               await this.client.json<Session>(
                 `/session/${encodeURIComponent(ids.decode(id))}`,
+                { lane: "interactive" },
               ),
             );
             if (metadata.id !== id) {
@@ -1248,6 +1256,7 @@ export class OpencodeV1Adapter implements Harness {
     // V1 tasks and model shell results join the native prompt loop. Its idle
     // inventory plus the delivered input identities above form the barrier.
     void this.client.json<Record<string, { type: string }>>("/session/status", {
+      lane: "background",
       query: { directory: entry.directory },
       signal: controller.signal,
     }).then((rows) => {
@@ -1743,12 +1752,13 @@ export class OpencodeV1Adapter implements Harness {
       try {
         const health = await this.client.json<{ version: string }>(
           "/global/health",
-          { signal: controller.signal },
+          { lane: "interactive", signal: controller.signal },
         );
         controller.signal.throwIfAborted();
         this.version = health.version;
         watchdog.touch();
         const response = await this.client.request("/global/event", {
+          lane: "interactive",
           signal: controller.signal,
           classification: "stream",
         });
@@ -1969,6 +1979,7 @@ export class OpencodeV1Adapter implements Harness {
     if (!catalog) {
       do {
         const response = await this.client.request("/experimental/session", {
+          lane: "background",
           query: { limit: 200, cursor },
           signal: controller.signal,
         });

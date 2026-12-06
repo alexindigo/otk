@@ -58,10 +58,12 @@ export async function readNativeProject(
   const location = await client.read(
     (api) => api.location.get({ location: { directory } }, { signal }),
     signal,
+    "interactive",
   );
   const projects = await client.read(
     (api) => api.project.list({ archived: true }, { signal }),
     signal,
+    "interactive",
   );
   return projects.find((project) => project.id === location.project.id);
 }
@@ -75,6 +77,7 @@ export async function readProject(
   const server = await client.read(
     (api) => api.server.info({ signal }),
     signal,
+    "interactive",
   );
   return [{
     ...projectPresentation(project),
@@ -90,11 +93,13 @@ export async function readRepository(
   const info = await client.read(
     (api) => api.vcs.get(input, { signal }),
     signal,
+    "interactive",
   );
   if (!info.data.provider) return [];
   const status = await client.read(
     (api) => api.vcs.status(input, { signal }),
     signal,
+    "interactive",
   );
   const count = status.data.length;
   return [{

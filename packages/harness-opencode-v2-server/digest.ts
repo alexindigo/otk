@@ -109,7 +109,7 @@ export interface V2DigestReadiness {
   demanded?(metadata: SessionMetadata): void;
   work?(ms: number): void;
   wait?<T>(value: Promise<T>, join?: boolean): Promise<T>;
-  ioWait?<T>(value: Promise<T>, join?: boolean): Promise<T>;
+  ioWait?: import("@otk/harness").WaitForNativeRead;
   admission?: import("@otk/harness").DigestPort["admission"];
   listed?(rows: readonly SessionMetadata[], signal: AbortSignal): Promise<void>;
   prefetchList?(
@@ -301,7 +301,12 @@ export class OpencodeV2DigestSink implements DigestSink {
                   time,
                   outcome,
                   activity,
-                } = await readSessionActivity(client, ids.decode(key), signal);
+                } = await readSessionActivity(
+                  client,
+                  ids.decode(key),
+                  signal,
+                  "background",
+                );
                 result.push({
                   id,
                   location,
@@ -426,7 +431,7 @@ export class OpencodeV2DigestSink implements DigestSink {
     }
   }
   async #io<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T> {
-    return await this.#readiness.run(signal, run);
+    return await this.#readiness.run(signal, run, "background");
   }
   async #prepare(signal: AbortSignal, refresh = false): Promise<PreparedV2> {
     return await this.#prepareFresh(signal, refresh);
@@ -479,6 +484,7 @@ export class OpencodeV2DigestSink implements DigestSink {
     const projects = await client.read(
       (api) => api.project.list({ archived: true }, { signal }),
       signal,
+      "background",
     );
     this.#check(signal, connection);
     if (!this.#native) {
@@ -539,6 +545,7 @@ export class OpencodeV2DigestSink implements DigestSink {
               (api) =>
                 api.session.get({ sessionID: ids.decode(key) }, { signal }),
               signal,
+              "background",
             );
             result.push({
               id: key,
@@ -609,7 +616,12 @@ export class OpencodeV2DigestSink implements DigestSink {
         for (const key of keys) {
           try {
             rows.push(metadata(
-              await readSessionActivity(client, ids.decode(key), signal),
+              await readSessionActivity(
+                client,
+                ids.decode(key),
+                signal,
+                "background",
+              ),
             ));
           } catch (error) {
             if (!(error instanceof V2MissingSession)) {
@@ -659,6 +671,7 @@ export class OpencodeV2DigestSink implements DigestSink {
         } else {worktrees = await client.read(
             (api) => api.worktree.list({ projectID: project.id }, { signal }),
             signal,
+            "background",
           );}
         inventory.push({ ...project, worktrees });
       } catch (error) {
@@ -831,6 +844,7 @@ export class OpencodeV2DigestSink implements DigestSink {
             { signal },
           ),
         signal,
+        "background",
       );
       const next = page.cursor.next ?? undefined;
       if (next && (!page.data.length || next === this.#discoveryCursor)) {
@@ -1159,6 +1173,7 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
     const raw = await client.read(
       (api) => api.session.get({ sessionID: ids.decode(id) }, { signal }),
       signal,
+      "background",
     );
     this.source.check(signal);
     if (connection !== this.#connection) {
@@ -1168,7 +1183,9 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
     this.#source = `api:${client.service.pid}:connection:${this.#connection}`;
     this.#provenNative = undefined;
     if (!native || native !== this.source.native()) {
-      return activity ? await withSessionActivity(client, raw, signal) : raw;
+      return activity
+        ? await withSessionActivity(client, raw, signal, "background")
+        : raw;
     }
     try {
       const db = native.db;
@@ -1239,7 +1256,9 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
         ? { ...raw, activity: native.facts([id])[0]?.activity }
         : raw;
     }
-    return activity ? await withSessionActivity(client, raw, signal) : raw;
+    return activity
+      ? await withSessionActivity(client, raw, signal, "background")
+      : raw;
   }
   connection(value: number): void {
     if (value < this.#connection) return;

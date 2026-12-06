@@ -1290,6 +1290,7 @@ export class Transcript {
     return this.reader.client().read(
       (api) => api.session.get({ sessionID: ids.decode(id) }, { signal }),
       signal,
+      "interactive",
     );
   }
   async #baseline(id: string, signal: AbortSignal): Promise<Baseline> {
@@ -2282,6 +2283,7 @@ export class Transcript {
               (api) =>
                 api.session.get({ sessionID: ids.decode(id) }, { signal }),
               signal,
+              "interactive",
             ),
             cutoff = rawSession.revert?.messageID;
           this.#boundaries.set(id, boundaryKey(rawSession.revert));
@@ -3806,6 +3808,7 @@ export class Transcript {
                 limit: Math.min(65536, Math.max(0, 1024 * 1024 - cursor)),
               }, { signal }),
             signal,
+            "interactive",
           );
           signal.throwIfAborted();
           if (this.#shells.get(raw.shellID) !== shell) {
