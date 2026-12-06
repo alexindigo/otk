@@ -3,6 +3,7 @@ import { randomID } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
 import type {
   CapabilityName,
+  ExecutionProfile,
   HarnessRoster,
   HarnessState,
   ServerFrame,
@@ -45,6 +46,8 @@ export interface SidecarState extends SidecarSpec {
   capabilities: readonly CapabilityName[];
   /** Last roster accepted by the socket owner; transport authority is separate. */
   roster?: HarnessRoster;
+  /** Reads the principal's Programs owner without storing a second copy. */
+  instanceProfile?(target: string): ExecutionProfile | undefined;
   /** Changes on each welcomed transport connection, including reconnects. */
   connectionVersion?: number;
   defaults?: PublicDefaults;
@@ -93,6 +96,7 @@ export function readSidecars(
 }
 export interface SidecarsOptions {
   sessionTitle?(sidecarId: string, sessionID: string): string | undefined;
+  instanceProfile?(id: string, target: string): ExecutionProfile | undefined;
   storage?: Pick<Storage, "getItem" | "setItem"> | null;
   connection?: ConnectionOptions;
   diagnostic?: (error: unknown) => void;
@@ -123,14 +127,17 @@ export function createSidecars(
     ? browserStorage()
     : options.storage;
   const initial = readSidecars(storage, options.diagnostic);
+  const initialSidecar = (item: SidecarSpec): SidecarState => ({
+    ...item,
+    status: "connecting",
+    harness: "connecting",
+    capabilities: [],
+    instanceProfile: options.instanceProfile &&
+      ((target) => options.instanceProfile!(item.id, target)),
+  });
   const { state, update: setState, subscribe } = factory<SidecarsState>({
     addition: { url: "", label: "" },
-    list: initial.map((item) => ({
-      ...item,
-      status: "connecting",
-      harness: "connecting",
-      capabilities: [],
-    })),
+    list: initial.map(initialSidecar),
   });
   const connections = new Map<string, SidecarConnection>();
   const specs = new Map(initial.map((spec) => [spec.id, spec]));
@@ -335,12 +342,7 @@ export function createSidecars(
         specs.set(spec.id, spec);
         install(spec);
         setState((draft) => {
-          draft.list.push({
-            ...spec,
-            status: "connecting",
-            harness: "connecting",
-            capabilities: [],
-          });
+          draft.list.push(initialSidecar(spec));
         });
         queueMicrotask(persist);
         await connections.get(spec.id)?.connect(result.auth);

@@ -461,30 +461,24 @@ test("single harness application RPC methods and welcome wire", async () => {
         },
       },
     });
+    const standalone = {
+      id: "standalone",
+      kind: "test",
+      version: "1",
+      label: "Agent service",
+      status: "connecting",
+      capabilities: ["models"],
+    } as const;
     assertEquals(roster, {
-      default: "standalone",
-      instances: [{
-        id: "standalone",
-        kind: "test",
-        version: "1",
-        label: "standalone",
-        status: "connecting",
-        capabilities: ["models"],
-      }],
+      default: standalone.id,
+      instances: [standalone],
     });
     assertEquals<unknown>(
       await bounded("harness status", firstStatus.promise),
       {
         t: "harness",
         state: "connecting",
-        target: {
-          id: "standalone",
-          kind: "test",
-          version: "1",
-          label: "standalone",
-          status: "connecting",
-          capabilities: ["models"],
-        },
+        target: standalone,
       },
     );
     assert(/^[0-9a-f-]{36}$/.test(frame.sidecar.instance));

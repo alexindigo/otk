@@ -182,7 +182,7 @@ test("settings.execution-boards-across-themes", {
     {
       key: "alpine",
       instance: "alpine",
-      label: "Atmosphera (Alpine)",
+      label: "Atmosphera",
       template: "opencode-alpine",
       templateLabel: "opencode (Alpine)",
       scope: program,
@@ -269,7 +269,7 @@ test("settings.execution-boards-across-themes", {
   const names = table.getByRole("rowheader");
   await expect(names).toHaveText([
     "Atmosphera",
-    "Atmosphera (Alpine)",
+    "Atmosphera: opencode (Alpine)",
     "aerial-lock",
     "OTK",
     "Other",
@@ -389,7 +389,7 @@ test("settings.execution-boards-across-themes", {
     const before = await border();
     await owner.focus();
     const help = page.getByRole("tooltip");
-    await expect(help).toContainText("Host (this server's opencode)");
+    await expect(help).toContainText("This machine");
     await expect(help).toContainText("Set in this project");
     await expect(help).toContainText("2 sessions");
     await expect(help).toContainText("program Atmosphera runs in a container");
@@ -438,7 +438,10 @@ test("settings.execution-boards-across-themes", {
     },
   });
   await expect(
-    pane.getByText("Couldn't start the Atmosphera container", { exact: true }),
+    pane.getByText(
+      "Couldn't start Atmosphera: opencode + Claude Code (Debian)",
+      { exact: true },
+    ),
   ).toBeVisible();
   const toast = page.locator(".otk-toast");
   await expect(toast.getByRole("button", { name: "New session", exact: true }))

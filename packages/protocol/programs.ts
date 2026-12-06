@@ -66,6 +66,7 @@ export type ExecutionProfileStatus =
 export interface ExecutionProfile {
   key: string;
   instance?: string;
+  /** Name of the owning scope; the template label is a separate fact. */
   label: string;
   template: string;
   templateLabel: string;
