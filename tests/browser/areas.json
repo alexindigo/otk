@@ -175,6 +175,16 @@
   "browserOwners": [
     {
       "area": "composer",
+      "owners": ["packages/client/prompt-ledger-view.ts"],
+      "specs": [
+        "tests/browser/behavior/composer/native-default.spec.ts",
+        "tests/browser/behavior/composer/send-queue.spec.ts",
+        "tests/browser/behavior/composer/send-stop.spec.ts",
+        "tests/browser/behavior/composer/simultaneous-send-stop.spec.ts"
+      ]
+    },
+    {
+      "area": "composer",
       "owners": [
         "core/features/agents.ts",
         "core/features/catalogs.ts",

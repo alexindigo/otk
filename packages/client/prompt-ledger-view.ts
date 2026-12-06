@@ -67,6 +67,9 @@ export function createPromptLedgerView(input: {
 }): PromptLedgerView {
   const rows = new Map<string, OutboxItem>();
   const locals = new Set<string>();
+  // A receipt transfers custody, but its state is from the write. A later
+  // frame can already have removed that row while this tab is still sending.
+  const retiredBeforeReceipt = new Set<string>();
   const acting = new Set<string>();
   const mine = new Set<string>();
   // Acknowledging local input or removing a display row does not finish
@@ -238,6 +241,22 @@ export function createPromptLedgerView(input: {
       changed([messageID]);
     });
   }
+  function rememberRetirement(messageID: string): void {
+    if (input.localRecord(messageID)?.phase === "sending") {
+      retiredBeforeReceipt.add(messageID);
+    }
+  }
+  function forgetLocal(messageID: string): void {
+    locals.delete(messageID);
+    retiredBeforeReceipt.delete(messageID);
+  }
+  function adopt(item: OutboxItem): void {
+    bind();
+    const id = item.messageID;
+    // An RPC result only fills in a row until the live projection speaks.
+    if (!rows.has(id) && !retiredBeforeReceipt.has(id)) updateRow(item);
+    changed([id]);
+  }
   return {
     get revision() {
       return binding.state.revision;
@@ -250,8 +269,10 @@ export function createPromptLedgerView(input: {
       bind();
       const ids = new Set(items.map((item) => item.messageID));
       const touched: string[] = [];
+      for (const row of settled ?? []) rememberRetirement(row.messageID);
       for (const id of [...rows.keys()]) {
         if (ids.has(id)) continue;
+        rememberRetirement(id);
         rows.delete(id);
         touched.push(id);
         const final = settled?.find((row) => row.messageID === id)?.state;
@@ -267,19 +288,15 @@ export function createPromptLedgerView(input: {
       observe();
       changed(touched);
     },
-    adopt(item) {
-      bind();
-      if (!rows.has(item.messageID)) updateRow(item);
-      changed([item.messageID]);
-    },
+    adopt,
     acknowledged(messageID) {
       // The pending row stays: the ledger's record or native history owns it.
-      locals.delete(messageID);
+      forgetLocal(messageID);
       changed([messageID]);
     },
     local,
     clearLocal(messageID) {
-      locals.delete(messageID);
+      forgetLocal(messageID);
       if (
         !rows.has(messageID) && !transcript?.projection.committed(messageID)
       ) {
