@@ -94,22 +94,17 @@ test(
     );
     await page.goto(`${state.url}/#/local/${native.id}`);
     // Style8 removed the duplicate banner. The sole Notifications presentation
-    // retains FP1's entire action/target/reason/accessibility contract.
+    // retains FP1's action/reason/accessibility contract. There is no
+    // diagnostic to reveal (2.264).
     const reason =
       "This session link is from an older version. Open Sessions to choose a session.";
-    const { card } = await expectOtkNotice(page, {
+    const { card, trigger } = await expectOtkNotice(page, {
       title: "Opening session link failed",
       kind: "error",
       lifetime: "sticky",
-      reason,
-      inspectDetails: async (details) => {
-        await expect(details.locator(".otk-toast-details > p")).toHaveText([
-          "OTK",
-          reason,
-          "No diagnostic ID supplied",
-        ]);
-      },
     });
+    await expect(card.getByText(reason, { exact: true })).toBeVisible();
+    await expect(trigger).toHaveCount(0);
     await expect(card.getByRole("alert")).toHaveAccessibleName(
       `Opening session link failed: ${reason}`,
     );
