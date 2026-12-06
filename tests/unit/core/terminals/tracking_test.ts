@@ -83,3 +83,41 @@ Deno.test("tracking retains evidence on transient failure and cancels/joins held
   assertEquals(errors, 1);
   assertEquals(inventory.counts.checkouts.size, 0);
 });
+
+Deno.test("tracking notifies the owner when its idle shell opens and exits", async () => {
+  const shell = process("bash");
+  let processes: Response & { type: "processes" } = {
+    type: "processes",
+    processes: [],
+  };
+  const inventory = new TerminalTracking(
+    (cause) => {
+      throw cause;
+    },
+    128,
+    { schedule: () => () => {} },
+  );
+  const changes: unknown[] = [];
+  inventory.listen(({ changedSessions, changedCheckouts }) => {
+    changes.push([changedSessions, changedCheckouts]);
+  });
+  try {
+    await inventory.bind({
+      alive: true,
+      request: () => Promise.resolve(processes),
+    });
+    processes = { type: "processes", processes: [shell] };
+    await inventory.changed();
+    assertEquals(inventory.counts.sessions.size, 0);
+    assertEquals(inventory.counts.checkouts.size, 0);
+    processes = {
+      type: "processes",
+      processes: [{ ...shell, lifecycle: { status: "exited", exit_code: 0 } }],
+    };
+    await inventory.refresh();
+    await inventory.refresh();
+    assertEquals(changes, [[["tstv1-owner"], []], [["tstv1-owner"], []]]);
+  } finally {
+    await inventory.stop();
+  }
+});

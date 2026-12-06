@@ -78,6 +78,37 @@ function isDockTarget(
     source.origin(session.node)?.scope === source.function(boxDeclaration);
 }
 
+function isSessionTerminalPublication(
+  source: ViewSource,
+  n: t.Node | undefined,
+  ctx: t.Node | undefined,
+): boolean {
+  if (!member(n) || source.key(n) !== "terminals" || !call(n.object)) {
+    return false;
+  }
+  const { callee, arguments: args } = n.object;
+  if (!member(callee) || source.key(callee) !== "get" || !call(callee.object)) {
+    return false;
+  }
+  const port = source.ref(callee.object.callee);
+  const key = args[0];
+  if (
+    port?.node.type !== "Identifier" ||
+    source.origin(port.node)?.declaration !== ctx ||
+    port.keys.join(".") !== "entities" || callee.object.arguments.length ||
+    args.length !== 1 || !call(key)
+  ) return false;
+  const origin = source.importOrigin(key.callee);
+  const [kind, sessionID] = key.arguments;
+  const identity = call(sessionID) ? source.ref(sessionID.callee) : undefined;
+  return origin?.module === "@otk/protocol" && origin.name === "entityKey" &&
+    key.arguments.length === 2 && source.staticKey(kind) === "session" &&
+    identity?.node.type === "Identifier" &&
+    source.origin(identity.node)?.declaration === ctx &&
+    identity.keys.join(".") === "sessionID" &&
+    call(sessionID) && !sessionID.arguments.length;
+}
+
 function injectedTerminal(s: ViewSource, port: Fields): boolean {
   const view = s.files.get(`${footer}ComposerFooter.tsx`);
   const binding = s.files.get(footerBinder);
@@ -117,6 +148,32 @@ function injectedTerminal(s: ViewSource, port: Fields): boolean {
     producer.value.consequent.type !== "ObjectExpression"
   ) return false;
   const fields = producer.value.consequent.properties;
+  const face = s.all.find((n): n is t.JSXOpeningElement =>
+    n.type === "JSXOpeningElement" &&
+    s.importOrigin(n.name)?.module === renderer
+  );
+  const present = fields.find((n) =>
+    n.type === "ObjectMethod" && property(n.key) === "present"
+  );
+  const projected = present && source.output(present)[0];
+  if (
+    !face || !prop(s, field(s, face, "highlighted"), "present") ||
+    !member(projected) || source.key(projected) !== "present" ||
+    !call(projected.object)
+  ) return false;
+  const projection = source.localFunction(projected.object.callee);
+  const published = projection && source.output(projection)[0];
+  if (!call(published) || published.arguments.length !== 1) return false;
+  const projectionOrigin = source.importOrigin(published.callee);
+  const bind = source.function(producer);
+  const ctx = bind && "params" in bind && Array.isArray(bind.params)
+    ? bind.params[0] as t.Node | undefined
+    : undefined;
+  if (
+    projectionOrigin?.module !== `${ui}components/prompt/terminal-state.ts` ||
+    projectionOrigin.name !== "composerTerminalState" ||
+    !isSessionTerminalPublication(source, published.arguments[0], ctx)
+  ) return false;
   const expanded = fields.find((n) =>
     n.type === "ObjectMethod" && property(n.key) === "expanded"
   );
