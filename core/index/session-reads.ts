@@ -2,15 +2,18 @@
 import {
   type HarnessCore,
   HarnessError,
+  isSessionNotFound,
   type SessionIdentity,
   type SessionListResult,
 } from "@otk/harness";
+import type { SessionDirectory, SessionDirectoryKey } from "@otk/store";
 import {
   OperationFailure,
   requestFingerprint,
   SESSION_LIST_SIZE,
   type SessionListInput,
   sessionListKey,
+  sessionMissingReason,
 } from "@otk/protocol";
 import {
   type InstanceRegistry,
@@ -23,6 +26,7 @@ import {
   type SessionAdmission,
 } from "./ownership.ts";
 import { withHarnessFailure } from "../requests/harness-failure.ts";
+import { ExecutionFailure } from "../requests/failures.ts";
 
 type Source = { core: HarnessCore; admission?: SessionAdmission };
 function readSource<T>(source: Source, run: () => Promise<T>): Promise<T> {
@@ -65,17 +69,161 @@ function missingSession(cause: string): never {
   throw error;
 }
 
-/** Bounded session acquisition. Placement and effect dispatch do not use this port. */
+/** Session reads bound to one routed target, through the Directory. */
+export type GuardedReads =
+  & Pick<HarnessCore, "getSession" | "listMessages" | "identities">
+  & Partial<Pick<HarnessCore, "snapshotMessages">>;
+
+/** The Session Directory's refusal: the session was deleted, or native said
+ * it does not exist. Terminal for the read; nothing retries it. */
+export function sessionMissing(): ExecutionFailure {
+  return new ExecutionFailure({
+    code: "session.missing",
+    retry: "none",
+    facts: {
+      reason: sessionMissingReason(1),
+      outcome: "rejected",
+    },
+  });
+}
+
+/** Bounded session acquisition and the one guard for session reads (plan
+ * decision 3): no read for a session the Session Directory has closed, and
+ * an unowned session is proven by one batched identity probe first. */
 export class SessionReads {
   // Volatile scalar continuations; native cursors are opaque and can be long.
   // Keep the aggregate token fixed-size regardless of directory or owner count.
   #continuations = new Map<string, Continuation>();
+  #probes = new Map<
+    HarnessCore,
+    { ids: Set<string>; found: Promise<Set<string>> }
+  >();
 
   constructor(
     readonly standalone: () => Source,
     readonly instances?: InstanceRegistry,
     readonly ownership?: OwnershipMap,
+    readonly directory?: SessionDirectory,
   ) {}
+
+  #key(source: Source, id: string): SessionDirectoryKey | undefined {
+    return this.directory && source.admission
+      ? { instanceID: source.admission.instanceID, sessionID: id }
+      : undefined;
+  }
+
+  /** Refuse a closed session; prove an unowned one before reading it. */
+  async #admit(
+    source: Source,
+    id: string,
+  ): Promise<SessionDirectoryKey | undefined> {
+    const key = this.#key(source, id);
+    if (!key) return;
+    if (this.directory!.verdict(key).state !== "live") throw sessionMissing();
+    if (source.admission!.owns(id)) return key;
+    if (!(await this.#probe(source, id))) {
+      this.directory!.missing(key);
+      throw sessionMissing();
+    }
+    return key;
+  }
+
+  /** One identity probe per source for every session waiting in this turn. */
+  #probe(source: Source, id: string): Promise<boolean> {
+    let batch = this.#probes.get(source.core);
+    if (!batch) {
+      const ids = new Set<string>();
+      const found = Promise.resolve().then(async () => {
+        this.#probes.delete(source.core);
+        const rows = await readSource(
+          source,
+          () => source.core.identities([...ids]),
+        );
+        const proven = new Set<string>();
+        for (const row of rows) {
+          if (!ids.has(row.id)) continue;
+          this.#accept(source, row.id, row);
+          proven.add(row.id);
+        }
+        return proven;
+      });
+      this.#probes.set(source.core, batch = { ids, found });
+    }
+    batch.ids.add(id);
+    return batch.found.then((proven) => proven.has(id));
+  }
+
+  /** A session read through the Directory: native's missing verdict closes
+   * the session, so no later read reaches native for it. */
+  async #guarded<T>(
+    source: Source,
+    id: string,
+    read: () => Promise<T>,
+  ): Promise<T> {
+    const key = await this.#admit(source, id);
+    try {
+      return await read();
+    } catch (cause) {
+      if (key && isSessionNotFound(cause)) {
+        this.directory!.missing(key);
+        throw sessionMissing();
+      }
+      throw cause;
+    }
+  }
+
+  /** The same guard for reads bound to an already routed target (effects
+   * and their preconditions keep their own owner choice). */
+  for(
+    target: {
+      harness: { core: HarnessCore };
+      sessionAdmission?: SessionAdmission;
+    },
+  ): GuardedReads {
+    const source: Source = {
+      core: target.harness.core,
+      admission: target.sessionAdmission,
+    };
+    const { core } = source;
+    return {
+      getSession: (id, signal, purpose) =>
+        this.#guarded(source, id, () => core.getSession(id, signal, purpose)),
+      listMessages: (id, opts, signal) =>
+        this.#guarded(source, id, () => core.listMessages(id, opts, signal)),
+      ...(core.snapshotMessages
+        ? {
+          snapshotMessages: (id, opts, signal) =>
+            this.#guarded(
+              source,
+              id,
+              () => core.snapshotMessages!(id, opts, signal),
+            ),
+        }
+        : {}),
+      identities: async (ids, signal) => {
+        const open = ids.filter((id) => {
+          const key = this.#key(source, id);
+          return !key || this.directory!.verdict(key).state === "live";
+        });
+        if (!open.length) return [];
+        const rows = await core.identities(open, signal);
+        const proven = new Set(rows.map((row) => row.id));
+        for (const id of open) {
+          const key = this.#key(source, id);
+          if (!key) continue;
+          if (proven.has(id)) this.directory!.found(key);
+          else this.directory!.missing(key);
+        }
+        return rows;
+      },
+    };
+  }
+
+  /** Positive native evidence reopens a session native had called missing. */
+  #found(source: Source, id: string): void {
+    const key = this.#key(source, id);
+    if (key) this.directory!.found(key);
+  }
 
   #source(instance: InstanceRuntime): Source {
     return {
@@ -135,6 +283,9 @@ export class SessionReads {
     for (const id of ids) {
       const source = this.#resolve(id);
       if (!source) continue;
+      const key = this.#key(source, id);
+      // A closed session is answered from the Directory, not from native.
+      if (key && this.directory!.verdict(key).state !== "live") continue;
       let batch = batches.get(source.core);
       if (!batch) batches.set(source.core, batch = { source, keys: new Set() });
       batch.keys.add(id);
@@ -155,7 +306,13 @@ export class SessionReads {
       for (const row of rows) {
         if (!keys.has(row.id)) continue;
         this.#accept(source, row.id, row);
+        this.#found(source, row.id);
         result.set(row.id, row);
+      }
+      // Native answered and omitted these: they do not exist there.
+      for (const id of keys) {
+        const key = result.has(id) ? undefined : this.#key(source, id);
+        if (key) this.directory!.missing(key);
       }
     }
     return [...new Set(ids)].flatMap((id) =>
@@ -166,10 +323,11 @@ export class SessionReads {
   getSession: HarnessCore["getSession"] = async (id, signal, purpose) => {
     signal?.throwIfAborted();
     const source = this.#require(id);
-    const row = await readSource(
-      source,
-      () => source.core.getSession(id, signal, purpose),
-    );
+    const row = await this.#guarded(source, id, () =>
+      readSource(
+        source,
+        () => source.core.getSession(id, signal, purpose),
+      ));
     signal?.throwIfAborted();
     this.#accept(source, id, row);
     return owned(row, source.admission);
@@ -192,13 +350,18 @@ export class SessionReads {
         : page;
     };
     return accept(
-      await readSource(source, () =>
-        source.core.listMessages(id, {
-          ...opts,
-          ...(opts.publish
-            ? { publish: (page) => opts.publish!(accept(page)) }
-            : {}),
-        }, signal)),
+      await this.#guarded(
+        source,
+        id,
+        () =>
+          readSource(source, () =>
+            source.core.listMessages(id, {
+              ...opts,
+              ...(opts.publish
+                ? { publish: (page) => opts.publish!(accept(page)) }
+                : {}),
+            }, signal)),
+      ),
     );
   };
 
@@ -212,10 +375,11 @@ export class SessionReads {
     if (!source.core.snapshotMessages) {
       throw new HarnessError("unsupported", "Retained history is unavailable");
     }
-    const page = await readSource(
-      source,
-      () => source.core.snapshotMessages!(id, opts, signal),
-    );
+    const page = await this.#guarded(source, id, () =>
+      readSource(
+        source,
+        () => source.core.snapshotMessages!(id, opts, signal),
+      ));
     signal?.throwIfAborted();
     if (page.sessionID !== id) {
       throw new Error(`History returned ${page.sessionID} for ${id}`);
@@ -296,10 +460,14 @@ export class SessionReads {
       before: string | undefined,
       signal?: AbortSignal,
     ) => {
-      const page = await readSource(
-        source,
-        () => source.core.listSessions({ ...input, before }, signal),
-      );
+      const listing = () =>
+        readSource(
+          source,
+          () => source.core.listSessions({ ...input, before }, signal),
+        );
+      const page = typeof parent === "string"
+        ? await this.#guarded(source, parent, listing)
+        : await listing();
       signal?.throwIfAborted();
       if (!source.admission) return page;
       if (!source.admission.active()) {
@@ -307,12 +475,14 @@ export class SessionReads {
           `Session list source ${source.admission.instanceID} retired`,
         );
       }
+      const items = page.items.filter((row) =>
+        (typeof parent !== "string" || row.parentID === parent) &&
+        source.admission!.claim(row.id, row.parentID)
+      );
+      for (const row of items) this.#found(source, row.id);
       return {
         ...page,
-        items: page.items.filter((row) =>
-          (typeof parent !== "string" || row.parentID === parent) &&
-          source.admission!.claim(row.id, row.parentID)
-        ).map((row) => owned(row, source.admission)),
+        items: items.map((row) => owned(row, source.admission)),
       };
     };
     return {

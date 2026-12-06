@@ -165,7 +165,10 @@ export function taskCreate(
                     execution.signal,
                   );
                 if (witnessed) {
-                  session = await core.getSession(witnessed, execution.signal);
+                  session = await ctx.sessionReads.for(target).getSession(
+                    witnessed,
+                    execution.signal,
+                  );
                 }
               }
               if (session) {

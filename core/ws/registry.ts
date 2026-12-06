@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { type Harness, HarnessError } from "@otk/harness";
-import type { OtkDb } from "@otk/store";
+import type { OtkDb, SessionDirectory } from "@otk/store";
 import type {
   CapabilityName,
   ExecutionOwner,
@@ -116,6 +116,7 @@ export class RpcRegistry {
   readonly context: RpcContext;
   sessionAdmission?: SessionAdmission;
   #sessionReads: SessionReads;
+  #directory?: SessionDirectory;
   #sessions?: {
     instances: InstanceRegistry;
     ownership: OwnershipMap;
@@ -220,13 +221,24 @@ export class RpcRegistry {
       activation,
     };
     this.sessionAdmission = ownership.scope(instances.default.publication());
+    this.#bindReads();
+  }
+  /** The Session Directory guards every read through `sessionReads`. */
+  bindDirectory(directory: SessionDirectory): void {
+    if (this.#directory === directory) return;
+    this.#directory = directory;
+    this.#bindReads();
+  }
+  #bindReads(): void {
+    const sessions = this.#sessions;
     this.#sessionReads = new SessionReads(
       () => ({
         core: this.context.harness.core,
         admission: this.sessionAdmission,
       }),
-      instances,
-      ownership,
+      sessions?.instances,
+      sessions?.ownership,
+      this.#directory,
     );
   }
   #namedTarget(id?: string, native = false): SessionTarget {

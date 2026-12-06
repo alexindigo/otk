@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+// Plan decision 3 (2.255): every session read goes through the Session
+// Directory. A supervised session native does not have is read at most once
+// per page, refused as missing, and never retried by a recovery timer.
+import type { Page } from "@playwright/test";
+import type { ServerFrame } from "@otk/protocol";
+import { expect } from "../../fixtures/evidence.ts";
+import { isolatedTest as test } from "../../fixtures/isolated.ts";
+import { type Frame, openSession } from "../../fixtures/wire.ts";
+import { seed } from "../../pages/attention.ts";
+
+test.use({ profile: "transport-page" });
+
+/** Count `session.messages` per session and record each reply's code, while
+ * the inbox snapshot keeps supervising `stale` IDs native never had. */
+async function superviseStale(page: Page, stale: string[]) {
+  const reads = new Map<string, number>();
+  const codes = new Map<string, Array<string | undefined>>();
+  const refs = new Map<string, string>();
+  let retryms = 0;
+  await page.routeWebSocket("**/ws", (browser) => {
+    const server = browser.connectToServer();
+    browser.onMessage((data) => {
+      const frame = JSON.parse(data.toString()) as Frame;
+      const sessionID = frame.method === "session.messages"
+        ? frame.params?.sessionID as string | undefined
+        : undefined;
+      if (sessionID && frame.ref) {
+        reads.set(sessionID, (reads.get(sessionID) ?? 0) + 1);
+        refs.set(frame.ref.key, sessionID);
+      }
+      server.send(data);
+    });
+    server.onMessage((data) => {
+      const frame = JSON.parse(data.toString()) as ServerFrame;
+      if (frame.t === "welcome") retryms = frame.messages.retryms;
+      if (frame.t === "request.result" || frame.t === "request.rejected") {
+        const sessionID = refs.get(frame.ref.key);
+        if (sessionID) {
+          codes.set(sessionID, [
+            ...codes.get(sessionID) ?? [],
+            frame.t === "request.rejected"
+              ? frame.error.code
+              : frame.outcome.ok
+              ? undefined
+              : frame.outcome.error.code,
+          ]);
+        }
+      }
+      if (frame.t !== "inbox.snapshot") return browser.send(data);
+      frame.inbox.entities ??= {};
+      for (const id of stale) {
+        frame.inbox.entities[`session:${id}`] = {
+          kind: "session",
+          id,
+          state: "finished",
+          previous: "working",
+          counts: { working: 0, finished: 1, unseen: 1, blocked: 0 },
+        };
+      }
+      browser.send(JSON.stringify(frame));
+    });
+    browser.onClose(() => server.close());
+    server.onClose(() => browser.close());
+  });
+  return {
+    reads,
+    codes,
+    retryms: () => retryms,
+    clear() {
+      reads.clear();
+      codes.clear();
+      refs.clear();
+    },
+  };
+}
+
+test("messages.stale-supervised-sessions-are-read-once-and-never-recovered", {
+  tag: ["@messages", "@isolated"],
+}, async ({ isolatedState: state, page }, info) => {
+  const parent = await seed(state, "Review helpers");
+  const helpers = [];
+  for (let number = 1; number <= 6; number++) {
+    helpers.push(await seed(state, `Helper ${number}`, parent.nativeID));
+  }
+  const deleted = helpers.slice(0, 2);
+  for (const helper of deleted) {
+    await state.native(`/session/${helper.id}`, "DELETE");
+  }
+  // IDs of the right shape that native never had.
+  const stale = helpers.slice(2, 5).map(({ id }) =>
+    id.replace(/.{5}$/, "98765")
+  );
+  const capture = await superviseStale(page, stale);
+  await page.clock.install();
+  try {
+    for (const phase of ["open", "reload"]) {
+      await test.step(phase, async () => {
+        capture.clear();
+        if (phase === "open") await openSession(state, page, parent.id);
+        else await page.reload();
+        await expect.poll(() =>
+          stale.every((id) => (capture.codes.get(id) ?? []).length > 0)
+        ).toBe(true);
+        // Well past the recovery timer: nothing reads a refused session.
+        await page.clock.runFor(capture.retryms() * 3);
+        for (const id of stale) {
+          expect.soft(capture.reads.get(id), id).toBe(1);
+          expect.soft(capture.codes.get(id), id).toEqual(["session.missing"]);
+        }
+        // An accepted deletion is never read.
+        for (const { id } of deleted) {
+          expect.soft(capture.reads.get(id) ?? 0, id).toBe(0);
+        }
+      });
+    }
+  } finally {
+    await info.attach("session-reads", {
+      body: JSON.stringify(
+        {
+          reads: [...capture.reads],
+          codes: [...capture.codes],
+        },
+        null,
+        2,
+      ),
+      contentType: "application/json",
+    });
+  }
+});
