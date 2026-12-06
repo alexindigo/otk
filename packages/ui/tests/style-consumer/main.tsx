@@ -96,6 +96,7 @@ const scenes = {
   "preference-feedback": () => import("./preference-feedback.tsx"),
   "notice-lifetime": () => import("./notice-lifetime.tsx"),
   failures: () => import("./failures.tsx"),
+  "notice-causes": () => import("./notice-causes.tsx"),
   "settlement-conflicts": () => import("./settlement-conflicts.tsx"),
   "request-lifetime": () => import("./request-lifetime.tsx"),
   "feedback-stability": () => import("./feedback-stability.tsx"),
