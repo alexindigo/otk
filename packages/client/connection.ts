@@ -3,6 +3,7 @@ import { browserStorage, tryStorageOperation } from "./browser-storage.ts";
 import {
   clientRequestPolicyFrom,
   createRequestMetadata,
+  instanceLabel,
   messagePolicy,
   PROTOCOL_VERSION,
 } from "@otk/protocol";
@@ -59,6 +60,7 @@ export type ConnectionInput = Pick<
   | "feedback"
   | "continuity"
   | "roster"
+  | "instanceProfile"
 >;
 export type ConnectionLightState =
   | "updated"
@@ -77,7 +79,9 @@ export function unavailableHarnesses(connection?: ConnectionInput): string {
   const unavailable = targets.filter((target) => target.status !== "connected");
   return unavailable.length > 0 && unavailable.length < targets.length
     ? `Unavailable agent services: ${
-      unavailable.map((target) => target.label).join(", ")
+      unavailable.map((target) =>
+        instanceLabel(target, connection.instanceProfile?.(target.id))
+      ).join(", ")
     }`
     : "";
 }

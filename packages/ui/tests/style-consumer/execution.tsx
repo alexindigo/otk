@@ -35,7 +35,7 @@ const member = (phase: PendingTaskMember["phase"]): PendingTaskMember => ({
     sidecarId: "local",
     directory: "/work/aerial-lock",
   },
-  label: "Atmosphera",
+  label: "Atmosphera: Debian",
   phase,
   reason: "Image pull failed.",
 });
@@ -56,8 +56,7 @@ export default function Scene() {
                 owner={{
                   kind: "container-default",
                   status,
-                  name: "Atmosphera container",
-                  template: "Debian",
+                  name: "Atmosphera: Debian",
                   source: "From program Atmosphera (default)",
                   count: 3,
                 }}
@@ -67,8 +66,7 @@ export default function Scene() {
                 owner={{
                   kind: "container-custom",
                   status,
-                  name: "aerial-lock container",
-                  template: "Debian",
+                  name: "aerial-lock: Debian",
                   source: "Set in this project",
                   count: 2,
                 }}
@@ -79,7 +77,7 @@ export default function Scene() {
         <OwnerIndicator
           owner={{
             kind: "host-custom",
-            name: "Host (this server's opencode)",
+            name: "This machine",
             source: "Set in this project",
             count: 1,
           }}

@@ -237,6 +237,10 @@ function TerminalContent(
     },
   );
   const containerLabel = "New terminal in container";
+  const containerTitle = () => {
+    const name = model.containerTerminal()?.instanceLabel;
+    return name ? `${containerLabel}: ${name}` : containerLabel;
+  };
   const createContainer = control(
     "terminal.create-container",
     containerLabel,
@@ -410,8 +414,8 @@ function TerminalContent(
               <ActionButton
                 action={createContainer}
                 class="otk-icon-button"
-                label={containerLabel}
-                title={containerLabel}
+                label={containerTitle()}
+                title={containerTitle()}
                 busy={model.state.creating}
               >
                 <CubePlusIcon />

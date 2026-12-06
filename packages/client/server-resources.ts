@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { type ContainerTerminalStatus, instanceLabel } from "@otk/protocol";
 import type {
   CapabilityName,
   IndexEntry,
@@ -235,7 +236,7 @@ export interface ServerResources {
   containerTerminal(
     id: string,
     sessionID?: string,
-  ): import("@otk/protocol").ContainerTerminalStatus | undefined;
+  ): (ContainerTerminalStatus & { instanceLabel?: string }) | undefined;
   anyAdvertised(capability: CapabilityName): boolean;
   anyDeclared(capability: CapabilityName): boolean;
   connectionKey(id: string): number | undefined;
@@ -342,6 +343,9 @@ export interface ServerResources {
 export function createServerResources(o: {
   sidecars(
     receive: (id: string, frame: ServerFrame) => boolean | void,
+    instanceProfile: NonNullable<
+      import("./sidecars.ts").SidecarsOptions["instanceProfile"]
+    >,
   ): ClientSidecars;
   index: ClientIndex;
   factory?: StateFactory;
@@ -1067,6 +1071,7 @@ export function createServerResources(o: {
       linked,
       declares,
       harnessFor,
+      programs,
     },
   );
   const receive = (id: string, frame: ServerFrame): boolean => {
@@ -1167,7 +1172,10 @@ export function createServerResources(o: {
       ) catalogs.bindVisibleCatalog();
     }
   }
-  const sidecars = o.sidecars(receive);
+  const sidecars = o.sidecars(
+    receive,
+    (id, target) => programs(id).profile(target),
+  );
   const stopLinks = sidecars.subscribe(() => {
     // Reconnection alone cannot revive old evidence. Accepted entity changes
     // or a baseline make the replica fresh again in observeChanges above.
@@ -1503,9 +1511,16 @@ export function createServerResources(o: {
     },
     containerTerminal: (id, sessionID) => {
       const target = harnessFor(id, sessionID);
-      return target?.capabilities.includes("containerTerminal")
-        ? target.containerTerminal
-        : undefined;
+      if (
+        !target?.capabilities.includes("containerTerminal") ||
+        !target.containerTerminal
+      ) return;
+      return {
+        ...target.containerTerminal,
+        instanceLabel: target.container || target.kind === "opencode-in-docker"
+          ? instanceLabel(target, programs(id).profile(target.id))
+          : undefined,
+      };
     },
     projected: (id, sessionID) => projection(id).get(sessionID),
     projectedProject: (id, directory) => {
