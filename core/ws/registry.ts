@@ -18,7 +18,11 @@ import type { OwnershipMap, SessionAdmission } from "../index/ownership.ts";
 import { SessionReads } from "../index/session-reads.ts";
 import { PlacementResolver, type PlacementScope } from "../placement.ts";
 import { OperationFailure } from "@otk/protocol";
-import { rethrowHarnessFailure } from "../requests/harness-failure.ts";
+import {
+  captureReadConnection,
+  readHarnessFailure,
+  rethrowHarnessFailure,
+} from "../requests/harness-failure.ts";
 import {
   type InstanceRegistry,
   type InstanceRuntime,
@@ -355,13 +359,17 @@ export class RpcRegistry {
                 },
               }
               : undefined;
-            const routed = new Set<string>();
-            const target = (value: SessionTarget) => {
-              if (value.sessionAdmission) {
-                routed.add(value.sessionAdmission.instanceID);
+            const isRead = definition.execution?.kind === "read";
+            const routed = new Map<string, (() => boolean) | undefined>();
+            function target(value: SessionTarget) {
+              const id = value.sessionAdmission?.instanceID;
+              if (id !== undefined && !routed.has(id)) {
+                const instance = isRead ? instances?.get(id) : undefined;
+                routed.set(id, instance && captureReadConnection(instance));
               }
               return value;
-            };
+            }
+            const instances = this.#sessions?.instances;
             try {
               const result = definition.handler({
                 ...this.context,
@@ -404,18 +412,20 @@ export class RpcRegistry {
               }, params);
               // Read ownership ends at the returned promise: synchronous work
               // above was observed, but waiting for the reader is not pressure.
-              return await (scoped && definition.execution?.kind === "read"
+              return await (scoped && isRead
                 ? scoped.wait(Promise.resolve(result))
                 : result);
             } catch (cause) {
+              const id = routed.size === 1
+                ? routed.keys().next().value
+                : routed.size === 0
+                ? scoped?.instanceID ?? instances?.default.descriptor.id
+                : undefined;
               rethrowHarnessFailure(
-                cause,
-                routed.size === 1
-                  ? routed.values().next().value
-                  : routed.size === 0
-                  ? scoped?.instanceID ??
-                    this.#sessions?.instances.default.descriptor.id
-                  : undefined,
+                scoped && isRead && id !== undefined
+                  ? readHarnessFailure(cause, scoped.signal, routed.get(id))
+                  : cause,
+                id,
               );
             } finally {
               observe(false);
