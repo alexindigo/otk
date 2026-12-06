@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import { DigestBridge } from "../../../core/digest/bridge.ts";
+import { digestWorkerFault } from "../../support/digest-worker-fault.ts";
 import { cfg } from "../../support/config.ts";
 import { FakeLlm } from "../../support/fake-llm.ts";
 import { nativeKind } from "../../support/native.ts";
@@ -18,6 +19,7 @@ Deno.test({
         target = await native.createSession("Retained ready key"),
         settings = cfg();
       let revision = -1, ready = false, faults = 0;
+      const failWorker = digestWorkerFault();
       const bridge = new DigestBridge({
         statePath: await tempDir("recovery-state-"),
         provider: native.kind,
@@ -39,7 +41,6 @@ Deno.test({
           assertEquals(ids, [target.id]);
           faults++;
           ready = false;
-          bridge.release("fault");
         },
       });
       resources().defer("recovery bridge", () => bridge.stop());
@@ -52,7 +53,7 @@ Deno.test({
       await bridge.hydrate([target.id], new AbortController().signal);
       await waitFor(() => ready, Boolean);
       const before = revision;
-      Reflect.apply(bridge.scope, bridge, ["fault", { sessions: undefined }]);
+      failWorker();
       await waitFor(() => faults, (value) => value === 1);
       await waitFor(() => ({ ready, revision }), (value) =>
         value.ready && value.revision > before);
