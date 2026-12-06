@@ -261,6 +261,7 @@ for (const waiting of [false, true]) {
         confirm: () => true,
       }),
       confirm: () => true,
+      forkReplyTime: String,
       presence: () => ({ focused: true, visible: true }),
       environment: {
         location: { hash: "", pathname: "/", search: "" },

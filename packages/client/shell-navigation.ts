@@ -16,6 +16,7 @@ import {
   entityKey,
   entityRequiresVisibility,
   instanceLabel,
+  isAssistantTerminal,
   type ProjectSelectionPhase,
   projectSelectionTransition,
   randomID,
@@ -144,6 +145,18 @@ export interface ShellView {
 }
 type WaitingIdentity = Pick<PendingTaskMember, "id" | "target">;
 
+export interface ConfirmActionOptions {
+  title?: string;
+  action?: string;
+  destructive?: boolean;
+}
+
+/** The rendered reply identity and its inclusive native boundary are distinct. */
+export interface ForkReplyBoundary {
+  messageID: string;
+  lastID: string;
+}
+
 export interface ShellNavigation {
   state: ShellNavigationState;
   taskNavigation: TaskNavigation;
@@ -185,7 +198,7 @@ export interface ShellNavigation {
   close(target?: Selection): Promise<boolean>;
   closeNested(target: Selection): Promise<boolean>;
   remove(target: Selection): Promise<boolean>;
-  fork(target: Selection & { title?: string }, through?: string): Promise<void>;
+  confirmFork(target: Selection, through?: ForkReplyBoundary): Promise<void>;
   available(input?: ProjectSelection): boolean;
   create(input?: ProjectSelection): Promise<void>;
   dispatchCreate(intent: CreateSessionIntent): Promise<void>;
@@ -214,9 +227,13 @@ export function createShellNavigation(o: {
   actions: SessionActions;
   guard: InputGuard;
   drafts: Drafts;
-  session: Pick<ClientSession, "state" | "open" | "created">;
+  session: Pick<ClientSession, "state" | "open" | "created" | "transcripts">;
   presence(): { focused: boolean; visible: boolean };
-  confirm(message: string): boolean | Promise<boolean>;
+  confirm(
+    message: string,
+    options?: ConfirmActionOptions,
+  ): boolean | Promise<boolean>;
+  forkReplyTime(at: number): string;
   environment?: NavigationEnvironment;
   factory?: StateFactory;
   reportOperation?: import("./failure-features.ts").OperationReportPort;
@@ -1504,6 +1521,85 @@ export function createShellNavigation(o: {
   const changedRelease = "The view changed. Try again from the current view.";
   const changedDrafts =
     "The unsent input or affected sessions changed. Review them and try again.";
+
+  function forkReplyAt(target: Selection, through: ForkReplyBoundary) {
+    if (!through.messageID || !through.lastID) return;
+    const reply = session.transcripts.get(target)?.projection.entry(
+      through.messageID,
+    );
+    const message = reply?.message;
+    if (
+      reply?.lastID !== through.lastID || message?.role !== "assistant" ||
+      !isAssistantTerminal(message)
+    ) return;
+    const at = message.outcomeTime?.state === "known"
+      ? message.outcomeTime.at
+      : message.time.completed ?? message.time.created;
+    if (Number.isFinite(new Date(at).getTime())) return at;
+  }
+
+  function forkView() {
+    const selected = session.state.selection;
+    return selected && hashFor(selected);
+  }
+
+  async function confirmFork(
+    { sidecarId, sessionID }: Selection,
+    through?: ForkReplyBoundary,
+  ) {
+    const target = { sidecarId, sessionID };
+    const cancel = (reason: string) => {
+      releaseFeedback("Session not forked", reason, target);
+    };
+    const at = revision;
+    const view = forkView();
+    const connection = resources.connectionKey(sidecarId);
+    const source = resources.entry(sidecarId, sessionID);
+    if (!source) return cancel("The source session is no longer available.");
+    if (source.deleted) return cancel("The source session was deleted.");
+    const { title, owner, directory, timeCreated, timeUpdated } = source;
+    // Only an omitted boundary means whole-session. A stale or malformed reply
+    // target must not turn into an unbounded fork.
+    const boundary = through === undefined ? undefined : { ...through };
+    const replyAt = boundary && forkReplyAt(target, boundary);
+    if (boundary && replyAt === undefined) {
+      return cancel("The reply boundary is no longer available.");
+    }
+    const branch = replyAt === undefined
+      ? "using the whole session"
+      : `through the reply at ${o.forkReplyTime(replyAt)}`;
+    if (
+      !await o.confirm(`Create a fork of "${title}" ${branch}.`, {
+        title: "Fork session?",
+        action: "Fork",
+      })
+    ) return;
+
+    const current = resources.entry(sidecarId, sessionID);
+    if (!current) return cancel("The source session is no longer available.");
+    if (current.deleted) return cancel("The source session was deleted.");
+    if (at !== revision || view !== forkView()) return cancel(changedRelease);
+    if (
+      !resources.connected(sidecarId) ||
+      connection !== resources.connectionKey(sidecarId)
+    ) return cancel("The server connection changed. Try again.");
+    if (
+      current.title !== title || current.owner !== owner ||
+      current.directory !== directory || current.timeCreated !== timeCreated ||
+      current.timeUpdated !== timeUpdated ||
+      (boundary && forkReplyAt(target, boundary) !== replyAt)
+    ) return cancel("The source session changed. Try again.");
+
+    const intent = advanceIntent();
+    const created = await actions.fork(target, boundary?.lastID);
+    o.reportOperation?.(operationNotice("info", `Forked from "${title}"`, {
+      facts: { reason: "Files are shared with the original." },
+    }));
+    if (intent === revision) {
+      navigate({ sidecarId, sessionID: created.id });
+    }
+  }
+
   /** Close and native deletion share captured view-release and routing policy.
    * The disposition tells the guard whether the stored draft survives. */
   const releaseSession = async (
@@ -1826,20 +1922,7 @@ export function createShellNavigation(o: {
       return true;
     },
     remove: (target) => releaseSession(target, "dropped"),
-    async fork(input, through) {
-      const target = { ...input };
-      const intent = advanceIntent();
-      const title = target.title ??
-        resources.entry(target.sidecarId, target.sessionID)?.title ??
-        target.sessionID;
-      const created = await actions.fork(target, through);
-      o.reportOperation?.(operationNotice("info", `Forked from "${title}"`, {
-        facts: { reason: "Files are shared with the original." },
-      }));
-      if (intent === revision) {
-        navigate({ sidecarId: target.sidecarId, sessionID: created.id });
-      }
-    },
+    confirmFork,
     available(input) {
       if (!input && store.state.destinationLoad) return false;
       const target = taskNavigation.creation(input) ?? creationTarget(input);

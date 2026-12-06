@@ -7,6 +7,7 @@ import {
   browserStorage,
   browserStorageNotice,
   type ClientSession,
+  type ConfirmActionOptions,
   connectBranchHistory,
   connectStorageReconciliation,
   createCurrentClient,
@@ -109,7 +110,8 @@ export function createShellState(
     build?: string;
     legacyTextSize?: unknown;
     policy?: import("@otk/protocol").ClientRequestPolicy;
-    confirm(message: string): Promise<boolean>;
+    confirm(message: string, options?: ConfirmActionOptions): Promise<boolean>;
+    forkReplyTime(at: number): string;
     reportOperation: import("@otk/client").OperationReportPort;
     openExecutionSettings?: Parameters<
       typeof createServerResources
@@ -726,6 +728,7 @@ export function createShellState(
     factory: solidState,
     presence: () => ({ focused: focused(), visible: visible() }),
     confirm: o.confirm,
+    forkReplyTime: o.forkReplyTime,
     reportOperation: o.reportOperation,
   });
   reload.register("helper-composer", navigation.composerReload);
