@@ -1,0 +1,67 @@
+{
+  "schema": 2,
+  "issue": "D112",
+  "reason": "Show the requested project and program settings while their writes are held.",
+  "changes": [
+    {
+      "scene": "settings-program-auto-held",
+      "width": 1280,
+      "region": "project-settings",
+      "expect": "Auto group is on with the reduced-motion unsettled outline."
+    },
+    {
+      "scene": "settings-program-auto-held",
+      "width": 600,
+      "region": "project-settings",
+      "expect": "Auto group is on with the reduced-motion unsettled outline."
+    },
+    {
+      "scene": "settings-templates-held",
+      "width": 1280,
+      "region": "project-settings",
+      "expect": "The submitted path template stays visible and unsettled while held."
+    },
+    {
+      "scene": "settings-templates-held",
+      "width": 600,
+      "region": "project-settings",
+      "expect": "The submitted path template stays visible and unsettled while held."
+    },
+    {
+      "scene": "settings-program-execution-held",
+      "width": 1280,
+      "region": "program-execution",
+      "expect": "The requested Host value is shown with the unsettled outline."
+    },
+    {
+      "scene": "settings-program-execution-held",
+      "width": 600,
+      "region": "program-execution",
+      "expect": "The requested Host value is shown with the unsettled outline."
+    },
+    {
+      "scene": "settings-project-execution-held",
+      "width": 1280,
+      "region": "settings-dialog",
+      "expect": "The requested inheritance in the execution editor carries the unsettled outline."
+    },
+    {
+      "scene": "settings-project-execution-held",
+      "width": 600,
+      "region": "settings-dialog",
+      "expect": "The requested inheritance in the execution editor carries the unsettled outline."
+    },
+    {
+      "scene": "project-inactive-held",
+      "width": 1280,
+      "region": "sidebar",
+      "expect": "The project row shows the unsettled marking request."
+    },
+    {
+      "scene": "project-inactive-held",
+      "width": 600,
+      "region": "sidebar",
+      "expect": "The project row shows the unsettled marking request."
+    }
+  ]
+}

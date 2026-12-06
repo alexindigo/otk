@@ -53,6 +53,7 @@ export function ExecutionPicker(props: {
   templates: readonly ProgramTemplate[];
   inherit?: string;
   readonly?: boolean;
+  unsettled?: boolean;
   onChange(setting: ExecutionSetting): void;
 }) {
   const value = () =>
@@ -91,6 +92,7 @@ export function ExecutionPicker(props: {
       value={value()}
       options={options()}
       readonly={props.readonly}
+      unsettled={props.unsettled}
       onValue={(value) =>
         props.onChange(
           value === "host" || value === "inherit" ? { mode: value } : {

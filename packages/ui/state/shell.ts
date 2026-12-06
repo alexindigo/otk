@@ -62,7 +62,8 @@ import {
   type SessionTreeKind,
   treeLayoutKey,
 } from "@otk/protocol";
-import { createToggles, type Toggles } from "../components/Toggles.ts";
+import type { Toggles } from "../components/Toggles.ts";
+import { createPreferenceChoices, LOCAL_SIDECAR } from "@otk/client";
 import { createWorkModel } from "../components/work-log.ts";
 import type { PartRegistry, ToolRegistry } from "../registries/renderers.ts";
 import type { WorkRead, WorkSessionActions } from "../features/work-ports.ts";
@@ -167,7 +168,26 @@ export function createShellState(
   });
   const { sidecars, entry } = resources;
   const listScopes = createListScopes(solidState);
-  const toggles = createToggles(resources.setPreference);
+  const toggles = createPreferenceChoices({
+    factory: solidState,
+    persist: resources.setPreference,
+    storage,
+    scope: (principal) =>
+      JSON.stringify([
+        `otk.pending-preferences.v1:${o.api.href}`,
+        sidecars.connection(LOCAL_SIDECAR).requests.clientID,
+        principal,
+      ]),
+    intent: () => sidecars.connection(LOCAL_SIDECAR).rpc.intent(),
+    failed: (key, cause) =>
+      o.reportOperation(operationFailure(cause, {
+        facts: {
+          action: "prefs.set",
+          actionLabel: "Saving preferences",
+          ...(key && { target: { label: key } }),
+        },
+      })),
+  });
   const layout = resources.shellLayout;
   const expanded = (collapsed: boolean | undefined) =>
     collapsed === undefined ? undefined : !collapsed;

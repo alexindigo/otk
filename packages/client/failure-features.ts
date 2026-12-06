@@ -854,6 +854,7 @@ export function requestFeedback(
   tracker: RequestTracker,
 ): Feedback | undefined {
   if (state.presentation === "delivery") return;
+  if (state.presentation === "background") return;
   if (state.presentation === "delivery-result" && state.error) return;
   const identified = (value: Feedback): Feedback => ({
     ...value,
@@ -920,6 +921,7 @@ export function createRequestFeedback(
         return description?.kind === "mutation" &&
           description.presentation !== "feature-owned" &&
           state.presentation !== "delivery" &&
+          state.presentation !== "background" &&
           !isQuestionResponse(state.method);
       });
       const operation =

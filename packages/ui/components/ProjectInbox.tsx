@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
+import { choicePaint, unsettled } from "./Unsettled.tsx";
 import {
   collectionState,
   createInlineRename,
@@ -133,7 +134,8 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
   ref?(element: HTMLElement): void;
   onOpen(project: ProjectSelection): void;
   onAttention?(project: ProjectSelection): void;
-  onInactive(project: ProjectSelection, value: boolean): Promise<void>;
+  onInactive(project: ProjectSelection, value: boolean): void | Promise<void>;
+  requestedInactive?(project: ProjectSelection): boolean | undefined;
   onMove?(id: string, move: ProjectMove): Promise<void>;
   onLayout(patch: Partial<ShellLayout>): Promise<void>;
   /** The connection's entity states; standalone consumers present rows'. */
@@ -271,16 +273,14 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
   });
   ownedAction(
     "project.inactive",
-    async (input: { sidecarId: string; directory: string; value: boolean }) => {
-      try {
-        await props.onInactive(input, input.value);
-      } catch (cause) {
+    (input: { sidecarId: string; directory: string; value: boolean }) => {
+      return props.onInactive(input, input.value)?.catch((cause) => {
         report(cause, {
           actionLabel: input.value ? "Mark inactive" : "Mark active",
           target: input,
         });
         throw cause;
-      }
+      });
     },
     {
       arguments: {
@@ -1020,8 +1020,16 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       </div>
     );
   }
+  const shownInactive = () =>
+    inactiveOpen()
+      ? roots("Inactive")
+      : roots("Inactive").filter(({ project }) =>
+        props.requestedInactive?.(project) !== undefined
+      );
   function Branches(section: { name: Section; group?: ProgramSection }) {
-    const nodes = () => section.group?.nodes ?? roots(section.name);
+    const nodes = () =>
+      section.group?.nodes ??
+        (section.name === "Inactive" ? shownInactive() : roots(section.name));
     const scope = () => section.group ? scopeFor(section.group) : section.name;
     return (
       <div
@@ -1247,6 +1255,15 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
     const rowErrorID = `project-error-${createUniqueId()}`;
     const node = () => row.item.node;
     const project = () => node().project;
+    const requestedInactive = () => props.requestedInactive?.(project());
+    const marking = () =>
+      requestedInactive() === undefined
+        ? undefined
+        : requestedInactive()
+        ? "Marking inactive..."
+        : "Marking active...";
+    const paint = () =>
+      unsettled(choicePaint(requestedInactive() !== undefined));
     const reorderKey = node().key;
     const movable = () => !!row.section && reorderable(node());
     const lifetime = Symbol();
@@ -1283,7 +1300,8 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
         sidecarId: project().sidecarId,
         directory: project().directory,
         discovered: projectGroup(project()) === "discovered",
-        value: !(project().inactivePolicy ?? project().inactive),
+        value: !(requestedInactive() ?? project().inactivePolicy ??
+          project().inactive),
       },
     });
     const name = () =>
@@ -1349,9 +1367,14 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
                         }));
                     }
                   },
-                  class: `${surface} otk-project-row otk-sidebar-selection${
-                    project().depth ? " is-subproject" : ""
-                  }`,
+                  class: unsettled(
+                    choicePaint(
+                      props.requestedInactive?.(project()) !== undefined,
+                    ),
+                    `${surface} otk-project-row otk-sidebar-selection${
+                      project().depth ? " is-subproject" : ""
+                    }`,
+                  )?.class ?? "",
                   selected: selected(),
                   unsettled: project().unsettled
                     ? {
@@ -1360,6 +1383,8 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
                     }
                     : undefined,
                   attributes: {
+                    "aria-busy": paint()?.["aria-busy"],
+                    style: paint()?.style,
                     "data-project": project().directory,
                     "data-server": project().sidecarId,
                     "data-project-sessions": project().sessionIDs,
@@ -1417,7 +1442,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
                     project().parentLabel ? ` in ${project().parentLabel}` : ""
                   }${duplicate() ? ` on ${project().label}` : ""}${
                     project().annotation ? `, ${project().annotation}` : ""
-                  }`,
+                  }${marking() ? `, ${marking()}` : ""}`,
                   onClick: () => void open(project()),
                   onKeyDown: titleKeys,
                 }}
@@ -1436,6 +1461,9 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
                     : undefined,
                   emphasis: !!project().unread,
                   qualifiers: [
+                    ...(marking()
+                      ? [{ text: marking()!, title: marking() }]
+                      : []),
                     ...(project().inactive && project().parentLabel
                       ? [{
                         text: project().parentLabel!,
@@ -1713,9 +1741,9 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
           id={inactiveRegion}
           aria-label="Inactive projects"
           class="otk-inactive-projects"
-          hidden={!inactiveOpen()}
+          hidden={!inactiveOpen() && shownInactive().length === 0}
         >
-          <Show when={inactiveOpen()}>
+          <Show when={inactiveOpen() || shownInactive().length > 0}>
             <Branches name="Inactive" />
           </Show>
         </section>

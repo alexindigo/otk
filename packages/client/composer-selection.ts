@@ -79,6 +79,8 @@ export interface ComposerSelectionOptions {
   };
   prefs: {
     get(): Pick<Preferences, "models.favourite" | "models.recent">;
+    /** Shipped composition already serializes each preference in its owner. */
+    publishFirst?: true;
     set(
       key: "models.favourite" | "models.recent",
       value: ModelRef[],
@@ -385,15 +387,15 @@ export function createComposerSelection(
     },
     toggleFavourite(model) {
       const captured = { ...model };
-      return save(() =>
+      const write = () =>
         options.prefs.set(
           "models.favourite",
           toggleFavouriteModel(
             options.prefs.get()["models.favourite"],
             captured,
           ),
-        )
-      );
+        );
+      return options.prefs.publishFirst ? write().then(() => {}) : save(write);
     },
     recordSent(sent, mode, handled) {
       if (handled || mode !== "normal" || !sent.model) return Promise.resolve();

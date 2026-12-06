@@ -211,8 +211,8 @@ function persistedIntent<T>({ value, intent, admission }: HeldIntent<T>) {
   return { value, intent, admission };
 }
 
-export function admittedIntent<T>(
-  held: HeldIntent<T>,
+export function admittedIntent(
+  held: Pick<HeldIntent<unknown>, "intent" | "admission">,
   remember: () => void,
 ): RequestOptions {
   return {
@@ -224,6 +224,249 @@ export function admittedIntent<T>(
         held.admission = admission;
         remember();
       },
+    },
+  };
+}
+
+export interface SavedChoice<T> {
+  value: T;
+  intent: ClientIntent;
+  admission?: ChoiceAdmission;
+  steps?: Record<string, { intent: ClientIntent; admission?: ChoiceAdmission }>;
+}
+
+type Choice<T> = SavedChoice<T> & {
+  started?: boolean;
+  preparation?: Promise<void>;
+  finish?(cause?: unknown): void;
+};
+
+/** Keep exact admission beside the payload; the tracker owns transport, not custody. */
+export function durableChoices<T, S = T>(o: {
+  storage?: Storage | null;
+  storageKey(principal: string | undefined): string;
+  intent(): ClientIntent;
+  publish(): void;
+  ready(): boolean;
+  encode?(value: T): S;
+  restore(key: string, value: S, intent: ClientIntent): T;
+  prepare?(value: T, intent: ClientIntent): Promise<void>;
+  run(
+    key: string,
+    value: T,
+    options: RequestOptions,
+    step: (name: string) => RequestOptions,
+  ): Promise<void>;
+  retire?(value: T, intent: ClientIntent): void | Promise<void>;
+  failed(key: string | undefined, cause: unknown): void;
+}) {
+  const pending = new Map<string, IntentFlight<Choice<T>>>();
+  let scope: string | undefined;
+  function record(choice: Choice<T>): SavedChoice<T | S> {
+    const { value, intent, admission, steps } = choice;
+    return {
+      value: o.encode ? o.encode(value) : value,
+      intent,
+      admission,
+      steps,
+    };
+  }
+  function remember(): boolean {
+    const key = scope;
+    const storage = o.storage;
+    // With no journal configured, no durable reference can prevent retirement.
+    if (!key || storage === undefined) return true;
+    if (storage === null) return false;
+    const bytes = pending.size
+      ? JSON.stringify([...pending].map(([key, pair]) => [
+        key,
+        record(pair.flight),
+        pair.queued && record(pair.queued),
+      ]))
+      : undefined;
+    return tryStorageOperation(() => {
+      if (bytes === undefined) storage.removeItem(key);
+      else storage.setItem(key, bytes);
+      return true;
+    }) === true;
+  }
+  function restore(
+    key: string,
+    choice: SavedChoice<S>,
+    clientID: string,
+    principal?: string,
+  ): Choice<T> {
+    if (
+      !choice || choice.intent?.clientID !== clientID ||
+      typeof choice.intent.key !== "string" ||
+      choice.admission && (choice.admission.principal !== principal ||
+          typeof choice.admission.window !== "string")
+    ) {
+      throw new TypeError("Invalid retained setting choice");
+    }
+    for (const step of Object.values(choice.steps ?? {})) {
+      if (
+        step.intent?.clientID !== clientID ||
+        typeof step.intent.key !== "string" ||
+        step.admission &&
+          (step.admission.principal !== principal ||
+            typeof step.admission.window !== "string")
+      ) {
+        throw new TypeError("Invalid retained setting step");
+      }
+    }
+    return { ...choice, value: o.restore(key, choice.value, choice.intent) };
+  }
+  function attach(clientID: string, principal?: string) {
+    const next = o.storageKey(principal);
+    if (next === scope) return;
+    pending.clear();
+    scope = next;
+    try {
+      const bytes = tryStorageOperation(() => o.storage?.getItem(next));
+      const records = JSON.parse(bytes ?? "[]") as [
+        string,
+        SavedChoice<S>,
+        SavedChoice<S> | null,
+      ][];
+      for (const [key, flight, queued] of records) {
+        try {
+          if (typeof key !== "string") {
+            throw new TypeError("Invalid setting key");
+          }
+          pending.set(key, {
+            flight: restore(key, flight, clientID, principal),
+            ...(queued &&
+              { queued: restore(key, queued, clientID, principal) }),
+          });
+        } catch (cause) {
+          o.failed(key, cause);
+        }
+      }
+    } catch (cause) {
+      o.failed(undefined, cause);
+    }
+    o.publish();
+  }
+  function retire(key: string, choice: Choice<T>) {
+    void Promise.resolve(choice.preparation).catch(() => {}).then(() =>
+      o.retire?.(choice.value, choice.intent)
+    ).catch((cause) => o.failed(key, cause));
+  }
+  function saveProgress(key: string): boolean {
+    try {
+      return remember();
+    } catch (cause) {
+      o.failed(key, cause);
+      return false;
+    }
+  }
+  function finish(key: string, pair: IntentFlight<Choice<T>>, cause?: unknown) {
+    if (!advanceIntent(pending, key, pair, (_id, choice) => choice)) return;
+    if (saveProgress(key)) retire(key, pair.flight);
+    o.publish();
+    pair.flight.finish?.(cause);
+    if (cause !== undefined && !pair.queued && !pair.flight.finish) {
+      o.failed(key, cause);
+    }
+    pump();
+  }
+  async function send(key: string, pair: IntentFlight<Choice<T>>) {
+    const { flight } = pair;
+    const optionsFor = (
+      item: Pick<SavedChoice<T>, "intent" | "admission">,
+    ): RequestOptions =>
+      admittedIntent(item, () => {
+        if (pending.get(key) !== pair) {
+          throw new Error("Setting choice was retired before dispatch");
+        }
+        remember();
+      });
+    const step = (name: string) => {
+      if (pending.get(key) !== pair) {
+        throw new Error("Setting choice was retired before dispatch");
+      }
+      const steps = flight.steps ??= {};
+      return optionsFor(steps[name] ??= { intent: o.intent() });
+    };
+    try {
+      if (flight.preparation) await flight.preparation;
+      if (pending.get(key) !== pair) return;
+      if (!o.ready()) {
+        flight.started = false;
+        return;
+      }
+      await o.run(key, flight.value, optionsFor(flight), step);
+      finish(key, pair);
+    } catch (cause) {
+      finish(key, pair, cause);
+    }
+  }
+  function pump() {
+    if (!o.ready()) return;
+    for (const [key, pair] of pending) {
+      if (pair.flight.started) continue;
+      pair.flight.started = true;
+      queueMicrotask(() => {
+        if (pending.get(key) !== pair || !o.ready()) {
+          pair.flight.started = false;
+          return;
+        }
+        void send(key, pair);
+      });
+    }
+  }
+  function choose(key: string, value: T, finish?: (cause?: unknown) => void) {
+    const previous = pending.get(key);
+    const saved = previous && { ...previous };
+    const choice: Choice<T> = { value, intent: o.intent(), finish };
+    let journalUpdated = false;
+    try {
+      publishIntent(pending, [[key, choice]], {
+        admit: (_key, choice) => choice,
+        remember: () => {
+          journalUpdated = remember();
+        },
+        publish: o.publish,
+        published() {
+          if (!o.prepare) return;
+          choice.preparation = Promise.resolve().then(() =>
+            o.prepare!(value, choice.intent)
+          );
+          void choice.preparation.catch((cause) => {
+            const pair = pending.get(key);
+            if (pair?.queued !== choice) return;
+            delete pair.queued;
+            if (saveProgress(key)) retire(key, choice);
+            o.publish();
+            if (finish) finish(cause);
+            else o.failed(key, cause);
+          });
+        },
+        pump,
+      });
+      // The old successor was never dispatched; retire only after custody moved.
+      if (saved?.queued) {
+        if (journalUpdated) retire(key, saved.queued);
+        saved.queued.finish?.();
+      }
+    } catch (cause) {
+      if (saved) pending.set(key, saved);
+      else pending.delete(key);
+      if (finish) finish(cause);
+      else o.failed(key, cause);
+    }
+  }
+  return {
+    attach,
+    choose,
+    pump,
+    requested(key: string) {
+      const pair = pending.get(key);
+      return (pair?.queued ?? pair?.flight)?.value;
+    },
+    stop() {
+      pending.clear();
     },
   };
 }

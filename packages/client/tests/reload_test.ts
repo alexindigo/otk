@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects } from "@std/assert";
 import { createRequestMetadata, type RequestControl } from "@otk/protocol";
-import { createDrafts, type Draft } from "../drafts.ts";
+import { createDrafts, type Draft, pendingChoiceBytes } from "../drafts.ts";
 import { createReload, ReloadRefused } from "../reload.ts";
 import { type RememberedRequests, RequestTracker } from "../requests.ts";
 import { RequestLifetimes } from "../request-lifetime.ts";
@@ -88,6 +88,19 @@ Deno.test("reload hydrates prompt and legacy attachment owners before reclaiming
   const third = open();
   await third.reload.ready;
   assertEquals(third.drafts.current(key).chips[0].part, chip.part);
+});
+
+Deno.test("pendingChoiceBytes preserves each keyed part until explicitly dropped", async () => {
+  const bytes = pendingChoiceBytes(attachmentDB());
+  await bytes.store("save", "requested", "new image");
+  await bytes.store("save", "previous", "old image");
+  await bytes.store("other", "requested", "another image");
+  assertEquals(await bytes.read("save", "requested"), "new image");
+  assertEquals(await bytes.read("save", "previous"), "old image");
+  await bytes.drop("save", "requested");
+  assertEquals(await bytes.read("save", "requested"), undefined);
+  assertEquals(await bytes.read("save", "previous"), "old image");
+  assertEquals(await bytes.read("other", "requested"), "another image");
 });
 
 Deno.test("Reload checkpoints before probing and stays put when unreachable", async () => {

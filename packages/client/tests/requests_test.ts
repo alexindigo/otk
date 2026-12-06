@@ -2,11 +2,13 @@
 import { assertEquals, assertRejects } from "@std/assert";
 import {
   type ChoiceAdmission,
+  type RememberedRequests,
   RequestFailure,
+  requestFeedback,
   RequestTracker,
   Rpc,
 } from "../mod.ts";
-import type { RequestControl } from "@otk/protocol";
+import { DEFAULT_PREFS, type RequestControl } from "@otk/protocol";
 
 Deno.test("restored operation metadata never supplies a blocking operation without a receipt", () => {
   const window = { id: crypto.randomUUID(), expiresAt: Date.now() + 10_000 };
@@ -134,6 +136,194 @@ for (const method of ["terminal.create", "terminal.close"] as const) {
     tracker.stop();
   });
 }
+
+function restorePreferenceChoice() {
+  const params = { key: "theme", value: "otk-light" } as const;
+  const principal = "principal";
+  const now = Date.now();
+  const window = { id: crypto.randomUUID(), expiresAt: now + 10_000 };
+  const sent: RequestControl[] = [];
+  let admission: ChoiceAdmission | undefined;
+  const tracker = new RequestTracker({
+    principal,
+    send: (frame) => sent.push(frame),
+  });
+  tracker.connect(window, 2);
+  const intent = tracker.intent();
+  const original = tracker.start("prefs.set", params, {
+    intent,
+    presentation: "feature-owned",
+    choice: { dispatched: (value) => admission = value },
+  });
+  const identity = { ...intent, window: window.id };
+  assertEquals(admission, { window: window.id, principal });
+  assertEquals(sent, [{
+    t: "request",
+    ref: { ...original.state.ref, ...identity },
+    method: "prefs.set",
+    params,
+  }]);
+  tracker.stop();
+
+  const resumed: RequestControl[] = [];
+  const reload = new RequestTracker({
+    clientID: intent.clientID,
+    principal,
+    send: (frame) => resumed.push(frame),
+  });
+  reload.connect({ id: crypto.randomUUID(), expiresAt: now + 20_000 }, 2);
+  const restoring = reload.start("prefs.set", params, {
+    intent,
+    presentation: "feature-owned",
+    choice: {
+      admission,
+      dispatched() {
+        throw new Error("The original preference admission must be reused");
+      },
+    },
+  });
+  const ref = { ...restoring.state.ref, ...identity };
+  assertEquals(resumed, [{ t: "request.resume", items: [{ ref, after: 0 }] }]);
+  return { reload, restoring, resumed, ref, identity, params, now, window };
+}
+
+Deno.test("prefs.set resumes an existing receipt without resending its payload", async () => {
+  const { reload, restoring, resumed, ref, params, now, window } =
+    restorePreferenceChoice();
+  const result = { ...DEFAULT_PREFS, theme: params.value };
+  const seq = 2;
+  reload.receive({
+    t: "request.accepted",
+    ref,
+    seq,
+    acceptedAt: now,
+    retentionUntil: window.expiresAt + 10_000,
+    replayed: true,
+  });
+  reload.receive({
+    t: "request.result",
+    ref,
+    seq,
+    outcome: { ok: true, result },
+  });
+  assertEquals(restoring.state.phase, "succeeded");
+  assertEquals(await restoring.result, result);
+  assertEquals(resumed.some(({ t }) => t === "request"), false);
+  reload.stop();
+});
+
+Deno.test("prefs.set resends input once with the same identity when its original window is live", () => {
+  const { reload, restoring, resumed, ref, identity, params } =
+    restorePreferenceChoice();
+  reload.receive({
+    t: "request.rejected",
+    ref,
+    error: {
+      code: "request.input-required",
+      retry: "same-intent",
+      diagnosticID: "missing-input",
+    },
+  });
+  assertEquals(restoring.state.phase, "waiting");
+  assertEquals(resumed.slice(1), [{
+    t: "request",
+    ref: { ...restoring.state.ref, ...identity },
+    method: "prefs.set",
+    params,
+  }]);
+  reload.stop();
+});
+
+Deno.test("background prefs.set resumes in memory but never writes storage or owns feedback", async () => {
+  const sent: RequestControl[] = [], saved: RememberedRequests[] = [];
+  const tracker = new RequestTracker({
+    send: (frame) => sent.push(frame),
+    storage: { load: () => undefined, save: (value) => saved.push(value) },
+  });
+  const rpc = new Rpc(() => {}, tracker);
+  tracker.connect({ id: "original-window", expiresAt: 10 }, 2);
+  const params = {
+    key: "models.recent" as const,
+    value: [{ provider: "fake", model: "scripted" }],
+  };
+  const operation = rpc.start("prefs.set", params, {
+    owner: "recent",
+    presentation: "background",
+  });
+  const ref = operation.state.ref;
+  assertEquals(sent, [{ t: "request", ref, method: "prefs.set", params }]);
+  assertEquals(tracker.operations("recent"), [operation]);
+  assertEquals(
+    requestFeedback(operation.state, rpc.metadata, tracker),
+    undefined,
+    "Pending recency has no direct feedback",
+  );
+  assertEquals(rpc.feedback("recent").current(), undefined);
+  tracker.receive({
+    t: "request.accepted",
+    ref,
+    seq: 1,
+    acceptedAt: 1,
+    retentionUntil: 10,
+    replayed: false,
+  });
+  tracker.disconnect();
+  tracker.connect({ id: "replacement-window", expiresAt: 20 }, 2);
+  const resumed = operation.state.ref;
+  assertEquals(resumed.key, ref.key);
+  assertEquals(resumed.window, ref.window);
+  assertEquals(sent.at(-1), {
+    t: "request.resume",
+    items: [{ ref: resumed, after: 1 }],
+  });
+  assertEquals(saved, []);
+
+  const normal = rpc.start("prefs.set", { key: "theme", value: "otk-light" });
+  assertEquals(saved.at(-1)?.operations.map(({ ref }) => ref.key), [
+    normal.state.ref.key,
+  ]);
+  const snapshot = tracker.snapshot() as {
+    operations: { state: { ref: { key: string } } }[];
+  };
+  assertEquals(snapshot.operations.map(({ state }) => state.ref.key), [
+    normal.state.ref.key,
+  ]);
+  const reload = new RequestTracker({
+    send() {},
+    storage: { load: () => saved.at(-1), save() {} },
+  });
+  reload.restore(snapshot);
+  assertEquals(reload.operations().map(({ state }) => state.ref.key), [
+    normal.state.ref.key,
+  ]);
+  reload.stop();
+
+  const saveCount = saved.length;
+  tracker.receive({
+    t: "request.result",
+    ref: resumed,
+    seq: 2,
+    outcome: {
+      ok: false,
+      error: { code: "params", retry: "none", diagnosticID: "recent" },
+    },
+  });
+  await assertRejects(() => operation.result, RequestFailure);
+  assertEquals(operation.state.presentation, "background");
+  assertEquals(
+    requestFeedback(operation.state, rpc.metadata, tracker),
+    undefined,
+    "Failed recency has no direct feedback",
+  );
+  assertEquals(tracker.operations("recent"), []);
+  assertEquals(rpc.feedback("recent").current(), undefined);
+  assertEquals(saved.length, saveCount);
+  assertEquals(sent.at(-1), {
+    t: "request.received",
+    refs: [{ ref: resumed, seq: 2 }],
+  });
+  tracker.stop();
+});
 
 Deno.test("tracker preserves captured intent across disconnect, replay and same-key retry", async () => {
   const sent: RequestControl[] = [];

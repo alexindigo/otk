@@ -384,7 +384,7 @@ small {
 [data-otk-selection].is-selected {
   background: var(--otk-selected);
   color: var(--otk-fg);
-  box-shadow: var(--otk-selected-shadow);
+  box-shadow: var(--otk-unsettled-outline, var(--otk-selected-shadow));
 }
 :root [data-otk-selection=vertical].otk-selection-item:not([data-otk-selection-mark=external]) {
   display: grid;
