@@ -120,6 +120,9 @@ export function frameKey(scene: string, width: number) {
 /** Parse exactly one newly-added, exact-tree intent. Git status/custody are
  * decided by the caller, never by a directory walk of historical intents. */
 export function parseIntent(value: unknown, frames: Registry) {
+  if (value && typeof value === "object" && "frames" in value) {
+    return parseFrameIntent(value, frames);
+  }
   const intent = value as {
     schema: unknown;
     reason: unknown;
@@ -170,6 +173,70 @@ export function parseIntent(value: unknown, frames: Registry) {
   return expected;
 }
 
+function parseFrameIntent(value: unknown, frames: Registry) {
+  const intent = value as {
+    issue: string;
+    frames: Record<string, Record<string, { expect: string; rects?: Rect[] }>>;
+  };
+  if (
+    Object.keys(intent).sort().join() !== "frames,issue" ||
+    typeof intent.issue !== "string" || !intent.issue.trim() ||
+    !intent.frames || typeof intent.frames !== "object" ||
+    !Object.keys(intent.frames).length
+  ) throw new Error("Visual intent needs an issue and a nonempty frames map");
+  const expected = new Map<string, Set<string>>();
+  for (const [key, entries] of Object.entries(intent.frames)) {
+    if (
+      !Object.hasOwn(frames, key) || !entries || typeof entries !== "object" ||
+      !Object.keys(entries).length
+    ) {
+      throw new Error(`Invalid visual intent frame: ${key}`);
+    }
+    for (const [region, entry] of Object.entries(entries)) {
+      const path = `scenes.json#frames/${key}/${region}`;
+      if (
+        !Object.hasOwn(frames[key], region) || region === "unassigned" ||
+        !entry ||
+        !["expect", "expect,rects"].includes(
+          Object.keys(entry).sort().join(),
+        ) ||
+        typeof entry.expect !== "string" || !entry.expect.trim()
+      ) throw new Error(`Invalid visual intent region: ${path}`);
+      if (
+        Object.hasOwn(entry, "rects") &&
+        JSON.stringify(entry.rects) !== JSON.stringify(frames[key][region])
+      ) {
+        throw new Error(`Copy the declared rects exactly into ${path}`);
+      }
+    }
+    expected.set(key, new Set(Object.keys(entries)));
+  }
+  return expected;
+}
+
+export function staleRegions(
+  observed: Readonly<Record<string, Change>>,
+  expected: ReadonlySet<string>,
+) {
+  return [...expected].filter((id) => !Object.hasOwn(observed, id));
+}
+
+export function spillSignal(
+  { count, bounds }: Change,
+  diff: string,
+  elements: Readonly<Record<string, Rect>>,
+) {
+  const [x, y, w, h] = bounds;
+  const hits = Object.entries(elements).filter(([, [a, b, c, d]]) =>
+    x < a + c && a < x + w && y < b + d && b < y + h
+  ).map(([name]) => name).sort();
+  return `undeclared: ${count} changed pixels; bounds [${
+    bounds.join(", ")
+  }]; diff ${diff}` +
+    (hits.length ? `; capture elements ${hits.join(", ")}` : "") +
+    "; restore the unrelated UI, or declare this area if the change is intentional";
+}
+
 export function regionVerdict(
   observed: Readonly<Record<string, Change>>,
   expected: ReadonlySet<string>,
@@ -179,10 +246,6 @@ export function regionVerdict(
     ...Object.keys(observed).filter((id) => !expected.has(id)).map((id) => ({
       id,
       reason: "undeclared",
-    })),
-    ...[...expected].filter((id) => !Object.hasOwn(observed, id)).map((id) => ({
-      id,
-      reason: "expected-but-unchanged",
     })),
     ...(baseline?.edited && !expected.size
       ? [{ id: "baseline", reason: "undeclared-baseline-edit" }]
