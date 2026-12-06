@@ -208,7 +208,8 @@ test("attention.notifications-name-the-background-project-and-task", {
     "true",
   );
   await page.setViewportSize({ width: 900, height: 860 });
-  // The frame now has room for the complete label even when the pane does not.
+  // Use the transcript's own available width. Controls get a separate line
+  // before they can displace the complete background destination.
   await expect(session).toBeVisible();
   await expect(task).toBeVisible();
   await expect(project).toBeVisible();
@@ -216,6 +217,19 @@ test("attention.notifications-name-the-background-project-and-task", {
   await expect(background.getByRole("button", dismiss)).toBeInViewport({
     ratio: 1,
   });
+  const destination = session.getByRole("button", { name: beacon.title });
+  await expect(destination).toBeVisible();
+  const nameFits = await destination.evaluate((label) =>
+    label.scrollWidth <= label.clientWidth
+  );
+  expect(nameFits, "the full destination label is readable").toBe(true);
+  const action = background.getByRole("button", dismiss);
+  const [labelBox, dismissBox] = await Promise.all([
+    destination.boundingBox(),
+    action.boundingBox(),
+  ]);
+  expect(labelBox!.y + labelBox!.height, "dismiss is outside the label track")
+    .toBeLessThanOrEqual(dismissBox!.y);
   const whole = await background.locator(".otk-toast-location").evaluate(
     (row) => {
       const bounds = row.getBoundingClientRect();

@@ -20,8 +20,7 @@
 }
 .otk-toast-row {
   display: grid;
-  grid-template-columns: var(--control-size) minmax(0, 1fr) auto
-    var(--control-size);
+  grid-template-columns: var(--control-size) minmax(0, 1fr);
   align-items: start;
   gap: var(--space-1) var(--space-2);
 }
@@ -31,13 +30,9 @@
   block-size: var(--control-size);
 }
 .otk-toast-disclosure {
-  grid-area: 1 / 3;
   display: flex;
   align-items: center;
   min-block-size: var(--control-size);
-}
-.otk-toast-row > .otk-toast-close {
-  grid-area: 1 / 4;
 }
 .otk-toast-line {
   display: grid;
@@ -231,4 +226,30 @@
 }
 .has-session-link a.otk-toast-target {
   text-decoration: underline;
+}
+.otk-toast-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: start;
+  gap: inherit;
+  min-inline-size: 0;
+}
+.otk-toast-main > .otk-toast-line {
+  /* At the card's actual available width, wrap the controls before the
+     location has to discard a fact just to make room for those controls. */
+  flex: 1 1 max-content;
+}
+.otk-toast-controls {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-2);
+  margin-inline-start: auto;
+}
+.otk-toast-controls > .otk-toast-close {
+  inline-size: var(--control-size);
+}
+.otk-meta-item.is-compact .otk-toast-task-name {
+  display: block;
+  max-inline-size: 8ch;
 }
