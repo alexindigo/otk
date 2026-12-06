@@ -16,7 +16,7 @@ test("messages.unopened-session-helper-costs-live-display-persistence", {
     cost = (id: string) => row(id).locator(".otk-session-cost");
   await page.goto(state.url + "/#/local/tstv1-core");
   await expect(page.locator(".otk-turn-usage > button")).toHaveText(
-    "102 model calls · 102 tokens · $1.02",
+    "102 model calls · 102 · $1.02",
   );
   await page.getByRole("button", { name: "Open right panel", exact: true })
     .click();
@@ -194,7 +194,7 @@ test("messages.unopened-session-helper-costs-live-display-persistence", {
   await page.reload();
   await expect(page.locator(".otk-session-row")).toHaveCount(4);
   await expect(page.locator(".otk-turn-usage > button")).toHaveText(
-    "103 model calls · 103 tokens",
+    "103 model calls · 103",
   );
   await expect(
     page.locator('.otk-session-cost,.otk-project-sessions [aria-label*="$"]'),

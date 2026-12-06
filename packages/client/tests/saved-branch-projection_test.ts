@@ -107,10 +107,13 @@ Deno.test("saved projection retains only known captured facts, including zero an
     streaming: false,
     progress: false,
     time: { timing: value.timing },
-    facts: ["1 model call", "5 tokens", "$0.00"],
+    facts: ["1 model call", { display: "5", label: "5 tokens" }, "$0.00"],
     agentSummary,
   });
-  assertEquals(project(value, false).facts, ["1 model call", "5 tokens"]);
+  assertEquals(project(value, false).facts, [
+    "1 model call",
+    { display: "5", label: "5 tokens" },
+  ]);
   for (
     const timing of [undefined, { state: "active", start: 1, workingMs: 10 }, {
       state: "unknown",

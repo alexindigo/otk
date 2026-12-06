@@ -30,6 +30,7 @@ import ActivityIndicator from "./ActivityIndicator.tsx";
 import { ContentWindow, type VirtualListControl } from "./VirtualList.tsx";
 import ResponseProgress from "./ResponseProgress.tsx";
 import TurnUsage from "./TurnUsage.tsx";
+import UsageTokenCount from "./UsageTokenCount.tsx";
 import type { TurnUsage as Usage } from "@otk/client";
 import type { UsageSummary } from "@otk/protocol";
 import {
@@ -618,7 +619,15 @@ export default function Message(
                         )}
                       </Show>
                       <For each={presentation().facts}>
-                        {(text) => <span>{text}</span>}
+                        {(fact) =>
+                          typeof fact === "string"
+                            ? <span>{fact}</span>
+                            : (
+                              <UsageTokenCount
+                                count={fact}
+                                reserveLabelSpace
+                              />
+                            )}
                       </For>
                       <Show when={message().interrupted}>
                         <span>interrupted</span>
