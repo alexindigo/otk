@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { templateLabel } from "@otk/client";
+import { instanceLabel } from "@otk/protocol";
 import type {
   DesiredExecution,
   ExecutionProfile,
@@ -105,22 +106,41 @@ export const sessionCount = (count: number) =>
   `${count} ${count === 1 ? "session" : "sessions"}`;
 
 export function ProfileStatus(
-  props: { profile?: ExecutionProfile; project?: { id: string; name: string } },
+  props: {
+    profile?: ExecutionProfile;
+    project?: { id: string; name: string };
+    name?: boolean;
+  },
 ) {
   return (
     <Show when={props.profile}>
-      {(profile) => (
-        <ExecutionStatus
-          status={profile().status}
-          meta={profile().status === "not-started"
-            ? "Starts with the first new session"
-            : profile().fact ?? (props.project
-              ? `${
-                sessionCount(profile().projectSessions?.[props.project.id] ?? 0)
-              } of ${props.project.name}`
-              : sessionCount(profile().sessions))}
-        />
-      )}
+      {(profile) => {
+        const name = () =>
+          props.name && profile().instance
+            ? instanceLabel(undefined, profile())
+            : undefined;
+        return (
+          <>
+            <Show when={name()}>
+              {(name) => (
+                <div class="otk-control-label" title={name()}>{name()}</div>
+              )}
+            </Show>
+            <ExecutionStatus
+              status={profile().status}
+              meta={profile().status === "not-started"
+                ? "Starts with the first new session"
+                : profile().fact ?? (props.project
+                  ? `${
+                    sessionCount(
+                      profile().projectSessions?.[props.project.id] ?? 0,
+                    )
+                  } of ${props.project.name}`
+                  : sessionCount(profile().sessions))}
+            />
+          </>
+        );
+      }}
     </Show>
   );
 }
@@ -180,7 +200,7 @@ export function ProfileActions(props: {
         <ActionButton
           class="otk-action-compact otk-action-surfaced"
           action={commands.control(run.commandId, undefined, {
-            target: { label: props.profile.label },
+            target: { label: instanceLabel(undefined, props.profile) },
             shown: () => true,
             unshown: "The container did not change state.",
             recovery: "Check the container status and try again.",

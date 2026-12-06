@@ -25,10 +25,10 @@ export function WaitingExecutionNotice(props: {
         <ExecutionStatus
           status={failed() ? "error" : ready() ? "ready" : "starting"}
           word={failed()
-            ? `Couldn't start the ${label()} container`
+            ? `Couldn't start ${label()}`
             : ready()
-            ? `The ${label()} container is running`
-            : `Starting the ${label()} container...`}
+            ? `${label()} is running`
+            : `Starting ${label()}...`}
           meta={failed()
             ? `${
               props.member.reason ?? "The container is unavailable."
@@ -73,7 +73,7 @@ export function StoppedExecutionNotice(
       <div class="otk-execution-notice">
         <ExecutionStatus
           status={props.owner.status ?? "stopped"}
-          word={`The ${props.owner.name} is stopped`}
+          word={`${props.owner.name} is stopped`}
           meta="Its history is kept here."
         />
         <ActionButton

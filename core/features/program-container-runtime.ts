@@ -4,6 +4,7 @@ import {
   type DiagnosticSink,
   type ExecutionProfile,
   type ExecutionScope,
+  instanceLabel,
   isCancellation,
   OperationFailure,
   OTHER_CONTAINER_PROGRAM,
@@ -160,7 +161,7 @@ export class ProgramContainerRuntime {
       id,
       kind: "opencode-in-docker",
       version: "",
-      label: "Legacy Other",
+      label: instanceLabel({ id, kind: "opencode-in-docker" }),
       status: "reconnecting",
       capabilities: [],
       container: { status: "needs-recovery", failure: this.#legacyFailure },
@@ -200,7 +201,7 @@ export class ProgramContainerRuntime {
         instance: id,
         scope,
         scopes: selected ? [scope] : [],
-        label: selected ? label(scope) : `${label(scope)} (${title})`,
+        label: label(scope),
         template,
         templateLabel: title,
         status: state.status === "restarting" ? "reconnecting" : state.status,
@@ -270,7 +271,7 @@ export class ProgramContainerRuntime {
           ),
         {
           actionLabel: "Starting execution instance",
-          target: { label: profile.instance.descriptor.label ?? id },
+          target: { label: instanceLabel(profile.instance.descriptor) },
         },
       )
       : undefined;

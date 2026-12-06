@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { For, Show } from "solid-js";
-import type { ProgramTemplate } from "@otk/protocol";
+import { instanceLabel, type ProgramTemplate } from "@otk/protocol";
 import { otherExecutionScope, type ProgramsReplica } from "@otk/client";
 import type {
   ExecutionProfile,
@@ -101,9 +101,9 @@ export function ProgramExecutionSettings(props: {
       )}
     </Show>
   );
-  const status = (profile?: ExecutionProfile) => (
+  const status = (profile?: ExecutionProfile, name = true) => (
     <Show when={props.showStatus}>
-      <ProfileStatus profile={profile} />
+      <ProfileStatus profile={profile} name={name} />
     </Show>
   );
   const retained = (
@@ -170,14 +170,14 @@ export function ProgramExecutionSettings(props: {
                 >
                   {(profile) => (
                     <ExecutionRow
-                      name={profile().label}
+                      name={instanceLabel(undefined, profile())}
                       subordinate
                       target={
                         <span class="otk-control-label">
                           Existing sessions only
                         </span>
                       }
-                      status={status(profile())}
+                      status={status(profile(), false)}
                       actions={actions(profile())}
                     />
                   )}

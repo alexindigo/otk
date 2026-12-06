@@ -14,6 +14,7 @@ import { statusCopy } from "./state-lint-status-copy.ts";
 import { releaseOutcomes } from "./state-lint-action-outcome.ts";
 import { horizontalSelectionPaint } from "./state-lint-selection.ts";
 import { composerFocusBypasses } from "./state-lint-focus.ts";
+import { rawInstanceLabel } from "./state-lint-instance-label.ts";
 import {
   helpAdmission,
   interactionRow,
@@ -55,6 +56,7 @@ const rules = {
   S21: "no-silent-action-refusal",
   S22: "shared-horizontal-selection-paint",
   S23: "composer-focus-owned-by-composer",
+  S24: "no-instance-id-label",
 } as const;
 type Rule = keyof typeof rules;
 export type Diagnostic = {
@@ -572,6 +574,16 @@ function scan(
     return { cell: ref && cells.get(ref.node), keys: ref?.keys ?? [] };
   };
   for (const { node, element, key, notice } of sinks) {
+    const rawInstance = rawInstanceLabel(s, node, key);
+    if (rawInstance) {
+      emit(
+        "S24",
+        rawInstance,
+        "Use the shared instance label instead of the routing ID or wire label.",
+        key,
+        "instanceLabel",
+      );
+    }
     for (const n of s.flow(node)) {
       // Look through both the accessor invocation and immutable aliases.
       const { cell, keys } = cellAt(call(n) ? n.callee : n);
@@ -1036,6 +1048,7 @@ export function report(
     S21: 0,
     S22: 0,
     S23: 0,
+    S24: 0,
   });
   const byRule = counts();
   const byArea: Record<string, ReturnType<typeof counts>> = Object.fromEntries(
@@ -1089,7 +1102,7 @@ export const verdict = (diagnostics: Diagnostic[], current: Mode = mode) =>
       rule === "S8" || rule === "S9" || rule === "S11" || rule === "S12" ||
       rule === "S13" || rule === "S14" || rule === "S15" || rule === "S16" ||
       rule === "S17" || rule === "S18" || rule === "S19" || rule === "S20" ||
-      rule === "S21" || rule === "S22" || rule === "S23" ||
+      rule === "S21" || rule === "S22" || rule === "S23" || rule === "S24" ||
       rule !== "S10" && current === "fail"
     )
     ? 1
