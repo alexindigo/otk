@@ -18,10 +18,11 @@ export default function SidebarTimer(
               ? "Time since the oldest active run was first recorded, not time spent working"
               : "Time since last visit"}
           >
+            {/* A timer can have an accessible name; an implicit time cannot. */}
             <TimeText
               time={timer().time}
               tone={timer().tone}
-              prefix={timer().kind === "run" ? "Run" : undefined}
+              role={timer().kind === "run" ? "timer" : undefined}
             />
           </ChromeMeta>
         </MetaItem>
