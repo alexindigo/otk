@@ -19,6 +19,19 @@ export interface PreferenceChoices {
   save(key: PreferenceKey, value: unknown): Promise<void>;
 }
 
+function capturePreference(key: PreferenceKey, value: unknown) {
+  if (!isPreference(key, value)) {
+    throw new TypeError("Invalid preference key or value");
+  }
+  // The journal and RPC use JSON. Capture that data once, without retaining
+  // a view's store proxies or publishing a value different from the write.
+  const captured: unknown = JSON.parse(JSON.stringify(value));
+  if (!isPreference(key, captured)) {
+    throw new TypeError("Invalid captured preference value");
+  }
+  return captured as Preferences[PreferenceKey];
+}
+
 export function createPreferenceChoices(o: {
   persist(
     key: PreferenceKey,
@@ -81,17 +94,20 @@ export function createPreferenceChoices(o: {
     value: unknown,
     finish?: (cause?: unknown) => void,
   ) {
-    if (!isPreference(key, value)) {
-      const cause = new TypeError("Invalid preference key or value");
-      if (finish) finish(cause);
-      else o.failed?.(key, cause);
+    let captured: Preferences[PreferenceKey];
+    try {
+      captured = capturePreference(key, value);
+    } catch (cause) {
+      // Only capture is guarded here; durableChoices owns admission and any
+      // rollback. An undefined throw is not a successful save.
+      const error = cause === undefined
+        ? new TypeError("Could not capture preference")
+        : cause;
+      if (finish) finish(error);
+      else o.failed?.(key, error);
       return;
     }
-    choices.choose(
-      key,
-      structuredClone(value) as Preferences[PreferenceKey],
-      finish,
-    );
+    choices.choose(key, captured, finish);
   }
   return {
     state: clock.state,
