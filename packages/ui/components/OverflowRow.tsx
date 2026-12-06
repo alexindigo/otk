@@ -35,14 +35,14 @@ export default function OverflowRow<T extends { key: string }>(props: {
   /** Prefer the full width of one item before expanding other compact items. */
   preserveTitle?: string;
   /** Ordered full -> compact-all -> aggregate fitting, never a partial trail. */
-  compactMeasure?(item: T): Element;
+  compactMeasure?(item: () => T): Element;
   /** Preserve editors without replacing their live keyed control. */
   uncompacted?: readonly string[];
   /** Keep the current crumb reachable when whole first words exceed the lane. */
   reveal?: string;
   /** Readable content floor; required items reflow instead of clipping it. */
   minimumItemSize?(item: T): string;
-  measure(item: T): Element;
+  measure(item: () => T): Element;
   children(
     item: () => T,
     compact: () => boolean,
@@ -280,20 +280,22 @@ export default function OverflowRow<T extends { key: string }>(props: {
       >
         <For each={props.items} keyed={(item) => item.key}>
           {(item) => {
+            const key = item().key;
             let element: HTMLElement;
             onCleanup(() => {
               if (element) observer?.unobserve(element);
-              frames.delete(item().key);
+              frames.delete(key);
             });
             return (
               <span
+                data-overflow-key={key}
                 ref={(frame) => {
                   element = frame;
-                  frames.set(item().key, frame);
+                  frames.set(key, frame);
                   observer?.observe(frame);
                 }}
               >
-                {props.measure(item())}
+                <ContentSlot content={() => props.measure(item)} />
               </span>
             );
           }}
@@ -304,20 +306,22 @@ export default function OverflowRow<T extends { key: string }>(props: {
         <div class="otk-overflow-compact-measure" aria-hidden="true" inert>
           <For each={props.items} keyed={(item) => item.key}>
             {(item) => {
+              const key = item().key;
               let element: HTMLElement;
               onCleanup(() => {
                 if (element) observer?.unobserve(element);
-                compactFrames.delete(item().key);
+                compactFrames.delete(key);
               });
               return (
                 <span
+                  data-overflow-key={key}
                   ref={(frame) => {
                     element = frame;
-                    compactFrames.set(item().key, frame);
+                    compactFrames.set(key, frame);
                     observer?.observe(frame);
                   }}
                 >
-                  {props.compactMeasure!(item())}
+                  <ContentSlot content={() => props.compactMeasure!(item)} />
                 </span>
               );
             }}

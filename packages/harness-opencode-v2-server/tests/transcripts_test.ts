@@ -800,7 +800,7 @@ for (const kind of ["text", "reasoning"] as const) {
       await t.event({
         type: `session.${kind}.delta`,
         created: 5,
-        data: { ...data, delta: "Visible before terminal" },
+        data: { ...data, delta: "Visible before terminal\n" },
       });
       // A duplicate native start must not reset the already-owned append source.
       await t.event({ type: `session.${kind}.started`, created: 4, data });
@@ -1270,7 +1270,7 @@ Deno.test("V2 stale completed page cannot retire a newer retry or restore its fi
         sessionID: "ses_fixture",
         assistantMessageID: raw.id,
         ordinal: 0,
-        delta: "new attempt",
+        delta: "new attempt\n",
       },
     });
     const deadline = performance.now() + 1000;

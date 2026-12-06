@@ -135,6 +135,18 @@ export function createIndex(factory: StateFactory = createState): ClientIndex {
   const changes = new Map<string, IndexChanges>();
   const put = (key: string, next?: MergedEntry) => {
     const previous = entries[key];
+    if (previous === next) return false;
+    const different = (field: string) => {
+      const before = previous && Reflect.get(previous, field);
+      const after = next && Reflect.get(next, field);
+      return before !== after &&
+        JSON.stringify(before) !== JSON.stringify(after);
+    };
+    const changedMetadata = !previous || !next ||
+      Object.keys({ ...previous, ...next }).some((field) =>
+        field !== "digest" && different(field)
+      );
+    if (!changedMetadata && !different("digest")) return false;
     if (previous?.parentID !== next?.parentID) {
       if (previous?.parentID) {
         const parent = sessionKey(previous.sidecarId, previous.parentID);
@@ -148,13 +160,6 @@ export function createIndex(factory: StateFactory = createState): ClientIndex {
         values.add(next.id);
       }
     }
-    const changedMetadata = !previous || !next ||
-      Object.keys({ ...previous, ...next }).some((field) =>
-        field !== "digest" &&
-        Reflect.get(previous, field) !== Reflect.get(next, field) &&
-        JSON.stringify(Reflect.get(previous, field)) !==
-          JSON.stringify(Reflect.get(next, field))
-      );
     if (changedMetadata) metadataChanged.add(key);
     else if (next && previous) {
       metadataValues.set(next, metadataValue(previous));
@@ -206,6 +211,7 @@ export function createIndex(factory: StateFactory = createState): ClientIndex {
           ? (value === next ? 1 : -1)
           : 0);
     }
+    return true;
   };
   const members = (server: string, directory?: string) => {
     const key = partitionKey(server, directory);
@@ -223,7 +229,7 @@ export function createIndex(factory: StateFactory = createState): ClientIndex {
       next.hierarchy = previous.hierarchy;
       next.hierarchyRevision = previous.hierarchyRevision;
     }
-    put(key, next);
+    return put(key, next);
   };
   const publishChanged = (sidecarId: string, changed: Set<string>) => {
     if (!changed.size) return false;
@@ -297,13 +303,15 @@ export function createIndex(factory: StateFactory = createState): ClientIndex {
     });
     metadataTouched.clear();
     metadataChanged.clear();
-    clock.update((draft) => {
-      draft.revision++;
-      for (const key of changed) {
-        if (entries[key]) draft.keys[key] = (draft.keys[key] ?? 0) + 1;
-        else delete draft.keys[key];
-      }
-    });
+    if (changed.size) {
+      clock.update((draft) => {
+        draft.revision++;
+        for (const key of changed) {
+          if (entries[key]) draft.keys[key] = (draft.keys[key] ?? 0) + 1;
+          else delete draft.keys[key];
+        }
+      });
+    }
   };
   const revisions = new Map<string, number>();
   const epochs = new Map<string, number>();
@@ -411,8 +419,7 @@ export function createIndex(factory: StateFactory = createState): ClientIndex {
         }
         for (const entry of frame.entries) {
           const key = sessionKey(sidecarId, entry.id);
-          upsert(sidecarId, entry, preserve);
-          changed.add(key);
+          if (upsert(sidecarId, entry, preserve)) changed.add(key);
           for (
             const p of [
               partitionKey(sidecarId),
@@ -449,7 +456,7 @@ export function createIndex(factory: StateFactory = createState): ClientIndex {
             op.op === "upsert" ? op.entry.id : op.id,
           );
           if (op.op === "upsert") {
-            upsert(sidecarId, op.entry, true);
+            if (!upsert(sidecarId, op.entry, true)) continue;
           } else if (op.op === "digest") {
             const entry = entries[key];
             if (!entry || op.revision < entry.digest.revision) continue;
@@ -486,9 +493,10 @@ export function createIndex(factory: StateFactory = createState): ClientIndex {
             else if (op.helper) next.digest.helper = structuredClone(op.helper);
             if (op.deleted) next.deleted = structuredClone(op.deleted);
             else delete next.deleted;
-            put(key, next);
-          } else if (op.op === "remove" || op.op === "evict") put(key);
-          else {
+            if (!put(key, next)) continue;
+          } else if (op.op === "remove" || op.op === "evict") {
+            if (!put(key)) continue;
+          } else {
             const unhandled: never = op;
             throw new Error(
               `Unhandled index operation: ${JSON.stringify(unhandled)}`,

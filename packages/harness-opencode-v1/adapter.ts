@@ -2829,6 +2829,9 @@ export class OpencodeV1Adapter implements Harness {
       } else if (status.type === "busy") {
         this.#resumeRetry(sessionID);
       }
+      if (status.type === "idle") {
+        this.buffers.flushSession(sessionID, (id, op) => sink.content(id, op));
+      }
       if (entry) {
         if (status.type === "idle") this.#idle.set(sessionID, this.#connection);
         else {
@@ -2861,6 +2864,7 @@ export class OpencodeV1Adapter implements Harness {
     if (type === "session.error") {
       if (!this.#errors.accepts(sessionID)) return;
       if (this.#failureAttempts.replay(sessionID, event.payload.id)) return;
+      this.buffers.flushSession(sessionID, (id, op) => sink.content(id, op));
       const error = p.error as Info["error"];
       // Native cancellation belongs to NT4's Interrupted record, not a failed
       // submission/execution. Keep its existing independent diagnostic channel.
@@ -3369,7 +3373,7 @@ export class OpencodeV1Adapter implements Harness {
           break;
         }
         const part = finishedPart ||
-          this.buffers.snapshot(raw.id, sessionID, raw.messageID)?.part ||
+          this.buffers.snapshot(raw.id, sessionID, raw.messageID, true)?.part ||
           mapPart(raw);
         if (part.kind === "tool" && intent) part.call.selectionIntent = intent;
         if (part.kind === "tool" && raw.tool === "task") {

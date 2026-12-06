@@ -788,6 +788,13 @@ test("reconnect takes one replacement checkpoint despite more deltas and authori
     });
     await record.drain();
     for (let i = 0; i < 50; i++) delta();
+    record.send("message.part.delta", {
+      sessionID: "root",
+      messageID: "msg_live",
+      partID: "part",
+      field: "text",
+      delta: "\n",
+    });
     await record.drain();
     await new Promise((resolve) => setTimeout(resolve, 120));
     assertEquals(reads, 1);
