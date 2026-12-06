@@ -54,6 +54,22 @@ test("composer.notice-flow-keeps-transcript-tail-uncovered", {
     hasText: "/probe retain this draft",
   });
   await expect(refused).toContainText("Not sent");
+  // The notice spans the prompt's column, aligned with its bubble, and its
+  // text and actions are not clipped.
+  const geometry = await refused.evaluate((element) => {
+    const bubble = element.querySelector(".otk-user-bubble")!
+      .getBoundingClientRect();
+    const frame = element.querySelector(".otk-composer-notice")!;
+    const notice = frame.getBoundingClientRect();
+    return {
+      edge: Math.abs(bubble.right - notice.right),
+      spans: notice.width >= bubble.width,
+      clipped: frame.scrollWidth - frame.clientWidth,
+    };
+  });
+  expect(geometry.edge).toBeLessThanOrEqual(1);
+  expect(geometry.spans).toBe(true);
+  expect(geometry.clipped).toBeLessThanOrEqual(1);
   await expect(page.locator(".otk-toast")).toHaveCount(0);
   await expect(page.locator(".otk-composer-notice [role=alert]")).toHaveCount(
     0,
