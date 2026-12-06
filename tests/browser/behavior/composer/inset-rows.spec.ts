@@ -2,7 +2,7 @@
 import { setTextSize } from "../../pages/text-size.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
-import { openSession } from "../../fixtures/wire.ts";
+import { openSession, wire } from "../../fixtures/wire.ts";
 import { sessionContext } from "../../pages/sessions.ts";
 import { prompt, questions, reply, seed, tool } from "../../pages/attention.ts";
 import {
@@ -12,6 +12,68 @@ import {
 
 test.describe("composer notice inset", () => {
   test.use({ profile: "revert-native" });
+  test("composer.2.264 toast Details adds facts beyond title and reason", {
+    tag: ["@composer", "@attention", "@contracts", "@isolated"],
+  }, async ({ isolatedState: state, page }, info) => {
+    const frames = await wire(page);
+    const session = await seed(state, "Details source");
+    await openSession(state, page, session.id);
+    await state.queue(["Reply to fork"]);
+    await prompt(page, "Fork this conversation");
+    await reply(page, session.id, "Reply to fork");
+    await sessionContext(
+      page,
+      `[data-session="${session.id}"]`,
+      "session.fork",
+    );
+    const stack = page.getByRole("region", { name: "Notifications" });
+    const notice = stack.locator('.otk-toast[data-kind="info"]').filter({
+      hasText: 'Forked from "Details source"',
+    });
+    await expect(notice.getByText("Files are shared with the original.", {
+      exact: true,
+    })).toBeVisible();
+    const dismiss = { name: "Dismiss notification", exact: true };
+    const details = { name: "Details", exact: true };
+    // Check the painted notice, not a later state after its timed expiry.
+    expect.soft(await notice.getByRole("button", details).count()).toBe(0);
+    await page.screenshot({
+      path: info.outputPath("reason-only-toast.png"),
+      animations: "disabled",
+    });
+    await notice.getByRole("button", dismiss).click();
+
+    const reason = "Could not read the observation journal";
+    frames.fault({
+      t: "error",
+      code: "fixture-details",
+      message: reason,
+    });
+    const failure = stack.locator('.otk-toast[data-kind="error"]').filter({
+      hasText: reason,
+    });
+    await expect(failure.getByText(reason, { exact: true })).toBeVisible();
+    const diagnostic = { exact: true };
+    await expect(failure.getByText("Diagnostic ID", diagnostic)).toHaveCount(0);
+    await failure.getByRole("button", details).click();
+    const panel = failure.locator(".otk-toast-details");
+    await expect(panel.getByText("Diagnostic ID", diagnostic)).toBeVisible();
+    await expect(panel.locator("code")).toHaveText(
+      /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/,
+    );
+    for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
+      await state.product("prefs.set", { key: "theme", value: theme });
+      await expect(page.locator("html")).toHaveAttribute(
+        "data-otk-theme",
+        theme,
+      );
+      await page.screenshot({
+        path: info.outputPath(`details-extra-${theme}.png`),
+        animations: "disabled",
+      });
+    }
+  });
+
   test("composer.joined-notice-borrows-input-content-edges", {
     tag: ["@composer", "@contracts", "@isolated"],
   }, async ({ isolatedState: state, page }, info) => {
