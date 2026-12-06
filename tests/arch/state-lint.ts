@@ -13,6 +13,7 @@ import { sessionOwnerVerdicts } from "./state-lint-owner-verdict.ts";
 import { statusCopy } from "./state-lint-status-copy.ts";
 import { releaseOutcomes } from "./state-lint-action-outcome.ts";
 import { horizontalSelectionPaint } from "./state-lint-selection.ts";
+import { composerFocusBypasses } from "./state-lint-focus.ts";
 import {
   helpAdmission,
   interactionRow,
@@ -53,6 +54,7 @@ const rules = {
   S20: "status-copy-has-subject",
   S21: "no-silent-action-refusal",
   S22: "shared-horizontal-selection-paint",
+  S23: "composer-focus-owned-by-composer",
 } as const;
 type Rule = keyof typeof rules;
 export type Diagnostic = {
@@ -899,6 +901,19 @@ export function inspect(sources: ReadonlyMap<string, string>): Diagnostic[] {
   );
   const findings = paintFindings.concat([...files.values()].flatMap((file) => {
     const findings = isViewSource(file.path) ? scan(file, styles, search) : [];
+    for (const node of composerFocusBypasses(file)) {
+      const { line, column } = node.loc!.start;
+      findings.push({
+        path: file.path,
+        line,
+        column: column + 1,
+        rule: "S23",
+        message:
+          "The composer owns its editor focus; publish the UI state instead.",
+        operation: "composer focus bypass",
+        owner: "composer",
+      });
+    }
     catalogAdmission(file, (node, operation) => {
       const { line, column } = node.loc!.start;
       findings.push({
@@ -1020,6 +1035,7 @@ export function report(
     S20: 0,
     S21: 0,
     S22: 0,
+    S23: 0,
   });
   const byRule = counts();
   const byArea: Record<string, ReturnType<typeof counts>> = Object.fromEntries(
@@ -1073,7 +1089,7 @@ export const verdict = (diagnostics: Diagnostic[], current: Mode = mode) =>
       rule === "S8" || rule === "S9" || rule === "S11" || rule === "S12" ||
       rule === "S13" || rule === "S14" || rule === "S15" || rule === "S16" ||
       rule === "S17" || rule === "S18" || rule === "S19" || rule === "S20" ||
-      rule === "S21" || rule === "S22" ||
+      rule === "S21" || rule === "S22" || rule === "S23" ||
       rule !== "S10" && current === "fail"
     )
     ? 1

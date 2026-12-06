@@ -6,15 +6,20 @@ export type FocusModality = "pointer" | "keyboard";
 export type SelectionFocusGroup = "project" | "tab" | "session" | "crumb";
 type FocusHome = () => { element: HTMLElement; toEnd(): void } | undefined;
 export type ComposerFocusEvent =
-  | "ready"
+  | "visible"
   | "pick"
   | "send"
   | "attach-closed"
   | "join"
-  | "takeover-closed"
   | "terminal-add"
   | "draft-edit"
   | "explicit";
+
+type ComposerFocusBinding = {
+  request(event: ComposerFocusEvent): void;
+  repaint(previous: HTMLElement, apply: () => void): void;
+  release(): void;
+};
 
 export function canFocus(
   node: HTMLElement | null | undefined,
@@ -58,12 +63,12 @@ type SelectionItem = {
 
 export interface FocusOwner {
   modality(): FocusModality | undefined;
-  home(target: FocusHome): () => void;
-  composer(event: ComposerFocusEvent, home?: FocusHome): void;
-  repaint(previous: HTMLElement, apply: () => void): void;
+  bindComposerFocus(
+    target: FocusHome,
+    windowReturned: (empty: boolean) => void,
+  ): ComposerFocusBinding;
   surfaceClosed(
     origin: HTMLElement | null | undefined,
-    fallback: boolean,
     options?: FocusOptions,
     releasedFocus?: boolean,
   ): void;
@@ -83,12 +88,12 @@ export function createFocusOwner(): FocusOwner {
   let doc: Document | undefined;
   let modality: FocusModality | undefined;
   let home: FocusHome | undefined;
+  let composerWindowReturned: ((empty: boolean) => void) | undefined;
   let revision = 0;
   let interaction = 0;
   let pending: {
-    event: ComposerFocusEvent | "navigation" | "window" | "surface";
-    home?: FocusHome;
-    revision: number;
+    event: ComposerFocusEvent;
+    home: FocusHome;
     interaction: number;
     from: Element | null | undefined;
   } | undefined;
@@ -135,8 +140,7 @@ export function createFocusOwner(): FocusOwner {
     const intent = pending;
     if (!intent || !doc) return;
     if (
-      intent.revision !== revision || intent.interaction !== interaction ||
-      (intent.home && intent.home !== home)
+      intent.interaction !== interaction || intent.home !== home
     ) {
       pending = undefined;
       return;
@@ -147,11 +151,8 @@ export function createFocusOwner(): FocusOwner {
       pending = undefined;
       return;
     }
-    const allowed = empty(active) || active === home?.()?.element ||
-      (intent.event === "navigation"
-        ? modality === "pointer" && !!find(active as HTMLElement)
-        : !["ready", "window"].includes(intent.event) &&
-          active === intent.from);
+    const allowed = intent.event === "visible" || empty(active) ||
+      active === home?.()?.element || active === intent.from;
     if (!allowed) {
       pending = undefined;
       return;
@@ -159,45 +160,51 @@ export function createFocusOwner(): FocusOwner {
     if (focusComposer()) pending = undefined;
   };
   const request = (
-    event: NonNullable<typeof pending>["event"],
-    target?: FocusHome,
+    event: ComposerFocusEvent,
+    target: FocusHome,
   ) => {
-    if (target && target !== home) return;
-    if (event !== "ready" || !pending) {
-      pending = {
-        event,
-        home: target,
-        revision,
-        interaction,
-        from: doc?.activeElement,
-      };
-    }
+    if (target !== home) return;
+    pending = {
+      event,
+      home: target,
+      interaction,
+      from: doc?.activeElement,
+    };
     afterFocusLayout(tryComposer);
+  };
+  const repaint: ComposerFocusBinding["repaint"] = (prior, apply) => {
+    if (doc?.activeElement !== prior) return;
+    const current = interaction, bound = home;
+    afterFocusLayout(() => {
+      const target = home?.();
+      if (
+        current !== interaction || bound !== home || !foreground() ||
+        protectedFocus() || !target || (!empty(doc?.activeElement) &&
+          doc?.activeElement !== target.element)
+      ) return;
+      if (focusControl(target.element, { preventScroll: true })) apply();
+    });
   };
   return {
     modality: () => modality,
-    home(target: FocusHome) {
+    bindComposerFocus(target, windowReturned) {
       home = target;
-      return () => {
-        if (home === target) home = undefined;
-        if (pending?.home === target) pending = undefined;
+      composerWindowReturned = windowReturned;
+      return {
+        request: (event) => request(event, target),
+        repaint: (prior, apply) => {
+          if (home === target) repaint(prior, apply);
+        },
+        release: () => {
+          if (home === target) {
+            home = undefined;
+            composerWindowReturned = undefined;
+          }
+          if (pending?.home === target) pending = undefined;
+        },
       };
     },
-    composer: request,
-    repaint(prior, apply) {
-      if (doc?.activeElement !== prior) return;
-      const current = interaction, view = revision;
-      afterFocusLayout(() => {
-        const target = home?.();
-        if (
-          current !== interaction || view !== revision || !foreground() ||
-          protectedFocus() || !target || (!empty(doc?.activeElement) &&
-            doc?.activeElement !== target.element)
-        ) return;
-        if (focusControl(target.element, { preventScroll: true })) apply();
-      });
-    },
-    surfaceClosed(origin, fallback, options, releasedFocus) {
+    surfaceClosed(origin, options, releasedFocus) {
       // Hiding a native popover can synchronously restore its own previously
       // focused field. That is still the closing surface's handoff, not a
       // newer independent text target.
@@ -209,7 +216,9 @@ export function createFocusOwner(): FocusOwner {
         !releasedFocus && nativeTextField(active) && active !== origin &&
         active !== home?.()?.element
       ) return;
-      if (!focusControl(origin, options) && fallback) request("surface");
+      if (origin !== home?.()?.element) {
+        focusControl(origin, options);
+      }
     },
     takeoverOpened(target) {
       const current = interaction, view = revision;
@@ -253,7 +262,6 @@ export function createFocusOwner(): FocusOwner {
     },
     navigationChanged() {
       const current = ++revision;
-      pending = undefined;
       // Resolve the live controls after the accepted selection has rendered.
       if (!doc) return;
       afterFocusChange(doc, (active) => {
@@ -267,7 +275,6 @@ export function createFocusOwner(): FocusOwner {
           : undefined;
         if (nativeTextField(active)) return;
         if (!item || (modality !== "keyboard" && item.group !== "project")) {
-          request("navigation");
           return;
         }
         if (!retired && item.selected()) return;
@@ -278,7 +285,6 @@ export function createFocusOwner(): FocusOwner {
             focusControl(candidate.home(), { focusVisible })
           ) return;
         }
-        request("navigation");
       });
     },
     start(target: Document, hasSession?: () => boolean) {
@@ -314,13 +320,16 @@ export function createFocusOwner(): FocusOwner {
           remember(event.target);
         }
       };
-      const canRestore = () =>
+      const returned = () =>
         pressed === undefined && target.hasFocus() &&
-        target.visibilityState === "visible" && hasSession?.() &&
-        empty(target.activeElement) && !protectedFocus();
+        target.visibilityState === "visible" && hasSession?.();
       const restore = () => {
         task = undefined;
-        if (!canRestore()) return;
+        if (!returned()) return;
+        if (!empty(target.activeElement) || protectedFocus()) {
+          composerWindowReturned?.(false);
+          return;
+        }
         const last = previous?.control.deref();
         if (last && nativeTextField(last) && canFocus(last)) {
           if (
@@ -332,14 +341,15 @@ export function createFocusOwner(): FocusOwner {
             last !== home?.()?.element &&
             focusControl(last, { preventScroll: true })
           ) {
+            composerWindowReturned?.(false);
             return;
           }
         }
-        request("window");
+        composerWindowReturned?.(true);
       };
       const reactivate = () => {
         cancelRestore();
-        if (!window || !canRestore()) return;
+        if (!window || !returned()) return;
         // Visibility can return without focus, and the focus event can precede
         // the press that activated the window. Yield a rendering opportunity
         // and a task; a pointer that arrives first owns its native default.
