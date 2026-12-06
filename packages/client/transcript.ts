@@ -20,6 +20,7 @@ import {
 } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
 import { RequestFailure, retireFailureOccurrence } from "./failures.ts";
+import { isSessionMissing, type SessionVerdicts } from "./session-verdicts.ts";
 import { createReplyCopySource, exactReplyBody } from "./reply-copy-source.ts";
 import { createProgress, type ProgressDisplay } from "./progress.ts";
 import {
@@ -214,12 +215,28 @@ export function createTranscript(
   disclosures?: Disclosures,
   retireScope?: (scope: string) => void,
   reportOperation?: import("./failure-features.ts").OperationReportPort,
+  verdicts?: SessionVerdicts,
 ): TranscriptOwner {
   const reportReadFailure = (cause: unknown, actionLabel: string) => {
     reportOperation?.(
       operationFailure(cause, { facts: { actionLabel, target } }),
     );
+    // The Session Directory closed this session: stop every read of it.
+    if (isSessionMissing(cause)) {
+      verdicts?.refuse(target, cause);
+      stopReading();
+    }
   };
+  /** No recovery, resubscription or reacquisition after a refusal. */
+  function stopReading(): void {
+    clearTimeout(retry);
+    retry = undefined;
+    recoveryAttempted = true;
+    if (selected && subscribed) {
+      connection(selected.sidecarId).subscribe(selected.sessionID, false);
+    }
+    subscribed = false;
+  }
   const reportNotices = (info: ContentSession) => {
     for (const notice of info.notices ?? []) {
       const options = {
@@ -1078,6 +1095,17 @@ export function createTranscript(
     if (entry(selected.sidecarId, selected.sessionID)?.deleted) {
       return;
     }
+    const refusal = verdicts?.refused(selected);
+    if (refusal !== undefined) {
+      stopReading();
+      setState((draft) => {
+        draft.loading = false;
+        draft.continuity = "missing";
+        draft.load = undefined;
+        draft.pageError = draft.error = refusal;
+      });
+      return;
+    }
     const recovering = missing;
     initialResync = false;
     const target = selected, id = generation, request = ++load;
@@ -1185,6 +1213,7 @@ export function createTranscript(
         draft.error = failureValue(error);
         draft.pageError = draft.error;
       });
+      if (isSessionMissing(error)) return;
       if (resynced) {
         retriedVersion = minimum;
         queueMicrotask(() => {
@@ -1365,6 +1394,11 @@ export function createTranscript(
       }
     });
     if (selection && !deleted?.deleted) {
+      // A session the Directory refused is shown failed without a read.
+      if (verdicts?.refused(selection) !== undefined) {
+        void reacquireNewest("open");
+        return;
+      }
       connection(selection.sidecarId).subscribe(
         selection.sessionID,
         true,

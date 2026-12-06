@@ -374,7 +374,9 @@ test("sole host serves a read during restart indexing and publishes diagnosed fa
     });
     // Both paths must settle; a premature routing rejection must fail this test, not hang it.
     await Promise.race([started.promise, reading]);
-    assertEquals(app.ownership.get(legacy.id), undefined);
+    // Plan decision 3: the Session Directory's identity probe is the native
+    // proof that admits the unowned session before its body read.
+    assertEquals(app.ownership.get(legacy.id), "host");
     assertEquals(app.index.getMetadata(legacy.id), undefined);
     known.resolve();
     assertEquals((await reading).id, legacy.id);
@@ -389,12 +391,13 @@ test("sole host serves a read during restart indexing and publishes diagnosed fa
       () => ws.rpc("session.get", { sessionID: id("absent") }),
       RequestFailure,
     );
+    // The probe found no such session: the Directory refuses the read
+    // without asking native for it, and the refusal is diagnosed.
+    assertEquals(error.failure.code, "session.missing");
     assert(
       logs.some((line) =>
         line.includes(
-          `operation session.get ${error.failure.diagnosticID}: Native host could not find ${
-            id("absent")
-          }`,
+          `operation session.get ${error.failure.diagnosticID}: That session is no longer available.`,
         )
       ),
     );

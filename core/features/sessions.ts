@@ -32,6 +32,7 @@ import type { SessionHierarchy } from "../index/session-hierarchy.ts";
 import { pinTarget, receiptTarget } from "./placed-target.ts";
 import type { HeldTranscriptWindow } from "./held-transcripts.ts";
 import { rawHeldPage } from "../held-transcript-input.ts";
+import { sessionMissing } from "../index/session-reads.ts";
 
 export function register(
   rpc: RpcRegistry,
@@ -359,10 +360,8 @@ export function register(
             (generation === undefined ||
               !held!.directory.current(key, generation))
           ) {
-            throw new HarnessError(
-              "session",
-              "That session is no longer available.",
-            );
+            // The Directory closed this lifetime: one terminal refusal.
+            throw sessionMissing();
           }
         };
         requireCurrent();

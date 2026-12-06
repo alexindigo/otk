@@ -409,7 +409,7 @@ export function registerSavedBranches(
       const owner = await scope(ctx, p.profile);
       const target = ctx.sessionTarget(p.sessionID);
       capability(target, "history");
-      const core = target.harness.core;
+      const core = rpc.context.sessionReads.for(target);
       const snapshot = core.snapshotMessages?.bind(core) ??
         unsupported("savedBranches.begin");
       const current = await wait(
@@ -520,7 +520,10 @@ export function registerSavedBranches(
       }
       const native = await wait(
         ctx,
-        target.harness.core.getSession(branch.session, ctx.execution?.signal),
+        rpc.context.sessionReads.for(target).getSession(
+          branch.session,
+          ctx.execution?.signal,
+        ),
       );
       if (native.revert?.boundaryID === branch.boundary) throw stale();
       const committed = target.harness.capabilities.revertCommit?.latest(
@@ -632,7 +635,8 @@ export function registerSavedBranches(
         return await finish();
       }
       const history = capability(target, "history");
-      const { core, capabilities: { source } } = target.harness;
+      const { capabilities: { source } } = target.harness;
+      const core = rpc.context.sessionReads.for(target);
       const snapshot = core.snapshotMessages?.bind(core) ??
         unsupported("savedBranches.capture");
       for (let i = 0; i < witness.ids.length; i += MESSAGE_PAGE_SIZE) {
@@ -767,7 +771,7 @@ export function registerSavedBranches(
 
   return async function preservePromptBranch(owner, sessionID, revert, work) {
     const { target, signal } = work;
-    const core = target.harness.core;
+    const core = rpc.context.sessionReads.for(target);
     if (!target.harness.capabilities.history || !core.snapshotMessages) {
       return false;
     }

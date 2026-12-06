@@ -73,6 +73,13 @@ export interface FailureFacts {
   /** The producer has retained the full failure at this transcript identity. */
   record?: { messageID: string; label?: string };
 }
+/** The Session Directory's refusal in words, agreeing with how many sessions
+ * one notice is about. The single source for both forms. */
+export function sessionMissingReason(count: number): string {
+  return count === 1
+    ? "That session is no longer available."
+    : "Those sessions are no longer available.";
+}
 /** Admission expiry is not a missing result and never authorizes replaying a mutation. */
 export const REQUEST_WINDOW_EXPIRED_FACTS = {
   reason: "Request window expired",
