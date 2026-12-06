@@ -59,6 +59,7 @@ test("sessions.settings-auto-programs", { tag: ["@sessions"] }, async (
   await expect(toggle).toHaveAccessibleDescription(
     /same owner or organization.*always wins/,
   );
+  await expect(toggle).not.toHaveAccessibleDescription(/marked Auto/);
   await expect(toggle).not.toBeChecked();
   stream.hold((item) => item.t === "programs" && item.auto === true);
   await toggle.click();

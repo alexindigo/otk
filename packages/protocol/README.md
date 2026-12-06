@@ -20,6 +20,10 @@ still emit `visibility: "legacy"` for early protocol 29 peers. Current
 Discovered consumers use the root membership verdict, not that compatibility
 marker.
 
+Protocol 30 changes `programs.assign` with `program: null` to clear the explicit
+choice instead of pinning the project to Other. The server resolves the
+effective membership; a project in Other has no entry in `members`.
+
 `PROTOCOL_VERSION` changes only for incompatible wire changes. New optional
 fields and ignorable additive messages do not require a bump while existing
 consumers retain their contract. The optional entity map and ignored entity

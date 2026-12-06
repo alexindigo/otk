@@ -311,7 +311,6 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
     sidecarId: string;
     id: string;
     name: string;
-    auto?: boolean;
     nodes: ProjectBranch<ProjectRow>[];
   };
   const programKey = (sidecarId: string, id: string) =>
@@ -323,7 +322,6 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
         sidecarId: server.id,
         id: p.id,
         name: p.name,
-        auto: p.origin === "auto",
         nodes: [],
       } satisfies ProgramSection))
     );
@@ -538,10 +536,9 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       const count = countProgram(target.sidecarId, target.id);
       const projects = count === 1 ? "1 project" : `${count} projects`;
       const goes = count === 1 ? "moves" : "move";
-      const destination =
-        program.origin === "user" && props.programs?.(target.sidecarId).auto
-          ? `their automatic programs, or ${OTHER_PROGRAM} if they have none`
-          : OTHER_PROGRAM;
+      const destination = props.programs?.(target.sidecarId).auto
+        ? `their GitHub owner groups, or ${OTHER_PROGRAM} if they have none`
+        : OTHER_PROGRAM;
       const note = program.origin === "auto"
         ? " This automatic program will not come back."
         : "";
@@ -586,9 +583,12 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       project: row.otkProjectID,
       program: id,
       ...position,
-    }).then(() => {
-      const label = id
-        ? getProgram({ sidecarId: row.sidecarId, id })?.name
+    }).then(({ projection }) => {
+      const programs = projection?.programs;
+      if (!programs) return;
+      const effective = programs.members[row.otkProjectID]?.program;
+      const label = effective
+        ? programs.programs.find((program) => program.id === effective)?.name
         : OTHER_PROGRAM;
       if (label) {
         orderStatus.assigned(
@@ -1105,7 +1105,6 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
           controls={id}
           status={state()}
           light={() => <StatusLight state={state()} />}
-          auto={section.value.auto}
           unsettled={props.programs?.(sidecarId).unsettledProgram?.(program)
             ? {
               settled: "var(--otk-fg-2)",

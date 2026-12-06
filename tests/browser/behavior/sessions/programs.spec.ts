@@ -10,6 +10,7 @@ import type {
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
+import { wire } from "../../fixtures/wire.ts";
 import {
   controlledRegion,
   disclosureArrows,
@@ -47,7 +48,84 @@ const members = (page: Page, id: string) =>
     ".otk-project-row[data-group=active]:not(.is-subproject)",
   );
 
-test.describe("D84 receipt projection", () => {
+test.describe("D129 project program choice", () => {
+  test.use({ profile: "contract-sessions-program-owners" });
+  test("sessions.programs-choice-survives-regrouping", tags, async (
+    { page, isolatedState: state },
+    info,
+  ) => {
+    await state.product("layout.patch", { leftCollapsed: false });
+    await state.product("prefs.set", { key: "animationsOff", value: true });
+    const stream = await wire(page);
+    await state.product("programs.auto", { value: true });
+    await page.goto(state.url);
+    const primary = programs(page).filter({ hasText: "primary-owner" });
+    const foreign = programs(page).filter({ hasText: "foreign-owner" });
+    const row = project(page, state.directory);
+    const foreignRow = project(
+      page,
+      state.directory.replace(/\/otk$/, "/atmosphera"),
+    );
+    const inGroup = (label: Locator, item = row) =>
+      label.locator("..").locator(item);
+    await expect(inGroup(primary)).toBeVisible();
+    await expect(inGroup(foreign, foreignRow)).toBeVisible();
+
+    const openPicker = async () => {
+      await row.getByRole("button", { name: /^Project menu for / }).click();
+      await page.getByRole("menuitem", { name: "Move to program..." }).click();
+    };
+    await openPicker();
+    const destination = page.getByRole("option", { name: /foreign-owner/ });
+    await expect(destination).toBeVisible();
+    if (process.env.OTK_CAPTURE_PROGRAM_CHOICES === "1") {
+      for (
+        const [name, theme] of [
+          ["dark", "otk-dark"],
+          ["linen", "otk-light"],
+          ["stone", "otk-light-stone"],
+        ]
+      ) {
+        await state.product("prefs.set", { key: "theme", value: theme });
+        await expect(page.locator("html")).toHaveAttribute(
+          "data-otk-theme",
+          theme,
+        );
+        await page.evaluate(() => document.fonts.ready);
+        await page.screenshot({
+          path: info.outputPath(`d129-program-picker-${name}.png`),
+        });
+      }
+    }
+    const pickerBadge = await destination.getByText("Auto", { exact: true })
+      .count();
+    await destination.click();
+    await expect(inGroup(foreign)).toBeVisible();
+    await state.product("programs.auto", { value: false });
+    await expect(primary).toHaveCount(0);
+    await expect(inGroup(foreign)).toBeVisible();
+    await expect(inGroup(program(page, "none"), foreignRow)).toBeVisible();
+    await state.product("programs.auto", { value: true });
+    await expect(inGroup(foreign, foreignRow)).toBeVisible();
+    await expect(inGroup(foreign)).toBeVisible();
+    await openPicker();
+    stream.hold((value, request) =>
+      value.t === "programs" ||
+      value.t === "request.result" && request?.method === "programs.assign"
+    );
+    await page.getByRole("option", { name: /Other/ }).click();
+    await expect(inGroup(foreign)).toHaveAttribute("aria-busy", "true");
+    stream.release();
+    await expect(inGroup(primary)).toBeVisible();
+    await expect(row).not.toHaveAttribute("aria-busy", "true");
+    expect(pickerBadge).toBe(0);
+    await expect(programs(page).getByText("Auto", { exact: true })).toHaveCount(
+      0,
+    );
+  });
+});
+
+test.describe("D84 and D129 receipt projection", () => {
   test.use({ profile: "contract-sessions-program-owners" });
   for (const variant of ["manual-fallback", "automatic-dismissal"] as const) {
     test(`sessions.programs-delete-receipt-${variant}`, tags, async ({
@@ -106,7 +184,11 @@ test.describe("D84 receipt projection", () => {
       const checkout = variant === "manual-fallback"
         ? state.directory
         : foreignPath;
+      let foreignOwnerID: string | undefined;
       if (variant === "automatic-dismissal") {
+        foreignOwnerID = programsFrame!.programs.find((row) =>
+          row.owner === "foreign-owner"
+        )!.id;
         // Other is rendered as a section only while some program remains.
         await state.product("programs.create", { name: "Unrelated program" });
         await state.product("programs.assign", {
@@ -129,17 +211,23 @@ test.describe("D84 receipt projection", () => {
       release!();
       await expect.poll(() => receipted).toBe(true);
       await expect(group).toHaveCount(0);
-      const destination = variant === "manual-fallback" ? fallbackID : "none";
+      const destination = foreignOwnerID ?? fallbackID;
       const projectID = variant === "manual-fallback"
         ? primary()!.id
         : foreign()!.id;
-      expect(receipt?.projection?.programs?.members[projectID]).toEqual(
-        variant === "manual-fallback"
-          ? { program: fallbackID, by: "auto" }
-          : { program: null, by: "user" },
-      );
+      expect(receipt?.projection?.programs?.members[projectID]).toEqual({
+        program: destination,
+        by: "auto",
+      });
       await expect(program(page, destination).locator("..").locator(row))
         .toBeVisible();
+      if (variant === "automatic-dismissal") {
+        await expect(
+          program(page, "none").locator("..").locator(
+            project(page, state.directory),
+          ),
+        ).toBeVisible();
+      }
     });
   }
 });
@@ -614,7 +702,8 @@ test(
     });
     await page.goto(state.url);
     const label = programs(page).filter({ hasText: "fixture-owner" });
-    await expect(label.locator(".otk-auto-mark")).toHaveText("Auto");
+    await expect(label).toBeVisible();
+    await expect(label.locator(".otk-auto-mark")).toHaveCount(0);
     const id = (await label.getAttribute("data-program"))!;
     await expect(members(page, id)).toHaveAttribute("data-project", source);
     await expect(project(page, clone)).toHaveAttribute(

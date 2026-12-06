@@ -150,9 +150,9 @@ test("existing state upgrades to programs; atomic moves publish before rows and 
     const rpc = a.connection.rpc;
     const original = await rpc.call("inbox.get", {});
     await rpc.call("programs.auto", { value: true });
-    await waitFor(
-      () => last(b.frames)?.programs[0]?.owner,
-      (owner) => owner === "same",
+    const ownerProgram = await waitFor(
+      () => last(b.frames)?.programs[0],
+      (program) => program?.owner === "same",
     );
     const after = await rpc.call("inbox.get", {});
     const withoutPrograms = ({ entities, ...inbox }: InboxSnapshot) => ({
@@ -181,7 +181,7 @@ test("existing state upgrades to programs; atomic moves publish before rows and 
       after: second,
     });
     await waitFor(
-      () => last(b.frames)?.members[first]?.program === null,
+      () => last(b.frames)?.members[first]?.program === ownerProgram!.id,
       Boolean,
     );
     const emitted = b.frames.slice(begin).filter((f) =>
