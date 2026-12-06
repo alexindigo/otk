@@ -719,8 +719,8 @@ export async function surfaces(
                       button = form.querySelector("button[type=submit]")!,
                       p = getComputedStyle(button),
                       probe = document.createElement("span");
-                    probe.style.color = "var(--otk-action-on)";
-                    probe.style.background = "var(--otk-action)";
+                    probe.style.color = "var(--otk-cta-label)";
+                    probe.style.background = "var(--otk-cta-fill)";
                     document.body.append(probe);
                     const expected = getComputedStyle(probe),
                       primary =

@@ -30,7 +30,3 @@
   place-items: center;
   padding: 0;
 }
-.otk-stop-button[aria-disabled=true] {
-  opacity: .5;
-  cursor: default;
-}

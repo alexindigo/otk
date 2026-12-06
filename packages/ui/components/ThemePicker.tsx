@@ -11,6 +11,7 @@ import { FormSelect } from "./Form.tsx";
 import ChromeMeta from "./ChromeMeta.tsx";
 import { retainForReload } from "../state/reload.tsx";
 import type { DialogGuard } from "../registries/shell.ts";
+import ButtonFace from "./ButtonFace.tsx";
 /** Preview is locally owned; committed state and saves are supplied by the host. */
 export default function ThemePicker(props: {
   theme: ThemeEngine;
@@ -174,15 +175,16 @@ export default function ThemePicker(props: {
             if (saveButton.isConnected) saveButton.focus();
           }}
         >
-          <button
-            {...tooltip("Theme preview - save it as your active theme.")}
+          <ButtonFace
+            appearance="cta-label"
+            help="Theme preview - save it as your active theme."
             ref={(element) => saveButton = element}
             type="button"
             hidden={!props.ready}
             onClick={() => void save()}
           >
             Save theme
-          </button>
+          </ButtonFace>
         </ActionSlot>
       </footer>
     </>

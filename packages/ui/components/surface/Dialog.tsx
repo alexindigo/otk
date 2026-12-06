@@ -273,7 +273,7 @@ export default function Dialog(props: {
                     Keep editing
                   </ActionButton>
                   <ActionButton
-                    class="otk-confirm-danger"
+                    appearance="danger-primary"
                     action={dialogAction(discard)}
                   >
                     Discard

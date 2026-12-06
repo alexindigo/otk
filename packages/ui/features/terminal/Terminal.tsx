@@ -142,6 +142,7 @@ function PendingRow(props: {
       <ActionButton
         action={props.confirm}
         class="otk-terminal-run"
+        appearance="cta-label"
         ref={(element) => {
           runButton = element;
         }}

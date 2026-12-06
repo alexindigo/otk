@@ -166,7 +166,7 @@ const PENDING: Record<string, number> = {
   "packages/ui/components/FailureContent.tsx": 2,
   "packages/ui/components/FeedbackStatus.tsx": 1,
   "packages/ui/components/FittedActions.tsx": 1,
-  "packages/ui/components/Form.tsx": 2,
+  "packages/ui/components/Form.tsx": 1,
   "packages/ui/components/FormDock.tsx": 4,
   "packages/ui/components/FormField.tsx": 3,
   "packages/ui/components/JumpToLatest.tsx": 1,
@@ -178,7 +178,6 @@ const PENDING: Record<string, number> = {
   "packages/ui/components/PermissionActivity.tsx": 1,
   "packages/ui/components/PermissionDock.tsx": 4,
   "packages/ui/components/PreferenceControls.tsx": 1,
-  "packages/ui/components/PrimaryAction.tsx": 1,
   "packages/ui/components/ProjectInbox.tsx": 4,
   "packages/ui/components/ProjectSessions.tsx": 1,
   "packages/ui/components/ProjectTabs.tsx": 2,
@@ -193,7 +192,7 @@ const PENDING: Record<string, number> = {
   "packages/ui/components/Sidebar.tsx": 4,
   "packages/ui/components/SidebarRow.tsx": 2, // Includes the existing project lamp action.
   "packages/ui/components/Tabs.tsx": 1,
-  "packages/ui/components/ThemePicker.tsx": 2,
+  "packages/ui/components/ThemePicker.tsx": 1,
   "packages/ui/components/Timeline.tsx": 1,
   "packages/ui/components/Toasts.tsx": 2,
   "packages/ui/components/parts/FilePart.tsx": 1,
@@ -287,6 +286,10 @@ Deno.test("action-control architecture has no new owner bypasses", async () => {
     if (path === "packages/ui/components/ActionButton.tsx") {
       assert(text.includes("props.action.run()"));
       assert(!text.includes("props.onClick"));
+      continue;
+    }
+    if (path === "packages/ui/components/ButtonFace.tsx") {
+      assertEquals(actionControls(path, text).length, 1);
       continue;
     }
     if (path === "packages/ui/components/Disclosure.tsx") {

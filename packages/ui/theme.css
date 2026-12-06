@@ -16,6 +16,10 @@
   --otk-action-text: var(--otk-accent-text);
   --otk-action-on: var(--otk-accent-on);
   --otk-action-focus: var(--otk-focus);
+  --otk-cta-label-weight: 600;
+  --otk-cta-label-stroke: 1.5px var(--otk-cta-stroke);
+  --otk-cta-hover-opacity: .9;
+  --otk-cta-disabled-opacity: .4;
   --accent: var(--otk-action-text);
   --muted: var(--otk-border);
   --panel: var(--otk-surface);
@@ -167,7 +171,7 @@ button:hover {
   background: var(--otk-hover);
   color: var(--otk-fg);
 }
-button:active:not(:disabled, [data-primary-action][aria-disabled=true]) {
+button:where(:not(.otk-cta-label, .otk-confirm-danger)):active:not(:disabled, [data-primary-action][aria-disabled=true]) {
   transform: scale(.98);
 }
 button:disabled,
@@ -243,11 +247,26 @@ p {
 }
 .otk-primary,
 .otk-primary:hover {
-  --control-focus: var(--otk-action-on);
-  color: var(--otk-action-on);
   background: var(--otk-action);
   border-color: var(--otk-action);
-  font-weight: 600;
+}
+button.otk-cta-label,
+button.otk-cta-label:hover {
+  color: var(--otk-cta-label);
+  -webkit-text-stroke: var(--otk-cta-label-stroke);
+  paint-order: stroke fill;
+}
+button:is(.otk-cta-label, .otk-confirm-danger) {
+  --control-focus: var(--otk-fg);
+  --focus-ring-offset: 2px;
+  font-weight: var(--otk-cta-label-weight);
+}
+button.otk-cta-label:hover:not(:disabled, [aria-disabled="true"]) {
+  opacity: var(--otk-cta-hover-opacity);
+}
+button:is(.otk-cta-label, .otk-confirm-danger):is(:disabled, [aria-disabled="true"]) {
+  opacity: var(--otk-cta-disabled-opacity);
+  cursor: default;
 }
 input[type=radio] {
   accent-color: var(--otk-fg-2);

@@ -52,7 +52,8 @@ export function WaitingExecutionNotice(props: {
             <Show when={failed()}>
               <ActionButton
                 action={props.retry}
-                class="otk-action-compact otk-primary"
+                class="otk-action-compact"
+                appearance="primary"
                 tooltip="Retry the same session creation"
               >
                 Retry
