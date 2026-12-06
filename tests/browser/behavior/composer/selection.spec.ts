@@ -246,8 +246,10 @@ test.describe("native picker choices", () => {
     await prompt(page).fill("/probe chosen");
     await prompt(page).press("Enter");
     await reply(state, page, session.id, "Slash selection replied.");
+    // Prompt-ledger plan, addendum 1: a command is a ledger enqueue.
     const command = frames.sent.filter(({ frame }) =>
-      frame.method === "session.command"
+      frame.method === "session.outbox.enqueue" &&
+      frame.params?.kind === "command"
     ).at(-1)!.frame.params!;
     expect({
       agent: command.agent,
@@ -260,23 +262,16 @@ test.describe("native picker choices", () => {
         request.reasoning_effort === "high"
       ),
     ).toBe(true);
-    if (state.controller.info!.version.startsWith("2.")) {
-      // WP1.9 holds the unconfirmed command separately from the next draft.
-      await expectPrompt(prompt(page), "");
-      await expect(
-        page.getByRole("button", { name: "Check send", exact: true }),
-      ).toBeVisible();
-      await expect(
-        page.locator(".otk-toast").filter({
-          hasText: "did not provide a way to confirm its message",
-        }),
-      ).toHaveCount(1);
-      await expect(
-        page.locator(".otk-composer-notice").filter({
-          hasText: "did not provide a way to confirm its message",
-        }),
-      ).toHaveCount(0);
-    } else await expectPrompt(prompt(page), "");
+    await expectPrompt(prompt(page), "");
+    // D119: a command that ran is Started; nothing to check or resend.
+    await expect(
+      page.getByRole("button", { name: "Check send", exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      page.locator(".otk-toast").filter({
+        hasText: "did not provide a way to confirm its message",
+      }),
+    ).toHaveCount(0);
     await prompt(page).press("!");
     await expect(page.locator(".otk-prompt > label")).toHaveText("Shell");
     await expect(page.locator(".otk-variant-picker:not([inert] *)"))
@@ -306,7 +301,8 @@ test.describe("native picker choices", () => {
     } else await revealTool(page, shellRecord);
     await expect(page.locator(shellRecord)).toContainText("PICKER-SHELL");
     const shell = frames.sent.filter(({ frame }) =>
-      frame.method === "session.shell"
+      frame.method === "session.outbox.enqueue" &&
+      frame.params?.kind === "shell"
     ).at(-1)!.frame.params!;
     expect({ agent: shell.agent, model: shell.model }).toEqual({
       agent: selected.agent,

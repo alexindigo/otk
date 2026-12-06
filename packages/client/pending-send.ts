@@ -14,7 +14,8 @@ export interface PendingSend {
   intent: ClientIntent;
   message: UserMessage;
   phase: "pending" | "failed" | "committed";
-  /** Captured by SessionDelivery at its dispatch boundary, not inferred by a view. */
+  /** Whether the send left the browser, as an older version's checkpoint
+   * recorded it; never inferred by a view. */
   dispatched?: boolean;
   feedback?: Feedback;
   retry?(): void;

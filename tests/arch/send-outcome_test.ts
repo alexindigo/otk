@@ -159,8 +159,8 @@ Deno.test("all exported submission entry contracts are closed outcomes", async (
   for (
     const [file, owner, method] of [
       ["session-submission.ts", "SessionSubmission", undefined],
-      ["session-delivery.ts", "SessionDelivery", "send"],
       ["session-actions.ts", "SessionActions", "prompt"],
+      ["session-actions.ts", "SessionActions", "send"],
     ] as const
   ) {
     const text = await Deno.readTextFile(`packages/client/${file}`);

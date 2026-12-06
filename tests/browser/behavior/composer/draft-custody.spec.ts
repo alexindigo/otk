@@ -24,15 +24,20 @@ for (const mode of ["normal", "shell", "slash"] as const) {
     });
     const frames = await wire(page);
     await openSession(state, page, session.id);
-    const method = mode === "normal"
-      ? "session.outbox.enqueue"
+    // Prompt-ledger plan, addendum 1: every composer send is a ledger
+    // record; a command or shell command differs only by its kind.
+    const kind = mode === "normal"
+      ? undefined
       : mode === "shell"
-      ? "session.shell"
-      : "session.command";
+      ? "shell"
+      : "command";
+    const ours = (frame?: import("../../fixtures/wire.ts").Frame) =>
+      frame?.method === "session.outbox.enqueue" &&
+      (frame.params as { kind?: string } | undefined)?.kind === kind;
     const ack = (
       frame: import("../../fixtures/wire.ts").Frame,
       request?: import("../../fixtures/wire.ts").Frame,
-    ) => frame.t === "request.result" && request?.method === method;
+    ) => frame.t === "request.result" && ours(request);
     frames.hold((frame, request) =>
       ack(frame, request) ||
       frame.t === "content" && frame.sessionID === session.id ||
@@ -66,9 +71,8 @@ for (const mode of ["normal", "shell", "slash"] as const) {
     try {
       await input.fill(text);
       await send(page).click();
-      await expect.poll(() =>
-        frames.sent.some(({ frame }) => frame.method === method)
-      ).toBe(true);
+      await expect.poll(() => frames.sent.some(({ frame }) => ours(frame)))
+        .toBe(true);
       await expectPrompt(input, "");
       await expect(readyChips(page)).toHaveCount(0);
       if (mode === "normal") {
@@ -95,7 +99,7 @@ for (const mode of ["normal", "shell", "slash"] as const) {
       } else await input.fill("Next prompt");
       frames.release();
       await expectPrompt(input, mode === "normal" ? text : "Next prompt");
-      const sent = frames.sent.filter(({ frame }) => frame.method === method);
+      const sent = frames.sent.filter(({ frame }) => ours(frame));
       expect(sent).toHaveLength(1);
       expect(sent[0].frame.params?.messageID).toBeTruthy();
       if (mode === "normal") {

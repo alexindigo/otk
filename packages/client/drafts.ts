@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  type ComposerInput,
+  ledgerInputParts,
   type ModelRef,
+  type OutboxInput,
   type OutboxPrompt,
   type PromptPart,
   randomID,
 } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
 import { createDraftReverts, type DraftReverts } from "./draft-revert.ts";
-import type { SendOutcome } from "./send-outcome.ts";
-import type { ClientIntent } from "./requests.ts";
 import {
   type DraftAttachmentDB,
   draftAttachmentDB,
@@ -44,29 +45,20 @@ export function pendingChoiceBytes(
   return { store: db.put, read: db.get, drop: db.remove };
 }
 
+/** The composer draft a Send was made from, and its prompt record. The
+ * prompt record owns the send from here (D117); this carries no custody. */
 export interface DraftSendCapture {
   readonly draft: Draft;
-  accept?(): void;
   readonly activation?: string;
   readonly promptID?: string;
-  recovery?(messageID: string): DraftRecovery | undefined;
-  take(
-    messageID: string,
-    check: () => void,
-    intent?: ClientIntent,
-  ): ((outcome: SendOutcome) => boolean | void) | undefined;
 }
 
+/** A draft kept apart from the composer: recall's safety copy, a closed
+ * deleted session's draft, or one from a removed server. */
 export interface DraftRecovery {
   readonly id: string;
-  readonly kind: "uncertain" | "recoverable";
-  readonly cause?:
-    | "withdrawn"
-    | "stop-unconfirmed"
-    | "deleted-close"
-    | "not-sent"
-    | "orphan"
-    | "load-reconciliation";
+  readonly kind: "recoverable";
+  readonly cause?: "deleted-close" | "orphan";
   readonly source?: string;
   put?(destination: string): boolean;
   readonly draft: Draft;
@@ -77,19 +69,33 @@ export interface DraftRecovery {
 type RecoveryOffer = Pick<DraftRecovery, "kind" | "cause">;
 type SavedCapture = {
   source?: string;
-  /** Discard can release custody while native observation is still pending. */
   draft?: Draft;
-  intent?: ClientIntent;
-  vacancy?: number;
-  waiting: boolean;
   offer?: RecoveryOffer;
+};
+/** Fields of a capture saved by an older version, which held a send. */
+type LegacyCapture = Omit<SavedCapture, "offer"> & {
+  waiting?: boolean;
+  offer?: { kind: string; cause?: string };
 };
 type Capture = {
   saved: SavedCapture;
   recovery?: DraftRecovery;
-  check?: () => void;
   reading?: object;
 };
+
+const legacySendCauses: ReadonlySet<string> = new Set([
+  "withdrawn",
+  "stop-unconfirmed",
+  "not-sent",
+  "load-reconciliation",
+]);
+/** An older version's send custody: a capture still waiting for its send, or
+ * a recovery only a send offered. The prompt owner takes these over. Recall's
+ * safety copy, Recover's exchange and parked deleted drafts stay recoveries. */
+export function legacySendCapture(saved: LegacyCapture): boolean {
+  return !!saved.waiting || saved.offer?.kind === "uncertain" ||
+    legacySendCauses.has(saved.offer?.cause ?? "");
+}
 type DraftOwner = {
   draft: Draft;
   revision: number;
@@ -246,7 +252,7 @@ export interface Drafts {
   captureSend(key: string, draft: Draft): DraftSendCapture;
   recall(
     key: string,
-    prompts: readonly OutboxPrompt[],
+    prompts: readonly OutboxInput[],
     missing: ReadonlySet<string>,
     persist: () => Promise<void>,
     remove: () => Promise<boolean>,
@@ -254,21 +260,13 @@ export interface Drafts {
   ): Promise<{ accepted: boolean; recovery?: DraftRecovery }>;
   recallRecords?(
     key: string,
-    prompts: readonly OutboxPrompt[],
+    prompts: readonly OutboxInput[],
     remove: () => Promise<import("./prompt-record.ts").RecallVerdict>,
   ): Promise<void>;
-  pendingSends(): { key: string; messageID: string; intent?: ClientIntent }[];
-  reconcileSend(
-    key: string,
-    messageID: string,
-    verdict: "settled" | "recover" | { source: string },
-    fallback?: Draft,
-  ): void;
-  resumeSend(key: string, messageID: string, check: () => void):
-    | ((outcome: SendOutcome) => boolean | void)
-    | undefined;
   recoveries(key: string): readonly DraftRecovery[];
-  reconciledRecoveries(key: string): readonly DraftRecovery[];
+  /** Hand an older version's saved sends to the prompt owner, once the
+   * reload is ready to write them. */
+  adoptLegacySends(): void;
   orphanRecoveries(): readonly DraftRecovery[];
   serverKeys(sidecarId: string): string[];
   /** Destructive consent can release only this version of the key's custody. */
@@ -285,6 +283,8 @@ export function createDrafts(
   },
 ): Drafts {
   const values = new Map<string, DraftOwner>();
+  /** An older version's saved sends, until the prompt owner adopts them. */
+  let legacySends: { key: string; messageID: string; draft: Draft }[] = [];
   const database = typeof attachments?.scope === "string"
     ? draftAttachmentDB(attachments.scope)
     : attachments?.scope;
@@ -319,10 +319,9 @@ export function createDrafts(
   }
   function newOwner(draft: Draft, key = ""): DraftOwner {
     let fallback = draft;
-    if (
-      prompts && draft.mode === "normal" && draftHasInput(draft) &&
-      !prompts.draft(key)
-    ) {
+    // Every composer send is a prompt record (addendum 1): a shell-mode
+    // draft is one too, so its Send takes the composer's own record.
+    if (prompts && draftHasInput(draft) && !prompts.draft(key)) {
       prompts.updateDraft(key, draft, true);
       fallback = clearDraft(draft);
     }
@@ -331,14 +330,11 @@ export function createDrafts(
         return prompts?.draft(key)?.content ?? fallback;
       },
       set draft(next) {
-        if (prompts && next.mode === "normal") {
+        if (prompts) {
           const retain = draftHasInput(next);
           fallback = retain ? clearDraft(next) : next;
           prompts.updateDraft(key, next, retain);
-        } else {
-          fallback = next;
-          prompts?.updateDraft(key, next, false);
-        }
+        } else fallback = next;
       },
       revision: 0,
       captures: new Map(),
@@ -462,6 +458,8 @@ export function createDrafts(
       for (const { saved } of owner.captures.values()) retain(key, saved.draft);
       retain(key, reverts.before(key));
     }
+    // An older version's send keeps its uploads until it is adopted.
+    for (const { key, draft } of legacySends) retain(key, draft);
     for (const row of next ?? []) {
       if (row.phase !== "merged") retain(promptPartition(row), row.content);
     }
@@ -563,13 +561,7 @@ export function createDrafts(
       run() {
         const recovered = value.saved.draft;
         if (!offered() || !recovered) return;
-        if (kind === "uncertain") return value.check?.();
         if (cause === "orphan") return;
-        if (cause === "not-sent") {
-          owner.captures.delete(id);
-          writer(key)((current) => mergeRecalledDraft(current, recovered));
-          return;
-        }
         if (cause === "deleted-close") {
           const current = owner.draft;
           const reading = rotateWriter(owner);
@@ -588,22 +580,12 @@ export function createDrafts(
         // Exchange at the sole draft owner. Late native evidence cannot retire
         // the newer draft parked by this exchange.
         value.saved.draft = owner.draft;
-        value.saved.waiting = false;
         if (!draftHasInput(value.saved.draft)) owner.captures.delete(id);
-        else if (cause === "stop-unconfirmed") {
-          offer(key, owner, id, value, "recoverable");
-        }
         writer(key)(recovered);
       },
       discard() {
         if (!offered()) return;
-        if (value.saved.waiting) {
-          // Keep the correlation for reload/late native evidence, not the copy.
-          delete value.saved.draft;
-          delete value.saved.offer;
-          delete value.saved.vacancy;
-          delete value.recovery;
-        } else owner.captures.delete(id);
+        owner.captures.delete(id);
         changed();
       },
     };
@@ -621,94 +603,11 @@ export function createDrafts(
     value.recovery = recovery;
     if (publish) changed();
   };
-  const resumeSend: Drafts["resumeSend"] = (key, id, check) => {
-    const owner = values.get(key);
-    const value = owner?.captures.get(id);
-    if (!owner || !value?.saved.waiting || value.check) return;
-    value.check = check;
-    return (outcome) => {
-      if (!active(key, owner, id, value) || !value.saved.waiting) return;
-      if (outcome.kind === "accepted" || outcome.kind === "committed") return;
-      if (outcome.kind === "started") {
-        owner.captures.delete(id);
-        changed();
-      } else if (outcome.kind === "failed" && outcome.verifiedAbsent) {
-        offer(key, owner, id, value, "recoverable", "not-sent");
-      } else if (outcome.kind === "unconfirmed" && outcome.stop) {
-        offer(key, owner, id, value, "recoverable", "stop-unconfirmed");
-      } else if (outcome.kind === "withdrawn" && outcome.recall) {
-        const recalled = value.saved.draft;
-        owner.captures.delete(id);
-        if (recalled) {
-          writer(key)((current) => mergeRecalledDraft(current, recalled));
-        } else changed();
-        return !!recalled;
-      } else if (
-        outcome.kind === "unconfirmed" ||
-        outcome.kind === "failed" && outcome.certainty === "uncertain"
-      ) {
-        // Preserve only the independent kept-copy custody actions. The live
-        // composer never presents this as a separate send verdict.
-        if (!value.saved.offer?.cause) {
-          offer(key, owner, id, value, "uncertain");
-        }
-      } else {
-        value.saved.waiting = false;
-        const draft = value.saved.draft;
-        if (!draft) {
-          owner.captures.delete(id);
-          changed();
-          return;
-        }
-        if (owner.revision === value.saved.vacancy) {
-          owner.captures.delete(id);
-          writer(key)(draft);
-          return true;
-        }
-        offer(
-          key,
-          owner,
-          id,
-          value,
-          "recoverable",
-          outcome.kind === "withdrawn" ? "withdrawn" : undefined,
-        );
-      }
-    };
-  };
   const drop = (key: string) => {
     reverts.drop(key);
     prompts?.updateDraft(key, emptyDraft(), false);
     if (values.delete(key)) changed();
   };
-  function reconcileSend(
-    key: string,
-    messageID: string,
-    verdict: "settled" | "recover" | { source: string },
-    fallback?: Draft,
-  ): void {
-    let owner = values.get(key);
-    const capture = owner?.captures.get(messageID);
-    if (capture && (!capture.saved.waiting || capture.check)) return;
-    const draft = capture ? capture.saved.draft : fallback;
-    if (verdict === "settled" || !draft || !draftHasInput(draft)) {
-      if (owner?.captures.delete(messageID)) changed();
-      return;
-    }
-    owner ??= newOwner(emptyDraft(), key);
-    values.set(key, owner);
-    const source = typeof verdict === "object" ? verdict.source : undefined;
-    const retained: Capture = { saved: { draft, waiting: false, source } };
-    owner.captures.set(messageID, retained);
-    offer(
-      key,
-      owner,
-      messageID,
-      retained,
-      "recoverable",
-      source ? "orphan" : "load-reconciliation",
-    );
-  }
   function orphanPromptRecovery(row: LocalPromptRecord): DraftRecovery {
     function discard() {
       prompts?.discardOrphan(row);
@@ -753,7 +652,7 @@ export function createDrafts(
           messageID: input.messageID,
           session: key,
           phase: "draft",
-          content: recalledPromptDraft([input], new Set()),
+          content: recalledInputDraft([input], new Set()),
         })),
         remove,
       );
@@ -777,17 +676,25 @@ export function createDrafts(
           prompts?.draft(key) ? clearDraft(value.draft) : value.draft,
         ]),
         // Keep the existing reload wire shape for these recovery entries.
-        sends: [...values].flatMap(([key, owner]) =>
-          owner.captures.size
+        // An older version's sends not adopted yet keep their old shape.
+        sends: [...values].flatMap(([key, owner]) => {
+          const legacy = legacySends.filter((send) => send.key === key);
+          return owner.captures.size || legacy.length
             ? [{
               key,
               revision: owner.revision,
-              items: [...owner.captures].map((
-                [id, value],
-              ) => [id, value.saved]),
+              items: [
+                ...[...owner.captures].map((
+                  [id, value],
+                ): [string, LegacyCapture] => [id, value.saved]),
+                ...legacy.map(({ messageID, draft }): [
+                  string,
+                  LegacyCapture,
+                ] => [messageID, { draft, waiting: true }]),
+              ],
             }]
-            : []
-        ),
+            : [];
+        }),
         reverts: reverts.snapshot(),
       };
     },
@@ -820,21 +727,40 @@ export function createDrafts(
         sends?: {
           key: string;
           revision: number;
-          items: [string, SavedCapture][];
+          items: [string, LegacyCapture][];
         }[];
         reverts: unknown;
       };
       for (const [key, draft] of snapshot.drafts) {
         values.set(key, newOwner(recover(draft), key));
       }
+      legacySends = [];
       for (const { key, revision, items } of snapshot.sends ?? []) {
         const owner = values.get(key);
         if (!owner) throw new Error("Captured send has no draft owner");
         owner.revision = revision;
-        for (const [id, saved] of items) {
-          const value = {
-            saved: { ...saved, draft: saved.draft && recover(saved.draft) },
+        for (const [id, legacy] of items) {
+          const draft = legacy.draft && recover(legacy.draft);
+          // An older version's send custody moves to the prompt owner once
+          // the reload is ready (adoptLegacySends). Nothing is resent or
+          // dropped; until then it stays here.
+          if (legacySendCapture(legacy) && prompts) {
+            if (draft && draftHasInput(draft)) {
+              legacySends.push({ key, messageID: id, draft });
+            }
+            continue;
+          }
+          const saved: SavedCapture = {
+            ...(legacy.source === undefined ? {} : { source: legacy.source }),
+            ...(draft ? { draft } : {}),
+            ...(legacy.offer?.cause === "deleted-close" ||
+                legacy.offer?.cause === "orphan"
+              ? { offer: { kind: "recoverable", cause: legacy.offer.cause } }
+              : legacy.offer
+              ? { offer: { kind: "recoverable" } }
+              : {}),
           };
+          const value = { saved };
           owner.captures.set(id, value);
           if (saved.offer) {
             offer(
@@ -853,6 +779,23 @@ export function createDrafts(
       changed();
     },
     reverts,
+    adoptLegacySends() {
+      if (!prompts) return;
+      legacySends = legacySends.filter(({ key, messageID, draft }) => {
+        try {
+          prompts.adopt({
+            messageID,
+            session: key,
+            phase: "sending",
+            content: draft,
+          });
+          return false;
+        } catch (cause) {
+          console.error("Legacy send upgrade diagnostic", cause);
+          return true;
+        }
+      });
+    },
     get,
     current,
     writer: (key) => writer(key),
@@ -866,7 +809,7 @@ export function createDrafts(
       values.set(key, owner);
       const park = (draft: Draft, reading?: object) => {
         const id = randomID();
-        const value: Capture = { saved: { draft, waiting: false }, reading };
+        const value: Capture = { saved: { draft }, reading };
         owner.captures.set(id, value);
         offer(key, owner, id, value, "recoverable", "deleted-close", false);
       };
@@ -882,38 +825,9 @@ export function createDrafts(
       changed();
     },
     captureSend(key, draft) {
-      const owner = values.get(key);
-      const writerIdentity = owner?.writer;
-      const revision = owner?.draft === draft ? owner.revision : undefined;
-      const captured = structuredClone(draft);
-      let taken = false;
       return {
-        draft: captured,
+        draft: structuredClone(draft),
         promptID: prompts?.draft(key)?.messageID,
-        accept() {
-          if (
-            taken || !owner || values.get(key) !== owner ||
-            owner.writer !== writerIdentity
-          ) return;
-          taken = true;
-          if (revision === owner.revision) writer(key)(clearDraft(owner.draft));
-        },
-        recovery: (id) => owner?.captures.get(id)?.recovery,
-        take(id, check, intent) {
-          if (
-            taken || !owner || values.get(key) !== owner ||
-            owner.writer !== writerIdentity || owner.captures.has(id)
-          ) return;
-          taken = true;
-          const vacancy = revision === owner.revision
-            ? revision + 1
-            : undefined;
-          owner.captures.set(id, {
-            saved: { draft: captured, vacancy, intent, waiting: true },
-          });
-          if (vacancy !== undefined) writer(key)(clearDraft(owner.draft));
-          return resumeSend(key, id, check);
-        },
       };
     },
     async recall(key, prompts, missing, persist, remove, stop) {
@@ -922,10 +836,10 @@ export function createDrafts(
       const owner = values.get(key) ?? newOwner(emptyDraft(), key);
       values.set(key, owner);
       const id = `recall:${first.messageID}`;
-      const draft = recalledPromptDraft(prompts, missing);
+      const draft = recalledInputDraft(prompts, missing);
       // The recovery record is written and read back before the server is
       // permitted to erase its copy. A lost response still leaves this copy.
-      const recovery: Capture = { saved: { draft, waiting: false } };
+      const recovery: Capture = { saved: { draft } };
       owner.captures.set(id, recovery);
       offer(key, owner, id, recovery, "recoverable");
       await persist();
@@ -938,20 +852,6 @@ export function createDrafts(
         writer(key)((current) => mergeRecalledDraft(current, draft));
       } else changed();
       return { accepted: recalled };
-    },
-    pendingSends: () =>
-      [...values].flatMap(([key, owner]) =>
-        [...owner.captures].flatMap(([messageID, { saved, check }]) =>
-          saved.waiting && !check
-            ? [{ key, messageID, intent: saved.intent }]
-            : []
-        )
-      ),
-    reconcileSend,
-    reconciledRecoveries(key) {
-      return this.recoveries(key).filter(({ cause }) =>
-        cause === "load-reconciliation"
-      );
     },
     orphanRecoveries() {
       void store.state.revision;
@@ -968,7 +868,6 @@ export function createDrafts(
         ),
       ];
     },
-    resumeSend,
     recoveries(key) {
       void store.state.revision;
       const owner = values.get(key);
@@ -1012,6 +911,34 @@ export function createDrafts(
     drop,
     subscribe: store.subscribe,
   };
+}
+
+/** The composer draft ledger inputs stand for: what recall and Edit put
+ * back. Shell commands return to shell mode; a command returns as typed, so
+ * the composer sends it as a command again. */
+export function recalledInputDraft(
+  inputs: readonly (OutboxInput | ComposerInput)[],
+  missing: ReadonlySet<string>,
+): Draft {
+  if (inputs.length && inputs.every((input) => input.kind === "shell")) {
+    const first = inputs[0] as Extract<ComposerInput, { kind: "shell" }>;
+    return {
+      ...emptyDraft(),
+      mode: "shell",
+      input: inputs.map((input) => (input as typeof first).command).join("\n"),
+      ...(first.agent === undefined ? {} : { agent: first.agent }),
+      ...(first.model === undefined ? {} : { model: first.model }),
+    };
+  }
+  return recalledPromptDraft(
+    inputs.map((input) => ({
+      parts: ledgerInputParts(input),
+      agent: input.agent,
+      model: input.model,
+      variant: input.kind === "shell" ? undefined : input.variant,
+    })),
+    missing,
+  );
 }
 
 export function recalledPromptDraft(

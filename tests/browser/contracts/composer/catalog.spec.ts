@@ -294,11 +294,11 @@ test.describe("input-referenced catalog", () => {
       );
       await expectPrimaryBlocked(send(page), "Previous message still sending");
       await expectPrompt(prompt(page), text);
+      // Prompt-ledger plan, addendum 1: every composer send is a ledger
+      // enqueue; a command is one of kind "command".
       const submissions = () =>
         frames.sent.filter(({ frame }) =>
-          ["session.prompt", "session.command", "session.shell"].includes(
-            frame.method ?? "",
-          )
+          frame.method === "session.outbox.enqueue"
         );
       expect(submissions()).toHaveLength(0);
       await state.queue(["Referenced command delivered."]);
@@ -306,19 +306,19 @@ test.describe("input-referenced catalog", () => {
       await expect(page.locator("[data-role=assistant] .otk-text"))
         .toHaveText("Referenced command delivered.");
       await expectPrompt(prompt(page), "");
-      if (state.controller.info!.version.startsWith("2.")) {
-        await expect(
-          page.locator(".otk-toast").filter({
-            hasText: "did not provide a way to confirm its message",
-          }),
-        ).toHaveCount(1);
-        await expect(page.getByRole("button", { name: "Check send" }))
-          .toBeVisible();
-      }
+      // D119: on opencode 2.x the command ran without a message ID; it is
+      // Started, with no false notice and nothing to check or resend.
+      await expect(
+        page.locator(".otk-toast").filter({
+          hasText: "did not provide a way to confirm its message",
+        }),
+      ).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Check send" }))
+        .toHaveCount(0);
       expect(submissions()).toHaveLength(1);
-      expect(submissions()[0].frame.method).toBe("session.command");
       expect(submissions()[0].frame.params).toMatchObject({
         sessionID: session.id,
+        kind: "command",
         command: "probe",
         arguments: "held catalog choice",
       });

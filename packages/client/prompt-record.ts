@@ -28,6 +28,9 @@ export interface LocalPromptRecord extends PromptIdentity {
     | "uncertain"
     | "recalling";
   content: Draft;
+  /** A command or shell command's exact input, for Send again; a prompt's
+   * input is its content. */
+  input?: import("@otk/protocol").ComposerInput;
   orphanSource?: string;
   reason?: string;
   afterRecall?: string;
@@ -159,7 +162,22 @@ export interface PromptRecords {
   parkOrphan(record: LocalPromptRecord, source: string): void;
   discardOrphan(record: LocalPromptRecord): boolean;
   updateDraft(session: string, content: Draft, retain: boolean): void;
-  send(messageID: string): boolean;
+  send(
+    messageID: string,
+    input?: import("@otk/protocol").ComposerInput,
+  ): boolean;
+  /** A send with no composer draft (a command from the palette): the browser
+   * holds it as an unacknowledged intent, already sending, until the
+   * ledger's receipt (D117). */
+  sendIntent(
+    session: string,
+    content: Draft,
+    input?: import("@otk/protocol").ComposerInput,
+  ): LocalPromptRecord;
+  /** One-time upgrade: a send saved by an older version becomes a Sending
+   * record for the prompt owner to resolve by native evidence. An existing
+   * record with that ID always wins. */
+  adopt(record: LocalPromptRecord): boolean;
   submit(
     messageID: string,
     enqueue: (
@@ -332,7 +350,12 @@ export function createPromptRecords(options: {
       : {};
   }
   function restore(saved: readonly PromptRecord[]): void {
-    records = new Map(saved.map((row) => [row.messageID, row]));
+    // Records adopted earlier in this load (an older version's sends) stay;
+    // a saved record wins on the same ID.
+    records = new Map([
+      ...records,
+      ...saved.map((row): [string, PromptRecord] => [row.messageID, row]),
+    ]);
     options.publish();
   }
   function updateDraft(session: string, content: Draft, retain: boolean): void {
@@ -371,12 +394,44 @@ export function createPromptRecords(options: {
     commit(next);
     return true;
   }
-  function send(messageID: string): boolean {
+  function send(
+    messageID: string,
+    input?: import("@otk/protocol").ComposerInput,
+  ): boolean {
     const row = records.get(messageID);
     const sending = row && sendingPrompt(row);
     if (!sending) return false;
     const next = new Map(records);
-    next.set(messageID, sending);
+    next.set(messageID, input ? { ...sending, input } : sending);
+    commit(next);
+    return true;
+  }
+  function sendIntent(
+    session: string,
+    content: Draft,
+    input?: import("@otk/protocol").ComposerInput,
+  ): LocalPromptRecord {
+    const row: LocalPromptRecord = {
+      messageID: ascendingID("msg"),
+      session,
+      ...custody(session),
+      phase: "sending",
+      content,
+      ...(input ? { input } : {}),
+    };
+    const next = new Map(records);
+    next.set(row.messageID, row);
+    commit(next);
+    return row;
+  }
+  function adopt(record: LocalPromptRecord): boolean {
+    if (records.has(record.messageID)) return false;
+    const next = new Map(records);
+    next.set(record.messageID, {
+      ...record,
+      ...custody(record.session),
+      phase: "sending",
+    });
     commit(next);
     return true;
   }
@@ -545,6 +600,8 @@ export function createPromptRecords(options: {
     discardOrphan,
     updateDraft,
     send,
+    sendIntent,
+    adopt,
     submit,
     failSend,
     receipt,

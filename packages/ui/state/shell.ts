@@ -13,12 +13,12 @@ import {
   createDisclosures,
   createDrafts,
   createInputGuard,
+  createLegacySendUpgrade,
   createListScopes,
   createLiveClock,
   createProjectRename,
   createPromptReloadReconciliation,
   createReload,
-  createReloadSends,
   createServerResources,
   createSessionActions,
   createSessionRename,
@@ -602,35 +602,6 @@ export function createShellState(
     revertReady: (target) => revert.ready(target),
     factory: solidState,
   });
-  const restoreSend = (
-    target: import("@otk/client").Selection,
-    saved: Parameters<ReturnType<typeof actions.delivery>["resume"]>[0],
-    intent?: import("@otk/client").ClientIntent,
-  ) => {
-    const delivery = actions.delivery(target);
-    const key = sessionKey(target.sidecarId, target.sessionID);
-    const id = "message" in saved ? saved.message.id : saved.messageID;
-    const outcome = drafts.resumeSend(
-      key,
-      id,
-      () => void delivery.checkSend(id),
-    );
-    const operation = intent && sidecars.connection(target.sidecarId).requests
-      .operations(target.sessionID)
-      .find(({ state }) =>
-        state.ref.clientID === intent.clientID && state.ref.key === intent.key
-      );
-    delivery.resume(
-      saved,
-      operation?.result as
-        | Promise<import("@otk/protocol").SubmissionReceipt | null>
-        | undefined,
-      outcome && {
-        outcome,
-        recovery: () => drafts.recoveries(key).find((draft) => draft.id === id),
-      },
-    );
-  };
   const rename = createSessionRename({
     rename: actions.rename,
     pendingWrites: actions.pendingWrites,
@@ -730,42 +701,11 @@ export function createShellState(
   });
   reload.register("helper-composer", navigation.composerReload);
   const reconciliation = connectStorageReconciliation(sidecars);
-  const reloadSends = createReloadSends({
-    drafts,
-    snapshot: actions.snapshotSends,
-    restore: restoreLifecycleSend,
-    source: (target) =>
-      resources.entry(target.sidecarId, target.sessionID)?.title ??
-        (hasServer(target.sidecarId)
-          ? "a deleted session"
-          : "a removed server"),
-  });
-  onCleanup(reload.register("send-lifecycle", reloadSends));
-  onCleanup(reload.register("transcripts", reloadSends.transcripts));
-  onCleanup(reconciliation.register("send-lifecycle", reloadSends));
-  function restoreLifecycleSend(
-    target: Selection,
-    saved: Parameters<SessionActions["restoreSend"]>[1],
-  ) {
-    if (saved.forwarded && saved.entry) {
-      restoreSend(target, saved.entry, saved.intent);
-      return;
-    }
-    const key = sessionKey(target.sidecarId, target.sessionID);
-    const id = saved.messageID;
-    const outcome = id && drafts.resumeSend(key, id, checkSavedSend);
-    function checkSavedSend() {
-      if (id) void actions.delivery(target).checkSend(id);
-    }
-    function savedRecovery() {
-      return drafts.recoveries(key).find((draft) => draft.id === id);
-    }
-    actions.restoreSend(
-      target,
-      saved,
-      outcome ? { outcome, recovery: savedRecovery } : undefined,
-    );
-  }
+  // Sends an older version saved become prompt records, which the prompt
+  // reconciliation below resolves by native evidence (D123).
+  const legacySends = createLegacySendUpgrade(() => drafts.prompts);
+  onCleanup(reload.register("send-lifecycle", legacySends.sends));
+  onCleanup(reload.register("transcripts", legacySends.transcripts));
   function onStorageFrame(
     id: string,
     frame: import("@otk/protocol").ServerFrame,
@@ -778,7 +718,6 @@ export function createShellState(
     await reconciliation.welcome(id);
   }
   onCleanup(resources.observe({ frame: onStorageFrame }));
-  void reload.ready.then(reloadSends.readCaptures);
   function reconcileRemovedServers() {
     reconciliation.reconcileRemoved(hasServer);
   }
@@ -808,8 +747,19 @@ export function createShellState(
     restore: restorePromptFromStorage,
   });
   onCleanup(reconciliation.register("prompts", reloadPrompts));
-  void reload.ready.then(reloadPrompts.read);
+  // Sends an older version saved join the prompt records once the reload can
+  // write them, before the prompt owner reads its records for evidence.
+  // Same hop as the read: storage reconciliation after a welcome must see
+  // the adopted records.
+  void reload.ready.then(() => {
+    upgradeLegacySends();
+    reloadPrompts.read();
+  });
   void reload.ready.then(reconcileRemovedServers).catch(navigation.fail);
+  function upgradeLegacySends() {
+    drafts.adoptLegacySends();
+    legacySends.adopt();
+  }
   function restorePromptFromStorage(
     ...args: Parameters<SessionActions["restorePrompt"]>
   ) {

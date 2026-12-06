@@ -33,7 +33,10 @@ for (const path of ["normal", "shell", "slash", "palette"] as const) {
       ),
     ).toBeUndefined();
     const before = Date.now(), start = frames.sent.length;
-    const unconfirmed = state.controller.info!.version.startsWith("2.") &&
+    // Prompt-ledger plan (D119): on opencode 2.x a command has no message ID
+    // OTK can match. It ran, so its record is Started: nothing offers to
+    // check or send it again, and native's message is its bubble.
+    const unidentified = state.controller.info!.version.startsWith("2.") &&
       (path === "slash" || path === "palette");
     for (let turn = 0; turn < 2; turn++) {
       const text = `Submission ${path} turn ${turn} completed.`;
@@ -47,18 +50,6 @@ for (const path of ["normal", "shell", "slash", "palette"] as const) {
         );
         await page.locator('[data-command="server.command:probe"]').click();
         await expect(page.locator("dialog[open]")).toHaveCount(0);
-        if (unconfirmed) {
-          const uncertainty = page.locator(".otk-toast").filter({
-            hasText: "did not provide a way to confirm its message",
-          });
-          await expect(uncertainty).toHaveCount(turn + 1);
-          await expect(
-            uncertainty.getByRole("button", {
-              name: "Check send",
-              exact: true,
-            }),
-          ).toHaveCount(turn + 1);
-        }
       } else {
         if (path === "shell") {
           await prompt(page).press("!");
@@ -72,24 +63,7 @@ for (const path of ["normal", "shell", "slash", "palette"] as const) {
             : `SUBMISSION-NORMAL-${turn}`,
         );
         await send(page).click();
-        if (unconfirmed) {
-          // WP1.9: uncertainty keeps the submitted input in custody, not in
-          // the fresh composer. Recovery only checks the existing send.
-          await expectPrompt(prompt(page), "");
-          await expect(
-            page.getByRole("button", { name: "Check send", exact: true }),
-          ).toHaveCount(turn + 1);
-          await expect(
-            page.locator(".otk-toast").filter({
-              hasText: "did not provide a way to confirm its message",
-            }),
-          ).toHaveCount(turn + 1);
-          await expect(
-            page.locator(".otk-composer-notice").filter({
-              hasText: "did not provide a way to confirm its message",
-            }),
-          ).toHaveCount(0);
-        } else await expectPrompt(prompt(page), "");
+        await expectPrompt(prompt(page), "");
       }
       if (path === "shell") {
         const shellRecord = `${
@@ -108,14 +82,26 @@ for (const path of ["normal", "shell", "slash", "palette"] as const) {
           }),
         ).toBeVisible();
       } else await reply(state, page, session.id, text);
-      if (unconfirmed && path === "slash" && turn === 0) {
+      // Axiom 4 correction (user feedback on landing 1): a prompt that
+      // started shows no delivery label; "Started" told the person nothing.
+      await expect(page.locator("[data-role=user] .otk-send-meta"))
+        .toHaveCount(0);
+      if (unidentified) {
+        await expect(
+          page.getByRole("button", { name: "Check send", exact: true }),
+        ).toHaveCount(0);
+        await expect(
+          page.getByRole("button", { name: "Send again", exact: true }),
+        ).toHaveCount(0);
+      }
+      if (unidentified && path === "slash" && turn === 0) {
         for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
           await state.product("prefs.set", { key: "theme", value: theme });
           await expect(page.locator("html")).toHaveAttribute(
             "data-otk-theme",
             theme,
           );
-          await info.attach(`send-unconfirmed-${theme}`, {
+          await info.attach(`command-started-${theme}`, {
             body: await page.screenshot({ fullPage: true }),
             contentType: "image/png",
           });
@@ -134,18 +120,22 @@ for (const path of ["normal", "shell", "slash", "palette"] as const) {
         page.locator(`[data-tab="${session.id}"]`),
       ).toHaveCount(0);
       const sent = frames.sent.slice(start).map(({ frame }) => frame);
-      const method = path === "shell"
-        ? "session.shell"
+      // Addendum 1: every composer send is one ledger enqueue, by kind.
+      const kind = path === "shell"
+        ? "shell"
         : path === "normal"
-        ? "session.outbox.enqueue"
-        : "session.command";
+        ? undefined
+        : "command";
       expect(sent.filter((frame) => frame.method === "tasks.promote"))
         .toHaveLength(0);
       expect(sent.filter((frame) => frame.method === "tasks.create"))
         .toHaveLength(0);
-      expect(sent.filter((frame) => frame.method === method)).toHaveLength(
-        turn + 1,
-      );
+      expect(
+        sent.filter((frame) =>
+          frame.method === "session.outbox.enqueue" &&
+          (frame.params as { kind?: string } | undefined)?.kind === kind
+        ),
+      ).toHaveLength(turn + 1);
       await expect.poll(() =>
         frames.sent.slice(start).filter(({ frame }) =>
           frame.method === "projects.visit"

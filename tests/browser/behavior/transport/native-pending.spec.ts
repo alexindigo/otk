@@ -2,10 +2,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expectPrompt, promptBox } from "../../support/prompt.ts";
-import {
-  expectPrimaryBlocked,
-  send as composerSend,
-} from "../../pages/primary-action.ts";
+import { send as composerSend } from "../../pages/primary-action.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, throughDuration, wire } from "../../fixtures/wire.ts";
@@ -170,23 +167,27 @@ test.describe("native shell", () => {
     await expect(page.locator(shell)).toContainText(
       "request-native-once",
     );
-    await expect(composerSend(page)).toHaveAttribute("aria-busy", "true");
-    await expect(composerSend(page)).toHaveAccessibleDescription(
-      /Running command/,
-    );
+    // Prompt-ledger plan, addendum 1: the shell command is a ledger record
+    // the server hands over. On 2.x the composer shows it running from that
+    // record; opencode 1.x reports its launch at once and shows the run
+    // only when native has it.
+    if (v2) {
+      await expect(composerSend(page)).toHaveAccessibleName("Stop");
+      await expect(composerSend(page)).toHaveAccessibleDescription(
+        /Running command/,
+      );
+    }
     await input.fill("New draft survives the old receipt");
+    const welcomes = () =>
+      frames.received.filter((frame) => frame.t === "welcome").length;
+    const before = welcomes();
     frames.close();
-    await expect.poll(() =>
-      frames.sent.some(({ frame }) => frame.t === "request.resume")
-    ).toBe(true);
+    await expect.poll(welcomes).toBeGreaterThan(before);
     await expectPrompt(input, "New draft survives the old receipt");
     await expect(page.locator(".otk-composer-dock [role=alert]"))
       .toHaveCount(0);
-    // The resumed receipt still owns the send; the new draft cannot add one.
-    await expectPrimaryBlocked(
-      composerSend(page),
-      "Previous message still sending",
-    );
+    // OTK holds no request for it, so nothing blocks the next Send; the
+    // reconnect never repeats the native effect.
     expect(
       (await state.observe<{ transport: { effects: number } }>()).transport
         .effects,
@@ -195,7 +196,6 @@ test.describe("native shell", () => {
       lease: state.lease.lease,
       action: "release",
     });
-    await expect(composerSend(page)).toHaveAttribute("aria-busy", "false");
     try {
       await expect(composerSend(page)).toBeEnabled();
     } finally {

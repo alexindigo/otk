@@ -122,10 +122,7 @@ Deno.test("session failure placement keeps operation errors and gaps out of dupl
       gaps: [{ failure: pageFailure }],
     },
     pageFailure,
-    delivery: {
-      ownsFailure: (id: string) => id === "from-send",
-      state: { receipts: [] },
-    },
+    ledger: { ownsFailure: (id: string) => id === "from-send" },
   };
   const result = sessionFailurePlacement(fixture);
   assertEquals(result.target, target);

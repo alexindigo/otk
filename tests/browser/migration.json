@@ -1834,22 +1834,22 @@
             {
               "runner": "playwright",
               "file": "tests/browser/behavior/composer/commands.spec.ts",
-              "testID": "composer.long-slash-retains-unconfirmed-and-newer-draft-until-real-completion"
+              "testID": "composer.long-slash-keeps-one-bubble-and-newer-draft-until-real-completion"
             }
           ],
           "retainedCoverage": {
             "themes": [
-              "original scenario (unchanged)"
+              "Prompt-ledger successor to the original retained-draft scenario"
             ],
             "states": [
-              "long slash retains the unconfirmed draft and keeps a new draft usable until the real turn completes"
+              "long slash keeps one bubble for the command and keeps a new draft usable until the real turn completes"
             ]
           },
           "lowerTierWitness": null,
           "activeOwner": {
             "runner": "playwright",
             "file": "tests/browser/behavior/composer/commands.spec.ts",
-            "testID": "composer.long-slash-retains-unconfirmed-and-newer-draft-until-real-completion"
+            "testID": "composer.long-slash-keeps-one-bubble-and-newer-draft-until-real-completion"
           },
           "verificationReceipt": {
             "kind": "old-new-batch",

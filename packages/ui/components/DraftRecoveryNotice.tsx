@@ -23,14 +23,7 @@ export default function DraftRecoveryNotice(
         kind: "info",
         text: orphan()
           ? `From ${recovery().source}`
-          : recovery().kind === "uncertain" ||
-              recovery().cause === "stop-unconfirmed"
-          ? "Submitted draft kept separately."
-          : `${
-            recovery().cause === "withdrawn"
-              ? "Stopped before it started. "
-              : ""
-          }Draft kept separately: ${
+          : `Draft kept separately: ${
             recovery().draft.editor?.text || recovery().draft.input.trim() ||
             recovery().draft.chips.map((chip) => chip.label).join(", ") ||
             "Empty draft"
@@ -40,12 +33,9 @@ export default function DraftRecoveryNotice(
             ? { label: "Put in composer", run: putInComposer }
             : undefined
           : {
-            label: recovery().kind === "uncertain"
-              ? "Check send"
-              : "Recover draft",
-            description: recovery().kind === "uncertain"
-              ? "Uncertain send - check whether the message was accepted."
-              : "Retained draft - load this text and its attachments into the composer.",
+            label: "Recover draft",
+            description:
+              "Retained draft - load this text and its attachments into the composer.",
             run: () => recovery().run(),
           },
       }}

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { readFile } from "node:fs/promises";
 import { expect } from "../../fixtures/evidence.ts";
+import { deliveryNoticeAction } from "../../pages/delivery-notice.ts";
 import { expectPrompt, promptValue } from "../../support/prompt.ts";
 import { hasSessionNativeWorkPatch } from "../../../support/inbox-work-patch.ts";
 import { assertPromptCustody } from "../../../support/prompt-custody.ts";
@@ -22,8 +23,8 @@ import {
   readyChips,
   sendPrompt,
   upload,
+  waitingLabel,
 } from "../../pages/composer.ts";
-import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { sessionContext } from "../../pages/sessions.ts";
 import {
   text as terminalText,
@@ -34,14 +35,6 @@ import {
   prompt,
   settledNativeReply,
 } from "../../pages/transcript.ts";
-
-/** Prompt ledger: no bare "Queued"; a waiting prompt names its reason. */
-const waitingLabel = new RegExp(
-  "^(Waiting in opencode's queue|Sends when the current reply finishes|" +
-    "Waiting for a turn boundary to switch model or agent|" +
-    "Waiting for this session's current operation to finish|" +
-    "Waiting for opencode to reconnect|Waiting for an earlier prompt)",
-);
 
 test.use({ profile: "revert-native" });
 
@@ -879,8 +872,11 @@ function encodeLegacyCheckpoint(value: unknown): unknown[] {
   return ["value", value];
 }
 
+// Prompt-ledger plan, addendum 1 (row 5): sends an older version saved become
+// prompt records, resolved by native evidence. Delivered input is retired;
+// absent input comes back with Edit. Nothing is resent automatically.
 test(
-  "composer.reload-recovers-absent-forwarded-send-with-queued-input",
+  "composer.reload-recovers-absent-sends-from-an-older-version-without-resending",
   tags,
   async ({
     isolatedState: state,
@@ -899,7 +895,6 @@ test(
       "The second queued follow-up.",
     ];
     const delivered = "A previously delivered prompt must not be replayed.";
-    const answers = ["The first follow-up ran.", "The second follow-up ran."];
     const target = { sidecarId: "local", sessionID: id };
     const sessionKey = `local/${id}`;
     const clientID = crypto.randomUUID();
@@ -984,45 +979,48 @@ test(
     if (state.controller.info!.version === "2.2.6") {
       expect(await state.native(`/session/${id}/inbox`)).toEqual([]);
     }
-    for (const answer of answers) await state.queue([answer]);
     frames.hold((frame, request) =>
       frame.t === "request.result" && request?.method === "storage.reconcile"
     );
     await page.reload();
 
-    const recover = page.getByRole("button", {
-      name: "Recover draft",
-      exact: true,
+    const absent = [stranded, ...followups].map((text) =>
+      page.locator("[data-role=user]").filter({ hasText: text })
+    );
+    const notSent = page.locator("[data-role=user]").filter({
+      hasText: "Not sent",
     });
     await expect.poll(() => frames.held.length).toBeGreaterThan(0);
-    await expect(recover).toHaveCount(0);
+    await expect(notSent).toHaveCount(0);
     await input(page).fill("Editable before reconciliation");
     await expectPrompt(input(page), "Editable before reconciliation");
     await input(page).fill("");
     expect(await nativeUsers()).toEqual([deliveredID]);
     frames.release();
-    await expect(
-      recover,
-      "the absent forwarded send is recoverable after reload",
-    )
-      .toBeVisible();
+    for (const bubble of absent) {
+      await expect(
+        bubble,
+        "an absent older send is recoverable after reload",
+      ).toContainText("Not sent");
+    }
+    await expect(notSent).toHaveCount(absent.length);
     await expect(page.getByRole("button", { name: "Check send", exact: true }))
       .toHaveCount(0);
     await expectPrompt(input(page), "");
-    for (const answer of answers) await settledNativeReply(state, id, answer);
-    expect((await nativeUsers()).sort()).toEqual(ids.slice(1).sort());
+    // Nothing was resent: native still has only the delivered prompt.
+    expect(await nativeUsers()).toEqual([deliveredID]);
     expect(
       frames.sent.filter(({ frame }) =>
         frame.ref?.key === intents[0].key && frame.t === "request" ||
-        [ids[0], deliveredID].includes(String(frame.params?.messageID)) &&
+        ids.includes(String(frame.params?.messageID)) &&
           ["session.prompt", "session.outbox.enqueue"].includes(
             frame.method ?? "",
           )
       ),
     ).toEqual([]);
-    await recover.click();
+    await (await deliveryNoticeAction(absent[0], "Edit")).click();
     await expectPrompt(input(page), stranded);
-    await expect(recover).toHaveCount(0);
+    await expect(absent[0]).toHaveCount(0);
   },
 );
 
@@ -1080,17 +1078,14 @@ test(
       name: "Put in composer",
       exact: true,
     });
-    await expect(put).toHaveCount(2);
-    const deletedNotice = page.getByRole("button", {
-      name: "Discard",
-      exact: true,
-    });
+    // Prompt-ledger plan, addendum 1: older sends are prompt records. A
+    // removed server's send is offered as an orphan draft; a deleted
+    // session's send stays that session's own recoverable prompt (D117).
+    await expect(put).toHaveCount(1);
     await expect(page.getByText("From a removed server", { exact: true }))
       .toHaveCount(1);
     await expect(page.getByText("From a deleted session", { exact: true }))
-      .toHaveCount(1);
-    await deletedNotice.last().click();
-    await expect(put).toHaveCount(1);
+      .toHaveCount(0);
     await page.context().grantPermissions([
       "clipboard-read",
       "clipboard-write",
@@ -1162,7 +1157,7 @@ test(
   },
 );
 
-test("composer.unavailable-send-reload-notice-once", tags, async ({
+test("composer.unavailable-send-reload-recovers-once", tags, async ({
   isolatedState: state,
   page,
 }) => {
@@ -1223,36 +1218,17 @@ test("composer.unavailable-send-reload-notice-once", tags, async ({
     sessionStorage.setItem("test-seeded-unavailable-send", "yes");
     sessionStorage.setItem(`otk.reload.v1:${new URL("/api/", origin)}`, saved);
   }, { saved, origin: state.url });
+  // Prompt-ledger plan, addendum 1 (row 5): the older send with input is a
+  // prompt record kept with its (missing) session (D117), never a repeated
+  // notice. Sends that saved no input have nothing to recover.
   const notices = page.locator(".otk-toast").filter({
     has: page.getByText("Prompt not sent", { exact: true }),
   });
   await page.reload();
-  await expect(notices).toHaveCount(2);
-  const { card: known } = await expectOtkNotice(page, {
-    title: "Prompt not sent",
-    text: "Release notes",
-    kind: "warning",
-    lifetime: "sticky",
-  });
-  await expect(known.locator(".otk-toast-project-name")).toBeVisible();
-  await expect(known.locator(".otk-toast-task")).toHaveText(task);
-  await expect(known.locator(".otk-toast-session")).toHaveText("Release notes");
-  const { card: notice, close } = await expectOtkNotice(page, {
-    title: "Prompt not sent",
-    text: "Unknown session",
-    kind: "warning",
-    lifetime: "sticky",
-    reason: "The page reloaded before this message was sent.",
-    inspectDetails: async (details) => {
-      await expect(details.getByText(missing, { exact: true })).toBeVisible();
-    },
-  });
-  await expect(notice).not.toContainText(missing);
-  await close.click();
-  await expect(notice).toHaveCount(0);
+  await expect(input(page)).toBeAttached();
+  await expect(notices).toHaveCount(0);
   await page.reload();
   await expect(input(page)).toBeAttached();
-  // Leaving the other notice open is not permission to publish it again.
   await expect(notices).toHaveCount(0);
   // D117: preserve the legacy recovery witness in the new write-through owner.
   const checkpoint = await page.evaluate(() =>

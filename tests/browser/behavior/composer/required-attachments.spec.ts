@@ -79,19 +79,18 @@ for (const mode of ["prompt", "command"] as const) {
           await expect(failure.locator(".otk-failure-target")).toHaveCount(0);
           const rejected = page.locator(
             '[data-role="user"][data-send-state="failed"]',
-          ).filter({ hasText: "Review" });
-          if (mode === "prompt") {
-            // D116/addendum 2: the rejected input moves back only on Edit.
-            await expect(rejected).toContainText("Not sent");
-            await expectPrompt(prompt(page), "");
-          } else expect(await readDraft()).toEqual(original);
+          ).filter({ hasText: mode === "command" ? "/probe" : "Review" });
+          // D116/addendum 2: the rejected input moves back only on Edit. A
+          // command is the same record (prompt-ledger plan, addendum 1).
+          await expect(rejected).toContainText("Not sent");
+          await expectPrompt(prompt(page), "");
           expect((await state.observe<{ requests: unknown[] }>()).requests)
             .toHaveLength(0);
           expect(await messages(state, session.id)).toEqual([]);
           const request = frames.sent.filter(({ frame }) =>
-            frame.method === (mode === "prompt"
-              ? "session.outbox.enqueue"
-              : "session.command")
+            frame.method === "session.outbox.enqueue" &&
+            (frame.params as { kind?: string } | undefined)?.kind ===
+              (mode === "prompt" ? undefined : "command")
           ).at(-1)!.frame;
           expect(request).toBeDefined();
           await expect.poll(() =>
@@ -101,15 +100,13 @@ for (const mode of ["prompt", "command"] as const) {
             ).at(-1)
           ).toMatchObject({
             t: "request.result",
-            outcome: { ok: mode === "prompt" },
+            outcome: { ok: true },
           });
           await openSession(state, page, other.id);
           await expectPrompt(prompt(page), "");
           await openSession(state, page, session.id);
-          if (mode === "prompt") {
-            await (await deliveryNoticeAction(rejected, "Edit")).click();
-            await expect(rejected).toHaveCount(0);
-          }
+          await (await deliveryNoticeAction(rejected, "Edit")).click();
+          await expect(rejected).toHaveCount(0);
           // The route and transcript can settle before the composer rebinds.
           await expect.poll(readDraft).toEqual(original);
           if (fault === "missing") {
@@ -118,28 +115,17 @@ for (const mode of ["prompt", "command"] as const) {
           await state.queue(["Every attachment received."]);
           await send(page).click();
           await reply(state, page, session.id, "Every attachment received.");
-          if (
-            mode === "command" &&
-            state.controller.info!.version.startsWith("2.")
-          ) {
-            await expectPrompt(prompt(page), "");
-            await expect(chips(page)).toHaveCount(0);
-            await expect(
-              page.locator(".otk-toast").filter({
-                hasText: "did not provide a way to confirm its message",
-              }),
-            ).toHaveCount(1);
-            await expect(
-              page.locator(".otk-composer-notice").filter({
-                hasText: "did not provide a way to confirm its message",
-              }),
-            ).toHaveCount(0);
-            await expect(page.getByRole("button", { name: "Check send" }))
-              .toBeVisible();
-          } else {
-            await expectPrompt(prompt(page), "");
-            await expect(chips(page)).toHaveCount(0);
-          }
+          await expectPrompt(prompt(page), "");
+          await expect(chips(page)).toHaveCount(0);
+          // D119: a command that ran is Started; no false "could not
+          // confirm" notice and nothing to check.
+          await expect(
+            page.locator(".otk-toast").filter({
+              hasText: "did not provide a way to confirm its message",
+            }),
+          ).toHaveCount(0);
+          await expect(page.getByRole("button", { name: "Check send" }))
+            .toHaveCount(0);
           const requests =
             (await state.observe<{ requests: { messages: unknown }[] }>())
               .requests;

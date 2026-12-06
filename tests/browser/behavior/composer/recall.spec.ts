@@ -2,20 +2,19 @@
 import { expectPrompt } from "../../support/prompt.ts";
 import { send } from "../../pages/primary-action.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
+import { deliveryNoticeAction } from "../../pages/delivery-notice.ts";
 import { isolatedTest } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
-import { chips, messages, prompt, reply } from "../../pages/composer.ts";
+import {
+  chips,
+  messages,
+  prompt,
+  reply,
+  waitingLabel,
+} from "../../pages/composer.ts";
 import { settledNativeReply } from "../../pages/transcript.ts";
 import { readdir, readFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
-
-/** Prompt ledger: no bare "Queued"; a waiting prompt names its reason. */
-const waitingLabel = new RegExp(
-  "^(Waiting in opencode's queue|Sends when the current reply finishes|" +
-    "Waiting for a turn boundary to switch model or agent|" +
-    "Waiting for this session's current operation to finish|" +
-    "Waiting for opencode to reconnect|Waiting for an earlier prompt)",
-);
 
 const image =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
@@ -383,9 +382,8 @@ test("composer.deleted-recall-rejects-with-complete-draft-and-no-send", {
   await expect(failed.getByText(/Not sent: Attachment unavailable/))
     .toBeVisible();
   await expectPrompt(prompt(page), "");
-  await failed.getByRole("button", { name: "More actions", exact: true })
-    .click();
-  await page.getByRole("menuitem", { name: "Edit", exact: true }).click();
+  // Inline when the notice has room, else under More actions.
+  await (await deliveryNoticeAction(failed, "Edit")).click();
   await expect(failed).toHaveCount(0);
   await expectPrompt(prompt(page), "Keep this recalled draft");
   await expect(chips(page)).toHaveCount(1);

@@ -1292,7 +1292,7 @@ export default function Shell(
                                         prefs: () => toggles.state.prefs,
                                         dirty: () => {},
                                         act: (action) => action(),
-                                        submit: unavailable,
+                                        send: unavailable,
                                         history: () => Promise.resolve([]),
                                         attachments: unavailable,
                                       }}
@@ -1467,7 +1467,7 @@ export default function Shell(
                                   transcript: session.transcript?.state ??
                                     { messageIDs: [] },
                                   pageFailure: session.state.error,
-                                  delivery: ports.delivery,
+                                  ledger: ports.ledger,
                                 }),
                               });
                               return (
@@ -1557,16 +1557,8 @@ export default function Shell(
                                           mount={mountTranscriptLayer}
                                         />
                                       }
-                                      draftRecoveries={[
-                                        ...drafts.orphanRecoveries(),
-                                        ...drafts
-                                          .reconciledRecoveries(
-                                            sessionKey(
-                                              target.sidecarId,
-                                              target.sessionID,
-                                            ),
-                                          ),
-                                      ]}
+                                      draftRecoveries={drafts
+                                        .orphanRecoveries()}
                                       draftRecoveryDestination={draftKey()}
                                       executionOwner={resources.executionOwner(
                                         target.sidecarId,

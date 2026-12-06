@@ -45,6 +45,8 @@ export const v1PromptDelivery: PromptDeliveryCapability = {
   steer: false,
   recall: "before-handoff",
   interruptScope: "session-and-task-jobs",
+  commandIdentity: true,
+  shellPrompt: true,
 };
 
 export function prompt(
