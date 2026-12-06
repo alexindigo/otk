@@ -260,7 +260,6 @@ export default function Popover(props: {
           if (ports.keyboard) {
             ports.keyboard.focusOwner.surfaceClosed(
               origin,
-              false,
               options,
               ownedFocus,
             );
@@ -645,7 +644,7 @@ export default function Popover(props: {
                   afterFocusLayout(() => {
                     if (!active && invoker.isConnected) {
                       if (ports.keyboard) {
-                        ports.keyboard.focusOwner.surfaceClosed(invoker, false);
+                        ports.keyboard.focusOwner.surfaceClosed(invoker);
                       } else focusControl(invoker);
                     }
                   });

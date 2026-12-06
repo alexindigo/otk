@@ -78,7 +78,7 @@ export default function ContextMenu(
           (dispatcher?.focusOwner.modality() ?? reason) === "keyboard",
       };
       if (dispatcher) {
-        dispatcher.focusOwner.surfaceClosed(focused, false, options);
+        dispatcher.focusOwner.surfaceClosed(focused, options);
       } else focusControl(focused, options);
     };
     origin.dispatchEvent(
