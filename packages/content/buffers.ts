@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { randomID } from "@otk/protocol";
-import type { ContentOp, Message, Part } from "@otk/protocol";
+import type { ContentOp, Message, Part, PendingMarkdown } from "@otk/protocol";
 import { StreamingMarkdown } from "./stream.ts";
 
 type StreamingPart = Extract<Part, { kind: "text" | "reasoning" }>;
@@ -18,6 +18,7 @@ interface ActivePart {
   recovering: boolean;
   trustedLength: number;
   replacement: boolean;
+  released: boolean;
   timer?: ReturnType<typeof setTimeout>;
 }
 
@@ -32,9 +33,21 @@ function publishLines(active: ActivePart, final = false): boolean {
   const end = final || active.shell.kind !== "text"
     ? raw.length
     : Math.max(lf, cr) + 1;
-  if (end <= from) return false;
-  active.lineBatch.append(raw.slice(from, end));
-  return true;
+  if (end > from) {
+    active.lineBatch.append(raw.slice(from, end));
+    active.released = final;
+    return true;
+  }
+  if (!final || active.released) return false;
+  const changed = pendingMarkdown(active) !== undefined;
+  active.released = true;
+  return changed;
+}
+
+function pendingMarkdown(active: ActivePart): PendingMarkdown | undefined {
+  if (active.released) return;
+  const { settled, pending } = active.lineBatch.splitSettled(true);
+  if (pending) return { from: settled.length, text: pending };
 }
 
 /** Owns authoritative unfinished text independently of its current viewers. */
@@ -165,7 +178,8 @@ export class StreamBuffers {
       this.remove(part.id);
       active = undefined;
     }
-    const shell = { ...part, blocks: [] };
+    const { pending: _pending, ...fields } = part;
+    const shell = { ...fields, blocks: [] };
     if (active) {
       if (
         replacement && (!active.replacement && !active.recovering ||
@@ -179,6 +193,7 @@ export class StreamBuffers {
         active.stream.replace(text);
         if (!text.startsWith(active.lineBatch.text)) {
           active.lineBatch.replace("");
+          active.released = false;
         }
         active.recovering = false;
         active.replacement = replacement;
@@ -204,6 +219,7 @@ export class StreamBuffers {
         recovering: false,
         trustedLength: text.length,
         replacement,
+        released: false,
       };
       publishLines(next);
       this.#parts.set(part.id, next);
@@ -261,11 +277,13 @@ export class StreamBuffers {
       });
       return;
     }
+    const pending = pendingMarkdown(active);
     emit(active.sessionID, {
       op: "part.blocks",
       messageID: active.messageID,
       partID: active.shell.id,
       ...active.lineBatch.flush(),
+      ...(pending ? { pending } : {}),
       stream: this.#stamp(active, true),
       baseVersion,
       lastOutput: active.lastChunk,
@@ -293,7 +311,7 @@ export class StreamBuffers {
       active.messageID !== messageID
     ) return;
     active.stream.replace(text);
-    const { stream: _stream, ...shell } = part;
+    const { stream: _stream, pending: _pending, ...shell } = part;
     const finished = { ...shell, blocks: active.stream.finish().blocks };
     this.remove(part.id);
     return finished;
@@ -352,11 +370,13 @@ export class StreamBuffers {
       ((sessionID !== undefined && active.sessionID !== sessionID) ||
         (messageID !== undefined && active.messageID !== messageID))
     ) return;
+    const pending = live && active ? pendingMarkdown(active) : undefined;
     return active
       ? {
         part: {
           ...active.shell,
           blocks: (live ? active.lineBatch : active.stream).snapshot().blocks,
+          ...(pending ? { pending } : {}),
           stream: this.#stamp(active, live),
         },
         lastChunk: active.lastChunk,
