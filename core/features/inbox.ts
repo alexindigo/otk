@@ -658,7 +658,6 @@ export class InboxFeature implements FrameSource {
       undefined,
       (directories, revised) => {
         this.projectOrder.admit(this.user, directories, revised);
-        if (revised) this.programs?.identityChanged(this.user);
       },
     );
     this.index.hierarchy.configure(

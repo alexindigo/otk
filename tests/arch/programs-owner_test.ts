@@ -38,3 +38,26 @@ Deno.test("D83/D84: only ProjectPrograms writes membership; the client borrows i
   const replica = await read("packages/client/programs.ts");
   assertMatch(replica, /Object\.entries\(next\.members\)/);
 });
+
+Deno.test("D85/D128: automatic programs borrow only the project evidence owner", async () => {
+  const read = (path: string) =>
+    Deno.readTextFile(new URL(`../../${path}`, import.meta.url));
+  const program = await read("core/features/programs.ts");
+  assertMatch(
+    program,
+    /deriveProgram\(\s*\{ chosen: chosen\.get\(id\) \},\s*\(\) => this\.identity\.owner\(root\)/,
+  );
+  assertMatch(program, /identity\.listen\(/);
+  assertFalse(
+    /\b(?:Deno|CheckoutRepositories|remoteKey|checkout_remotes|gitRepository|readSshAliases)\b/
+      .test(program),
+  );
+  for (const [path, source] of await productionSources()) {
+    if (path.startsWith("packages/harness-opencode")) {
+      assertFalse(
+        /\b(?:CheckoutRepositories|reconcileProjectEvidence)\b/.test(source),
+        path,
+      );
+    }
+  }
+});
