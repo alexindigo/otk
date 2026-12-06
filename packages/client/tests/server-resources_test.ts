@@ -482,12 +482,12 @@ Deno.test("programs and project order jointly gate rows per sidecar; roots borro
     f.receive("remote", {
       ...membership,
       revision: 2,
-      members: { "/p": { program: null, by: "user" } },
+      members: {},
     });
-    assertEquals(row(), [["local", { id: "first", by: "user" }], ["remote", {
-      id: null,
-      by: "user",
-    }]]);
+    assertEquals(row(), [
+      ["local", { id: "first", by: "user" }],
+      ["remote", undefined],
+    ]);
   } finally {
     f.resources.stop();
   }

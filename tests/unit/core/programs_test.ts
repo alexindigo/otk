@@ -20,7 +20,10 @@ import {
   SessionOwners,
   sessionOwnersMigrations,
 } from "@otk/store";
-import { ProjectPrograms } from "../../../core/features/programs.ts";
+import {
+  effectiveProgram,
+  ProjectPrograms,
+} from "../../../core/features/programs.ts";
 import { ProgramContainerRuntime } from "../../../core/features/program-container-runtime.ts";
 import { PlacementResolver } from "../../../core/placement.ts";
 import { InstanceRegistry } from "../../../core/instances.ts";
@@ -72,7 +75,53 @@ async function setup(runtime?: ProgramContainerRuntime) {
 const other = { kind: "other", id: "other" } as const;
 const mode = ["inherit", "host", "container"] as const;
 
-test("program delete receipts witness both D84 membership outcomes", async () => {
+test("effectiveProgram derives only when the choice is empty and auto is on", () => {
+  const unexpectedOwnerLookup = () => {
+    throw new Error("Unexpected owner lookup");
+  };
+  assertEquals(effectiveProgram("manual", true, unexpectedOwnerLookup), {
+    program: "manual",
+    by: "user",
+  });
+  assertEquals(
+    effectiveProgram(undefined, false, unexpectedOwnerLookup),
+    undefined,
+  );
+  assertEquals(effectiveProgram(undefined, true, () => "owner"), {
+    program: "owner",
+    by: "auto",
+  });
+  assertEquals(effectiveProgram(undefined, true, () => undefined), undefined);
+});
+
+test("D129: a program choice survives regrouping until cleared", async () => {
+  const { programs, order, a, b, close } = await setup();
+  try {
+    const noRemote = order.create("u", "/local");
+    const frame = () => programs.frame("u");
+    programs.setAuto("u", true);
+    const zeta = frame().members[a].program!;
+    const alpha = frame().members[b].program!;
+    assertEquals(frame().members[noRemote], undefined);
+    programs.assign("u", { project: a, program: alpha });
+    for (const auto of [false, true]) {
+      programs.setAuto("u", auto);
+      assertEquals(frame().members[a], { program: alpha, by: "user" });
+      assertEquals(
+        frame().members[b],
+        auto ? { program: alpha, by: "auto" } : undefined,
+      );
+    }
+    programs.assign("u", { project: a, program: null });
+    assertEquals(frame().members[a], { program: zeta, by: "auto" });
+    programs.delete("u", zeta);
+    assertEquals(frame().members[a], undefined);
+  } finally {
+    close();
+  }
+});
+
+test("program delete receipts apply D129 fallback and D84 owner dismissal", async () => {
   const { programs, db, a, b, close } = await setup();
   try {
     const rpc = new RpcRegistry(stub(), db);
@@ -90,7 +139,9 @@ test("program delete receipts witness both D84 membership outcomes", async () =>
     programs.assign("u", { project: b, program: zeta.id });
     const automatic = (await remove(zeta.id)).projection?.programs;
     assertEquals(automatic, programs.frame("u"));
-    assertEquals(automatic!.members[b], { program: null, by: "user" });
+    const alpha = automatic!.programs.find((row) => row.owner === "alpha")!;
+    assertEquals(automatic!.members[b], { program: alpha.id, by: "auto" });
+    assertEquals(automatic!.members[a], undefined);
   } finally {
     close();
   }
@@ -542,11 +593,10 @@ test("programs honor explicit choices and stable automatic admission", async () 
     const zeta = frame().programs[1].id;
     assertEquals(frame().programs.map((p) => p.name), ["Manual", "zeta"]);
     assertEquals(frame().members, {
-      [a]: { program: null, by: "user" },
+      [a]: { program: zeta, by: "auto" },
       [b]: { program: manual, by: "user" },
       [c]: { program: zeta, by: "auto" },
     });
-    programs.unassign("u", a);
     programs.unassign("u", b);
     assertEquals(frame().members[a], { program: zeta, by: "auto" });
     assertEquals(frame().programs.map((p) => p.name), [
@@ -577,7 +627,7 @@ test("programs honor explicit choices and stable automatic admission", async () 
     programs.delete("u", zeta);
     assertEquals([a, b, c].map((id) => frame().members[id]?.program ?? null), [
       null,
-      null,
+      alpha,
       null,
     ]);
     programs.setAuto("u", false);
@@ -586,10 +636,14 @@ test("programs honor explicit choices and stable automatic admission", async () 
     owners.set("/d", "zeta");
     programs.identityChanged("u");
     assertEquals(frame().members[d]?.program ?? null, null);
-    assertEquals(frame().programs.map((p) => p.name), ["Manual"]);
+    assertEquals(frame().programs.map((p) => p.name), ["alpha", "Manual"]);
     owners.set("/d", "new-owner");
     programs.identityChanged("u");
-    assertEquals(frame().programs.map((p) => p.name), ["Manual", "new-owner"]);
+    assertEquals(frame().programs.map((p) => p.name), [
+      "alpha",
+      "Manual",
+      "new-owner",
+    ]);
     assertEquals(programs.frame("other").programs, []);
   } finally {
     close();
