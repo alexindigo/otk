@@ -18,6 +18,7 @@ import {
   type Draft,
   type DraftChange,
   hasDraftContent,
+  insertChip,
   serialize,
 } from "./prompt/model.ts";
 import { createCompletion } from "./prompt/Completion.tsx";
@@ -46,7 +47,6 @@ import { bindPrimaryAction } from "../state/primary-action.ts";
 import ComposerFooter from "./prompt/footer/ComposerFooter.tsx";
 import { bindComposerFooter } from "./prompt/footer-binding.ts";
 import {
-  becameEditorReady,
   composerAnnouncementProgress,
   composerPlaceholder,
   composerSendSource,
@@ -55,6 +55,10 @@ import {
   submitControlHelp,
   submitRoute,
 } from "./prompt/composer-rules.ts";
+import {
+  composerReveal,
+  observeComposerVisibility,
+} from "./prompt/focus-visibility.ts";
 
 const INTERRUPT_WINDOW_MS = 5000;
 const JOIN_LABEL = "Join the conversation";
@@ -104,11 +108,22 @@ export default function Composer(
       toEnd: () => text?.select(draftCaret(props.value.input.length)),
     };
   };
-  const focus = (event: ComposerFocusEvent) => focusOwner.composer(event, home);
+  let focusBinding: ReturnType<typeof focusOwner.bindComposerFocus> | undefined;
+  let visibility: ReturnType<typeof observeComposerVisibility> | undefined;
+  const focus = (event: ComposerFocusEvent) => focusBinding?.request(event);
   onSettled(() => {
-    const release = focusOwner.home(home);
-    focus("ready");
-    return release;
+    const stop = ports.keyboard
+      ? undefined
+      : keyboard.start(document, () => true);
+    const binding = focusOwner.bindComposerFocus(home, (empty) => {
+      visibility?.sample();
+      if (empty && shown) focus("visible");
+    });
+    focusBinding = binding;
+    return () => {
+      binding.release();
+      stop?.();
+    };
   });
   const hints = commandHints({ commands: ports.commands, keyboard });
   const submitTitle = () => {
@@ -213,12 +228,26 @@ export default function Composer(
     }
   };
   const completion = createCompletion(ctx, features);
-  const focusReady = createMemo(() =>
-    editorIsReady(editable(), props.value.editor)
+  let shown = false;
+  function visibilityChanged(visible: boolean, attention = false) {
+    const reveal = composerReveal(shown, visible, attention);
+    shown = reveal.visible;
+    if (reveal.focus) focus("visible");
+  }
+  const focusEditor = createMemo(() =>
+    editorIsReady(editable(), props.value.editor) ? text?.root() : undefined
   );
-  createEffect(focusReady, (ready, previouslyReady) => {
-    if (becameEditorReady(ready, previouslyReady)) focus("ready");
-  });
+  createEffect(
+    focusEditor,
+    (editor) => {
+      visibilityChanged(false);
+      visibility = editor
+        ? observeComposerVisibility(editor, visibilityChanged)
+        : undefined;
+      const observation = visibility;
+      return () => observation?.disconnect();
+    },
+  );
   const facts = (draft: PromptProps["value"]) => ({
     active,
     suspended: !editable(),
@@ -325,6 +354,26 @@ export default function Composer(
     category: "Prompt",
     enabled: editable,
     run: () => ctx.focus("explicit"),
+  });
+  ownedCommand<{ text: string; label: string }, void>(ports, {
+    id: "prompt.insert-terminal-selection",
+    title: "Insert terminal selection in the draft",
+    category: "Prompt",
+    userFacing: false,
+    arguments: {
+      type: "object",
+      properties: { text: { type: "string" }, label: { type: "string" } },
+    },
+    run: (_context, { text, label }) => {
+      // Preserve the draft update while input is suspended, as the shell did.
+      write((draft) =>
+        insertChip(draft, draft.input.length, draft.input.length, label, {
+          kind: "text",
+          text,
+        })
+      );
+      focus("terminal-add");
+    },
   });
   ownedCommand(ports, {
     id: "prompt.submit",
@@ -528,7 +577,7 @@ export default function Composer(
           caret: setCaret,
           onPaste: paste,
           onBlur: primary.cancelEnter,
-          onRepaint: focusOwner.repaint,
+          onRepaint: (prior, apply) => focusBinding?.repaint(prior, apply),
           onKeyDown: keyDown,
         }}
       />

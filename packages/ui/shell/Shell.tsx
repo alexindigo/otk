@@ -363,7 +363,7 @@ export default function Shell(
         if (movedToSheet) focusControl(panelToggle, { preventScroll: true });
       } else if (previous?.sheet) {
         if (movedToSheet || document.activeElement === document.body) {
-          keyboard.focusOwner.surfaceClosed(sheetOrigin, true, {
+          keyboard.focusOwner.surfaceClosed(sheetOrigin, {
             preventScroll: true,
           });
         }
@@ -983,6 +983,12 @@ export default function Shell(
             draftImages,
             showDraft: leaveSheet,
             addToPrompt: (text, label) => {
+              const command = "prompt.insert-terminal-selection";
+              const args = { text, label };
+              if (commands.enabled(command, undefined, args)) {
+                void commands.run(command, args).catch(fail);
+                return;
+              }
               const write = drafts.writer(draftKey());
               write((current) =>
                 insertChip(
@@ -993,7 +999,6 @@ export default function Shell(
                   { kind: "text", text },
                 )
               );
-              keyboard.focusOwner.composer("terminal-add");
             },
             project,
             entries,
