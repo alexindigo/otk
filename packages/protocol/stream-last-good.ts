@@ -57,9 +57,11 @@ export function retainStreamPart(previous: Part | undefined, next: Part): Part {
   const replacement = previous.stream?.mode === "replace" &&
     next.stream?.recovering;
   if (!replacement && length(next) >= length(previous)) return next;
+  const { pending: _pending, ...shell } = next;
   return {
-    ...next,
+    ...shell,
     blocks: previous.blocks,
+    ...(previous.pending ? { pending: previous.pending } : {}),
     ...(next.stream
       ? {
         stream: {

@@ -15,7 +15,7 @@ import {
   useContext,
 } from "solid-js";
 import { dynamic } from "@solidjs/web";
-import type { Block, Inline } from "@otk/protocol";
+import type { Block, Inline, PendingMarkdown } from "@otk/protocol";
 import { hrefPath, pathSegments, textRuns } from "@otk/client";
 import CodeBlock from "./CodeBlock.tsx";
 import InlineImage from "./InlineImage.tsx";
@@ -27,7 +27,11 @@ import { contextTarget } from "./context-target.ts";
 import { TEXT_SNIPPET } from "../features/content-target.ts";
 import { useContentIdentity } from "../features/transcript-context.tsx";
 import { framePublication } from "../features/frame-publication.ts";
-import { type ProseRecord, retainProseRecords } from "./prose-records.ts";
+import {
+  proseContentKeys,
+  type ProseRecord,
+  retainProseRecords,
+} from "./prose-records.ts";
 
 function ProseRows<T>(props: {
   items: readonly T[];
@@ -416,25 +420,39 @@ function BlockList(
 /** Own prose paint and presentation; recursive blocks share this single boundary. */
 export default function Blocks(props: {
   blocks: Block[];
+  /** Text parts publish one exact block array and its open display edge. */
+  pending?: PendingMarkdown;
+  settledMarkdown?: boolean;
   streaming?: boolean;
   conceal?: boolean;
   prompt?: boolean;
 }): import("solid-js").Element {
   const paths = usePathSemantics();
-  const [live, setLive] = createSignal(props.blocks);
-  const publication = framePublication<Block[]>(
+  const body = createMemo(() => ({
+    blocks: props.blocks,
+    pending: props.pending,
+  }));
+  const [live, setLive] = createSignal(body());
+  const publication = framePublication<ReturnType<typeof body>>(
     setLive,
     (callback) => requestAnimationFrame(callback),
     (handle) => cancelAnimationFrame(handle),
   );
   createEffect(
-    () => [props.blocks, !!props.streaming] as const,
-    ([blocks, streaming]) => {
-      publication.update(blocks, streaming);
+    () => [body(), !!props.streaming] as const,
+    ([value, streaming]) => {
+      publication.update(value, streaming);
     },
   );
   onCleanup(publication.clear);
-  const blocks = () => props.streaming ? live() : props.blocks;
+  const shown = () => props.streaming ? live() : body();
+  const blocks = createMemo(() => {
+    const { blocks, pending } = shown();
+    return pending ? blocks.slice(0, pending.from) : blocks;
+  });
+  const pending = () => shown().pending?.text ?? "";
+  const hasPending = () => pending().trim().length > 0;
+  const contentKey = proseContentKeys<Block>();
   const records = createMemo((previous?: readonly ProseRecord<Block>[]) =>
     retainProseRecords(blocks(), previous)
   );
@@ -447,17 +465,20 @@ export default function Blocks(props: {
     >
       <ContentWindow
         items={records()}
-        key={(row) => String(row.index)}
+        key={(row) =>
+          props.settledMarkdown ? contentKey(row) : String(row.index)}
         label="Source blocks"
         render={(row) => {
           const streaming = createMemo(() =>
-            !!props.streaming && row().index === blocks().length - 1
+            !props.settledMarkdown && !!props.streaming &&
+            row().index === blocks().length - 1
           );
           return (
             <div
               class={["otk-prose-block", {
                 "is-compact-start": row().index === 0,
-                "is-compact-end": row().index === blocks().length - 1,
+                "is-compact-end": row().index === blocks().length - 1 &&
+                  !hasPending(),
               }]}
             >
               <PathContext
@@ -484,6 +505,16 @@ export default function Blocks(props: {
           );
         }}
       />
+      <Show when={props.settledMarkdown}>
+        <div
+          data-markdown-pending=""
+          hidden={!hasPending()}
+          class="otk-prose-pending"
+          style={{ "white-space": "pre-wrap" }}
+        >
+          {pending()}
+        </div>
+      </Show>
     </div>
   );
 }
