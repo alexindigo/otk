@@ -23,8 +23,19 @@ import {
   type TaskHelpers,
 } from "@otk/protocol";
 import type { SessionInputs, SessionSupervision } from "./supervision.ts";
+import type { TerminalTracking } from "../terminals/tracking.ts";
 
 const PERMISSION_GRACE_MS = 500;
+
+export function sessionTerminals(
+  inventory: Pick<TerminalTracking, "counts"> | undefined,
+  sessionID: string,
+): NonNullable<EntityState["terminals"]> {
+  return {
+    count: inventory?.counts.ownedSessions.get(sessionID) ?? 0,
+    running: inventory?.counts.sessions.get(sessionID) ?? 0,
+  };
+}
 
 interface EntityClock {
   now(): number;
@@ -144,7 +155,7 @@ export class EntityStates {
   #listingRevision = 0;
   #forms = new Map<string, number>();
   #checkoutDependencies = new Map<string, number>();
-  #terminalOwners: (id: string) => readonly number[] = () => [];
+  #terminalInventory?: Pick<TerminalTracking, "counts" | "runningIDs">;
   #leaves = new Map<string, readonly string[]>();
   #projectsOf = new Map<string, Set<string>>();
   #placement = new Map<
@@ -202,8 +213,10 @@ export class EntityStates {
     }
     return helpers?.ids.length ? "idle" : "none";
   }
-  terminalOwners(ids: (id: string) => readonly number[]): void {
-    this.#terminalOwners = ids;
+  terminalOwners(
+    inventory: Pick<TerminalTracking, "counts" | "runningIDs">,
+  ): void {
+    this.#terminalInventory = inventory;
   }
   /** The live keyed map, copied by snapshot assembly like the other maps. */
   values(): Map<string, EntityState> {
@@ -477,7 +490,7 @@ export class EntityStates {
   ): ReturnType<SessionSupervision["session"]> {
     const native = this.supervision.inputs(
       entry,
-      this.#terminalOwners(entry.id),
+      this.#terminalInventory?.runningIDs(entry.id),
     );
     const permissions = this.#permissionKeys(entry, native.permissions, () => {
       if (this.onPermissionDeadline) this.onPermissionDeadline(entry.id);
@@ -1214,6 +1227,7 @@ export class EntityStates {
         ...(opened === null ? {} : { openedAt: opened }),
       }),
       ...(dependencies ? { dependencies } : {}),
+      terminals: sessionTerminals(this.#terminalInventory, entry.id),
       ...(inputs.start === undefined ? {} : { runStartedAt: inputs.start }),
       ...(verdict.terminal ? { terminal: verdict.terminal } : {}),
       ...(activity?.runID && verdict.terminal === activity.terminal

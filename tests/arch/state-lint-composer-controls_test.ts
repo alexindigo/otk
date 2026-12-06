@@ -105,6 +105,53 @@ Deno.test("S9 follows the D102 terminal binding and rejects a leaf mirror or ung
   }
 });
 
+Deno.test("S9 accepts only the selected session entity as the terminal highlight source", async () => {
+  const binder = components + "prompt/footer-binding.ts";
+  const leaf = footer + "TerminalControl.tsx";
+  const actual = Object.fromEntries(
+    await Promise.all(
+      [
+        prompt,
+        binder,
+        leaf,
+        footer + "ComposerFooter.tsx",
+        footer + "ControlsGroup.tsx",
+      ]
+        .map(async (path) => [path, await Deno.readTextFile(path)] as const),
+    ),
+  );
+  assertEquals(findings("S9", actual), []);
+  for (
+    const [path, before, after] of [
+      [leaf, "highlighted={props.present}", "highlighted={props.expanded}"],
+      [
+        binder,
+        "return terminals().present;",
+        'return box()?.mode !== "closed";',
+      ],
+      [
+        binder,
+        'entityKey("session", ctx.sessionID())',
+        'entityKey("task", ctx.sessionID())',
+      ],
+      [
+        binder,
+        'entityKey("session", ctx.sessionID())',
+        'entityKey("session", "someone-else")',
+      ],
+      [binder, "))?.terminals,", "))?.shells,"],
+    ] as const
+  ) {
+    const mutant = actual[path].replace(before, after);
+    assert(mutant !== actual[path]);
+    assert(
+      findings("S9", { ...actual, [path]: mutant }).some((finding) =>
+        finding.path === leaf && finding.operation === "unowned surface port"
+      ),
+    );
+  }
+});
+
 const shape = {
   [prompt]: `import Footer from "./prompt/footer/ComposerFooter.tsx";
     export default function Prompt() { return <form><Footer /></form>; }`,
