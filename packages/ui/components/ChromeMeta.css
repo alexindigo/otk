@@ -121,3 +121,10 @@
 .otk-meta-item > .otk-meta-full {
   min-inline-size: 0;
 }
+.otk-meta-row.reflows-lead {
+  flex-wrap: wrap;
+}
+.otk-meta-row.reflows-lead > .is-own-line {
+  flex-basis: 100%;
+  min-inline-size: 0;
+}
