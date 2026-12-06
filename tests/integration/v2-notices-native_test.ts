@@ -250,6 +250,15 @@ Deno.test({
       );
     }),
 });
+async function connectNativeEventObserver(ws: WsClient): Promise<void> {
+  await ws.connect();
+  // These cases mutate OpenCode directly. D124's welcome does not establish
+  // its event subscription, and native settled forms have no replay inventory.
+  await ws.wait((frame) =>
+    frame.t === "harness" && frame.state === "connected"
+  );
+}
+
 Deno.test({
   name:
     "NT2R7 unviewed settled request follows existing native history on the newest page",
@@ -268,7 +277,7 @@ Deno.test({
       const app = await SidecarTest.start(native), ws = new WsClient(app.url);
       resources().defer("V2 unviewed request socket", () =>
         ws.close());
-      await ws.connect();
+      await connectNativeEventObserver(ws);
       const form = await native.api.session.form.create({
         sessionID: target.nativeID,
         title: "Newest unviewed request",
@@ -385,6 +394,8 @@ Deno.test({
         await turn(fake, native, target, `Prompt ${index}`);
       }
       let app = await SidecarTest.start(native, { state: { path: state } });
+      const watch = new WsClient(app.url);
+      await connectNativeEventObserver(watch);
       const forms: string[] = [];
       for (const title of ["First", "Second", "Third"]) {
         const form = await native.api.session.form.create({
@@ -461,6 +472,8 @@ Deno.test({
       const app = await SidecarTest.start(native),
         file = `${app.statePath}/otk.db`;
       resources().defer("V2 request revert sidecar", () => app.stop());
+      const watch = new WsClient(app.url);
+      await connectNativeEventObserver(watch);
       const settle = async (title: string) => {
         const form = await native.api.session.form.create({
           sessionID: target.nativeID,

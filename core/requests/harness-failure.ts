@@ -9,6 +9,16 @@ export class RoutedHarnessFailure extends OperationFailure {
   }
 }
 
+/** The core gate declined dispatch. No adapter effect was attempted. */
+export class NativeReadinessPending extends RoutedHarnessFailure {
+  constructor(harnessID: string) {
+    super(
+      harnessID,
+      new OperationFailure("unavailable", "instance.unavailable", undefined),
+    );
+  }
+}
+
 export function rethrowHarnessFailure(
   cause: unknown,
   harnessID?: string,

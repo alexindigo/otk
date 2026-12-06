@@ -3,6 +3,7 @@ import { assert, assertEquals } from "@std/assert";
 import {
   DirectoryCatalogs,
   type Harness,
+  type HarnessSink,
   type ProviderReadPort,
 } from "@otk/harness";
 import {
@@ -39,7 +40,10 @@ declare module "@otk/protocol" {
   }
 }
 
-async function setup(harness: Harness = {} as Harness) {
+async function setup(
+  harness: Harness = {} as Harness,
+  published?: (event: RequestEvent) => void,
+) {
   const db = new OtkDb(await fixture(), [
     requestsMigrations,
     sessionOwnersMigrations,
@@ -64,6 +68,7 @@ async function setup(harness: Harness = {} as Harness) {
   const recipient = {
     send: (event: RequestEvent) => {
       events.push(event);
+      published?.(event);
     },
     lease: { id: "socket", signal: new AbortController().signal, defer() {} },
   };
@@ -212,6 +217,59 @@ test("wake remembers a reconnect edge before an unavailable attempt unwinds", as
     assertEquals(events.at(-1)?.t, "request.result");
   } finally {
     await close();
+  }
+});
+
+test("D113: native readiness edge during parking resumes the unfenced intent", async () => {
+  const harness = stub();
+  const instances = InstanceRegistry.standalone(harness);
+  const owner = instances.default;
+  const { db, registry, coordinator, request, events, close } = await setup(
+    harness,
+    (event) => {
+      if (
+        event.t === "request.progress" &&
+        event.progress.code === "backend-unavailable"
+      ) {
+        owner.connectionState = "connected";
+        coordinator.wake(owner.descriptor.id, owner.providerGeneration);
+      }
+    },
+  );
+  registry.bindSessions(
+    instances,
+    new OwnershipMap(new SessionOwners(db), () => {}),
+  );
+  let effects = 0, recoveries = 0;
+  registry.register("test.parked", {
+    params: (p) => ({ owner: String(p.owner) }),
+    execution: {
+      kind: "native",
+      scope: () => ({}),
+      receipt: () => undefined,
+      recover: () => {
+        recoveries++;
+        return Promise.resolve({ state: "reload" });
+      },
+    },
+    handler: async (ctx, { owner }) => {
+      await ctx.execution!.beforeEffect();
+      effects++;
+      return owner;
+    },
+  });
+  try {
+    await owner.start({} as HarnessSink);
+    const ref = await request("test.parked", { owner: "original" });
+    await coordinator.idle();
+    const result = events.at(-1);
+    assert(result?.t === "request.result");
+    assertEquals(result.ref, ref);
+    assertEquals(result.outcome, { ok: true, result: "original" });
+    assertEquals([effects, recoveries], [1, 0]);
+  } finally {
+    await close();
+    await owner.stop();
   }
 });
 

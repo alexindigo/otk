@@ -149,10 +149,8 @@ export function registerProjectEdit(
     },
     async handler(ctx, p) {
       // projectID is the native write witness, not the OTK policy key.
-      const port = capability(
-        ctx.placedTarget({ directory: p.directory }, ctx.execution),
-        "projectEdit",
-      );
+      const owner = ctx.placedTarget({ directory: p.directory }, ctx.execution);
+      const port = capability(owner, "projectEdit");
       await ctx.execution?.checkpoint(
         intent.kind,
         intent.encode({
@@ -166,6 +164,7 @@ export function registerProjectEdit(
           ),
         }),
       );
+      ctx.execution?.requireNativeReady?.(owner);
       const ready = port.prepare(
         p,
         p.patch,

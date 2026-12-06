@@ -7,7 +7,7 @@ import {
 import { createHmac, randomBytes } from "node:crypto";
 import type { InstancePublication } from "../index/ownership.ts";
 import type { InstanceRegistry } from "../instances.ts";
-import type { RpcContext } from "../ws/registry.ts";
+import type { RpcContext, SessionTarget } from "../ws/registry.ts";
 
 type Kind = "permission" | "question" | "form";
 const prefix = "otk-request:";
@@ -96,7 +96,11 @@ export class RequestHandles {
         return event;
     }
   }
-  route(ctx: RpcContext, kind: Kind, handle: string) {
+  route(
+    ctx: RpcContext,
+    kind: Kind,
+    handle: string,
+  ): SessionTarget & { id: string; instance?: string } {
     if (!this.qualified) return { harness: ctx.harness, id: handle };
     if (this.instances.expandable && !handle.startsWith(prefix)) {
       return {
@@ -124,7 +128,8 @@ export class RequestHandles {
         scope === kind && typeof id === "string" && id &&
         this.id(owner, kind, id) === handle
       ) {
-        return { harness: runtime.harness, id, instance };
+        const instance = runtime.descriptor.id;
+        return { ...ctx.instanceTarget(instance), id, instance };
       }
     }
     throw new OperationFailure(
