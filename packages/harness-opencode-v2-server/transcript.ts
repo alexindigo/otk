@@ -918,18 +918,7 @@ export class Transcript {
     };
   }
   #publish(id: string, event: TranscriptObservation): void {
-    if (!this.#subscriptions.has(id) || this.#lifetime.signal.aborted) {
-      this.replay.delivery.record({
-        sessionID: id,
-        operation: event.op,
-        state: "unsubscribed",
-        ...(event.op === "message.upsert"
-          ? { messageID: event.message.id }
-          : {}),
-      });
-      return;
-    }
-    if (this.#subscriptions.has(id) && !this.#lifetime.signal.aborted) {
+    if (!this.#lifetime.signal.aborted) {
       event = this.#causalEvent(id, event);
       if (event.op === "message.upsert") {
         event = {
@@ -940,8 +929,20 @@ export class Transcript {
           ),
         };
       }
-      this.publication.publish(id, event);
     }
+    if (!this.#subscriptions.has(id) || this.#lifetime.signal.aborted) {
+      if (!this.#lifetime.signal.aborted) this.publication.retain(id, event);
+      this.replay.delivery.record({
+        sessionID: id,
+        operation: event.op,
+        state: "unsubscribed",
+        ...(event.op === "message.upsert"
+          ? { messageID: event.message.id }
+          : {}),
+      });
+      return;
+    }
+    this.publication.publish(id, event);
   }
   /** Diagnostics share the transcript clock and page catchup with body events. */
   error(id: string, state: import("@otk/protocol").SessionErrorState): void {
@@ -1229,6 +1230,7 @@ export class Transcript {
     }
   }
   disconnect(): void {
+    this.publication.disconnect();
     this.#archiveGeneration = randomID();
     this.#retireBaseline();
     this.#releaseShellLookups();
@@ -1240,7 +1242,6 @@ export class Transcript {
     this.colors?.reset();
     this.#cancelBackfills();
     this.#releaseHelpers();
-    this.publication.disconnect();
     this.changed();
     this.recovery.release();
     for (const shell of this.#shells.values()) shell.controller.abort();
@@ -3052,7 +3053,9 @@ export class Transcript {
       return;
     }
     if (event.type === "session.message.content.updated") {
-      this.#repairHistory(id, text(d.messageID));
+      const target = text(d.messageID);
+      if (target) this.publication.replyRemoved(id, target);
+      this.#repairHistory(id, target);
       return;
     }
     // Retain delivered future records even without a viewer; known native-only
@@ -3498,10 +3501,7 @@ export class Transcript {
           return;
         }
         if (event.type.endsWith(".ended") && typeof d.text === "string") {
-          if (!acquired) {
-            this.publication.partRemoved(id, messageID, pid);
-            return;
-          }
+          if (!acquired && !previous) return;
           const nativePart = live?.raw.content.filter((p) =>
             p.type === kind
           )[Number(ordinal)];
@@ -3539,15 +3539,13 @@ export class Transcript {
             d.text,
           );
           live?.endedParts.add(pid);
-          if (acquired) {
-            this.#publish(id, {
-              op: "part.upsert",
-              messageID,
-              part: finished,
-              lastOutput: event.created,
-            });
-            this.recovery.part(messageID, pid, id);
-          }
+          this.#publish(id, {
+            op: "part.upsert",
+            messageID,
+            part: finished,
+            lastOutput: event.created,
+          });
+          if (acquired) this.recovery.part(messageID, pid, id);
           return;
         }
       }
@@ -3960,6 +3958,7 @@ export class Transcript {
     this.changed(live.session);
   }
   async stop(): Promise<void> {
+    this.publication.ownerLost();
     this.#checking = false;
     this.#lifetime.abort();
     await this.colors?.stop();

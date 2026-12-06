@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { ContentOp, IndexOp } from "@otk/protocol";
 import type { Locator, Page, TestInfo } from "@playwright/test";
+import {
+  type RenderEnding,
+  renderEndTargets,
+} from "../../../support/fixture-control.ts";
+import { publishesExactTail } from "../../../support/render-stability-wire.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { receivedPrompt } from "../../fixtures/provider.ts";
@@ -52,14 +57,6 @@ const corpus = [
 ] as const;
 
 const source = corpus.map(({ text }) => text).join("");
-const terminalTargets = [
-  "complete",
-  "aborted",
-  "error",
-  "delete",
-  "idle",
-] as const;
-type TerminalTarget = typeof terminalTargets[number];
 
 function tombstone(frame: Frame, id: string): boolean {
   return frame.t === "index.patch" &&
@@ -88,6 +85,14 @@ type Socket = Awaited<ReturnType<typeof wire>>;
 const tailText = "The unfinished tail 😀.";
 const firstLine = "A published line.";
 
+function terminalText(target: RenderEnding): string {
+  // Exercise a genuinely settled block (not just the pending Markdown slot)
+  // before cutting the owner. The unfinished line is its own paragraph.
+  return target === "owner-loss"
+    ? `## ${firstLine}\n\n${tailText}`
+    : `${firstLine}\n${tailText}`;
+}
+
 function containsTail(frame: Frame, id: string, messageID: string): boolean {
   if (frame.t !== "content" || frame.sessionID !== id) return false;
   const event = frame.event as ContentOp;
@@ -103,7 +108,7 @@ async function observeTerminal(
   socket: Socket,
   id: string,
   messageID: string,
-  target: TerminalTarget,
+  target: Exclude<RenderEnding, "owner-loss">,
   reachTerminal: () => Promise<void>,
 ) {
   await expect(row).toContainText(firstLine);
@@ -139,28 +144,99 @@ async function observeTerminal(
         suffix.findIndex((frame) => tombstone(frame, id)),
       );
     }
-    const { outsideNodes, ...result } = await observed.evaluate((finish) =>
-      finish()
-    );
-    if (outsideNodes.length) {
-      console.log(`terminal outside nodes: ${JSON.stringify(outsideNodes)}`);
-    }
-    expect(result, target).toEqual({
-      removed: 0,
-      kindChanges: 0,
-      unrelatedAdded: 0,
-      unrelatedRemoved: 0,
+    await reportTerminal(info, observed, target);
+  } finally {
+    await observed.dispose();
+    socket.release();
+  }
+}
+
+async function observeOwnerLoss(
+  row: Locator,
+  info: TestInfo,
+  socket: Socket,
+  sessionID: string,
+  messageID: string,
+  partID: string,
+  cutOwner: () => Promise<void>,
+) {
+  await expect(row.getByRole("heading", { name: firstLine, exact: true }))
+    .toBeVisible();
+  await expect(row).not.toContainText(tailText);
+  const observed = await markdownWitness(row);
+  const expected = { sessionID, messageID, partID, text: tailText };
+  const connections = socket.connections();
+  try {
+    expect(connections).toEqual({ opened: 1, closed: 0 });
+    expect(
+      socket.received.some((frame) =>
+        publishesExactTail(frame, expected) ||
+        JSON.stringify(frame).includes(tailText)
+      ),
+    ).toBe(false);
+    const from = socket.received.length;
+    let heldTail = false;
+    socket.hold((frame) => {
+      // Preserve pre-tail content sequencing but fence pages, status and
+      // alternate terminal input. Once the tail arrives hold everything else.
+      if (heldTail || frame.t !== "content" || frame.sessionID !== sessionID) {
+        return true;
+      }
+      if (publishesExactTail(frame, expected)) {
+        heldTail = true;
+        return true;
+      }
+      const event = frame.event as ContentOp;
+      return event.op === "session.error" || event.op === "stream.reconcile" ||
+        (event.op === "message.upsert" && event.message.id === messageID) ||
+        JSON.stringify(event).includes(tailText);
     });
-    const report = JSON.stringify({ target, ...result });
-    console.log(`render terminal: ${report}`);
-    await info.attach("terminal-invariant", {
-      body: report,
+    await cutOwner();
+    const withheldTail = () =>
+      socket.held.find(({ frame }) => publishesExactTail(frame, expected));
+    await expect.poll(withheldTail).toBeDefined();
+    const tail = withheldTail()!;
+    expect(socket.received.indexOf(tail.frame)).toBeGreaterThanOrEqual(from);
+    await expect(row).not.toContainText(tailText);
+    // Deliver only the real numbered frame, not a queued header or page.
+    socket.held.splice(socket.held.indexOf(tail), 1);
+    tail.deliver();
+    await expect(row.getByText(tailText, { exact: true })).toBeVisible();
+    expect(socket.connections()).toEqual(connections);
+    await reportTerminal(info, observed, "owner-loss");
+    await info.attach("owner-loss-publication", {
+      body: JSON.stringify(tail.frame),
       contentType: "application/json",
     });
   } finally {
     await observed.dispose();
     socket.release();
   }
+}
+
+async function reportTerminal(
+  info: TestInfo,
+  observed: Awaited<ReturnType<typeof markdownWitness>>,
+  target: RenderEnding,
+) {
+  const { outsideNodes, ...result } = await observed.evaluate((finish) =>
+    finish()
+  );
+  if (outsideNodes.length) {
+    console.log(`terminal outside nodes: ${JSON.stringify(outsideNodes)}`);
+  }
+  expect(result, target).toEqual({
+    removed: 0,
+    kindChanges: 0,
+    unrelatedAdded: 0,
+    unrelatedRemoved: 0,
+  });
+  const report = JSON.stringify({ target, ...result });
+  console.log(`render terminal: ${report}`);
+  await info.attach("terminal-invariant", {
+    body: report,
+    contentType: "application/json",
+  });
 }
 
 /** Watch the whole document, so a replaced ancestor cannot evade the count.
@@ -343,7 +419,7 @@ test.describe("native streamed Markdown", () => {
 test.describe("native terminal text publication", () => {
   test.use({ profile: "messages-render-stability" });
 
-  for (const target of terminalTargets) {
+  for (const target of renderEndTargets) {
     test(`composer.unfinished-line-native-${target}`, {
       tag: ["@composer", "@messages", "@isolated"],
     }, async ({ isolatedState: state, page }, info) => {
@@ -359,7 +435,7 @@ test.describe("native terminal text publication", () => {
       });
       const socket = await wire(page);
       await openSession(state, page, id);
-      const text = `${firstLine}\n${tailText}`;
+      const text = terminalText(target);
       const reply = await state.controller.call<{ gate: string }>(
         "queueScript",
         {
@@ -377,19 +453,29 @@ test.describe("native terminal text publication", () => {
         `Exercise ${target} with a held partial line`,
       );
       type NativeEvidence = {
-        deltas: { messageID: string; delta: string; sourceRef?: string }[];
+        deltas: {
+          messageID: string;
+          partID: string;
+          delta: string;
+          sourceRef?: string;
+        }[];
         terminal?: { type: string };
+        earlyTerminal?: string;
         suppressed: string[];
+        cutStreams: number;
+        refusedStreams: number;
       };
-      const read = async () =>
-        (await state.observe<{
+      const readEvidence = () =>
+        state.observe<{
+          active: number;
           transport: { render: NativeEvidence };
-        }>({ fields: ["transport"] })).transport.render;
+        }>({ fields: ["active", "transport"] });
+      const read = async () => (await readEvidence()).transport.render;
       await expect.poll(async () =>
         (await read()).deltas.map(({ delta }) => delta).join("")
       )
         .toBe(text);
-      const { messageID, sourceRef } = (await read()).deltas[0];
+      const { messageID, partID, sourceRef } = (await read()).deltas[0];
       const row = page.locator(`[data-message="${messageID}"] .otk-text`);
       await expect.poll(async () => {
         const header = socket.received.find((frame) => {
@@ -413,30 +499,44 @@ test.describe("native terminal text publication", () => {
           }) => part.type === "text")?.text;
         }
       }).toBe(text);
-      try {
-        await observeTerminal(
-          row,
-          info,
-          socket,
-          id,
-          messageID,
+      const arm = () =>
+        state.controller.call<void>("scenario", {
+          lease,
+          action: "render-end",
           target,
-          async () => {
-            await state.controller.call("scenario", {
-              lease,
-              action: "render-end",
-              target,
-            });
-            if (target === "aborted" || target === "delete") {
-              await state.native(`/session/${id}/abort`, "POST");
-              if (target === "delete") {
-                await state.native(`/session/${id}`, "DELETE");
-              }
-            } else await state.release(reply.gate);
-            await expect.poll(async () => (await read()).terminal?.type)
-              .toBeTruthy();
-          },
-        );
+        });
+      try {
+        if (target === "owner-loss") {
+          expect((await readEvidence()).active).toBe(1);
+          await observeOwnerLoss(row, info, socket, id, messageID, partID, arm);
+          const { active, transport: { render } } = await readEvidence();
+          // Leave provider finish held and the event owner fenced through the
+          // verdict; the isolated lease cleanup releases the provider later.
+          expect(active).toBe(1);
+          expect(render.cutStreams).toBeGreaterThan(0);
+          expect(render.terminal).toBeUndefined();
+          expect(render.earlyTerminal).toBeUndefined();
+        } else {
+          await observeTerminal(
+            row,
+            info,
+            socket,
+            id,
+            messageID,
+            target,
+            async () => {
+              await arm();
+              if (target === "aborted" || target === "delete") {
+                await state.native(`/session/${id}/abort`, "POST");
+                if (target === "delete") {
+                  await state.native(`/session/${id}`, "DELETE");
+                }
+              } else await state.release(reply.gate);
+              await expect.poll(async () => (await read()).terminal?.type)
+                .toBeTruthy();
+            },
+          );
+        }
         await info.attach("native-terminal-authority", {
           body: JSON.stringify(await read()),
           contentType: "application/json",
@@ -464,7 +564,7 @@ test.describe("harness-neutral streamed Markdown", () => {
     const control = (params: {
       action: "render-start" | "render-step" | "render-end";
       text?: string;
-      target?: TerminalTarget;
+      target?: RenderEnding;
     }) =>
       state.controller.call("scenario", {
         lease: state.lease.lease,
@@ -479,13 +579,14 @@ test.describe("harness-neutral streamed Markdown", () => {
     });
   });
 
-  for (const target of terminalTargets) {
+  for (const target of renderEndTargets) {
     test(`composer.unfinished-line-fake-${target}`, {
       tag: ["@composer", "@messages", "@isolated", "@contracts"],
     }, async ({ isolatedState: state, page }, info) => {
-      const { session, messageID } = await state.observe<{
+      const { session, messageID, partID } = await state.observe<{
         session: string;
         messageID: string;
+        partID: string;
       }>();
       const socket = await wire(page);
       await page.goto(`${state.url}/#/local/${session}`);
@@ -501,23 +602,36 @@ test.describe("harness-neutral streamed Markdown", () => {
       await state.controller.call("scenario", {
         ...params,
         action: "render-step",
-        text: `${firstLine}\n${tailText}`,
+        text: terminalText(target),
       });
-      await observeTerminal(
-        row,
-        info,
-        socket,
-        session,
-        messageID,
-        target,
-        async () => {
-          await state.controller.call("scenario", {
-            ...params,
-            action: "render-end",
-            target,
-          });
-        },
-      );
+      const end = async () => {
+        await state.controller.call("scenario", {
+          ...params,
+          action: "render-end",
+          target,
+        });
+      };
+      if (target === "owner-loss") {
+        await observeOwnerLoss(
+          row,
+          info,
+          socket,
+          session,
+          messageID,
+          partID,
+          end,
+        );
+      } else {
+        await observeTerminal(
+          row,
+          info,
+          socket,
+          session,
+          messageID,
+          target,
+          end,
+        );
+      }
     });
   }
 });

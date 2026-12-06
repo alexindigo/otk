@@ -293,11 +293,17 @@ export class StreamBuffers {
   flushSession(sessionID: string, emit: Emit): void {
     for (const active of this.#parts.values()) {
       if (active.sessionID !== sessionID) continue;
-      clearTimeout(active.timer);
-      active.timer = undefined;
-      if (this.subscribed(sessionID)) this.#publish(active, emit, true);
-      else publishLines(active, true);
+      this.#settle(active, emit);
     }
+  }
+  ownerLost(emit: Emit): void {
+    for (const active of this.#parts.values()) this.#settle(active, emit);
+  }
+  #settle(active: ActivePart, emit: Emit): void {
+    clearTimeout(active.timer);
+    active.timer = undefined;
+    if (this.subscribed(active.sessionID)) this.#publish(active, emit, true);
+    else publishLines(active, true);
   }
   finishPart(
     sessionID: string,
@@ -382,6 +388,24 @@ export class StreamBuffers {
         lastChunk: active.lastChunk,
       }
       : undefined;
+  }
+  /** Durable bodies settle the trusted native prefix, not the browser base. */
+  rawPart(
+    partID: string,
+    sessionID: string,
+    messageID: string,
+  ): StreamingPart | undefined {
+    const active = this.#parts.get(partID);
+    if (active?.sessionID !== sessionID || active.messageID !== messageID) {
+      return;
+    }
+    const { stream: _stream, pending: _pending, ...shell } = active.shell;
+    const trusted = active.trustedLength === active.stream.text.length
+      ? active.stream
+      : new StreamingMarkdown(
+        active.stream.text.slice(0, active.trustedLength),
+      );
+    return { ...shell, blocks: trusted.finish().blocks };
   }
   /** Exact acquired append source, scoped to its owning native identities. */
   source(

@@ -7,7 +7,12 @@ import type {
   ContentOp,
   MessagePage,
 } from "@otk/protocol";
+import {
+  heldOperation,
+  heldPageItems,
+} from "../../../core/held-transcript-input.ts";
 import { ManualClock } from "../../support/manual-clock.ts";
+import { fixturePage } from "../../support/message-pages.ts";
 import { testPublication } from "../../support/transcript-publication.ts";
 
 const id = "fixture/session", messageID = "reply", partID = "text";
@@ -161,7 +166,10 @@ Deno.test("recovery replaces at a checkpoint without publishing uncertain bytes 
     assert(publication.append(id, messageID, partID, "line\r\ntrusted"));
     const old = publication.replay.clock(id);
     publication.disconnect();
+    assert(JSON.stringify(events.at(-1)).includes("trusted"));
+    const released = events.length;
     publication.invalidate();
+    assertEquals(events.length, released);
     publication.rebind(() => {});
     publication.checkpoint(id);
     assert(publication.append(id, messageID, partID, " speculative\n"));
@@ -170,7 +178,7 @@ Deno.test("recovery replaces at a checkpoint without publishing uncertain bytes 
     assert(JSON.stringify(events.at(-1)).includes("trusted"));
     assertEquals(events.at(-1)?.clock, {
       epoch: publication.replay.clock(id).epoch,
-      seq: 2,
+      seq: 1,
     });
     assert(events.at(-1)?.clock?.epoch !== old.epoch);
 
@@ -197,6 +205,88 @@ Deno.test("recovery replaces at a checkpoint without publishing uncertain bytes 
     const terminal = events.at(-2)?.event;
     assert(terminal?.op === "part.upsert" && terminal.part.kind === "text");
     assertEquals(terminal.part.blocks, markdown(exact));
+  } finally {
+    publication.stop();
+  }
+});
+
+Deno.test("offscreen raw retention keeps its trusted prefix through recovery and never takes a browser append clock", () => {
+  const timers = new ManualClock();
+  using _timers = timers.install();
+  const { publication, events } = fixture();
+  const writes: ContentOp[] = [];
+  publication.bindRetention((_id, input, existing) => {
+    assert(existing);
+    writes.push(heldOperation(input));
+  });
+  try {
+    publication.subscriptions(id, 0);
+    assert(publication.append(id, messageID, partID, "whole raw line"));
+    assertEquals(events.length, 2);
+    timers.runNext();
+    const raw = writes.at(-1);
+    assert(raw?.op === "part.upsert" && raw.part.kind === "text");
+    assertEquals(raw.part.blocks, markdown("whole raw line"));
+    assertEquals(raw.part.stream, undefined);
+    assertEquals(publication.part(id, messageID, partID)?.blocks, []);
+    const held = { ...reply, parts: [raw.part] };
+    const preview = publication.heldPreview(held).parts[0];
+    assert(preview.kind === "text");
+    assertEquals(preview.blocks, []);
+    assertEquals(preview.stream, undefined);
+    publication.disconnect();
+    assertEquals(publication.heldPreview(held).parts[0], raw.part);
+    publication.invalidate();
+    publication.rebind(() => {});
+    assert(publication.append(id, messageID, partID, "uncertain"));
+    const retained = publication.observePart(id, messageID, text, () => ({
+      text: "short",
+    }));
+    const page = fixturePage(id, [{ ...reply, parts: [retained] }]);
+    const items = heldPageItems(publication.rawPage(page), []);
+    assertEquals(items[0].parts, [raw.part]);
+    timers.runNext();
+    const recovered = writes.at(-1);
+    assert(recovered?.op === "part.upsert");
+    assertEquals(recovered.part, raw.part);
+    assertEquals(events.length, 2);
+    publication.release(id);
+    // If the source was retired between capture and admission, keep the
+    // previously held raw row instead of trusting the short browser part.
+    assertEquals(heldPageItems(publication.rawPage(page), items), items);
+  } finally {
+    publication.stop();
+  }
+});
+
+Deno.test("a session revision is not owner loss", () => {
+  const { publication, events } = fixture();
+  try {
+    assert(publication.append(id, messageID, partID, "hidden by revert"));
+    publication.invalidate(id);
+    publication.release(id);
+    publication.ownerLost();
+    assertEquals(events.length, 2);
+  } finally {
+    publication.stop();
+  }
+});
+
+Deno.test("an offscreen removal cancels a pending keyed raw write", () => {
+  const timers = new ManualClock();
+  using _timers = timers.install();
+  const { publication, events } = fixture();
+  const writes: ContentOp[] = [];
+  publication.bindRetention((_id, input) => writes.push(heldOperation(input)));
+  try {
+    publication.subscriptions(id, 0);
+    assert(publication.append(id, messageID, partID, "to remove"));
+    const remove = { op: "part.remove", messageID, partID } as const;
+    publication.retain(id, remove);
+    assertEquals(timers.pending, 0);
+    assertEquals(writes, [remove]);
+    assertEquals(events.length, 2);
+    assertEquals(publication.source(partID, id, messageID), undefined);
   } finally {
     publication.stop();
   }

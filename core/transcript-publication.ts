@@ -19,8 +19,20 @@ import {
   type Part,
   randomID,
 } from "@otk/protocol";
+import {
+  type RawHeldContent,
+  rawHeldContent,
+  rawHeldPage,
+} from "./held-transcript-input.ts";
 
 type Emit = (id: string, event: ContentOp, clock?: ContentClock) => void;
+type Retain = (id: string, op: RawHeldContent, existing: boolean) => void;
+type DirtyPart = {
+  sessionID: string;
+  messageID: string;
+  partID: string;
+  timer: ReturnType<typeof setTimeout>;
+};
 
 /** The producer's source, published view and numbered replay share a lifetime. */
 export class TranscriptPublication implements TranscriptIngress {
@@ -28,6 +40,8 @@ export class TranscriptPublication implements TranscriptIngress {
   #text = new StreamBuffers();
   #emit?: Emit;
   #decoratePart?: (part: Part, messageID: string) => Part;
+  #held?: Retain;
+  #dirty = new Map<string, DirtyPart>();
 
   constructor(policy: Pick<MessagePolicy, "replayops" | "replaybytes">) {
     this.replay = new ContentReplay({
@@ -77,6 +91,120 @@ export class TranscriptPublication implements TranscriptIngress {
     this.#decoratePart = decoratePart;
   }
 
+  bindRetention(write: Retain): void {
+    this.#held = write;
+  }
+
+  #rawPart(id: string, messageID: string, part: Part): Part | undefined {
+    if (part.kind !== "text" && part.kind !== "reasoning") return part;
+    if (!part.stream && !part.pending) return part;
+    const body = this.#text.rawPart(part.id, id, messageID);
+    if (!body || body.kind !== part.kind) return;
+    const { stream: _stream, pending: _pending, ...shell } = part;
+    const source = part.source ?? body.source;
+    return { ...shell, blocks: body.blocks, ...(source ? { source } : {}) };
+  }
+
+  rawPage(page: MessagePage) {
+    return rawHeldPage(
+      page,
+      (messageID, part) => this.#rawPart(page.sessionID, messageID, part),
+    );
+  }
+
+  /** A held seed is browser publication, not an append base. A live owner
+   * projects its own parts here so a revisit cannot expose a held line early. */
+  heldPreview(message: Message): Message {
+    if (message.role !== "assistant" || isAssistantTerminal(message)) {
+      return message;
+    }
+    return {
+      ...message,
+      parts: message.parts.map((part) => {
+        if (part.kind !== "text" && part.kind !== "reasoning") return part;
+        const live = this.part(message.sessionID, message.id, part.id);
+        if (!live || live.kind !== part.kind) return part;
+        const { stream: _stream, ...preview } = live;
+        const source = part.source ?? preview.source;
+        return { ...preview, ...(source ? { source } : {}) };
+      }),
+    };
+  }
+
+  #retain(id: string, op: TranscriptObservation, existing: boolean): void {
+    if (!this.#held) return;
+    if (op.op === "part.upsert" && this.#decoratePart) {
+      op = { ...op, part: this.#decoratePart(op.part, op.messageID) };
+    }
+    const input = rawHeldContent(
+      op,
+      (messageID, part) => this.#rawPart(id, messageID, part),
+    );
+    if (input) this.#held(id, input, existing);
+  }
+
+  retain(id: string, op: TranscriptObservation): void {
+    this.#acceptRemoval(id, op);
+    this.#retain(id, op, true);
+  }
+
+  #acceptRemoval(id: string, op: TranscriptObservation): void {
+    if (op.op === "part.remove") {
+      this.partRemoved(id, op.messageID, op.partID);
+    } else if (op.op === "message.remove") {
+      this.replyRemoved(id, op.messageID);
+    }
+  }
+
+  #settledPart = (id: string, op: ContentOp): void => {
+    if (op.op === "part.upsert") this.#retain(id, op, true);
+    this.#number(id, op);
+  };
+
+  #commitRaw(key: string, work: DirtyPart, discard = false): void {
+    this.#dirty.delete(key);
+    clearTimeout(work.timer);
+    if (discard) return;
+    const { partID, sessionID, messageID } = work;
+    const part = this.#text.rawPart(partID, sessionID, messageID);
+    if (part) {
+      this.retain(sessionID, {
+        op: "part.upsert",
+        messageID,
+        part,
+        lastOutput: this.#text.outputTime(messageID),
+      });
+    }
+  }
+
+  #drainRaw(
+    sessionID?: string,
+    messageID?: string,
+    partID?: string,
+    discard = false,
+  ): void {
+    for (const [key, work] of this.#dirty) {
+      if (
+        sessionID !== undefined && work.sessionID !== sessionID ||
+        messageID !== undefined && work.messageID !== messageID ||
+        partID !== undefined && work.partID !== partID
+      ) continue;
+      this.#commitRaw(key, work, discard);
+    }
+  }
+
+  #scheduleRaw(sessionID: string, messageID: string, partID: string): void {
+    if (!this.#held) return;
+    const key = JSON.stringify([sessionID, messageID, partID]);
+    if (this.#dirty.has(key)) return;
+    // Coalesce durable writes independently of browser interest or line breaks.
+    const timer = setTimeout(() => {
+      const work = this.#dirty.get(key);
+      if (work) this.#commitRaw(key, work);
+    }, 50);
+    this.#dirty.set(key, { sessionID, messageID, partID, timer });
+  }
+
   #number = (id: string, op: ContentOp): void => {
     if (op.op === "part.upsert" && this.#decoratePart) {
       op = { ...op, part: this.#decoratePart(op.part, op.messageID) };
@@ -85,6 +213,7 @@ export class TranscriptPublication implements TranscriptIngress {
   };
 
   publish(id: string, op: TranscriptObservation): void {
+    this.#acceptRemoval(id, op);
     if (op.op === "session.error" && op.error) this.sessionEnded(id, "error");
     if (
       op.op === "message.upsert" && op.message.role === "assistant" &&
@@ -92,13 +221,15 @@ export class TranscriptPublication implements TranscriptIngress {
     ) {
       // A terminal body already certifies these parts. A terminal header alone
       // must publish the acquired part tails before the header changes state.
+      this.#drainRaw(id, op.message.id);
       this.#text.complete(
         op.message.id,
-        this.#number,
+        this.#settledPart,
         id,
         new Set(op.message.parts.map((part) => part.id)),
       );
     }
+    this.#retain(id, op, false);
     this.#number(id, op);
   }
 
@@ -119,10 +250,12 @@ export class TranscriptPublication implements TranscriptIngress {
     partID: string,
     delta: string,
   ): boolean {
-    return this.#text.append(partID, delta, this.#number, {
+    const acquired = this.#text.append(partID, delta, this.#number, {
       sessionID: id,
       messageID,
     });
+    if (acquired && delta) this.#scheduleRaw(id, messageID, partID);
+    return acquired;
   }
 
   partEnded(
@@ -131,6 +264,7 @@ export class TranscriptPublication implements TranscriptIngress {
     part: TextPartIdentity,
     text: string,
   ): StreamingTextPart {
+    this.#drainRaw(id, messageID, part.id, true);
     const shell = { ...part, blocks: [] };
     return this.#text.finishPart(id, messageID, shell, text) ??
       { ...shell, blocks: markdown(text) };
@@ -141,28 +275,33 @@ export class TranscriptPublication implements TranscriptIngress {
   }
 
   replyEnded(id: string, messageID: string): void {
-    this.#text.complete(messageID, this.#number, id);
+    this.#drainRaw(id, messageID);
+    this.#text.complete(messageID, this.#settledPart, id);
   }
 
   sessionEnded(
     id: string,
     state: "idle" | "error" | "aborted" | "deleted",
   ): void {
+    this.#drainRaw(id);
     this.#text.flushSession(id, this.#number);
     if (state === "deleted") this.#text.removeSession(id);
   }
 
   partRemoved(id: string, messageID: string, partID: string): void {
+    this.#drainRaw(id, messageID, partID, true);
     this.#text.forgetPart(messageID, partID, id);
   }
 
   discardText(id: string, messageID: string, partID: string): void {
+    this.#drainRaw(id, messageID, partID, true);
     if (this.#text.source(partID, id, messageID) !== undefined) {
       this.#text.remove(partID);
     }
   }
 
   replyRemoved(id: string, messageID: string): void {
+    this.#drainRaw(id, messageID, undefined, true);
     this.#text.removeMessage(messageID, id);
   }
 
@@ -184,7 +323,7 @@ export class TranscriptPublication implements TranscriptIngress {
         text,
       );
       if (retained && this.subscribed(id)) {
-        this.#number(id, { op: "part.upsert", messageID, part: settled });
+        this.#settledPart(id, { op: "part.upsert", messageID, part: settled });
       }
       return settled;
     }
@@ -233,6 +372,7 @@ export class TranscriptPublication implements TranscriptIngress {
     id: string,
     recovering?: (id: string, messageID: string, partID: string) => void,
   ): void {
+    this.#drainRaw(id);
     if (!this.subscribed(id)) return;
     this.#text.epoch(id, this.replay.clock(id).epoch);
     this.#text.checkpoint(id, (sessionID, op) => {
@@ -274,7 +414,13 @@ export class TranscriptPublication implements TranscriptIngress {
   }
 
   disconnect(): void {
+    this.ownerLost();
     this.#text.suspend();
+  }
+
+  ownerLost(): void {
+    this.#drainRaw();
+    this.#text.ownerLost(this.#number);
   }
 
   rebind(
@@ -288,15 +434,18 @@ export class TranscriptPublication implements TranscriptIngress {
   }
 
   invalidate(id?: string) {
+    if (id === undefined) this.ownerLost();
     return this.replay.invalidate(id);
   }
 
   release(id?: string): void {
+    this.#drainRaw(id, undefined, undefined, true);
     if (id === undefined) this.#text.reset();
     else this.#text.removeSession(id);
   }
 
   stop(): void {
+    this.ownerLost();
     this.#text.stop();
   }
 }

@@ -1144,3 +1144,29 @@ Deno.test("OTK exits cleanly when its container is removed before shutdown", () 
       Deno.errors.NotFound,
     );
   }));
+
+async function proveDockerOwnerLoss() {
+  // This fixture composes the real digest worker in-process. Give only the
+  // fixture process its memory-probe permission, not the entire Docker suite.
+  const child = await new Deno.Command(Deno.execPath(), {
+    args: [
+      "run",
+      "--allow-read",
+      "--allow-write",
+      "--allow-net",
+      "--allow-env",
+      "--allow-run",
+      "--allow-sys=systemMemoryInfo",
+      fromFileUrl(new URL("./owner-loss.ts", import.meta.url)),
+    ],
+    stdout: "inherit",
+    stderr: "inherit",
+    signal: AbortSignal.timeout(300_000),
+  }).output();
+  assert(child.success, "Forced Docker V2 owner loss failed");
+}
+
+Deno.test(
+  "Docker V2 owner-loss: fresh Chromium renders Right's held assistant tail",
+  proveDockerOwnerLoss,
+);

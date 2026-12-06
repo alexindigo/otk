@@ -246,6 +246,9 @@ export async function renderStabilityScenario() {
       case "idle":
         status("idle");
         break;
+      case "owner-loss":
+        sink.connection("reconnecting");
+        break;
       case "delete":
         // Use the owned core tombstone port, not index eviction or a reply end.
         // The core observer emits the held tail ahead of index wire publication.

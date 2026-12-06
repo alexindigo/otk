@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
+import type { HarnessSink, TranscriptIngress } from "@otk/harness";
+import type { ContentOp, MessagePage } from "@otk/protocol";
+import type { HeldTranscriptWindow } from "../../core/features/held-transcripts.ts";
 import { sourceInventory } from "./analysis.ts";
 import { literal, nodes, parse, property } from "./syntax.ts";
 
@@ -103,4 +106,19 @@ Deno.test("translation-only boundary accepts transport and lifecycle and rejects
       "solid-js",
     ],
   );
+});
+
+type BrowserSuffix = Extract<ContentOp, { op: "part.blocks" }>;
+type Rejects<Input, Target> = Input extends Target ? false : true;
+Deno.test("held window and its existing-row ingress reject browser publication types", () => {
+  const contracts: [
+    Rejects<
+      BrowserSuffix,
+      Parameters<NonNullable<HarnessSink["heldContent"]>>[1]
+    >,
+    Rejects<BrowserSuffix, Parameters<TranscriptIngress["retain"]>[1]>,
+    Rejects<BrowserSuffix, Parameters<HeldTranscriptWindow["content"]>[1]>,
+    Rejects<MessagePage, Parameters<HeldTranscriptWindow["newest"]>[1]>,
+  ] = [true, true, true, true];
+  assertEquals(contracts, [true, true, true, true]);
 });

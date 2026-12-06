@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
+import { markdown } from "@otk/content";
 import type { Harness, HarnessSink } from "@otk/harness";
-import type { AssistantMessage, SessionMetadata } from "@otk/protocol";
+import type {
+  AssistantMessage,
+  MessagePage,
+  SessionMetadata,
+} from "@otk/protocol";
 import {
   HeldTranscripts,
   heldTranscriptsMigrations,
@@ -12,6 +17,7 @@ import {
   sessionOwnersMigrations,
 } from "@otk/store";
 import { HeldTranscriptWindow } from "../../../core/features/held-transcripts.ts";
+import { register as registerSessions } from "../../../core/features/sessions.ts";
 import {
   InstanceRegistry,
   prefsOptions,
@@ -19,12 +25,13 @@ import {
 } from "../../../core/mod.ts";
 import { startCore } from "../../../core/service.ts";
 import { fixturePage } from "../../support/message-pages.ts";
+import { ManualClock } from "../../support/manual-clock.ts";
 import { test } from "../../support/resources.ts";
 import { testPublication } from "../../support/transcript-publication.ts";
 import { cfg, fixture } from "./support.ts";
 
-for (const ending of ["idle", "digest deletion"] as const) {
-  test(`core index terminal transition releases the held tail before ${ending} without an adapter end event`, async () => {
+for (const ending of ["idle", "digest deletion", "owner loss"] as const) {
+  test(`core releases the held tail before ${ending} without an adapter end event`, async () => {
     const root = await fixture(), config = cfg();
     config.server.port = 0;
     config.auth.type = "none";
@@ -69,6 +76,8 @@ for (const ending of ["idle", "digest deletion"] as const) {
     };
     const publication = testPublication(config.messages);
     let sink!: HarnessSink;
+    let early = true;
+    let observedPage: MessagePage | undefined;
     const harness: Harness = {
       core: {
         kind: "fixture",
@@ -89,7 +98,18 @@ for (const ending of ["idle", "digest deletion"] as const) {
         listChildren: () => Promise.resolve([]),
         listSessions: () =>
           Promise.resolve({ items: [], older: null, generation: "fixture" }),
-        listMessages: (id) => Promise.resolve(fixturePage(id)),
+        listMessages(id, options) {
+          const page = observedPage ??
+            fixturePage(
+              id,
+              [publication.overlay(message)],
+              undefined,
+              session,
+              publication.replay.clock(id),
+            );
+          if (early) options.publish?.(page);
+          return Promise.resolve(page);
+        },
       },
       capabilities: {},
     };
@@ -102,12 +122,22 @@ for (const ending of ["idle", "digest deletion"] as const) {
     const held = new HeldTranscriptWindow(new HeldTranscripts(store));
     const key = { instanceID: "standalone", sessionID: id };
     const order: string[] = [];
+    const rpc = new RpcRegistry(harness, store);
+    registerSessions(
+      rpc,
+      harness,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      held,
+    );
     const app = await startCore({
       cfg: config,
       instances: InstanceRegistry.standalone(harness, publication),
       store,
       prefs: new Prefs(store, prefsOptions),
-      rpc: new RpcRegistry(harness, store),
+      rpc,
       staticRoot: root,
       heldTranscripts: held,
       sources: [{
@@ -132,7 +162,38 @@ for (const ending of ["idle", "digest deletion"] as const) {
           synthetic: false,
         }, ""),
       });
-      assert(publication.append(id, messageID, partID, "held tail"));
+      if (ending === "owner loss") {
+        const clock = new ManualClock();
+        using _timers = clock.install();
+        assert(publication.append(id, messageID, partID, "held tail"));
+        assert(!JSON.stringify(held.messages(key)).includes("held tail"));
+        clock.runNext();
+        assert(JSON.stringify(held.messages(key)).includes("held tail"));
+        assertEquals(order, []);
+      } else assert(publication.append(id, messageID, partID, "held tail"));
+      assert(
+        !JSON.stringify(publication.part(id, messageID, partID)).includes(
+          "held tail",
+        ),
+      );
+      if (ending === "owner loss") {
+        observedPage = fixturePage(
+          id,
+          [publication.overlay(message)],
+          undefined,
+          session,
+          publication.replay.clock(id),
+        );
+        for (early of [true, false]) {
+          const visible = await rpc.dispatch("session.messages", {
+            sessionID: id,
+          }) as MessagePage;
+          assert(!JSON.stringify(visible.items).includes("held tail"));
+          const [raw] = held.messages(key)[0].parts;
+          assert(raw.kind === "text");
+          assertEquals(raw.blocks, markdown("held tail"));
+        }
+      }
       // Cold idle and stale idle carry no terminal authority for this stream.
       sink.indexUpsert({ ...row, status: "idle" });
       sink.indexUpsert(row);
@@ -147,7 +208,17 @@ for (const ending of ["idle", "digest deletion"] as const) {
       });
       try {
         if (ending === "idle") sink.indexUpsert({ ...row, status: "idle" });
-        else {
+        else if (ending === "owner loss") {
+          app.instances.default.retirePublications();
+          publication.disconnect();
+          assertEquals(order, ["tail"]);
+          const [retained] = held.messages(key);
+          assert(retained.role === "assistant");
+          assertEquals(retained.terminal, undefined);
+          assertEquals(retained.time.completed, undefined);
+          assert(!("stream" in retained.parts[0]));
+          return;
+        } else {
           assert(
             sink.index?.applyDigest({
               id,
