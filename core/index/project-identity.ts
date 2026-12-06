@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ProjectIdentityFact, ProjectSeed } from "@otk/harness";
+import type {
+  ProjectEvidence,
+  ProjectEvidenceRequest,
+  ProjectIdentityFact,
+  ProjectSeed,
+} from "@otk/harness";
+import { basename, dirname } from "@std/path";
 import {
   type ProjectTopology,
   remoteProjectGroup,
@@ -35,6 +41,8 @@ interface IdentityRecord extends CheckoutRecord {
 export const nativeProjectKey = (instance: string, id: string): string =>
   JSON.stringify([instance, id]);
 const instanceSourcePrefix = "instance:";
+const gitSource = "otk:git-checkout";
+const gitID = (directory: string) => `git:${directory}`;
 type RemoteGroup = {
   key: string;
   anchor: string;
@@ -70,6 +78,8 @@ export class ProjectIdentity {
   #activeAnchors = new Map<string, string>();
   #departures = new Map<string, string>();
   #successors = new Map<string, string>();
+  #listeners = new Set<(directories: ReadonlySet<string>) => void>();
+  #pendingChanges?: Set<string>;
   constructor(
     readonly history?: {
       list(): CheckoutRecord[];
@@ -149,6 +159,23 @@ export class ProjectIdentity {
   records(): CheckoutRecord[] {
     return structuredClone([...this.#records.values()]);
   }
+  listen(listener: (directories: ReadonlySet<string>) => void): () => void {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+  #publish(directories: ReadonlySet<string>): void {
+    if (!directories.size || !this.#listeners.size) return;
+    if (this.#pendingChanges) {
+      for (const directory of directories) this.#pendingChanges.add(directory);
+      return;
+    }
+    const pending = this.#pendingChanges = new Set(directories);
+    // Order and checkout projections consume the committed change first.
+    queueMicrotask(() => {
+      this.#pendingChanges = undefined;
+      for (const listener of this.#listeners) listener(pending);
+    });
+  }
   remember(
     directory: string,
     repoID: string,
@@ -219,7 +246,8 @@ export class ProjectIdentity {
     );
     const selected = new Set(
       [...this.#sources].filter((source) =>
-        !sources.size || this.#contributor(source)[0] !== instance
+        source === gitSource || !sources.size ||
+        this.#contributor(source)[0] !== instance
       ),
     );
     for (const source of sources) selected.add(source);
@@ -349,16 +377,130 @@ export class ProjectIdentity {
         }
       }
     }
-    for (const [checkout, fact] of evidence) {
-      const owned = [...records.values()].filter((r) =>
-        this.#contributor(r.source)[0] === instance
+    const owner = (r: IdentityRecord) =>
+      r.source !== gitSource && this.#contributor(r.source)[0] === instance;
+    const remotes = this.#applyEvidence(records, evidence.values(), owner);
+    return this.#accept(
+      records,
+      selected,
+      current,
+      this.#authoritative || reported.size > 0,
+      remotes,
+    );
+  }
+  evidenceRequest(
+    directory: string,
+    roster: readonly string[],
+  ): ProjectEvidenceRequest {
+    const rows = this.#leaves.get(directory) ?? this.#scopes.get(directory) ??
+      [];
+    const canonicals = new Set(
+      rows.flatMap((r) =>
+        r.source !== gitSource && r.canonicalRoot ? [r.canonicalRoot] : []
+      ),
+    );
+    const candidates = new Set([
+      ...canonicals,
+      ...rows.flatMap((r) =>
+        r.repository && r.repository !== UNKNOWN_REPOSITORY
+          ? [r.repository]
+          : []
+      ),
+      ...roster.filter((root) =>
+        dirname(root) === dirname(directory) &&
+        basename(directory).startsWith(basename(root) + ".")
+      ),
+    ]);
+    candidates.delete(directory);
+    return {
+      directory,
+      candidates: [...candidates],
+      canonical: canonicals.size === 1 && rows.some((r) => !r.proven)
+        ? [...canonicals][0]
+        : undefined,
+    };
+  }
+  /** Git observations name checkouts, not native session owners. */
+  reconcileEvidence(
+    { directory, repository }: ProjectEvidence,
+  ): IdentityChange {
+    if (repository === undefined) return unchanged();
+    const records = new Map(this.#records);
+    const sources = new Set(this.#sources);
+    const current = (r: IdentityRecord) => {
+      const owners = this.#current.get(JSON.stringify([r.source, r.scope]));
+      return sources.has(r.source) && (!owners || owners.has(r.repoID));
+    };
+    if (repository === null) {
+      const previous = this.#remotes.get(directory);
+      if (!previous || previous.remote === null) return unchanged();
+      const remotes = new Map(this.#remotes);
+      remotes.set(directory, {
+        repository: directory,
+        remote: null,
+        firstSeen: previous.firstSeen,
+        readAt: Date.now(),
+      });
+      return this.#accept(
+        records,
+        sources,
+        this.#current,
+        this.#authoritative,
+        remotes,
       );
-      const repository = recordedRepository(owned, checkout, fact);
+    }
+    const { checkout } = repository;
+    if (
+      repository.present &&
+      ![...records.values()].some((r) =>
+        current(r) && r.leafDirectory === checkout
+      )
+    ) {
+      const record: IdentityRecord = {
+        source: gitSource,
+        repoID: gitID(checkout),
+        scope: checkout,
+        canonicalRoot: checkout,
+        leafDirectory: checkout,
+        kind: "checkout",
+        availability: "present",
+        proven: true,
+        inventory: "current",
+      };
+      sources.add(gitSource);
+      records.set(key(record), record);
+    }
+    if (
+      checkout !== directory && (repository.evidence === "worktree-metadata" ||
+        repository.evidence === "name")
+    ) {
       for (const [k, r] of records) {
-        if (
-          r.leafDirectory !== checkout ||
-          this.#contributor(r.source)[0] !== instance
-        ) continue;
+        if (current(r) && !r.proven && r.scope === directory) {
+          records.set(k, { ...r, leafDirectory: checkout, proven: true });
+        }
+      }
+    }
+    const remotes = this.#applyEvidence(records, [repository], current);
+    return this.#accept(
+      records,
+      sources,
+      this.#current,
+      this.#authoritative,
+      remotes,
+    );
+  }
+  #applyEvidence(
+    records: Map<string, IdentityRecord>,
+    evidence: Iterable<NonNullable<ProjectIdentityFact["repository"]>>,
+    accept: (row: IdentityRecord) => boolean,
+  ): Map<string, CheckoutRemote> {
+    const facts = [...evidence];
+    const owned = [...records.values()].filter(accept);
+    for (const fact of facts) {
+      const { checkout } = fact;
+      const repository = recordedRepository(owned, checkout, fact);
+      for (const r of owned) {
+        if (r.leafDirectory !== checkout) continue;
         const next: IdentityRecord = {
           ...r,
           repository,
@@ -370,14 +512,20 @@ export class ProjectIdentity {
           availability: fact.present ? "present" : "removed",
           inventory: "current",
         };
-        if (JSON.stringify(r) !== JSON.stringify(next)) records.set(k, next);
+        if (JSON.stringify(r) !== JSON.stringify(next)) {
+          records.set(key(r), next);
+        }
       }
     }
     const remotes = new Map(this.#remotes);
     const now = Date.now();
-    for (const { present, root, remote } of evidence.values()) {
+    for (const { present, root, remote } of facts) {
       if (!present || !root || remote === undefined) continue;
       const previous = remotes.get(root);
+      if (
+        previous && previous.remote === (remote?.key ?? null) &&
+        previous.owner === remote?.owner
+      ) continue;
       remotes.set(root, {
         repository: root,
         remote: remote?.key ?? null,
@@ -386,13 +534,7 @@ export class ProjectIdentity {
         readAt: now,
       });
     }
-    return this.#accept(
-      records,
-      selected,
-      current,
-      this.#authoritative || reported.size > 0,
-      remotes,
-    );
+    return remotes;
   }
   #accept(
     records: Map<string, IdentityRecord>,
@@ -517,6 +659,7 @@ export class ProjectIdentity {
     if (!repos.size && !directories.size) return unchanged();
     this.#revision++;
     this.#index();
+    this.#publish(directories);
     return { repos, directories };
   }
   #index(): void {
@@ -628,10 +771,12 @@ export class ProjectIdentity {
         ? this.#leaves.get(root)!
         : rows;
       const owner = [...owners].sort((a, b) =>
+        Number(a.source === gitSource) - Number(b.source === gitSource) ||
+        Number(!a.canonicalRoot) - Number(!b.canonicalRoot) ||
         (a.repoID < b.repoID ? -1 : a.repoID > b.repoID ? 1 : 0) ||
         this.#ownerOrder(a, b)
       )[0];
-      const repoID = owner.repoID;
+      const repoID = owner.canonicalRoot ? owner.repoID : gitID(root);
       const group = this.#groups.get(root);
       const parent = group?.anchor ?? root;
       return {
@@ -736,7 +881,9 @@ export class ProjectIdentity {
       : undefined;
   }
   memberships(directory: string) {
-    return (this.#leaves.get(directory) ?? []).map((r) => ({
+    return (this.#leaves.get(directory) ?? []).filter((r) =>
+      r.source !== gitSource
+    ).map((r) => ({
       source: this.#contributor(r.source)[1],
       repoID: r.repoID,
       directory: r.scope,

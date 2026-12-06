@@ -14,6 +14,7 @@ import {
   processStorage,
 } from "@otk/store";
 import { selectDigestProvider, type WorkerDigestSink } from "./providers.ts";
+import { reconcileProjectEvidence } from "@otk/harness";
 import type { NativeReadLane, ProviderReadCodecs } from "@otk/harness";
 import {
   type DigestDelta,
@@ -966,6 +967,18 @@ function handle(message: ToWorker): void {
     return;
   }
   if (!requests || !scheduler || !sink) return;
+  if (message.t === "projects.evidence") {
+    const task = requests.run(run!, message.id, async (signal, turn) => {
+      const evidence = await turn.join(
+        reconcileProjectEvidence(message.input, signal),
+      );
+      signal.throwIfAborted();
+      post({ t: "projects.evidence", run: run!, id: message.id, evidence });
+    }, "background");
+    observeTask(task, message);
+    kick();
+    return;
+  }
   if (message.t === "discovery.project") {
     sink.discoveryProject(message.directory, message.active);
     scheduler.discoveryChanged();

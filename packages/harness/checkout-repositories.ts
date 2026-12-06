@@ -5,6 +5,21 @@ import type { ProjectIdentityFact, ProjectSeed } from "./types.ts";
 
 type Repository = NonNullable<ProjectIdentityFact["repository"]>;
 type GitDirectory = { common: string; linked: boolean };
+export interface ProjectEvidenceRequest {
+  directory: string;
+  /** Supplementary roots for linked and already-removed checkouts only. */
+  candidates?: readonly string[];
+  /** A native claim can bound recovery of an absent, unrecorded nested scope. */
+  canonical?: string;
+}
+export type ProjectEvidence = {
+  directory: string;
+  common?: string;
+  /** Watch the directory itself, or its parent when the directory is absent. */
+  directoryPresent?: boolean;
+  /** Omitted: unknown; null: present directory with no Git marker. */
+  repository?: Repository | null;
+};
 /**
  * Reads local Git evidence for native checkouts; never writes or prunes Git.
  * A present checkout's repository comes from its own `.git`. A removed one is
@@ -16,14 +31,17 @@ export class CheckoutRepositories {
   #registered = new Map<string, string>();
   #lookups = new Map<string, Promise<Repository | undefined>>();
   #remotes = new Map<string, Promise<Repository["remote"]>>();
+  #commons = new Map<string, string>();
   #aliases?: Promise<ReadonlyMap<string, string>>;
-  private constructor() {}
+  private constructor(readonly signal?: AbortSignal) {}
   static async discover(
     roots: readonly string[],
+    signal?: AbortSignal,
   ): Promise<CheckoutRepositories> {
-    const owner = new CheckoutRepositories();
+    const owner = new CheckoutRepositories(signal);
     const commons = new Set<string>();
     for (const root of new Set(roots)) {
+      signal?.throwIfAborted();
       if (!isAbsolute(root)) continue;
       const git = await gitRepository(root);
       if (!git) continue;
@@ -31,12 +49,14 @@ export class CheckoutRepositories {
       if (!git.linked) owner.#mainByCommon.set(git.common, root);
     }
     for (const common of commons) {
+      signal?.throwIfAborted();
       const root = await owner.#mainDirectory(common);
       if (!root) continue;
       owner.#mainByCommon.set(common, root);
       // Git keeps a registration after a manual directory removal, until pruning.
       try {
         for await (const row of Deno.readDir(join(common, "worktrees"))) {
+          signal?.throwIfAborted();
           if (!row.isDirectory) continue;
           const file = join(common, "worktrees", row.name, "gitdir");
           const gitdir = await Deno.readTextFile(file).catch(() => undefined);
@@ -64,6 +84,7 @@ export class CheckoutRepositories {
   async #resolve(checkout: string): Promise<Repository | undefined> {
     const git = await gitRepository(checkout);
     if (git) {
+      this.#commons.set(checkout, git.common);
       const root = git.linked
         ? await this.#mainDirectory(git.common)
         : checkout;
@@ -114,7 +135,10 @@ export class CheckoutRepositories {
     root: string,
     common: string,
   ): Promise<Repository["remote"]> {
-    const signal = AbortSignal.timeout(5_000);
+    const timeout = AbortSignal.timeout(5_000);
+    const signal = this.signal
+      ? AbortSignal.any([timeout, this.signal])
+      : timeout;
     const git = async (...args: string[]) => {
       const result = await new Deno.Command("git", {
         args: ["-C", root, ...args],
@@ -158,6 +182,44 @@ export class CheckoutRepositories {
       // No raw Git configuration or errors enter diagnostics or persisted facts.
       return;
     }
+  }
+  /** Probe an admitted directory even when no native project describes it. */
+  async reconcileProjectEvidence(
+    { directory, canonical }: ProjectEvidenceRequest,
+    signal: AbortSignal,
+  ): Promise<ProjectEvidence> {
+    signal.throwIfAborted();
+    if (!isAbsolute(directory)) return { directory };
+    let repository = await this.#lookup(directory);
+    if (canonical && repository?.evidence === "none") {
+      repository = await this.#removedBoundary(directory, canonical, signal) ??
+        repository;
+    }
+    signal.throwIfAborted();
+    const common = this.#commons.get(directory);
+    if (repository || common) {
+      return {
+        directory,
+        repository,
+        common,
+        directoryPresent: repository?.present ?? true,
+      };
+    }
+    try {
+      if ((await Deno.stat(directory)).isDirectory) {
+        // A dangling or unreadable marker is not proof of an ordinary folder.
+        try {
+          await Deno.lstat(join(directory, ".git"));
+        } catch (error) {
+          if (error instanceof Deno.errors.NotFound) {
+            return { directory, repository: null, directoryPresent: true };
+          }
+        }
+      }
+    } catch {
+      // Missing/unavailable directory after lookup: keep last known evidence.
+    }
+    return { directory, directoryPresent: true };
   }
   #lookup(checkout: string): Promise<Repository | undefined> {
     let lookup = this.#lookups.get(checkout);
@@ -207,14 +269,10 @@ export class CheckoutRepositories {
           identities.push(fact);
           continue;
         }
-        let repository = await this.#lookup(checkout);
-        if (fact.recordedRoot == null && repository?.evidence === "none") {
-          repository = await this.#removedBoundary(
-            checkout,
-            fact.canonicalRoot,
-            signal,
-          ) ?? repository;
-        }
+        const { repository } = await this.reconcileProjectEvidence({
+          directory: checkout,
+          canonical: fact.recordedRoot == null ? fact.canonicalRoot : undefined,
+        }, signal);
         identities.push(repository ? { ...fact, repository } : fact);
       }
       result.push({ ...row, identities });
@@ -222,6 +280,18 @@ export class CheckoutRepositories {
     signal.throwIfAborted();
     return result;
   }
+}
+
+/** One read on the digest worker; no harness or native connection required. */
+export async function reconcileProjectEvidence(
+  request: ProjectEvidenceRequest,
+  signal: AbortSignal,
+): Promise<ProjectEvidence> {
+  const repositories = await CheckoutRepositories.discover(
+    [request.directory, ...request.candidates ?? []],
+    signal,
+  );
+  return await repositories.reconcileProjectEvidence(request, signal);
 }
 
 async function gitRepository(

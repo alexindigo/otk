@@ -257,6 +257,9 @@ export function bindInstanceDigests(
   }
   return {
     bridges,
+    projectEvidence: instances.default.digest?.bridge.projectEvidence.bind(
+      instances.default.digest.bridge,
+    ),
     close: () => {
       closed.abort();
       stopAdding();
