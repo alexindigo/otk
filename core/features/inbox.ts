@@ -644,6 +644,7 @@ export class InboxFeature implements FrameSource {
       [...index.snapshotEntries()].map((entry) => entry.directory),
     );
     this.#stops.push(
+      index.batchPublications((apply) => this.states.publicationPacket(apply)),
       index.observeCatalogAdmission((entries) =>
         this.#admitCatalogFinishes(entries)
       ),
@@ -827,10 +828,13 @@ export class InboxFeature implements FrameSource {
   approvalAttention(
     permissions: Parameters<SessionSupervision["permissions"]>[0],
     listen: (changed: () => void) => () => void,
+    pending: () => Iterable<string>,
   ): void {
     this.supervision.permissions(permissions);
     const changed = () => {
-      this.summaries.refresh();
+      this.states.publicationPacket(() => {
+        for (const id of pending()) this.summaries.mark(id);
+      });
     };
     changed();
     this.#stops.push(listen(changed));

@@ -207,6 +207,8 @@ test("legacy digest files reopen through owner lanes; a same-codec worker crash 
     assert(owners.scope(runtime.publication()).claim(row.id));
   }
   const signal = new AbortController().signal;
+  const uncached = "opcv2-ses_uncached";
+  assert(owners.scope(registry.default.publication()).claim(uncached));
   for (
     const [bridge, foreign] of [[primary.bridge, otherKey], [
       secondary.bridge,
@@ -216,6 +218,20 @@ test("legacy digest files reopen through owner lanes; a same-codec worker crash 
     await bridge.hydrate([foreign], signal, true);
     assertEquals(index.get(foreign), undefined);
   }
+  await routed.hydrate(
+    [otherKey, "opcv2-ses_unknown", hostKey, uncached],
+    signal,
+  );
+  assertEquals(hydrated, [], "Initial inbox baseline never opens native reads");
+  assertEquals(index.get(hostKey)?.title, hostRow.title);
+  assertEquals(index.get(otherKey)?.title, otherRow.title);
+  assertEquals(index.get("opcv2-ses_unknown"), undefined);
+  assertEquals(index.get(uncached), undefined);
+
+  registry.default.inventoryComplete();
+  secondaryRuntime.inventoryComplete();
+  await waitFor(() => hydrated, (calls) => calls.length !== 0);
+  assertEquals(hydrated.splice(0), [["host", uncached]]);
   await routed.hydrate([otherKey, "opcv2-ses_unknown", hostKey], signal);
   assertEquals(hydrated, [["other", otherKey], ["host", hostKey]]);
   const turns = (id: string) =>

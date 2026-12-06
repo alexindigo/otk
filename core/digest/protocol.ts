@@ -63,6 +63,7 @@ export type ToWorker =
       storageRecovery?: true;
     }
     | { t: "catalog"; connection: number }
+    | { t: "retained.list"; input: import("@otk/protocol").SessionListInput }
     | { t: "projects"; connection: number; directory?: string }
     | { t: "hydrate"; sessions: string[]; retained?: boolean }
     | ProviderReadCommand
@@ -153,6 +154,7 @@ export type FromWorker =
       aggregation?: TurnUsageSnapshot["aggregation"];
       calls: TurnUsageSnapshot["calls"];
     }
+    | { t: "retained.list"; items: SessionMetadata[] }
     | ({ t: "pressure" } & DigestPressure)
     | {
       t: "error";

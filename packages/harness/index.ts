@@ -29,6 +29,9 @@ export type SessionIndexView = Omit<SessionIndex, "turnLoader" | "retainTurns">;
 
 /** Authoritative metadata storage; the application may lend a scoped view. */
 export class SessionIndex {
+  publicationPacket(apply: () => void): void {
+    apply();
+  }
   #topologyListeners = new Set<(id: string, parentID?: string) => void>();
   observeTopology(
     listener: (id: string, parentID?: string) => void,

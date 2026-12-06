@@ -1133,7 +1133,9 @@ export function createServerResources(o: {
         )
       ) listOwners.get(id)?.receive({ ...frame, directory });
     } else listOwners.get(id)?.receive(frame);
-    if (frame.t === "welcome") listOwners.get(id)?.refresh();
+    if (frame.t === "welcome" || frame.t === "bootstrap.complete") {
+      listOwners.get(id)?.refresh();
+    }
     if (frame.t === "welcome" && visible?.project.sidecarId === id) {
       sendScope(id, {
         directory: visible.project.directory,
