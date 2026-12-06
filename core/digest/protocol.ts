@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { DigestPolicy, DirtySession } from "@otk/harness";
+import type { DigestPolicy, DigestScope, DirtySession } from "@otk/harness";
 import type {
   DigestDelta,
   SessionMetadata,
@@ -79,14 +79,11 @@ export type ToWorker =
         metadata?: SessionMetadata;
       }[];
     }
-    | {
+    | (DigestScope & {
       t: "scope";
       owner: string;
-      directory?: string;
-      sessions: string[];
-      pendingPage?: boolean;
       released?: boolean;
-    }
+    })
     | { t: "interactive"; owner: string; active: boolean }
     | { t: "requested"; elapsed: number }
     | { t: "detail"; sessionID: string; turnID: string }

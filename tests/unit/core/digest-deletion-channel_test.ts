@@ -2,7 +2,7 @@
 import { cfg } from "../../support/config.ts";
 import { assertEquals } from "@std/assert";
 import { DigestBridge } from "../../../core/digest/bridge.ts";
-import type { FromWorker, ToWorker } from "../../../core/digest/protocol.ts";
+import { digestWorkerFault } from "../../support/digest-worker-fault.ts";
 import { resources, tempDir, test } from "../../support/resources.ts";
 import { waitFor } from "../../support/opencode.ts";
 
@@ -29,18 +29,13 @@ test("accepted deletions survive a worker restart, coalesce in bounded batches a
     },
   );
   resources().defer("deletion HTTP", () => server.shutdown());
-  const OriginalWorker = globalThis.Worker;
   const active = new Set<number>();
   let maximum = 0, sent = 0, rows = 0, crashes = 0;
-  class ObservedWorker extends OriginalWorker {
-    constructor(...args: ConstructorParameters<typeof Worker>) {
-      super(...args);
-      this.addEventListener("message", (event: MessageEvent<FromWorker>) => {
-        if (event.data.t === "accepted") active.delete(event.data.id);
-      });
-    }
-    override postMessage(value: unknown): void {
-      const command = value as ToWorker;
+  const failWorker = digestWorkerFault({
+    received(message) {
+      if (message.t === "accepted") active.delete(message.id);
+    },
+    sent(command) {
       if (command.t === "deleted") {
         sent++;
         active.add(command.id);
@@ -49,10 +44,8 @@ test("accepted deletions survive a worker restart, coalesce in bounded batches a
         rows += Array.isArray(sessions) ? sessions.length : 1;
         assertEquals(!Array.isArray(sessions) || sessions.length <= 2, true);
       }
-      super.postMessage(value);
-    }
-  }
-  globalThis.Worker = ObservedWorker;
+    },
+  });
   const deleted = new Map<string, string>();
   const ready = new Set<string>();
   const options = {
@@ -96,7 +89,6 @@ test("accepted deletions survive a worker restart, coalesce in bounded batches a
     ...options,
     unready: () => {
       crashes++;
-      bridge.release("fault");
     },
   });
   try {
@@ -104,7 +96,7 @@ test("accepted deletions survive a worker restart, coalesce in bounded batches a
     await bridge.catalog(1, new AbortController().signal);
     await waitFor(() => ready.size, (n) => n === 3);
     await bridge.deleteIntent("opcv1-ses_0", "owned", "begin", 1);
-    Reflect.apply(bridge.scope, bridge, ["fault", { sessions: undefined }]);
+    failWorker();
     await waitFor(() => crashes, (n) => n === 1);
     online = false;
     await Promise.all(
@@ -139,6 +131,5 @@ test("accepted deletions survive a worker restart, coalesce in bounded batches a
     }
   } finally {
     await bridge.stop();
-    globalThis.Worker = OriginalWorker;
   }
 });
