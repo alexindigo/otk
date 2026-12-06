@@ -58,10 +58,12 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
       await button.click();
       await expect(viewport(page)).toBeVisible();
       await command("sleep 300");
-      await expect(page.getByRole("img", {
-        name: "Running in terminal (1)",
-        exact: true,
-      }).first()).toBeVisible();
+      await expect(
+        page.getByRole("img", {
+          name: "Running in terminal (1)",
+          exact: true,
+        }).first(),
+      ).toBeVisible();
       await button.click();
       await expect(dock).toBeHidden();
       await capture("running-collapsed");

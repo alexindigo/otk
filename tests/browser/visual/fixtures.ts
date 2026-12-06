@@ -40,6 +40,10 @@ export async function measureButtonRegions(
 const buttonRegions: Record<string, (page: Page) => Locator> = {
   "composer-submit": (page) =>
     page.locator(".otk-composer-submit [data-primary-action]:visible"),
+  "composer-terminal": (page) =>
+    page.locator(".otk-composer-terminal-slot").getByRole("button", {
+      name: /^(Open|Hide) terminal$/,
+    }),
   "save-templates": (page) =>
     page.getByRole("button", { name: "Save templates", exact: true }),
   "reload-cta": (page) =>
