@@ -19,10 +19,12 @@ import { expectPrompt, promptBox } from "../support/prompt.ts";
 import { registry, type visualRun } from "./artifacts.ts";
 import type { Rect } from "./regions.ts";
 import { desktopScenes } from "./desktop.ts";
+import { canonicalCta, ctaControl, openCtaScene } from "./cta-scenes.ts";
 import { holdChoice } from "./hold-choice.ts";
 import {
   hiddenRequest,
   hideRequest,
+  measureComposerSubmit,
   settle,
   test,
   viewConversation,
@@ -99,13 +101,26 @@ function registerCanonicalFrame(key: string) {
 }
 
 const completionFrames: string[] = [];
+const ctaFrames: string[] = [];
 for (const key of Object.keys(registry.frames)) {
   if (key.startsWith("completion-")) completionFrames.push(key);
-  else if (!desktopScenes.has(key.split("@")[0])) registerCanonicalFrame(key);
+  else if (
+    desktopScenes.has(key.split("@")[0]) || key.startsWith("cta-save-project@")
+  ) continue;
+  else if (canonicalCta(key.split("@")[0])) ctaFrames.push(key);
+  else registerCanonicalFrame(key);
 }
 test.describe("Completion menus", () => {
   test.use({ completion: true });
   for (const key of completionFrames) registerCanonicalFrame(key);
+});
+test.describe("Primary action surfaces", () => {
+  test.use({ cta: true });
+  for (const key of ctaFrames) registerCanonicalFrame(key);
+});
+test.describe("Native Project Settings", () => {
+  test.use({ projectSettings: true });
+  registerCanonicalFrame("cta-save-project@1280");
 });
 
 async function captureCanonical(
@@ -116,11 +131,16 @@ async function captureCanonical(
   info: TestInfo,
   newPage: () => Promise<Page>,
 ) {
-  await state.controller.call("scenario", {
-    lease: state.lease.lease,
-    action: scene === "model-picker" ? "hold" : "release",
-    target: "model-catalog",
-  });
+  if (scene !== "cta-save-project") {
+    await state.controller.call("scenario", {
+      lease: state.lease.lease,
+      action: scene === "model-picker" ? "hold" : "release",
+      target: "model-catalog",
+    });
+  } else {
+    await state.product("prefs.set", { key: "theme", value: "otk-dark" });
+    await state.product("prefs.set", { key: "animationsOff", value: true });
+  }
   const worktreeSidebar = scene === "sidebar-worktrees";
   await state.product("layout.patch", {
     leftCollapsed: width === 600 && scene !== "project-inactive-held" &&
@@ -133,6 +153,10 @@ async function captureCanonical(
   const page = await newPage();
   const view = viewConversation(page);
   const regions = {
+    "primary-cta": () => {
+      if (!canonicalCta(scene)) throw new Error(`No CTA locator for ${scene}`);
+      return ctaControl(page, scene);
+    },
     "composer-toolbar": () => prompt(page).locator(".otk-prompt-actions"),
     "composer-input": () => prompt(page).locator(".otk-prompt-field"),
     "composer-frame": () => page.locator(".otk-composer:not([hidden])"),
@@ -193,9 +217,13 @@ async function captureCanonical(
           ? [...ids, "compaction-token-count"]
           : ids;
         if (mapping) {
-          expect(Object.keys(mapping).sort()).toEqual(
+          expect(
+            Object.keys(mapping).filter((id) => id !== "composer-submit")
+              .sort(),
+          ).toEqual(
             [...measured].sort(),
           );
+          await measureComposerSubmit(page, mapping, bounds);
         }
         for (const id of measured) {
           const target = regions[id]();
@@ -276,6 +304,15 @@ async function captureCanonical(
       `.otk-project-row[data-project=${JSON.stringify(state.directory)}]`,
     );
   const projectVisit = () => projectRow().locator(".otk-project-visit time");
+  if (canonicalCta(scene)) {
+    return await shot(["primary-cta"], () =>
+      openCtaScene(
+        page,
+        state,
+        scene,
+        (markOpen) => markOpen ? openParent() : open(parent),
+      ));
+  }
   switch (scene) {
     case "display-dialog":
       return await shot(["display-dialog"], async () => {
