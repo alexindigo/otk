@@ -4,6 +4,40 @@ import type {
   DigestPriority,
   DigestScheduler,
 } from "@otk/harness";
+import type { ProviderReadCommand } from "./protocol.ts";
+
+type ScheduledDigestCommand =
+  | Pick<ProviderReadCommand, "t" | "priority">
+  | {
+    t:
+      | "hydrate"
+      | "projects"
+      | "catalog"
+      | "deleted"
+      | "transcript"
+      | "detail"
+      | "deleteIntent";
+  };
+
+export function digestRequestPriority(
+  message: ScheduledDigestCommand,
+): DigestPriority {
+  switch (message.t) {
+    case "hydrate":
+    case "projects":
+    case "catalog":
+      // Mandatory inventory does not borrow foreground native capacity.
+      return "attention";
+    case "read":
+      return message.priority === "user" ? "interactive" : message.priority;
+    case "deleted":
+    case "transcript":
+    case "detail":
+    case "deleteIntent":
+      return "interactive";
+  }
+}
+
 /** Worker-local request lifetimes. Finished/unknown cancellation is a no-op. */
 export class DigestRequests {
   #active = new Map<
