@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import {
   assert,
   assertEquals,
@@ -9,8 +10,6 @@ import { isRealPrompt, sourceAt } from "@otk/protocol";
 import { deriveMessage, derivePart, mapMessage, mapPart } from "../map.ts";
 import { reachable } from "./source-support.ts";
 import type { Info, RawPart } from "../types.ts";
-import { ContentReplay } from "@otk/harness";
-import { StreamBuffers } from "@otk/content";
 import { Transcript } from "../transcript.ts";
 import { Client } from "../client.ts";
 import { Messages, type NativeMessage } from "../messages.ts";
@@ -439,12 +438,7 @@ Deno.test("V1 retained outcomes compose with native history in ten-row pages wit
     );
   };
   const transcript = new Transcript({
-    replay: new ContentReplay({
-      ...settings.messages,
-      nonce: () => "epoch",
-      emit() {},
-    }),
-    buffers: new StreamBuffers(),
+    publication: testPublication(settings.messages),
     reader,
     raw: () =>
       Promise.resolve({

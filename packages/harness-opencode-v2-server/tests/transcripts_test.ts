@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { referenced } from "../native-source.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { mapMessage, mapTool, partID } from "../map.ts";
@@ -54,6 +55,7 @@ const user = (key: string): NativeMessage => ({
 Deno.test("V2 Source follows acquired live tool progress without a persisted message read", async () => {
   const updates: ContentOp[] = [];
   const transcript = new Transcript({
+    publication: testPublication(),
     client: () => {
       throw new Error("No persisted read for acquired live source");
     },
@@ -149,6 +151,7 @@ Deno.test("V2 Source follows acquired live tool progress without a persisted mes
 Deno.test("V2 live historical tools and snapshot checkpoints use the same interpretation", async () => {
   const updates: ContentOp[] = [];
   const transcript = new Transcript({
+    publication: testPublication(),
     client: () => {
       throw new Error("No native read expected");
     },
@@ -288,6 +291,7 @@ Deno.test("V2 compaction carries its own lifecycle without becoming a prompt", (
 Deno.test("V2 queued compaction is provider context and keeps its inbox owner", async () => {
   const updates: ContentOp[] = [];
   const transcript = new Transcript({
+    publication: testPublication(),
     client: () => {
       throw new Error("No native read expected");
     },
@@ -333,6 +337,7 @@ Deno.test("V2 queued compaction is provider context and keeps its inbox owner", 
 Deno.test("V2 successive compactions keep distinct native lifecycle owners", async () => {
   const updates: ContentOp[] = [];
   const transcript = new Transcript({
+    publication: testPublication(),
     client: () => {
       throw new Error("No native read expected");
     },
@@ -376,6 +381,7 @@ Deno.test("V2 successive compactions keep distinct native lifecycle owners", asy
 Deno.test("re-staging the same message retires body authority for file-mode changes", async () => {
   const notices: unknown[] = [];
   const transcript = new Transcript({
+    publication: testPublication(),
     client: () => {
       throw new Error("No body acquisition permitted");
     },
@@ -415,6 +421,7 @@ Deno.test("re-staging the same message retires body authority for file-mode chan
 Deno.test("an already-observed API revert is not invalidated again by its delayed stage event", async () => {
   const notices: unknown[] = [];
   const transcript = new Transcript({
+    publication: testPublication(),
     client: () => {
       throw new Error("No body acquisition permitted");
     },
@@ -681,6 +688,7 @@ Deno.test("V2 cache charges complete UTF8 key and payload, uses insertion TTL an
 Deno.test("V2 live terminal text replaces deltas, preserving stable part identity", async () => {
   const ops: ContentOp[] = [],
     t = new Transcript({
+      publication: testPublication(),
       client: () => {
         throw new Error("no native read expected");
       },
@@ -769,6 +777,7 @@ for (const kind of ["text", "reasoning"] as const) {
       read: <T>(run: (api: unknown) => Promise<T>) => run(api),
     } as unknown as V2Client;
     const t = new Transcript({
+      publication: testPublication(),
       client: () => client,
       policy,
       facts: () =>
@@ -804,7 +813,7 @@ for (const kind of ["text", "reasoning"] as const) {
       });
       // A duplicate native start must not reset the already-owned append source.
       await t.event({ type: `session.${kind}.started`, created: 4, data });
-      t.buffers.checkpoint(id, (_id, op) => projection.apply(op));
+      t.publication.checkpoint(id);
       assert(
         JSON.stringify(projection.messages()).includes(
           "Visible before terminal",
@@ -845,6 +854,7 @@ Deno.test("V2 page acquisition observes a failed recovery without retrying or hi
     read: <T>(run: (api: unknown) => Promise<T>) => run(api),
   } as unknown as V2Client;
   const t = new Transcript({
+    publication: testPublication(),
     client: () => client,
     policy,
     facts: () => Promise.resolve(factsFrom([], [])),
@@ -875,6 +885,7 @@ Deno.test("V2 page acquisition observes a failed recovery without retrying or hi
 Deno.test("V2 retry reopens the same message only with explicit new-start authority", async () => {
   const projection = createTranscriptProjection(), ledger = new UsageLedger(id);
   const t = new Transcript({
+    publication: testPublication(),
     client: () => {
       throw new Error("no reads expected");
     },
@@ -1026,6 +1037,7 @@ function boundaryFixture() {
     read: <T>(run: (api: unknown) => Promise<T>) => run(api),
   } as unknown as V2Client;
   const t = new Transcript({
+    publication: testPublication(),
     client: () => client,
     policy,
     facts: async (_input, signal) => {
@@ -1144,6 +1156,7 @@ Deno.test("V2 unsubscribe cancels and joins an in-flight reconnect body backfill
       }),
   } as unknown as V2Client;
   const t = new Transcript({
+    publication: testPublication(),
     client: () => client,
     policy,
     content: () => {},
@@ -1199,6 +1212,7 @@ Deno.test("V2 stale completed page cannot retire a newer retry or restore its fi
     read: <T>(run: (api: unknown) => Promise<T>) => run(api),
   } as unknown as V2Client;
   const t = new Transcript({
+    publication: testPublication(),
     client: () => client,
     policy,
     facts: async () => {
@@ -1350,6 +1364,7 @@ Deno.test("V2 rename during revert preview cannot cache an obsolete presentation
     signal: new AbortController().signal,
   } as unknown as V2Client;
   const t = new Transcript({
+    publication: testPublication(),
     client: () => client,
     policy: { ...policy, prefetchbytes: 0 },
     facts: (input) =>
@@ -1443,6 +1458,7 @@ for (const failure of ["none", "hidden", "retained"] as const) {
       read: <T>(run: (api: unknown) => Promise<T>) => run(api),
     } as unknown as V2Client;
     const t = new Transcript({
+      publication: testPublication(),
       client: () => client,
       policy: { ...policy, prefetchbytes: 0 },
       facts: (input) =>

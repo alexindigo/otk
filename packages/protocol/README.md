@@ -314,6 +314,11 @@ only `older: null` proves exhaustion. Pages carry coordinated session metadata,
 carry that clock unchanged. Attention remains outside transcript sequencing.
 `StreamStamp` identifies source generation/version and append authority;
 `part.blocks.baseVersion` must match the previous published checkpoint exactly.
+Text and reasoning `pending`, when present, is the raw display tail and its
+absolute first unsettled block slot. `blocks` retains the exact parsed
+checkpoint for other consumers. A `part.blocks` operation replaces or clears
+`pending` together with its exact block suffix, including a terminal edge with
+no new text.
 
 `MessagePolicy` has no library defaults. The composing application supplies
 `prefetchms`, `prefetchbytes`, `coolms`, `preloadms`, `concurrency`,

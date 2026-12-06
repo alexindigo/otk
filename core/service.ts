@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Harness } from "@otk/harness";
-import { type OtkDb, type Prefs, Requests, SessionOwners } from "@otk/store";
+import {
+  type OtkDb,
+  type Prefs,
+  Requests,
+  SessionOwners,
+  StorageFailure,
+} from "@otk/store";
 import {
   type DiagnosticSink,
   type Preferences,
@@ -30,6 +36,7 @@ import type { RequestHandles } from "./features/request-handles.ts";
 import type { PageSeed } from "./http/static.ts";
 import type { HeldTranscriptWindow } from "./features/held-transcripts.ts";
 import type { StartupPhase } from "./startup-phases.ts";
+import { heldOperation, rawHeldContent } from "./held-transcript-input.ts";
 
 export interface CoreOptions {
   cfg: ServiceConfig;
@@ -93,6 +100,33 @@ export function startInstance(
   const admission = ownership.scope(instance.publication());
   const view = index.scoped(admission);
   const { active, allows, claim, instanceID } = admission;
+  const allowRelated = (event: import("@otk/protocol").ContentOp) => {
+    const related = event.op === "task.progress"
+      ? event.childSessionID
+      : event.op === "permission.upsert" || event.op === "question.upsert"
+      ? event.request.sessionID
+      : event.op === "form.upsert" && event.request.owner.kind === "session"
+      ? event.request.owner.sessionID
+      : event.op === "permission.remove" || event.op === "question.remove"
+      ? event.sessionID
+      : undefined;
+    return !related || allows(related);
+  };
+  if (held) {
+    instance.transcript?.bindRetention((id, input, existing) => {
+      if (!active()) return;
+      try {
+        if (!allowRelated(heldOperation(input))) return;
+        if (existing ? admission.owns(id) : claim(id)) {
+          held.content({ instanceID, sessionID: id }, input, existing);
+        }
+      } catch (error) {
+        // The store has already reported loss of durable availability. It
+        // must not abort a timer, a disconnect or the final browser tail.
+        if (!(error instanceof StorageFailure)) throw error;
+      }
+    });
+  }
   const retained = (values: readonly string[]) =>
     [...new Set(values)].filter(
       (id) =>
@@ -142,17 +176,13 @@ export function startInstance(
     indexRemove: view.remove,
     content: (id, event, clock) => {
       if (!active()) return;
-      const related = event.op === "task.progress"
-        ? event.childSessionID
-        : event.op === "permission.upsert" || event.op === "question.upsert"
-        ? event.request.sessionID
-        : event.op === "form.upsert" && event.request.owner.kind === "session"
-        ? event.request.owner.sessionID
-        : event.op === "permission.remove" || event.op === "question.remove"
-        ? event.sessionID
-        : undefined;
-      if ((!related || allows(related)) && claim(id)) {
-        held?.content({ instanceID, sessionID: id }, event);
+      if (allowRelated(event) && claim(id)) {
+        // Standalone producers can supply full native records directly. Even
+        // there, neither a numbered suffix nor its projected part is a body.
+        if (held && !instance.transcript && event.op !== "part.blocks") {
+          const input = rawHeldContent(event);
+          if (input) held.content({ instanceID, sessionID: id }, input);
+        }
         for (const source of sources) source.content?.(id, event);
         connections.content(
           id,
@@ -162,8 +192,13 @@ export function startInstance(
       }
     },
     heldContent: (id, event) => {
-      if (active() && admission.owns(id)) {
-        held?.content({ instanceID, sessionID: id }, event, true);
+      if (!held || !active() || !allowRelated(event) || !admission.owns(id)) {
+        return;
+      }
+      if (instance.transcript) instance.transcript.retain(id, event);
+      else {
+        const input = rawHeldContent(event);
+        if (input) held.content({ instanceID, sessionID: id }, input, true);
       }
     },
     heldRepair: (id, target) => {
@@ -242,20 +277,38 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
     const ownership = options.ownership ??
       new OwnershipMap(new SessionOwners(store), diagnostic);
     index.bindProjectOwners(ownership, instance.descriptor.id);
-    // The index's accepted lifetime change opens or closes a held generation:
-    // a deletion fences old reads and writes, an authoritative resurrection
-    // opens a new generation instead of reusing the old one.
-    const stopHeld = index.observe((entry, previous) => {
-      const held = options.heldTranscripts;
-      if (!held || !!entry.deleted === !!previous?.deleted) return;
-      const instanceID = ownership.get(entry.id);
-      if (instanceID) {
-        const key = { instanceID, sessionID: entry.id };
-        if (entry.deleted) held.store.purge(key);
-        else held.directory.accept(key, false);
-      }
-    });
-    sources.push({ listen: () => () => {}, close: stopHeld });
+    const stopTranscriptObservation = index.observe(
+      function observeTranscriptTerminal(entry, previous) {
+        const held = options.heldTranscripts;
+        const deleted = !!entry.deleted;
+        const deletionChanged = deleted !== !!previous?.deleted;
+        const idle = !deleted && previous && !previous.deleted &&
+          entry.status === "idle" && entry.activityAuthority === "current" &&
+          (previous.status !== "idle" ||
+            previous.activityAuthority !== "current");
+        const terminal = deleted && deletionChanged
+          ? "deleted"
+          : idle
+          ? "idle"
+          : undefined;
+        if (!terminal && (!held || !deletionChanged)) return;
+        const instanceID = ownership.get(entry.id);
+        if (instanceID === undefined) return;
+        // Number the last trusted text before deleting the held copy or
+        // allowing the index to enqueue the accepted terminal change.
+        if (
+          terminal && (entry.owner === undefined || entry.owner === instanceID)
+        ) {
+          instances.get(instanceID)?.observeSessionTerminal(entry.id, terminal);
+        }
+        if (held && deletionChanged) {
+          const key = { instanceID, sessionID: entry.id };
+          if (deleted) held.store.purge(key);
+          else held.directory.accept(key, false);
+        }
+      },
+    );
+    sources.push({ listen: () => () => {}, close: stopTranscriptObservation });
     rpc.bindSessions(instances, ownership);
     const coordinator = requests = new RequestCoordinator({
       registry: rpc,

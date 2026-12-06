@@ -314,8 +314,16 @@ try {
           throw new Error("Project/native version mismatch");
         }
         contract = await contractScenario(frame.params.profile);
+        profile = frame.params.profile;
         return contract.info;
       }
+      if (
+        frame.command === "scenario" &&
+        String(frame.params.action).startsWith("render-") &&
+        profile !== "contract-messages-render-stability" &&
+        !(profile === "messages-render-stability" &&
+          frame.params.action === "render-end")
+      ) throw new Error("Render controls require the render stability profile");
       if (contract) {
         if (frame.command === "stop") stopped = true;
         return await contract.dispatch(frame);
@@ -667,6 +675,7 @@ try {
               "messages-helper-pages",
               "messages-recovery",
               "messages-recovery-retry",
+              "messages-render-stability",
               "revert-native",
             ].includes(profile)
           ) {
@@ -878,6 +887,13 @@ try {
           return null;
         case "queueScript": {
           if (
+            frame.params.streamError && profile !== "messages-render-stability"
+          ) {
+            throw new Error(
+              "Provider stream failure requires the render stability profile",
+            );
+          }
+          if (
             frame.params.failHelper && profile !== "attention-failed-helper"
           ) {
             throw new Error(
@@ -902,6 +918,9 @@ try {
           const script = {
             chunks: frame.params.chunks,
             ...(frame.params.failure ? { failure: frame.params.failure } : {}),
+            ...(frame.params.streamError
+              ? { streamError: frame.params.streamError }
+              : {}),
             ...(frame.params.failHelper
               ? {
                 forPrompt: "Run the provider error fixture",
@@ -1183,6 +1202,14 @@ try {
           }
           return null;
         case "scenario":
+          if (
+            frame.params.action === "render-end" &&
+            profile === "messages-render-stability"
+          ) {
+            if (!transport) throw new Error("Missing native render transport");
+            transport.control("freeze", frame.params.target);
+            return null;
+          }
           if (
             frame.params.target === "native-inventory" ||
             frame.params.target === "native-digest"

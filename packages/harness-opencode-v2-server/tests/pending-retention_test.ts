@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assert, assertEquals } from "@std/assert";
 import type { MessagePolicy } from "@otk/protocol";
 import type { V2Client } from "../client.ts";
@@ -26,6 +27,7 @@ for (const kind of ["question", "permission"] as const) {
   Deno.test(`V2 ${kind} first observed in an inventory keeps its facts through settlement`, async () => {
     const requests = new V2RequestRetention();
     const transcript = new Transcript({
+      publication: testPublication(),
       requests,
       client: () => {
         throw new Error("No native read expected");
@@ -168,6 +170,7 @@ for (const kind of ["question", "permission"] as const) {
   Deno.test(`V2 ${kind} native facts refresh before settlement and admit a distinct identity`, async () => {
     const requests = new V2RequestRetention();
     const transcript = new Transcript({
+      publication: testPublication(),
       requests,
       client: () => {
         throw new Error("No native body read expected");

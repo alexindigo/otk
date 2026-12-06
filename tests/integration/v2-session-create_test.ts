@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../support/transcript-publication.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import {
   OpencodeV2ServerAdapter,
@@ -26,7 +27,7 @@ Deno.test({
         serviceFile: native.serviceFile,
         harness: settings.harness,
         messages: settings.messages,
-      });
+      }, testPublication(settings.messages));
       resources().defer("creation adapter", () => adapter.core.stop());
       await adapter.core.start({
         connection() {},

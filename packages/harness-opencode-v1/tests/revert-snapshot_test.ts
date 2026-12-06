@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assertEquals, assertRejects } from "@std/assert";
-import { ContentReplay } from "@otk/harness";
-import { StreamBuffers } from "@otk/content";
 import { cfg } from "../../../tests/support/config.ts";
 import { Client } from "../client.ts";
 import { Messages } from "../messages.ts";
@@ -10,11 +9,8 @@ import { mapSession } from "../map.ts";
 
 function fixture() {
   const settings = cfg(), id = "opcv1-s", reads: string[] = [];
-  const replay = new ContentReplay({
-    ...settings.messages,
-    nonce: () => crypto.randomUUID(),
-    emit() {},
-  });
+  const publication = testPublication(settings.messages);
+  const { replay } = publication;
   const reader = new Messages(
     new Client(settings.harness, () => {
       throw new Error("No collection scan");
@@ -50,9 +46,8 @@ function fixture() {
   };
   const infoReads: string[] = [];
   const t = new Transcript({
-    replay,
+    publication,
     reader,
-    buffers: new StreamBuffers(),
     raw: () => Promise.resolve(native),
     info: (raw) => {
       infoReads.push(raw.id);

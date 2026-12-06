@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import {
   assert,
   assertEquals,
@@ -116,6 +117,7 @@ function fixture(retryms = 1000) {
       }),
   } as unknown as V2Client;
   const transcript = new Transcript({
+    publication: testPublication(),
     client: () => client,
     policy: { ...policy, retryms },
     facts: (input) =>

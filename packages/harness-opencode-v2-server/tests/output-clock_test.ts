@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assert, assertEquals } from "@std/assert";
 import type { ContentOp } from "@otk/protocol";
 import { Transcript } from "../transcript.ts";
@@ -38,6 +39,7 @@ Deno.test("V2 terminal page without an end releases streams and requires a fresh
     read: <T>(run: (api: unknown) => Promise<T>) => run(api),
   } as unknown as V2Client;
   const transcript = new Transcript({
+    publication: testPublication(cfg().messages),
     client: () => client,
     policy: cfg().messages,
     facts: () => Promise.resolve(factsFrom([scalarMessage(raw, 1)], [raw.id])),
@@ -58,7 +60,7 @@ Deno.test("V2 terminal page without an end releases streams and requires a fresh
     assertEquals(isAssistantTerminal(refreshed.items[0]), true);
     assert(refreshed.items[0].role === "assistant");
     assertEquals(refreshed.items[0].time.completed, undefined);
-    assertEquals(transcript.buffers.snapshot(text.id, id, raw.id), undefined);
+    assertEquals(transcript.publication.part(id, raw.id, text.id), undefined);
     const count = updates.length,
       data = {
         sessionID: "ses_clock",
@@ -89,6 +91,7 @@ Deno.test("V2 terminal page without an end releases streams and requires a fresh
 Deno.test("V2 terminal event without a clock does not manufacture an observation-time endpoint", async () => {
   const updates: ContentOp[] = [];
   const transcript = new Transcript({
+    publication: testPublication(cfg().messages),
     client: () => {
       throw new Error("No native read expected");
     },
@@ -133,6 +136,7 @@ Deno.test("V2 terminal event without a clock does not manufacture an observation
 Deno.test("V2 live and reloaded output clocks share the native streamed edge, not terminal bookkeeping", async () => {
   const updates: ContentOp[] = [];
   const transcript = new Transcript({
+    publication: testPublication(cfg().messages),
     client: () => {
       throw new Error("No native read expected");
     },

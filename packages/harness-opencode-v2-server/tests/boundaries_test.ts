@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { deriveInboxMessage, mapMessage } from "../classify.ts";
 import type { NativeMessage } from "../messages.ts";
@@ -27,6 +28,7 @@ function liveFixture(records: Record<string, NativeMessage> = {}) {
     },
   };
   const transcript = new Transcript({
+    publication: testPublication(cfg().messages),
     client: () =>
       ({
         read: (run: (value: typeof api) => Promise<unknown>) => run(api),

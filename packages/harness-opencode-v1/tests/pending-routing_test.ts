@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { type DigestPort, SessionIndex } from "@otk/harness";
 import type { ContentOp, SessionMetadata } from "@otk/protocol";
@@ -210,7 +211,7 @@ async function routedAdapter(unavailable: boolean) {
   let stream!: ReadableStreamDefaultController<Uint8Array>, ready = false;
   const adapter = new OpencodeV1Adapter(
     cfg(),
-    undefined,
+    testPublication(cfg().messages),
     (input, init) => {
       const path = new URL(String(input)).pathname;
       if (path === "/global/health") {

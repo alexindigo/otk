@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
@@ -57,7 +58,7 @@ test("seed-only reconciliation clears previously observed busy activity using de
   };
   const adapter = new Opencode1Adapter(
     cfg(),
-    undefined,
+    testPublication(cfg().messages),
     (input, init) => {
       if (new URL(String(input)).pathname === "/global/health") {
         return Promise
@@ -276,7 +277,11 @@ for (
         ),
       );
     };
-    const adapter = new Opencode1Adapter(settings, undefined, fetcher);
+    const adapter = new Opencode1Adapter(
+      settings,
+      testPublication(settings.messages),
+      fetcher,
+    );
     try {
       await adapter.core.start({
         index,
@@ -474,7 +479,11 @@ for (const failed of ["/session/status", "/permission", "/question"]) {
           : [],
       );
     };
-    const adapter = new Opencode1Adapter(settings, undefined, fetcher);
+    const adapter = new Opencode1Adapter(
+      settings,
+      testPublication(settings.messages),
+      fetcher,
+    );
     try {
       await adapter.core.start({
         index,

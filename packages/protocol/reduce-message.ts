@@ -128,9 +128,11 @@ export function reduceMessage(
     target.stream.version !== op.baseVersion
   ) throw new Error("stream-gap");
   const parts = [...previous.parts];
+  const { pending: _pending, ...shell } = target;
   parts[index] = {
-    ...target,
+    ...shell,
     blocks: [...target.blocks.slice(0, op.from), ...op.blocks],
+    ...(op.pending ? { pending: op.pending } : {}),
     stream: op.stream,
   };
   return output({ ...previous, parts }, op.lastOutput);

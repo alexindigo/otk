@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../support/transcript-publication.ts";
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
@@ -53,7 +54,7 @@ Deno.test({
         harness: config.harness,
         messages: config.messages,
         attachments: config.attachments,
-      });
+      }, testPublication(config.messages));
       resources().defer("deletion adapter", () => adapter.core.stop());
       await adapter.core.start({
         connection() {},

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../support/transcript-publication.ts";
 import { assert, assertEquals } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import { createTranscriptProjection } from "@otk/client";
@@ -136,6 +137,7 @@ async function observe(
       harness: config.harness,
       messages: config.messages,
     },
+    testPublication(config.messages),
     undefined,
     (error) => errors.push(error),
   );

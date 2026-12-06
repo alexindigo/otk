@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../support/transcript-publication.ts";
 import { test } from "../support/resources.ts";
 import { assertEquals, assertThrows } from "@std/assert";
 import { join } from "@std/path";
@@ -16,7 +17,6 @@ import {
 } from "../../core/mod.ts";
 import { HarnessError } from "@otk/harness";
 import { OpencodeV1Adapter as Opencode1Adapter } from "@otk/harness-opencode-v1";
-import { StreamBuffers } from "@otk/content";
 
 test("frecency RPC uses authoritative session directory instead of a client-claimed project", async () => {
   const root = await fixture(),
@@ -28,7 +28,7 @@ test("frecency RPC uses authoritative session directory instead of a client-clai
   settings.harness.db = join(root, "missing.db");
   const adapter = new Opencode1Adapter(
     settings,
-    new StreamBuffers(),
+    testPublication(settings.messages),
     (input) => {
       assertEquals(new URL(String(input)).pathname, "/session/ses_files");
       return Promise.resolve(Response.json({

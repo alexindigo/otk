@@ -18,8 +18,11 @@ export default function Reasoning(
   },
 ) {
   const identify = transcriptDisclosureIdentity();
-  const hasContent = () => !!(props.part.title || props.part.blocks.length);
+  const hasContent = () =>
+    !!(props.part.title || props.part.blocks.length ||
+      props.part.pending?.text);
   const heading = () => {
+    if (props.part.pending?.from === 0) return;
     const first = props.part.blocks[0];
     return first?.b === "paragraph" && first.inline.length === 1 &&
         first.inline[0].i === "strong"
@@ -27,6 +30,12 @@ export default function Reasoning(
         item.text
       ).join("")
       : undefined;
+  };
+  const pending = () => {
+    const pending = props.part.pending;
+    return pending && heading()
+      ? { ...pending, from: pending.from - 1 }
+      : pending;
   };
   const title = () => props.part.title || heading();
   function Heading() {
@@ -87,6 +96,8 @@ export default function Reasoning(
                   blocks={heading()
                     ? props.part.blocks.slice(1)
                     : props.part.blocks}
+                  pending={pending()}
+                  settledMarkdown
                   conceal={props.conceal}
                 />
               </div>

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assert, assertEquals, assertStrictEquals } from "@std/assert";
-import { StreamBuffers } from "@otk/content";
-import { ContentReplay } from "@otk/harness";
 import { cfg } from "../../../tests/support/config.ts";
 import { mapMessage, mapPart, mapSession, mapStreamingShell } from "../map.ts";
 import { Client } from "../client.ts";
@@ -68,16 +67,11 @@ Deno.test("native active pages borrow event checkpoints before parsing their HTT
     title: "Parser",
     time: { created: 1, updated: 2 },
   };
-  const buffers = new StreamBuffers(),
-    replay = new ContentReplay({
-      ...config.messages,
-      nonce: () => crypto.randomUUID(),
-      emit() {},
-    });
-  buffers.epoch(id, replay.clock(id).epoch);
-  buffers.subscriptions(id, 1);
-  buffers.upsert(id, raw.messageID, mapStreamingShell(raw), raw.text!);
-  const parsed = buffers.snapshot(raw.id, id, raw.messageID, true)!.part.blocks;
+  const publication = testPublication(config.messages);
+  publication.subscriptions(id, 1);
+  const parsed =
+    publication.open(id, raw.messageID, mapStreamingShell(raw), raw.text!)
+      .blocks;
   let textReads = 0;
   const fetched = {
     ...raw,
@@ -107,8 +101,7 @@ Deno.test("native active pages borrow event checkpoints before parsing their HTT
       }],
     });
   const transcript = new Transcript({
-    buffers,
-    replay,
+    publication,
     reader,
     raw: () => Promise.resolve(session),
     info: () => Promise.resolve(mapSession(session)),
@@ -151,6 +144,6 @@ Deno.test("native active pages borrow event checkpoints before parsing their HTT
     assertEquals(textReads, 1, "settled historical parts read source once");
   } finally {
     transcript.release();
-    buffers.stop();
+    publication.stop();
   }
 });
