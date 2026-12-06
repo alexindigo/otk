@@ -38,6 +38,7 @@ import {
   projectHash,
   projectRoute,
   type ProjectSelection,
+  rememberedProjectAction,
 } from "./project-navigation.ts";
 import { folderName } from "./project-names.ts";
 import type { ServerResources } from "./server-resources.ts";
@@ -336,6 +337,7 @@ export function createShellNavigation(o: {
     at: number;
     connection: number;
     outcome: "pending" | "failed" | "complete";
+    remembered?: Selection;
   } | undefined;
   let projectIntent: {
     at: number;
@@ -465,12 +467,17 @@ export function createShellNavigation(o: {
         frame.t === "index.patch" || frame.t === "index.snapshot"
       ) {
         const current = taskNavigation.follow();
+        const remembered = rememberedPending();
         const closedTasks = new Set(
           resources.inbox(id).state.inbox.tasks.filter((task) => task.closed)
             .map((task) => task.id),
         );
         const closedLocation = (location: ProjectLocation) => {
           if (location.sidecarId !== id || !location.sessionID) return;
+          if (
+            remembered?.sidecarId === id &&
+            remembered.sessionID === location.sessionID
+          ) return;
           const owner = resources.entry(id, location.sessionID)?.hierarchy
             ?.taskID;
           if (owner && closedTasks.has(owner)) remember(location);
@@ -480,14 +487,17 @@ export function createShellNavigation(o: {
           closedLocation(location);
         }
         if (
-          current?.kind === "task" && current.sidecarId === id &&
+          !remembered && current?.kind === "task" && current.sidecarId === id &&
           closedTasks.has(current.taskID)
         ) {
           const target = current;
           guard.release({ draft: "kept" });
           remember(target);
           projectPage(target, "replace");
-        } else if (!pendingRoute) reconcileMembership(id);
+        } else if (!pendingRoute && !remembered) {
+          reconcileMembership(id);
+        }
+        if (remembered?.sidecarId === id) previewRemembered(remembered);
       }
     },
   });
@@ -848,6 +858,29 @@ export function createShellNavigation(o: {
     delete attempt.publications;
     for (const published of publications ?? []) published();
   }
+  function rememberedPending(): Selection | undefined {
+    return resolution?.at === revision && resolution.outcome !== "complete"
+      ? resolution.remembered
+      : undefined;
+  }
+  function previewRemembered(target: Selection): void {
+    // Only show a cached exact destination. Its transcript owner acquires
+    // held content independently of the in-flight project-default proof.
+    const row = resources.metadataEntry(target.sidecarId, target.sessionID);
+    if (row?.hierarchy?.ancestry !== "complete" || row.deleted) return;
+    if (
+      !resources.inbox(target.sidecarId).openedMarks().has(target.sessionID)
+    ) {
+      return;
+    }
+    const sessionTarget = actions.family(target);
+    if (
+      session.state.selection?.sessionID !== target.sessionID ||
+      session.state.selection.sidecarId !== target.sidecarId
+    ) {
+      publishSession(sessionTarget, undefined, false);
+    }
+  }
   function resolveSessionRoute(
     attempt: NonNullable<typeof pendingRoute>,
   ): void {
@@ -1081,15 +1114,23 @@ export function createShellNavigation(o: {
       resources.connected(target.sidecarId) &&
       (resources.server(target.sidecarId)?.connectionVersion ?? 0) ===
         connection;
-    const preferred = lastLocation(target)?.sessionID;
     const explicitAttention = projectIntent?.attention;
-    const missingRemembered = (sessionID?: string) => {
-      if (!preferred || explicitAttention || sessionID === preferred) return;
+    const preferred = lastLocation(target)?.sessionID;
+    if (preferred && !explicitAttention) {
+      const remembered = attempt.remembered = {
+        sidecarId: target.sidecarId,
+        sessionID: preferred,
+      };
+      store.update((draft) => draft.pendingSelection = remembered);
+      previewRemembered(remembered);
+    }
+    const reportFallback = (heading?: string, sessionID?: string) => {
+      if (!heading) return;
       const title = sessionID &&
         resources.entry(target.sidecarId, sessionID)?.title;
       o.reportOperation?.(operationNotice(
         "info",
-        "The remembered session is no longer available",
+        heading,
         {
           facts: {
             reason: title
@@ -1106,15 +1147,22 @@ export function createShellNavigation(o: {
       preferred,
       explicitAttention,
     ).then(
-      (id) => {
+      ({ destination: id, remembered }) => {
         if (current() && !sameConnection()) {
           attempt.outcome = "failed";
           resolveProject();
           return;
         }
-        attempt.outcome = "complete";
         if (current()) {
+          const action = rememberedProjectAction(remembered);
           clearError();
+          if (action.kind === "retain") {
+            attempt.outcome = "failed";
+            finishDestination(true);
+            return;
+          }
+          attempt.outcome = "complete";
+          store.update((draft) => delete draft.pendingSelection);
           finishDestination();
           if (id) {
             const pending = pendingProject();
@@ -1127,9 +1175,14 @@ export function createShellNavigation(o: {
                 mode,
               )
             ) {
-              missingRemembered(id);
+              if (action.kind === "fallback") reportFallback(action.notice, id);
             }
           } else {
+            if (attempt.remembered) {
+              session.open();
+              taskNavigation.accept({ ...target, kind: "project" });
+              project(target);
+            }
             store.update((draft) => {
               if (pendingProject()) {
                 draft.projectSelection = projectSelectionTransition(
@@ -1138,7 +1191,10 @@ export function createShellNavigation(o: {
                 );
               }
             });
-            missingRemembered();
+            if (action.kind === "fallback") {
+              remember(target);
+              reportFallback(action.notice);
+            }
           }
         }
       },
@@ -1655,6 +1711,16 @@ export function createShellNavigation(o: {
   };
   const destinationLoad = () => {
     const { destinationLoad: load, project } = store.state;
+    const selected = session.state.selection;
+    const pending = store.state.pendingSelection;
+    if (load && pending && rememberedPending()) {
+      if (
+        load.phase === "loading" &&
+        pending.sidecarId === selected?.sidecarId &&
+        pending.sessionID === selected.sessionID
+      ) return;
+      return load;
+    }
     if (
       project && load?.context && load.phase === "loading" &&
       resources.projectContents(project) !== "loading"

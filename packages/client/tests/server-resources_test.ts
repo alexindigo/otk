@@ -1021,12 +1021,18 @@ Deno.test("project acquisition delegates default selection without a client iden
     calls.push([method, params]);
     return Promise.resolve(
       (params as { preferred?: string }).preferred === "remembered"
-        ? "remembered"
-        : null,
+        ? { destination: "remembered", remembered: "selected" }
+        : { destination: null, remembered: "unproven" },
     ) as never;
   };
-  assertEquals(await f.resources.projectSession(p, "remembered"), "remembered");
-  assertEquals(await f.resources.projectSession(p, "missing"), undefined);
+  assertEquals(await f.resources.projectSession(p, "remembered"), {
+    destination: "remembered",
+    remembered: "selected",
+  });
+  assertEquals(await f.resources.projectSession(p, "missing"), {
+    destination: null,
+    remembered: "unproven",
+  });
   assertEquals(
     calls,
     ["remembered", "missing"].map((
