@@ -100,10 +100,12 @@ for (const prefix of ["opcv1", "opcv2"]) {
     f.entries("local", [child, root]);
     try {
       const project = { sidecarId: "local", directory: "/repo" };
-      assertEquals(await f.resources.projectSession(project), root.id);
+      assertEquals(await f.resources.projectSession(project), {
+        destination: root.id,
+      });
       assertEquals(
         await f.resources.projectSession(project, child.id),
-        child.id,
+        { destination: child.id, remembered: "selected" },
       );
     } finally {
       f.resources.stop();
