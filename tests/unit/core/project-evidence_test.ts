@@ -2,6 +2,7 @@
 import { assertEquals } from "@std/assert";
 import { savedProjectReactivation } from "../../../core/features/inbox.ts";
 import {
+  ProjectEvidenceReconciler,
   projectWatchEvent,
   settledEvidence,
 } from "../../../core/index/project-evidence.ts";
@@ -49,4 +50,40 @@ Deno.test("project evidence watch includes exact checkout, restored root and com
   assertEquals(projectWatchEvent(directory, "/src", "/src/other"), false);
   assertEquals(projectWatchEvent(directory, common, common + "/config"), true);
   assertEquals(projectWatchEvent(directory, common, common + "/index"), false);
+});
+
+Deno.test("recovery hints invalidate evidence without adding a roster row", async () => {
+  const directory = await Deno.makeTempDir();
+  let canonical: string | undefined;
+  let settled = Promise.withResolvers<void>();
+  const reads: (string | undefined)[] = [];
+  const owner = new ProjectEvidenceReconciler(
+    {
+      evidenceRequest: (directory) => ({ directory, canonical }),
+      reconcileEvidence: () => ({ repos: new Set(), directories: new Set() }),
+    },
+    (input) => {
+      reads.push(input.canonical);
+      return Promise.resolve({
+        directory,
+        directoryPresent: true,
+        repository: null,
+      });
+    },
+    (error) => settled.reject(error),
+    () => settled.resolve(),
+  );
+  try {
+    owner.roster([directory]);
+    await settled.promise;
+    const before = reads.length;
+    settled = Promise.withResolvers<void>();
+    canonical = directory + "-main";
+    owner.roster([directory], false);
+    await settled.promise;
+    assertEquals(reads.slice(before), [canonical]);
+  } finally {
+    await owner.close();
+    await Deno.remove(directory);
+  }
 });

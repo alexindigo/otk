@@ -686,17 +686,21 @@ export class InboxFeature implements FrameSource {
         evidence.diagnostic,
         () => this.#reactivateSettled(),
       );
-      const roster = () => {
+      const roster = (retryDegradedWatch: boolean) => {
         this.#evidence!.roster(
           this.projectOrder.frame(this.user).projects.flatMap((row) =>
             row.directories
           ),
+          retryDegradedWatch,
         );
       };
       this.#stops.push(this.projectOrder.listen((user) => {
-        if (user === this.user) roster();
+        if (user === this.user) roster(true);
       }));
-      roster();
+      // Native affiliation can supply fresh recovery hints without changing
+      // rank or aliases. Reconcile the changed inputs, not the route they took.
+      this.#stops.push(identityOwner.listen(() => roster(false)));
+      roster(true);
     }
     for (const project of this.#projects.values()) {
       this.summaries.ensure(project.directory);

@@ -2,7 +2,7 @@
 import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { type ProjectSeed, reconcileProjectEvidence } from "@otk/harness";
-import { V2ProjectTopology } from "../../packages/harness-opencode-v2-server/project-topology.ts";
+import { V2ProjectTopology } from "@otk/harness-opencode-v2-server";
 import { entityKey, type IndexEntry } from "@otk/protocol";
 import {
   Checkouts,

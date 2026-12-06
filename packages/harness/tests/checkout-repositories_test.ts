@@ -48,19 +48,17 @@ Deno.test("checkout repositories come from Git, then registration, then unique n
     const repo = await layout(base);
     const owner = await CheckoutRepositories.discover([repo, base + "/gone"]);
     const at = (name: string) => join(base, name);
-    const signal = new AbortController().signal;
-    const rows = await Promise.all([
-      repo,
-      at("repo.live"),
-      at("repo.removed"),
-      at("repo.run05"),
-      at("other.run05"),
-      at("repo."),
-      at("folder"),
-    ].map((directory) =>
-      owner.reconcileProjectEvidence({ directory }, signal)
-    ));
-    assertEquals(rows.map((row) => row.repository), [
+    const rows = await owner.seeds([
+      seed(repo, repo),
+      seed(at("repo.live"), at("repo.live")),
+      seed(at("repo.removed"), at("repo.removed")),
+      seed(at("repo.run05"), at("repo.run05")),
+      seed(at("other.run05"), at("other.run05")),
+      seed(at("repo."), at("repo.")),
+      seed(at("folder"), at("folder")),
+      seed(at("repo.global")),
+    ], new AbortController().signal);
+    assertEquals(rows.map((row) => row.identities![0].repository), [
       { checkout: repo, root: repo, present: true, evidence: "git" },
       { checkout: at("repo.live"), root: repo, present: true, evidence: "git" },
       {
@@ -82,7 +80,8 @@ Deno.test("checkout repositories come from Git, then registration, then unique n
         evidence: "none",
       },
       { checkout: at("repo."), root: null, present: false, evidence: "none" },
-      null,
+      undefined,
+      undefined,
     ]);
   } finally {
     await Deno.remove(base, { recursive: true });
@@ -317,13 +316,12 @@ Deno.test("checkout evidence keeps only the chosen effective remote and distingu
         return new target(...args);
       },
     });
-    const rows = await Promise.all(
-      paths.map((directory) =>
-        owner.reconcileProjectEvidence({ directory }, signal)
-      ),
+    const rows = await owner.seeds(
+      paths.map((path) => seed(path, path)),
+      signal,
     );
     const shared = { key: "unreachable.invalid/Case/Repo" };
-    assertEquals(rows.map((r) => r.repository?.remote), [
+    assertEquals(rows.map((r) => r.identities?.[0].repository?.remote), [
       shared,
       shared,
       shared,
@@ -332,7 +330,6 @@ Deno.test("checkout evidence keeps only the chosen effective remote and distingu
       undefined,
       { key: "github.com/org/repo", owner: "org" },
     ]);
-    assertEquals(rows[2].common, join(at("clone"), ".git"));
     const cloneCalls = calls.filter((args) =>
       args[1]?.args?.[1] === at("clone")
     );
@@ -342,6 +339,11 @@ Deno.test("checkout evidence keeps only the chosen effective remote and distingu
       assertEquals(args[1]?.env?.GIT_TERMINAL_PROMPT, "0");
       assertEquals(args[1]?.env?.GIT_OPTIONAL_LOCKS, "0");
     }
+    const linked = await owner.reconcileProjectEvidence({
+      directory: at("linked"),
+    }, signal);
+    assertEquals(linked.common, join(at("clone"), ".git"));
+    assertEquals(linked.repository?.remote, shared);
   } finally {
     Deno.Command = Command;
     await Deno.remove(base, { recursive: true });
