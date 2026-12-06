@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../support/transcript-publication.ts";
 import { assert, assertEquals, assertObjectMatch } from "@std/assert";
 import { join } from "@std/path";
 import { start } from "../../main.ts";
@@ -18,7 +19,6 @@ import {
   OpencodeV1Adapter,
   opencodeV1ReadCodecs,
 } from "@otk/harness-opencode-v1";
-import { StreamBuffers } from "@otk/content";
 
 // The native's project directory exists: a missing one has no known repository.
 const idle = Deno.makeTempDirSync({ prefix: "demand-project-" });
@@ -73,7 +73,7 @@ test("@load @messages @transport idle prefetch serves the next older batch with 
   });
   const adapter = new OpencodeV1Adapter(
     native.settings,
-    new StreamBuffers(),
+    testPublication(native.settings.messages),
     fetch,
     observed,
   );

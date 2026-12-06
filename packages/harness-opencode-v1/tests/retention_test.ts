@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assertEquals } from "@std/assert";
 import { SessionErrors } from "../errors.ts";
 import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
@@ -70,36 +71,44 @@ test("native errors outside the index window remain queryable and subscribed cle
         `data: ${JSON.stringify({ payload: { type, properties } })}\n\n`,
       ),
     );
-  const adapter = new Opencode1Adapter(settings, undefined, (input, init) => {
-    const path = new URL(String(input)).pathname;
-    if (path === "/global/health") {
-      return Promise.resolve(Response.json({ version: "1" }));
-    }
-    if (path === "/experimental/session") {
-      return Promise.resolve(Response.json([session("root")]));
-    }
-    if (path === "/session/outside") {
-      return Promise.resolve(Response.json(session("outside")));
-    }
-    if (path === "/session/status") return Promise.resolve(Response.json({}));
-    if (path === "/permission" || path === "/question") {
-      return Promise.resolve(Response.json([]));
-    }
-    assertEquals(path, "/global/event");
-    return Promise.resolve(
-      new Response(
-        new ReadableStream<Uint8Array>({
-          start(controller) {
-            stream = controller;
-            init?.signal?.addEventListener("abort", () => controller.close(), {
-              once: true,
-            });
-            send("server.connected", {});
-          },
-        }),
-      ),
-    );
-  });
+  const adapter = new Opencode1Adapter(
+    settings,
+    testPublication(settings.messages),
+    (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/global/health") {
+        return Promise.resolve(Response.json({ version: "1" }));
+      }
+      if (path === "/experimental/session") {
+        return Promise.resolve(Response.json([session("root")]));
+      }
+      if (path === "/session/outside") {
+        return Promise.resolve(Response.json(session("outside")));
+      }
+      if (path === "/session/status") return Promise.resolve(Response.json({}));
+      if (path === "/permission" || path === "/question") {
+        return Promise.resolve(Response.json([]));
+      }
+      assertEquals(path, "/global/event");
+      return Promise.resolve(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              stream = controller;
+              init?.signal?.addEventListener(
+                "abort",
+                () => controller.close(),
+                {
+                  once: true,
+                },
+              );
+              send("server.connected", {});
+            },
+          }),
+        ),
+      );
+    },
+  );
   const drain = async () => {
     barrier = Promise.withResolvers<void>();
     send("session.status", {

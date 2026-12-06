@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { opencodeV1SessionID } from "@otk/harness-opencode-v1";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { fromFileUrl, join } from "@std/path";
 import { loadServiceConfig } from "../../../core/config/loader.ts";
 import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
-import { StreamBuffers } from "@otk/content";
 import { requireCapability } from "@otk/harness";
 import type { Session } from "../types.ts";
 import type { ContentOp } from "@otk/protocol";
@@ -82,7 +82,11 @@ for (const method of ["shell", "command"] as const) {
         release = resolve;
       });
     };
-    const adapter = new Opencode1Adapter(cfg, new StreamBuffers(), fetcher);
+    const adapter = new Opencode1Adapter(
+      cfg,
+      testPublication(cfg.messages),
+      fetcher,
+    );
     try {
       await adapter.core.start({
         connection: () => {},
@@ -203,7 +207,11 @@ for (const method of ["shell", "command"] as const) {
           }, { once: true });
         });
       };
-      const adapter = new Opencode1Adapter(cfg, new StreamBuffers(), fetcher);
+      const adapter = new Opencode1Adapter(
+        cfg,
+        testPublication(cfg.messages),
+        fetcher,
+      );
       const ops: ContentOp[] = [];
       try {
         adapter.core.subscriptions(opencodeV1SessionID.encode(session.id), 1);

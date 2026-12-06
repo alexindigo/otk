@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { bounded } from "../../../tests/support/resources.ts";
 import { cfg } from "../../../tests/support/config.ts";
@@ -11,6 +12,7 @@ Deno.test("V2 retained failure anchor borrows caller cancellation without publis
   const caller = new AbortController(), published: unknown[] = [];
   let anchorSignal: AbortSignal | undefined;
   const transcript = new Transcript({
+    publication: testPublication(cfg().messages),
     client: () =>
       ({
         failureFacts: () => ({ reason: "Native rejection" }),

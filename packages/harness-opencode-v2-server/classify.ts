@@ -190,8 +190,13 @@ export function mapMessage(
   raw: NativeMessage,
   sessionID: string,
   context: MessageContext,
+  textPart?: (
+    shell: import("@otk/harness").TextPartIdentity,
+    text: string,
+    ended: boolean,
+  ) => Part,
 ): Message {
-  const message = deriveMessage(raw, sessionID, context);
+  const message = deriveMessage(raw, sessionID, context, textPart);
   if (message.role === "assistant" || message.role === "context") {
     const status = nativeRunStatus(raw, context);
     if (status) message.runStatus = status;
@@ -217,6 +222,7 @@ function deriveMessage(
   raw: NativeMessage,
   sessionID: string,
   context: MessageContext,
+  textPart?: Parameters<typeof mapMessage>[3],
 ): Message {
   const common = {
     id: raw.id,
@@ -253,24 +259,29 @@ function deriveMessage(
           };
         }
         const id = partID(raw.id, p.type, ordinals[p.type]++);
-        return p.type === "text"
+        const shell = p.type === "text"
           ? {
-            kind: "text",
+            kind: "text" as const,
             id,
             synthetic: false,
-            blocks: markdown(p.text),
             source: nativeSource(p.type, p, p.text),
           }
           : {
-            kind: "reasoning",
+            kind: "reasoning" as const,
             id,
-            blocks: markdown(p.text),
             source: nativeSource(p.type, p, p.text),
             time: {
               start: millis(p.time?.created ?? raw.time.created),
               ...(p.time?.completed ? { end: millis(p.time.completed) } : {}),
             },
           };
+        return textPart
+          ? textPart(
+            shell,
+            p.text,
+            shell.kind === "reasoning" && shell.time.end !== undefined,
+          )
+          : { ...shell, blocks: markdown(p.text) };
       }),
     ];
     if (raw.time.completed != null) {

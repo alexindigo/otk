@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../support/transcript-publication.ts";
 import { assert, assertEquals } from "@std/assert";
 import { SessionIndex } from "@otk/harness";
 import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
@@ -87,6 +88,7 @@ Deno.test("V2 buffered deletion uses its event lifetime before stream readiness"
   );
   const adapter = new OpencodeV2ServerAdapter(
     { serviceFile, harness: settings.harness, messages: settings.messages },
+    testPublication(settings.messages),
     undefined,
     (error) => diagnostics.push(error),
   );
@@ -171,6 +173,7 @@ for (const retirement of ["stop", "close"] as const) {
         harness: settings.harness,
         messages: settings.messages,
       },
+      testPublication(settings.messages),
       undefined,
       (error) => diagnostics.push(error),
     );

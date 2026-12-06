@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assertEquals } from "@std/assert";
 import { type DigestPort, SessionIndex } from "@otk/harness";
 import type { SessionMetadata } from "@otk/protocol";
@@ -79,40 +80,49 @@ test("selected digest bootstrap prepares attention and publishes metadata within
     release() {},
     stop: () => Promise.resolve(),
   };
-  const adapter = new OpencodeV1Adapter(settings, undefined, (input, init) => {
-    const path = new URL(String(input)).pathname;
-    if (path === "/global/health") {
-      return Promise.resolve(Response.json({ version: "1" }));
-    }
-    if (path === "/session/status") return Promise.resolve(Response.json({}));
-    if (path === "/permission") return Promise.resolve(Response.json([]));
-    if (path === "/question") {
+  const adapter = new OpencodeV1Adapter(
+    settings,
+    testPublication(settings.messages),
+    (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/global/health") {
+        return Promise.resolve(Response.json({ version: "1" }));
+      }
+      if (path === "/session/status") return Promise.resolve(Response.json({}));
+      if (path === "/permission") return Promise.resolve(Response.json([]));
+      if (path === "/question") {
+        return Promise.resolve(
+          Response.json([{ id: "q", sessionID: "ses_7", questions: [] }]),
+        );
+      }
+      assertEquals(path, "/global/event");
       return Promise.resolve(
-        Response.json([{ id: "q", sessionID: "ses_7", questions: [] }]),
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              init?.signal?.addEventListener(
+                "abort",
+                () => controller.close(),
+                {
+                  once: true,
+                },
+              );
+              controller.enqueue(
+                new TextEncoder().encode(
+                  `data: ${
+                    JSON.stringify({
+                      payload: { type: "server.connected", properties: {} },
+                    })
+                  }\n\n`,
+                ),
+              );
+            },
+          }),
+        ),
       );
-    }
-    assertEquals(path, "/global/event");
-    return Promise.resolve(
-      new Response(
-        new ReadableStream<Uint8Array>({
-          start(controller) {
-            init?.signal?.addEventListener("abort", () => controller.close(), {
-              once: true,
-            });
-            controller.enqueue(
-              new TextEncoder().encode(
-                `data: ${
-                  JSON.stringify({
-                    payload: { type: "server.connected", properties: {} },
-                  })
-                }\n\n`,
-              ),
-            );
-          },
-        }),
-      ),
-    );
-  }, digest);
+    },
+    digest,
+  );
   const rows = new Map<number, number>(), ready = Promise.withResolvers<void>();
   const packets: number[] = [];
   const pulse = setInterval(() => tick++, 0);

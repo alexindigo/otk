@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assert, assertEquals } from "@std/assert";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 import { test } from "../../../tests/support/resources.ts";
@@ -71,25 +72,34 @@ test("accepted deletion retires optional reads before its digest acknowledgement
   let feed!: ReadableStreamDefaultController<Uint8Array>;
   const config = cfg();
   config.harness.db = `${await fixture()}/missing.db`;
-  const adapter = new OpencodeV1Adapter(config, undefined, (input, init) => {
-    const path = new URL(String(input)).pathname;
-    if (path === "/global/health") {
-      return Promise.resolve(Response.json({ version: "1.18.34" }));
-    }
-    assertEquals(path, "/global/event");
-    return Promise.resolve(
-      new Response(
-        new ReadableStream({
-          start(controller) {
-            feed = controller;
-            init?.signal?.addEventListener("abort", () => controller.close(), {
-              once: true,
-            });
-          },
-        }),
-      ),
-    );
-  }, digest);
+  const adapter = new OpencodeV1Adapter(
+    config,
+    testPublication(config.messages),
+    (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/global/health") {
+        return Promise.resolve(Response.json({ version: "1.18.34" }));
+      }
+      assertEquals(path, "/global/event");
+      return Promise.resolve(
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              feed = controller;
+              init?.signal?.addEventListener(
+                "abort",
+                () => controller.close(),
+                {
+                  once: true,
+                },
+              );
+            },
+          }),
+        ),
+      );
+    },
+    digest,
+  );
   const ops: ContentOp[] = [];
   const emit = (type: string, properties: Record<string, unknown>) =>
     feed.enqueue(
@@ -188,7 +198,11 @@ test("held optional completion read cannot hold another session's ordered author
   };
   const config = cfg();
   config.harness.db = `${await fixture()}/missing.db`;
-  const adapter = new OpencodeV1Adapter(config, undefined, fetcher);
+  const adapter = new OpencodeV1Adapter(
+    config,
+    testPublication(config.messages),
+    fetcher,
+  );
   const ops: { session: string; event: ContentOp }[] = [];
   let busy = false;
   adapter.core.subscriptions(a, 1);

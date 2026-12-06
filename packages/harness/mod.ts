@@ -26,6 +26,7 @@ export * from "./types.ts";
 export { CapabilityRegistry, requireCapability } from "./registry.ts";
 export { SessionIndex, type SessionIndexView } from "./index.ts";
 export { ContentReplay } from "./content-replay.ts";
+export type * from "./transcript-publication.ts";
 export * from "./directory-catalogs.ts";
 export { ignoredFiles } from "./ignored-files.ts";
 export { CatalogFiles } from "./catalog-files.ts";

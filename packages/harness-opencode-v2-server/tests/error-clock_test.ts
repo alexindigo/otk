@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assertEquals } from "@std/assert";
 import { Transcript } from "../transcript.ts";
 import { cfg } from "../../../tests/support/config.ts";
@@ -6,6 +7,7 @@ import { cfg } from "../../../tests/support/config.ts";
 Deno.test("V2 session diagnostics use the body replay clock without forcing page replacement", async () => {
   const frames: { op: string; seq?: number }[] = [];
   const transcript = new Transcript({
+    publication: testPublication(cfg().messages),
     client() {
       throw new Error("Diagnostics require no body read");
     },

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "./transcript-publication.ts";
 import { join } from "@std/path";
 import { coreBackendFixture } from "./core-backend.ts";
 import { cfg, fixture } from "./config.ts";
@@ -127,7 +128,7 @@ export async function composerContractScenario(profile: Profile) {
     settings.harness.db = join(root, "absent.db");
     native = new OpencodeV1Adapter(
       settings,
-      undefined,
+      testPublication(settings.messages),
       (input) =>
         Promise.resolve(
           Response.json(

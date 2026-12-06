@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assertEquals, assertRejects } from "@std/assert";
 import { HarnessError } from "@otk/harness";
 import { Transcript } from "../transcript.ts";
@@ -30,7 +31,7 @@ function fixture(revert?: NativeSession["revert"]) {
       message: {
         get: (input: { messageID: string }) => {
           reads.push(input.messageID);
-          t.replay.publish(id, {
+          t.publication.publish(id, {
             op: "message.remove",
             messageID: "unrelated",
           });
@@ -63,6 +64,7 @@ function fixture(revert?: NativeSession["revert"]) {
     retryms: 100,
   };
   const t = new Transcript({
+    publication: testPublication(),
     client: () => client,
     policy,
     content() {},
@@ -92,7 +94,11 @@ Deno.test("V2 scoped archive reads only requested bodies and validates without b
     assertEquals(validation.items, []);
     assertEquals(validation.revisions, { p: 0 });
     assertEquals(reads, ["p"]);
-    t.replay.publish(id, { op: "part.remove", messageID: "p", partID: "text" });
+    t.publication.publish(id, {
+      op: "part.remove",
+      messageID: "p",
+      partID: "text",
+    });
     const changed = await t.snapshot(id, undefined, signal, {
       messageIDs: ["p"],
       validate: true,

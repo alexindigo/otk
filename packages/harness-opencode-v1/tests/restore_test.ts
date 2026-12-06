@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { fixtureMessagePolicy } from "../../../tests/support/message-pages.ts";
 import { assertEquals } from "@std/assert";
@@ -22,7 +23,7 @@ test("restore resolves its directory and posts unrevert before returning authori
       index: { days: 30 },
       messages: fixtureMessagePolicy,
     },
-    undefined,
+    testPublication(fixtureMessagePolicy),
     (input, init) => {
       const url = new URL(String(input));
       calls.push([

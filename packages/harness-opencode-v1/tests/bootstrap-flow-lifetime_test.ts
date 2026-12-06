@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assertEquals } from "@std/assert";
 import { resources, test } from "../../../tests/support/resources.ts";
 import { cfg } from "../../../tests/support/config.ts";
@@ -16,7 +17,7 @@ test("healthy SSE heartbeats remain observable while bootstrap reads are held", 
     beats = 0;
   const adapter = new Opencode1Adapter(
     settings,
-    undefined,
+    testPublication(settings.messages),
     async (input, init) => {
       const path = new URL(String(input)).pathname;
       if (path === "/global/health") return Response.json({ version: "1" });
@@ -98,7 +99,7 @@ for (
     const seen: number[] = [], padding = "x".repeat(scenario.padding);
     const adapter = new Opencode1Adapter(
       settings,
-      undefined,
+      testPublication(settings.messages),
       async (input, init) => {
         const path = new URL(String(input)).pathname;
         if (path === "/global/health") return Response.json({ version: "1" });

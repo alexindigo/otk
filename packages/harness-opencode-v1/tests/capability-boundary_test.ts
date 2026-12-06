@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assertEquals, assertThrows } from "@std/assert";
 import { requireCapability } from "@otk/harness";
 import { OpencodeV1Adapter as Opencode1Adapter } from "@otk/harness-opencode-v1";
@@ -21,7 +22,10 @@ function absentPort(adapter: Opencode1Adapter) {
 test("native capability consumers require their actual installed ports and reject absent extensions", async () => {
   const settings = cfg();
   settings.harness.db = `${await fixture()}/missing.db`;
-  const adapter = new Opencode1Adapter(settings);
+  const adapter = new Opencode1Adapter(
+    settings,
+    testPublication(settings.messages),
+  );
   try {
     assertEquals(typeof absentPort, "function");
     assertEquals(adapter.capabilities["b5.uninstalled"], undefined);

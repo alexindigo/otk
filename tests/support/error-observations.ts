@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "./transcript-publication.ts";
 import { assert, assertEquals } from "@std/assert";
 import { fromFileUrl, join } from "@std/path";
 import { loadServiceConfig } from "../../core/mod.ts";
 import { OpencodeV1Adapter as Opencode1Adapter } from "@otk/harness-opencode-v1";
-import { StreamBuffers } from "@otk/content";
 import { requireCapability } from "@otk/harness";
 import type { SessionMetadata as IndexEntry } from "@otk/protocol";
 import type { ContentOp, PublicFailure } from "@otk/protocol";
@@ -142,7 +142,11 @@ export async function observationFixture() {
       }
     });
   };
-  const adapter = new Opencode1Adapter(cfg, new StreamBuffers(), fetcher);
+  const adapter = new Opencode1Adapter(
+    cfg,
+    testPublication(cfg.messages),
+    fetcher,
+  );
   const stop = resources().defer("error observation adapter", async () => {
     const stopped = adapter.core.stop();
     for (const request of requests) request.release(Response.json({}));

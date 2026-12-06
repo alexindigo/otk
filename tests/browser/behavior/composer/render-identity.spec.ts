@@ -315,18 +315,18 @@ test("composer.ledger-events-preserve-other-rendered-records", {
   await expect(page.locator(".otk-shell-progress")).toContainText(
     "Indexing sessions",
   );
-  // Keep lifecycle-owned notifications out of the scripted publication window.
-  // Otherwise an independently expiring helper completion can be counted against
-  // the next frame. Do not exempt notifications from the observer.
+  // Close the native publication window before draining its notifications.
+  // Native reply settlement does not imply that the browser has received the
+  // helper's completion note yet. Its independent expiry must not be attributed
+  // to a replayed frame; all notification DOM still belongs to the witness.
+  frames.hold(() => true);
+  const delivered = frames.received.slice();
+  await paint(page);
   await dismissNotifications(page);
   const items = readItems()!;
   const affected = items.find(({ messageID }) => messageID === ids[1])!;
   const before = await page.evaluate(() => globalThis.renderWitness.snapshot());
   await page.screenshot({ path: info.outputPath("busy-before.png") });
-  // All natural traffic is still captured above. Isolate the scripted burst
-  // from unrelated helper/session lifecycle changes, then replay held bytes.
-  frames.hold(() => true);
-  const delivered = frames.received.slice();
   await page.evaluate(
     (target) => globalThis.renderWitness.start(target!),
     ids[1],
@@ -547,7 +547,12 @@ async function eventMatrix(
     ] as const
   ) replay(kind);
 
-  const ref = latest("request.accepted").ref;
+  // A receipt for a still-live RPC may legitimately change the UI. Use a
+  // captured terminal result to prove that this request was already retired.
+  const { ref } = latest("request.result");
+  expect(captured("request.accepted").some((event) =>
+    event.ref.id === ref.id && event.ref.key === ref.key
+  )).toBe(true);
   const problem = {
     code: "busy-witness",
     retry: "none",

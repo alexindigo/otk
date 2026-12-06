@@ -428,6 +428,20 @@ export function mapStreamingShell(
       : undefined,
   };
 }
+
+/** Source metadata is derived only when an HTTP observation owns the view. */
+export function textCheckpoint(
+  part: RawPart,
+): import("@otk/harness").TextCheckpoint {
+  const text = part.text ?? "";
+  return {
+    text,
+    source: referencePart({
+      ...mapStreamingShell(part),
+      source: nativeSource(part.type, { ...part, text }, text),
+    }, part.messageID).source,
+  };
+}
 export function mapDiffs(diffs: RawDiff[]): FileDiff[] {
   return diffs.flatMap((diff) => {
     if (diff.patch) {
