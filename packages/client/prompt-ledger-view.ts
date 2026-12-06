@@ -14,6 +14,7 @@ import {
   type PromptActionKey,
   type PromptView,
   promptView,
+  type PromptViewSource,
 } from "./prompt-view.ts";
 import type { ClientIntent } from "./requests.ts";
 
@@ -69,11 +70,55 @@ export function createPromptLedgerView(input: {
   const acting = new Set<string>();
   const recorded = new Set<string>();
   const mine = new Set<string>();
-  const binding = (input.factory ?? createState)({ revision: 0, follow: 0 });
-  const changed = () => binding.update((value) => value.revision++);
+  // Row readers and the composer observe different facts. A delivery label
+  // update must not wake other bubbles or republish the Stop membership.
+  const binding = (input.factory ?? createState)({
+    revision: 0,
+    follow: 0,
+    byID: Object.create(null) as Record<string, number>,
+    unstarted: [] as readonly string[],
+  });
+  const views = new Map<
+    string,
+    { source: PromptViewSource; value: PromptView }
+  >();
   let transcript: TranscriptOwner | undefined;
   let release: (() => void) | undefined;
   let stopped = false;
+
+  function unstartedIDs(): string[] {
+    const ids = new Set(
+      [...rows.values()].filter(({ state }) =>
+        state.phase === "admitted" || state.phase === "waiting"
+      ).map(({ messageID }) => messageID),
+    );
+    // This tab's Send the ledger has not acknowledged yet.
+    for (const id of locals) {
+      if (input.localRecord(id)?.phase === "sending") ids.add(id);
+    }
+    return [...ids];
+  }
+  function changed(ids: readonly string[]): void {
+    if (!ids.length) return;
+    const next = unstartedIDs();
+    binding.update((value) => {
+      value.revision++;
+      for (const id of ids) {
+        if (rows.has(id) || locals.has(id) || acting.has(id)) {
+          value.byID[id] = value.revision;
+        } else {
+          delete value.byID[id];
+          views.delete(id);
+        }
+      }
+      if (
+        next.length !== value.unstarted.length ||
+        next.some((id, index) => id !== value.unstarted[index])
+      ) {
+        value.unstarted = next;
+      }
+    });
+  }
 
   function entry(
     messageID: string,
@@ -100,6 +145,19 @@ export function createPromptLedgerView(input: {
     if (!transcript?.projection.committed(messageID)) {
       transcript?.send?.(pending);
     }
+  }
+  function updateRow(item: OutboxItem): boolean {
+    const id = item.messageID;
+    const previous = rows.get(id);
+    const same = previous === item ||
+      JSON.stringify(previous) === JSON.stringify(item);
+    if (!same) rows.set(id, item);
+    if (
+      !transcript?.projection.entry(id)?.send ||
+      (!same && (previous?.createdAt !== item.createdAt ||
+        JSON.stringify(previous?.parts) !== JSON.stringify(item.parts)))
+    ) show(id, entry(id, item.parts, item.createdAt));
+    return !same;
   }
   function observe(): void {
     for (const id of [...rows.keys(), ...locals]) {
@@ -153,17 +211,17 @@ export function createPromptLedgerView(input: {
       ),
       intent: intents.get(id) ?? { key: id, clientID: "local-prompt" },
     });
-    changed();
+    changed([id]);
   }
   function action(messageID: string, run: () => Promise<unknown> | undefined) {
     if (acting.has(messageID)) return;
     const work = run();
     if (!work) return;
     acting.add(messageID);
-    changed();
+    changed([messageID]);
     void work.catch((cause) => input.ports.failed?.(cause)).finally(() => {
       acting.delete(messageID);
-      changed();
+      changed([messageID]);
     });
   }
   return {
@@ -177,9 +235,11 @@ export function createPromptLedgerView(input: {
     frame(items, settled) {
       bind();
       const ids = new Set(items.map((item) => item.messageID));
+      const touched: string[] = [];
       for (const id of [...rows.keys()]) {
         if (ids.has(id)) continue;
         rows.delete(id);
+        touched.push(id);
         const final = settled?.find((row) => row.messageID === id)?.state;
         // Recalled input moved back to the composer; it is no longer a bubble.
         if (final?.phase === "withdrawn" && !locals.has(id)) {
@@ -187,24 +247,20 @@ export function createPromptLedgerView(input: {
         }
       }
       for (const item of items) {
-        rows.set(item.messageID, item);
-        show(item.messageID, entry(item.messageID, item.parts, item.createdAt));
+        if (updateRow(item)) touched.push(item.messageID);
       }
       observe();
-      changed();
+      changed(touched);
     },
     adopt(item) {
       bind();
-      if (!rows.has(item.messageID)) {
-        rows.set(item.messageID, item);
-        show(item.messageID, entry(item.messageID, item.parts, item.createdAt));
-      }
-      changed();
+      if (!rows.has(item.messageID)) updateRow(item);
+      changed([item.messageID]);
     },
     acknowledged(messageID) {
       // The pending row stays: the ledger's record or native history owns it.
       locals.delete(messageID);
-      changed();
+      changed([messageID]);
     },
     local,
     clearLocal(messageID) {
@@ -214,23 +270,39 @@ export function createPromptLedgerView(input: {
       ) {
         transcript?.cancelSend?.(messageID);
       }
-      changed();
+      changed([messageID]);
     },
     owns: (messageID) => rows.has(messageID) || locals.has(messageID),
     submitted: (messageID) => mine.has(messageID),
     view(messageID, text) {
-      void binding.state.revision;
+      void binding.state.byID[messageID];
       const ledger = rows.get(messageID);
       const record = input.localRecord(messageID);
       const local = record && record.phase !== "draft" ? record : undefined;
-      if (!ledger && !local) return;
-      return promptView({
+      if (!ledger && !local) {
+        views.delete(messageID);
+        return;
+      }
+      const actingNow = acting.has(messageID);
+      const nativeRecall = input.nativeRecall();
+      const previous = views.get(messageID);
+      if (
+        previous && previous.source.ledger === ledger &&
+        previous.source.local?.phase === local?.phase &&
+        previous.source.local?.reason === local?.reason &&
+        previous.source.text === text && previous.source.acting === actingNow &&
+        previous.source.nativeRecall === nativeRecall
+      ) return previous.value;
+      const source = {
         ledger,
-        local,
+        local: local && { phase: local.phase, reason: local.reason },
         text,
-        acting: acting.has(messageID),
-        nativeRecall: input.nativeRecall(),
-      });
+        acting: actingNow,
+        nativeRecall,
+      };
+      const value = promptView(source);
+      views.set(messageID, { source, value });
+      return value;
     },
     run(messageID, key) {
       const row = rows.get(messageID);
@@ -262,17 +334,7 @@ export function createPromptLedgerView(input: {
       }
     },
     unstarted() {
-      void binding.state.revision;
-      const ids = new Set(
-        [...rows.values()].filter(({ state }) =>
-          state.phase === "admitted" || state.phase === "waiting"
-        ).map(({ messageID }) => messageID),
-      );
-      // This tab's Send the ledger has not acknowledged yet.
-      for (const id of locals) {
-        if (input.localRecord(id)?.phase === "sending") ids.add(id);
-      }
-      return [...ids];
+      return binding.state.unstarted;
     },
     stop() {
       stopped = true;
