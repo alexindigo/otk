@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import {
+  assertEquals,
+  assertMatch,
+  assertNotEquals,
+  assertRejects,
+  assertThrows,
+} from "@std/assert";
+import { join } from "@std/path";
+import {
+  captureOwnedSocket,
+  checkDirectoryOwner,
+  installSigning,
+  signingProcessOwner,
+  signingSocketName,
+} from "../install.ts";
+
+Deno.test("signing requires real directories owned by the OTK UID", () => {
+  const owner = { isDirectory: true, isSymlink: false, uid: 1000 };
+  checkDirectoryOwner("fixture", owner, 1000);
+  for (
+    const candidate of [
+      { ...owner, uid: 1001 },
+      { ...owner, isSymlink: true },
+      { ...owner, isDirectory: false },
+    ]
+  ) {
+    assertThrows(
+      () => checkDirectoryOwner("fixture", candidate, 1000),
+      Error,
+      "conflict",
+    );
+  }
+});
+
+Deno.test("install marks only new signing directories and rejects missing, altered, or linked components", async () => {
+  const home = await Deno.makeTempDir({ dir: Deno.env.get("TMPDIR") });
+  try {
+    const uid = await signingProcessOwner(home);
+    assertEquals(uid, (await Deno.lstat(home)).uid);
+    await Deno.symlink(home, join(home, ".local"));
+    await assertRejects(
+      () => installSigning(home, "container", uid),
+      Error,
+      "conflict",
+    );
+    await Deno.remove(join(home, ".local"));
+    const directory = join(home, ".local/share/otk-signing");
+    await Deno.mkdir(directory, { recursive: true });
+    await assertRejects(
+      () => installSigning(home, "container", uid),
+      Error,
+      "marker conflict",
+    );
+    await Deno.remove(directory);
+    const first = await installSigning(home, "container", uid);
+    assertEquals(first.path, directory);
+    await first.validate();
+    assertEquals(
+      (await installSigning(home, "container", uid)).path,
+      directory,
+    );
+    const path = join(home, ".local/bin/git-ssh-sign");
+    await Deno.writeTextFile(path, "user wrapper\n");
+    await assertRejects(
+      () => installSigning(home, "container", uid),
+      Error,
+      "conflicts",
+    );
+    assertEquals(await Deno.readTextFile(path), "user wrapper\n");
+    await Deno.writeTextFile(join(directory, ".otk-owned"), "not OTK's marker");
+    await assertRejects(() => first.validate(), Error, "marker conflict");
+  } finally {
+    await Deno.remove(home, { recursive: true });
+  }
+});
+
+Deno.test("socket cleanup retires only the recorded filesystem identity", async () => {
+  const root = await Deno.makeTempDir({ dir: Deno.env.get("TMPDIR") });
+  const directory = await installSigning(
+    root,
+    "container",
+    await signingProcessOwner(root),
+  );
+  const name = signingSocketName("b");
+  assertMatch(name, /^b-[0-9a-f]{10}$/);
+  assertNotEquals(name, signingSocketName("b"));
+  const path = join(directory.path, name);
+  try {
+    const socket = Deno.listen({ transport: "unix", path });
+    const remove = await captureOwnedSocket(path, directory.validate);
+    socket.close();
+    await remove();
+    await assertRejects(() => Deno.lstat(path), Deno.errors.NotFound);
+    await Deno.writeTextFile(path, "not a socket", { createNew: true });
+    await remove();
+    assertEquals(await Deno.readTextFile(path), "not a socket");
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
