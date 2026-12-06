@@ -181,8 +181,10 @@ export default function Subagents(
                     {group().title} {group().count}
                   </ChromeMeta>
                 </div>
-                <For each={group().ids}>
-                  {(id) => {
+                <For each={group().ids} keyed={(id) => id}>
+                  {(item) => {
+                    // The key is the immutable identity for this row's lifetime.
+                    const id = item();
                     const key = entityKey("session", id);
                     const evidence = () => {
                       const store = entities();

@@ -19,7 +19,7 @@ Deno.test("transport suspension retains trusted source, retires timers and rebin
     buffers.subscriptions("session", 1);
     buffers.epoch("session", "before");
     buffers.upsert("session", "message", part, "Known source");
-    buffers.append(part.id, " pending", emit);
+    buffers.append(part.id, " pending\n", emit);
     buffers.suspend();
     assertEquals(clock.pending, 0);
     assertEquals(events, []);
@@ -27,14 +27,14 @@ Deno.test("transport suspension retains trusted source, retires timers and rebin
     buffers.upsert("session", "message", part, "");
     buffers.checkpoint("session", emit);
     const retained = buffers.snapshot(part.id)!.part;
-    assertEquals(retained.blocks, markdown("Known source pending"));
+    assertEquals(retained.blocks, markdown("Known source pending\n"));
     assertEquals(retained.stream?.epoch, "after");
     assertEquals(retained.stream?.recovering, true);
-    assert(buffers.append(part.id, " appended", emit));
+    assert(buffers.append(part.id, " appended\n", emit));
     clock.runNext();
     assertEquals(
       buffers.snapshot(part.id)!.part.blocks,
-      markdown("Known source pending appended"),
+      markdown("Known source pending\n appended\n"),
     );
     buffers.removeMessage("message", "another-session");
     assertEquals(buffers.size, 1);
@@ -45,7 +45,7 @@ Deno.test("transport suspension retains trusted source, retires timers and rebin
   }
 });
 
-Deno.test("buffers own one subscribed stream and coalesce its deltas", () => {
+Deno.test("live buffers publish complete lines while the raw source retains the partial line", () => {
   const clock = new ManualClock();
   using _timers = clock.install();
   const buffers = new StreamBuffers(), events: ContentOp[] = [];
@@ -55,12 +55,24 @@ Deno.test("buffers own one subscribed stream and coalesce its deltas", () => {
     assertEquals(buffers.size, 1);
     const emit = (_id: string, event: ContentOp) => events.push(event);
     assert(buffers.append(part.id, "First", emit));
-    assert(buffers.append(part.id, " second", emit));
+    assertEquals(clock.pending, 0);
+    assert(buffers.append(part.id, " second\r", emit));
+    clock.runNext();
+    assertEquals(events, []);
+    assert(buffers.append(part.id, "\npartial", emit));
     clock.runNext();
     assertEquals(events.length, 1);
     const event = events[0];
     assert(event.op === "part.blocks");
-    assertEquals(event.blocks, markdown("# Heading\n\nFirst second"));
+    assertEquals(event.blocks, markdown("# Heading\n\nFirst second\r\n"));
+    assertEquals(
+      event.stream.sourceLength,
+      "# Heading\n\nFirst second\r\n".length,
+    );
+    assertEquals(
+      buffers.source(part.id, "session", "message"),
+      "# Heading\n\nFirst second\r\npartial",
+    );
   } finally {
     buffers.stop();
   }
@@ -88,9 +100,13 @@ Deno.test("unwatched snapshots and late replay include unflushed text, RAM time 
     assertEquals(events, [{
       op: "part.upsert",
       messageID: "message",
-      part: current.part,
+      part: buffers.snapshot(part.id, "session", "message", true)!.part,
       lastOutput: current.lastChunk,
     }]);
+    assertEquals(
+      buffers.snapshot(part.id, "session", "message", true)!.part.blocks,
+      [],
+    );
     const message: AssistantMessage = {
       id: "message",
       sessionID: "session",
@@ -119,6 +135,37 @@ Deno.test("unwatched snapshots and late replay include unflushed text, RAM time 
       buffers.overlay({ ...message, time: { created: 1, completed: 2 } }).parts,
       [],
     );
+  } finally {
+    buffers.stop();
+  }
+});
+
+Deno.test("a final part and a terminal session edge flush complete source once", () => {
+  const clock = new ManualClock();
+  using _timers = clock.install();
+  const buffers = new StreamBuffers(), emitted: ContentOp[] = [];
+  const emit = (_id: string, event: ContentOp) => emitted.push(event);
+  try {
+    buffers.subscriptions("session", 1);
+    buffers.upsert("session", "message", part, "row\n");
+    buffers.append(part.id, "held", emit);
+    buffers.flushSession("other session", emit);
+    assertEquals(emitted, []);
+    buffers.flushSession("session", emit);
+    buffers.flushSession("session", emit);
+    assertEquals(emitted.length, 1);
+    const tail = emitted[0];
+    assert(tail.op === "part.blocks");
+    assertEquals(tail.stream.sourceLength, "row\nheld".length);
+    buffers.append(part.id, " and final", emit);
+    const complete = buffers.finishPart(
+      "session",
+      "message",
+      part,
+      "row\nheld and final",
+    );
+    assertEquals(complete?.blocks, markdown("row\nheld and final"));
+    assertEquals(clock.pending, 0);
   } finally {
     buffers.stop();
   }
