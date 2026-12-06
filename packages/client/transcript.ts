@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { entityKey, randomID } from "@otk/protocol";
+import { entityKey, randomID, sessionMissingReason } from "@otk/protocol";
 import { type EntityStateStore, sessionRunning } from "./entity-state.ts";
 import {
   type ClockedContent,
@@ -203,6 +203,33 @@ const missingMessage = () =>
     retry: "none",
     diagnosticID: randomID(),
   });
+/** A read failure's notice cause: what failed, whatever the attempt. The
+ * Session Directory's refusal carries its revision, and a dismissal is stored
+ * on the Directory against it. */
+export function readFailureNotice(
+  cause: unknown,
+  actionLabel: string,
+  acknowledgeMissing: (revision: string) => void,
+): {
+  cause: string;
+  revision?: string;
+  acknowledge?: () => void;
+  reason?: (count: number) => string;
+} {
+  const failure = cause instanceof RequestFailure ? cause.failure : undefined;
+  const notice = {
+    cause: JSON.stringify(["read", failure?.code ?? "local", actionLabel]),
+  };
+  const revision = isSessionMissing(cause)
+    ? failure?.facts?.revision
+    : undefined;
+  return revision === undefined ? notice : {
+    ...notice,
+    revision,
+    acknowledge: () => acknowledgeMissing(revision),
+    reason: sessionMissingReason,
+  };
+}
 export function createTranscript(
   target: BodyTarget,
   connection: (id: string) => SidecarConnection,
@@ -217,10 +244,35 @@ export function createTranscript(
   reportOperation?: import("./failure-features.ts").OperationReportPort,
   verdicts?: SessionVerdicts,
 ): TranscriptOwner {
+  // This transcript owns its read failures (plan decision 3): one notice
+  // cause per failure kind, retired when a read of this session succeeds.
+  let readNotice: (() => void) | undefined;
+  const retireReadNotice = () => {
+    readNotice?.();
+    readNotice = undefined;
+  };
   const reportReadFailure = (cause: unknown, actionLabel: string) => {
-    reportOperation?.(
-      operationFailure(cause, { facts: { actionLabel, target } }),
-    );
+    readNotice?.();
+    readNotice = reportOperation?.(
+      operationFailure(cause, {
+        facts: {
+          actionLabel,
+          target: {
+            ...target,
+            label: entry(target.sidecarId, target.sessionID)?.title,
+          },
+        },
+        notice: readFailureNotice(
+          cause,
+          actionLabel,
+          (revision) =>
+            void connection(target.sidecarId).rpc.call(
+              "sessions.acknowledgeMissing",
+              { sessionID: target.sessionID, revision },
+            ).catch(() => {}),
+        ),
+      }),
+    ) || undefined;
     // The Session Directory closed this session: stop every read of it.
     if (isSessionMissing(cause)) {
       verdicts?.refuse(target, cause);
@@ -1195,6 +1247,7 @@ export function createTranscript(
       }
       if (boundaryRead) boundaryRead.painted = true;
       finishCoverage();
+      retireReadNotice();
     } catch (error) {
       if (!current(id, request)) return;
       reportReadFailure(error, "Loading messages");
@@ -2312,6 +2365,7 @@ export function createTranscript(
           }
           if (boundaryRead) boundaryRead.painted = true;
           finishCoverage();
+          retireReadNotice();
           if (!again || next == null) return;
           lease = acquired.leasePage();
           boundary.release();

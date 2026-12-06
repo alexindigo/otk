@@ -92,7 +92,12 @@ test("messages.stale-supervised-sessions-are-read-once-and-never-recovered", {
     id.replace(/.{5}$/, "98765")
   );
   const capture = await superviseStale(page, stale);
+  await state.product("prefs.set", { key: "notify.toast", value: true });
   await page.clock.install();
+  const notifications = page.getByRole("region", { name: "Notifications" });
+  const failures = notifications.locator(".otk-toast").filter({
+    hasText: "Loading messages failed",
+  });
   try {
     for (const phase of ["open", "reload"]) {
       await test.step(phase, async () => {
@@ -111,6 +116,31 @@ test("messages.stale-supervised-sessions-are-read-once-and-never-recovered", {
         // An accepted deletion is never read.
         for (const { id } of deleted) {
           expect.soft(capture.reads.get(id) ?? 0, id).toBe(0);
+        }
+        if (phase === "open") {
+          // One cause, one notice naming what it affects.
+          await expect(failures).toHaveCount(1);
+          // The place names the count; unnamed sessions add no sentence.
+          await expect(failures).toContainText("3 sessions");
+          await expect(failures).not.toContainText("Affects");
+          // The reason agrees with the count; no repeat line restates it.
+          await expect(failures).toContainText(
+            "Those sessions are no longer available.",
+          );
+          await expect(failures).not.toContainText("identical failures");
+          // Details adds what the card does not show: each diagnostic ID.
+          await failures.getByRole("button", { name: "Details" }).click();
+          await expect(page.locator(".otk-toast-details")).toContainText(
+            "Diagnostic IDs:",
+          );
+          await page.keyboard.press("Escape");
+          await failures.getByRole("button", { name: /dismiss/i }).click();
+          await expect(failures).toHaveCount(0);
+        } else {
+          // The dismissal is stored on the cause: the same refusals after a
+          // reload do not announce again.
+          await page.clock.runFor(capture.retryms());
+          await expect(failures).toHaveCount(0);
         }
       });
     }

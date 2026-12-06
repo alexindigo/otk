@@ -246,6 +246,15 @@ type OperationReportOptions = {
   readonly recover?: { readonly label: string; run(): void | Promise<void> };
   readonly discard?: { readonly label: string; run(): void | Promise<void> };
   readonly dismiss?: () => void;
+  /** The owner's cause for this report (plan decision 3): one notice per
+   * cause, and a dismissal stored on the cause against `revision`. */
+  readonly notice?: {
+    readonly cause: string;
+    readonly revision?: string;
+    readonly acknowledge?: () => void;
+    /** The reason agreeing with how many targets the notice is about. */
+    readonly reason?: (count: number) => string;
+  };
 };
 type OperationNoticeKind = "conflict" | "warning" | "info" | "error";
 /** A producer submits facts, not a delivery. Only the notification owner
@@ -959,5 +968,24 @@ export function createRequestFeedback(
       local = undefined;
       notify();
     },
+  };
+}
+
+/** The cause a report's notice belongs to, when its owner declared one
+ * (plan decision 3). Reports without one keep their own identity. */
+export function noticeCause(report: OperationReport): string | undefined {
+  return report.notice?.cause;
+}
+
+/** The target a failure notice is about, and what the person calls it. */
+export function noticeTarget(note: Note): { key: string; label?: string } {
+  const target = notificationFailure(note)?.value.facts?.target;
+  return {
+    key: JSON.stringify([
+      target?.sidecarId ?? note.operation?.sidecarId ?? "local",
+      target?.sessionID ?? target?.directory ?? note.operation?.sessionID ??
+        note.operation?.directory ?? "",
+    ]),
+    label: target?.label ?? note.location?.session,
   };
 }
