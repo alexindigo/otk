@@ -243,6 +243,7 @@ export function taskCreate(
               execution,
             )
             : ctx.placedTarget({ directory }, execution);
+          execution?.requireNativeReady?.(target);
           const current = taskID ? tasks.get(taskID) : undefined;
           if (
             current?.closed || current?.closeRevision !== before?.closeRevision

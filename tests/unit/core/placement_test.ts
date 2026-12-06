@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects } from "@std/assert";
+import type { HarnessSink } from "@otk/harness";
 import {
   type HistoryEntry,
   OperationFailure,
@@ -124,7 +125,7 @@ test("native project edit recovers after reopen on its receipt instance, not new
   function open() {
     const db = new OtkDb(path, migrations, { busyms: 0 });
     const instances = new InstanceRegistry({ id: "host", kind: "stub" }, host);
-    instances.add({ id: "other", kind: "stub" }, other);
+    const owner = instances.add({ id: "other", kind: "stub" }, other);
     const rpc = new RpcRegistry(host, db);
     rpc.bindSessions(
       instances,
@@ -143,7 +144,7 @@ test("native project edit recovers after reopen on its receipt instance, not new
       receipts,
       policy: cfg().requests,
     });
-    return { db, receipts, requests };
+    return { db, receipts, requests, owner };
   }
   const first = open();
   await first.requests.start();
@@ -159,6 +160,8 @@ test("native project edit recovers after reopen on its receipt instance, not new
     intent_key: ref.key,
   };
   try {
+    await first.owner.start({} as HarnessSink);
+    first.owner.connectionState = "connected";
     await first.requests.accept("local", {
       t: "request",
       ref,
@@ -176,6 +179,7 @@ test("native project edit recovers after reopen on its receipt instance, not new
     assertEquals(first.receipts.get(key)?.state, "reconciling");
   } finally {
     await first.requests.stop();
+    await first.owner.stop();
     first.db.close();
   }
   assignment = "host";
@@ -384,6 +388,8 @@ test("provider changes from stale dialogs cannot reach a successor or another pr
   );
   registerProviders(rpc, backend);
   try {
+    await instances.default.start({} as HarnessSink);
+    instances.default.connectionState = "connected";
     const signal = new AbortController().signal;
     const execution = { signal, principal: "alice" };
     const request = { id: "socket", signal, defer() {} };
@@ -415,6 +421,7 @@ test("provider changes from stale dialogs cannot reach a successor or another pr
     );
     assertEquals(effects, 2);
   } finally {
+    await instances.default.stop();
     db.close();
   }
 });

@@ -100,6 +100,11 @@ export function startInstance(
         allowUnownedRetained && ownership.get(id) === undefined,
     );
   let authoritySupplied = false;
+  const wakeWhenReady = () => {
+    if (instance.nativeReady) {
+      requests?.wake(instanceID, instance.providerGeneration);
+    }
+  };
   return instance.start({
     index: view,
     get retainedSessions() {
@@ -120,9 +125,7 @@ export function startInstance(
       connections.instanceConnection?.(instanceID, state);
       if (state !== "connected") index.projectAuthority("stale", instanceID);
       if (index.defaultInstance === instanceID) connections.connection(state);
-      if (state === "connected") {
-        requests?.wake(instanceID, instance.providerGeneration);
-      }
+      wakeWhenReady();
     },
     projectAuthority: (value) => {
       if (!active()) return;
@@ -179,7 +182,7 @@ export function startInstance(
         connections.broadcast({ t: "transcript.invalidated", ...value });
       }
     },
-  });
+  }).then(wakeWhenReady);
 }
 /** Takes ownership of the instance resources, sources and store on entry, even if startup fails. */
 export async function startCore(options: CoreOptions): Promise<CoreServer> {
@@ -350,6 +353,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
           { actionLabel: "Attaching execution instance" },
         );
         owner.container = { status: "error", failure };
+        coordinator.settleNativeUnavailable(id);
         transport.instanceConnection(id, "reconnecting");
         await owner.stop().catch((error) =>
           operationDiagnostic(
@@ -365,7 +369,14 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
     };
     options.bindInstanceLifecycle?.({
       attach,
-      publish: (owner) => transport.publishHarness(owner.descriptor.id),
+      publish: (owner) => {
+        const id = owner.descriptor.id;
+        transport.publishHarness(id);
+        if (owner.nativeReady) readiness.wake(id, owner.providerGeneration);
+        else if (owner.nativeUnavailable()) {
+          coordinator.settleNativeUnavailable(id);
+        }
+      },
     });
     await coordinator.start();
     options.bindRequestEffects?.(
@@ -448,7 +459,13 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
     };
   } catch (error) {
     try {
-      await stop();
+      try {
+        if (instance.status === "failed") {
+          requests?.settleNativeUnavailable(instance.descriptor.id);
+        }
+      } finally {
+        await stop();
+      }
     } catch (cleanup) {
       throw new AggregateError(
         [error, cleanup],

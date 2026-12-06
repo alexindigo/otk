@@ -107,8 +107,12 @@ export async function nativeEffect<R>(
   ctx: RpcContext,
   run: (operation?: OperationContext) => Promise<R>,
   receipt: MetadataReceipt<R>,
+  owner: "adapter" | "external" = "adapter",
 ): Promise<R> {
-  await ctx.execution?.beforeEffect();
+  const execution = ctx.execution;
+  await (owner === "external" && execution?.beforeExternalEffect
+    ? execution.beforeExternalEffect()
+    : execution?.beforeEffect());
   // Native invocation includes directory/attachment preparation and final reads,
   // not only the HTTP exchange that an adapter may also explicitly yield.
   const pending = run(ctx.execution);
