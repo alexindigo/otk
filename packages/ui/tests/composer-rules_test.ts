@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertStrictEquals } from "@std/assert";
 import {
   becameEditorReady,
   composerAnnouncementProgress,
@@ -89,6 +89,12 @@ Deno.test("submitFace uses the Stop marker only on the Stop face", () => {
     action: undefined,
   });
   assertEquals(submitFace(true, true).kind, "join");
+});
+
+Deno.test("submitFace preserves the identity of an unchanged face", () => {
+  assertStrictEquals(submitFace(false, true), submitFace(false, true));
+  assertStrictEquals(submitFace(true, true), submitFace(true, false));
+  assertStrictEquals(submitFace(false, false), submitFace(false, false));
 });
 
 Deno.test("submitRoute dispatches Stop through the shared interrupt action", () => {
