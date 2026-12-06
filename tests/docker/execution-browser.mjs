@@ -69,7 +69,11 @@ try {
   });
   await open.click();
   const pane = page.getByRole("region", { name: "New session", exact: true });
-  await expect(pane.getByText(/^Starting the .* container/)).toBeVisible();
+  // 2.260 names the instance by its scope and recorded template.
+  const projectInstance = `project: ${templateLabel}`;
+  await expect(
+    pane.getByText(`Starting ${projectInstance}...`, { exact: true }),
+  ).toBeVisible();
   await expect(pane.getByRole("button", { name: "Send", exact: true }))
     .toBeDisabled();
   await expect(
@@ -77,9 +81,11 @@ try {
       '[data-task-member][aria-current="true"] [data-connection-state=connecting]',
     ),
   ).toBeVisible();
+  // D107 renders the pending title through the shared Crumb.
   const waitingTitle = page.locator(
-    '[data-task-member][aria-current="true"] .otk-task-member-title',
+    '[data-task-member][aria-current="true"] .otk-crumb-title',
   );
+  await expect(waitingTitle).toBeVisible();
   await expect(waitingTitle).toHaveText("New session");
   await expect.poll(() =>
     waitingTitle.evaluate((el) => el.scrollWidth - el.clientWidth)
@@ -128,8 +134,8 @@ try {
   await owner.hover();
   const help = page.getByRole("tooltip");
   await expect(help.locator(".otk-help-facts > *")).toHaveText([
-    "project container",
-    `${templateLabel} Running, 1 session`,
+    projectInstance,
+    "Running, 1 session",
     "Set in this project (custom; program Right runs in a container)",
   ]);
   await capture("owner-container-dark.png");
