@@ -10,6 +10,8 @@ import {
   Finishes,
   finishesMigrations,
   OtkDb,
+  programsMigrations,
+  ProgramStore,
   ProjectOrderStore,
   Projects,
   projectsMigrations,
@@ -43,6 +45,100 @@ const stores = (db: OtkDb) => ({
   seen: new Seen(db),
   finishes: new Finishes(db),
   templates: new ProjectTemplates(db),
+});
+
+test("D128/D129: added and template-discovered zero-session projects follow late Git evidence", async () => {
+  const directory = await tempDir("project-evidence-roster-");
+  const added = join(directory, "added"),
+    discovered = join(directory, "discovered");
+  for (const path of [added, discovered]) {
+    await Deno.mkdir(path);
+    for (
+      const args of [
+        ["init", "--quiet"],
+        [
+          "remote",
+          "add",
+          "origin",
+          `https://github.com/alexindigo/${path.split("/").at(-1)}.git`,
+        ],
+      ]
+    ) {
+      assertEquals(
+        (await new Deno.Command("git", { cwd: path, args }).output()).code,
+        0,
+      );
+    }
+  }
+  const db = new OtkDb(directory, [
+    ...migrations,
+    checkoutsMigrations,
+    programsMigrations,
+  ], { busyms: 0 });
+  const owners = new ProgramStore(db);
+  const saved = stores(db);
+  saved.projects.add(user, added);
+  owners.setAuto(user, true);
+  const gate = Promise.withResolvers<void>();
+  const index = new IndexStore();
+  const inbox = new InboxFeature(
+    { ...saved, programs: owners },
+    index,
+    user,
+    () => Promise.resolve([discovered]),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      read: async (request, signal) => {
+        await gate.promise;
+        return await reconcileProjectEvidence(request, signal);
+      },
+      diagnostic: (error) => {
+        throw error;
+      },
+    },
+  );
+  try {
+    await Promise.resolve(); // Complete the already-resolved template scan.
+    const ids = inbox.projectOrder.frame(user).projects.map((row) => row.id);
+    assertEquals(ids.length, 2);
+    assertEquals(inbox.get().projects.map((p) => p.directory), [added]);
+    assertEquals(Object.keys(inbox.programs!.frame(user).members), []);
+    const orderRevision = inbox.projectOrder.revision;
+    const both = Promise.withResolvers<void>();
+    const stop = inbox.programs!.listen(() => {
+      if (
+        ids.every((id) =>
+          inbox.programs!.frame(user).members[id]?.by === "auto"
+        )
+      ) both.resolve();
+    });
+    try {
+      gate.resolve();
+      await both.promise;
+      const frame = inbox.programs!.frame(user);
+      assertEquals(frame.programs.map((p) => p.name), ["alexindigo"]);
+      assertEquals(
+        inbox.projectOrder.frame(user).projects.map((row) => row.id),
+        ids,
+      );
+      assert(inbox.projectOrder.revision >= orderRevision);
+      assertEquals(owners.members(user).size, 0);
+    } finally {
+      stop();
+    }
+  } finally {
+    gate.resolve();
+    await inbox.stopDependencies();
+    inbox.close();
+    db.close();
+  }
 });
 
 test("D128: an unscoped native project can derive its checkout's GitHub owner", async () => {
