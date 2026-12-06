@@ -28,6 +28,22 @@ import {
   promptRecordInputs,
 } from "./prompt-record.ts";
 
+/** Keyed custody for a pending choice; unlike draft files, the intent retires it. */
+export interface PendingChoiceBytes {
+  store(key: string, part: string, bytes: string): Promise<void>;
+  read(key: string, part: string): Promise<string | undefined>;
+  drop(key: string, part: string): Promise<void>;
+}
+
+// This reserved partition is never swept by Drafts' tab-file reconciliation.
+const choiceBytes = draftAttachmentDB("project-setting-choices");
+
+export function pendingChoiceBytes(
+  db: Pick<DraftAttachmentDB, "put" | "get" | "remove"> = choiceBytes,
+): PendingChoiceBytes {
+  return { store: db.put, read: db.get, drop: db.remove };
+}
+
 export interface DraftSendCapture {
   readonly draft: Draft;
   accept?(): void;
