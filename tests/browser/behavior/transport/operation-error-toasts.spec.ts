@@ -99,6 +99,7 @@ test.describe("real operation owner", () => {
       '[data-role="user"][data-send-state="failed"]',
     ).filter({ hasText: draft });
     await expect(rejected).toHaveCount(1);
+    await expect(rejected).toContainText("Not sent: Retained native failure");
     await expectPrompt(input, "");
     await (await deliveryNoticeAction(rejected, "Edit")).click();
     await expect(rejected).toHaveCount(0);
