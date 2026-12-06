@@ -19,7 +19,8 @@ import { registry, type visualRun } from "./artifacts.ts";
 import {
   hiddenRequest,
   hideRequest,
-  measureComposerSubmit,
+  measureButtonRegions,
+  surfaceRegion,
   viewConversation,
 } from "./fixtures.ts";
 import { holdChoice } from "./hold-choice.ts";
@@ -149,11 +150,11 @@ export async function desktopScene(
         await settle(page);
         await expect(page.locator(".is-scrolling")).toHaveCount(0);
         expect(
-          Object.keys(registered).filter((id) => id !== "composer-submit")
+          Object.keys(registered).filter(surfaceRegion)
             .sort(),
         )
           .toEqual(Object.keys(measured).sort());
-        await measureComposerSubmit(page, registered, bounds);
+        await measureButtonRegions(page, registered, bounds);
         for (const [id, locator] of Object.entries(measured)) {
           await expect(locator).toBeInViewport();
           const { x, y, width, height } = (await locator.boundingBox())!;

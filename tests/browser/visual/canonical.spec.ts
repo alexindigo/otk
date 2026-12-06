@@ -24,8 +24,9 @@ import { holdChoice } from "./hold-choice.ts";
 import {
   hiddenRequest,
   hideRequest,
-  measureComposerSubmit,
+  measureButtonRegions,
   settle,
+  surfaceRegion,
   test,
   viewConversation,
 } from "./fixtures.ts";
@@ -218,12 +219,12 @@ async function captureCanonical(
           : ids;
         if (mapping) {
           expect(
-            Object.keys(mapping).filter((id) => id !== "composer-submit")
+            Object.keys(mapping).filter(surfaceRegion)
               .sort(),
           ).toEqual(
             [...measured].sort(),
           );
-          await measureComposerSubmit(page, mapping, bounds);
+          await measureButtonRegions(page, mapping, bounds);
         }
         for (const id of measured) {
           const target = regions[id]();
