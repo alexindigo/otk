@@ -75,11 +75,27 @@ test("composer.empty-completion-preserves-enter-native-up-and-escape", {
   const suffix = "_otk_no_matching_file_927431";
   const query = `@README${suffix}`;
   async function fillNoMatch() {
-    // D98/D105 (Snow Leopard P4): loading can itself open the completion
-    // layer. Observe a real file option, then narrow the same live query.
+    const start = frames.sent.length;
     await input.fill("@README");
+    // A cached option can appear before this mention's file watch starts its
+    // read. Follow the new demand's receipt, then observe settled feedback
+    // before narrowing the same live query to zero matches.
+    await expect.poll(() => {
+      const demand = frames.sent.slice(start).filter(({ frame }) =>
+        frame.method === "catalogs.demand" &&
+        frame.params?.directory === state.directory &&
+        Array.isArray(frame.params.kinds) &&
+        frame.params.kinds.includes("files")
+      ).at(-1)?.frame;
+      return !!demand &&
+        frames.received.some((frame) =>
+          frame.t === "request.result" && frame.ref?.key === demand.ref?.key &&
+          (frame.outcome as { ok: boolean }).ok
+        );
+    }).toBe(true);
     await expect(page.getByRole("option", { name: /README\.md/ }))
       .toBeVisible();
+    await expect(page.locator(".otk-autocomplete-feedback")).toHaveCount(0);
     await page.keyboard.insertText(suffix);
     await expectPrompt(input, query);
     await expect(page.locator(".otk-autocomplete")).toHaveCount(0);
@@ -115,6 +131,9 @@ test("composer.empty-completion-preserves-enter-native-up-and-escape", {
         .emptyArrowPrevented
     )
   ).toBe(false);
+  // ArrowUp is native; do not rely on where the browser left the caret to
+  // start the next mention's file lease.
+  await input.fill("");
   await fillNoMatch();
   await input.press("Escape");
   await expect(page.locator(".otk-prompt [data-interrupt-confirmation]"))
