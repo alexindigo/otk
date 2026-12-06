@@ -942,6 +942,12 @@ export class Transcript {
   }
   /** Diagnostics share the transcript clock and page catchup with body events. */
   error(id: string, state: import("@otk/protocol").SessionErrorState): void {
+    if (sessionErrorMessage(state)) {
+      this.buffers.flushSession(
+        id,
+        (session, op) => this.#publish(session, op),
+      );
+    }
     this.#publish(id, {
       op: "session.error",
       errorState: state,
@@ -2016,7 +2022,7 @@ export class Transcript {
       }
       this.buffers.epoch(id, owner.epoch);
       this.buffers.checkpoint(id, (sid, op) => this.#publish(sid, op));
-      items = items.map((m) => this.buffers.overlay(m));
+      items = items.map((m) => this.buffers.overlay(m, true));
       const covered = new Set(items.map((m) => m.id));
       let notices: import("@otk/protocol").PublicFailure[] | undefined;
       if (!token) {
@@ -2941,7 +2947,13 @@ export class Transcript {
       event.type === "session.execution.succeeded" ||
       event.type === "session.execution.failed" ||
       event.type === "session.execution.interrupted"
-    ) this.helperEdges.retire(id);
+    ) {
+      this.buffers.flushSession(
+        id,
+        (session, op) => this.#publish(session, op),
+      );
+      this.helperEdges.retire(id);
+    }
     const coveredSeq = this.#history.get(id)?.coveredSeq;
     const covered = coveredSeq !== undefined &&
       event.durable?.aggregateID === sid && event.durable.seq <= coveredSeq &&
@@ -3494,7 +3506,7 @@ export class Transcript {
             this.#publish(id, {
               op: "part.upsert",
               messageID,
-              part: this.buffers.snapshot(pid)!.part,
+              part: this.buffers.snapshot(pid, id, messageID, true)!.part,
             });
             this.recovery.part(messageID, pid, id);
           }

@@ -38,6 +38,14 @@ export interface ClientDirectoryCatalogs {
   stop(): void;
 }
 type Kind = keyof DirectoryCatalogKinds & keyof CatalogChunkKinds;
+
+function completeCatalogValue(
+  value: CatalogValue<unknown> | undefined,
+  revision: number,
+): boolean {
+  return value?.revision === revision && value.state === "ready" &&
+    value.value !== undefined;
+}
 interface DemandRecord {
   intent: CatalogDemandIntent;
   work?: Promise<void>;
@@ -235,13 +243,13 @@ export function createDirectoryCatalogs(o: {
   };
   const install = (r: Resource, catalog: DirectoryCatalog) => {
     const previous = r.current.catalog;
+    const sameGeneration = previous?.generation === catalog.generation;
     if (
       !r.alive || catalog.directory !== r.directory ||
       r.retired.has(catalog.generation)
     ) return;
     if (
-      previous?.generation === catalog.generation &&
-      previous.revision > catalog.revision
+      sameGeneration && previous && previous.revision > catalog.revision
     ) return;
     if (previous && previous.generation !== catalog.generation) {
       r.retired.add(previous.generation);
@@ -252,6 +260,18 @@ export function createDirectoryCatalogs(o: {
     const values = { ...catalog.values };
     for (const kind of Object.keys(values) as Kind[]) {
       const current = values[kind], old = previous?.values[kind];
+      // Both the watch receipt and the socket carry headers. Within a kind's
+      // revision a completed transfer outranks its header, wherever it came
+      // from. New revisions/generations still publish genuine refresh state.
+      if (
+        sameGeneration && old && current &&
+        (old.revision > current.revision ||
+          current.value === undefined && current.state !== "unavailable" &&
+            completeCatalogValue(old, current.revision))
+      ) {
+        (values as Record<string, CatalogValue<unknown>>)[kind] = old;
+        continue;
+      }
       if (current?.state === "unavailable" || current?.value !== undefined) {
         r.readFailures.delete(kind);
       }
@@ -262,14 +282,9 @@ export function createDirectoryCatalogs(o: {
         // Native readiness and delivery of a complete value are different
         // boundaries. A header cannot admit a consumer before its chunks, or
         // certify the last-good value as the replacement's complete revision.
-        const complete = previous?.generation === catalog.generation &&
-          old?.state === "ready" && old.revision === current.revision &&
-          old.value !== undefined;
         (values as Record<string, CatalogValue<unknown>>)[kind] = {
           ...current,
-          state: current.state === "ready" && !complete
-            ? "digesting"
-            : current.state,
+          state: current.state === "ready" ? "digesting" : current.state,
           ...(old?.value === undefined ? {} : { value: old.value }),
         };
       }
@@ -351,9 +366,11 @@ export function createDirectoryCatalogs(o: {
     frame: CatalogChunk & { kind: K },
   ) => {
     const catalog = r.current.catalog;
+    const current = catalog?.values[frame.kind];
     if (
       !catalog || catalog.generation !== frame.generation ||
-      frame.revision < (catalog.values[frame.kind]?.revision ?? -1)
+      frame.revision < (current?.revision ?? -1) ||
+      completeCatalogValue(current, frame.revision)
     ) return;
     const codec = o.codecs[frame.kind] as CatalogCodec<K> | undefined;
     if (!codec) return;

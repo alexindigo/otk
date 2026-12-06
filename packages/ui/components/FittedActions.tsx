@@ -31,8 +31,8 @@ export default function FittedActions(
         intrinsic={props.inline}
         singleLine={props.inline}
         measure={(item) => (
-          <span class={item.icon ? "otk-icon-button" : "otk-pill"}>
-            <Show when={item.icon} fallback={item.label}>
+          <span class={item().icon ? "otk-icon-button" : "otk-pill"}>
+            <Show when={item().icon} fallback={item().label}>
               {(icon) =>
                 icon()()}
             </Show>

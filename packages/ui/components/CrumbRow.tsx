@@ -73,10 +73,10 @@ export default function CrumbRow(props: {
         uncompacted={row().editor ? [row().editor!] : undefined}
         presented={props.actions.onVisible}
         measure={(item) => (
-          <Crumb item={item} actions={props.actions} measure="full" />
+          <Crumb item={item()} actions={props.actions} measure="full" />
         )}
         compactMeasure={(item) => (
-          <Crumb item={item} actions={props.actions} measure="compact" />
+          <Crumb item={item()} actions={props.actions} measure="compact" />
         )}
         more={folded}
       >
