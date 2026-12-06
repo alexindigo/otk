@@ -39,13 +39,18 @@ Deno.test("programs replicate one complete membership revision per connection", 
     t: "programs" as const,
     revision: 7,
     auto: true,
-    programs: [],
-    members: { p: { program: null, by: "user" as const } },
+    programs: [{
+      id: "chosen",
+      name: "Chosen",
+      named: true,
+      origin: "user" as const,
+    }],
+    members: { p: { program: "chosen", by: "user" as const } },
   };
   programs.receive(first);
   assertEquals(programs.ready, true);
   assertEquals(programs.auto, true);
-  assertEquals(programs.member("p"), { id: null, by: "user" });
+  assertEquals(programs.member("p"), { id: "chosen", by: "user" });
   programs.receive({ ...first, revision: 6, auto: false, members: {} });
   assertEquals(programs.auto, true);
   const settled = programs.settled(8);
@@ -58,5 +63,5 @@ Deno.test("programs replicate one complete membership revision per connection", 
   await detached;
   assertEquals(programs.ready, false);
   programs.receive({ ...first, revision: 1 });
-  assertEquals(programs.member("p"), { id: null, by: "user" });
+  assertEquals(programs.member("p"), { id: "chosen", by: "user" });
 });

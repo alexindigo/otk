@@ -127,7 +127,7 @@ export interface Program {
   owner?: string;
 }
 export interface ProgramMembership {
-  program: string | null;
+  program: string;
   by: "user" | "auto";
 }
 
@@ -143,6 +143,7 @@ export interface ProgramsFrame {
   revision: number;
   auto: boolean;
   programs: Program[];
+  /** Effective membership. A missing project belongs to Other. */
   members: Record<string, ProgramMembership>;
   containerSettings?: ProgramContainerSettings;
   execution?: readonly ExecutionState[];
@@ -155,5 +156,6 @@ export interface ProgramCreate {
 export type ProgramMove = { id: string } & ProjectMoveTarget;
 export type ProgramAssign = {
   project: string;
+  /** Null clears the choice; the server derives the effective program. */
   program: string | null;
 } & (ProjectMoveTarget | { before?: never; after?: never });

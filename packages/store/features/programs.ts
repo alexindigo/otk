@@ -14,6 +14,9 @@ export const programsMigrations: FeatureMigrations = {
   }, {
     version: 3,
     sql: new URL("./migrations/programs/003.sql", import.meta.url),
+  }, {
+    version: 4,
+    sql: new URL("./migrations/programs/004.sql", import.meta.url),
   }],
 };
 
@@ -142,13 +145,14 @@ export class ProgramStore extends MetadataChanges<{ user: string }> {
       dismissed: r.dismissed === 1,
     }));
   }
-  members(user: string): Map<string, string | null> {
+  /** An absent project has no explicit program choice. */
+  members(user: string): Map<string, string> {
     return new Map(
       this.db.connection.prepare(
         "SELECT project,program FROM program_members WHERE user=?",
       ).all(key(user)).map((
         r,
-      ) => [String(r.project), r.program as string | null]),
+      ) => [String(r.project), String(r.program)]),
     );
   }
   #insert(
@@ -262,11 +266,11 @@ export class ProgramStore extends MetadataChanges<{ user: string }> {
   assign(
     user: string,
     project: string,
-    program: string | null,
+    program: string,
     tx?: StoreWrite,
   ): void {
     this.db.write((scope) => {
-      if (program !== null) this.#active(user, program);
+      this.#active(user, program);
       if (
         this.db.connection.prepare(
           "INSERT INTO program_members(user,project,program) VALUES (?,?,?) ON CONFLICT(user,project) DO UPDATE SET program=excluded.program WHERE program IS NOT excluded.program",

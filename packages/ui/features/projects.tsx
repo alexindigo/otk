@@ -149,7 +149,7 @@ function AddProject(props: DialogProps) {
 
 const autoProgramsLabel = "Auto group programs by owner";
 const autoProgramsHelp =
-  "Projects whose GitHub remote has the same owner or organization share a program, marked Auto. A program you choose for a project always wins.";
+  "Projects whose GitHub remote has the same owner or organization share a program. A program you choose for a project always wins.";
 
 /** Server-scoped templates and host-owned project controls live with inbox UI. */
 export function ProjectSettings(props: {

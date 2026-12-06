@@ -112,21 +112,25 @@ function projectProgramChoices(
 function requestedMembership(
   choices: readonly Pending[],
   id: string,
-): ProjectProgram | undefined {
+): { program?: ProjectProgram } | undefined {
   for (const { intent, value } of choices.toReversed()) {
     if (value.method === "programs.assign" && value.params.project === id) {
-      return { id: value.params.program, by: "user" };
+      // Only the server can resolve a clear. Keep the projected membership
+      // in place and mark it unsettled until the server replies.
+      return value.params.program === null
+        ? {}
+        : { program: { id: value.params.program, by: "user" } };
     }
     if (
       value.method === "programs.create" && value.params.projects?.includes(id)
     ) {
-      return { id: `pending:${intent.key}`, by: "user" };
+      return { program: { id: `pending:${intent.key}`, by: "user" } };
     }
   }
 }
 
 export interface ProjectProgram {
-  id: string | null;
+  id: string;
   by: ProgramMembership["by"];
 }
 export interface ProgramsReplica {
@@ -151,7 +155,7 @@ export interface ProgramsReplica {
   stop(): void;
 }
 
-/** Per-sidecar replica. Membership, including explicit Other, is never inferred. */
+/** Per-sidecar replica. Only the server resolves automatic membership. */
 export function createPrograms(
   factory: StateFactory = createState,
   report?: OperationReportPort,
@@ -367,7 +371,7 @@ export function createPrograms(
     member(id: string): ProjectProgram | undefined {
       void clock.state.revision;
       void clock.state.edits;
-      return requestedMembership(latest(), id) ?? members.get(id);
+      return requestedMembership(latest(), id)?.program ?? members.get(id);
     },
     receive(next: ServerFrame) {
       if (next.t === "welcome") reset();
