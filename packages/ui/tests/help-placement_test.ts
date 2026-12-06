@@ -68,6 +68,8 @@ Deno.test("help binds the chosen side and ignores unpainted controls", () => {
   const panel = {
     dataset: { helpSide: "" },
     contains: () => false,
+  };
+  const face = {
     getBoundingClientRect: () =>
       panel.dataset.helpSide === "below" ? clear : blocked,
   };
@@ -75,6 +77,45 @@ Deno.test("help binds the chosen side and ignores unpainted controls", () => {
     placeHelp(
       panel as unknown as HTMLElement,
       anchor as unknown as HTMLElement,
+      face as unknown as HTMLElement,
+    ),
+    true,
+  );
+  assertEquals(panel.dataset.helpSide, "below");
+});
+
+Deno.test("help rejects a clear wrapper when its painted card covers the anchor", () => {
+  const above = { left: 10, right: 40, top: 29, bottom: 29 };
+  const coveredAnchor = { ...above, bottom: 35 };
+  const below = { ...clear, top: 50, bottom: 60 };
+  const anchor = {
+    ownerDocument: {
+      documentElement: { clientWidth: 100, clientHeight: 100 },
+      querySelectorAll: () => [],
+    },
+    getBoundingClientRect: () => blocked,
+  };
+  const panel = {
+    dataset: { helpSide: "" },
+    contains: () => false,
+    getBoundingClientRect: () =>
+      panel.dataset.helpSide === "above"
+        ? above
+        : panel.dataset.helpSide === "below"
+        ? below
+        : blocked,
+  };
+  const paintedCard = {
+    getBoundingClientRect: () =>
+      panel.dataset.helpSide === "above"
+        ? coveredAnchor
+        : panel.getBoundingClientRect(),
+  };
+  assertEquals(
+    placeHelp(
+      panel as unknown as HTMLElement,
+      anchor as unknown as HTMLElement,
+      paintedCard as unknown as HTMLElement,
     ),
     true,
   );
