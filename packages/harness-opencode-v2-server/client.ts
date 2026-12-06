@@ -135,7 +135,7 @@ export class V2Client {
       signal: AbortSignal,
       lane: import("@otk/harness").NativeReadLane,
     ) => Promise<() => void>,
-    readonly wait: <T>(value: Promise<T>, join?: boolean) => Promise<T> = (
+    readonly wait: import("@otk/harness").WaitForNativeRead = (
       value,
     ) => value,
     readonly lifetime: AbortSignal = signal,

@@ -109,7 +109,7 @@ export interface V2DigestReadiness {
   demanded?(metadata: SessionMetadata): void;
   work?(ms: number): void;
   wait?<T>(value: Promise<T>, join?: boolean): Promise<T>;
-  ioWait?<T>(value: Promise<T>, join?: boolean): Promise<T>;
+  ioWait?: import("@otk/harness").WaitForNativeRead;
   admission?: import("@otk/harness").DigestPort["admission"];
   listed?(rows: readonly SessionMetadata[], signal: AbortSignal): Promise<void>;
   prefetchList?(

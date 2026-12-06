@@ -15,7 +15,7 @@ export * from "./history-reads.ts";
 export * from "./clock-reads.ts";
 export { DigestScheduler } from "./digest-scheduler.ts";
 export { type NativeReadLane, ReadAdmission } from "./read-admission.ts";
-export { NativeReadiness } from "./native-readiness.ts";
+export { NativeReadiness, type WaitForNativeRead } from "./native-readiness.ts";
 export { reviewActivity } from "./activity-review.ts";
 export { cachedStatements } from "./sqlite-statements.ts";
 export { DeliveryBackfill } from "./delivery-backfill.ts";

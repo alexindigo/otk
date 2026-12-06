@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { NativeReadLane } from "./read-admission.ts";
+
+export type WaitForNativeRead = <T>(
+  readiness: Promise<T>,
+  join?: boolean,
+  /** Set only while permission is pending, never for an exchange or its cleanup. */
+  permitLane?: NativeReadLane,
+) => Promise<T>;
 /** Shared bounded native operation. Permission and settlement never occupy execution. */
 export class NativeReadiness {
   constructor(
-    readonly wait: <T>(readiness: Promise<T>, join?: boolean) => Promise<T>,
+    readonly wait: WaitForNativeRead,
     readonly admission?: (
       signal: AbortSignal,
       lane: NativeReadLane,
@@ -19,7 +26,7 @@ export class NativeReadiness {
     if (this.admission && admit) {
       const permission = this.admission(signal, lane);
       try {
-        release = await this.wait(permission);
+        release = await this.wait(permission, undefined, lane);
       } catch (error) {
         // A canceled continuation may already have been granted permission.
         void permission.then((value) => value(), () => {});

@@ -4,6 +4,7 @@ import {
   boundImageResponse,
   HarnessError,
   type NativeReadLane,
+  type WaitForNativeRead,
 } from "@otk/harness";
 import {
   errorMessage,
@@ -163,7 +164,7 @@ export class Client {
   constructor(
     readonly cfg: OpencodeV1Config["harness"],
     readonly fetcher: typeof fetch = fetch,
-    readonly wait: <T>(readiness: Promise<T>, join?: boolean) => Promise<T> = (
+    readonly wait: WaitForNativeRead = (
       readiness,
     ) => readiness,
     readonly admission?: (
