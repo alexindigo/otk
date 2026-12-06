@@ -3,6 +3,7 @@ import {
   capabilityNames,
   checkClientFrameSize,
   ContentDeliveryDiagnostics,
+  instanceLabel,
   isAttentionOp,
   isSessionID,
   MAX_UPLOAD_BYTES,
@@ -300,7 +301,7 @@ export class Connections {
     const containerTerminal = harness.capabilities.containerTerminal?.status();
     return {
       id: descriptor.id,
-      label: descriptor.label ?? descriptor.id,
+      label: instanceLabel(descriptor),
       kind: descriptor.kind,
       version: harness.core.version,
       status: !instance.container || instance.container.status === "running"

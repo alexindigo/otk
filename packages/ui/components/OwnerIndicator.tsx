@@ -14,14 +14,13 @@ export default function OwnerIndicator(
   const status = () =>
     props.owner.status && executionStatuses[props.owner.status];
   const hint = () => {
-    const { name, template, count, source } = props.owner;
+    const { name, count, source } = props.owner;
     const sessions = count === undefined
       ? undefined
       : `${count} ${count === 1 ? "session" : "sessions"}`;
     return {
       name,
-      details: [template, [status()?.word, sessions].filter(Boolean).join(", ")]
-        .filter(Boolean).join("\n"),
+      details: [status()?.word, sessions].filter(Boolean).join(", "),
       source,
     };
   };

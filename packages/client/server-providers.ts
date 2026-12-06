@@ -1,8 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { CapabilityName, ServerFrame } from "@otk/protocol";
+import {
+  type CapabilityName,
+  type HarnessInstance,
+  type HarnessRoster,
+  instanceLabel,
+  OTHER_CONTAINER_PROGRAM,
+  type ServerFrame,
+} from "@otk/protocol";
 import type { SidecarConnection } from "./connection.ts";
 import type { OperationReportPort } from "./failure-features.ts";
 import { instance } from "./harnesses.ts";
+import type { ProgramsReplica } from "./programs.ts";
 import { createProviderControls } from "./providers.ts";
 import type { ServerResources } from "./server-resources.ts";
 import type { SidecarState } from "./sidecars.ts";
@@ -16,6 +24,17 @@ type ProviderPorts = Pick<
   | "observeProviders"
 >;
 
+export function defaultProviderInstance(
+  roster: HarnessRoster | undefined,
+  session?: HarnessInstance,
+): HarnessInstance | undefined {
+  return (session?.id === OTHER_CONTAINER_PROGRAM ? undefined : session) ??
+    instance(roster, "host") ??
+    (roster?.default === OTHER_CONTAINER_PROGRAM
+      ? roster.instances.find((target) => target.id !== OTHER_CONTAINER_PROGRAM)
+      : instance(roster));
+}
+
 export function createServerProviders(o: {
   factory: StateFactory;
   reportOperation?: OperationReportPort;
@@ -25,6 +44,7 @@ export function createServerProviders(o: {
   linked(id: string, sessionID?: string): boolean;
   declares(id: string, capability: CapabilityName, sessionID?: string): boolean;
   harnessFor(id: string, sessionID?: string): ReturnType<typeof instance>;
+  programs(id: string): ProgramsReplica;
 }): ProviderPorts & { receive(id: string, frame: ServerFrame): void } {
   const { factory, server, connected, linked, declares, harnessFor } = o;
   const providerListeners = new Map<string, Set<() => void>>();
@@ -52,7 +72,9 @@ export function createServerProviders(o: {
           report: o.reportOperation,
           target: {
             sidecarId: id,
-            label: selected ? selected.label : sidecar?.label,
+            label: selected
+              ? instanceLabel(selected, o.programs(id).profile(selected.id))
+              : sidecar?.label,
           },
           unavailable,
         },
@@ -83,9 +105,12 @@ export function createServerProviders(o: {
         ? (providerChoices.state[id]
           ? instance(roster, providerChoices.state[id])
           : undefined) ??
-          (sessionID ? harnessFor(id, sessionID) : undefined) ??
-          instance(roster, "host") ?? instance(roster)
-        : instance(roster);
+          defaultProviderInstance(
+            roster,
+            sessionID ? harnessFor(id, sessionID) : undefined,
+          )
+        : defaultProviderInstance(roster);
+      if (roster && !target) return;
       const principal = o.connection(id).principal;
       const scope = {
         ...(many && target ? { instance: target.id } : {}),
@@ -110,9 +135,9 @@ export function createServerProviders(o: {
         choices: many && target
           ? {
             selected: target.id,
-            options: roster.instances.map(({ id, label }) => ({
-              value: id,
-              label,
+            options: roster.instances.map((row) => ({
+              value: row.id,
+              label: instanceLabel(row, o.programs(id).profile(row.id), true),
             })),
           }
           : undefined,

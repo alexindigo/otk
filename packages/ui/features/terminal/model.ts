@@ -70,7 +70,9 @@ export function createTerminalPanel(
   box?: TerminalBox,
   rendererFactory = createTerminalRenderer,
   operations?: { target: FailureTarget; report: OperationReportPort },
-  containerStatus?: () => ContainerTerminalStatus | undefined,
+  containerStatus?: () =>
+    | (ContainerTerminalStatus & { instanceLabel?: string })
+    | undefined,
   sharedTerminals?: SessionTerminals,
 ) {
   const terminals = sharedTerminals ?? new SessionTerminals(
@@ -350,7 +352,9 @@ export function createTerminalPanel(
     title,
     select,
     create: (focus = true) => create(focus),
-    containerTerminal: () =>
+    containerTerminal: ():
+      | (ContainerTerminalStatus & { instanceLabel?: string })
+      | undefined =>
       containerStatus ? containerStatus() : store.state.containerTerminal,
     createContainer: () =>
       (containerStatus ? containerStatus() : store.state.containerTerminal)
