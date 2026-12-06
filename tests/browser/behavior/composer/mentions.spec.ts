@@ -71,30 +71,32 @@ test("composer.empty-completion-preserves-enter-native-up-and-escape", {
   });
   const frames = await wire(page);
   await openSession(state, page, session.id);
-  const query = "@otk_no_matching_file_927431";
-  const ready = async () => {
-    await expect.poll(() =>
-      frames.received.some((frame) =>
-        frame.t === "catalog.chunk" && frame.kind === "files" && frame.last
-      )
-    ).toBe(true);
+  const input = prompt(page);
+  const suffix = "_otk_no_matching_file_927431";
+  const query = `@README${suffix}`;
+  async function fillNoMatch() {
+    // D98/D105 (Snow Leopard P4): loading can itself open the completion
+    // layer. Observe a real file option, then narrow the same live query.
+    await input.fill("@README");
+    await expect(page.getByRole("option", { name: /README\.md/ }))
+      .toBeVisible();
+    await page.keyboard.insertText(suffix);
+    await expectPrompt(input, query);
     await expect(page.locator(".otk-autocomplete")).toHaveCount(0);
     expect(frames.sent.filter(({ frame }) => frame.method === "find.files"))
       .toHaveLength(0);
-  };
+  }
   const held = await state.queue(["No-match prompt submitted."], "held");
-  await prompt(page).fill(query);
-  await ready();
-  await prompt(page).press("Enter");
+  await fillNoMatch();
+  await input.press("Enter");
   await expect(page.locator("[data-role=user] .otk-text")).toContainText(query);
-  await expectPrompt(prompt(page), "");
+  await expectPrompt(input, "");
   await expect(page.locator(`[data-session="${session.id}"]`)).toHaveAttribute(
     "data-status",
     "busy",
   );
-  await prompt(page).fill(query);
-  await ready();
-  await prompt(page).evaluate((element) => {
+  await fillNoMatch();
+  await input.evaluate((element) => {
     Object.assign(globalThis, { emptyArrowPrevented: null });
     element.addEventListener("keydown", (event) => {
       if ((event as KeyboardEvent).key === "ArrowUp") {
@@ -106,16 +108,15 @@ test("composer.empty-completion-preserves-enter-native-up-and-escape", {
       }
     }, { once: true });
   });
-  await prompt(page).press("ArrowUp");
+  await input.press("ArrowUp");
   await expect.poll(() =>
     page.evaluate(() =>
       (globalThis as unknown as { emptyArrowPrevented: boolean | null })
         .emptyArrowPrevented
     )
   ).toBe(false);
-  await prompt(page).fill(query);
-  await ready();
-  await prompt(page).press("Escape");
+  await fillNoMatch();
+  await input.press("Escape");
   await expect(page.locator(".otk-prompt [data-interrupt-confirmation]"))
     .toHaveAccessibleDescription(/Esc again to interrupt/);
   await state.release(held.gate);
