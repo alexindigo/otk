@@ -1,6 +1,26 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals } from "@std/assert";
-import { createWindow } from "@otk/client";
+import { assert, assertEquals, assertStrictEquals } from "@std/assert";
+import { createWindow, windowLayout } from "@otk/client";
+
+Deno.test("window layout publishes only the changed geometry leaf", () => {
+  const model = createWindow();
+  model.update(["a", "b", "c", "d"], () => 20);
+  const observe = () => model.range(0, 15, 0, ["c"]);
+  const first = windowLayout(model, observe());
+  assertEquals(first.items, [{ key: "a", before: 0 }, {
+    key: "c",
+    before: 20,
+  }]);
+  assertEquals(first.after, 20);
+  assertStrictEquals(windowLayout(model, observe(), first), first);
+  model.measure("b", 25, 100);
+  const next = windowLayout(model, observe(), first);
+  assertEquals(next.items[1], { key: "c", before: 25 });
+  assertStrictEquals(next.items[0], first.items[0]);
+  assertStrictEquals(next.range.visibleKeys, first.range.visibleKeys);
+  assertEquals(next.after, first.after);
+  assertEquals(next.inlineSize, 100);
+});
 
 Deno.test("window inline footprint survives range retirement and shared-cache remounts", () => {
   const heights = new Map<string, number>(), widths = new Map<string, number>();

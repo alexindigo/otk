@@ -1680,6 +1680,55 @@ Deno.test("reader intent: clamp notification after regrowth cannot replace the p
   });
 });
 
+Deno.test("viewport publishes live insertion keys only when transaction demand changes", () => {
+  viewportFixture(({ pane, flush }) => {
+    const lease = acquireViewport(pane), owner = lease.owner;
+    let insertion: TranscriptInsertion | undefined;
+    const updates: (readonly string[])[] = [];
+    const unbind = owner.bindTranscript(
+      { isConnected: true } as HTMLElement,
+      () => insertion,
+    );
+    const unregister = owner.register({
+      id: "rows",
+      depth: 1,
+      anchor: () => ({ key: "prompt", offset: 0 }),
+      resolve: () => 400,
+      prompt: () => ({ key: "prompt", offset: 0 }),
+      insertionPins: (keys) => updates.push(keys),
+    });
+    try {
+      owner.keepAnchor();
+      flush();
+      owner.transaction(() => {
+        insertion = {
+          kind: "live-commit",
+          revision: 1,
+          prompt: "prompt",
+          rows: ["live"],
+        };
+      });
+      owner.transaction(() => {
+        insertion = {
+          kind: "live-commit",
+          revision: 2,
+          prompt: "prompt",
+          rows: ["live"],
+        };
+      });
+      flush();
+      assertEquals(updates, [["live"]]);
+      owner.input(200);
+      flush();
+      assertEquals(updates, [["live"], []]);
+    } finally {
+      unregister();
+      unbind();
+      lease.release();
+    }
+  });
+});
+
 Deno.test("reader intent: only the measured live part of a mixed prepend earns range, until input", () => {
   viewportFixture(({ pane, height, flush }) => {
     const lease = acquireViewport(pane), owner = lease.owner;
