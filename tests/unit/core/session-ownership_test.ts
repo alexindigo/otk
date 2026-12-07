@@ -104,6 +104,7 @@ function transport() {
   return {
     wire,
     broadcast: (frame: unknown) => wire.push(frame),
+    transcriptInvalidated: (...frame: unknown[]) => wire.push(frame),
     content: (...frame: unknown[]) => wire.push(frame),
     publishHarness: () => wire.push("harness"),
     connection: (state: unknown) => wire.push(state),

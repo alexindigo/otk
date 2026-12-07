@@ -90,7 +90,11 @@ export function startInstance(
   connections:
     & Pick<
       Connections,
-      "broadcast" | "content" | "publishHarness" | "connection"
+      | "broadcast"
+      | "content"
+      | "publishHarness"
+      | "connection"
+      | "transcriptInvalidated"
     >
     & Partial<Pick<Connections, "instanceConnection">>,
   sources: readonly FrameSource[] = [],
@@ -215,9 +219,7 @@ export function startInstance(
       connections.broadcast({ t: "bootstrap.complete" });
     },
     invalidate: (value) => {
-      if (active() && (!value.sessionID || allows(value.sessionID))) {
-        connections.broadcast({ t: "transcript.invalidated", ...value });
-      }
+      if (active()) connections.transcriptInvalidated(admission, value);
     },
   }).then(wakeWhenReady);
 }
