@@ -7,6 +7,7 @@ import {
 import { cfg, fixture } from "./config.ts";
 import { testPublication } from "./transcript-publication.ts";
 import { inboxBrowserFixture } from "./inbox-browser.ts";
+import { helperModelFixture } from "./helper-model-fixture.ts";
 import { WsClient } from "./ws-client.ts";
 import { nativeBinary, nativeVersion } from "./native.ts";
 import type { ControlRequest, Json, TestLease } from "./fixture-control.ts";
@@ -244,9 +245,10 @@ export async function noticesScenario(scene?: "helper-model") {
     });
   }
   await transcript.stop();
-  const f = await inboxBrowserFixture(root, [], {
-    [sessionID]: messages as Message[],
-  });
+  const bySession = { [sessionID]: messages as Message[] };
+  const f = scene === "helper-model"
+    ? await helperModelFixture(root, sessionID, bySession)
+    : await inboxBrowserFixture(root, [], bySession);
   if (scene === "helper-model") {
     helperTitles.forEach((title, index) =>
       f.add({
@@ -264,6 +266,17 @@ export async function noticesScenario(scene?: "helper-model") {
     });}
   const client = new WsClient(f.url);
   await client.connect(f.entries[0].directory);
+  if (scene === "helper-model") {
+    for (const instance of ["p-0123456789abcdef0123", "host"]) {
+      const location = { instance, directory: f.entries[0].directory };
+      await client.rpc("catalogs.watch", location);
+      await client.rpc("catalogs.demand", {
+        ...location,
+        kinds: ["models"],
+        intent: "consumer",
+      });
+    }
+  }
   await client.rpc("prefs.set", { key: "theme", value: "otk-dark" });
   const baseline = await client.rpc<Record<string, Json>>("prefs.get", {});
   const info = {
