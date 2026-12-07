@@ -6,8 +6,26 @@ import { isolatedTest } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { messages, prompt, reply, sendPrompt } from "../../pages/composer.ts";
 import { newSessionInTask, seedSessionTask } from "../../pages/crumbs.ts";
+import type { TestState } from "../../fixtures/test-state.ts";
+import {
+  lastProviderUserContent,
+  nativeAssistantReplies,
+  type ProviderRequest,
+} from "../../support/keymap-observation.ts";
 const palette = "dialog[aria-label=Commands][open]";
 const keys = 'dialog[aria-label="Keyboard shortcuts"][open]';
+const enteredPlanReply = "Plan mode reminder acknowledged.";
+const leftPlanReply = "Plan mode exit reminder acknowledged.";
+
+async function expectKeymapRequests(state: TestState, expected: unknown[]) {
+  const { requests, pending, unexpected } = await state.observe<{
+    requests: ProviderRequest[];
+    pending: number;
+    unexpected: number;
+  }>();
+  expect(requests.map(lastProviderUserContent)).toEqual(expected);
+  expect({ pending, unexpected }).toEqual({ pending: 0, unexpected: 0 });
+}
 
 test("menus.palette-project-and-slash-share-native-create-command", {
   tag: ["@menus"],
@@ -81,7 +99,7 @@ test("menus.escape-layer-priority-then-double-escape-native-interrupt", {
     .toHaveLength(0);
   await page.locator(".otk-permission-actions button").first().click();
   await reply(state, page, seed.id, "After permission.");
-  const held = await state.queue(["stream "], "held");
+  const held = await state.queue(["stream\n"], "held");
   await prompt(page).fill("Interrupt this long turn");
   await sendPrompt(page);
   await expect(page.locator(`[data-session="${seed.id}"]`)).toHaveAttribute(
@@ -99,7 +117,7 @@ test("menus.escape-layer-priority-then-double-escape-native-interrupt", {
       /Esc again to interrupt/,
     );
   // The empty running composer presents Stop; Escape uses the same owner.
-  await expect(send(page)).toHaveAccessibleName("Send");
+  await expect(send(page)).toHaveAccessibleName("Stop");
   await expect(stop(page)).toBeEnabled();
   await page.keyboard.press("Escape");
   await expect(page.locator(`[data-session="${seed.id}"]`)).toHaveAttribute(
@@ -250,31 +268,46 @@ test("menus.essential-agent-forward-reverse-newline-and-native-selection", {
       agent,
     );
   }
-  await state.queue(["Selected plan replied."]);
-  await prompt(page).pressSequentially("Use the selected agent");
+  const v2 = state.controller.info!.version.startsWith("2.");
+  const selectedPrompt = "Use the selected agent";
+  const selectedReply = "Selected plan replied.";
+  // V2 sends the separate reminder first, when the prompt is submitted.
+  if (v2) await state.queue([enteredPlanReply]);
+  await state.queue([selectedReply]);
+  await prompt(page).pressSequentially(selectedPrompt);
   await page.keyboard.press("Shift+Enter");
-  await expectPrompt(prompt(page), "Use the selected agent\n");
+  await expectPrompt(prompt(page), `${selectedPrompt}\n`);
   expect((await state.observe<{ requests: unknown[] }>()).requests)
     .toHaveLength(0);
   await sendPrompt(page);
-  await reply(state, page, seed.id, "Selected plan replied.");
+  await reply(state, page, seed.id, selectedReply);
   expect(
-    frames.sent.find(({ frame }) => frame.method === "session.prompt")!.frame
-      .params!.agent,
+    frames.sent.find(({ frame }) => frame.method === "session.outbox.enqueue")!
+      .frame.params!.agent,
   ).toBe("plan");
-  expect(
-    (await messages(state, seed.id)).some((row) =>
-      row.info.role ===
-        (state.controller.info!.version.startsWith("2.")
-          ? "assistant"
-          : "user") &&
-      row.info.agent === "plan"
-    ),
-  ).toBe(true);
+  const native = await messages(state, seed.id);
+  if (v2) {
+    expect(nativeAssistantReplies(native)).toEqual([
+      { text: enteredPlanReply, agent: "plan" },
+      { text: selectedReply, agent: "plan" },
+    ]);
+  } else {
+    expect(
+      native.some((row) =>
+        row.info.role === "user" && row.info.agent === "plan"
+      ),
+    ).toBe(true);
+  }
   await prompt(page).click();
   await page.keyboard.press("Shift+?");
   await expectPrompt(prompt(page), "?");
   await expect(page.locator(keys)).toHaveCount(0);
+  if (v2) {
+    await expectKeymapRequests(state, [
+      expect.stringContaining("You are in Plan mode."),
+      `${selectedPrompt}\n`,
+    ]);
+  }
 });
 
 isolatedTest.describe("configured primary order", () => {
@@ -299,13 +332,18 @@ isolatedTest.describe("configured primary order", () => {
       await openSession(state, page, seed.id);
       await expect(page.locator(".otk-composer-agent:not([inert] *)"))
         .toHaveText("Plan");
-      await state.queue(["Default plan replied."]);
-      await prompt(page).fill("Keep the backend default");
+      const v2 = state.controller.info!.version.startsWith("2.");
+      const defaultPrompt = "Keep the backend default";
+      const defaultReply = "Default plan replied.";
+      if (v2) await state.queue([enteredPlanReply]);
+      await state.queue([defaultReply]);
+      await prompt(page).fill(defaultPrompt);
       await sendPrompt(page);
-      await reply(state, page, seed.id, "Default plan replied.");
+      await reply(state, page, seed.id, defaultReply);
       expect(
-        frames.sent.find(({ frame }) => frame.method === "session.prompt")!
-          .frame.params!.agent,
+        frames.sent.find(({ frame }) =>
+          frame.method === "session.outbox.enqueue"
+        )!.frame.params!.agent,
       ).toBe("plan");
       await prompt(page).click();
       for (
@@ -318,18 +356,31 @@ isolatedTest.describe("configured primary order", () => {
         await expect(page.locator(".otk-composer-agent:not([inert] *)"))
           .toHaveText(agent);
       }
-      await state.queue(["Cycled build replied."]);
-      await prompt(page).pressSequentially("Send the cycled agent");
+      const cycledPrompt = "Send the cycled agent";
+      const cycledReply = "Cycled build replied.";
+      if (v2) await state.queue([leftPlanReply]);
+      await state.queue([cycledReply]);
+      await prompt(page).pressSequentially(cycledPrompt);
       await sendPrompt(page);
-      await reply(state, page, seed.id, "Cycled build replied.");
-      expect(
-        (await messages(state, seed.id)).filter((row) =>
-          row.info.role ===
-            (state.controller.info!.version.startsWith("2.")
-              ? "assistant"
-              : "user")
-        ).map((row) => row.info.agent),
-      ).toEqual(["plan", "build"]);
+      await reply(state, page, seed.id, cycledReply);
+      const native = await messages(state, seed.id);
+      if (v2) {
+        await expectKeymapRequests(state, [
+          expect.stringContaining("You are in Plan mode."),
+          defaultPrompt,
+          expect.stringContaining("You are NO LONGER in Plan mode."),
+          cycledPrompt,
+        ]);
+        expect(nativeAssistantReplies(native)).toEqual([
+          { text: enteredPlanReply, agent: "plan" },
+          { text: defaultReply, agent: "plan" },
+          { text: leftPlanReply, agent: "build" },
+          { text: cycledReply, agent: "build" },
+        ]);
+      } else {
+        const users = native.filter((row) => row.info.role === "user");
+        expect(users.map((row) => row.info.agent)).toEqual(["plan", "build"]);
+      }
     },
   );
 });
