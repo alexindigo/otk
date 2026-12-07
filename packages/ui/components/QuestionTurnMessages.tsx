@@ -3,6 +3,7 @@ import { For, Show } from "solid-js";
 import type { ComponentProps } from "solid-js";
 import type { QuestionTranscriptTurn } from "@otk/client";
 import Message from "./Message.tsx";
+import "./QuestionTurnMessages.css" with { type: "text" };
 
 export default function QuestionTurnMessages(props: {
   turns: readonly QuestionTranscriptTurn[];
@@ -51,12 +52,12 @@ export default function QuestionTurnMessages(props: {
               )}
             endContent={
               <Show when={turn().questions.length > 0}>
-                <div class="otk-message-content">
+                <div class="otk-message-content otk-question-record">
                   <For each={turn().questions}>
                     {(call) => (
                       <For each={call.questions}>
                         {(question) => (
-                          <div>
+                          <div class="otk-question-record-entry">
                             <p>{question.text}</p>
                             <ul>
                               <For each={question.options}>
