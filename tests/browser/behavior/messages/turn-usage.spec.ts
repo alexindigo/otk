@@ -49,6 +49,7 @@ test("messages.priced-native-multistep-usage-display-persistence", {
       sessionID: session.id,
       ...(before ? { before } : {}),
     });
+    if ("kind" in part) throw new Error("Expected a message page");
     stored.unshift(...part.items);
     before = part.older ?? undefined;
   } while (before);
