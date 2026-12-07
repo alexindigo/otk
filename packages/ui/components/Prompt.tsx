@@ -41,6 +41,7 @@ import {
   type DraftEdit,
   type DraftSelection,
   operationNotice,
+  submittedChoices,
 } from "@otk/client";
 import { contextTarget } from "./context-target.ts";
 import { bindPrimaryAction } from "../state/primary-action.ts";
@@ -270,8 +271,9 @@ export default function Composer(
     const capture = props.captureSend?.(draft);
     const draftSend = capture && { ...capture, activation };
     const parts = serialize(draft);
-    const effective = ctx.nextSelection(draft);
-    const selection = effective.input;
+    // One projection for every outlet: the captured choices and which of
+    // them the person changed (addendum 4).
+    const selection = submittedChoices(ctx.nextSelection(draft));
     let handled = false;
     for (const feature of features) {
       if (await feature.submit?.(draft, parts, selection, draftSend)) {

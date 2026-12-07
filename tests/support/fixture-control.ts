@@ -202,7 +202,9 @@ export interface Commands {
     failure?: { status: 503 | 403; message: string; retryAfter?: number };
     streamError?: string;
     reasoning?: string[];
-    gate?: "held" | "stepped";
+    /** `held` holds the finish; `held-start` holds the whole step, its tool
+     * call included. */
+    gate?: "held" | "held-start" | "stepped";
     delay?: number;
     tool?: { name: string; input: Record<string, Json> };
     target?: "remote" | "selected";
@@ -462,7 +464,10 @@ export function request(value: unknown): ControlRequest {
       ) {
         throw new Error("Invalid script chunks");
       }
-      if (p.gate !== undefined && p.gate !== "held" && p.gate !== "stepped") {
+      if (
+        p.gate !== undefined && p.gate !== "held" && p.gate !== "held-start" &&
+        p.gate !== "stepped"
+      ) {
         throw new Error("Invalid script gate");
       }
       break;

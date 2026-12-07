@@ -8,6 +8,12 @@ import {
 import { V2Client } from "../client.ts";
 import { preparePrompt, V2Prompt } from "../prompt.ts";
 import { selectAction, sessionActions } from "../session-actions.ts";
+import {
+  appliedSelection,
+  deliberateSelection,
+  nativeApplied,
+  selectionChanges,
+} from "../selection.ts";
 import type { NativeSession } from "../messages.ts";
 
 const sessionID = "opcv2-ses_root", messageID = "msg_target";
@@ -349,16 +355,18 @@ Deno.test("V2 idle handoff rejects a selection change before any effect if anoth
   for (const predecessor of ["busy", "queued"] as const) {
     const f = fixture();
     f[predecessor]();
-    const failure = await assertRejects(() =>
-      f.prompt.prompt({
-        sessionID: "opcv2-ses_root",
-        mode: "normal",
-        delivery: "idle",
-        agent: "plan",
-        parts: [{ kind: "text", text: "Do not change the active turn" }],
-      }, f.operation), OperationFailure);
-    assertEquals(failure.outcome, "rejected");
-    assertEquals(failure.code, "session.busy");
+    // Addendum 4, rule 3 (D136-approved): a proven no-admission outcome is
+    // returned, never thrown as a failure.
+    const result = await f.prompt.prompt({
+      sessionID: "opcv2-ses_root",
+      mode: "normal",
+      delivery: "idle",
+      agent: "plan",
+      parts: [{ kind: "text", text: "Do not change the active turn" }],
+    }, f.operation);
+    assert(result.state === "blocked");
+    assertEquals(result.blocker, "selection-needs-idle");
+    assertMatch(result.messageID, /^msg_/);
     assertEquals(
       f.calls.map(({ path }) => path.split("/").at(-1)),
       predecessor === "busy"
@@ -620,5 +628,157 @@ Deno.test("V2 compaction never switches the applied model or variant (2.62)", as
       c.path.endsWith("/model") || c.path.endsWith("/agent")
     ),
     [],
+  );
+});
+
+// Addendum 4: one selection resolver and a typed handoff outcome.
+Deno.test("2.275: an omitted effort on the applied model queues into a busy session without a switch", async () => {
+  for (const selectionEdits of [undefined, []]) {
+    const f = fixture("high");
+    f.busy();
+    f.queued();
+    const messageID = "msg_22752275227522752275";
+    const result = await f.prompt.prompt({
+      sessionID: "opcv2-ses_root",
+      messageID,
+      mode: "normal",
+      delivery: "queue",
+      agent: "build",
+      model: { provider: "fake", model: "scripted" },
+      ...(selectionEdits ? { selectionEdits } : {}),
+      parts: [{ kind: "text", text: "Queue behind the reply" }],
+    }, f.operation);
+    assertEquals(result, { messageID, state: "queued" });
+    assertEquals(f.calls.map(({ path }) => path.split("/").at(-1)), [
+      "ses_root",
+      "prompt",
+    ]);
+    assertEquals(f.calls.at(-1)?.body?.delivery, "queue");
+    assertEquals(f.receipts, []);
+  }
+});
+
+Deno.test("a real selection change into a busy session is returned as blocked, before any effect", async () => {
+  for (const predecessor of ["busy", "queued"] as const) {
+    const f = fixture();
+    f[predecessor]();
+    const messageID = "msg_blockedblockedblocked";
+    const result = await f.prompt.prompt({
+      sessionID: "opcv2-ses_root",
+      messageID,
+      mode: "normal",
+      delivery: "queue",
+      agent: "plan",
+      selectionEdits: ["agent"],
+      parts: [{ kind: "text", text: "Switch when quiet" }],
+    }, f.operation);
+    assertEquals(result, {
+      state: "blocked",
+      messageID,
+      blocker: "selection-needs-idle",
+    });
+    assertEquals(f.calls.filter(({ body }) => body), []);
+    assertEquals(f.receipts, []);
+    assertEquals(f.submissions, []);
+  }
+});
+
+Deno.test("explicit Default from an applied variant is a real change", async () => {
+  const f = fixture("high");
+  await f.prompt.prompt({
+    sessionID: "opcv2-ses_root",
+    mode: "normal",
+    agent: "build",
+    model: { provider: "fake", model: "scripted" },
+    selectionEdits: ["variant"],
+    parts: [{ kind: "text", text: "Back to Default" }],
+  }, f.operation);
+  assertEquals(f.calls.find(({ path }) => path.endsWith("/model"))?.body, {
+    model: { providerID: "fake", id: "scripted" },
+  });
+});
+
+Deno.test("a deliberate selection without edits keeps its rule: a given model chooses its variant", () => {
+  assertEquals(
+    deliberateSelection({ agent: "a", model: { provider: "p", model: "m" } }),
+    {
+      agent: "a",
+      model: { provider: "p", model: "m" },
+      selectionEdits: ["agent", "model", "variant"],
+    },
+  );
+  assertEquals(deliberateSelection({ variant: "low" }).selectionEdits, [
+    "variant",
+  ]);
+  const edited = { agent: "a", selectionEdits: [] as const };
+  assertEquals(deliberateSelection(edited), edited);
+  assertEquals(
+    appliedSelection({
+      id: "ses_x",
+      agent: "build",
+      model: { providerID: "p", id: "m", variant: "high" },
+      location: { directory: "/" },
+    } as NativeSession),
+    { agent: "build", model: { provider: "p", model: "m" }, variant: "high" },
+  );
+});
+
+Deno.test("a session without a model compares against native's own choice, so naming it is no switch", async () => {
+  const reads: string[] = [];
+  const client = (
+    configured?: { providerID: string; id: string; variant?: string },
+  ) =>
+    ({
+      read: (run: (api: unknown) => unknown) =>
+        Promise.resolve(run({
+          agent: {
+            list: () => {
+              reads.push("agents");
+              return { data: [{ id: "build", model: configured }] };
+            },
+          },
+          model: {
+            default: () => {
+              reads.push("default");
+              return { data: { providerID: "fake", id: "scripted" } };
+            },
+          },
+        })),
+    }) as unknown as V2Client;
+  const session = {
+    id: "ses_x",
+    agent: "build",
+    location: { directory: "/repo" },
+  } as NativeSession;
+  assertEquals(await nativeApplied(client(), session), {
+    agent: "build",
+    model: { provider: "fake", model: "scripted" },
+  });
+  assertEquals(reads, ["agents", "default"]);
+  assertEquals(
+    await selectionChanges(client(), session, {
+      agent: "build",
+      model: { provider: "fake", model: "scripted" },
+    }, undefined),
+    {},
+  );
+  // The agent's configured model wins over native's default.
+  assertEquals(
+    await nativeApplied(
+      client({ providerID: "fake2", id: "scripted", variant: "high" }),
+      session,
+    ),
+    {
+      agent: "build",
+      model: { provider: "fake2", model: "scripted" },
+      variant: "high",
+    },
+  );
+  // Another model is still a switch.
+  assertEquals(
+    (await selectionChanges(client(), session, {
+      model: { provider: "fake", model: "gpt-scripted" },
+    }, undefined)).model,
+    { providerID: "fake", id: "gpt-scripted" },
   );
 });

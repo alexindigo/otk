@@ -22,12 +22,15 @@ import {
   type PromptReceipt,
 } from "@otk/protocol";
 import {
+  blockedReason,
   contentFact,
   failureFact,
+  inboxCleared,
   jsonValue,
   ledgerInput,
   PromptLedger,
   receiptFact,
+  remembersBlocker,
   retainedOutboxRejection,
 } from "../../../core/features/prompt-ledger/ledger.ts";
 import type { RequestCoordinator } from "../../../core/requests/coordinator.ts";
@@ -756,4 +759,151 @@ test("D119: native's record is the bubble of a handed command or shell command i
   assertEquals(nativeBubble({ kind: "shell", state: handed }, v2), true);
   assertEquals(nativeBubble({ kind: "shell", state: handed }, v1), false);
   assertEquals(nativeBubble({ kind: "prompt", state: started }, v2), false);
+});
+
+// Addendum 4, rule 3: a returned no-admission blocker is a deferral, never a
+// failure, and only a native blocker is remembered apart from the shown reason.
+test("a blocked handoff is a deferral with its named wait", () => {
+  assertEquals(
+    receiptFact("msg_a", {
+      state: "blocked",
+      messageID: "msg_a",
+      blocker: "selection-needs-idle",
+    }),
+    { type: "deferred", reason: "selection-change" },
+  );
+  assertEquals(
+    receiptFact("msg_a", {
+      state: "blocked",
+      messageID: "msg_a",
+      blocker: "native-busy",
+    }),
+    { type: "deferred", reason: "current-reply" },
+  );
+  assertEquals(blockedReason("native-busy"), "current-reply");
+  assertEquals(
+    remembersBlocker({ type: "deferred", reason: "selection-change" }),
+    true,
+  );
+  assertEquals(
+    remembersBlocker({ type: "deferred", reason: "branch-check" }),
+    false,
+  );
+  assertEquals(remembersBlocker({ type: "ack" }), false);
+});
+
+test("only an inbox item leaving or a promotion can clear an inbox blocker", () => {
+  const user = (inbox?: boolean): ContentOp => ({
+    op: "message.upsert",
+    message: {
+      id: "msg_x",
+      sessionID: "s",
+      role: "user",
+      time: { created: 1 },
+      parts: [],
+      ...(inbox ? { inbox: { delivery: "queue" as const } } : {}),
+    },
+  });
+  assertEquals(inboxCleared({ op: "message.remove", messageID: "x" }), true);
+  assertEquals(inboxCleared(user()), true);
+  assertEquals(inboxCleared(user(true)), false);
+  assertEquals(inboxCleared({ op: "todo.set", items: [] }), false);
+});
+
+/** A V2 port that refuses a selection change until native is quiet. */
+function selectionPort(world: { busy: boolean; posts: string[] }) {
+  return (input: PromptInput) => {
+    if (world.busy) {
+      return Promise.resolve({
+        state: "blocked" as const,
+        messageID: input.messageID!,
+        blocker: "selection-needs-idle" as const,
+      });
+    }
+    world.posts.push(input.messageID!);
+    return Promise.resolve({
+      messageID: input.messageID!,
+      state: "queued" as const,
+    });
+  };
+}
+
+test("2.275: a held selection change is not re-handed when a permission is asked and settles", async () => {
+  const world = { busy: true, posts: [] as string[] };
+  let handoffs = 0;
+  const port = selectionPort(world);
+  using app = await composed(v2, (input) => {
+    handoffs++;
+    return port(input) as Promise<PromptReceipt>;
+  });
+  const sessionID = "tstv1-2275", messageID = "msg_22752275227522752275";
+  app.index.upsertMetadata(metadata(sessionID, "busy"));
+  await app.rpc.prepare("session.outbox.enqueue", {
+    sessionID,
+    messageID,
+    mode: "normal",
+    variant: "low",
+    selectionEdits: ["variant"],
+    parts: [{ kind: "text", text: "after the reply" }],
+  }).run();
+  app.start();
+  const held = await until(
+    () => app.store.get(sessionID, messageID)?.state,
+    (state) => state?.phase === "waiting",
+  );
+  assertEquals(held, { phase: "waiting", reason: "selection-change" });
+  assertEquals(handoffs, 1);
+  // A permission is asked and settled three times while the reply runs.
+  for (let round = 0; round < 3; round++) {
+    app.index.upsertMetadata({
+      ...metadata(sessionID, "busy"),
+      attention: {
+        permissions: 1,
+        questions: 0,
+        childPermissions: 0,
+        childQuestions: 0,
+      },
+    });
+    await until(() => handoffs, () => false);
+    app.index.upsertMetadata(metadata(sessionID, "busy"));
+    await until(() => handoffs, () => false);
+  }
+  assertEquals(handoffs, 1);
+  assertEquals(world.posts, []);
+  assertEquals(app.store.get(sessionID, messageID)?.state.phase, "waiting");
+  // The reply ends: exactly one handoff, which native admits.
+  world.busy = false;
+  app.index.upsertMetadata(metadata(sessionID, "idle"));
+  const accepted = await until(
+    () => app.store.get(sessionID, messageID)?.state,
+    (state) => state?.phase === "accepted",
+  );
+  assertEquals(accepted?.phase, "accepted");
+  assertEquals(handoffs, 2);
+  assertEquals(world.posts, [messageID]);
+});
+
+test("a restarted ledger hands a restored selection wait once when the session is already idle", async () => {
+  const world = { busy: false, posts: [] as string[] };
+  using app = await composed(
+    v2,
+    selectionPort(world) as (input: PromptInput) => Promise<PromptReceipt>,
+  );
+  const sessionID = "tstv1-restart", messageID = "msg_restartrestartrestart";
+  app.index.upsertMetadata(metadata(sessionID, "idle"));
+  await app.rpc.prepare("session.outbox.enqueue", {
+    sessionID,
+    messageID,
+    mode: "normal",
+    parts: [{ kind: "text", text: "held before the restart" }],
+  }).run();
+  // As stored by the process before the restart.
+  app.store.apply(app.store.get(sessionID, messageID)!, {
+    phase: "waiting",
+    reason: "selection-change",
+  }, { release: false });
+  app.start();
+  await until(() => world.posts.length, (n) => n > 0);
+  await until(() => world.posts.length, () => false);
+  assertEquals(world.posts, [messageID]);
 });
