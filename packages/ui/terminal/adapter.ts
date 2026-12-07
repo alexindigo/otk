@@ -6,6 +6,7 @@ import {
 } from "./ghostty/surface.ts";
 import type { ThemeColors } from "../theme/slots.ts";
 import type { GhosttyColor, GhosttyTheme } from "./ghostty/core.ts";
+import { isTerminalUrl } from "./ghostty/terminal-links.ts";
 
 type ReplaySurface = Pick<
   GhosttyTerminalSurface,
@@ -62,6 +63,7 @@ export interface TerminalRenderer {
   erase(count: number): void;
   bracketedPaste(): boolean;
   selection(): string;
+  linkAt(x: number, y: number): string | undefined;
   dispose(): void;
 }
 export async function createTerminalRenderer(
@@ -84,9 +86,9 @@ export async function createTerminalRenderer(
     onSelectionChange: () =>
       ports.selection(owner.surface?.getSelection() ?? ""),
     beforeKey: () => true,
-    canActivateLink: (text) => /^https?:\/\//i.test(text),
+    canActivateLink: isTerminalUrl,
     onLinkActivate: (text) => {
-      if (/^https?:\/\//i.test(text)) {
+      if (isTerminalUrl(text)) {
         globalThis.open(text, "_blank", "noopener");
       }
     },
@@ -102,6 +104,7 @@ export async function createTerminalRenderer(
     erase: (count) => active.erase(count),
     bracketedPaste: () => active.bracketedPaste(),
     selection: () => active.getSelection(),
+    linkAt: (x, y) => active.linkTextAt(x, y),
     dispose: () => active.dispose(),
   };
 }

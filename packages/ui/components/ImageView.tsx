@@ -2,7 +2,7 @@
 import "./ImageView.css" with { type: "text" };
 import { createEffect, Show } from "solid-js";
 import { solidState } from "../state/binding.ts";
-import { tooltip } from "./tooltip.ts";
+import Link from "./Link.tsx";
 import ImageAction, { ImageSegment } from "./ImageAction.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
 import { imageFactsLine, type ImageRead } from "@otk/client";
@@ -96,17 +96,14 @@ export default function ImageView(
           }
         >
           {(url) => (
-            <a
+            <Link
               class="otk-image-open-tab"
               href={url()}
-              target="_blank"
-              rel="noopener noreferrer"
-              {...tooltip(
-                "Open in new tab - show this image in a browser tab.",
-              )}
+              newTab
+              description="Open in new tab - show this image in a browser tab."
             >
               Open in new tab
-            </a>
+            </Link>
           )}
         </Show>
       </div>

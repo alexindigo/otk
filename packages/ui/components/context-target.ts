@@ -2,27 +2,34 @@
 import type { ContextTarget } from "@otk/client";
 import { onCleanup } from "solid-js";
 
-const targets = new WeakMap<
-  HTMLElement,
-  () => ContextTarget
->();
+export type ContextPoint = { x: number; y: number };
+type ResolveTarget = (point?: ContextPoint) => ContextTarget | undefined;
+const targets = new WeakMap<HTMLElement, ResolveTarget>();
+
+/** Declare a target for an imperative surface for exactly its mounted lifetime. */
+export function bindContextTarget(
+  element: HTMLElement,
+  resolve: ResolveTarget,
+): () => void {
+  targets.set(element, resolve);
+  return function release() {
+    if (targets.get(element) === resolve) targets.delete(element);
+  };
+}
 
 /** Declare identity/data, never event handling. Data is read at invocation. */
 export function contextTarget<T>(
-  target: () => ContextTarget<T>,
+  target: () => ContextTarget<T> | undefined,
 ): (element: HTMLElement) => void {
-  const elements = new Set<HTMLElement>();
+  const releases = new Map<HTMLElement, () => void>();
   // Capture the rendering owner now: native ref callbacks run at commit time,
   // outside the component's reactive ownership scope.
   onCleanup(() => {
-    for (const element of elements) {
-      if (targets.get(element) === target) targets.delete(element);
-    }
-    elements.clear();
+    for (const release of releases.values()) release();
+    releases.clear();
   });
   return (element) => {
-    elements.add(element);
-    targets.set(element, target);
+    releases.set(element, bindContextTarget(element, target));
   };
 }
 
@@ -45,9 +52,12 @@ export function declaresContextTarget(node: EventTarget): boolean {
 /** Only the app-wide owner resolves the composed ancestor path. */
 export function contextTargets(
   path: readonly EventTarget[],
+  point?: ContextPoint,
 ): ContextTarget[] {
   return path.flatMap((node) => {
-    const target = node instanceof HTMLElement ? targets.get(node) : undefined;
-    return target ? [target()] : [];
+    const target = node instanceof HTMLElement
+      ? targets.get(node)?.(point)
+      : undefined;
+    return target ? [target] : [];
   });
 }
