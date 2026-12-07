@@ -20,8 +20,164 @@ import {
 } from "../../pages/sessions.ts";
 import { nativeHistoryCount } from "../../pages/history.ts";
 import { taskCrumb } from "../../pages/crumbs.ts";
+import { expectOtkNotice } from "../../pages/otk-notice.ts";
+import { send } from "../../pages/primary-action.ts";
 
 test.use({ profile: "revert-native" });
+
+function forkConfirmation(page: Page) {
+  return page.getByRole("dialog", { name: "Fork session?", exact: true });
+}
+
+for (
+  const entry of [
+    "reply-icon",
+    "reply-context",
+    "session-context",
+    "palette",
+    "slash-submit",
+    "slash-completion",
+  ] as const
+) {
+  test(`sessions.D135-fork-consent-${entry}`, {
+    tag: ["@sessions", "@isolated"],
+  }, async ({ isolatedState: state, page }, info) => {
+    const title = "Release readiness review";
+    const source = await state.native<{ id: string }>("/session", "POST", {
+      title,
+    });
+    await page.setViewportSize({ width: 1280, height: 900 });
+    const frames = await wire(page);
+    await openSession(state, page, source.id);
+    await state.queue(["The verification checklist is ready for review."]);
+    await prompt(page, "Summarize the release status");
+    await settledNativeReply(
+      state,
+      source.id,
+      "The verification checklist is ready for review.",
+    );
+    await expect(page.locator(`[data-session="${source.id}"]`)).toHaveAttribute(
+      "data-status",
+      "idle",
+    );
+    await revealAcquired(page, "[data-role=assistant]");
+    const reply = page.locator("[data-role=assistant]").last();
+    await expect(reply).toContainText("The verification checklist is ready");
+    const sourceUrl = page.url();
+    const bounded = entry === "reply-icon" || entry === "reply-context";
+    const forkCalls = () =>
+      frames.sent.filter(({ frame }) => frame.method === "session.fork");
+    const dialog = forkConfirmation(page);
+    const forkButton = dialog.getByRole("button", {
+      name: "Fork",
+      exact: true,
+    });
+    const cancelButton = dialog.getByRole("button", {
+      name: "Cancel",
+      exact: true,
+    });
+
+    async function requestConfirmation() {
+      switch (entry) {
+        case "reply-icon":
+          await reply.locator(".otk-entity-pill").click();
+          await reply.locator('[data-message-command="reply.fork"]').click();
+          break;
+        case "reply-context":
+          await reply.locator(".otk-text").click({ button: "right" });
+          await page.locator(
+            `${contextMenu} [data-context-command="reply.fork"]`,
+          )
+            .click();
+          break;
+        case "session-context":
+          await sessionContext(
+            page,
+            `[data-session="${source.id}"]`,
+            "session.fork",
+          );
+          break;
+        case "palette":
+          await page.getByRole("button", {
+            name: "Search commands",
+            exact: true,
+          }).click();
+          await page.locator("input[name=command-search]").fill("Fork session");
+          await page.locator('[data-command="session.fork"]').click();
+          break;
+        case "slash-submit":
+          await promptBox(page).fill("/fork");
+          await send(page).click();
+          break;
+        case "slash-completion": {
+          await promptBox(page).fill("/for");
+          await page.getByRole("option", { name: /^\/fork\b/ }).click();
+          break;
+        }
+      }
+      await expect(dialog).toBeVisible();
+      expect(await dialog.evaluate((element) => element.matches(":modal")))
+        .toBe(true);
+      await expect(dialog.locator("p")).toHaveText(
+        bounded
+          ? /^Create a fork of "Release readiness review" through the reply at \d{1,2}:\d{2}(?:\s[AP]M)?\.$/
+          : `Create a fork of "${title}" using the whole session.`,
+      );
+      await expect(forkButton).toBeEnabled();
+      await expect(cancelButton).toBeEnabled();
+      await expect(page).toHaveURL(sourceUrl);
+      expect(forkCalls()).toHaveLength(0);
+    }
+
+    await requestConfirmation();
+    if (entry === "reply-icon") await page.keyboard.press("Escape");
+    else await cancelButton.click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page).toHaveURL(sourceUrl);
+    await expect(page.getByText(`Forked from "${title}"`, { exact: true }))
+      .toHaveCount(0);
+    expect(forkCalls()).toHaveLength(0);
+
+    await requestConfirmation();
+    if (entry === "reply-context" || entry === "session-context") {
+      await page.screenshot({
+        path: info.outputPath(
+          `d135-product-${bounded ? "bounded" : "whole"}.png`,
+        ),
+        animations: "disabled",
+        fullPage: true,
+      });
+    }
+    expect(forkCalls()).toHaveLength(0);
+    if (entry === "reply-icon") {
+      await forkButton.focus();
+      await expect(forkButton).toBeFocused();
+      await page.keyboard.press("Enter");
+    } else await forkButton.click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page).not.toHaveURL(sourceUrl);
+    const forkID = new URL(page.url()).hash.split("/").at(-1)!;
+    await expect(taskCrumb(page, forkID)).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    await expectOtkNotice(page, {
+      title: `Forked from "${title}"`,
+      kind: "info",
+      lifetime: "timed",
+    });
+    const sent = forkCalls();
+    expect(sent).toHaveLength(1);
+    expect(sent[0].frame.params?.sessionID).toBe(source.id);
+    if (bounded) {
+      expect(sent[0].frame.params?.through).toEqual(expect.any(String));
+    } else expect(sent[0].frame.params?.through).toBeUndefined();
+    expect(
+      frames.sent.filter(({ frame }) => frame.method === "session.command"),
+    )
+      .toHaveLength(0);
+  });
+}
 
 for (const placement of ["discovered", "assigned", "closed"] as const) {
   test(`sessions.D103-fork-${placement}-places-and-opens`, {
@@ -52,6 +208,10 @@ for (const placement of ["discovered", "assigned", "closed"] as const) {
         `[data-session="${source.id}"]`,
         "session.fork",
       );
+      await forkConfirmation(page).getByRole("button", {
+        name: "Fork",
+        exact: true,
+      }).click();
       await expect(
         page.locator(`.otk-session-row[data-session="${source.id}"]`).first(),
       ).toHaveAttribute("aria-busy", "true");
@@ -146,6 +306,10 @@ test("sessions.D103-fork-reopens-without-stealing-focus", {
   );
   try {
     await sessionContext(page, `[data-session="${source.id}"]`, "session.fork");
+    await forkConfirmation(page).getByRole("button", {
+      name: "Fork",
+      exact: true,
+    }).click();
     await expect.poll(() => frames.held.length).toBe(1);
     await viewByUrl(state, page, other.id);
     const result = await state.product("tasks.select", { id: task.id });
@@ -435,6 +599,10 @@ test(
     await page.locator(
       '[data-role=assistant] [data-message-command="reply.fork"]',
     ).first().click();
+    await forkConfirmation(page).getByRole("button", {
+      name: "Fork",
+      exact: true,
+    }).click();
     await expect(page).not.toHaveURL(new RegExp(`${original.id}$`));
     const forkToast = page.locator(".otk-toast").filter({
       hasText: /Forked from/,
@@ -495,6 +663,10 @@ test(
       `[data-session="${original.id}"]`,
       "session.fork",
     );
+    await forkConfirmation(page).getByRole("button", {
+      name: "Fork",
+      exact: true,
+    }).click();
     await expect(page).not.toHaveURL(new RegExp(`${original.id}$`));
     await expect(forkToast).toBeVisible();
     await forkToast.locator(".otk-toast-close").focus();

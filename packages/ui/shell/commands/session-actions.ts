@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type {
   CommandHub,
+  ForkReplyBoundary,
   Selection,
   SessionRename,
   SessionRevert,
@@ -24,7 +25,7 @@ export function registerSessionActionCommands(commands: CommandHub, ports: {
   clearAttention?(target: Selection): Promise<void>;
   remove(target: Selection): Promise<boolean>;
   current(): SessionContextTarget | undefined;
-  fork(target: Selection & { title?: string }, through?: string): Promise<void>;
+  confirmFork(target: Selection, through?: ForkReplyBoundary): Promise<void>;
   forking?(target: Selection, through?: string): boolean;
   revert?: SessionRevert;
   revertAvailable?(
@@ -176,7 +177,7 @@ export function registerSessionActionCommands(commands: CommandHub, ports: {
       return !!target && ports.available(target);
     },
     run: (_ctx, input?: SessionContextTarget) =>
-      ports.fork((input ?? ports.current())!),
+      ports.confirmFork((input ?? ports.current())!),
   });
   const reply = commands.register({
     id: "reply.fork",
@@ -187,6 +188,7 @@ export function registerSessionActionCommands(commands: CommandHub, ports: {
       properties: {
         sidecarId: { type: "string" },
         sessionID: { type: "string" },
+        messageID: { type: "string" },
         lastID: { type: "string" },
       },
     },
@@ -201,16 +203,16 @@ export function registerSessionActionCommands(commands: CommandHub, ports: {
         }, target.lastID),
     },
     enabled: (_ctx, target?: ContentTarget) =>
-      !!target?.sidecarId && !!target.sessionID && !!target.lastID &&
-      !!target.completed &&
+      !!target?.sidecarId && !!target.sessionID && !!target.messageID &&
+      !!target.lastID && !!target.completed &&
       ports.available({
         sidecarId: target.sidecarId,
         sessionID: target.sessionID,
       }),
     run: (_ctx, target: ContentTarget) =>
-      ports.fork(
+      ports.confirmFork(
         { sidecarId: target.sidecarId!, sessionID: target.sessionID! },
-        target.lastID,
+        { messageID: target.messageID!, lastID: target.lastID! },
       ),
   });
   const rename = commands.register({
