@@ -7,6 +7,7 @@ import {
   type IndexEntry,
   type ModelCatalog,
   type ServerFrame,
+  transcriptInvalidationOwner,
   type TranscriptVersion,
   type TurnUsageDetail,
   usageHeader,
@@ -464,8 +465,10 @@ export function createSessionUsage(
           }
         } else if (frame.t === "transcript.invalidated") {
           if (
-            frame.sessionID !== undefined &&
-            frame.sessionID !== resource.target.sessionID
+            !transcriptInvalidationOwner(frame, {
+              sessionID: resource.target.sessionID,
+              instanceID: indexed(resource.target)?.owner,
+            })
           ) continue;
           if (
             resource.minimum &&

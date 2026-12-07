@@ -99,6 +99,7 @@ type ServerMessage =
     /** This peer acknowledges each installed view after publishing its baselines. */
     viewAcknowledgements?: true;
     transcriptResume?: true;
+    transcriptReadOutcomes?: true;
     messages: MessagePolicy;
     attachments?: AttachmentPolicy & { uploadbytes: number };
     roster?: HarnessRoster;

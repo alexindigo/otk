@@ -445,6 +445,7 @@ test("single harness application RPC methods and welcome wire", async () => {
       t: "welcome",
       protocol: PROTOCOL_VERSION,
       viewAcknowledgements: true,
+      transcriptReadOutcomes: true,
       messages: settings.messages,
       attachments: { ...settings.attachments, uploadbytes: MAX_UPLOAD_BYTES },
       requests: {

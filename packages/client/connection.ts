@@ -260,6 +260,7 @@ export class SidecarConnection {
     this.sink.harnesses?.(value);
   }
   #messages?: MessagePolicy;
+  transcriptReadOutcomes = false;
   #attachments?: import("@otk/protocol").AttachmentPolicy;
   #auth?: AuthStatus;
   #view: ViewLease = { epoch: 0, crumbs: [], rows: [] };
@@ -611,6 +612,7 @@ export class SidecarConnection {
             ) throw new TypeError();
             harnesses = acceptHarnesses(frame);
             this.#messages = messagePolicy(frame.messages);
+            this.transcriptReadOutcomes = frame.transcriptReadOutcomes === true;
             this.#attachments = frame.attachments;
             this.#policy = clientRequestPolicyFrom(frame.requests.policy);
           } catch {
