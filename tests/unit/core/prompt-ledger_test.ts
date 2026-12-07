@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertThrows } from "@std/assert";
 import {
   OtkDb,
   promptLedgerMigrations,
@@ -24,12 +24,16 @@ import {
 import {
   contentFact,
   failureFact,
+  jsonValue,
+  ledgerInput,
   PromptLedger,
   receiptFact,
   retainedOutboxRejection,
 } from "../../../core/features/prompt-ledger/ledger.ts";
 import type { RequestCoordinator } from "../../../core/requests/coordinator.ts";
 import { stub } from "./rpc_test.ts";
+import { nativeBubble } from "../../../core/features/prompt-ledger/projection.ts";
+import type { Harness } from "@otk/harness";
 import { fixture } from "./support.ts";
 import { test } from "../../support/resources.ts";
 
@@ -38,12 +42,16 @@ const v1: PromptDeliveryCapability = {
   steer: false,
   recall: "before-handoff",
   interruptScope: "session-and-task-jobs",
+  commandIdentity: true,
+  shellPrompt: true,
 };
 const v2: PromptDeliveryCapability = {
   queue: "native",
   steer: true,
   recall: "native-pending",
   interruptScope: "session-and-attached-work",
+  commandIdentity: false,
+  shellPrompt: false,
 };
 
 test("D87 borrows only the reason and identity of a retained rejection", () => {
@@ -166,6 +174,12 @@ test("an adapter's receipt and failure become ledger facts", () => {
   assertEquals(
     receiptFact("msg_a", { messageID: "other", state: "queued" }),
     { type: "lost", evidence: "no-receipt" },
+  );
+  // D119: the adapter ran it but native named no message (an opencode 2.x
+  // command). It started; nothing offers it again.
+  assertEquals(
+    receiptFact("msg_a", { state: "unconfirmed", reason: "No message ID" }),
+    { type: "started", evidence: "adapter-completed" },
   );
   const busy = new OperationFailure("rejected", "session.busy", Error("busy"));
   assertEquals(failureFact(busy, false, v2), {
@@ -418,6 +432,7 @@ test("2.240 Check send retains verified absence for Recall, never offers a resen
 async function composed(
   delivery: PromptDeliveryCapability,
   port: (input: PromptInput) => Promise<PromptReceipt>,
+  extra: Partial<Harness["capabilities"]> = {},
 ) {
   const db = new OtkDb(await fixture(), [
     sessionOwnersMigrations,
@@ -431,6 +446,7 @@ async function composed(
       prompt: (input) => port(input),
       abort: () => Promise.resolve(),
     },
+    ...extra,
   });
   const instances = new InstanceRegistry({ id: "host", kind: "stub" }, native);
   instances.default.connectionState = "connected";
@@ -596,4 +612,148 @@ test("V1 holds a Queue prompt with its named limit, then hands it once at a qual
   app.index.upsertMetadata(metadata(sessionID, "busy"));
   await until(() => posts.length, () => false);
   assertEquals(posts.length, 1);
+});
+
+test("a command and a shell record go to their own ports at once, while a reply runs", async () => {
+  const posts: string[] = [];
+  using app = await composed(v1, (input) => {
+    posts.push(`prompt:${input.messageID}`);
+    return Promise.resolve({ messageID: input.messageID!, state: "accepted" });
+  }, {
+    commands: {
+      command: (input) => {
+        posts.push(`command:${input.command}:${input.arguments}`);
+        return Promise.resolve({
+          messageID: input.messageID!,
+          state: "started",
+        });
+      },
+      listCommands: () => Promise.resolve([]),
+    },
+    shell: {
+      shell: (input) => {
+        posts.push(`shell:${input.command}`);
+        return Promise.resolve({
+          messageID: input.messageID!,
+          state: "started",
+        });
+      },
+    },
+  });
+  const sessionID = "tstv1-busy";
+  // A reply runs: V1 would hold a Queue prompt, but not these.
+  app.index.upsertMetadata(metadata(sessionID, "busy"));
+  const command = "msg_cmdcmdcmdcmdcmdcmdcmdcm";
+  const shell = "msg_shshshshshshshshshshsh";
+  await app.rpc.prepare("session.outbox.enqueue", {
+    sessionID,
+    messageID: command,
+    kind: "command",
+    command: "review",
+    arguments: "the diff",
+  }).run();
+  await app.rpc.prepare("session.outbox.enqueue", {
+    sessionID,
+    messageID: shell,
+    kind: "shell",
+    command: "ls -la",
+  }).run();
+  app.start();
+  const phases = await until(
+    () =>
+      [command, shell].map((id) => app.store.get(sessionID, id)?.state.phase),
+    (value) => value.every((phase) => phase === "started"),
+  );
+  assertEquals(phases, ["started", "started"]);
+  assertEquals(posts, ["command:review:the diff", "shell:ls -la"]);
+  assertEquals(app.store.get(sessionID, command)?.kind, "command");
+  // Started input is released; nothing is sent twice.
+  assertEquals(app.store.get(sessionID, command)?.payloadRef, null);
+  await until(() => posts.length, () => false);
+  assertEquals(posts.length, 2);
+});
+
+test("ledger input parsing shares the command and shell parsers", () => {
+  const id = "msg_12345678901234567890";
+  assertEquals(
+    ledgerInput({
+      sessionID: "tstv1-s",
+      messageID: id,
+      kind: "command",
+      command: "review",
+      skill: { name: "reviewer" },
+      arguments: "now",
+    }),
+    {
+      sessionID: "tstv1-s",
+      messageID: id,
+      kind: "command",
+      command: "review",
+      skill: { name: "reviewer" },
+      arguments: "now",
+      parts: [],
+    },
+  );
+  assertEquals(
+    ledgerInput({
+      sessionID: "tstv1-s",
+      messageID: id,
+      kind: "shell",
+      command: "ls",
+    }),
+    {
+      sessionID: "tstv1-s",
+      messageID: id,
+      kind: "shell",
+      command: "ls",
+    },
+  );
+  assertEquals<unknown>(
+    jsonValue({ a: 1, b: undefined, c: { d: undefined } }),
+    {
+      a: 1,
+      c: {},
+    },
+  );
+  assertThrows(() =>
+    ledgerInput({ sessionID: "tstv1-s", messageID: id, kind: "other" })
+  );
+  assertThrows(() =>
+    ledgerInput({
+      sessionID: "tstv1-s",
+      messageID: "bad",
+      kind: "shell",
+      command: "ls",
+    })
+  );
+});
+
+test("D119: native's record is the bubble of a handed command or shell command it does not keep as a prompt", () => {
+  const command = (state: LedgerState) => ({ kind: "command" as const, state });
+  const handed: LedgerState = { phase: "handed", evidence: "in-flight" };
+  const started: LedgerState = {
+    phase: "started",
+    evidence: "adapter-completed",
+  };
+  assertEquals(nativeBubble(command(handed), v2), true);
+  assertEquals(nativeBubble(command(started), v2), true);
+  // The record's own bubble: before handoff, after a failure, when unknown,
+  // on an adapter that keeps the ID, and for every prompt or shell command.
+  assertEquals(nativeBubble(command({ phase: "admitted" }), v2), false);
+  assertEquals(
+    nativeBubble(
+      command({ phase: "settled", result: "failed", reason: "refused" }),
+      v2,
+    ),
+    false,
+  );
+  assertEquals(
+    nativeBubble(command({ phase: "unknown", evidence: "no-receipt" }), v2),
+    false,
+  );
+  assertEquals(nativeBubble(command(started), v1), false);
+  // A shell command native records as its own activity (2.x) yields too.
+  assertEquals(nativeBubble({ kind: "shell", state: handed }, v2), true);
+  assertEquals(nativeBubble({ kind: "shell", state: handed }, v1), false);
+  assertEquals(nativeBubble({ kind: "prompt", state: started }, v2), false);
 });

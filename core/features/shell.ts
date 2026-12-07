@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Harness } from "@otk/harness";
-import { OperationFailure, type ShellStopResult } from "@otk/protocol";
+import {
+  OperationFailure,
+  type ShellInput,
+  type ShellStopResult,
+} from "@otk/protocol";
 import type { RequestRecord } from "@otk/store";
 import type { RpcContext, RpcRegistry } from "../ws/registry.ts";
 import { object, sessionID, text } from "../ws/params.ts";
@@ -86,6 +90,26 @@ async function recoverShellStop(
   unknownShellStop();
 }
 
+/** One parser for a shell command's input, shared by `session.shell` and
+ * the ledger's shell records. */
+export function shellInput(p: Record<string, unknown>): ShellInput {
+  const model = p.model === undefined ? undefined : object(p.model);
+  return {
+    sessionID: sessionID(p)!,
+    ...(p.messageID === undefined ? {} : { messageID: text(p, "messageID")! }),
+    command: text(p, "command")!,
+    agent: text(p, "agent", true),
+    ...(model
+      ? {
+        model: {
+          provider: text(model, "provider")!,
+          model: text(model, "model")!,
+        },
+      }
+      : {}),
+  };
+}
+
 export function register(rpc: RpcRegistry, standalone?: Harness): void {
   if (!standalone || standalone.capabilities["shell.terminate"]) {
     rpc.register("shell.terminate", {
@@ -144,25 +168,7 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
       (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
       receipt,
     ),
-    params(p) {
-      const model = p.model === undefined ? undefined : object(p.model);
-      return {
-        sessionID: sessionID(p)!,
-        ...(p.messageID === undefined
-          ? {}
-          : { messageID: text(p, "messageID")! }),
-        command: text(p, "command")!,
-        agent: text(p, "agent", true),
-        ...(model
-          ? {
-            model: {
-              provider: text(model, "provider")!,
-              model: text(model, "model")!,
-            },
-          }
-          : {}),
-      };
-    },
+    params: shellInput,
     handler: (ctx, input) => {
       const target = ctx.sessionTarget(input.sessionID);
       const port = capability(target, "shell");

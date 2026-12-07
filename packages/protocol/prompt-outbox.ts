@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { PromptInput, PromptPart } from "./rpc.ts";
+import type {
+  CommandInput,
+  PromptInput,
+  PromptPart,
+  ShellInput,
+} from "./rpc.ts";
 import type { ContentSession } from "./content.ts";
 import type { PublicFailure } from "./requests.ts";
 
 export type OutboxPrompt = PromptInput & {
+  /** Absent on records written before commands and shell joined the ledger. */
+  kind?: "prompt";
   messageID: string;
   mode: "normal";
   branchScope?: { profile: string; boundaryID?: string };
@@ -11,6 +18,52 @@ export type OutboxPrompt = PromptInput & {
   /** A fresh Send may replace only the tombstone that released its draft. */
   afterRecall?: string;
 };
+/** A slash command or skill: handed over at once, never queued. */
+export type OutboxCommand = CommandInput & {
+  kind: "command";
+  messageID: string;
+  afterRecall?: string;
+};
+/** A shell command: handed over at once, never queued. */
+export type OutboxShell = ShellInput & {
+  kind: "shell";
+  messageID: string;
+  afterRecall?: string;
+};
+/** A slash command, skill or shell command as the composer builds it; the
+ * ledger record gives it its session and identity. */
+export type ComposerInput =
+  | Omit<OutboxCommand, "sessionID" | "messageID" | "afterRecall">
+  | Omit<OutboxShell, "sessionID" | "messageID" | "afterRecall">;
+/** Every composer send is one ledger record (addendum 1). */
+export type OutboxInput = OutboxPrompt | OutboxCommand | OutboxShell;
+export type LedgerKind = "prompt" | "command" | "shell";
+export function ledgerKind(input: Pick<OutboxInput, "kind">): LedgerKind {
+  return input.kind ?? "prompt";
+}
+
+/** What the bubble shows for an input before native has it: the prompt's
+ * parts, a command as typed, a shell command as typed. */
+export function ledgerInputParts(
+  input: OutboxInput | ComposerInput,
+): PromptPart[] {
+  switch (input.kind) {
+    case "command":
+      return [
+        {
+          kind: "text",
+          text: `/${input.skill?.name ?? input.command}${
+            input.arguments ? ` ${input.arguments}` : ""
+          }`,
+        },
+        ...(input.parts ?? []),
+      ];
+    case "shell":
+      return [{ kind: "text", text: input.command }];
+    default:
+      return input.parts;
+  }
+}
 
 /** Bind the choice to the staged tail and distinguish a later restage. */
 export function promptBranchBoundary(session: ContentSession): string | null {
@@ -21,7 +74,7 @@ export function promptBranchBoundary(session: ContentSession): string | null {
     session.time.updated,
   ]);
 }
-export type OutboxID = Pick<OutboxPrompt, "sessionID" | "messageID">;
+export type OutboxID = Pick<OutboxInput, "sessionID" | "messageID">;
 /** One Prompt Ledger record as the browser sees it. The state is the fact;
  * the flags are what the ledger would accept now, so the bubble never guesses. */
 export interface OutboxItem {
@@ -34,6 +87,8 @@ export interface OutboxItem {
     mime: string;
   })[];
   intent: "queue" | "steer";
+  /** A command or shell record; absent for a prompt. */
+  kind?: "command" | "shell";
   state: import("./prompt-ledger.ts").LedgerState;
   /** Recall would take this record back now (OTK's copy or native pending). */
   recallable?: true;
@@ -47,6 +102,8 @@ export interface OutboxItem {
   linkedTo?: string;
   /** The intent an explicit Send again created from this one. */
   resentAs?: string;
+  /** Native's own message is this record's bubble (D119). */
+  nativeBubble?: true;
 }
 export interface OutboxFrame {
   t: "session.outbox";

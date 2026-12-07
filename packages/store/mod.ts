@@ -107,3 +107,4 @@ export { ProjectOrderStore } from "./features/project-order.ts";
 export { programsMigrations, ProgramStore } from "./features/programs.ts";
 export * from "./features/catalog-snapshots.ts";
 export * from "./features/held-transcripts.ts";
+export * from "./features/session-directory.ts";

@@ -46,7 +46,7 @@ export async function sessionEffect<R>(
   ctx.execution?.requireNativeReady?.(target);
   check();
   if (ctx.execution && admission && !admission.owns(id)) {
-    const pending = target.harness.core.identities([id], signal);
+    const pending = ctx.sessionReads.for(target).identities([id], signal);
     const rows = await (ctx.execution.wait?.(pending) ?? pending);
     check();
     const row = rows.find((row) => row.id === id);

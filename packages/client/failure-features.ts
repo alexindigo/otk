@@ -35,7 +35,6 @@ import {
   publicFailureReason,
 } from "@otk/protocol";
 import { hashFor, type Selection } from "./session.ts";
-import type { SessionDelivery } from "./session-delivery.ts";
 import type { TranscriptState } from "./transcript.ts";
 import { sessionTitle } from "./session-title.ts";
 import { projectHash } from "./project-navigation.ts";
@@ -247,6 +246,15 @@ type OperationReportOptions = {
   readonly recover?: { readonly label: string; run(): void | Promise<void> };
   readonly discard?: { readonly label: string; run(): void | Promise<void> };
   readonly dismiss?: () => void;
+  /** The owner's cause for this report (plan decision 3): one notice per
+   * cause, and a dismissal stored on the cause against `revision`. */
+  readonly notice?: {
+    readonly cause: string;
+    readonly revision?: string;
+    readonly acknowledge?: () => void;
+    /** The reason agreeing with how many targets the notice is about. */
+    readonly reason?: (count: number) => string;
+  };
 };
 type OperationNoticeKind = "conflict" | "warning" | "info" | "error";
 /** A producer submits facts, not a delivery. Only the notification owner
@@ -737,13 +745,14 @@ export function sessionFailurePlacement(input: {
     gaps?: readonly { failure?: FailureValue }[];
   };
   pageFailure?: string | FailureValue;
-  delivery?: Pick<SessionDelivery, "ownsFailure"> & {
-    state: Pick<SessionDelivery["state"], "receipts">;
-  };
+  /** The session's prompt bubbles own the failures they show. */
+  ledger?: Pick<
+    import("./prompt-ledger-view.ts").PromptLedgerView,
+    "ownsFailure"
+  >;
   retry?(): void;
 }): SessionFailurePlacement {
-  const { target, diagnostics, local, transcript, pageFailure, delivery } =
-    input;
+  const { target, diagnostics, local, transcript, pageFailure, ledger } = input;
   const observations = (diagnostics?.observations ?? []).filter((item) => {
     if (item.cleared || item.source !== "event" || !item.failure) return false;
     const { facts, diagnosticID } = item.failure;
@@ -760,7 +769,7 @@ export function sessionFailurePlacement(input: {
       facts.target.sessionID === target.sessionID) &&
       (!facts?.target?.sidecarId ||
         facts.target.sidecarId === target.sidecarId) &&
-      !delivery?.ownsFailure(diagnosticID);
+      !ledger?.ownsFailure(diagnosticID);
   });
   const hasRecord = (id: string) => transcript.messageIDs.includes(id);
   const composer = sessionComposerFeedback(
@@ -807,7 +816,7 @@ export function sessionFailurePlacement(input: {
     takeoverFeedback: composer,
     sessionRecord: feedback && diagnostics &&
       { feedback, revision: diagnostics.revision },
-    emptyPage: pageFailure && !hasRows && !delivery?.state.receipts.length
+    emptyPage: pageFailure && !hasRows
       ? pageReadout("Missing messages - retry loading the conversation.")
       : undefined,
     earlierPage: pageFailure && hasRows &&
@@ -959,5 +968,24 @@ export function createRequestFeedback(
       local = undefined;
       notify();
     },
+  };
+}
+
+/** The cause a report's notice belongs to, when its owner declared one
+ * (plan decision 3). Reports without one keep their own identity. */
+export function noticeCause(report: OperationReport): string | undefined {
+  return report.notice?.cause;
+}
+
+/** The target a failure notice is about, and what the person calls it. */
+export function noticeTarget(note: Note): { key: string; label?: string } {
+  const target = notificationFailure(note)?.value.facts?.target;
+  return {
+    key: JSON.stringify([
+      target?.sidecarId ?? note.operation?.sidecarId ?? "local",
+      target?.sessionID ?? target?.directory ?? note.operation?.sessionID ??
+        note.operation?.directory ?? "",
+    ]),
+    label: target?.label ?? note.location?.session,
   };
 }

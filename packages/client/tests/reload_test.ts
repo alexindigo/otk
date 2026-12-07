@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects } from "@std/assert";
 import { createRequestMetadata, type RequestControl } from "@otk/protocol";
-import { createDrafts, type Draft, pendingChoiceBytes } from "../drafts.ts";
+import { createDrafts, pendingChoiceBytes } from "../drafts.ts";
+import type { LocalPromptRecord } from "../prompt-record.ts";
 import { createReload, ReloadRefused } from "../reload.ts";
 import { type RememberedRequests, RequestTracker } from "../requests.ts";
 import { RequestLifetimes } from "../request-lifetime.ts";
@@ -573,131 +574,106 @@ Deno.test("Reload retains pending-send payload and its original custody identity
   next.stop();
 });
 
-Deno.test("Reload hands off a large pending upload by reference, without repeating Send", async () => {
-  let saved: string | null = null;
+Deno.test("Reload hands off a Sending prompt's large upload by reference, without repeating Send", async () => {
+  const metadata = new Map<string, string>();
   const storage = {
-    getItem: () => saved,
+    get length() {
+      return metadata.size;
+    },
+    key: (i: number) => [...metadata.keys()][i] ?? null,
+    getItem: (key: string) => metadata.get(key) ?? null,
     setItem(key: string, value: string) {
       if (2 * (key.length + value.length) > 5 * 1024 * 1024) {
         throw new DOMException("Tab storage is full", "QuotaExceededError");
       }
-      saved = value;
+      metadata.set(key, value);
     },
   };
   const sessionID = "opcv2-session";
   const key = `local/${sessionID}`;
-  const messageID = "msg-upload";
   const bytes = "AAAA".repeat(349_525) + "AA=="; // One MiB raw.
-  const parts: import("@otk/protocol").PromptPart[] = [{
+  const part = {
     kind: "file",
     source: "upload",
     name: "pending.bin",
     mime: "application/octet-stream",
     dataBase64: bytes,
-  }];
+  } as const;
   const db = attachmentDB();
-  const newDrafts = () =>
-    createDrafts(undefined, {
+  function open(send: (frame: { t: string }) => void, clientID?: string) {
+    const drafts = createDrafts(undefined, {
       scope: db,
+      savePrompts: (rows) => reload.writeInput("prompts", rows),
       unavailable: () => {
         throw new Error("Expected retained attachment");
       },
     });
-  const drafts = newDrafts();
-  const write = drafts.writer(key);
-  const draft = write({
+    const requests = new RequestTracker({
+      ...(clientID ? { clientID } : {}),
+      send,
+    });
+    let navigations = 0;
+    const reload = createReload({
+      storage,
+      files: drafts.reloadFiles,
+      navigate: () => navigations++,
+      owners: { drafts, prompts: drafts.promptReload!, requests },
+    });
+    return {
+      drafts,
+      prompts: drafts.prompts!,
+      requests,
+      reload,
+      navigations: () => navigations,
+    };
+  }
+  const sent: { t: string }[] = [];
+  const first = open((frame) => sent.push(frame), "tab");
+  await first.reload.ready;
+  first.drafts.writer(key)({
     input: "Original draft",
     mode: "normal",
-    chips: [{ id: "upload", label: "pending.bin", part: parts[0] }],
+    chips: [{ id: "upload", label: "pending.bin", part }],
   });
-  const sent: { t: string }[] = [];
-  const requests = new RequestTracker({
-    clientID: "tab",
-    send: (frame) => sent.push(frame),
-  });
-  requests.connect(fixtureRequests().window, 10);
-  const operation = requests.start("session.prompt", {
-    mode: "normal",
+  const record = first.prompts.draft(key)!;
+  assertEquals(first.prompts.send(record.messageID), true);
+  first.requests.connect(fixtureRequests().window, 10);
+  const operation = first.requests.start("session.outbox.enqueue", {
     sessionID,
-    parts,
+    messageID: record.messageID,
+    mode: "normal",
+    parts: [part],
   });
-  const intent = { clientID: "tab", key: operation.state.ref.key };
-  drafts.captureSend(key, draft).take(messageID, () => {}, intent);
-  write({ input: "Newer edit", mode: "normal", chips: [] });
-  const projection = createTranscriptProjection();
-  projection.send({
-    intent,
-    message: pendingMessage(messageID, sessionID, parts),
-    phase: "pending",
-  });
-  let navigations = 0;
-  const reload = createReload({
-    storage,
-    files: drafts.reloadFiles,
-    navigate: () => navigations++,
-    owners: {
-      drafts,
-      requests,
-      sends: { snapshot: () => projection.pendingSends(), restore() {} },
-    },
-  });
+  void operation.result.catch(() => {});
+  first.drafts.writer(key)({ input: "Newer edit", mode: "normal", chips: [] });
   try {
     assertEquals(sent.map(({ t }) => t), ["request"]);
-    await reload.run();
-    assertEquals(navigations, 1);
-    const checkpoint = storage.getItem();
-    assertEquals(checkpoint?.includes(bytes.slice(0, 64)), false);
-    requests.disconnect();
-
-    const restoredDrafts = newDrafts();
+    await first.reload.run();
+    assertEquals(first.navigations(), 1);
+    assertEquals(
+      [...metadata.values()].some((value) =>
+        value.includes(bytes.slice(0, 64))
+      ),
+      false,
+    );
+    first.requests.disconnect();
     const resumed: { t: string }[] = [];
-    const restoredRequests = new RequestTracker({
-      send: (frame) => resumed.push(frame),
-    });
-    const restoredProjection = createTranscriptProjection();
+    const next = open((frame) => resumed.push(frame));
     try {
-      const restored = createReload({
-        storage,
-        files: restoredDrafts.reloadFiles,
-        navigate() {},
-        owners: {
-          drafts: restoredDrafts,
-          requests: restoredRequests,
-          sends: {
-            snapshot() {},
-            restore(value) {
-              for (
-                const send of value as ReturnType<
-                  typeof projection.pendingSends
-                >
-              ) restoredProjection.send(send);
-            },
-          },
-        },
-      });
-      await restored.ready;
-      assertEquals(restoredDrafts.current(key).input, "Newer edit");
-      assertEquals(restoredDrafts.pendingSends(), [{ key, messageID, intent }]);
-      assertEquals(restoredRequests.snapshot(), requests.snapshot());
-      assertEquals(
-        restoredProjection.pendingSends(),
-        projection.pendingSends(),
-      );
-      restoredRequests.connect(fixtureRequests().window, 10);
-      assertEquals(resumed.map(({ t }) => t), ["request.resume"]);
-      const settle = restoredDrafts.resumeSend(key, messageID, () => {});
-      settle?.({
-        kind: "failed",
-        certainty: "definite",
-        reason: "Fixture refusal",
-      });
-      assertEquals(restoredDrafts.current(key).input, "Newer edit");
-      assertEquals(restoredDrafts.recoveries(key)[0]?.draft, draft);
+      await next.reload.ready;
+      assertEquals(next.drafts.current(key).input, "Newer edit");
+      const restored = next.prompts.get(record.messageID) as LocalPromptRecord;
+      assertEquals(restored.phase, "sending");
+      assertEquals(restored.content.chips[0]?.part, part);
+      assertEquals(next.requests.snapshot(), first.requests.snapshot());
+      next.requests.connect(fixtureRequests().window, 10);
+      // Send is never repeated: the record's exact ID is reconciled instead.
+      assertEquals(resumed.filter(({ t }) => t === "request"), []);
     } finally {
-      restoredRequests.stop();
+      next.requests.stop();
     }
   } finally {
-    requests.stop();
+    first.requests.stop();
   }
 });
 
@@ -739,10 +715,15 @@ Deno.test("Reload checkpoints all drafts, editor bytes and explicit Default befo
   );
 });
 
-Deno.test("Draft attachment cleanup follows receipt, discard, removal and startup reachability", async () => {
+Deno.test("Draft attachment cleanup follows the prompt record's receipt, discard, removal and startup reachability", async () => {
   const db = attachmentDB();
   const key = "local/cleanup";
-  const drafts = createDrafts(undefined, { scope: db, unavailable() {} });
+  const drafts = createDrafts(undefined, {
+    scope: db,
+    unavailable() {},
+    savePrompts() {},
+  });
+  const prompts = drafts.prompts!;
   const write = drafts.writer(key);
   const put = (id: string) =>
     write({
@@ -761,19 +742,24 @@ Deno.test("Draft attachment cleanup follows receipt, discard, removal and startu
       }],
     });
   const keys = () => [...db.rows.keys()].map((key) => JSON.parse(key)[1]);
-  const first = put("sent");
-  const sent = drafts.captureSend(key, first).take("msg-sent", () => {});
+  // The Sending record holds its upload until the ledger's receipt.
+  put("sent");
+  const sent = prompts.draft(key)!.messageID;
+  prompts.send(sent);
   await drafts.reloadFiles!.flush();
   assertEquals(keys(), ["sent"]);
-  sent?.({ kind: "started", messageID: "msg-sent" });
+  prompts.receipt(sent);
   await drafts.reloadFiles!.flush();
   assertEquals(keys(), []);
-  const second = put("discarded");
-  const failed = drafts.captureSend(key, second).take("msg-failed", () => {});
-  write({ input: "new draft", mode: "normal", chips: [] });
-  failed?.({ kind: "failed", certainty: "definite", reason: "refused" });
+  // A Not sent record keeps it; Edit then discarding the draft drops it.
+  put("discarded");
+  const failed = prompts.draft(key)!.messageID;
+  prompts.send(failed);
+  prompts.failSend(failed, "refused");
+  await drafts.reloadFiles!.flush();
   assertEquals(keys(), ["discarded"]);
-  drafts.recoveries(key)[0].discard();
+  prompts.edit(failed);
+  write({ input: "", mode: "normal", chips: [] });
   await drafts.reloadFiles!.flush();
   assertEquals(keys(), []);
   put("removed");
@@ -865,58 +851,4 @@ Deno.test("storage refusal prevents Reload and retains input", async () => {
   await assertRejects(() => reload.run());
   assertEquals(navigations, 0);
   assertEquals(drafts.current("session").input, "keep me");
-});
-
-Deno.test("reload keeps the full captured and parked drafts and retires only the actual send", () => {
-  const data = new Map<string, string>();
-  const storage = {
-    getItem: (key: string) => data.get(key) ?? null,
-    setItem: (key: string, value: string) => void data.set(key, value),
-  };
-  const drafts = createDrafts();
-  const write = drafts.writer("server/session");
-  const original: Draft = {
-    input: "  keep exact\nraw text ",
-    mode: "shell",
-    agent: "build",
-    variant: undefined,
-    editor: { text: "unsaved editor bytes" },
-    chips: [{
-      id: "attachment",
-      label: "file",
-      part: { kind: "text", text: "attached bytes" },
-    }],
-  };
-  const captured = drafts.captureSend("server/session", write(original)).take(
-    "first",
-    () => {},
-  )!;
-  captured({ kind: "unconfirmed", stop: true, reason: "Not confirmed" });
-  const newer = write({ input: "park these bytes", chips: [], mode: "normal" });
-  drafts.recoveries("server/session")[0].run();
-  const inFlight = drafts.captureSend(
-    "server/session",
-    drafts.current("server/session"),
-  )
-    .take("second", () => {})!;
-  inFlight({ kind: "unconfirmed", reason: "Unknown" });
-  createReload({ storage, navigate() {}, owners: { drafts } }).checkpoint();
-  const next = createDrafts();
-  createReload({ storage, navigate() {}, owners: { drafts: next } });
-  assertEquals(next.current("server/session").input, "");
-  assertEquals(
-    next.recoveries("server/session").map(({ id, kind, draft }) => ({
-      id,
-      kind,
-      draft,
-    })),
-    [
-      { id: "first", kind: "recoverable", draft: newer },
-      { id: "second", kind: "uncertain", draft: original },
-    ],
-  );
-  assertEquals(
-    Object.hasOwn(next.recoveries("server/session")[1].draft, "variant"),
-    true,
-  );
 });

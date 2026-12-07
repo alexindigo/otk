@@ -6,14 +6,18 @@ import {
   type ContentOp,
   type LedgerFact,
   ledgerFinal,
+  ledgerInputParts,
+  ledgerKind,
   ledgerLocal,
   type LedgerState,
   ledgerTransition,
   localPromptDelivery,
   type MessageCursor,
+  type OperationContext,
   OperationFailure,
   type OutboxFrame,
   type OutboxID,
+  type OutboxInput,
   type OutboxPrompt,
   type OutboxStatus,
   promptBranchBoundary,
@@ -24,6 +28,7 @@ import {
   requestFingerprint,
   type ServerFrame,
   sha256,
+  type SubmissionReceipt,
   type ViewLease,
   type WaitReason,
 } from "@otk/protocol";
@@ -54,6 +59,8 @@ import {
   sameBranchAdmission,
 } from "./branch.ts";
 import { decideDelivery, nativeIdle } from "./scheduler.ts";
+import { commandInput } from "../commands.ts";
+import { shellInput } from "../shell.ts";
 import {
   ledgerItem,
   ledgerRecallable,
@@ -135,10 +142,7 @@ function prompt(p: Record<string, unknown>): OutboxPrompt {
   const agent = text(p, "agent", true), variant = text(p, "variant", true);
   const branchScope = parseBranchScope(p.branchScope);
   const branchConsent = text(p, "branchConsent", true);
-  const afterRecall = text(p, "afterRecall", true);
-  if (afterRecall !== undefined && !/^[a-f0-9]{64}$/.test(afterRecall)) {
-    throw new HarnessError("params", "Invalid recalled prompt version");
-  }
+  const afterRecall = recalledVersion(p);
   return {
     ...identity(p),
     mode: "normal",
@@ -159,6 +163,37 @@ function prompt(p: Record<string, unknown>): OutboxPrompt {
       : {}),
   };
 }
+function recalledVersion(p: Record<string, unknown>): string | undefined {
+  const afterRecall = text(p, "afterRecall", true);
+  if (afterRecall !== undefined && !/^[a-f0-9]{64}$/.test(afterRecall)) {
+    throw new HarnessError("params", "Invalid recalled prompt version");
+  }
+  return afterRecall;
+}
+
+/** Every composer send's input: a prompt, a slash command or skill, or a
+ * shell command (addendum 1). Commands and shell share their RPCs' parsers. */
+export function ledgerInput(p: Record<string, unknown>): OutboxInput {
+  if (p.kind === undefined || p.kind === "prompt") return prompt(p);
+  if (p.kind !== "command" && p.kind !== "shell") {
+    throw new HarnessError("params", "Unknown ledger input kind");
+  }
+  const { messageID } = identity(p);
+  const afterRecall = recalledVersion(p);
+  const recalled = afterRecall ? { afterRecall } : {};
+  return jsonValue(
+    p.kind === "command"
+      ? { ...commandInput(p), kind: "command", messageID, ...recalled }
+      : { ...shellInput(p), kind: "shell", messageID, ...recalled },
+  );
+}
+
+/** The input as the ledger stores it: absent options are absent, never
+ * `undefined`, so its canonical form and fingerprint are stable. */
+export function jsonValue<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
 function parseBranchScope(value: unknown): OutboxPrompt["branchScope"] {
   if (value === undefined) return;
   const input = object(value);
@@ -203,12 +238,44 @@ export function contentFact(
   };
 }
 
+/** One handoff through the adapter port its kind names. Commands and shell
+ * reuse the same ports as their RPCs; a prompt carries its delivery mode. */
+export function handOver(
+  target: SessionTarget,
+  input: OutboxInput,
+  mode: "queue" | "steer" | "idle",
+  operation: OperationContext,
+): Promise<PromptReceipt | SubmissionReceipt | void> {
+  switch (input.kind) {
+    case "command": {
+      const { kind: _, afterRecall: __, ...command } = input;
+      return capability(target, "commands").command(command, operation);
+    }
+    case "shell": {
+      const { kind: _, afterRecall: __, ...shell } = input;
+      return capability(target, "shell").shell(shell, operation);
+    }
+    default:
+      return capability(target, "prompt").prompt(
+        { ...input, delivery: mode },
+        operation,
+      );
+  }
+}
+
 /** The adapter's answer to one handoff, as a ledger fact. */
 export function receiptFact(
   messageID: string,
-  receipt: PromptReceipt | void,
+  receipt: PromptReceipt | SubmissionReceipt | void,
 ): LedgerFact {
-  if (receipt?.messageID !== messageID) {
+  // The adapter ran it, but native named no message: it started, and its
+  // input is released. It is never offered again (D119).
+  if (receipt && receipt.state === "unconfirmed") {
+    return { type: "started", evidence: "adapter-completed" };
+  }
+  if (
+    !receipt || !("messageID" in receipt) || receipt.messageID !== messageID
+  ) {
     return { type: "lost", evidence: "no-receipt" };
   }
   if (receipt.state === "started") {
@@ -267,6 +334,8 @@ export class PromptLedger implements FrameSource {
     (sessionID: string, changes?: LedgerChanges) => void
   >();
   readonly #runs = new Map<string, boolean>();
+  /** Sessions with a handoff started and not yet answered. */
+  readonly #handing = new Set<string>();
   readonly #observing = new Map<string, boolean>();
   readonly #generations = new Map<string, string>();
   readonly #hydrated = new Map<string, string>();
@@ -368,7 +437,7 @@ export class PromptLedger implements FrameSource {
   #item(row: Row, facts = this.#facts(row.sessionID)) {
     return ledgerItem(
       row,
-      row.payloadRef ? this.#unpack(row).parts : [],
+      row.payloadRef ? ledgerInputParts(this.#unpack(row)) : [],
       facts,
       this.#store.successor(row.sessionID, row.messageID),
     );
@@ -442,17 +511,25 @@ export class PromptLedger implements FrameSource {
     rpc.register("session.outbox.enqueue", {
       legacyCapability: "prompt",
       execution: localExecution(scope, enqueued),
-      params: prompt,
+      params: ledgerInput,
       handler: async (ctx, input) => {
         const target = ctx.sessionTarget(input.sessionID);
-        capability(target, "prompt");
+        const kind = ledgerKind(input);
+        capability(
+          target,
+          kind === "command"
+            ? "commands"
+            : kind === "shell"
+            ? "shell"
+            : "prompt",
+        );
         // Session IDs are globally owner-qualified. On a cold singleton, prove
         // the ID rather than letting the ledger establish the native owner.
         if (
           target.sessionAdmission &&
           !target.sessionAdmission.owns(input.sessionID)
         ) {
-          const reading = target.harness.core.identities(
+          const reading = ctx.sessionReads.for(target).identities(
             [input.sessionID],
             ctx.execution?.signal,
           );
@@ -466,7 +543,8 @@ export class PromptLedger implements FrameSource {
             throw new HarnessError("session", "That session is not available.");
           }
         }
-        const { branchScope, branchConsent, afterRecall, ...body } = input;
+        const { afterRecall, ...rest } = input;
+        const { branchScope, branchConsent, ...body } = rest as OutboxPrompt;
         const payload = canonicalRequest(body);
         const fingerprint = await requestFingerprint(canonicalRequest(input));
         const owner = branchScope && {
@@ -478,7 +556,11 @@ export class PromptLedger implements FrameSource {
           const state = this.#store.admit({
             ...scope(input),
             messageID: input.messageID,
-            intent: input.delivery === "steer" ? "steer" : "queue",
+            intent:
+              kind === "prompt" && (input as OutboxPrompt).delivery === "steer"
+                ? "steer"
+                : "queue",
+            kind,
             createdAt: Date.now(),
             payload,
             fingerprint,
@@ -642,6 +724,7 @@ export class PromptLedger implements FrameSource {
             sessionID: target.sessionID,
             messageID,
             intent: row.intent,
+            kind: row.kind,
             createdAt: Date.now(),
             payload,
             fingerprint,
@@ -674,8 +757,8 @@ export class PromptLedger implements FrameSource {
     }
   }
 
-  #unpack(row: Row): OutboxPrompt {
-    return JSON.parse(this.#store.readPayload(row)) as OutboxPrompt;
+  #unpack(row: Row): OutboxInput {
+    return JSON.parse(this.#store.readPayload(row)) as OutboxInput;
   }
   /** An explicit Send again is offered only where delivery stays unknown
    * without an exact native check, and only once. */
@@ -915,13 +998,13 @@ export class PromptLedger implements FrameSource {
     const { sessionID: id, messageID } = row;
     const signal = this.#stop.signal;
     const wasIdle = this.#idle(id);
-    const core = target.harness.core;
+    const reads = this.rpc.context.sessionReads.for(target);
     let before: MessageCursor | undefined;
     let found = false, replied = false;
     do {
       const opts = { before };
-      const page = await (core.snapshotMessages?.(id, opts, signal) ??
-        core.listMessages(id, opts, signal));
+      const page = await (reads.snapshotMessages?.(id, opts, signal) ??
+        reads.listMessages(id, opts, signal));
       signal.throwIfAborted();
       for (const message of page.items) {
         if (message.id === messageID && message.role === "user") found = true;
@@ -949,8 +1032,10 @@ export class PromptLedger implements FrameSource {
     wait: <T>(result: Promise<T>) => Promise<T>,
     signal: AbortSignal,
   ): Promise<{ boundary: string | null } | undefined> {
-    const core = target.harness.core;
-    const session = await wait(core.getSession(row.sessionID, signal, "send"));
+    const reads = this.rpc.context.sessionReads.for(target);
+    const session = await wait(
+      reads.getSession(row.sessionID, signal, "send"),
+    );
     const owner = row.branchScope
       ? JSON.parse(row.branchScope) as BranchScope
       : undefined;
@@ -1075,11 +1160,23 @@ export class PromptLedger implements FrameSource {
         // Waiting is not work: behind the session's operation in flight (a
         // compaction, a revert) hold with that reason; the next session fact
         // decides again.
+        // One handoff starts at a time; its end advances the session again.
+        // Meanwhile later records are still decided, so a prompt behind a
+        // running shell names that reason instead of looking received.
+        if (this.#handing.has(id)) continue;
         if (this.#lane?.sessionEffectPending(this.#principal, id)) {
           this.#apply(row, { type: "hold", reason: "session-operation" });
           continue;
         }
-        await this.#handoff(row, decision.mode, target, delivery);
+        this.#handing.add(id);
+        void this.#handoff(row, decision.mode, target, delivery).catch(
+          (cause) => {
+            if (!this.#stop.signal.aborted) this.diagnostic(cause);
+          },
+        ).finally(() => {
+          this.#handing.delete(id);
+          this.#pulse(id);
+        });
         return;
       }
     }
@@ -1092,6 +1189,7 @@ export class PromptLedger implements FrameSource {
     delivery: PromptDeliveryCapability,
   ): Promise<void> {
     const signal = this.#stop.signal, id = row.sessionID;
+    const reads = this.rpc.context.sessionReads.for(target);
     const decide = () => {
       const rows = this.#store.live(id);
       const position = rows.findIndex((r) => r.messageID === row.messageID);
@@ -1110,13 +1208,16 @@ export class PromptLedger implements FrameSource {
         if (decide().kind !== "hand") return;
         const before = this.#store.get(id, row.messageID);
         if (!before || !sameBranchAdmission(row, before)) return;
-        const checked = await this.#checkBranch(before, target, wait, signal);
+        // Only a prompt continues a staged conversation; commands and shell
+        // never had a branch hold (addendum 1 keeps their behavior).
+        const checked = before.kind === "prompt"
+          ? await this.#checkBranch(before, target, wait, signal)
+          : { boundary: null };
         if (!checked || decide().kind !== "hand") return;
         const current = this.#store.get(id, row.messageID)!;
         if (!sameBranchAdmission(before, current)) return;
         if (!this.#apply(current, { type: "handoff" })) return;
         const handed = this.#store.get(id, row.messageID)!;
-        const port = capability(target, "prompt");
         let attempted = false;
         function observePrompt(progress: { code?: string }): void {
           if (progress.code === "prompt-attempted") attempted = true;
@@ -1124,29 +1225,28 @@ export class PromptLedger implements FrameSource {
         async function checkAtPost(): Promise<void> {
           await assertPromptBranchCurrent(
             checked!.boundary,
-            () => target.harness.core.getSession(id, signal, "send"),
+            () => reads.getSession(id, signal, "send"),
             signal,
           );
         }
         let fact: LedgerFact;
         let rejection: PublicFailure | undefined;
         try {
-          const receipt = await wait(port.prompt({
-            ...this.#unpack(handed),
-            delivery: mode,
-          }, {
-            signal,
-            key: {
-              key: row.messageID,
-              clientID: "outbox",
-              window: "outbox",
-              origin: "composer",
-            },
-            progress: observePrompt,
-            beforeEffect: () => Promise.resolve(signal.throwIfAborted()),
-            beforePrompt: checkAtPost,
-            checkpoint: () => Promise.resolve(),
-          }));
+          const receipt = await wait(
+            handOver(target, this.#unpack(handed), mode, {
+              signal,
+              key: {
+                key: row.messageID,
+                clientID: "outbox",
+                window: "outbox",
+                origin: "composer",
+              },
+              progress: observePrompt,
+              beforeEffect: () => Promise.resolve(signal.throwIfAborted()),
+              beforePrompt: checkAtPost,
+              checkpoint: () => Promise.resolve(),
+            }),
+          );
           signal.throwIfAborted();
           fact = receiptFact(row.messageID, receipt);
         } catch (cause) {

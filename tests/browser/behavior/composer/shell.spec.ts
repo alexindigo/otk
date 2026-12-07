@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expectPrompt, selectionOffsets } from "../../support/prompt.ts";
 import {
-  expectPrimaryBlocked,
   send as composerSend,
   stop as composerStop,
 } from "../../pages/primary-action.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
-import { pasteText, prompt } from "../../pages/composer.ts";
+import {
+  messages,
+  pasteText,
+  prompt,
+  reply,
+  waitingLabel,
+} from "../../pages/composer.ts";
 import { activity } from "../../pages/sessions.ts";
 import {
   expandTool,
@@ -17,6 +22,7 @@ import {
   revealTool,
   shellOutput,
   shellRun,
+  showSessions,
 } from "../../pages/transcript.ts";
 import {
   composerError,
@@ -130,8 +136,10 @@ test("composer.shell-native-output-local-mode-exit-and-real-long-command", {
   // the same native record kind.
   await expect(page.locator(shellRun(state, "running"))).toBeVisible();
   await expectPrompt(prompt(page), "");
+  // Prompt-ledger plan, addendum 1: on 2.x the running shell is the ledger's
+  // record in flight; opencode 1.x runs it as a native reply.
   await expect(composerSend(page)).toHaveAccessibleDescription(
-    /Running command/,
+    isV2 ? /Running command/ : /Current reply/,
   );
   // D106: the same submit control shows Stop until there is a new draft.
   await expect(composerSend(page)).toHaveCount(1);
@@ -145,10 +153,8 @@ test("composer.shell-native-output-local-mode-exit-and-real-long-command", {
   await expect(composerSend(page)).toHaveAccessibleName("Send");
   await expect(composerStop(page)).toHaveCount(0);
   await expect(page.locator(shellRun(state, "running"))).toBeVisible();
-  await expectPrimaryBlocked(
-    composerSend(page),
-    "Previous message still sending",
-  );
+  // Prompt-ledger plan, addendum 1: the shell command is a ledger record; OTK
+  // no longer holds its request, so nothing blocks the next Send.
   const completedRun = page.locator(completed).filter({
     hasText: "long-shell-finished",
   });
@@ -181,6 +187,69 @@ test("composer.shell-native-output-local-mode-exit-and-real-long-command", {
   await expectPrompt(prompt(page), "next draft during command");
   await expect(page.locator(".otk-prompt [role=alert]")).toHaveCount(0);
 });
+// Prompt-ledger plan, addendum 1 decision on shells: native runs a shell
+// outside a session turn and would not order a prompt after it, so the
+// prompt waits in OTK with that reason and goes over when the shell exits.
+test("composer.prompt-behind-a-running-shell-waits-and-hands-over-at-exit", {
+  tag: ["@composer", "@isolated", "@duration"],
+}, async ({ isolatedState: state, page }, info) => {
+  // The decision covers opencode 2.x shells. On 1.x the shell is a native
+  // reply that the prompt also waits behind.
+  const isV2 = state.controller.info!.version.startsWith("2.");
+  test.setTimeout(120_000);
+  const session = await state.native<{ id: string }>("/session", "POST", {
+    title: "Prompt behind a shell",
+  });
+  await openSession(state, page, session.id);
+  await prompt(page).press("!");
+  await prompt(page).pressSequentially("sleep 8; echo shell-finished-first");
+  await prompt(page).press("Enter");
+  if (!isV2) await revealTool(page, shellRun(state, "running"));
+  await expect(page.locator(shellRun(state, "running"))).toBeVisible();
+  const text = "Run this after the shell command.";
+  const answer = "The prompt ran after the shell.";
+  // opencode 2.x first answers the shell's output on its own step, then the
+  // prompt (observed with no hold involved).
+  if (isV2) await state.queue(["The shell output was read."]);
+  await state.queue([answer]);
+  await prompt(page).fill(text);
+  await composerSend(page).click();
+  const bubble = page.locator("[data-role=user]").filter({ hasText: text });
+  await expect(bubble.locator(".otk-send-meta")).toHaveText(
+    isV2
+      ? "Waiting for the shell command to finish"
+      : "Sends when the current reply finishes (opencode 1.x can't queue). Recall works until then.",
+  );
+  expect(JSON.stringify(await messages(state, session.id))).not.toContain(
+    text,
+  );
+  // Nothing reaches native's inbox while the shell runs.
+  if (isV2) {
+    expect(await state.native(`/session/${session.id}/inbox`)).toEqual([]);
+  }
+  await expect(page.locator(shellRun(state, "running"))).toHaveCount(1);
+  // Revealing the 1.x tool opened Work; the session row lives in Sessions.
+  if (!isV2) await showSessions(page);
+  await reply(state, page, session.id, answer);
+  await expect(bubble.getByText(waitingLabel)).toHaveCount(0);
+  const rows = JSON.stringify(await messages(state, session.id));
+  expect(rows.indexOf("shell-finished-first")).toBeLessThan(
+    rows.indexOf(text),
+  );
+  // Handed over once: one model request carries the prompt.
+  const requests =
+    (await state.observe<{ requests: { messages: unknown }[] }>()).requests;
+  await info.attach("provider-requests", {
+    contentType: "application/json",
+    body: JSON.stringify(requests),
+  });
+  expect(
+    requests.filter((request) =>
+      JSON.stringify(request.messages).includes(text)
+    ),
+  ).toHaveLength(1);
+});
+
 test.describe("direct native deferred failure", () => {
   test.use({ profile: "composer-shell-failure" });
   test(

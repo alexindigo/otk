@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { For, onCleanup, onSettled } from "solid-js";
-import { createDisclosures } from "@otk/client";
+import {
+  createDisclosures,
+  type PromptLedgerView,
+  promptView,
+  type PromptViewSource,
+} from "@otk/client";
+import type { LedgerState } from "@otk/protocol";
 import { solidState } from "../../state/binding.ts";
 import {
   createEntityStateStore,
@@ -133,6 +139,108 @@ function SubagentTimes() {
             recovery: "Choose the subagent again",
           })}
       />
+    </section>
+  );
+}
+
+/** One record's bubble as the ledger view presents it: the same
+ * `promptView()` the session uses, fed a fixed ledger state or a browser
+ * record. */
+function sceneLedger(
+  state?: LedgerState,
+  local?: PromptViewSource["local"],
+  kind?: "command" | "shell",
+): Pick<PromptLedgerView, "view" | "run"> {
+  return {
+    view: (messageID, text) =>
+      promptView({
+        text,
+        ...(local ? { local } : {}),
+        ...(state
+          ? {
+            ledger: {
+              messageID,
+              createdAt: at,
+              intent: "queue",
+              ...(kind ? { kind } : {}),
+              parts: [{ kind: "text", text }],
+              state,
+            },
+          }
+          : {}),
+      }),
+    run() {},
+  };
+}
+
+function sceneUserMessage(id: string, text: string): UserMessage {
+  return {
+    id,
+    sessionID: "opcv2-ses_review",
+    role: "user",
+    time: { created: at },
+    parts: [{
+      id: "text",
+      kind: "text",
+      synthetic: false,
+      blocks: [{ b: "paragraph", inline: [{ i: "text", text }] }],
+    }],
+  };
+}
+
+/** Addendum 1: a slash command, a skill and a shell command are ledger
+ * records with the same bubble as a prompt, in each state a Send can show. */
+function ComposerSends() {
+  const sends = [
+    { kind: "command", text: "/review the staged diff" },
+    { kind: "command", text: "/reviewer check the release notes" },
+    { kind: "shell", text: "git status --short" },
+  ] as const;
+  const states: {
+    name: string;
+    local?: PromptViewSource["local"];
+    state?: LedgerState;
+  }[] = [
+    { name: "Sending", local: { phase: "sending" } },
+    {
+      name: "Not sent",
+      local: { phase: "not-sent", reason: "OTK is not connected" },
+    },
+    { name: "Started", state: { phase: "started", evidence: "native-reply" } },
+  ];
+  return (
+    <section class="error-review-run" data-composer-sends>
+      <h2>Composer sends</h2>
+      <For each={states} keyed={(row) => row.name}>
+        {(row) => (
+          <>
+            <h3>{row().name}</h3>
+            <For each={sends} keyed={(send) => send.text}>
+              {(send) => (
+                <div
+                  data-send-scene={`${send().kind}:${row().name}`}
+                >
+                  <Message
+                    message={sceneUserMessage(
+                      `${send().kind}-${row().name}-${send().text}`,
+                      send().text,
+                    )}
+                    prefs={{ ...DEFAULT_PREFS, timestamps: true }}
+                    permissions={[]}
+                    queued={false}
+                    onOpenChild={() => {}}
+                    prompt={sceneLedger(
+                      row().state,
+                      row().local,
+                      send().kind,
+                    )}
+                  />
+                </div>
+              )}
+            </For>
+          </>
+        )}
+      </For>
     </section>
   );
 }
@@ -306,9 +414,15 @@ export default function UiConventions() {
                   permissions={[]}
                   queued={false}
                   onOpenChild={() => {}}
-                  delivery={outcome() === "unknown"
-                    ? { phase: "unconfirmed" }
-                    : { phase: "failed", label: "Not sent" }}
+                  prompt={sceneLedger(
+                    outcome() === "unknown"
+                      ? { phase: "unknown", evidence: "no-receipt" }
+                      : {
+                        phase: "settled",
+                        result: "failed",
+                        reason: "The provider refused the request",
+                      },
+                  )}
                 />
               </>
             );
@@ -318,6 +432,7 @@ export default function UiConventions() {
       </section>
     );
   }
+  if (surface === "composer-sends") return <ComposerSends />;
   if (surface === "icons") {
     const base = {
       status: "completed" as const,

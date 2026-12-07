@@ -147,9 +147,23 @@ export interface CatalogsCapabilities {
 }
 export const catalogRequestMetadata: Readonly<Record<string, RequestMetadata>> =
   {
-    "catalogs.watch": { kind: "lease", pending: "Preparing project choices" },
-    "catalogs.demand": { kind: "read", pending: "Loading project choices" },
-    "catalogs.refresh": { kind: "read", pending: "Refreshing project choices" },
+    // The directory catalog owner announces these failures, once per
+    // published failure (addendum 2); the request observer stays out.
+    "catalogs.watch": {
+      kind: "lease",
+      pending: "Preparing project choices",
+      presentation: "feature-owned",
+    },
+    "catalogs.demand": {
+      kind: "read",
+      pending: "Loading project choices",
+      presentation: "feature-owned",
+    },
+    "catalogs.refresh": {
+      kind: "read",
+      pending: "Refreshing project choices",
+      presentation: "feature-owned",
+    },
   };
 /** Each selected feature contributes its own item contract and codec. */
 export interface CatalogChunkKinds

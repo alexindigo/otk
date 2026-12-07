@@ -254,6 +254,10 @@ export const v2PromptDelivery: PromptDeliveryCapability = {
   steer: true,
   recall: "native-pending",
   interruptScope: "session-and-attached-work",
+  // opencode 2.x commands and bare skill activations take no message ID.
+  commandIdentity: false,
+  // opencode 2.x records a shell command as its own activity, not a prompt.
+  shellPrompt: false,
 };
 
 /** The kind of native inbox entry, as the bubble names what runs ahead. */

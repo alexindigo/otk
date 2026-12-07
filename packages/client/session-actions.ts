@@ -1,18 +1,21 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type {
+  ComposerInput,
   ContentSession,
   IndexEntry,
   ModelRef,
+  OutboxInput,
+  OutboxPrompt,
   PermissionReply,
   PromptDelivery,
-  PromptInput,
   PromptPart,
+  RequestOrigin,
 } from "@otk/protocol";
+import { ledgerInputParts, ledgerKind } from "@otk/protocol";
 import {
   entityKey,
   isAssignedTaskRoot,
   isDiscoveredRoot,
-  isSessionID,
   randomID,
 } from "@otk/protocol";
 import { sessionEvidence, sessionRunning } from "./entity-state.ts";
@@ -27,7 +30,6 @@ import { createSessionWrites, type SessionWrite } from "./session-writes.ts";
 import { operationFailure } from "./failure-features.ts";
 import {
   createSessionSubmission,
-  type RestoredSubmission,
   type SessionSubmission,
 } from "./session-submission.ts";
 import { familySelection, sessionFamily } from "./session-tree.ts";
@@ -38,25 +40,19 @@ import {
   validateAttachmentBatch,
 } from "./attachment-batches.ts";
 import type { BranchHistory } from "./branch-history.ts";
-import {
-  createSessionDelivery,
-  type QueueAdmission,
-  type SavedSend,
-  type SessionDelivery,
-} from "./session-delivery.ts";
 import { createState, type StateFactory } from "./state.ts";
-import type { DraftSendCapture } from "./drafts.ts";
+import {
+  type Draft,
+  type DraftSendCapture,
+  recalledInputDraft,
+  recalledPromptDraft,
+} from "./drafts.ts";
 import { serialize } from "./draft-content.ts";
 import type {
   createPromptRecords,
   LocalPromptRecord,
   RecallVerdict,
 } from "./prompt-record.ts";
-import {
-  pendingMessage,
-  pendingMessageID,
-  type PendingSend,
-} from "./pending-send.ts";
 import { refusedSend, type SendOutcome } from "./send-outcome.ts";
 import { RequestFailure } from "./failures.ts";
 import {
@@ -79,9 +75,10 @@ export interface DeliveryVerdict {
   };
 }
 
+export type { ComposerInput } from "@otk/protocol";
+
 export interface SessionActions {
-  delivery(target: Selection): SessionDelivery;
-  /** The session's Prompt Ledger projection: every normal prompt's bubble. */
+  /** The session's Prompt Ledger projection: every composer send's bubble. */
   ledger(target: Selection): PromptLedgerView;
   projectRestoredPrompt(target: Selection, record: LocalPromptRecord): void;
   restorePrompt(
@@ -109,7 +106,14 @@ export interface SessionActions {
     action: () => Promise<T>,
     options?: RequestOptions,
   ): Promise<T>;
-  submission(target: Selection): SessionSubmission;
+  /** Send a command or shell command through the ledger, from its composer
+   * draft when it has one. */
+  send(
+    target: Selection,
+    input: ComposerInput,
+    origin?: RequestOrigin,
+    capture?: DraftSendCapture,
+  ): Promise<SendOutcome>;
   group(target: Selection): IntentGroup;
   attachments(parts: PromptPart[], sidecarId: string): Promise<PromptPart[]>;
   prompt(
@@ -123,15 +127,6 @@ export interface SessionActions {
     target: Selection,
     input: DeliveryComposerInput,
   ): DeliveryVerdict;
-  snapshotSends(): readonly {
-    target: Selection;
-    sends: readonly SavedSend[];
-  }[];
-  restoreSend(
-    target: Selection,
-    saved: SavedSend,
-    custody?: import("./session-delivery.ts").SendCustody,
-  ): void;
   abort(target?: Selection, options?: RequestOptions): Promise<void>;
   rename(target: Selection, title: string): Promise<ContentSession>;
   archive(target: Selection, archived: boolean): Promise<ContentSession>;
@@ -167,14 +162,14 @@ export function createSessionActions(o: {
   sendNotice?(
     target: Selection,
     id: string,
-    feedback?: import("./session-delivery.ts").SendNotice,
+    feedback?: import("./send-outcome.ts").SendNotice,
   ): void;
   current: CurrentClient;
   prompts?: ReturnType<typeof createPromptRecords>;
   recallRecords?: NonNullable<import("./drafts.ts").Drafts["recallRecords"]>;
   takeRecalledPrompt?(
     target: Selection,
-    prompts: readonly import("@otk/protocol").OutboxPrompt[],
+    prompts: readonly OutboxInput[],
     remove: () => Promise<boolean>,
     stop?: boolean,
   ): Promise<
@@ -213,10 +208,6 @@ export function createSessionActions(o: {
       await reconciliation;
     })();
   };
-  const deliveries = new Map<
-    string,
-    { target: Selection; owner: SessionDelivery }
-  >();
   const recoverOutbox = async (
     target: Selection,
     messageIDs: readonly string[],
@@ -226,7 +217,7 @@ export function createSessionActions(o: {
     if ((!o.recallRecords && !o.takeRecalledPrompt) || !messageIDs.length) {
       return false;
     }
-    const prompts: import("@otk/protocol").OutboxPrompt[] = [];
+    const prompts: OutboxInput[] = [];
     for (const messageID of messageIDs) {
       const prompt = await rpc.call("session.outbox.input", {
         sessionID: target.sessionID,
@@ -366,55 +357,6 @@ export function createSessionActions(o: {
       return status;
     }
   }
-  const delivery = (target: Selection) => {
-    const key = sessionKey(target.sidecarId, target.sessionID);
-    let value = deliveries.get(key)?.owner;
-    if (!value) {
-      value = createSessionDelivery({
-        target: { ...target },
-        reportOperation: o.reportOperation,
-        factory: o.factory,
-        title: () => resources.entry(target.sidecarId, target.sessionID)?.title,
-        transcript: () => session.transcripts?.get(target),
-        working: () => working(target),
-        notice: (id, feedback) => o.sendNotice?.(target, id, feedback),
-        observeReady: (listener) => {
-          const release = [
-            resources.inbox(target.sidecarId).entities.observeChanges(listener),
-            resources.sidecars.connection(target.sidecarId).requests.subscribe(
-              listener,
-            ),
-            resources.sidecars.subscribe(listener),
-          ];
-          return () => release.forEach((stop) => stop());
-        },
-        interruptLateStart: () => {
-          if (working(target)) {
-            void actions.abort(target).catch((cause) => {
-              resources.sidecars.connection(target.sidecarId).rpc.feedback(
-                target.sessionID,
-              ).fail(cause);
-            });
-          }
-        },
-        withdraw: (messageID) =>
-          resources.sidecars.connection(target.sidecarId).rpc.call(
-            "session.withdraw",
-            { sessionID: target.sessionID, messageID },
-            { owner: target.sessionID, presentation: "delivery" },
-          ),
-        committed: o.promptCommitted,
-        checkSubmission: (messageID) =>
-          resources.sidecars.connection(target.sidecarId).rpc.call(
-            "session.outbox.check",
-            { sessionID: target.sessionID, messageID },
-            { owner: target.sessionID, presentation: "delivery" },
-          ),
-      });
-      deliveries.set(key, { target: { ...target }, owner: value });
-    }
-    return value;
-  };
   const ledgers = new Map<
     string,
     { target: Selection; view: PromptLedgerView }
@@ -460,6 +402,15 @@ export function createSessionActions(o: {
         sendLocalAgain(messageID) {
           const row = o.prompts?.get(messageID);
           if (row?.phase !== "not-sent" || row.reason) return;
+          if (row.input) {
+            return sendComposerInput(
+              target,
+              row.input,
+              "composer",
+              undefined,
+              row,
+            );
+          }
           return sendPromptRecord(
             target,
             serialize(row.content),
@@ -481,6 +432,9 @@ export function createSessionActions(o: {
         const target = { sidecarId, sessionID: frame.sessionID };
         const owner = ledger(target);
         owner.frame(frame.items, frame.settled);
+        if (frame.rejection) {
+          owner.rejected(frame.rejection.messageID, frame.rejection.failure);
+        }
         if (frame.rejection && owner.submitted(frame.rejection.messageID)) {
           o.reportOperation?.(
             operationFailure(new RequestFailure(frame.rejection.failure), {
@@ -607,34 +561,26 @@ export function createSessionActions(o: {
       throw new Error("This session was deleted from the agent service");
     }
   };
+  /** The one admission port. A prompt's branch hold is the ledger's own; a
+   * command or shell command keeps the browser's branch preparation, as
+   * before it joined the ledger. */
   const submission = (
     target: Selection,
-    captured?: IntentGroup,
-    outbox = false,
-    ledger = false,
+    captured: IntentGroup,
+    kind: OutboxInput["kind"],
   ): SessionSubmission =>
     createSessionSubmission({
       sessionID: target.sessionID,
-      delivery: delivery(target),
-      ...(ledger ? { ledger: true as const } : {}),
-      group: () =>
-        captured ??
-          new IntentGroup(
-            resources.sidecars.connection(target.sidecarId).rpc.intent(),
-          ),
+      group: () => captured,
       directory: () => directory(target),
       inbox: resources.inbox(target.sidecarId),
       beforeDispatch: () => ensureTarget(target),
-      wrap: (action, capture, restored) => {
+      wrap: (action, capture) => {
         const admit = async () => {
           ensureTarget(target);
-          if (outbox) return action();
+          if (ledgerKind({ kind }) === "prompt") return action();
           const changing = boundaryReady(target);
           if (changing) await changing;
-          if (restored) {
-            await o.branchHistory?.beforeCommit(target);
-            return await action();
-          }
           const allowed = await o.branchHistory?.beforeSend?.(
             target,
             capture?.draft,
@@ -704,139 +650,23 @@ export function createSessionActions(o: {
         ),
     } as const;
   };
-  const queuePolicy = (
-    target: Selection,
-    prompt: PromptInput,
-  ): QueueAdmission => ({
-    server: true,
-    prompt,
-    ready() {
-      if (resources.entry(target.sidecarId, target.sessionID)?.deleted) {
-        return "unavailable";
-      }
-      const { run, supportsSteer } = deliveryFacts(target);
-      if (
-        !resources.linked(target.sidecarId, target.sessionID) ||
-        run === "compacting"
-      ) {
-        return "wait";
-      }
-      if (
-        (resources.server(target.sidecarId)?.roster?.instances.length ?? 0) >
-          1 &&
-        !resources.declares(target.sidecarId, "prompt", target.sessionID)
-      ) return "unavailable";
-      if (run === "running" || run === "continuing") {
-        return prompt.delivery === "steer" && supportsSteer()
-          ? "steer"
-          : "wait";
-      }
-      return run === "idle" ? "runnable" : "unknown";
-    },
-    async missingOnRestore() {
-      if (!isSessionID(target.sessionID)) return true;
-      if (resources.entry(target.sidecarId, target.sessionID)) return false;
-      try {
-        await resources.sidecars.connection(target.sidecarId).rpc.call(
-          "session.get",
-          { sessionID: target.sessionID, purpose: "send" },
-          { presentation: "delivery" },
-        );
-        return false;
-      } catch (cause) {
-        return cause instanceof RequestFailure &&
-          cause.failure.facts?.status === 404;
-      }
-    },
-  });
-  const resumeOperation = (
-    target: Selection,
-    intent?: import("./requests.ts").ClientIntent,
-  ) =>
-    intent &&
-    resources.sidecars.connection(target.sidecarId).requests.operations(
-      target.sessionID,
-    ).find(({ state }) =>
-      state.ref.key === intent.key && state.ref.clientID === intent.clientID
-    );
-  const submitPrompt = (
-    target: Selection,
-    request: PromptInput & { afterRecall?: string },
-    source:
-      | { group: IntentGroup; entry: PendingSend; capture?: DraftSendCapture }
-      | RestoredSubmission,
-    rpc = resources.sidecars.connection(target.sidecarId).rpc,
-  ) => {
-    const fresh = "group" in source ? source : undefined;
-    return submission(target, fresh?.group, true)(
-      async (options, dispatch, messageID) => {
-        for (const part of request.parts) {
-          if (
-            part.kind === "file" && part.source === "upload" &&
-            typeof part.dataBase64 !== "string"
-          ) {
-            throw new Error(`Attach ${part.name} again before sending.`);
-          }
-        }
-        let parts = request.parts;
-        if (parts.some(isRecalledAttachment)) {
-          try {
-            parts = await attachments(parts, target.sidecarId);
-          } catch {
-            throw new RequestFailure({
-              code: "attachment.unavailable",
-              retry: "none",
-              diagnosticID: randomID(),
-              facts: {
-                reason:
-                  "Attachment unavailable. Edit the prompt to attach it again.",
-              },
-            });
-          }
-        }
-        const transcript = session.transcripts?.get(target);
-        const pending = transcript?.projection.entry(messageID)?.send;
-        if (pending && pending.phase !== "committed") {
-          transcript?.send?.({
-            ...pending,
-            message: {
-              ...pending.message,
-              parts: pendingMessage(messageID, target.sessionID, parts).parts,
-            },
-          });
-        }
-        dispatch();
-        const branchScope = o.branchHistory?.outboxScope?.(target);
-        const outbox = await rpc.call("session.outbox.enqueue", {
-          ...request,
-          parts,
-          mode: "normal",
-          messageID,
-          delivery: request.delivery === "steer" ? "steer" : "idle",
-          ...(branchScope ? { branchScope } : {}),
-        }, {
-          ...options,
-          presentation: "delivery",
-        });
-        return { outbox };
-      },
-      "group" in source ? "composer" : source,
-      fresh?.entry,
-      fresh?.capture,
-      queuePolicy(target, request),
-    );
-  };
-  /** One normal prompt into the Prompt Ledger. The browser record holds the
+  /** One composer send into the Prompt Ledger. The browser record holds the
    * input until the ledger's receipt; an unclear outcome is reconciled by
    * the exact ID, never sent again. */
   async function admitRecord(
     target: Selection,
-    request: PromptInput & { afterRecall?: string },
+    input: OutboxInput,
     group: IntentGroup,
     records: NonNullable<typeof o.prompts>,
-    messageID: string,
+    { sending = false, origin = "composer", capture }: {
+      /** The record is already an unacknowledged intent (no draft). */
+      sending?: boolean;
+      origin?: RequestOrigin;
+      capture?: DraftSendCapture;
+    } = {},
   ): Promise<SendOutcome> {
-    if (!records.send(messageID)) {
+    const { messageID } = input;
+    if (!sending && !records.send(messageID, composerInput(input))) {
       throw new Error("This prompt is no longer available to send.");
     }
     const view = ledger(target);
@@ -850,15 +680,30 @@ export function createSessionActions(o: {
     showLocal();
     let dispatched = false;
     try {
-      const receipt = await enqueuePrompt(target, request, group, () => {
-        dispatched = true;
-      });
+      const receipt = await admissions.track(
+        sessionKey(target.sidecarId, target.sessionID),
+        enqueue(
+          target,
+          input,
+          group,
+          () => {
+            dispatched = true;
+          },
+          origin,
+          capture,
+        ),
+      );
       records.receipt(messageID, () =>
         view.adopt({
           messageID,
           createdAt: Date.now(),
-          intent: request.delivery === "steer" ? "steer" : "queue",
-          parts: request.parts,
+          intent: input.kind === undefined && input.delivery === "steer"
+            ? "steer"
+            : "queue",
+          ...(input.kind === "command" || input.kind === "shell"
+            ? { kind: input.kind }
+            : {}),
+          parts: ledgerInputParts(input),
           state: receipt.state,
         }));
       view.acknowledged(messageID);
@@ -887,63 +732,120 @@ export function createSessionActions(o: {
   }
   /** The ledger enqueue runs inside the one session submission port: the same
    * target check, request intent, lifetime and bookkeeping as every Send. */
-  async function enqueuePrompt(
+  async function enqueue(
     target: Selection,
-    request: PromptInput & { afterRecall?: string },
+    input: OutboxInput,
     group: IntentGroup,
     dispatched: () => void,
+    origin: RequestOrigin = "composer",
+    capture?: DraftSendCapture,
   ) {
-    const messageID = request.messageID!;
+    const messageID = input.messageID;
     let receipt: import("@otk/protocol").OutboxWriteReceipt | undefined;
-    await submission(target, group, true, true)(
+    let failure: { cause: unknown } | undefined;
+    const outcome = await submission(target, group, input.kind)(
       async (options, dispatch) => {
-        for (const part of request.parts) {
-          if (
-            part.kind === "file" && part.source === "upload" &&
-            typeof part.dataBase64 !== "string"
-          ) {
-            throw new Error(`Attach ${part.name} again before sending.`);
-          }
+        try {
+          // A command's attachments get the full preparation its RPC had; a
+          // prompt's were checked against policy before its record was sent.
+          const parts = input.kind === "shell"
+            ? []
+            : input.kind === "command"
+            ? await attachments(input.parts ?? [], target.sidecarId)
+            : await sendableParts(target, input.parts);
+          const branchScope = input.kind === undefined
+            ? o.branchHistory?.outboxScope?.(target)
+            : undefined;
+          dispatch();
+          dispatched();
+          receipt = await resources.sidecars.connection(target.sidecarId).rpc
+            .call("session.outbox.enqueue", {
+              ...input,
+              ...(input.kind === "shell"
+                ? {}
+                : { parts: parts as OutboxPrompt["parts"] }),
+              ...(input.kind === undefined
+                ? {
+                  mode: "normal",
+                  delivery: input.delivery === "steer" ? "steer" : "idle",
+                  ...(branchScope ? { branchScope } : {}),
+                }
+                : {}),
+            } as OutboxInput, { ...options, presentation: "delivery" });
+          return { outbox: receipt };
+        } catch (cause) {
+          // Keep the original cause: its reason is the record's Not sent line.
+          failure = { cause };
+          throw cause;
         }
-        let parts = request.parts;
-        if (parts.some(isRecalledAttachment)) {
-          try {
-            parts = await attachments(parts, target.sidecarId);
-          } catch {
-            throw new RequestFailure({
-              code: "attachment.unavailable",
-              retry: "none",
-              diagnosticID: randomID(),
-              facts: {
-                reason:
-                  "Attachment unavailable. Edit the prompt to attach it again.",
-              },
-            });
-          }
-        }
-        const branchScope = o.branchHistory?.outboxScope?.(target);
-        dispatch();
-        dispatched();
-        receipt = await resources.sidecars.connection(target.sidecarId).rpc
-          .call("session.outbox.enqueue", {
-            ...request,
-            messageID,
-            parts,
-            mode: "normal",
-            delivery: request.delivery === "steer" ? "steer" : "idle",
-            ...(branchScope ? { branchScope } : {}),
-          }, { ...options, presentation: "delivery" });
-        return { outbox: receipt };
       },
-      "composer",
-      {
-        intent: group.options("send", target.sessionID).intent!,
-        phase: "pending",
-        message: pendingMessage(messageID, target.sessionID, request.parts),
-      },
+      messageID,
+      origin,
+      capture,
     );
-    if (!receipt) throw new Error("OTK did not acknowledge the prompt.");
+    if (failure) throw failure.cause;
+    if (outcome.kind === "refused" || outcome.kind === "canceled") {
+      throw outcome.kind === "refused" && outcome.failure
+        ? new RequestFailure(outcome.failure)
+        : outcome.kind === "canceled"
+        ? new DOMException("Sending was cancelled.", "AbortError")
+        : new RequestFailure({
+          code: "send.refused",
+          retry: "new-intent",
+          diagnosticID: randomID(),
+          facts: { reason: outcome.reason },
+        });
+    }
+    if (!receipt || outcome.kind !== "accepted") {
+      throw new Error("OTK did not acknowledge the prompt.");
+    }
     return receipt;
+  }
+  /** Attachments as the ledger accepts them: uploads present, recalled
+   * history attachments read back. */
+  async function sendableParts(target: Selection, parts: PromptPart[]) {
+    for (const part of parts) {
+      if (
+        part.kind === "file" && part.source === "upload" &&
+        typeof part.dataBase64 !== "string"
+      ) {
+        throw new Error(`Attach ${part.name} again before sending.`);
+      }
+    }
+    if (!parts.some(isRecalledAttachment)) return parts;
+    try {
+      return await attachments(parts, target.sidecarId);
+    } catch {
+      throw new RequestFailure({
+        code: "attachment.unavailable",
+        retry: "none",
+        diagnosticID: randomID(),
+        facts: {
+          reason: "Attachment unavailable. Edit the prompt to attach it again.",
+        },
+      });
+    }
+  }
+  /** The composer draft's record, or a new unacknowledged intent for a send
+   * with no draft (a palette command, a skill). */
+  function recordFor(
+    target: Selection,
+    records: NonNullable<typeof o.prompts>,
+    capture: DraftSendCapture | undefined,
+    content: () => Draft,
+    retry?: LocalPromptRecord,
+    input?: ComposerInput,
+  ): { messageID: string; sending: boolean } {
+    const local = capture?.promptID && records.get(capture.promptID);
+    const tracked = retry ??
+      (local && local.phase === "draft" ? local : undefined);
+    if (tracked) return { messageID: tracked.messageID, sending: false };
+    const row = records.sendIntent(
+      sessionKey(target.sidecarId, target.sessionID),
+      capture?.draft ?? content(),
+      input,
+    );
+    return { messageID: row.messageID, sending: true };
   }
   async function sendPromptRecord(
     target: Selection,
@@ -970,15 +872,18 @@ export function createSessionActions(o: {
           return refusedSend(cause);
         }
       }
-      const group = new IntentGroup(rpc.intent());
-      const intent = group.options("send", target.sessionID).intent!;
       const records = o.prompts;
-      const local = capture?.promptID && records?.get(capture.promptID);
-      const tracked = retry ??
-        (local && local.phase === "draft" ? local : undefined);
-      const messageID = tracked?.messageID ?? pendingMessageID(intent);
-      const message = pendingMessage(messageID, target.sessionID, parts);
-      const request: PromptInput & { afterRecall?: string } = {
+      if (!records) throw new Error("Prompts are not available here.");
+      const group = new IntentGroup(rpc.intent());
+      const { messageID, sending } = recordFor(
+        target,
+        records,
+        capture,
+        () => recalledPromptDraft([{ parts, ...selection }], new Set()),
+        retry,
+      );
+      const afterRecall = recalledVersionOf(records, messageID, retry);
+      const request: OutboxPrompt = {
         sessionID: target.sessionID,
         messageID,
         mode: "normal",
@@ -990,26 +895,58 @@ export function createSessionActions(o: {
         model: selection.model && { ...selection.model },
         variant: selection.variant,
         delivery: deliveryMode,
-        ...(tracked?.afterRecall ? { afterRecall: tracked.afterRecall } : {}),
+        ...(afterRecall ? { afterRecall } : {}),
       };
-      const source = {
-        group,
-        entry: { intent, message, phase: "pending" as const },
-        capture: tracked ? undefined : capture,
-      };
-      if (tracked && records) {
-        return await admitRecord(target, request, group, records, messageID);
-      }
-      return await submitPrompt(target, request, source, rpc);
+      return await admitRecord(target, request, group, records, { sending });
     } catch (cause) {
       return refusedSend(cause);
     }
   }
+  /** A command or shell command through the ledger (addendum 1). */
+  async function sendComposerInput(
+    target: Selection,
+    input: ComposerInput,
+    origin: RequestOrigin = "composer",
+    capture?: DraftSendCapture,
+    retry?: LocalPromptRecord,
+  ): Promise<SendOutcome> {
+    try {
+      const records = o.prompts;
+      if (!records) throw new Error("Prompts are not available here.");
+      const rpc = resources.sidecars.connection(target.sidecarId).rpc;
+      const group = new IntentGroup(rpc.intent());
+      const { messageID, sending } = recordFor(
+        target,
+        records,
+        capture,
+        () => recalledInputDraft([input], new Set()),
+        retry,
+        input,
+      );
+      // Edit keeps the record's ID: a fresh Send names the recalled version
+      // it replaces, as a prompt's does.
+      const afterRecall = recalledVersionOf(records, messageID, retry);
+      return await admitRecord(
+        target,
+        {
+          ...input,
+          sessionID: target.sessionID,
+          messageID,
+          ...(afterRecall ? { afterRecall } : {}),
+        } as OutboxInput,
+        group,
+        records,
+        { sending, origin, capture },
+      );
+    } catch (cause) {
+      return refusedSend(cause);
+    }
+  }
+  const admissions = createAdmissions();
   const stopping = new Map<string, Promise<void>>();
   const stopChanges = (o.factory ?? createState)({ revision: 0 });
   const publishStop = () => stopChanges.update((state) => state.revision++);
   const actions: SessionActions = {
-    delivery,
     ledger,
     restorePrompt,
     projectRestoredPrompt,
@@ -1029,7 +966,6 @@ export function createSessionActions(o: {
         target: { sidecarId: target.sidecarId, sessionID: target.sessionID },
         queueHint: primary.mode === "send" && normal &&
             (run === "running" || run === "compacting" ||
-              delivery(target).state.unstarted.length ||
               ledger(target).unstarted().length)
           ? "Queues after current work"
           : undefined,
@@ -1045,37 +981,8 @@ export function createSessionActions(o: {
         },
       };
     },
-    snapshotSends: () =>
-      [...deliveries.values()].flatMap(({ target, owner }) => {
-        const sends = owner.snapshot().filter(({ messageID }) =>
-          !messageID || !o.prompts?.get(messageID)
-        );
-        return sends.length ? [{ target, sends }] : [];
-      }),
-    restoreSend(target, saved, custody) {
-      if (saved.entry) session.transcripts?.restoreTarget(target);
-      const owner = delivery(target);
-      const operation = resumeOperation(target, saved.intent);
-      const { prompt, intent, messageID } = saved;
-      const result = operation?.result as
-        | Promise<import("@otk/protocol").SubmissionReceipt | null>
-        | undefined;
-      if (
-        !prompt || !intent || !messageID || saved.forwarded ||
-        saved.phase !== "queued" && !saved.awaitingOutbox
-      ) {
-        void owner.restore(saved, result, custody);
-        return;
-      }
-      void submitPrompt(target, prompt, {
-        saved: { ...saved, intent, messageID },
-        custody,
-      });
-    },
     dispose() {
       releaseOutbox?.();
-      for (const { owner } of deliveries.values()) owner.stop();
-      deliveries.clear();
       for (const { view } of ledgers.values()) view.stop();
       ledgers.clear();
     },
@@ -1083,9 +990,10 @@ export function createSessionActions(o: {
       if (!target) return { running: false, unstarted: 0 };
       void stopChanges.state.revision;
       return {
-        running: working(target),
-        unstarted: delivery(target).state.unstarted.length +
-          ledger(target).unstarted().length,
+        // A command or shell command native is running counts as work, as
+        // when the browser held its request (D106).
+        running: working(target) || ledger(target).running().length > 0,
+        unstarted: ledger(target).unstarted().length,
         stopping: stopping.has(sessionKey(target.sidecarId, target.sessionID)),
       };
     },
@@ -1097,7 +1005,9 @@ export function createSessionActions(o: {
       stopping.set(key, work.promise);
       publishStop();
       void (async () => {
-        const withdrawing = delivery(target).withdraw();
+        // Prompts OTK still holds are the ledger's: Stop retires them with
+        // the native abort and offers them back (phase 5 makes Stop a
+        // scheduler operation).
         const rpc = resources.sidecars.connection(target.sidecarId).rpc;
         const recoverShared = !!(o.recallRecords || o.takeRecalledPrompt);
         let initial: Promise<PromiseSettledResult<void>> | undefined;
@@ -1107,7 +1017,7 @@ export function createSessionActions(o: {
               ? rpc.call("session.abort", {
                 sessionID: target.sessionID,
                 recoverOutbox: true,
-              }, { owner: target.sessionID })
+              }, { owner: target.sessionID }).then(() => {})
               : actions.abort(target);
             initial = abort.then(
               () => ({ status: "fulfilled", value: undefined }),
@@ -1115,25 +1025,18 @@ export function createSessionActions(o: {
             );
           }
         }
-        // Some native RPCs settle only after execution. While waiting for the
-        // receipt, interrupt a run as soon as its authoritative evidence arrives.
+        // While this tab's own Sends are still being admitted, interrupt a
+        // run as soon as its authoritative evidence arrives.
         const release = resources.inbox(target.sidecarId).entities
-          .observeChanges(
-            interruptRunning,
-          );
-        let sends: Awaited<typeof withdrawing>;
+          .observeChanges(interruptRunning);
         try {
           interruptRunning();
-          sends = await withdrawing;
+          await admissions.settled(key);
         } finally {
           release();
         }
         const interrupt = await initial;
-        if (
-          sends.some((send) => send.state === "started") ||
-          (sends.some((send) => send.state === "unconfirmed") &&
-            working(target))
-        ) await actions.abort(target);
+        if (!initial && working(target)) await actions.abort(target);
         if (interrupt?.status === "rejected") throw interrupt.reason;
         if (recoverShared) {
           const ids = await rpc.call("session.outbox.stopped", {
@@ -1200,7 +1103,8 @@ export function createSessionActions(o: {
     info,
     directory,
     act,
-    submission,
+    send: (target, input, origin, capture) =>
+      sendComposerInput(target, input, origin, capture),
     group: (target) =>
       new IntentGroup(
         resources.sidecars.connection(target.sidecarId).rpc.intent(),
@@ -1387,4 +1291,57 @@ function isPromptAttachment(part: PromptPart): boolean {
 
 function isRecalledAttachment(part: PromptPart): boolean {
   return part.kind === "file" && part.source === "history";
+}
+
+/** The command or shell input a browser record keeps for Send again; a
+ * prompt's own record content is its input. */
+export function composerInput(input: OutboxInput): ComposerInput | undefined {
+  if (input.kind !== "command" && input.kind !== "shell") return;
+  const {
+    sessionID: _session,
+    messageID: _message,
+    afterRecall: _recall,
+    ...rest
+  } = input;
+  return rest;
+}
+
+/** This tab's ledger admissions still waiting for their receipt, per
+ * session: Stop waits for them while it watches for a run to interrupt. */
+export function createAdmissions(): {
+  track<T>(key: string, admission: Promise<T>): Promise<T>;
+  settled(key: string): Promise<void>;
+} {
+  const pending = new Map<string, Set<Promise<unknown>>>();
+  return {
+    track(key, admission) {
+      const set = pending.get(key) ?? new Set();
+      pending.set(key, set);
+      set.add(admission);
+      const done = () => {
+        set.delete(admission);
+        if (!set.size && pending.get(key) === set) pending.delete(key);
+      };
+      admission.then(done, done);
+      return admission;
+    },
+    async settled(key) {
+      for (let set = pending.get(key); set?.size; set = pending.get(key)) {
+        await Promise.allSettled([...set]);
+      }
+    },
+  };
+}
+
+/** The recalled version a Send of this record replaces: Edit keeps the
+ * record's ID, and the ledger lets a fresh Send take only the tombstone it
+ * names. */
+export function recalledVersionOf(
+  records: { get(messageID: string): unknown },
+  messageID: string,
+  retry?: { afterRecall?: string },
+): string | undefined {
+  return retry?.afterRecall ??
+    (records.get(messageID) as { afterRecall?: string } | undefined)
+      ?.afterRecall;
 }

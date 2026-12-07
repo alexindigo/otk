@@ -173,19 +173,8 @@ export function bindComposerFooter(
       ];
       return () => releases.forEach((release) => release());
     });
-    let lastFailure: string | undefined;
-    ctx.own(owner.subscribe((state) => {
-      const kind = state.picker?.kind;
-      const catalog = kind === "mode"
-        ? state.agents
-        : kind
-        ? state.models
-        : undefined;
-      const failure = catalog?.tag === "failed" ? catalog.cause : undefined;
-      const key = failure && (failure.diagnosticID ?? failure.text);
-      if (failure && key !== lastFailure) ctx.fail(failure);
-      lastFailure = key;
-    }));
+    // A failed catalog is announced by its owner, the directory catalog
+    // (addendum 2), not again by the picker that shows it.
   }
 
   let openAttach: (() => void) | undefined;

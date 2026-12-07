@@ -4,16 +4,13 @@ import { expect, test } from "../../fixtures/evidence.ts";
 import { isolatedTest } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
-import { messages, readyChips, upload } from "../../pages/composer.ts";
+import {
+  messages,
+  readyChips,
+  upload,
+  waitingLabel,
+} from "../../pages/composer.ts";
 import { primarySlot } from "../../pages/primary-action.ts";
-
-/** Prompt ledger: no bare "Queued"; a waiting prompt names its reason. */
-const waitingLabel = new RegExp(
-  "^(Waiting in opencode's queue|Sends when the current reply finishes|" +
-    "Waiting for a turn boundary to switch model or agent|" +
-    "Waiting for this session's current operation to finish|" +
-    "Waiting for opencode to reconnect|Waiting for an earlier prompt)",
-);
 
 async function waitForProvider(state: TestState, prompt: string) {
   await expect.poll(async () => {
@@ -391,7 +388,12 @@ isolatedTest.describe("native sends with held receipts", () => {
       const input = promptBox(page);
       const send = page.getByRole("button", { name: "Send", exact: true });
       const stop = page.getByRole("button", { name: "Stop", exact: true });
-      const method = mode === "shell" ? "session.shell" : "session.command";
+      // Prompt-ledger plan, addendum 1: the send is a ledger enqueue of its
+      // kind; holding its receipt holds the browser's Send.
+      const kind = mode === "shell" ? "shell" : "command";
+      const ours = (frame?: import("../../fixtures/wire.ts").Frame) =>
+        frame?.method === "session.outbox.enqueue" &&
+        (frame.params as { kind?: string } | undefined)?.kind === kind;
       const v2 = state.controller.info!.version === "2.2.6";
       const held = mode === "slash"
         ? await state.queue(["Probe response"], "held")
@@ -400,17 +402,14 @@ isolatedTest.describe("native sends with held receipts", () => {
       if (mode === "shell") await input.press("!");
       await input.fill(mode === "slash" ? "/probe stop" : command);
       const box = await primarySlot(send);
-      frames.hold((frame, request) =>
-        request?.method === method || frame.t === "content"
-      );
+      frames.hold((frame, request) => ours(request) || frame.t === "content");
       await send.click();
       await expect(stop).toBeEnabled();
       await expect(input).toBeFocused();
       await expect(send).toHaveCount(0);
       expect(await primarySlot(stop)).toEqual(box);
-      await expect.poll(() =>
-        frames.sent.some(({ frame }) => frame.method === method)
-      ).toBe(true);
+      await expect.poll(() => frames.sent.some(({ frame }) => ours(frame)))
+        .toBe(true);
       // Native command execution can finish before the command RPC returns.
       // Only release the provider, not the reply frame held by the browser.
       if (held) await state.release(held.gate);
@@ -425,7 +424,7 @@ isolatedTest.describe("native sends with held receipts", () => {
       } else {
         await expect.poll(() =>
           frames.held.some(({ request, frame }) =>
-            request?.method === method && frame.t === "request.result"
+            ours(request) && frame.t === "request.result"
           )
         ).toBe(true);
       }
@@ -433,12 +432,26 @@ isolatedTest.describe("native sends with held receipts", () => {
       await expect(input).toBeFocused();
       if (mode === "shell") await stop.click();
       frames.release();
+      if (held) {
+        // The command runs once and its reply shows; OTK no longer holds a
+        // request that would end only after it ran (addendum 1).
+        await expect(
+          page.locator("[data-role=assistant] .otk-text").filter({
+            hasText: "Probe response",
+          }),
+        ).toBeVisible({ timeout: 30_000 });
+        expect(frames.sent.filter(({ frame }) => ours(frame))).toHaveLength(1);
+      }
       if (!held) {
         await expect.poll(async () => {
           const rows = await messages(state, session.id);
+          // Prompt-ledger plan, addendum 1: OTK no longer holds the shell's
+          // request, so Stop interrupts the running shell on both lanes.
           // V2 records the background process separately from V1's bash tool.
           if (v2) {
-            return /"output":"STOP-SHELL-FINISHED/.test(JSON.stringify(rows));
+            return !/"output":"STOP-SHELL-FINISHED/.test(
+              JSON.stringify(rows),
+            ) && /STOP-SHELL-FINISHED/.test(JSON.stringify(rows));
           }
           const shell = rows.flatMap(({ parts }) => parts).find(({ tool }) =>
             tool === "bash"
@@ -447,8 +460,14 @@ isolatedTest.describe("native sends with held receipts", () => {
             ["completed", "error"].includes(shell.state.status) &&
             !/"output":"STOP-SHELL-FINISHED/.test(JSON.stringify(shell));
         }).toBe(true);
-        expect(frames.sent.filter(({ frame }) => frame.method === method))
-          .toHaveLength(1);
+        if (v2) {
+          // The interrupted shell is shown as cancelled, never finished.
+          await expect(
+            page.getByRole("button", { name: "Shell: Command cancelled" })
+              .first(),
+          ).toBeVisible();
+        }
+        expect(frames.sent.filter(({ frame }) => ours(frame))).toHaveLength(1);
         await expect(page.locator(`[data-session="${session.id}"]`))
           .toHaveAttribute("data-status", "idle");
         await expectPrompt(input, "");

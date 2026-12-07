@@ -5,12 +5,23 @@ import { entityKey, type PromptPart } from "@otk/protocol";
 import { createPromptRecords } from "../prompt-record.ts";
 import { createTranscripts } from "../transcripts.ts";
 import { emptyDraft } from "../drafts.ts";
+import { createAdmissions, recalledVersionOf } from "../session-actions.ts";
 import {
   shellEntry,
   shellFixture,
   shellInfo,
   shellTask,
 } from "./shell-fixture.ts";
+
+/** A shell command, as the composer builds it (addendum 1). */
+const shellInput = { kind: "shell", command: "ls" } as const;
+/** The ledger's receipt for an enqueued record. */
+function ledgerReceipt(params: unknown) {
+  return Promise.resolve({
+    messageID: (params as { messageID: string }).messageID,
+    state: { phase: "admitted" },
+  });
+}
 
 Deno.test("a synchronous prompt write failure prevents enqueue and retains the same draft", async () => {
   const f = shellFixture();
@@ -36,9 +47,6 @@ Deno.test("a synchronous prompt write failure prevents enqueue and retains the s
       {
         draft: content,
         promptID: original.messageID,
-        take() {
-          throw new Error("Cannot move input without a write");
-        },
       },
       "queue",
       target,
@@ -187,8 +195,9 @@ Deno.test("revert RPC never starts capture; preservation still precedes every sh
   });
   const compactEntered = Promise.withResolvers<void>();
   const compactResponse = Promise.withResolvers<null>();
-  f.reply((_server, method) => {
+  f.reply((_server, method, params) => {
     events.push(method);
+    if (method === "session.outbox.enqueue") return ledgerReceipt(params);
     if (method === "session.compact") {
       compactEntered.resolve();
       return compactResponse.promise;
@@ -223,18 +232,13 @@ Deno.test("revert RPC never starts capture; preservation still precedes every sh
   await compact;
   assertEquals(events, ["save-draft", "session.compact", "projects.visit"]);
   events.length = 0;
-  await actions.submission(target)(() => {
-    events.push("mode-specific-send");
-    return Promise.resolve({
-      state: "unconfirmed",
-      reason: "Fixture native receipt has no transcript.",
-    });
-  });
+  // A command or shell command keeps the browser's branch preparation.
+  assertEquals((await actions.send(target, shellInput)).kind, "accepted");
   assertEquals(
     events.filter((e) =>
-      ["save-draft", "mode-specific-send", "settle"].includes(e)
+      ["save-draft", "session.outbox.enqueue", "settle"].includes(e)
     ),
-    ["save-draft", "mode-specific-send"],
+    ["save-draft", "session.outbox.enqueue"],
   );
   f.resources.stop();
 });
@@ -270,13 +274,11 @@ Deno.test("failed branch preservation prevents native send and Compact", async (
     Error,
     "storage-full",
   );
-  const outcome = await actions.submission(target)(() => {
-    throw new Error("native must not run");
-  });
+  const outcome = await actions.send(target, shellInput);
   assertEquals(outcome.kind, "refused");
   assertEquals(
     f.calls.filter((c) =>
-      ["session.compact", "session.prompt"].includes(
+      ["session.compact", "session.outbox.enqueue"].includes(
         String(c[1]),
       )
     ),
@@ -285,17 +287,22 @@ Deno.test("failed branch preservation prevents native send and Compact", async (
   f.resources.stop();
 });
 
-Deno.test("a permanence choice still fences a non-outbox submission at its captured target (addendum 7)", async () => {
+Deno.test("a permanence choice still fences a command or shell send at its captured target (addendum 7)", async () => {
   const f = shellFixture(),
     target = { sidecarId: "local", sessionID: "selected" };
   f.entries("local", [shellEntry("selected")]);
   const entered = Promise.withResolvers<void>(),
     choice = Promise.withResolvers<client.BranchSendPermit>();
-  f.reply((_id, method) =>
-    Promise.resolve(
+  const enqueued: string[] = [];
+  f.reply((_id, method, params) => {
+    if (method === "session.outbox.enqueue") {
+      enqueued.push((params as { sessionID: string }).sessionID);
+      return ledgerReceipt(params);
+    }
+    return Promise.resolve(
       method === "tasks.create" ? shellTask("task", ["selected"]) : null,
-    )
-  );
+    );
+  });
   const actions = client.createSessionActions({
     ...f,
     branchHistory: {
@@ -308,22 +315,18 @@ Deno.test("a permanence choice still fences a non-outbox submission at its captu
       },
     },
   });
-  let dispatched = false;
-  const sending = actions.submission(target)((_opts, dispatch) => {
-    dispatch();
-    dispatched = true;
-    return Promise.resolve(null);
-  });
+  const sending = actions.send(target, shellInput);
   await entered.promise;
+  // The record is Sending while the choice is open; nothing is enqueued.
   assertEquals(
-    actions.delivery(target).state.receipts.map((receipt) => receipt.phase),
-    ["submitted"],
+    f.prompts.snapshot().map((row) => row.phase),
+    ["sending"],
   );
-  assertEquals(dispatched, false);
+  assertEquals(enqueued, []);
   f.session.state.selection = { sidecarId: "local", sessionID: "other" };
   choice.resolve({ target });
-  await sending;
-  assertEquals(dispatched, true);
+  assertEquals((await sending).kind, "accepted");
+  assertEquals(enqueued, ["selected"]);
   actions.dispose();
   f.resources.stop();
 });
@@ -389,7 +392,7 @@ Deno.test("addendum 7: a parked branch read does not gate ordinary Send or repla
   }
 });
 
-Deno.test("a custody refusal publishes once without providing a mutation replay", async () => {
+Deno.test("a refused Send shows once, on its own record, with no notice or branch read", async () => {
   const f = shellFixture(),
     target = { sidecarId: "local", sessionID: "selected" };
   f.entries("local", [shellEntry("selected")]);
@@ -442,10 +445,11 @@ Deno.test("a custody refusal publishes once without providing a mutation replay"
       text: "Retained prompt",
     }], {});
     assertEquals(outcome.kind, "refused");
-    assertEquals(notices.length, 1);
-    assertEquals(notices[0].action, undefined);
     await new Promise((resolve) => setTimeout(resolve, 0));
-    assertEquals(notices[0].failure?.reason, "Native send refused");
+    // The record is the one outlet: its bubble says Not sent (D116); no
+    // notice and no request feedback repeat it.
+    assertEquals(f.prompts.snapshot().map((row) => row.phase), ["not-sent"]);
+    assertEquals(notices, []);
     assertEquals(visible, 0);
     assertEquals(attempts, 0); // Addendum 7: no branch read for outbox Send.
     assertEquals(
@@ -460,18 +464,19 @@ Deno.test("a custody refusal publishes once without providing a mutation replay"
 });
 
 for (const kind of ["revert", "restore"] as const) {
-  Deno.test(`non-outbox submission still waits for the captured ${kind} mutation (addendum 7)`, async () => {
+  Deno.test(`a command or shell send still waits for the captured ${kind} mutation (addendum 7)`, async () => {
     const f = shellFixture();
     const target = { sidecarId: "local", sessionID: "selected" };
     f.entries("local", [shellEntry("selected")]);
     const entered = Promise.withResolvers<void>();
     const native = Promise.withResolvers<ReturnType<typeof shellInfo>>();
     let preserving = false;
-    f.reply((_id, method) => {
+    f.reply((_id, method, params) => {
       if (method === `session.${kind}`) {
         entered.resolve();
         return native.promise;
       }
+      if (method === "session.outbox.enqueue") return ledgerReceipt(params);
       return Promise.resolve(
         method === "tasks.create" ? shellTask("task", ["selected"]) : null,
       );
@@ -492,22 +497,22 @@ for (const kind of ["revert", "restore"] as const) {
       ? actions.revert(target, "boundary")
       : actions.restore(target);
     await entered.promise;
-    const sending = actions.submission(target)(() => Promise.resolve(null));
+    const sending = actions.send(target, shellInput);
     await new Promise((resolve) => setTimeout(resolve, 0));
     const beforeSettlement = preserving;
-    const receipts = [...actions.delivery(target).state.receipts];
+    const phases = f.prompts.snapshot().map((row) => row.phase);
     native.resolve(shellInfo("selected"));
     await changing;
-    await sending;
+    assertEquals((await sending).kind, "accepted");
     assertEquals(preserving, true);
     actions.dispose();
     f.resources.stop();
     assertEquals(beforeSettlement, false);
-    assertEquals(receipts.map(({ phase }) => phase), ["submitted"]);
+    assertEquals(phases, ["sending"]);
   });
 }
 
-Deno.test("non-outbox submission still joins the revert owner's publication wait (addendum 7)", async () => {
+Deno.test("a command or shell send still joins the revert owner's publication wait (addendum 7)", async () => {
   const f = shellFixture(),
     target = { sidecarId: "local", sessionID: "selected" };
   f.entries("local", [shellEntry("selected")]);
@@ -526,16 +531,18 @@ Deno.test("non-outbox submission still joins the revert owner's publication wait
       },
     },
   });
-  f.reply((_id, method) =>
-    Promise.resolve(
-      method === "tasks.create" ? shellTask("task", ["selected"]) : null,
-    )
+  f.reply((_id, method, params) =>
+    method === "session.outbox.enqueue"
+      ? ledgerReceipt(params)
+      : Promise.resolve(
+        method === "tasks.create" ? shellTask("task", ["selected"]) : null,
+      )
   );
-  const sending = actions.submission(target)(() => Promise.resolve(null));
+  const sending = actions.send(target, shellInput);
   await new Promise((resolve) => setTimeout(resolve, 0));
   const admittedEarly = preserving;
   ready.resolve();
-  await sending;
+  assertEquals((await sending).kind, "accepted");
   actions.dispose();
   f.resources.stop();
   assertEquals(admittedEarly, false);
@@ -807,19 +814,21 @@ Deno.test("Stop interrupts a run that appears while its submission receipt is pe
   f.entries("local", [shellEntry("selected")]);
   const target = { sidecarId: "local", sessionID: "selected" };
   const interrupted = Promise.withResolvers<void>();
-  const closing = Promise.withResolvers<null>();
-  f.reply((_sidecar, method) => {
+  const closing = Promise.withResolvers<void>();
+  f.reply((_sidecar, method, params) => {
     if (method === "session.abort") interrupted.resolve();
+    if (method === "session.outbox.enqueue") {
+      return closing.promise.then(() => ledgerReceipt(params));
+    }
     return Promise.resolve(null);
   });
-  const sending = actions.delivery(target).send(
-    (dispatch) => {
-      dispatch();
-      return closing.promise;
-    },
-    undefined,
-    "no-native-identity",
-  );
+  const sending = actions.send(target, shellInput);
+  for (
+    let i = 0;
+    i < 20 &&
+    !f.calls.some(([, method]) => method === "session.outbox.enqueue");
+    i++
+  ) await new Promise((resolve) => setTimeout(resolve, 0));
   const stopping = actions.stop(target);
   const counts = { working: 1, blocked: 0, finished: 0, unseen: 0 };
   f.resources.receive("local", {
@@ -848,9 +857,9 @@ Deno.test("Stop interrupts a run that appears while its submission receipt is pe
     },
   });
   await interrupted.promise;
-  closing.resolve(null);
+  closing.resolve();
   await stopping;
-  assertEquals((await sending).kind, "unconfirmed");
+  assertEquals((await sending).kind, "accepted");
   assertEquals(
     f.calls.filter(([, method]) => method === "session.withdraw"),
     [],
@@ -918,9 +927,7 @@ Deno.test("session actions prompt captures invocation target and enters submissi
     model: { provider: "p", model: "m" },
     variant: "high",
   });
-  const captured =
-    actions.delivery({ sidecarId: "local", sessionID: "selected" }).state
-      .receipts[0];
+  const [captured] = f.prompts.snapshot();
   assertMatch(captured.messageID!, /^msg_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
   await admitted.promise;
   f.session.state.selection = { sidecarId: "remote", sessionID: "newer" };
@@ -1079,4 +1086,36 @@ Deno.test("session actions location and membership share the scoped human task o
     sessionID: "middle",
   });
   f.resources.stop();
+});
+
+Deno.test("admissions: Stop waits for every admission of its session, including one tracked while waiting", async () => {
+  const admissions = createAdmissions();
+  const first = Promise.withResolvers<void>(),
+    second = Promise.withResolvers<void>();
+  void admissions.track("a", first.promise);
+  void admissions.track("b", new Promise<void>(() => {}));
+  let settled = false;
+  const waiting = admissions.settled("a").then(() => settled = true);
+  void admissions.track("a", second.promise);
+  first.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assertEquals(settled, false);
+  second.reject(new Error("refused"));
+  await waiting;
+  assertEquals(settled, true);
+  await admissions.settled("none");
+});
+
+Deno.test("a Send after Edit names the recalled version it replaces, for every kind", () => {
+  const rows = new Map<string, { afterRecall?: string }>([
+    ["msg_edited", { afterRecall: "a".repeat(64) }],
+    ["msg_fresh", {}],
+  ]);
+  const records = { get: (id: string) => rows.get(id) };
+  assertEquals(recalledVersionOf(records, "msg_edited"), "a".repeat(64));
+  assertEquals(recalledVersionOf(records, "msg_fresh"), undefined);
+  assertEquals(
+    recalledVersionOf(records, "msg_fresh", { afterRecall: "b".repeat(64) }),
+    "b".repeat(64),
+  );
 });

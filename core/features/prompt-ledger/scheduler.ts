@@ -18,6 +18,8 @@ export interface SessionFacts {
 export interface SchedulingRecord {
   messageID: string;
   intent: "queue" | "steer";
+  /** Commands and shell are handed over at once (addendum 1). */
+  kind?: "prompt" | "command" | "shell";
   state: LedgerState;
 }
 
@@ -52,6 +54,7 @@ const sessionWide = new Set<WaitReason>([
   "waiting-for-user",
   "current-reply",
   "session-operation",
+  "shell-running",
 ]);
 
 /** A prompt behind a held one waits for the same session condition, or for
@@ -60,6 +63,20 @@ export function inherited(earlier: LedgerState): WaitReason {
   return earlier.phase === "waiting" && sessionWide.has(earlier.reason)
     ? earlier.reason
     : "earlier-prompt";
+}
+
+/** Behind a handoff in flight: a running shell command is named, since
+ * native runs it outside a session turn and would not order input after it
+ * (addendum 1, decision on 2.x shells). */
+export function inFlightReason(
+  flight: Pick<SchedulingRecord, "kind">,
+): WaitReason {
+  return flight.kind === "shell" ? "shell-running" : "earlier-prompt";
+}
+
+/** Commands and shell are native operations, not queued prompts. */
+export function handedAtOnce(record: Pick<SchedulingRecord, "kind">): boolean {
+  return record.kind === "command" || record.kind === "shell";
 }
 
 /** Decide one record from the adapter's declared capability and the facts
@@ -84,9 +101,11 @@ export function decideDelivery(
     return { kind: "hold", reason: "session-unavailable" };
   }
   // One operation in flight per session keeps native admission in order.
-  if (earlier.some(({ state }) => state.phase === "handed")) {
-    return { kind: "hold", reason: "earlier-prompt" };
-  }
+  const flight = earlier.find(({ state }) => state.phase === "handed");
+  if (flight) return { kind: "hold", reason: inFlightReason(flight) };
+  // A command or shell command is never held behind a reply, the queue or a
+  // pending question: it goes now, as before it joined the ledger.
+  if (handedAtOnce(record)) return { kind: "hand", mode: "idle" };
   const steer = record.intent === "steer" && capability.steer;
   // A Queue prompt never overtakes an earlier prompt OTK still holds. An
   // explicit Steer may, as before.

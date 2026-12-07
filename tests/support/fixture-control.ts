@@ -268,6 +268,7 @@ export interface Commands {
       | "permission-read"
       | "model-catalog"
       | "question-answered-native"
+      | "sidebar-run-clock"
       | "visual-terminal-paste"
       | "delayed-native-read"
       | "delayed-native-agents"
@@ -562,6 +563,7 @@ export function request(value: unknown): ControlRequest {
           "permission-read",
           "model-catalog",
           "question-answered-native",
+          "sidebar-run-clock",
           "visual-terminal-paste",
           "delayed-native-read",
           "delayed-native-agents",

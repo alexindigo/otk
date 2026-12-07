@@ -14,8 +14,6 @@ import type {
   LiveWorkOwner,
   ModelCatalogOwner,
   QuestionResponse,
-  SessionDelivery,
-  SessionSubmission,
   ToolCompletionSource,
   TrailModel,
 } from "@otk/client";
@@ -68,7 +66,6 @@ export interface SessionPorts {
   trail?(): TrailModel | undefined;
   liveWork?: LiveWorkOwner;
   liveClock?: LiveClock;
-  delivery?: SessionDelivery;
   /** The session's Prompt Ledger projection: every normal prompt's bubble. */
   ledger?: import("@otk/client").PromptLedgerView;
   stopHelper?(id: string): Promise<void>;
@@ -84,8 +81,14 @@ export interface SessionPorts {
   prefs(): Preferences;
   dirty(owner: string, value: boolean, input?: string): void;
   act<T>(action: () => Promise<T>): Promise<T>;
-  /** Session-bound admission; tab persistence and visit do not gate dispatch. */
-  submit: SessionSubmission;
+  /** A slash command, skill or shell command into the Prompt Ledger, from its
+   * composer draft when it has one (addendum 1). Tab persistence and visit do
+   * not gate dispatch. */
+  send(
+    input: import("@otk/protocol").ComposerInput,
+    origin?: import("@otk/protocol").RequestOrigin,
+    capture?: import("@otk/client").DraftSendCapture,
+  ): Promise<import("@otk/client").SendOutcome>;
   history(): Promise<HistoryEntry[]>;
   attachments(parts: PromptPart[]): Promise<PromptPart[]>;
   compact?(model: ModelRef): Promise<void>;

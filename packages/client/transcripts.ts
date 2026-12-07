@@ -12,8 +12,8 @@ import type { SidecarConnection } from "./connection.ts";
 import { sessionKey } from "./index.ts";
 import type { IndexChanges } from "./index.ts";
 import { createTranscript, type TranscriptOwner } from "./transcript.ts";
+import { createSessionVerdicts } from "./session-verdicts.ts";
 import { createState, type StateFactory } from "./state.ts";
-import { presentFailure } from "./failure-features.ts";
 
 export type {
   TranscriptGapState,
@@ -45,29 +45,11 @@ export interface TranscriptClock {
   set(run: () => void, ms: number): unknown;
   clear(timer: unknown): void;
 }
-type SavedSend =
-  & Pick<
-    import("./pending-send.ts").PendingSend,
-    "intent" | "message" | "phase" | "dispatched"
-  >
-  & {
-    failure?: import("@otk/protocol").PublicFailure;
-  };
-type SavedTranscript = { target: BodyTarget; sends: SavedSend[] };
 export interface TranscriptsOwner {
   created(
     sidecarId: string,
     receipt: import("@otk/protocol").ContentSession,
   ): void;
-  snapshot(): unknown;
-  restore(
-    value: unknown,
-    resume: (
-      target: BodyTarget,
-      send: import("./pending-send.ts").PendingSend,
-    ) => void,
-    hasServer: (sidecarId: string) => boolean,
-  ): number;
   setDemand(value: TranscriptDemand): void;
   interact(scope: ScopeRef): void;
   preload(
@@ -135,7 +117,6 @@ export function createTranscripts(o: {
   >();
   const scopes = new Map<string, Scope>(),
     policies = new Map<string, MessagePolicy>();
-  const detached = new Map<string, SavedTranscript>();
   const queue: Job[] = [], active = new Map<string, number>();
   const queued = new Map<string, number>(),
     priorities = new Map<string, number>();
@@ -148,6 +129,12 @@ export function createTranscripts(o: {
     release(): void;
   }>();
   let scopeWarm = new Map<string, BodyTarget>(), applying = false;
+  // The sidecar's Session Directory refusals: a refused session leaves warm
+  // supervision at once (it stays visible) and is never read again here.
+  const verdicts = createSessionVerdicts(o.entry, (target) => {
+    supervision.get(target.sidecarId)?.retained.delete(target.sessionID);
+    if (!applying) queueMicrotask(() => !stopped && applyTemperature(target));
+  });
   const policy = (server: string) =>
     policies.get(server) ?? o.connection(server).messages;
   const rank = (id: string) => priorities.get(id) ?? Infinity;
@@ -238,6 +225,7 @@ export function createTranscripts(o: {
           o.disclosures,
           o.retireScope,
           o.reportOperation,
+          verdicts,
         ),
       };
       resources.set(key(target), value);
@@ -252,7 +240,10 @@ export function createTranscripts(o: {
     // sidecar and adds selection to those canonical verdicts.
     const retained = !!o.entities && (selected ||
       supervision.get(target.sidecarId)?.retained.has(target.sessionID));
-    if (o.entry(target.sidecarId, target.sessionID)?.deleted) {
+    if (
+      o.entry(target.sidecarId, target.sessionID)?.deleted ||
+      !selected && verdicts.refused(target) !== undefined
+    ) {
       resources.get(id)?.owner.temperature("cold", false);
       return;
     }
@@ -300,7 +291,9 @@ export function createTranscripts(o: {
         for (const id of pending) {
           const keep = (next?.has(id) ??
             entityRetainsTranscript(entities.get(entityKey("session", id)))) &&
-            !o.entry(server, id)?.deleted;
+            !o.entry(server, id)?.deleted &&
+            verdicts.refused({ sidecarId: server, sessionID: id }) ===
+              undefined;
           if (keep === retained.has(id)) continue;
           if (keep) retained.add(id);
           else retained.delete(id);
@@ -390,48 +383,6 @@ export function createTranscripts(o: {
       }
     },
     attachServer,
-    snapshot: () => [
-      ...detached.values(),
-      ...[...resources.values()].flatMap(({ target, owner }) => {
-        const sends = owner.projection.pendingSends().map((
-          { intent, message, phase, dispatched, feedback },
-        ) => ({
-          intent,
-          message,
-          phase,
-          dispatched,
-          failure: feedback?.failure?.value,
-        }));
-        return sends.length ? [{ target, sends }] : [];
-      }),
-    ],
-    restore(value, resume, hasServer) {
-      let unavailable = 0;
-      for (const saved of value as SavedTranscript[]) {
-        const { target, sends } = saved;
-        if (!hasServer(target.sidecarId)) {
-          detached.set(key(target), saved);
-          unavailable += sends.length;
-          continue;
-        }
-        detached.delete(key(target));
-        const owner = resource(target);
-        for (const send of sends) {
-          const restored = {
-            ...send,
-            feedback: send.failure
-              ? presentFailure(send.failure, {
-                surface: "record",
-                view: target,
-              })
-              : undefined,
-          };
-          owner.send?.(restored);
-          resume(target, restored);
-        }
-      }
-      return unavailable;
-    },
     setDemand(value) {
       if (stopped) return;
       const previous = demand;

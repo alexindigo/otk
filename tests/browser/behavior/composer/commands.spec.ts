@@ -43,27 +43,30 @@ test("composer.native-project-mcp-skill-slash-multiline-and-dirty-new", {
   ).toContainText("continued arguments");
   if (state.controller.info!.version.startsWith("2.")) {
     await expectPrompt(prompt(page), "");
-    await expect(page.getByRole("button", { name: "Check send", exact: true }))
-      .toBeVisible();
     try {
-      const uncertainty = page.locator(".otk-toast").filter({
-        hasText: "did not provide a way to confirm its message",
-      });
-      await expect(uncertainty).toHaveCount(1);
+      // Prompt-ledger plan (D119): the command ran, so it is Started; native
+      // names no message for it, and nothing offers to check or resend it.
       await expect(
-        page.locator(".otk-composer-notice").filter({
-          hasText: "did not provide a way to confirm its message",
+        page.locator("[data-role=user] .otk-text").filter({
+          hasText: "COMMAND-FIXTURE inline args",
         }),
-      ).toHaveCount(0);
-      await uncertainty.getByRole("button", { name: "Dismiss notification" })
-        .click();
+      ).toHaveCount(1);
       await expect(
         page.getByRole("button", { name: "Check send", exact: true }),
       ).toHaveCount(0);
+      await expect(
+        page.locator(".otk-toast").filter({
+          hasText: "did not provide a way to confirm its message",
+        }),
+      ).toHaveCount(0);
     } finally {
       const requests = frames.sent.map(({ frame }) => frame).filter((frame) =>
-        ["session.command", "session.prompt", "projects.visit", "tasks.create"]
-          .includes(frame.method ?? "")
+        [
+          "session.outbox.enqueue",
+          "session.prompt",
+          "projects.visit",
+          "tasks.create",
+        ].includes(frame.method ?? "")
       );
       const keys = new Set(requests.map((frame) => frame.ref?.key));
       await info.attach("command-outcome-boundaries", {
@@ -90,14 +93,12 @@ test("composer.native-project-mcp-skill-slash-multiline-and-dirty-new", {
   // skill is a plugin record. Its prose needs the measured viewport after
   // disclosure, not just a mounted header and body shell.
   if (state.controller.info!.version.startsWith("2.")) {
-    const skillUncertainty = page.locator(".otk-toast").filter({
-      hasText:
-        "opencode completed the skill, but did not provide a way to confirm its message",
-    });
-    await expect(skillUncertainty).toHaveCount(1);
-    await skillUncertainty.getByRole("button", { name: "Dismiss notification" })
-      .click();
-    await expect(skillUncertainty).toHaveCount(0);
+    // D119: the skill ran; no false "could not confirm" notice.
+    await expect(
+      page.locator(".otk-toast").filter({
+        hasText: "did not provide a way to confirm its message",
+      }),
+    ).toHaveCount(0);
     const skill = '[data-native-record="opencode-v2/skill"]';
     await readRecordBody(page, skill);
     await expect(page.locator(`${skill} .otk-tool-body`)).toContainText(
@@ -283,8 +284,83 @@ for (const origin of ["keyboard", "button"] as const) {
 
 test.describe("long command", () => {
   test.use({ profile: "composer-long-command" });
+  // Prompt-ledger plan, addendum 1 decision on 2.x commands: OTK never holds
+  // a person's prompt behind a running command. Native's queue orders it.
+  // opencode 1.x has no native queue: OTK holds the prompt with its reason.
   test(
-    "composer.long-slash-retains-unconfirmed-and-newer-draft-until-real-completion",
+    "composer.prompt-during-long-command-reaches-native-queue-at-once",
+    { tag: ["@composer", "@isolated", "@duration"] },
+    async ({ isolatedState: state, page }) => {
+      const isV2 = state.controller.info!.version.startsWith("2.");
+      test.setTimeout(120_000);
+      const held = await state.controller.call<{ gate: string }>(
+        "queueScript",
+        {
+          lease: state.lease.lease,
+          chunks: ["Long slash ", "finished."],
+          delay: 16000,
+          gate: "held",
+        },
+      );
+      const session = await state.native<{ id: string }>("/session", "POST", {
+        title: "Prompt during a long command",
+      });
+      await openSession(state, page, session.id);
+      await prompt(page).fill("/probe still running");
+      await prompt(page).press("Enter");
+      await expect(page.locator("[data-role=user] .otk-text")).toContainText(
+        "LONG-COMMAND still running",
+      );
+      await expect(composerSend(page)).toHaveAccessibleName("Stop");
+      const followUp = "Follow up while the command still runs.";
+      await state.queue(["The follow-up ran after the command."]);
+      await prompt(page).fill(followUp);
+      await composerSend(page).click();
+      const bubble = page.locator("[data-role=user]").filter({
+        hasText: followUp,
+      });
+      if (isV2) {
+        // Handed to native's queue at once, while the command is still held.
+        await expect(bubble.getByText(/^Waiting in opencode's queue/))
+          .toBeVisible();
+        await expect.poll(async () =>
+          (await state.native<{ id: string }[]>(
+            `/session/${session.id}/inbox`,
+          )).length
+        ).toBeGreaterThan(0);
+      } else {
+        // OTK holds it behind the command's reply.
+        await expect(bubble.locator(".otk-send-meta")).toHaveText(
+          "Sends when the current reply finishes (opencode 1.x can't queue). Recall works until then.",
+        );
+        expect(JSON.stringify(await messages(state, session.id))).not
+          .toContain(followUp);
+      }
+      await expect(page.locator("[data-role=assistant] .otk-text"))
+        .toHaveCount(0);
+      await state.release(held.gate);
+      // The scripted command reply finishes after its own delay.
+      await expect(
+        page.locator("[data-role=assistant] .otk-text").filter({
+          hasText: "Long slash finished.",
+        }),
+      ).toBeVisible({ timeout: 60_000 });
+      await reply(
+        state,
+        page,
+        session.id,
+        "The follow-up ran after the command.",
+      );
+      const texts = await page.locator("[data-role=assistant] .otk-text")
+        .allTextContents();
+      expect(texts).toEqual([
+        "Long slash finished.",
+        "The follow-up ran after the command.",
+      ]);
+    },
+  );
+  test(
+    "composer.long-slash-keeps-one-bubble-and-newer-draft-until-real-completion",
     { tag: ["@composer", "@isolated", "@duration"] },
     async ({ isolatedState: state, page }) => {
       test.setTimeout(120_000);
@@ -304,13 +380,13 @@ test.describe("long command", () => {
       await prompt(page).fill("/probe multiline\narguments");
       await prompt(page).press("Enter");
       await expectPrompt(prompt(page), "");
+      // Prompt-ledger plan, addendum 1 and D119: the command is one record
+      // with one bubble; on opencode 2.x native's message is that bubble.
+      await expect(page.locator("[data-role=user] .otk-text")).toHaveCount(1);
       await expect(page.locator("[data-role=user] .otk-text")).toContainText(
         "LONG-COMMAND multiline",
       );
-      await expect(composerSend(page)).toHaveAccessibleDescription(
-        /Running command/,
-      );
-      // D106: the pending command keeps one control, with its Stop face.
+      // D106: the running command keeps one control, with its Stop face.
       await expect(composerSend(page)).toHaveCount(1);
       await expect(composerSend(page)).toHaveAccessibleName("Stop");
       await expect(composerStop(page)).toBeEnabled();
@@ -318,12 +394,9 @@ test.describe("long command", () => {
       await expect(prompt(page)).toBeEditable();
       await expect(page.locator(".otk-composer-dock [role=alert]"))
         .toHaveCount(0);
-      // A new draft returns the control to Send without settling the command RPC.
+      // A new draft returns the control to Send; OTK no longer holds the
+      // command's request, so nothing blocks the next Send.
       await expect(composerSend(page)).toHaveAccessibleName("Send");
-      await expectPrimaryBlocked(
-        composerSend(page),
-        "Previous message still sending",
-      );
       await state.release(held.gate);
       await expect(page.locator("[data-role=assistant] .otk-text")).toHaveText(
         "Long slash finished.",

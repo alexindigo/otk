@@ -9,19 +9,12 @@ import {
   readyChips,
   reply,
   upload,
+  waitingLabel,
 } from "../../pages/composer.ts";
 import {
   captureParagraph,
   paragraphTop,
 } from "../../pages/paragraph-source.ts";
-
-/** Prompt ledger: no bare "Queued"; a waiting prompt names its reason. */
-const waitingLabel = new RegExp(
-  "^(Waiting in opencode's queue|Sends when the current reply finishes|" +
-    "Waiting for a turn boundary to switch model or agent|" +
-    "Waiting for this session's current operation to finish|" +
-    "Waiting for opencode to reconnect|Waiting for an earlier prompt)",
-);
 
 test("composer.send-is-independent-of-view-receipt", {
   tag: ["@composer", "@messages"],

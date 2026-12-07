@@ -216,7 +216,7 @@ export function register(
           assertUncontestedRecovery(ctx, record);
           const expected = renameIntent.restore(record);
           const target = recoveryTarget(ctx, record, expected.sessionID);
-          const current = await target.harness.core.getSession(
+          const current = await ctx.sessionReads.for(target).getSession(
             expected.sessionID,
             execution.signal,
           );

@@ -22,13 +22,10 @@ const skillPorts = [
   "mount",
   "fail",
   "commands",
-  "submit",
+  "send",
   "ready",
   "nextSelection",
   "change",
-  "attachments",
-  "rpc",
-  "sessionID",
 ] as const;
 
 export function registerSkillsPrompt(prompt: PromptRegistry): void {

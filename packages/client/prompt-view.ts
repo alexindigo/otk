@@ -37,6 +37,9 @@ export interface PromptViewSource {
 
 export interface PromptView {
   label?: string;
+  /** The delivery state in words, for the bubble's accessible description,
+   * also when no label is shown. */
+  description?: string;
   /** In-flight work the user is waiting on: show the activity indicator. */
   unsettled: boolean;
   /** The prompt waits for its turn (held by OTK or in opencode's queue). */
@@ -89,11 +92,26 @@ export function recallLimit(
   }
 }
 
+/** Axiom 4: a bubble names its delivery only while that needs the person's
+ * attention. Once the prompt started (or finished, or came back), no label:
+ * the state stays in the record and the accessible description. */
+export function deliveryLabel(
+  state: LedgerState,
+  intent: "queue" | "steer" = "queue",
+): string | undefined {
+  if (
+    state.phase === "started" || state.phase === "withdrawn" ||
+    state.phase === "settled" && state.result === "ok"
+  ) return;
+  return ledgerLabel(state, intent);
+}
+
 function ledgerView(source: PromptViewSource, item: OutboxItem): PromptView {
   const { state } = item;
   const acting = !!source.acting;
   const failed = state.phase === "settled" && state.result === "failed";
   const consent = state.phase === "waiting" && state.reason === "consent";
+  // Input coming back to the composer reads as Edit (packet 1 addendum 2).
   const editLike = failed || consent;
   // The ledger says what it would accept; the limit only explains a refusal.
   const recall = acting
@@ -125,7 +143,8 @@ function ledgerView(source: PromptViewSource, item: OutboxItem): PromptView {
       ? "Recalling"
       : notice
       ? undefined
-      : ledgerLabel(state, item.intent),
+      : deliveryLabel(state, item.intent),
+    description: ledgerLabel(state, item.intent),
     unsettled: acting || state.phase === "handed",
     ...(waitsForTurn(state) && !acting && !notice ? { waiting: true } : {}),
     ...(notice ? { notice } : {}),

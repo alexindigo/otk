@@ -14,6 +14,12 @@ export const heldTranscriptsMigrations: FeatureMigrations = {
   }, {
     version: 2,
     sql: new URL("./migrations/held-transcripts/002.sql", import.meta.url),
+  }, {
+    version: 3,
+    sql: new URL("./migrations/held-transcripts/003.sql", import.meta.url),
+  }, {
+    version: 4,
+    sql: new URL("./migrations/held-transcripts/004.sql", import.meta.url),
   }],
 };
 

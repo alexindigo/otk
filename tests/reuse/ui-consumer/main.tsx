@@ -2,6 +2,7 @@
 import { createEffect, createSignal, type Element, For, Show } from "solid-js";
 import { render } from "@solidjs/web";
 import {
+  clearDraft,
   CommandHub,
   createDisclosures,
   createDrafts,
@@ -10,6 +11,7 @@ import {
   SidecarConnection,
 } from "@otk/client";
 import {
+  ascendingID,
   booleanPreference,
   type CapabilityName,
   createPreferences,
@@ -60,8 +62,8 @@ import "@fontsource/ibm-plex-sans/400.css";
 import "@fontsource/ibm-plex-sans/500.css";
 import "@fontsource/ibm-plex-sans/600.css";
 import SharedControls, {
-  deliverFixturePrompt,
   ErrorBoundaries,
+  fixtureLedgerReceipt,
   Indicators,
   InteractionFailures,
   LayoutControls,
@@ -300,7 +302,7 @@ function ChildNavigation(): Element {
     prefs: () => DEFAULT_PREFS,
     dirty() {},
     act: (action) => action(),
-    submit: () => Promise.reject(new Error("No submission expected")),
+    send: () => Promise.reject(new Error("No submission expected")),
     history: () => Promise.resolve([]),
     attachments: (parts) => Promise.resolve(parts),
   };
@@ -508,7 +510,6 @@ function Consumer(): Element {
     sessionID: "session",
     directory: () => Promise.resolve(""),
     inbox: { visit: () => Promise.resolve() },
-    delivery: { send: deliverFixturePrompt },
   });
   const call = (): ExternalCall => ({
     tool: "external",
@@ -677,7 +678,7 @@ function Consumer(): Element {
               prefs,
               dirty: () => {},
               act: (action) => action(),
-              submit,
+              send: () => Promise.reject(new Error("No command expected")),
               history: () => Promise.resolve([]),
               attachments: (parts) => Promise.resolve(parts),
             }}
@@ -688,16 +689,19 @@ function Consumer(): Element {
               captureSend={(draft) => drafts.captureSend("session", draft)}
               connected
               onSubmit={async (parts, _mode, _selection, capture) => {
-                await submit(
+                const outcome = await submit(
                   (_options, dispatch, messageID) => {
                     dispatch();
                     setSubmitted(JSON.stringify(parts));
-                    return Promise.resolve({ messageID, state: "accepted" });
+                    return Promise.resolve(fixtureLedgerReceipt(messageID));
                   },
+                  ascendingID("msg"),
                   "composer",
-                  undefined,
                   capture,
                 );
+                if (outcome.kind === "accepted") {
+                  drafts.writer("session")(clearDraft);
+                }
               }}
               activity={() => ({ running: false, unstarted: 0 })}
               onStop={async () => {}}

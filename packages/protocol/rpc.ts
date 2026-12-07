@@ -42,7 +42,17 @@ export const coreRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
   "session.children": { kind: "read", pending: "Loading sessions" },
   "sessions.list": { kind: "read", pending: "Loading sessions" },
   "sessions.identities": { kind: "read", pending: "Checking session" },
-  "session.messages": { kind: "read", pending: "Loading messages" },
+  // The transcript owns its read failures and their notices (plan decision 3).
+  "session.messages": {
+    kind: "read",
+    pending: "Loading messages",
+    presentation: "feature-owned",
+  },
+  "sessions.acknowledgeMissing": {
+    kind: "mutation",
+    pending: "Dismissing notice",
+    presentation: "bookkeeping",
+  },
   "session.create": { kind: "mutation", pending: "Creating session" },
   "session.prompt": { kind: "mutation", pending: "Sending prompt" },
   "session.outbox.enqueue": {
@@ -350,6 +360,11 @@ export interface RpcMethods
     params: { sessionID: string; purpose?: "send" };
     result: ContentSession & { load: import("./session-list.ts").LoadCoverage };
   };
+  /** Store a notice dismissal on the Session Directory's missing verdict. */
+  "sessions.acknowledgeMissing": {
+    params: { sessionID: string; revision: string };
+    result: boolean;
+  };
   "sessions.list": {
     params: import("./session-list.ts").SessionListInput;
     result: import("./session-list.ts").SessionListPage;
@@ -379,7 +394,7 @@ export interface RpcMethods
   };
   "session.prompt": { params: PromptInput; result: PromptReceipt | null };
   "session.outbox.enqueue": {
-    params: import("./prompt-outbox.ts").OutboxPrompt;
+    params: import("./prompt-outbox.ts").OutboxInput;
     result: import("./prompt-outbox.ts").OutboxWriteReceipt;
   };
   "session.outbox.recall": {
@@ -392,7 +407,7 @@ export interface RpcMethods
   };
   "session.outbox.input": {
     params: import("./prompt-outbox.ts").OutboxID;
-    result: import("./prompt-outbox.ts").OutboxPrompt | null;
+    result: import("./prompt-outbox.ts").OutboxInput | null;
   };
   "session.outbox.stopped": { params: { sessionID: string }; result: string[] };
   "session.outbox.status": {

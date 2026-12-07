@@ -72,6 +72,18 @@ export interface FailureFacts {
   origin?: RequestOrigin | "session";
   /** The producer has retained the full failure at this transcript identity. */
   record?: { messageID: string; label?: string };
+  /** The cause owner's revision of this failure; a notice dismissal is
+   * stored on the cause against it. */
+  revision?: string;
+  /** The cause owner already holds a dismissal of this revision. */
+  acknowledged?: true;
+}
+/** The Session Directory's refusal in words, agreeing with how many sessions
+ * one notice is about. The single source for both forms. */
+export function sessionMissingReason(count: number): string {
+  return count === 1
+    ? "That session is no longer available."
+    : "Those sessions are no longer available.";
 }
 /** Admission expiry is not a missing result and never authorizes replaying a mutation. */
 export const REQUEST_WINDOW_EXPIRED_FACTS = {
