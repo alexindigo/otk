@@ -3,6 +3,7 @@ import type { ComponentProps } from "solid-js";
 import { SurfaceDisclosure } from "../../Disclosure.tsx";
 
 export default function TerminalControl(props: {
+  present: boolean;
   expanded: boolean;
   target?: string;
   disabled: boolean;
@@ -17,6 +18,7 @@ export default function TerminalControl(props: {
       face="visibility"
       preservePointerFocus={props.focused}
       class="otk-icon-button"
+      highlighted={props.present}
       label={props.expanded ? "Hide terminal" : "Open terminal"}
       hint={props.hint}
       port={{

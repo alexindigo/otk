@@ -1,4 +1,32 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { RememberedOutcome } from "@otk/protocol";
+
+export function rememberedProjectAction(outcome?: RememberedOutcome):
+  | { kind: "select" }
+  | { kind: "retain" }
+  | { kind: "fallback"; notice?: string } {
+  switch (outcome) {
+    case "unproven":
+    case "ownerUnavailable":
+      return { kind: "retain" } as const;
+    case "outOfProject":
+      return {
+        kind: "fallback",
+        notice: "The remembered session is in another project",
+      } as const;
+    case "deleted":
+      return {
+        kind: "fallback",
+        notice: "The remembered session was deleted",
+      } as const;
+    case "closed":
+    case "notOpened":
+      return { kind: "fallback" } as const;
+    default:
+      return { kind: "select" } as const;
+  }
+}
+
 export interface ProjectSelection {
   sidecarId: string;
   directory: string;

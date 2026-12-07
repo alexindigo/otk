@@ -10,7 +10,10 @@ export function solidState<T extends object>(initial: T): StateStore<T> {
   return {
     state,
     update(change) {
-      update((draft) => change(draft.value));
+      update((draft) => {
+        // StateStore callbacks mutate the draft; their return is not a Solid replacement.
+        change(draft.value);
+      });
       queueMicrotask(() => {
         for (const listener of listeners) listener(state);
       });

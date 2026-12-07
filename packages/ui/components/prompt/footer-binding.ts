@@ -19,8 +19,10 @@ import type {
 } from "../../registries/prompt.ts";
 import { bindComposerSelection } from "../../features/prompt/catalog.ts";
 import { terminalDockID } from "../../features/terminal/Terminal.tsx";
+import { entityKey } from "@otk/protocol";
 import { agentColor } from "../../theme/agent-color.ts";
 import { selectionLabel } from "./labels.tsx";
+import { composerTerminalState } from "./terminal-state.ts";
 import type ListPicker from "../ListPicker.tsx";
 import type ControlsGroup from "./footer/ControlsGroup.tsx";
 import type SettingsGroup from "./footer/SettingsGroup.tsx";
@@ -237,6 +239,10 @@ export function bindComposerFooter(
 
   const report = useOperationReporter();
   const box = () => ctx.terminalBox?.();
+  const terminals = () =>
+    composerTerminalState(
+      ctx.entities?.()?.get(entityKey("session", ctx.sessionID()))?.terminals,
+    );
   const terminalCommand = "prompt.terminal";
   const terminalEnabled = () => !ctx.props.suspended && !!box();
   const withTerminal = registry.composerHas("terminal");
@@ -456,6 +462,9 @@ export function bindComposerFooter(
     },
     terminal: withTerminal
       ? {
+        get present() {
+          return terminals().present;
+        },
         get expanded() {
           return (box()?.mode ?? "closed") !== "closed";
         },
@@ -467,7 +476,7 @@ export function bindComposerFooter(
         },
         pending: false,
         get hint() {
-          return hints.tooltip(terminalCommand);
+          return terminals().hint ?? hints.tooltip(terminalCommand);
         },
         focused: ctx.focused,
         onToggle: () => {

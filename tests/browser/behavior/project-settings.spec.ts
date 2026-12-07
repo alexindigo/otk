@@ -7,12 +7,78 @@ import type { TestState } from "../fixtures/test-state.ts";
 import { openSession, wire } from "../fixtures/wire.ts";
 import { prompt, seed, tool } from "../pages/attention.ts";
 import { noticeCapture, rects, sameRects } from "../pages/notice-geometry.ts";
+import type { RequestRef } from "@otk/protocol";
 
 async function nativeProjectSession(state: TestState) {
   return await seed(state, "Project settings fixture");
 }
 
 test.use({ profile: "project-settings" });
+test("projects.large-icon-save-survives-reload-and-delivers-once", {
+  tag: ["@projects", "@visual"],
+}, async ({ isolatedState: state, page }) => {
+  const session = await nativeProjectSession(state);
+  const sent: Pick<RequestRef, "clientID" | "window" | "key">[] = [];
+  let forwarded = 0;
+  let deliver: (() => void) | undefined;
+  await page.routeWebSocket("**/api/ws", (socket) => {
+    const server = socket.connectToServer();
+    socket.onMessage((message) => {
+      const frame = JSON.parse(message.toString());
+      if (frame.t === "request" && frame.method === "project.update") {
+        const { clientID, window, key } = frame.ref;
+        sent.push({ clientID, window, key });
+        deliver = () => {
+          forwarded++;
+          server.send(message);
+        };
+      } else server.send(message);
+    });
+  });
+  await openSession(state, page, session.id);
+  await page.locator(".otk-project-chip-trigger").click();
+  await page.getByRole("menuitem", { name: "Edit project", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  const chooser = page.waitForEvent("filechooser");
+  await dialog.getByRole("button", { name: "Upload image", exact: true })
+    .click();
+  const bytes = Buffer.from(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="blue"/><!--${
+      "a".repeat(4 * 1024 * 1024)
+    }--></svg>`,
+  );
+  await (await chooser).setFiles({
+    name: "large.svg",
+    mimeType: "image/svg+xml",
+    buffer: bytes,
+  });
+  await dialog.getByRole("button", { name: "Save changes", exact: true })
+    .click();
+  await expect.poll(() => sent.length).toBe(1);
+  await page.reload();
+  await expect.poll(() => sent.length).toBe(2);
+  expect(sent[1]).toEqual(sent[0]);
+  deliver!();
+  await expect.poll(() =>
+    page.locator(".otk-project-chip-trigger img").evaluateAll((images) =>
+      images.some((image) =>
+        (image.getAttribute("src")?.length ?? 0) > 5_242_880
+      )
+    )
+  ).toBe(true);
+  await expect.poll(() =>
+    page.evaluate(() =>
+      Object.keys(localStorage)
+        .some((key) => key.startsWith('["otk.pending-project-settings.v1:'))
+    )
+  ).toBe(false);
+  await page.reload();
+  await expect(page.locator(".otk-project-chip-trigger img")).toBeVisible();
+  expect(forwarded).toBe(1);
+  expect(sent).toHaveLength(2);
+});
+
 test("projects.discard-review-keeps-editor-geometry", {
   tag: ["@projects", "@visual"],
 }, async ({ isolatedState: state, page }) => {

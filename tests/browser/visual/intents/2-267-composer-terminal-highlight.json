@@ -1,0 +1,15 @@
+{
+  "issue": "2.267 / D134",
+  "frames": {
+    "terminal-dock@1280": {
+      "composer-toolbar": {
+        "expect": "The composer terminal icon uses the existing on color; the footer does not move."
+      }
+    },
+    "cta-terminal-run@1280": {
+      "composer-terminal": {
+        "expect": "The composer terminal icon uses the existing on color while a terminal is open; the Run action does not change."
+      }
+    }
+  }
+}

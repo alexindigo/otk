@@ -172,6 +172,7 @@ function DisclosureButton(props: {
   pending?: boolean;
   preservePointerFocus?(): boolean;
   class?: ComponentProps<"button">["class"];
+  highlighted?: boolean;
   popup?: PopupFace;
   ref?(element: HTMLButtonElement): void;
   recordKind?: string;
@@ -192,6 +193,7 @@ function DisclosureButton(props: {
       class={[
         props.fold ? "otk-disclosure-button" : undefined,
         props.class,
+        toggle({ on: props.highlighted }).class,
         props.popup?.on !== undefined
           ? toggle({ on: props.popup.on }).class
           : props.popup
@@ -264,6 +266,7 @@ type SurfaceDisclosureProps =
         readonly pending: boolean;
       };
       menu?: boolean;
+      highlighted?: boolean;
       preservePointerFocus?(): boolean;
     }
     | {
@@ -305,6 +308,9 @@ export function SurfaceDisclosure(props: SurfaceDisclosureProps): Element {
     <DisclosureButton
       ref={props.ref}
       class={props.class}
+      highlighted={props.mode === "terminal" && props.face === "visibility"
+        ? props.highlighted
+        : undefined}
       label={props.label}
       hint={props.hint ?? props.label}
       expanded={props.port.expanded}

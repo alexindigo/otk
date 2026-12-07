@@ -102,6 +102,7 @@ export function registerCommandDialogs(dialogs: DialogRegistry): void {
         <KeysHelp
           keymap={keyboard!.keymap}
           ready={shell.toggles.state.ready}
+          pending={shell.toggles.pending("keymap")}
           onSave={(value) => shell.toggles.save("keymap", value)}
           onClose={props.requestDismiss}
           guard={props.guard}
@@ -119,6 +120,7 @@ export function registerCommandDialogs(dialogs: DialogRegistry): void {
         <ThemePicker
           theme={shell.theme}
           ready={shell.toggles.state.ready}
+          pending={shell.toggles.pending("theme")}
           systemLightTheme={shell.toggles.state.prefs.systemLightTheme}
           onSystemLightSave={(value) =>
             shell.toggles.save("systemLightTheme", value)}

@@ -357,7 +357,7 @@ export class InboxFeature implements FrameSource {
     >,
   ): void {
     this.#terminalSource = source;
-    this.states.terminalOwners((id) => source.runningIDs(id));
+    this.states.terminalOwners(source);
     const changed = (change: TerminalChange) => {
       if (this.#closed || this.#dependencyAbort.signal.aborted) return;
       if (change.changedCheckouts.length) {
@@ -420,7 +420,7 @@ export class InboxFeature implements FrameSource {
     this.#stops.push(source.listen(changed));
     changed({
       ...source.counts,
-      changedSessions: [...source.counts.sessions.keys()],
+      changedSessions: [...source.counts.ownedSessions.keys()],
       changedCheckouts: [...source.counts.checkouts.keys()],
     });
   }
@@ -434,6 +434,14 @@ export class InboxFeature implements FrameSource {
     const task = this.index.hierarchy.node(id)?.taskID;
     return !!this.#opened.get(this.user)?.has(id) &&
       (!task || !this.#tasks.get(task)?.closed);
+  }
+  sessionOpenMark(id: string): "open" | "closed" | "notOpened" {
+    const task = this.index.hierarchy.node(id)?.taskID;
+    if (task && this.#tasks.get(task)?.closed) return "closed";
+    if (this.sessionIsOpen(id)) return "open";
+    return this.stores.seen.explicitlyClosed(this.user, id)
+      ? "closed"
+      : "notOpened";
   }
   navigationStatus(id: string): import("@otk/protocol").ProjectStatus {
     this.#identity();
