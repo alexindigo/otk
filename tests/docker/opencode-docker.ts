@@ -7,8 +7,10 @@ import {
 } from "@std/assert";
 import {
   type ContentSession,
+  decodePeerMessage,
   type HistoryEntry,
   type MessagePage,
+  peerVersion,
   type ProgramContainerStatus,
   type SigningFrame,
   type SigningKeyRef,
@@ -45,6 +47,8 @@ import { verifyProviderRelay } from "./provider-relay.ts";
 import { verifyExternalProvider } from "./external-provider.ts";
 import { SidecarTest } from "../support/sidecar.ts";
 import { OpencodeV2Test } from "../support/opencode-v2.ts";
+import { encodeBase64 } from "@std/encoding/base64";
+import { WebSocketPeerTransport } from "../../core/peers/websocket.ts";
 
 async function signingGit(cwd: string, ...args: string[]) {
   const result = await new Deno.Command("git", {
@@ -205,6 +209,168 @@ async function verifyPoolSigning(
     scope: { kind: "program", id: program },
     key: keys["program-key"],
   });
+}
+
+function filePreimage(): string {
+  const text = new TextEncoder();
+  const bytes = [...text.encode("SSHSIG")];
+  for (
+    const field of [
+      text.encode("file"),
+      new Uint8Array(),
+      text.encode("sha256"),
+      new Uint8Array(32),
+    ]
+  ) {
+    bytes.push(0, 0, 0, field.length, ...field);
+  }
+  return encodeBase64(Uint8Array.from(bytes));
+}
+
+async function expectHolderRefusal(holder: SidecarTest, key: SigningKeyRef) {
+  const wire = await new WebSocketPeerTransport().dial(
+    new URL(holder.url).host,
+    AbortSignal.timeout(4000),
+  );
+  const watchdog = setTimeout(() => wire.close(), 8000);
+  try {
+    wire.send(
+      JSON.stringify({
+        t: "hello",
+        version: peerVersion,
+        id: crypto.randomUUID(),
+        label: "Fixture peer",
+      }),
+    );
+    assertEquals(decodePeerMessage((await wire.receive())!).t, "hello");
+    for (const data of ["AA==", filePreimage()]) {
+      const id = crypto.randomUUID();
+      wire.send(JSON.stringify({ t: "sign", id, key, data, flags: 0 }));
+      for (;;) {
+        const text = await wire.receive();
+        assert(text, "Holder closed without its signing refusal");
+        const frame = decodePeerMessage(text);
+        if (frame.t !== "signature") continue;
+        assertEquals(frame, { t: "signature", id, signature: null });
+        break;
+      }
+    }
+  } finally {
+    clearTimeout(watchdog);
+    wire.close();
+  }
+}
+
+async function verifyPeerSigning(
+  native: OpencodeV2Test,
+  recipient: SidecarTest,
+  ws: WsClient,
+  container: string,
+  project: string,
+  program: string,
+  allowed: string,
+  localKey: SigningKeyRef,
+) {
+  const root = join(native.root, "peer-signing");
+  await Deno.mkdir(root);
+  const sock = await fixtureSigningAgent(root);
+  const holder = await SidecarTest.start(
+    {
+      root: native.root,
+      directory: native.directory,
+      db: native.db,
+      url: native.url,
+      kind: native.kind,
+      discoveryEnv: { ...native.discoveryEnv, SSH_AUTH_SOCK: sock },
+    },
+    { server: { host: "127.0.0.1" } },
+    { home: join(root, "home") },
+  );
+  assert(holder.port !== recipient.port);
+  const client = new WsClient(holder.url);
+  await client.connect(project);
+  const key = (await fixtureSigningKeys(client))["program-key"];
+  await Deno.writeTextFile(
+    allowed,
+    `sign@example.test ${await Deno.readTextFile(
+      join(root, "program-key.pub"),
+    )}`,
+    { append: true },
+  );
+  const scope = { kind: "program", id: program };
+  function state() {
+    return ws.rpc<SigningFrame>("signing.state", {});
+  }
+  function selected(frame: SigningFrame) {
+    return frame.pool.find((offer) =>
+      offer.holderID === key.holderID && offer.fingerprint === key.fingerprint
+    );
+  }
+  function git(...args: string[]) {
+    return dockerPodman("exec", container, "git", "-C", project, ...args);
+  }
+  function commit(label: string) {
+    return git(
+      "-c",
+      "user.name=Peer Test",
+      "-c",
+      "user.email=sign@example.test",
+      "commit",
+      "--allow-empty",
+      "-m",
+      label,
+    );
+  }
+  try {
+    const disabled = await fetch(`${recipient.url}/api/peer`);
+    await disabled.body?.cancel();
+    assertEquals(disabled.status, 404);
+    await ws.rpc("signing.peers.accept", { accept: true });
+    // Only the loopback-bound holder dials. The recipient never enrolls its address.
+    await client.rpc("signing.peers.add", {
+      address: new URL(recipient.url).host,
+    });
+    const connected = await waitFor(
+      state,
+      (frame) => selected(frame)?.online === true,
+      10_000,
+    );
+    assertEquals(
+      connected.peers?.find((peer) => peer.id === key.holderID)?.address,
+      null,
+    );
+    await ws.rpc("signing.set", { scope, key });
+    await commit("direct peer signature");
+    assertEquals(await git("log", "-1", "--format=%GF"), key.fingerprint);
+    await git("verify-commit", "HEAD");
+    await expectHolderRefusal(holder, key);
+
+    const volunteer = { fingerprint: key.fingerprint, sourceID: "environment" };
+    await client.rpc("signing.volunteer", { ...volunteer, volunteered: false });
+    await waitFor(state, (frame) => !selected(frame), 10_000);
+    const head = await git("rev-parse", "HEAD");
+    await assertRejects(
+      () => commit("withdrawn peer key"),
+      Error,
+      "no longer volunteered",
+    );
+    await client.rpc("signing.volunteer", { ...volunteer, volunteered: true });
+    await waitFor(state, (frame) => selected(frame)?.online === true, 10_000);
+    await client.close();
+    await holder.stop();
+    await waitFor(state, (frame) => selected(frame)?.online === false, 15_000);
+    await assertRejects(
+      () => commit("offline peer"),
+      Error,
+      "signing key holder offline",
+    );
+    assertEquals(await git("rev-parse", "HEAD"), head);
+  } finally {
+    await client.close();
+    await holder.stop();
+    await ws.rpc("signing.set", { scope, key: localKey });
+    await ws.rpc("signing.peers.accept", { accept: false });
+  }
 }
 
 function mixedCheckout(
@@ -490,6 +656,21 @@ function mixedCheckout(
           projectID,
           left,
           keys,
+        );
+      }),
+    );
+    assert(
+      await test.step("A loopback holder signs for a different OTK's container", async function () {
+        assert(native instanceof OpencodeV2Test, "Peer signing requires V2");
+        await verifyPeerSigning(
+          native,
+          app,
+          ws,
+          oneName,
+          project,
+          left,
+          allowed,
+          keys["program-key"],
         );
       }),
     );

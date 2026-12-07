@@ -27,6 +27,14 @@ export interface SigningSource {
 export interface SigningPoolEntry extends SigningKeyRef {
   publicKey: string;
   label: string;
+  holderLabel?: string;
+  online: boolean;
+}
+export interface SigningPeer {
+  id: string;
+  address: string | null;
+  label: string;
+  lastSeen: number | null;
   online: boolean;
 }
 export interface DesiredSigning {
@@ -41,7 +49,9 @@ export interface SigningPolicyEntry {
 export interface SigningFrame {
   t: "signing";
   revision: number;
-  installation: { id: string };
+  installation: { id: string; label?: string };
+  acceptPeers?: boolean;
+  peers?: SigningPeer[];
   sources: SigningSource[];
   keys: SigningKey[];
   pool: SigningPoolEntry[];

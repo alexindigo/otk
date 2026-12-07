@@ -8,8 +8,18 @@ export const signingMigrations: FeatureMigrations = {
   migrations: [{
     version: 1,
     sql: new URL("./migrations/signing/001.sql", import.meta.url),
+  }, {
+    version: 2,
+    sql: new URL("./migrations/signing/002.sql", import.meta.url),
   }],
 };
+
+export interface SigningPeerRecord {
+  id: string;
+  address: string | null;
+  label: string;
+  lastSeen: number | null;
+}
 
 export interface SigningSourceRecord {
   id: string;
@@ -52,6 +62,15 @@ function keyRecord(row: Record<string, unknown>): SigningKeyRecord {
   };
 }
 
+function peerRecord(row: Record<string, unknown>): SigningPeerRecord {
+  return {
+    id: String(row.id),
+    address: row.address === null ? null : String(row.address),
+    label: String(row.label),
+    lastSeen: row.last_seen === null ? null : Number(row.last_seen),
+  };
+}
+
 /** Durable local key custody and choices; never stores sign requests or signatures. */
 export class SigningStore extends MetadataChanges {
   constructor(readonly db: OtkDb, readonly clock = Date.now) {
@@ -70,6 +89,75 @@ export class SigningStore extends MetadataChanges {
       ).run(id);
       return id;
     });
+  }
+
+  acceptsPeers(): boolean {
+    return this.db.connection.prepare(
+      "SELECT accept_peers FROM signing_installation",
+    ).get()?.accept_peers === 1;
+  }
+
+  setAcceptsPeers(accept: boolean, tx?: StoreWrite): void {
+    this.db.write((write) => {
+      const flag = Number(accept);
+      const updated = this.db.connection.prepare(
+        "UPDATE signing_installation SET accept_peers=? WHERE accept_peers IS NOT ?",
+      ).run(flag, flag);
+      if (updated.changes) this.changed(undefined, write);
+    }, tx);
+  }
+
+  peers(): SigningPeerRecord[] {
+    return this.db.connection.prepare(
+      "SELECT * FROM signing_peers ORDER BY id",
+    ).all().map(peerRecord);
+  }
+
+  addPeer(address: string, tx?: StoreWrite): void {
+    this.db.write((write) => {
+      // Until hello arrives, a host:port cannot collide with an installation UUID.
+      const added = this.db.connection.prepare(
+        "INSERT INTO signing_peers(id,address,label) VALUES(?,?,?) ON CONFLICT(address) DO NOTHING",
+      ).run(key(address), address, address);
+      if (added.changes) this.changed(undefined, write);
+    }, tx);
+  }
+
+  seePeer(id: string, label: string, address: string | undefined): boolean {
+    return this.db.write((write) => {
+      if (address) {
+        const enrolled = this.db.connection.prepare(
+          "SELECT id FROM signing_peers WHERE address=?",
+        ).get(key(address));
+        if (!enrolled || (enrolled.id !== address && enrolled.id !== id)) {
+          return false;
+        }
+        const other = this.db.connection.prepare(
+          "SELECT address FROM signing_peers WHERE id=?",
+        ).get(key(id))?.address;
+        if (typeof other === "string" && other !== address) return false;
+        this.db.connection.prepare(
+          "DELETE FROM signing_peers WHERE id=address AND address=?",
+        ).run(address);
+      }
+      const now = this.clock();
+      this.db.connection.prepare(
+        `INSERT INTO signing_peers(id,address,label,last_seen) VALUES(?,?,?,?)
+         ON CONFLICT(id) DO UPDATE SET address=coalesce(excluded.address,address),
+            label=excluded.label,last_seen=excluded.last_seen`,
+      ).run(key(id), address ?? null, key(label), now);
+      this.changed(undefined, write);
+      return true;
+    });
+  }
+
+  removePeer(id: string, tx?: StoreWrite): void {
+    this.db.write((write) => {
+      const removed = this.db.connection.prepare(
+        "DELETE FROM signing_peers WHERE id=?",
+      ).run(key(id));
+      if (removed.changes) this.changed(undefined, write);
+    }, tx);
   }
 
   sources(): SigningSourceRecord[] {

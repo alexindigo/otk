@@ -74,6 +74,7 @@ import {
 import type { ContentSession } from "@otk/protocol";
 import { SigningFeature } from "./signing.ts";
 import type { SigningHolder } from "./signing-holder.ts";
+import type { SigningPeers } from "../peers/pool.ts";
 import { SigningPolicy } from "./signing-policy.ts";
 import type { RpcContext } from "../ws/registry.ts";
 import type {
@@ -89,6 +90,7 @@ export interface InboxStores {
   checkouts?: Checkouts;
   programs?: ProgramStore;
   signing?: SigningHolder;
+  signingPeers?: SigningPeers;
 }
 const orderMoveReceipt = metadataReceipt("project-order-move", (value) => {
   if (value !== true) throw new TypeError("Invalid project move receipt");
@@ -601,6 +603,7 @@ export class InboxFeature implements FrameSource {
           stores.signing,
           new SigningPolicy(stores.signing.store, programs),
           () => this.user,
+          stores.signingPeers,
         );
       }
       this.#stops.push(

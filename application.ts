@@ -99,6 +99,8 @@ import type { SectionObserver } from "./core/diagnostics.ts";
 import { diagnosticsLog } from "./core/diagnostics-log.ts";
 import type { ProgramContainerRuntime } from "./core/features/program-container-runtime.ts";
 import { SigningBroker } from "./core/features/signing-broker.ts";
+import { SigningPeers } from "./core/peers/pool.ts";
+import { WebSocketPeerTransport } from "./core/peers/websocket.ts";
 import { TerminalHost } from "./core/terminals/host.ts";
 import { TerminalMux } from "./core/terminals/mux.ts";
 import { InlineImages } from "./core/files/inline-images.ts";
@@ -260,14 +262,32 @@ export async function startApplication(
       () => tasks.list().flatMap((task) => task.sessions),
     );
     const signing = new SigningStore(store);
+    const holder = new SigningHolder(
+      signing,
+      function suggestedSigningSources() {
+        return defaultSigningSources(environment);
+      },
+    );
+    const peerTransport = new WebSocketPeerTransport();
+    const signingPeers = new SigningPeers(signing, peerTransport, {
+      id: holder.id,
+      label: `OTK ${cfg.server.host}:${cfg.server.port}`,
+      offers() {
+        return holder.view().pool.map(
+          function offer({ fingerprint, publicKey, label, online }) {
+            return { fingerprint, publicKey, label, online };
+          },
+        );
+      },
+      refresh: () => holder.refresh(),
+      sign: (key, data, flags) => holder.sign(key, data, flags),
+    });
     const inbox = new InboxFeature(
       {
         projects: new Projects(store),
         programs: new ProgramStore(store, signing),
-        signing: new SigningHolder(
-          signing,
-          () => defaultSigningSources(environment),
-        ),
+        signing: holder,
+        signingPeers,
         tasks,
         seen,
         finishes: new Finishes(store),
@@ -346,6 +366,11 @@ export async function startApplication(
     if (inbox.programs) sources.push(inbox.programs.executionNotices);
     if (inbox.signing) {
       sources.push(inbox.signing);
+      sources.push({
+        listen: () => () => {},
+        close: () => signingPeers.close(),
+      });
+      signingPeers.start();
       if (options.signingBroker) {
         const broker = new SigningBroker(inbox.signing);
         sources.push({ listen: () => () => {}, close: () => broker.close() });
@@ -601,6 +626,7 @@ export async function startApplication(
       requested: digests.requested,
       terminals: terminalSockets,
       inlineImages,
+      peerTransport,
       bindInstanceLifecycle: containers?.configured()
         ? (lifecycle) => containers.bind(lifecycle)
         : undefined,

@@ -86,3 +86,47 @@ Deno.test("signing migration upgrades, retains installation identity and commits
     await Deno.remove(dir, { recursive: true });
   }
 });
+
+Deno.test("peer migration retains installation, enrollment and last seen across reopen", async function () {
+  const dir = await Deno.makeTempDir({ prefix: "peers-db-" });
+  const address = "peer.example:4096";
+  let db = new OtkDb(dir, [{
+    ...signingMigrations,
+    migrations: signingMigrations.migrations.slice(0, 1),
+  }], { busyms: 5000 });
+  try {
+    const id = new SigningStore(db).installation();
+    db.close();
+    db = new OtkDb(dir, [signingMigrations], { busyms: 5000 });
+    const store = new SigningStore(db, () => 50);
+    assertEquals(store.installation(), id);
+    assertEquals(store.acceptsPeers(), false);
+    store.setAcceptsPeers(true);
+    store.addPeer(address);
+    store.addPeer(address);
+    assertEquals(store.peers(), [{
+      id: address,
+      address,
+      label: address,
+      lastSeen: null,
+    }]);
+    assertEquals(store.seePeer("holder", "Holder", address), true);
+    assertEquals(store.seePeer("wrong", "Wrong", address), false);
+    assertEquals(store.seePeer("incoming", "Incoming", undefined), true);
+    assertEquals(store.seePeer("holder", "Holder again", undefined), true);
+    db.close();
+    db = new OtkDb(dir, [signingMigrations], { busyms: 5000 });
+    const reopened = new SigningStore(db);
+    assertEquals(reopened.acceptsPeers(), true);
+    assertEquals(reopened.peers(), [
+      { id: "holder", address, label: "Holder again", lastSeen: 50 },
+      { id: "incoming", address: null, label: "Incoming", lastSeen: 50 },
+    ]);
+    reopened.removePeer("holder");
+    assertEquals(reopened.peers().map(({ id }) => id), ["incoming"]);
+    assertEquals(reopened.seePeer("holder", "Removed", address), false);
+  } finally {
+    db.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
