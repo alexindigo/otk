@@ -142,3 +142,93 @@ Deno.test("Claude external connection only switches OpenCode credentials after c
     "POST /api/integration/claude-agent/connect/external",
   ]);
 });
+
+Deno.test("OAuth labels record a method without displaying the marker or treating an external label as recorded", async () => {
+  const controller = new AbortController();
+  const integration = {
+    id: "fixture",
+    name: "Fixture",
+    methods: [{ type: "oauth", id: "device", label: "Device code" }],
+    connections: [
+      { type: "credential", id: "one", label: "otk:device", method: "oauth" },
+      {
+        type: "credential",
+        id: "two",
+        label: "External account",
+        method: "oauth",
+      },
+    ],
+  };
+  const writes: unknown[] = [];
+  const fetcher: typeof fetch = async (input, init) => {
+    const request = new Request(input, init);
+    const path = new URL(request.url).pathname;
+    if (request.method === "POST") {
+      writes.push(await request.json());
+      return Response.json({
+        data: {
+          attemptID: "fixture-attempt",
+          url: "https://fixture.invalid/authorize",
+          instructions: "Fixture sign-in",
+          mode: "auto",
+          time: { expires: Date.now() + 1000 },
+        },
+      });
+    }
+    if (request.method === "PATCH") {
+      writes.push(await request.json());
+      return new Response(null, { status: 204 });
+    }
+    switch (path) {
+      case "/api/mcp":
+        return Response.json({ data: [] });
+      case "/api/integration":
+        return Response.json({ data: [integration] });
+      case "/api/integration/fixture":
+        return Response.json({ data: integration });
+      default:
+        throw new Error(`Unexpected fixture route: ${path}`);
+    }
+  };
+  const native = new V2Client(
+    { endpoint: { url: "http://127.0.0.1:1" } } as DiscoveredService,
+    1000,
+    controller.signal,
+    fetcher,
+  );
+  const providers = new V2Providers(() => native);
+  const [{ connections }] = await providers.list({});
+  assertEquals(connections, [
+    {
+      kind: "credential",
+      id: "one",
+      label: "Fixture",
+      method: "oauth",
+      recordedMethod: "device",
+      needsAuth: false,
+    },
+    {
+      kind: "credential",
+      id: "two",
+      label: "External account",
+      method: "oauth",
+      needsAuth: false,
+    },
+  ]);
+  await providers.start({
+    integrationID: "fixture",
+    methodID: "device",
+    kind: "oauth",
+  });
+  await providers.account({
+    integrationID: "fixture",
+    connectionID: "one",
+    kind: "rename",
+    label: "Named account",
+  });
+  assertEquals(writes, [
+    { methodID: "device", label: "otk:device" },
+    { label: "otk:device Named account" },
+  ]);
+  controller.abort();
+});
