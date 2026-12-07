@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { Page, TestInfo } from "@playwright/test";
 import { expectPrompt, selectionOffsets } from "../../support/prompt.ts";
 import {
   send as composerSend,
@@ -6,7 +7,8 @@ import {
 } from "../../pages/primary-action.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
-import { openSession, wire } from "../../fixtures/wire.ts";
+import type { TestState } from "../../fixtures/test-state.ts";
+import { type Frame, openSession, wire } from "../../fixtures/wire.ts";
 import {
   messages,
   pasteText,
@@ -29,6 +31,7 @@ import {
   rejectedComposerInput,
   reloadComposerError,
 } from "../../pages/composer-error.ts";
+import { isReplyBody } from "./shell-reply-frame.ts";
 
 test.use({ profile: "transport-shell" });
 test.describe("running shell roster", () => {
@@ -190,9 +193,81 @@ test("composer.shell-native-output-local-mode-exit-and-real-long-command", {
 // Prompt-ledger plan, addendum 1 decision on shells: native runs a shell
 // outside a session turn and would not order a prompt after it, so the
 // prompt waits in OTK with that reason and goes over when the shell exits.
-test("composer.prompt-behind-a-running-shell-waits-and-hands-over-at-exit", {
-  tag: ["@composer", "@isolated", "@duration"],
-}, async ({ isolatedState: state, page }, info) => {
+test(
+  "composer.prompt-behind-a-running-shell-waits-and-hands-over-at-exit",
+  { tag: ["@composer", "@isolated", "@duration"] },
+  ({ isolatedState: state, page }, info) =>
+    promptBehindShell(state, page, info),
+);
+
+test(
+  "composer.prompt-behind-a-running-shell-waits-and-hands-over-at-exit.later-frames-held",
+  { tag: ["@composer", "@isolated", "@duration"] },
+  ({ isolatedState: state, page }, info) =>
+    promptBehindShell(state, page, info, true),
+);
+
+async function observeReplyFrames(
+  page: Page,
+  matchesBody: (frame: Frame) => boolean,
+  holdLaterFrames: boolean,
+) {
+  let resolve!: () => void;
+  const received = new Promise<void>((done) => resolve = done);
+  function record(payload: string) {
+    if (matchesBody(JSON.parse(payload))) resolve();
+  }
+  if (holdLaterFrames) {
+    // With routeWebSocket, framereceived observes the upstream socket, not
+    // delivery past the fence. Observe the routed message in the document.
+    await page.exposeFunction("recordRoutedReply", record);
+    await page.addInitScript(function observeRoutedSocket() {
+      const dispatch = EventTarget.prototype.dispatchEvent;
+      EventTarget.prototype.dispatchEvent = function dispatchRoutedMessage(
+        event,
+      ) {
+        const result = dispatch.call(this, event);
+        if (
+          event.type === "message" && event instanceof MessageEvent &&
+          typeof event.data === "string" && this instanceof WebSocket &&
+          new URL(this.url).pathname.endsWith("/ws")
+        ) {
+          void Reflect.get(globalThis, "recordRoutedReply")(event.data);
+        }
+        return result;
+      };
+    });
+  } else {
+    page.on("websocket", function observeSocket(socket) {
+      if (!new URL(socket.url()).pathname.endsWith("/ws")) return;
+      socket.on("framereceived", ({ payload }) => record(payload.toString()));
+    });
+  }
+  return { received };
+}
+
+function holdFromReplyBody(
+  frames: Awaited<ReturnType<typeof wire>>,
+  sessionID: string,
+  matchesBody: (frame: Frame) => boolean,
+) {
+  let laterHeld!: () => void;
+  const later = new Promise<void>((resolve) => laterHeld = resolve);
+  let holding = false;
+  frames.hold(function holdReplyAndLater(frame) {
+    if (!holding) return holding = matchesBody(frame);
+    if (frame.t === "content" && frame.sessionID === sessionID) laterHeld();
+    return true;
+  });
+  return later;
+}
+
+async function promptBehindShell(
+  state: TestState,
+  page: Page,
+  info: TestInfo,
+  holdLaterFrames = false,
+) {
   // The decision covers opencode 2.x shells. On 1.x the shell is a native
   // reply that the prompt also waits behind.
   const isV2 = state.controller.info!.version.startsWith("2.");
@@ -200,6 +275,12 @@ test("composer.prompt-behind-a-running-shell-waits-and-hands-over-at-exit", {
   const session = await state.native<{ id: string }>("/session", "POST", {
     title: "Prompt behind a shell",
   });
+  const answer = "The prompt ran after the shell.";
+  function matchesBody(frame: Frame) {
+    return isReplyBody(frame, session.id, answer);
+  }
+  const receipt = await observeReplyFrames(page, matchesBody, holdLaterFrames);
+  const frames = holdLaterFrames ? await wire(page) : undefined;
   await openSession(state, page, session.id);
   await prompt(page).press("!");
   await prompt(page).pressSequentially("sleep 8; echo shell-finished-first");
@@ -207,29 +288,51 @@ test("composer.prompt-behind-a-running-shell-waits-and-hands-over-at-exit", {
   if (!isV2) await revealTool(page, shellRun(state, "running"));
   await expect(page.locator(shellRun(state, "running"))).toBeVisible();
   const text = "Run this after the shell command.";
-  const answer = "The prompt ran after the shell.";
   // opencode 2.x first answers the shell's output on its own step, then the
   // prompt (observed with no hold involved).
   if (isV2) await state.queue(["The shell output was read."]);
   await state.queue([answer]);
   await prompt(page).fill(text);
-  await composerSend(page).click();
   const bubble = page.locator("[data-role=user]").filter({ hasText: text });
-  await expect(bubble.locator(".otk-send-meta")).toHaveText(
-    isV2
-      ? "Waiting for the shell command to finish"
-      : "Sends when the current reply finishes (opencode 1.x can't queue). Recall works until then.",
-  );
-  expect(JSON.stringify(await messages(state, session.id))).not.toContain(
-    text,
-  );
-  // Nothing reaches native's inbox while the shell runs.
-  if (isV2) {
-    expect(await state.native(`/session/${session.id}/inbox`)).toEqual([]);
+  const laterHeld = frames &&
+    holdFromReplyBody(frames, session.id, matchesBody);
+  try {
+    await composerSend(page).click();
+    await expect(bubble.locator(".otk-send-meta")).toHaveText(
+      isV2
+        ? "Waiting for the shell command to finish"
+        : "Sends when the current reply finishes (opencode 1.x can't queue). Recall works until then.",
+    );
+    expect(JSON.stringify(await messages(state, session.id))).not.toContain(
+      text,
+    );
+    // Nothing reaches native's inbox while the shell runs.
+    if (isV2) {
+      expect(await state.native(`/session/${session.id}/inbox`)).toEqual([]);
+    }
+    await expect(page.locator(shellRun(state, "running"))).toHaveCount(1);
+    // Revealing the 1.x tool opened Work; the session row lives in Sessions.
+    if (!isV2) await showSessions(page);
+
+    if (frames) {
+      // Require a real later transcript frame so the fence cannot pass vacuously.
+      await laterHeld;
+      const output = page.locator("[data-role=assistant] .otk-text").filter({
+        hasText: answer,
+      });
+      expect(await output.count()).toBe(0);
+      const body = frames.held.shift()!;
+      expect(matchesBody(body.frame)).toBe(true);
+      expect(frames.held.length).toBeGreaterThan(0);
+      body.deliver();
+      await receipt.received;
+      await expect(output).toHaveText(answer);
+    } else {
+      await receipt.received;
+    }
+  } finally {
+    frames?.release();
   }
-  await expect(page.locator(shellRun(state, "running"))).toHaveCount(1);
-  // Revealing the 1.x tool opened Work; the session row lives in Sessions.
-  if (!isV2) await showSessions(page);
   await reply(state, page, session.id, answer);
   await expect(bubble.getByText(waitingLabel)).toHaveCount(0);
   const rows = JSON.stringify(await messages(state, session.id));
@@ -248,7 +351,7 @@ test("composer.prompt-behind-a-running-shell-waits-and-hands-over-at-exit", {
       JSON.stringify(request.messages).includes(text)
     ),
   ).toHaveLength(1);
-});
+}
 
 test.describe("direct native deferred failure", () => {
   test.use({ profile: "composer-shell-failure" });
