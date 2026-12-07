@@ -54,12 +54,25 @@ test("attention.lamp-hierarchy-session-own-task-subtree-project-tasks", {
   }
   await expect(crumb).toHaveAttribute("data-state", "none");
   await expect(tab).toHaveAttribute("data-state", "working");
-  await expect(project).toHaveAttribute("data-state", "none");
+  await expect(project).toHaveAttribute("data-state", "working");
   await expect(helperProject).toHaveAttribute("data-state", "working");
+  const footer = page.getByRole("button", { name: "Subagents: 1 running" });
+  await expect(footer).toBeVisible();
+
+  // Keep the foreign helper held while a fresh browser subscription rebuilds.
+  await page.reload();
+  for (const light of [tab, project, helperProject]) {
+    await expect(light).toBeVisible();
+    await expect(light).toHaveAttribute("data-state", "working");
+  }
+  await expect(crumb).toBeVisible();
+  await expect(crumb).toHaveAttribute("data-state", "none");
+  await expect(footer).toBeVisible();
 
   await scenario("release", "tstv1-disp-1");
   await expect(crumb).toHaveAttribute("data-state", "none");
   await expect(tab).toHaveAttribute("data-state", "finished");
   await expect(project).toHaveAttribute("data-state", "none");
   await expect(helperProject).toHaveAttribute("data-state", "finished");
+  await expect(footer).toHaveCount(0);
 });
