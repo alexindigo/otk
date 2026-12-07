@@ -1024,6 +1024,7 @@ Deno.test("final application entries compose public kit modules and keep reflect
       "@otk/harness-opencode-v2-server",
       "@otk/harness-opencode-docker",
       "@otk/protocol",
+      "@otk/signing", // Main injects the signing port; Docker has no signing-package edge.
     ],
   );
   assertEquals(imports(await read("web/src/features.ts")), ["@otk/ui"]);

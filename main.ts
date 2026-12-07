@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { fromFileUrl } from "@std/path";
+import { fromFileUrl, isAbsolute } from "@std/path";
 import {
   config as loadConfig,
   type CoreServer,
@@ -41,7 +41,17 @@ import {
   resolveDockerConfig,
   SHIPPED_TEMPLATE,
 } from "@otk/harness-opencode-docker";
-import { type ExecutionScope, OTHER_CONTAINER_PROGRAM } from "@otk/protocol";
+import {
+  type ExecutionScope,
+  OTHER_CONTAINER_PROGRAM,
+  type SigningScope,
+} from "@otk/protocol";
+import type { SigningBroker } from "./core/features/signing-broker.ts";
+import {
+  installSigning,
+  renderGitSigningWrapper,
+  signingProcessOwner,
+} from "@otk/signing";
 import {
   describeContainer,
   describeInstance,
@@ -55,6 +65,31 @@ import {
   type StartupPhase,
   startupPhases,
 } from "./core/startup-phases.ts";
+
+export function profileSigningScope(
+  owner: DockerProfile["owner"],
+): SigningScope {
+  return owner.kind === "other"
+    ? { kind: "program", id: OTHER_CONTAINER_PROGRAM }
+    : owner;
+}
+
+async function startHostSigning(
+  broker: SigningBroker,
+  home: string | undefined,
+  uid: number,
+  diagnostic: DiagnosticSink,
+) {
+  if (!home || !isAbsolute(home)) return;
+  try {
+    await broker.open({
+      directory: await installSigning(home, "host", uid),
+      required: true,
+    });
+  } catch (cause) {
+    operationDiagnostic(diagnostic, "signing.host", crypto.randomUUID(), cause);
+  }
+}
 let memo: ServiceConfig | undefined;
 export function config(): ServiceConfig {
   return memo ??= loadConfig({
@@ -78,6 +113,8 @@ export async function start(
   const instance = describeInstance(cfg, selected, env);
   const index = new IndexStore(diagnostics?.section);
   let instances: InstanceRegistry<InstanceDescriptor>;
+  let signing: SigningBroker;
+  let signingUid: number;
   const bindProfile = (profile: DockerProfile) => {
     const descriptor = describeContainer(cfg.state.path, profile, env);
     const { digest, makeInner, transcript } = v2(descriptor);
@@ -86,6 +123,18 @@ export async function start(
       statePath: cfg.state.path,
       attachOnly: true,
       makeInner,
+      signing: {
+        wrapper: renderGitSigningWrapper("container"),
+        hasKey() {
+          return signing.hasKey(profileSigningScope(profile.owner));
+        },
+        async open({ home, ...placement }) {
+          return signing.open({
+            ...placement,
+            directory: await installSigning(home, "container", signingUid),
+          });
+        },
+      },
       log: (level, message) => diagnostic(level, message),
       status: (status, cause) =>
         programContainers.publishStatus(descriptor.id, status, cause),
@@ -334,6 +383,11 @@ export async function start(
       diagnostic,
       signal,
       phase,
+      async signingBroker(broker) {
+        signing = broker;
+        signingUid = await signingProcessOwner(cfg.state.path);
+        await startHostSigning(broker, env.HOME, signingUid, diagnostic);
+      },
     },
   );
 }
