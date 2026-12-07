@@ -43,6 +43,7 @@ export async function sessionEffect<R>(
     signal?.throwIfAborted();
     if (admission && !admission.allows(id)) foreignSession();
   };
+  ctx.execution?.requireNativeReady?.(target);
   check();
   if (ctx.execution && admission && !admission.owns(id)) {
     const pending = target.harness.core.identities([id], signal);

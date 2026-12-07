@@ -8,6 +8,13 @@ context with a fixed clock, and waits for the real `sessions.seen` save on a
 conversation view. The normal screenshot check compares the whole frame, even
 outside named regions, so an omitted seed can fail in an otherwise green run.
 
+Declare intentional paint by frame and region in the feature's single visual
+intent. To add or widen a region in an existing frame, put the same rectangles
+in the intent and `scenes.json`, then regenerate its baseline and diff. If a
+check finds pixels outside the declaration, use the frame, region, diff and
+pixel coordinates to fix the cause and rerun. See
+[Canonical visual check](testing.md#canonical-visual-check).
+
 ## Canonical (`canonical.spec.ts`)
 
 The parent and child below refer to `tstv1-otk` and `tstv1-canonical-child`.

@@ -1,15 +1,33 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
-import type { Harness } from "@otk/harness";
+import {
+  DirectoryCatalogs,
+  type Harness,
+  type HarnessSink,
+  type ProviderReadPort,
+} from "@otk/harness";
 import {
   ascendingID,
   OperationFailure,
   type RequestEvent,
 } from "@otk/protocol";
-import { OtkDb, Requests, requestsMigrations } from "@otk/store";
+import {
+  OtkDb,
+  Requests,
+  requestsMigrations,
+  SessionOwners,
+  sessionOwnersMigrations,
+} from "@otk/store";
+import { register as registerCommands } from "../../../core/features/commands.ts";
 import { register as registerPrompt } from "../../../core/features/prompt.ts";
+import { OwnershipMap } from "../../../core/index/ownership.ts";
+import { InstanceRegistry } from "../../../core/instances.ts";
 import { RequestCoordinator } from "../../../core/requests/coordinator.ts";
-import { withHarnessFailure } from "../../../core/requests/harness-failure.ts";
+import {
+  captureReadConnection,
+  readHarnessFailure,
+  withHarnessFailure,
+} from "../../../core/requests/harness-failure.ts";
 import { readExecution } from "../../../core/requests/policies.ts";
 import { RpcRegistry } from "../../../core/ws/registry.ts";
 import { test } from "../../support/resources.ts";
@@ -22,8 +40,14 @@ declare module "@otk/protocol" {
   }
 }
 
-async function setup(harness: Harness = {} as Harness) {
-  const db = new OtkDb(await fixture(), [requestsMigrations], { busyms: 5000 });
+async function setup(
+  harness: Harness = {} as Harness,
+  published?: (event: RequestEvent) => void,
+) {
+  const db = new OtkDb(await fixture(), [
+    requestsMigrations,
+    sessionOwnersMigrations,
+  ], { busyms: 5000 });
   const registry = new RpcRegistry(harness, db);
   const coordinator = new RequestCoordinator({
     registry,
@@ -44,12 +68,14 @@ async function setup(harness: Harness = {} as Harness) {
   const recipient = {
     send: (event: RequestEvent) => {
       events.push(event);
+      published?.(event);
     },
     lease: { id: "socket", signal: new AbortController().signal, defer() {} },
   };
   await coordinator.start();
   const window = coordinator.window().id;
   return {
+    db,
     registry,
     coordinator,
     events,
@@ -191,6 +217,234 @@ test("wake remembers a reconnect edge before an unavailable attempt unwinds", as
     assertEquals(events.at(-1)?.t, "request.result");
   } finally {
     await close();
+  }
+});
+
+test("D113: native readiness edge during parking resumes the unfenced intent", async () => {
+  const harness = stub();
+  const instances = InstanceRegistry.standalone(harness);
+  const owner = instances.default;
+  const { db, registry, coordinator, request, events, close } = await setup(
+    harness,
+    (event) => {
+      if (
+        event.t === "request.progress" &&
+        event.progress.code === "backend-unavailable"
+      ) {
+        owner.connectionState = "connected";
+        coordinator.wake(owner.descriptor.id, owner.providerGeneration);
+      }
+    },
+  );
+  registry.bindSessions(
+    instances,
+    new OwnershipMap(new SessionOwners(db), () => {}),
+  );
+  let effects = 0, recoveries = 0;
+  registry.register("test.parked", {
+    params: (p) => ({ owner: String(p.owner) }),
+    execution: {
+      kind: "native",
+      scope: () => ({}),
+      receipt: () => undefined,
+      recover: () => {
+        recoveries++;
+        return Promise.resolve({ state: "reload" });
+      },
+    },
+    handler: async (ctx, { owner }) => {
+      await ctx.execution!.beforeEffect();
+      effects++;
+      return owner;
+    },
+  });
+  try {
+    await owner.start({} as HarnessSink);
+    const ref = await request("test.parked", { owner: "original" });
+    await coordinator.idle();
+    const result = events.at(-1);
+    assert(result?.t === "request.result");
+    assertEquals(result.ref, ref);
+    assertEquals(result.outcome, { ok: true, result: "original" });
+    assertEquals([effects, recoveries], [1, 0]);
+  } finally {
+    await close();
+    await owner.stop();
+  }
+});
+
+test("a live command catalog read survives the initial native connection reset", async () => {
+  const entered = Promise.withResolvers<void>();
+  const commands = [{ name: "probe", aliases: [], source: "server" as const }];
+  const catalogs = new DirectoryCatalogs({
+    read: (
+      _kind: string,
+      _input: unknown,
+      options: { signal: AbortSignal },
+    ) => {
+      return readingCatalog(options.signal);
+    },
+    release() {},
+  } as unknown as ProviderReadPort, { pending: 4 });
+  let attempts = 0;
+  function readingCatalog(signal: AbortSignal) {
+    if (++attempts !== 1) return Promise.resolve(commands);
+    return new Promise<never>((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), {
+        once: true,
+      });
+      entered.resolve();
+    });
+  }
+  const harness = stub({
+    commands: {
+      listCommands: (_, signal) => catalogs.get("/project", "commands", signal),
+      command: () => Promise.reject(new Error("Unexpected command effect")),
+    },
+  });
+  const { db, registry, coordinator, request, events, close } = await setup(
+    harness,
+  );
+  const instances = InstanceRegistry.standalone(harness);
+  const owner = instances.default;
+  registry.bindSessions(
+    instances,
+    new OwnershipMap(new SessionOwners(db), () => {}),
+  );
+  registerCommands(registry);
+  try {
+    const ref = await request("commands.list", { sessionID: "tstv1-session" });
+    await entered.promise;
+    catalogs.reset();
+    await coordinator.idle();
+    const waiting = events.at(-1);
+    assert(waiting?.t === "request.progress");
+    assertEquals(waiting.progress, {
+      phase: "waiting",
+      code: "backend-unavailable",
+    });
+    owner.connectionState = "connected";
+    coordinator.wake(owner.descriptor.id, owner.providerGeneration);
+    await coordinator.idle();
+    const result = events.at(-1);
+    assert(result?.t === "request.result");
+    assertEquals(result.ref, ref);
+    assertEquals(result.outcome, { ok: true, result: commands });
+    assertEquals(attempts, 2);
+  } finally {
+    await close();
+    await catalogs.stop();
+  }
+});
+
+test("D113: only a live read interrupted by its native connection handoff can park", () => {
+  const owner = InstanceRegistry.standalone(stub()).default;
+  const signal = new AbortController().signal;
+  const abort = new DOMException("Read attempt retired", "AbortError");
+  const failure = new Error("Read failed");
+  const starting = captureReadConnection(owner);
+  owner.connectionState = "connected";
+  const connected = captureReadConnection(owner);
+  assertEquals(readHarnessFailure(abort, signal, connected), abort);
+  assertEquals(readHarnessFailure(abort, signal, undefined), abort);
+  assertEquals(readHarnessFailure(failure, signal, starting), failure);
+  assertEquals(readHarnessFailure(abort, AbortSignal.abort(), starting), abort);
+
+  owner.connectionState = "reconnecting";
+  owner.connectionState = "connected";
+  for (const handoff of [starting, connected]) {
+    const interrupted = readHarnessFailure(abort, signal, handoff);
+    assert(interrupted instanceof OperationFailure);
+    assertEquals(interrupted.outcome, "unavailable");
+    assertEquals(interrupted.cause, abort);
+  }
+});
+
+test("D113: catalog replay across a readiness edge reports one outage", async () => {
+  const { registry, coordinator, request, events, close } = await setup();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const ready = { providers: [], defaultState: "unknown" as const };
+  let attempts = 0;
+  let status: number | undefined = 503;
+  const diagnostics: string[] = [];
+  const catalogs = new DirectoryCatalogs({
+    read: async () => {
+      if (++attempts === 1) {
+        entered.resolve();
+        await release.promise;
+      }
+      if (status === undefined) return ready;
+      throw new OperationFailure(
+        "unavailable",
+        "native.unavailable",
+        undefined,
+        { reason: "Fixture catalog unavailable", status },
+      );
+    },
+    release() {},
+  } as unknown as ProviderReadPort, {
+    pending: 4,
+    diagnostic(cause) {
+      assert(cause instanceof OperationFailure);
+      diagnostics.push(cause.diagnosticID);
+    },
+  });
+  const lease = catalogs.acquire("/project");
+  const failures: string[] = [];
+  const unwatch = lease.subscribe(() => {
+    const state = lease.snapshot().values.models;
+    if (state?.state === "unavailable" && state.failure) {
+      failures.push(state.failure.diagnosticID);
+    }
+  });
+  registry.register("test.parked", {
+    params: (p) => ({ owner: String(p.owner) }),
+    execution: readExecution(() => ({})),
+    handler: (_ctx, { owner }) =>
+      withHarnessFailure(owner, async () => {
+        await lease.get("models");
+        return owner;
+      }),
+  });
+  try {
+    await request("test.parked", { owner: "host" });
+    await entered.promise;
+    coordinator.wake("host", "connected-after-demand-started");
+    release.resolve();
+    await coordinator.idle();
+    assertEquals(attempts, 2, "The readiness edge must still replay the read");
+    assertEquals(failures.length, 2, "Both read failures inform the picker");
+    assertEquals(lease.snapshot().values.models?.state, "unavailable");
+    assertEquals(
+      events.filter((event) =>
+        event.t === "request.progress" &&
+        event.progress.code === "backend-unavailable"
+      ).length,
+      2,
+    );
+    assertEquals(new Set(failures).size - 1, 0, "Duplicate sticky notice keys");
+    assertEquals(new Set(diagnostics).size, 2, "Keep both attempt diagnostics");
+    assertEquals(failures[0], diagnostics[0], "Notice retains its source ID");
+
+    status = 502;
+    await lease.get("models").catch(() => {});
+    assert(failures.at(-1) !== failures[0], "A different cause has a new key");
+    status = undefined;
+    assertEquals(await lease.get("models"), ready);
+    status = 503;
+    catalogs.invalidate("/project", ["models"]);
+    await lease.get("models").catch(() => {});
+    assert(
+      failures.at(-1) !== failures[0],
+      "Recovery ends the previous outage",
+    );
+  } finally {
+    release.resolve();
+    unwatch();
+    lease.release();
+    await close();
+    await catalogs.stop();
   }
 });
 

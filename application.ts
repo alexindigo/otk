@@ -109,6 +109,7 @@ import { bindInstanceDigests } from "./core/digest/runtime.ts";
 import { digestProgressSource } from "./core/features/digest-progress.ts";
 import { PlacementResolver } from "./core/placement.ts";
 import { unavailableContainer } from "./core/features/program-container-runtime.ts";
+import type { StartupPhase } from "./core/startup-phases.ts";
 
 /** Read startup policy before selecting a backend; release before serving opens storage. */
 export function readProgramContainer(cfg: ServiceConfig, program: string) {
@@ -134,6 +135,7 @@ export async function startApplication(
     sources?: readonly FrameSource[];
     environment?: Readonly<Record<string, string>>;
     programContainers?: ProgramContainerRuntime;
+    phase?: StartupPhase;
   } = {},
 ): Promise<CoreServer> {
   const diagnostic = options.diagnostic ?? diagnosticsLog(cfg.log.level);
@@ -180,6 +182,7 @@ export async function startApplication(
       ...cfg.storage,
       diagnostic: (message) => diagnostic("info", message),
     });
+    options.phase?.("otk-store-open-migrated");
     const index = options.index ?? new IndexStore();
     const ownership = new OwnershipMap(new SessionOwners(store), diagnostic);
     const heldTranscripts = new HeldTranscriptWindow(
@@ -213,6 +216,7 @@ export async function startApplication(
       await upgrade.run(store, owner);
       options.signal?.throwIfAborted();
     }
+    options.phase?.("reference-upgrades-complete");
     const pluginStorage = new PluginStore(store);
     const catalogSnapshots = new CatalogSnapshots(store);
     const installStorage = (owner: typeof instance) => {
@@ -438,6 +442,7 @@ export async function startApplication(
           approvals.listen((frame) => {
             if (frame.t === "approvals") changed();
           }),
+        () => approvals.pendingSessions(),
       );
     }
     approvals?.register(rpc);
@@ -465,6 +470,7 @@ export async function startApplication(
       );
     }
     registerRevert(rpc);
+    options.phase?.("features-configured");
     terminals = await TerminalHost.start({
       statePath: cfg.state.path,
       dataDir: () => terminalDataDirectory(environment),
@@ -472,6 +478,7 @@ export async function startApplication(
       signal: options.signal ?? new AbortController().signal,
       publishRows: cfg.digest.publishrows,
     });
+    options.phase?.("pty-handoff-complete");
     registerTerminals(rpc, terminals);
     const home = environment.HOME ?? "";
     const files = new LocalFiles({
@@ -544,6 +551,7 @@ export async function startApplication(
       projectOrder: inbox.projectOrder,
       programs: inbox.programs,
       diagnostics: options.diagnostics,
+      phase: options.phase,
       diagnostic: options.diagnostic,
       signal: options.signal,
       requested: digests.requested,

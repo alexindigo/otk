@@ -147,3 +147,28 @@ Deno.test("failed shell inventory cannot erase last-good running activity", asyn
   );
   assertEquals(owner.busy("ses_owner"), true);
 });
+
+Deno.test("V2 translates an exact native shell-not-found response as a definite rejection", async () => {
+  const owner = new V2Shells();
+  owner.event({
+    type: "shell.created",
+    location: { directory: "/repo" },
+    data: { info: info("sh_ended") },
+  });
+  const client = new V2Client(
+    { endpoint: { url: "http://localhost:4000" }, pid: 1, version: "2.2.6" },
+    1000,
+    new AbortController().signal,
+    () =>
+      Promise.resolve(Response.json({
+        _tag: "ShellNotFoundError",
+        id: "sh_ended",
+        message: "Shell command not found: sh_ended",
+      }, { status: 404 })),
+  );
+  const error = await assertRejects(
+    () => owner.terminate(client, "opcv2-ses_owner", "sh_ended"),
+    OperationFailure,
+  );
+  assertEquals([error.outcome, error.code], ["rejected", "shell-not-running"]);
+});

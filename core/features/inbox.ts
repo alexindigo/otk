@@ -343,15 +343,21 @@ export class InboxFeature implements FrameSource {
   #opened = new Map<string, Map<string, number | null>>();
   #finishes = new Map<string, number>();
   readonly supervision: SessionSupervision;
-  #terminalSource?: Pick<TerminalTracking, "counts" | "listen" | "owners">;
+  #terminalSource?: Pick<
+    TerminalTracking,
+    "counts" | "listen" | "owners" | "runningIDs"
+  >;
   #dependencyOwners = new Set<string>();
   #dependencyTask?: Promise<void>;
   #dependencyAbort = new AbortController();
   terminalDependencies(
-    source: Pick<TerminalTracking, "counts" | "listen" | "owners">,
+    source: Pick<
+      TerminalTracking,
+      "counts" | "listen" | "owners" | "runningIDs"
+    >,
   ): void {
     this.#terminalSource = source;
-    this.states.terminalOwners((id) => source.counts.sessions.get(id) ?? 0);
+    this.states.terminalOwners((id) => source.runningIDs(id));
     const changed = (change: TerminalChange) => {
       if (this.#closed || this.#dependencyAbort.signal.aborted) return;
       if (change.changedCheckouts.length) {
@@ -638,6 +644,7 @@ export class InboxFeature implements FrameSource {
       [...index.snapshotEntries()].map((entry) => entry.directory),
     );
     this.#stops.push(
+      index.batchPublications((apply) => this.states.publicationPacket(apply)),
       index.observeCatalogAdmission((entries) =>
         this.#admitCatalogFinishes(entries)
       ),
@@ -821,10 +828,13 @@ export class InboxFeature implements FrameSource {
   approvalAttention(
     permissions: Parameters<SessionSupervision["permissions"]>[0],
     listen: (changed: () => void) => () => void,
+    pending: () => Iterable<string>,
   ): void {
     this.supervision.permissions(permissions);
     const changed = () => {
-      this.summaries.refresh();
+      this.states.publicationPacket(() => {
+        for (const id of pending()) this.summaries.mark(id);
+      });
     };
     changed();
     this.#stops.push(listen(changed));

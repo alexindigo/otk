@@ -25,6 +25,7 @@ import { IndexStore } from "../../../core/index/store.ts";
 import { OwnershipMap } from "../../../core/index/ownership.ts";
 import { InstanceRegistry } from "../../../core/instances.ts";
 import { cfg } from "../../support/config.ts";
+import { digestWorkerFault } from "../../support/digest-worker-fault.ts";
 import { waitFor } from "../../support/opencode.ts";
 import { resources, tempDir, test } from "../../support/resources.ts";
 
@@ -167,6 +168,7 @@ test("legacy digest files reopen through owner lanes; a same-codec worker crash 
       diagnostic,
       { section() {}, admission: (id) => admissions.push(id) },
     );
+  const failWorker = digestWorkerFault();
   const primary = build(host), secondary = build(other);
   const backend = (digest: InstanceDigest) =>
     harness(async (ids, signal) => {
@@ -207,6 +209,8 @@ test("legacy digest files reopen through owner lanes; a same-codec worker crash 
     assert(owners.scope(runtime.publication()).claim(row.id));
   }
   const signal = new AbortController().signal;
+  const uncached = "opcv2-ses_uncached";
+  assert(owners.scope(registry.default.publication()).claim(uncached));
   for (
     const [bridge, foreign] of [[primary.bridge, otherKey], [
       secondary.bridge,
@@ -216,6 +220,20 @@ test("legacy digest files reopen through owner lanes; a same-codec worker crash 
     await bridge.hydrate([foreign], signal, true);
     assertEquals(index.get(foreign), undefined);
   }
+  await routed.hydrate(
+    [otherKey, "opcv2-ses_unknown", hostKey, uncached],
+    signal,
+  );
+  assertEquals(hydrated, [], "Initial inbox baseline never opens native reads");
+  assertEquals(index.get(hostKey)?.title, hostRow.title);
+  assertEquals(index.get(otherKey)?.title, otherRow.title);
+  assertEquals(index.get("opcv2-ses_unknown"), undefined);
+  assertEquals(index.get(uncached), undefined);
+
+  registry.default.inventoryComplete();
+  secondaryRuntime.inventoryComplete();
+  await waitFor(() => hydrated, (calls) => calls.length !== 0);
+  assertEquals(hydrated.splice(0), [["host", uncached]]);
   await routed.hydrate([otherKey, "opcv2-ses_unknown", hostKey], signal);
   assertEquals(hydrated, [["other", otherKey], ["host", hostKey]]);
   const turns = (id: string) =>
@@ -249,30 +267,18 @@ test("legacy digest files reopen through owner lanes; a same-codec worker crash 
 
     const peer = structuredClone(index.get(otherKey));
     const peerWorker = secondary.bridge.start();
-    const stop = index.observeDigest((id) => {
-      if (id === hostKey && index.get(id)?.digest.stale) {
-        primary.bridge.release("fault");
-      }
-    });
-    try {
-      // Trigger an actual uncaught worker error through the existing test seam.
-      Reflect.apply(primary.bridge.scope, primary.bridge, ["fault", {
-        sessions: undefined,
-      }]);
-      await waitFor(
-        () => admissions.filter((id) => id === "host").length,
-        (count) => count === 2,
-      );
-      await primary.bridge.hydrate([hostKey], signal, true);
-      assertEquals(turns(hostKey), 3);
-      assertEquals(index.get(otherKey), peer);
-      assertEquals(secondary.bridge.start(), peerWorker);
-      assertEquals(admissions.filter((id) => id === "other"), ["other"]);
-      assert(warnings.includes("session digest (host)"));
-      assert(!warnings.includes("session digest (other)"));
-    } finally {
-      stop();
-    }
+    failWorker(host.id);
+    await waitFor(
+      () => admissions.filter((id) => id === "host").length,
+      (count) => count === 2,
+    );
+    await primary.bridge.hydrate([hostKey], signal, true);
+    assertEquals(turns(hostKey), 3);
+    assertEquals(index.get(otherKey), peer);
+    assertEquals(secondary.bridge.start(), peerWorker);
+    assertEquals(admissions.filter((id) => id === "other"), ["other"]);
+    assert(warnings.includes("session digest (host)"));
+    assert(!warnings.includes("session digest (other)"));
   } finally {
     releaseHost();
     releaseOther();

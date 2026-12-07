@@ -24,7 +24,7 @@ export interface SessionTransitionFacts {
   questions: number;
   permissions: number;
   work: boolean;
-  operation?: "working" | "blocked";
+  operation?: "blocked";
   terminal: number;
   outcome?: TerminalOutcome;
   unseen: boolean;
@@ -144,7 +144,7 @@ const sessionRules = [
     (f) => need(f.helper ? "failedHelper" : "failure"),
   ],
   ["session.permission", (f) => f.permissions > 0, () => need("permission")],
-  ["session.work", (f) => f.work || f.operation === "working", () => working],
+  ["session.work", (f) => f.work, () => working],
   [
     "session.unseen-finish",
     (f) => f.unseen,

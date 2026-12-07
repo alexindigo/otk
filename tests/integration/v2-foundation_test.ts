@@ -45,12 +45,21 @@ Deno.test({
       });
       const ws = new WsClient(app.url);
       await ws.connect();
-      const page = await ws.rpc<SessionListPage>("sessions.list", {
-        directory: native.directory,
-        parentID: null,
-      });
+      const list = () =>
+        ws.rpc<SessionListPage>("sessions.list", {
+          directory: native.directory,
+          parentID: null,
+        });
+      const first = await list();
+      // D124: a retained page can answer before native inventory is ready.
+      const page = first.load.state === "loading"
+        ? await waitFor(list, (current) => current.load.state === "complete")
+        : first;
       assertEquals(page.load.state, "complete");
       assertEquals(page.items.map((row) => row.id), [target.id]);
+      for (const row of first.items) {
+        assertEquals(page.items.some((current) => current.id === row.id), true);
+      }
       await native.prompt(target.id, "verify wildcard live events");
       const status = async () =>
         (await ws.rpc<InboxBaseline>("inbox.get", {})).inbox.summaries

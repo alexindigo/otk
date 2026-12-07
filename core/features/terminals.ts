@@ -234,6 +234,7 @@ export function registerTerminals(
             return terminalInfo(await create());
           }),
         created,
+        "external",
       );
     },
   });
@@ -257,10 +258,15 @@ export function registerTerminals(
           new Error("Terminal not found"),
         );
       }
-      return nativeEffect(ctx, async () => {
-        await available(() => host.close(scope, Number(p.terminalID)));
-        return null;
-      }, closed);
+      return nativeEffect(
+        ctx,
+        async () => {
+          await available(() => host.close(scope, Number(p.terminalID)));
+          return null;
+        },
+        closed,
+        "external",
+      );
     },
   });
 }

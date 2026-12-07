@@ -89,11 +89,11 @@ witnesses that verify which intent the UI actually sends.
 
 ### Canonical visual check
 
-The pre-commit hook compares the staged UI with the approved PNGs in `HEAD`. It
+The pre-commit hook compares the staged UI with the baseline PNGs in `HEAD`. It
 uses Dark at 1280x800 (and keeps the original 600x800 coverage), one managed
 Chromium worker, the real web app and a deterministic external harness. The
 `ride` gate repeats the comparison for each selected commit against its first
-parent and compares the exact merge result against its approved PNGs. These
+parent and compares the exact merge result against its baseline PNGs. These
 checks do not replace the native behavior witnesses or three-theme sweep.
 
 Run `scripts/install-hooks.sh --visual-image` to prepare the warm rootless
@@ -101,8 +101,7 @@ Podman image. Re-run it when a pinned toolchain or lock changes. To check only
 the visual step against the current index, run
 `.githooks/pre-commit --visual-only`. The hook also follows the capture's local
 imports in the staged tree. It skips the browser only when neither those imports
-nor the existing visual, UI, client or theme paths changed. Coverage and
-renderer changes are independently reviewed test infrastructure. Commit a
+nor the existing visual, UI, client or theme paths changed. Commit a
 `coverage/<id>.json` declaration with the issue and expected paint of each new
 frame alongside its scene and first PNG. First captures have no prior pixels to
 diff; all previous PNGs must stay byte-for-byte unchanged. This does not replace
@@ -113,24 +112,23 @@ For an intentional UI change, add one new
 
 ```json
 {
-  "schema": 2,
   "issue": "2.214",
-  "reason": "Keep the composer controls available while loading",
-  "changes": [
-    {
-      "scene": "composer-idle",
-      "width": 1280,
-      "region": "composer-toolbar",
-      "expect": "Attach stays at the right of the control row."
+  "frames": {
+    "composer-idle@1280": {
+      "composer-toolbar": {
+        "expect": "Attach stays at the right of the control row."
+      }
     }
-  ]
+  }
 }
 ```
 
-Use only listed scene/width/region entries in `scenes.json`. Historical intents
-are not permissions. An unused declaration, a single undeclared pixel, an
+For a new or wider region in an existing frame, add `rects` with the complete
+array of `[x, y, width, height]` rectangles and copy that array into the same
+region in `scenes.json`. Widenings keep the parent's pixels. Historical intents
+are not permissions. An unused declaration warns; a single undeclared pixel, an
 undeclared PNG rewrite or a candidate PNG not matching its capture fails the
-gate. The frame remainder is always checked and cannot be declared.
+check. The frame remainder is always checked and cannot itself be declared.
 
 Each `scene@width` is its own Playwright test with the same 65 s timeout. The
 project runs with one worker at a time and no retries. Workers reuse Chromium,
@@ -146,17 +144,19 @@ and run
 `OTK_VISUAL_DRAFT_INTENT=tests/browser/visual/intents/<id>.json
 deno task test:visual --export-only`
 in the disk-backed guest tree. This writes proposed frames and diagnostics only
-under `.test-state/runs/`; it does not qualify a merge. Review the whole
-before/after frame first, then each changed region's crops and diff. Fix any
-spill. Copy only the reviewed replacement files to `baselines/dark-<width>/` and
+under `.test-state/runs/`; it does not qualify a merge. A spill failure names
+the frame, region, diff path and changed-pixel bounds, and identifies nearby
+capture elements when available. Fix the UI or correct the declaration, then
+rerun. Copy the regenerated replacement files to `baselines/dark-<width>/` and
 each corresponding full diff to `diffs/<id>/<scene>@<width>.png`, beside the
 declarations and baselines under `tests/browser/visual/`. Include all three in
 that same product commit. The declared issue and expected paint are included in
 `visual.json` beside the actual diff paths. The exact pixels of the committed
 diff must match the generated diff. The exact check-only merge repeats the pixel
 comparison and exports `visual.json` and changed-frame evidence. Neither mode
-rewrites baselines. Geometry, scenes and renderer changes are separate reviewed
-test-infrastructure work, not part of a product intent.
+rewrites baselines. Declared geometry and capture-code changes can travel with
+the feature. No review hash or approval is needed; `ride-merge.py review` is an
+optional evidence preview only.
 
 ### Install the state ownership hook
 

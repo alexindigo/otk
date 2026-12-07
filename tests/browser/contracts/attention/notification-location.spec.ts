@@ -126,18 +126,12 @@ test("attention.notifications-name-the-background-project-and-task", {
       .boundingBox())!;
     const shortClose =
       (await short.getByRole("button", dismiss).boundingBox())!;
-    const shortDetails =
-      (await short.getByRole("button", { name: "Details", exact: true })
-        .boundingBox())!;
+    await expect(short.getByRole("button", { name: "Details", exact: true }))
+      .toHaveCount(0);
     near(
-      shortDetails.x - shortTarget.x - shortTarget.width,
+      shortClose.x - shortTarget.x - shortTarget.width,
       gap,
-      "short toast gap before Details",
-    );
-    near(
-      shortClose.x - shortDetails.x - shortDetails.width,
-      gap,
-      "short toast gap between Details and X",
+      "short toast gap between target and dismiss",
     );
     await capture("short");
 
@@ -208,7 +202,8 @@ test("attention.notifications-name-the-background-project-and-task", {
     "true",
   );
   await page.setViewportSize({ width: 900, height: 860 });
-  // The frame now has room for the complete label even when the pane does not.
+  // Use the transcript's own available width. Controls get a separate line
+  // before they can displace the complete background destination.
   await expect(session).toBeVisible();
   await expect(task).toBeVisible();
   await expect(project).toBeVisible();
@@ -216,6 +211,19 @@ test("attention.notifications-name-the-background-project-and-task", {
   await expect(background.getByRole("button", dismiss)).toBeInViewport({
     ratio: 1,
   });
+  const destination = session.getByRole("button", { name: beacon.title });
+  await expect(destination).toBeVisible();
+  const nameFits = await destination.evaluate((label) =>
+    label.scrollWidth <= label.clientWidth
+  );
+  expect(nameFits, "the full destination label is readable").toBe(true);
+  const action = background.getByRole("button", dismiss);
+  const [labelBox, dismissBox] = await Promise.all([
+    destination.boundingBox(),
+    action.boundingBox(),
+  ]);
+  expect(labelBox!.y + labelBox!.height, "dismiss is outside the label track")
+    .toBeLessThanOrEqual(dismissBox!.y);
   const whole = await background.locator(".otk-toast-location").evaluate(
     (row) => {
       const bounds = row.getBoundingClientRect();

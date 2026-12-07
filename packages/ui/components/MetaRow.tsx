@@ -10,6 +10,7 @@ import {
 } from "solid-js";
 import ContentSlot from "./ContentSlot.tsx";
 import { hasLayoutBox } from "../keyboard/focus.ts";
+import { reflowMetaLead } from "./meta-row-fit.ts";
 import "./ChromeMeta.css" with { type: "text" };
 
 export interface MetaControl {
@@ -56,6 +57,8 @@ export function MetaRow(
     controls?: readonly MetaControl[];
     whole?: boolean;
     intrinsic?: boolean;
+    /** Give the leading item a separate line before discarding metadata. */
+    reflowLead?: boolean;
   },
 ): Element {
   let root!: HTMLSpanElement, primary!: HTMLSpanElement;
@@ -99,7 +102,7 @@ export function MetaRow(
         })).sort((a, b) => b.rank - a.rank || b.index - a.index);
         for (const item of children) {
           item.hidden = false;
-          item.classList.remove("is-compact");
+          item.classList.remove("is-compact", "is-own-line");
         }
         const widths = new Map(children.map((item) => [
           item,
@@ -115,6 +118,14 @@ export function MetaRow(
         }
         const available = root.getBoundingClientRect().width;
         const overflows = () => total() > available + 0.5;
+        const lead = children[0];
+        if (
+          props.reflowLead && lead &&
+          reflowMetaLead(total(), available, children.length)
+        ) {
+          lead.classList.add("is-own-line");
+          widths.delete(lead);
+        }
         const compact = (item: HTMLElement) => {
           if (
             item.hasAttribute("data-meta-compact") ||
@@ -126,10 +137,12 @@ export function MetaRow(
         };
         for (const { item, required } of byYield) {
           if (!overflows()) return;
+          if (!widths.has(item)) continue;
           if (!required) compact(item);
         }
         for (const { item, required } of byYield) {
           if (!overflows()) return;
+          if (!widths.has(item)) continue;
           if (required) compact(item);
           else {
             item.hidden = true;
@@ -187,6 +200,7 @@ export function MetaRow(
         "has-controls": props.controls !== undefined,
         "fits-whole-items": props.whole,
         "has-intrinsic": props.intrinsic,
+        "reflows-lead": props.reflowLead,
       }]}
     >
       <Show when={props.controls} fallback={props.children}>

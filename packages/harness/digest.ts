@@ -48,6 +48,11 @@ export interface DirtySession {
     | "helper-hint";
   messages?: string[];
 }
+export interface DigestScope {
+  directory?: string;
+  sessions: string[];
+  pendingPage?: boolean;
+}
 export interface DigestPort extends ProviderReadPort {
   /** Aggregate native permission shared with serving-isolate finite reads. */
   admission?(
@@ -101,7 +106,7 @@ export interface DigestPort extends ProviderReadPort {
     phase: "begin" | "confirmed" | "failed",
     connection: number,
   ): Promise<void>;
-  scope(owner: string, value: { directory?: string; sessions: string[] }): void;
+  scope(owner: string, value: DigestScope): void;
   release(owner: string): void;
   stop(): Promise<void>;
 }

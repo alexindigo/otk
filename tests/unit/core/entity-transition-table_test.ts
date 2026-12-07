@@ -6,6 +6,10 @@ import {
   sessionTransition,
   type SessionTransitionFacts,
 } from "@otk/protocol";
+import {
+  sessionWork,
+  type WorkRecord,
+} from "../../../core/index/supervision.ts";
 
 const idle: SessionTransitionFacts = {
   deleted: false,
@@ -19,6 +23,38 @@ const idle: SessionTransitionFacts = {
   terminal: 0,
   unseen: false,
 };
+
+Deno.test("session work counts exact current identities until the last one ends", () => {
+  const a = {
+    id: "a",
+    kind: "shell",
+    title: "a",
+    label: "Shell",
+    startedAt: 1,
+    state: "active",
+  } as const satisfies WorkRecord;
+  const b = { ...a, id: "b", startedAt: 2 };
+  assertEquals(sessionWork([a, b, a]), {
+    work: true,
+    items: [a, b],
+    start: 1,
+    dependencies: 0,
+  });
+  const ended = { ...a, state: "terminal" } as const;
+  assertEquals(sessionWork([ended, b, a]), {
+    work: true,
+    items: [b],
+    start: 2,
+    dependencies: 0,
+  });
+  const pty = { kind: "pty", id: 3, state: "active" } as const;
+  assertEquals(sessionWork([a, ended, { ...b, state: "stale" }, pty, pty]), {
+    work: false,
+    items: [],
+    start: undefined,
+    dependencies: 1,
+  });
+});
 
 Deno.test("attention rule IDs describe the same lamp, cause and roster winner", () => {
   const cases = [

@@ -805,42 +805,47 @@ export class ProjectPrograms {
             return { program: p.program };
           },
           handler: (ctx, p) =>
-            nativeEffect(ctx, async () => {
-              if (!runtime.configured()) {
-                if (action === "start") await lifecycle!.startContainer();
-                else await lifecycle!.stopContainer();
-                return true as const;
-              }
-              const scope = "scope" in p ? p.scope : other;
-              const desired = this.store.policies.execution(scope);
-              const target = "instance" in p
-                ? p.instance
-                : desired?.mode === "container"
-                ? { ...desired, scope }
-                : undefined;
-              if (!target) {
-                throw new HarnessError(
-                  "params",
-                  "This scope does not select a container",
-                );
-              }
-              if (action === "start") {
-                const result = runtime.start(target);
-                await (ctx.execution?.wait?.(result) ?? result);
-              } else {
-                const id = typeof target === "string"
-                  ? target
-                  : runtime.instanceFor(target);
-                if (!id) {
+            nativeEffect(
+              ctx,
+              async () => {
+                if (!runtime.configured()) {
+                  if (action === "start") await lifecycle!.startContainer();
+                  else await lifecycle!.stopContainer();
+                  return true as const;
+                }
+                const scope = "scope" in p ? p.scope : other;
+                const desired = this.store.policies.execution(scope);
+                const target = "instance" in p
+                  ? p.instance
+                  : desired?.mode === "container"
+                  ? { ...desired, scope }
+                  : undefined;
+                if (!target) {
                   throw new HarnessError(
                     "params",
-                    "This container has not started",
+                    "This scope does not select a container",
                   );
                 }
-                await runtime.stopInstance(id);
-              }
-              return true as const;
-            }, changed),
+                if (action === "start") {
+                  const result = runtime.start(target);
+                  await (ctx.execution?.wait?.(result) ?? result);
+                } else {
+                  const id = typeof target === "string"
+                    ? target
+                    : runtime.instanceFor(target);
+                  if (!id) {
+                    throw new HarnessError(
+                      "params",
+                      "This container has not started",
+                    );
+                  }
+                  await runtime.stopInstance(id);
+                }
+                return true as const;
+              },
+              changed,
+              "external",
+            ),
         });
       }
     }

@@ -196,18 +196,20 @@ export async function nativeStates({
         url.hash !== source.hash
       );
 
-      // 2.185 part 1 moved ForkNote to Notifications. Open Details to
-      // capture the shared-files copy and hold the real timed notice in place.
-      const { close } = await expectOtkNotice(page, {
+      // 2.264: the shared-files reason is already visible; hold the timed
+      // card on its dismiss control rather than opening redundant Details.
+      const { card, close, trigger } = await expectOtkNotice(page, {
         title: 'Forked from "Quiet automatic session"',
         kind: "info",
         lifetime: "timed",
-        reason: "Files are shared with the original.",
-        inspectDetails: async () => {
-          await expect(reply).toBeVisible();
-          await shot(`native-fork-notification-${theme.id}-1280`);
-        },
       });
+      await close.focus();
+      await expect(card.getByText("Files are shared with the original.", {
+        exact: true,
+      })).toBeVisible();
+      await expect(trigger).toHaveCount(0);
+      await expect(reply).toBeVisible();
+      await shot(`native-fork-notification-${theme.id}-1280`);
       await close.click();
     }
   });

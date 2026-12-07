@@ -144,7 +144,7 @@ export class EntityStates {
   #listingRevision = 0;
   #forms = new Map<string, number>();
   #checkoutDependencies = new Map<string, number>();
-  #terminalOwners: (id: string) => number = () => 0;
+  #terminalOwners: (id: string) => readonly number[] = () => [];
   #leaves = new Map<string, readonly string[]>();
   #projectsOf = new Map<string, Set<string>>();
   #placement = new Map<
@@ -161,7 +161,7 @@ export class EntityStates {
   #taskTallies = new Map<string, Tally>();
   #global = tally();
   /** S22: received OTK operations by target session. */
-  #operations = new Map<string, "working" | "blocked">();
+  #operations = new Map<string, "blocked">();
   /** S22: received operations without a session, by checkout directory. */
   #checkoutOperations = new Map<string, "working" | "blocked">();
   constructor(
@@ -202,8 +202,8 @@ export class EntityStates {
     }
     return helpers?.ids.length ? "idle" : "none";
   }
-  terminalOwners(count: (id: string) => number): void {
-    this.#terminalOwners = count;
+  terminalOwners(ids: (id: string) => readonly number[]): void {
+    this.#terminalOwners = ids;
   }
   /** The live keyed map, copied by snapshot assembly like the other maps. */
   values(): Map<string, EntityState> {
@@ -326,7 +326,7 @@ export class EntityStates {
   }
   /** Record a session's received-operation input; the caller re-derives it. */
   operation(id: string, value?: "working" | "blocked"): void {
-    if (value) this.#operations.set(id, value);
+    if (value === "blocked") this.#operations.set(id, value);
     else this.#operations.delete(id);
   }
   /** Root record edits affect just those roots' trees. */
@@ -475,7 +475,10 @@ export class EntityStates {
     acknowledged: number,
     retainedTerminal = 0,
   ): ReturnType<SessionSupervision["session"]> {
-    const native = this.supervision.inputs(entry);
+    const native = this.supervision.inputs(
+      entry,
+      this.#terminalOwners(entry.id),
+    );
     const permissions = this.#permissionKeys(entry, native.permissions, () => {
       if (this.onPermissionDeadline) this.onPermissionDeadline(entry.id);
       else this.session(entry, acknowledged, retainedTerminal);
@@ -519,7 +522,6 @@ export class EntityStates {
         state,
         counts,
         inputs,
-        operation,
         opened,
       );
       if (value.cause === "permission") {
@@ -589,21 +591,12 @@ export class EntityStates {
   #contribution(id: string): Contribution {
     const counts = this.#own.get(id);
     const session = this.#states.get(entityKey("session", id));
-    const run = session?.evidence?.nativeRun ? session.evidence.run : undefined;
-    // The shell roster already contains only current work owned by this session.
-    // Its clock contributes without turning shell work into a model execution.
-    let start = run?.endedAt === undefined ? run?.startedAt : undefined;
-    for (const shell of session?.shells?.items ?? []) {
-      if (shell.startedAt !== undefined) {
-        start = Math.min(start ?? Infinity, shell.startedAt);
-      }
-    }
     return {
       counts: counts ? { ...counts } : own("none", false),
       dependencies: session?.dependencies ?? 0,
       graced: this.#graced.has(id) ? 1 : 0,
       requests: this.#graced.get(id) ?? [],
-      runStartedAt: start,
+      runStartedAt: session?.runStartedAt,
     };
   }
   #discoveredScope(root: string): string | undefined {
@@ -711,11 +704,34 @@ export class EntityStates {
     tasks.add(task);
   }
 
+  #packetTasks?: Set<string>;
+
+  /** Derive full task/Discovered rosters once per synchronous publication packet. */
+  publicationPacket(apply: () => void): void {
+    if (this.#packetTasks) {
+      apply();
+      return;
+    }
+    const tasks = this.#packetTasks = new Set<string>();
+    try {
+      apply();
+    } finally {
+      this.#packetTasks = undefined;
+      const upserts: EntityState[] = [], removals: string[] = [];
+      this.#refreshTasks(tasks, upserts, removals);
+      if (upserts.length || removals.length) this.publish(upserts, removals);
+    }
+  }
+
   #refreshTasks(
     tasks: Set<string>,
     upserts: EntityState[],
     removals: string[],
   ): void {
+    if (this.#packetTasks) {
+      for (const id of tasks) this.#packetTasks.add(id);
+      return;
+    }
     for (const id of tasks) {
       const discovered = id.startsWith("discovered/");
       const key = entityKey("task", id);
@@ -1107,19 +1123,14 @@ export class EntityStates {
     state: ProjectStatus,
     counts: EntityCounts,
     inputs: SessionInputs,
-    operation: "working" | "blocked" | undefined,
     opened: number | null | undefined,
   ): EntityState {
     const activity = entry.activity;
     const { cause, helper } = verdict;
-    const items = inputs.work && activity?.work?.fresh
-      ? (activity?.work?.items ?? []).filter((item) =>
-        activity?.work?.keys.includes(item.id)
-      )
-      : [];
+    const items = inputs.items;
     const shells: RunningShells["items"] = items.flatMap((item) => {
       if (item.kind !== "shell") return [];
-      const { kind: _kind, ...shell } = item;
+      const { kind: _kind, state: _state, ...shell } = item;
       return [shell];
     });
     const before = this.#states.get(entityKey("session", entry.id));
@@ -1133,7 +1144,6 @@ export class EntityStates {
       ? starts.length ? Math.min(...starts) : undefined
       : previousRun?.startedAt;
     const helpers = this.#helpers(entry.id);
-    const work = inputs.work || operation === "working";
     const evidence: SessionEvidence = {
       ...(verdict.settlement ? { settlement: verdict.settlement } : {}),
       ...(inputs.continuation ? { continuation: true as const } : {}),
@@ -1149,14 +1159,9 @@ export class EntityStates {
             : {}),
         },
       }),
-      // A received operation in progress is work on its target session.
-      work,
-      // Some harnesses publish execution keys without detailed items. Only
-      // identities accounted for by the shell roster are excluded.
-      ...(inputs.work && activity?.work?.fresh &&
-          activity.work.keys.some((key) =>
-            !shells.some((shell) => shell.id === key)
-          )
+      work: inputs.work,
+      ...(inputs.work ? { workIDs: items.map(({ id }) => id) } : {}),
+      ...(items.some(({ kind }) => kind === "execution")
         ? { nativeRun: true as const }
         : {}),
       permissions: inputs.permissions.length,
@@ -1192,7 +1197,7 @@ export class EntityStates {
       // Preserve its marker without interpreting that observation as a run outcome.
       ...(entry.attention.error ? { error: true as const } : {}),
     };
-    const dependencies = this.#terminalOwners(entry.id);
+    const dependencies = inputs.dependencies;
     return {
       kind: "session",
       id: entry.id,
@@ -1209,6 +1214,7 @@ export class EntityStates {
         ...(opened === null ? {} : { openedAt: opened }),
       }),
       ...(dependencies ? { dependencies } : {}),
+      ...(inputs.start === undefined ? {} : { runStartedAt: inputs.start }),
       ...(verdict.terminal ? { terminal: verdict.terminal } : {}),
       ...(activity?.runID && verdict.terminal === activity.terminal
         ? { runID: activity.runID }

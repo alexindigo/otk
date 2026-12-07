@@ -5,7 +5,7 @@ import {
   assertNotStrictEquals,
   assertStrictEquals,
 } from "@std/assert";
-import type { LedgerState, OutboxItem } from "@otk/protocol";
+import type { LedgerState, OutboxItem, UserMessage } from "@otk/protocol";
 import { createPromptLedgerView } from "../prompt-ledger-view.ts";
 import { promptView, recallLimit } from "../prompt-view.ts";
 import { createTranscriptProjection } from "../transcript-projection.ts";
@@ -36,15 +36,18 @@ function fixture(
 ) {
   const projection = createTranscriptProjection();
   const listeners = new Set<() => void>();
+  const publish = () => {
+    for (const listener of listeners) listener();
+  };
   const transcript = {
     projection,
     send(value: import("../pending-send.ts").PendingSend) {
       projection.send(value);
-      for (const listener of listeners) listener();
+      publish();
     },
     cancelSend(messageID: string) {
       projection.cancelSend(messageID);
-      for (const listener of listeners) listener();
+      publish();
     },
     subscribe(listener: () => void) {
       listeners.add(listener);
@@ -52,10 +55,12 @@ function fixture(
     },
   } as unknown as TranscriptOwner;
   const calls: string[][] = [];
+  const committed: UserMessage[] = [];
   const done = () => Promise.resolve(true);
   const view = createPromptLedgerView({
     target: { sidecarId: "server", sessionID: "opcv2-root" },
     transcript: () => transcript,
+    committed: (message) => committed.push(message),
     localRecord,
     nativeRecall: () => true,
     ports: {
@@ -70,8 +75,52 @@ function fixture(
       sendLocalAgain: (id) => (calls.push(["again", id]), done()),
     },
   });
-  return { view, projection, calls };
+  return { view, projection, calls, committed, publish };
 }
+
+Deno.test("applied model recency survives the ledger-to-native handoff", () => {
+  for (const frameFirst of [true, false]) {
+    const { view, projection, committed, publish } = fixture();
+    const sessionID = "opcv2-root";
+    const pending = { phase: "handed", evidence: "in-flight" } as const;
+    const model = { provider: "actual", model: "applied" };
+    const user = (id: string): UserMessage => ({
+      id,
+      role: "user",
+      sessionID,
+      time: { created: 1 },
+      parts: [],
+    });
+    const deliver = (message: UserMessage) => {
+      projection.apply({ op: "message.upsert", message });
+      publish();
+    };
+    const message = user("mine");
+    view.local({
+      session: `server/${sessionID}`,
+      messageID: message.id,
+      phase: "sending",
+      content: { ...emptyDraft(), input: "send me" },
+    });
+    view.frame([item(message.id, pending)]);
+    view.acknowledged(message.id);
+    if (frameFirst) view.frame([]);
+    deliver({ ...message, model, inbox: { delivery: "queue" } });
+    deliver(message); // Native history can arrive before the applied model.
+    assertEquals(committed, []);
+    const applied = { ...message, model };
+    deliver(applied);
+    if (!frameFirst) view.frame([]);
+    deliver(applied);
+    view.frame([item("other-tab", pending)]);
+    deliver({ ...user("other-tab"), model });
+    assertEquals(committed.map(({ id, model }) => ({ id, model })), [{
+      id: message.id,
+      model,
+    }]);
+    view.stop();
+  }
+});
 
 Deno.test("Stop takes back only prompts that have not reached native", () => {
   const { view } = fixture();
@@ -406,6 +455,56 @@ Deno.test("a receipt that arrives after the ledger's frame republishes the bubbl
   );
   assertEquals(view.unstarted(), ["late"]);
   stop();
+  view.stop();
+});
+
+Deno.test("a late receipt cannot restore a prompt the ledger has removed", () => {
+  let record: LocalPromptRecord | undefined = {
+    session: "server/opcv2-root",
+    messageID: "late",
+    phase: "sending",
+    content: { ...emptyDraft(), input: "Late receipt" },
+  };
+  const { view } = fixture((id) => id === "late" ? record : undefined);
+  view.local(record);
+  view.frame([item("late", { phase: "started", evidence: "native-reply" })]);
+  view.frame([]);
+  record = undefined;
+  view.adopt(item("late", { phase: "admitted" }));
+  view.acknowledged("late");
+  assertEquals(view.unstarted(), []);
+  assertEquals(view.view("late", "Late receipt"), undefined);
+  view.stop();
+});
+
+Deno.test("an exact retirement outlasts its late receipt, not a new Send with the same ID", () => {
+  const sending: LocalPromptRecord = {
+    session: "server/opcv2-root",
+    messageID: "recalled",
+    phase: "sending",
+    content: { ...emptyDraft(), input: "Recall and resend" },
+  };
+  let record: LocalPromptRecord | undefined = sending;
+  const { view } = fixture((id) =>
+    id === sending.messageID ? record : undefined
+  );
+  const admitted = item(sending.messageID, { phase: "admitted" });
+  view.local(sending);
+  view.frame([], [{
+    messageID: sending.messageID,
+    state: { phase: "withdrawn", by: "recall" },
+  }]);
+  record = undefined;
+  view.adopt(admitted);
+  view.acknowledged(sending.messageID);
+  assertEquals(view.unstarted(), []);
+
+  record = sending;
+  view.local(sending);
+  record = undefined;
+  view.adopt(admitted);
+  view.acknowledged(sending.messageID);
+  assertEquals(view.unstarted(), [sending.messageID]);
   view.stop();
 });
 

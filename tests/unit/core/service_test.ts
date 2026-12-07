@@ -46,14 +46,17 @@ test("core service with a composed backend/assets discovers HTTP routes and adve
     archived: false,
   };
   let report: (value: { code: string; message: string }) => void = () => {};
+  const startup = Promise.withResolvers<void>();
+  const adapterEntered = Promise.withResolvers<void>();
   const harness: Harness = {
     core: {
       kind: "external",
       version: "1",
-      start: (sink) => {
+      start: async (sink) => {
         report = (value) => sink.error?.(value);
+        adapterEntered.resolve();
+        await startup.promise;
         sink.connection("connected");
-        return Promise.resolve();
       },
       stop: async () => {},
       subscriptions() {},
@@ -80,21 +83,39 @@ test("core service with a composed backend/assets discovers HTTP routes and adve
   registerSessions(rpc, harness);
   registerPrefs(rpc, harness, prefs);
   const nativeStates: string[] = [];
-  const app = await startCore({
+  let listening: URL | undefined;
+  const starting = startCore({
     cfg: settings,
     instances: InstanceRegistry.standalone(harness),
     store: db,
     prefs,
     rpc,
     staticRoot: root,
+    diagnostic: (_level, message) => {
+      if (message.startsWith("Listening on ")) {
+        listening = new URL(message.slice("Listening on ".length));
+      }
+    },
     sources: [{
       connection: (state) => nativeStates.push(state),
       listen: () => () => {},
     }],
   });
+  let early: string | undefined;
+  try {
+    await Promise.race([adapterEntered.promise, starting]);
+    if (listening) early = await (await fetch(listening)).text();
+  } finally {
+    startup.resolve();
+  }
+  const app = await starting;
   const base = `http://127.0.0.1:${app.server.addr.port}`;
   let ws: WebSocket | undefined;
   try {
+    assert(
+      early?.includes("Caller assets"),
+      "routes answer before the adapter commits startup",
+    );
     assertEquals(nativeStates, ["connecting", "connected"]);
     const staticPage = await fetch(base + "/");
     assert((await staticPage.text()).includes("Caller assets"));

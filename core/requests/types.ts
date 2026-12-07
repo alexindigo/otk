@@ -5,7 +5,7 @@ import type {
   RequestProgress,
 } from "@otk/protocol";
 import type { RequestRecord, StoreWrite } from "@otk/store";
-import type { RpcContext } from "../ws/registry.ts";
+import type { RpcContext, SessionTarget } from "../ws/registry.ts";
 
 export interface RequestExecution extends OperationContext {
   readonly principal?: string;
@@ -15,6 +15,10 @@ export interface RequestExecution extends OperationContext {
   hasLiveWindow?(id: string): boolean;
   /** Persist the selected owner before native preparation or dispatch. */
   pinInstance?(instanceID: string): void;
+  /** Same readiness boundary as beforeEffect, for native preflight without fencing. */
+  requireNativeReady?(target?: SessionTarget): void;
+  /** Fence work owned outside the adapter (for example, container lifecycle). */
+  beforeExternalEffect?(): Promise<void>;
   local<T>(run: (tx: StoreWrite) => T, receipt: (result: T) => ReceiptData): T;
 }
 export type RequestRecovery<R> =
@@ -29,6 +33,8 @@ export interface RpcExecutionPolicy<P, R> {
   ordering?: "target";
   /** The feature can resolve a lost effect response by native identity. */
   reconcileUnknown?: boolean;
+  /** Upgrade handling for a stored intent whose input was not dispatched. */
+  recoverOnStart?(record: Readonly<RequestRecord>): boolean;
   /** A settled watch can retain an explicitly releasable operation lifetime. */
   lifetime?: "request";
   scope(

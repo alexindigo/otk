@@ -4,10 +4,13 @@ import { resolve } from "@std/path";
 import type { InstanceDigest } from "./digest/runtime.ts";
 import type { InstancePublication, OwnershipMap } from "./index/ownership.ts";
 import {
+  FailureCause,
   type HarnessInstance,
   type HarnessState,
+  OperationFailure,
   type ProgramContainerStatus,
   type PublicFailure,
+  publicFailureReason,
   randomID,
 } from "@otk/protocol";
 
@@ -56,14 +59,15 @@ type StartResource = {
   stop(): Promise<void>;
 };
 type ResourceStatus = "attempted" | "started";
+type ContainerState = {
+  status: ProgramContainerStatus;
+  failure?: PublicFailure;
+  existingSessionsOnly?: boolean;
+};
 
 /** One adapter lifetime, irrespective of native connect/reconnect state. */
 export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
-  container?: {
-    status: ProgramContainerStatus;
-    failure?: PublicFailure;
-    existingSessionsOnly?: boolean;
-  };
+  container?: ContainerState;
 
   /** Connection readiness and admission lifetime are separate. Dormant
    * profiles may still serve cached reads but never acquire active inventory. */
@@ -88,13 +92,16 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
     return this.#providerGeneration;
   }
   #generation = 0;
-  #publicationsRetired = false;
+  #initialInventory = false;
+  #inventoryListeners = new Set<() => void>();
+  #publicationLifetime = new AbortController();
   #status: InstanceStatus = "idle";
   #resources = new Map<
     string,
     { resource: StartResource; status: ResourceStatus }
   >();
   #stopping?: Promise<void>;
+  #startFailure?: OperationFailure;
 
   constructor(
     readonly descriptor: D,
@@ -107,6 +114,60 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
   }
   get status(): InstanceStatus {
     return this.#status;
+  }
+  /** Connected is the adapter's post-bootstrap edge, not merely start() returning. */
+  get nativeReady(): boolean {
+    return this.#status === "started" && this.serving &&
+      this.connectionState === "connected";
+  }
+
+  nativeUnavailable(): OperationFailure | undefined {
+    if (this.#startFailure) return this.#startFailure;
+    const container = this.container;
+    if (
+      this.publicationSignal.aborted || container &&
+        container.status !== "starting" && container.status !== "restarting" &&
+        container.status !== "running"
+    ) {
+      return this.#nativeRejection(container?.failure?.facts?.reason);
+    }
+  }
+
+  #nativeRejection(
+    reason = "The requested harness instance is not ready. No work was sent.",
+  ) {
+    return new OperationFailure("rejected", "instance.unavailable", undefined, {
+      reason: publicFailureReason(reason),
+    });
+  }
+
+  get initialInventoryPending(): boolean {
+    return !!this.digest && !this.#initialInventory;
+  }
+  get publicationSignal(): AbortSignal {
+    return this.#publicationLifetime.signal;
+  }
+
+  inventoryComplete(): void {
+    if (this.#initialInventory || this.publicationSignal.aborted) return;
+    this.#initialInventory = true;
+    const listeners = this.#inventoryListeners;
+    this.#inventoryListeners = new Set();
+    for (const complete of listeners) {
+      if (this.publicationSignal.aborted) break;
+      complete();
+    }
+  }
+  /** One notification for this adapter lifetime, not each reconnect. */
+  onInitialInventoryComplete(complete: () => void): () => void {
+    if (!this.publication().active()) return () => {};
+    if (this.#initialInventory) {
+      complete();
+      return () => {};
+    }
+    const listeners = this.#inventoryListeners;
+    listeners.add(complete);
+    return () => listeners.delete(complete);
   }
   resourceStatus(name: string): ResourceStatus | undefined {
     return this.#resources.get(name)?.status;
@@ -121,7 +182,7 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
       instanceID: this.descriptor.id,
       generation,
       active: () =>
-        !this.#publicationsRetired &&
+        !this.publicationSignal.aborted &&
         (this.#status === "idle"
           ? this.#generation + 1 === generation
           : this.#generation === generation &&
@@ -130,7 +191,8 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
   }
 
   retirePublications(): void {
-    this.#publicationsRetired = true;
+    this.#inventoryListeners.clear();
+    this.#publicationLifetime.abort();
   }
 
   /** Register cleanup before an upgrade can acquire any adapter resource. */
@@ -162,7 +224,24 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
       });
       if (this.status === "starting") this.#status = "started";
     } catch (error) {
-      if (this.status === "starting") this.#status = "failed";
+      if (this.status === "starting") {
+        this.#status = "failed";
+        const reason = error instanceof FailureCause ||
+            error instanceof OperationFailure
+          ? error.facts?.reason
+          : undefined;
+        this.#startFailure = new OperationFailure(
+          "rejected",
+          "instance.start-failed",
+          error,
+          {
+            reason: publicFailureReason(
+              reason ??
+                "The requested harness instance failed to start. No work was sent.",
+            ),
+          },
+        );
+      }
       throw error;
     }
   }

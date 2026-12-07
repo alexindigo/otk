@@ -14,11 +14,20 @@ import type {
   RequestExecution,
   RpcExecutionPolicy,
 } from "../requests/types.ts";
-import type { OwnershipMap, SessionAdmission } from "../index/ownership.ts";
+import {
+  foreignSession,
+  type OwnershipMap,
+  type SessionAdmission,
+} from "../index/ownership.ts";
 import { SessionReads } from "../index/session-reads.ts";
 import { PlacementResolver, type PlacementScope } from "../placement.ts";
 import { OperationFailure } from "@otk/protocol";
-import { rethrowHarnessFailure } from "../requests/harness-failure.ts";
+import {
+  captureReadConnection,
+  NativeReadinessPending,
+  readHarnessFailure,
+  rethrowHarnessFailure,
+} from "../requests/harness-failure.ts";
 import {
   type InstanceRegistry,
   type InstanceRuntime,
@@ -141,7 +150,7 @@ export class RpcRegistry {
         const id = execution?.instanceID ??
           this.#sessions?.placement.resolve(scope);
         if (id && !execution?.instanceID) execution?.pinInstance?.(id);
-        return this.#namedTarget(id);
+        return this.#namedTarget(id, !!execution?.requireNativeReady);
       },
       preparePlacedTarget: async (scope, execution) => {
         const activation = this.#sessions?.activation;
@@ -157,18 +166,20 @@ export class RpcRegistry {
         const owner = activation.owner?.(scope);
         const preparing = activation.place(scope, execution);
         const id = await (execution?.wait?.(preparing) ?? preparing);
-        const target = this.#namedTarget(id);
+        const target = this.#namedTarget(id, !!execution?.requireNativeReady);
         return owner ? { ...target, executionOwner: owner } : target;
       },
       prepareSessionTarget: async (id, execution) => {
         const sessions = this.#sessions;
-        const owner = execution?.instanceID ?? sessions?.ownership.get(id);
+        const lookup = sessions?.ownership.get(id);
+        const owner = execution?.instanceID ?? lookup;
+        if (lookup && owner !== lookup) foreignSession();
+        if (owner && !execution?.instanceID) execution?.pinInstance?.(owner);
         if (owner && sessions?.activation) {
-          if (!execution?.instanceID) execution?.pinInstance?.(owner);
           const preparing = sessions.activation.resume(owner, execution);
           await (execution?.wait?.(preparing) ?? preparing);
         }
-        const target = this.#target(id);
+        const target = this.#target(id, !!execution?.requireNativeReady);
         const ownerKind = sessions?.ownership.placement(id);
         return ownerKind ? { ...target, executionOwner: ownerKind } : target;
       },
@@ -214,7 +225,7 @@ export class RpcRegistry {
       ownership,
     );
   }
-  #namedTarget(id?: string): SessionTarget {
+  #namedTarget(id?: string, native = false): SessionTarget {
     const instances = this.#sessions?.instances;
     if (!instances && id === undefined) {
       return {
@@ -223,10 +234,10 @@ export class RpcRegistry {
       };
     }
     const instance = id === undefined ? instances?.default : instances?.get(id);
-    if (!instance?.serving) {
+    if (!instance || !native && !instance.serving) {
       rethrowHarnessFailure(
         new OperationFailure(
-          "unavailable",
+          native ? "rejected" : "unavailable",
           "instance.unavailable",
           new Error(`Unavailable harness instance: ${id ?? "default"}`),
           { reason: "The requested harness instance is unavailable." },
@@ -239,7 +250,10 @@ export class RpcRegistry {
   harnessConnected(id: string): boolean {
     return this.#sessions?.instances.get(id)?.connectionState === "connected";
   }
-  #target(id: string): SessionTarget {
+  nativeUnavailable(id: string): OperationFailure | undefined {
+    return this.#sessions?.instances.get(id)?.nativeUnavailable();
+  }
+  #target(id: string, native = false): SessionTarget {
     if (!this.#sessions) {
       return {
         harness: this.context.harness,
@@ -247,8 +261,11 @@ export class RpcRegistry {
       };
     }
     const { instances, ownership } = this.#sessions;
-    const instance = resolveSessionInstance(instances, ownership, id);
-    if (!instance?.publication().active()) {
+    const named = ownership.get(id);
+    const instance = native && named !== undefined
+      ? instances.get(named)
+      : resolveSessionInstance(instances, ownership, id);
+    if (!instance || !native && !instance.publication().active()) {
       const failure = new HarnessError(
         "session",
         "That session is no longer available.",
@@ -315,9 +332,10 @@ export class RpcRegistry {
       method,
       (raw) => {
         const params = definition.params(raw);
+        const scope = definition.execution?.scope(params) ?? {};
         return {
           execution: definition.execution,
-          scope: definition.execution?.scope(params) ?? {},
+          scope,
           cancelled: (request) => definition.cancelled?.(params, request),
           run: async (execution, request) => {
             const owner = crypto.randomUUID();
@@ -328,49 +346,104 @@ export class RpcRegistry {
               this.observe?.(owner, next);
             };
             observe(true);
+            const isRead = definition.execution?.kind === "read";
+            const native = definition.execution?.kind === "native";
+            const instances = this.#sessions?.instances;
+            const routed = new Map<string, (() => boolean) | undefined>();
+            function target(value: SessionTarget) {
+              const id = value.sessionAdmission?.instanceID;
+              if (id !== undefined && !routed.has(id)) {
+                const instance = isRead ? instances?.get(id) : undefined;
+                routed.set(id, instance && captureReadConnection(instance));
+              }
+              return value;
+            }
+            const wait = async <T>(ready: Promise<T>): Promise<T> => {
+              waiting++;
+              observe(false);
+              try {
+                return await (execution?.wait?.(ready) ?? ready);
+              } finally {
+                if (--waiting === 0 && !execution?.signal.aborted) {
+                  observe(true);
+                }
+              }
+            };
+            let nativeOwner: InstanceRuntime | undefined;
+            let fenced = false;
+            // The fence and native preflight check the same routed owner.
+            const requireNativeReady = (selected?: SessionTarget): void => {
+              const sessions = this.#sessions;
+              if (!sessions || !execution || fenced) return;
+              execution.signal.throwIfAborted();
+              const pinned = execution.instanceID;
+              const exact = selected?.sessionAdmission?.instanceID ??
+                (routed.size === 1 ? routed.keys().next().value : undefined);
+              if (pinned && exact && pinned !== exact) foreignSession();
+              if (!pinned && !exact && routed.size > 1) {
+                throw new Error("Native effect did not select an instance");
+              }
+              const id = pinned ?? exact ??
+                sessions.instances.default.descriptor.id;
+              const instance = sessions.instances.get(id);
+              if (!instance || nativeOwner && nativeOwner !== instance) {
+                foreignSession();
+              }
+              nativeOwner = instance;
+              const sessionOwner = scope.sessionID === undefined
+                ? undefined
+                : sessions.ownership.get(scope.sessionID);
+              if (sessionOwner && sessionOwner !== id) foreignSession();
+              execution.pinInstance?.(id);
+              execution.signal.throwIfAborted();
+              const failure = instance.nativeUnavailable();
+              if (failure) throw failure;
+              if (!instance.nativeReady) throw new NativeReadinessPending(id);
+              if (selected?.sessionAdmission?.active() === false) {
+                foreignSession();
+              }
+            };
+            const fence = () => {
+              const committed = execution!.beforeEffect();
+              fenced = true;
+              return committed;
+            };
             const scoped = execution
               ? {
                 ...execution,
                 get instanceID() {
                   return execution.instanceID;
                 },
+                ...(native && {
+                  requireNativeReady,
+                  beforeExternalEffect: fence,
+                  beforeEffect: () => {
+                    requireNativeReady();
+                    return fence();
+                  },
+                }),
                 progress: (
                   value: Parameters<RequestExecution["progress"]>[0],
                 ) => {
                   observe(value.phase === "running");
                   execution.progress(value);
                 },
-                wait: async <T>(ready: Promise<T>): Promise<T> => {
-                  waiting++;
-                  observe(false);
-                  try {
-                    return await (execution.wait?.(ready) ?? ready);
-                  } finally {
-                    if (--waiting === 0 && !execution.signal.aborted) {
-                      observe(
-                        true,
-                      );
-                    }
-                  }
-                },
+                wait,
               }
               : undefined;
-            const routed = new Set<string>();
-            const target = (value: SessionTarget) => {
-              if (value.sessionAdmission) {
-                routed.add(value.sessionAdmission.instanceID);
-              }
-              return value;
-            };
             try {
               const result = definition.handler({
                 ...this.context,
                 request,
                 execution: scoped,
-                sessionTarget: (id) => target(this.context.sessionTarget(id)),
-                instanceTarget: (id) => target(this.context.instanceTarget(id)),
+                sessionTarget: (id) =>
+                  target(this.#target(id, native && !!scoped)),
+                instanceTarget: (id) =>
+                  target(this.#namedTarget(id, native && !!scoped)),
                 instanceTargets: () =>
-                  this.context.instanceTargets().map(target),
+                  native
+                    ? this.context.instanceTargets()
+                    : this.context.instanceTargets().map(target),
                 placedTarget: (scope, ex) =>
                   target(this.context.placedTarget(scope, ex)),
                 preparePlacedTarget: async (scope, ex) =>
@@ -404,18 +477,20 @@ export class RpcRegistry {
               }, params);
               // Read ownership ends at the returned promise: synchronous work
               // above was observed, but waiting for the reader is not pressure.
-              return await (scoped && definition.execution?.kind === "read"
+              return await (scoped && isRead
                 ? scoped.wait(Promise.resolve(result))
                 : result);
             } catch (cause) {
+              const id = routed.size === 1
+                ? routed.keys().next().value
+                : routed.size === 0
+                ? scoped?.instanceID ?? instances?.default.descriptor.id
+                : undefined;
               rethrowHarnessFailure(
-                cause,
-                routed.size === 1
-                  ? routed.values().next().value
-                  : routed.size === 0
-                  ? scoped?.instanceID ??
-                    this.#sessions?.instances.default.descriptor.id
-                  : undefined,
+                scoped && isRead && id !== undefined
+                  ? readHarnessFailure(cause, scoped.signal, routed.get(id))
+                  : cause,
+                id,
               );
             } finally {
               observe(false);

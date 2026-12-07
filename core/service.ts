@@ -29,6 +29,7 @@ import type { InstanceRegistry, InstanceRuntime } from "./instances.ts";
 import type { RequestHandles } from "./features/request-handles.ts";
 import type { PageSeed } from "./http/static.ts";
 import type { HeldTranscriptWindow } from "./features/held-transcripts.ts";
+import type { StartupPhase } from "./startup-phases.ts";
 
 export interface CoreOptions {
   cfg: ServiceConfig;
@@ -52,6 +53,7 @@ export interface CoreOptions {
   diagnostic?: DiagnosticSink;
   signal?: AbortSignal;
   requested?: () => void;
+  phase?: StartupPhase;
   terminals?: TerminalSockets;
   inlineImages?: InlineImages;
   bindInstanceLifecycle?(lifecycle: {
@@ -98,6 +100,11 @@ export function startInstance(
         allowUnownedRetained && ownership.get(id) === undefined,
     );
   let authoritySupplied = false;
+  const wakeWhenReady = () => {
+    if (instance.nativeReady) {
+      requests?.wake(instanceID, instance.providerGeneration);
+    }
+  };
   return instance.start({
     index: view,
     get retainedSessions() {
@@ -118,9 +125,7 @@ export function startInstance(
       connections.instanceConnection?.(instanceID, state);
       if (state !== "connected") index.projectAuthority("stale", instanceID);
       if (index.defaultInstance === instanceID) connections.connection(state);
-      if (state === "connected") {
-        requests?.wake(instanceID, instance.providerGeneration);
-      }
+      wakeWhenReady();
     },
     projectAuthority: (value) => {
       if (!active()) return;
@@ -168,6 +173,7 @@ export function startInstance(
     },
     bootstrapComplete: () => {
       if (!active()) return;
+      instance.inventoryComplete();
       if (!authoritySupplied) index.projectAuthority("current", instanceID);
       connections.broadcast({ t: "bootstrap.complete" });
     },
@@ -176,7 +182,7 @@ export function startInstance(
         connections.broadcast({ t: "transcript.invalidated", ...value });
       }
     },
-  });
+  }).then(wakeWhenReady);
 }
 /** Takes ownership of the instance resources, sources and store on entry, even if startup fails. */
 export async function startCore(options: CoreOptions): Promise<CoreServer> {
@@ -284,6 +290,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
     check();
     const listener = bind(cfg, undefined, diagnostic, options.requested);
     server = listener.server;
+    options.phase?.("port-bound");
     const auth = new AuthState(cfg, server.addr.port);
     const transport = connections = new Connections(
       backend,
@@ -302,6 +309,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
         helloms: cfg.connection.helloms,
         attachments: cfg.attachments,
         requested: options.requested,
+        phase: options.phase,
         projectOrder: options.projectOrder,
         programs: options.programs,
       },
@@ -314,18 +322,6 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
         options.wakeRequestEffects?.(harnessID, generation);
       },
     };
-    await startInstance(
-      instance,
-      index,
-      ownership,
-      transport,
-      sources,
-      instances.size === 1,
-      options.requestHandles,
-      readiness,
-      options.heldTranscripts,
-    );
-    check();
     const starts = new Map<InstanceRuntime, Promise<void>>();
     const attach = (owner: InstanceRuntime): Promise<void> => {
       const existing = starts.get(owner);
@@ -357,6 +353,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
           { actionLabel: "Attaching execution instance" },
         );
         owner.container = { status: "error", failure };
+        coordinator.settleNativeUnavailable(id);
         transport.instanceConnection(id, "reconnecting");
         await owner.stop().catch((error) =>
           operationDiagnostic(
@@ -372,23 +369,21 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
     };
     options.bindInstanceLifecycle?.({
       attach,
-      publish: (owner) => transport.publishHarness(owner.descriptor.id),
+      publish: (owner) => {
+        const id = owner.descriptor.id;
+        transport.publishHarness(id);
+        if (owner.nativeReady) readiness.wake(id, owner.providerGeneration);
+        else if (owner.nativeUnavailable()) {
+          coordinator.settleNativeUnavailable(id);
+        }
+      },
     });
-    // These attach-only probes cannot start a stopped container. Their errors
-    // stay on the affected roster entry and never abort the default service.
-    if (options.bindInstanceLifecycle) {
-      await Promise.all(
-        [...instances.values()].filter((owner) => owner !== instance).map(
-          attach,
-        ),
-      );
-    }
-    check();
     await coordinator.start();
     options.bindRequestEffects?.(
       coordinator,
       cfg.auth.username.toLowerCase() || "local",
     );
+    options.phase?.("request-recovery-complete");
     check();
     bootstrap = new BootstrapRequests({
       cfg,
@@ -400,6 +395,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
         operationDiagnostic(diagnostic, method ?? "bootstrap", id, cause),
     });
     await bootstrap.start();
+    options.phase?.("auth-bootstrap-complete");
     check();
     maintenance = setInterval(
       () => {
@@ -425,7 +421,32 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       operationDiagnostic: (operation, id, cause) =>
         operationDiagnostic(diagnostic, operation, id, cause),
     });
+    options.phase?.("routes-listening");
     check();
+    await startInstance(
+      instance,
+      index,
+      ownership,
+      transport,
+      sources,
+      instances.size === 1,
+      options.requestHandles,
+      readiness,
+      options.heldTranscripts,
+    );
+    check();
+    options.phase?.("default-adapter-started");
+    // These attach-only probes cannot start a stopped container. Their errors
+    // stay on the affected roster entry and never abort the default service.
+    if (options.bindInstanceLifecycle) {
+      await Promise.all(
+        [...instances.values()].filter((owner) => owner !== instance).map(
+          attach,
+        ),
+      );
+    }
+    check();
+    options.phase?.("secondary-attach-complete");
     return {
       server,
       instances,
@@ -438,7 +459,13 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
     };
   } catch (error) {
     try {
-      await stop();
+      try {
+        if (instance.status === "failed") {
+          requests?.settleNativeUnavailable(instance.descriptor.id);
+        }
+      } finally {
+        await stop();
+      }
     } catch (cleanup) {
       throw new AggregateError(
         [error, cleanup],

@@ -14,6 +14,8 @@ import {
   type Rect,
   regionVerdict,
   type Registry,
+  spillSignal,
+  staleRegions,
   validateRegions,
 } from "./regions.ts";
 
@@ -154,9 +156,11 @@ export async function visualRun(
       !["bootstrap", "check"].includes(input.mode) ||
       (input.scope === "commit") !== perCommit ||
       (perCommit && (bootstrap || !input.diffs)) ||
-      !exactKeys(Object.keys(input.approved), bootstrap ? [] : paths) ||
+      Object.keys(input.approved).some((path) =>
+        bootstrap || !paths.includes(path)
+      ) ||
       !exactKeys(Object.keys(input.proposed), paths) ||
-      !exactKeys(await inventory(beforeRoot), bootstrap ? [] : paths) ||
+      !exactKeys(await inventory(beforeRoot), Object.keys(input.approved)) ||
       registry.scenes.some((s) => !/^[a-z][a-z0-9-]+$/.test(s)) ||
       [...Object.values(input.approved), ...Object.values(input.proposed)].some(
         (s) => !/^[0-9a-f]{64}$/.test(s),
@@ -186,7 +190,7 @@ export async function visualRun(
   const expected = intent === null
     ? new Map<string, Set<string>>()
     : parseIntent(intent, registry.frames);
-  if (perCommit && intent !== null && intent.schema !== 2) {
+  if (perCommit && intent !== null && intent.schema !== 2 && !intent.frames) {
     throw new Error(
       "Commit intent needs an issue/decision and expected paint per region",
     );
@@ -250,6 +254,7 @@ export async function visualRun(
       const row = {
         expected: [...expected.get(key) ?? []],
         actual: {},
+        warnings: {} as Record<string, string>,
         bounds,
         pixels: hash(frame.data),
         pngs: {} as Record<string, string>,
@@ -260,6 +265,9 @@ export async function visualRun(
       const error = (region: string, reason: string) =>
         failures[`visual:${key}:${region}`] = reason;
       const finish = async () => {
+        for (const [id, warning] of Object.entries(row.warnings)) {
+          console.warn(`Visual warning: ${key}:${id}: ${warning}`);
+        }
         await writeFile(
           join(out, `${key}.json`),
           JSON.stringify({ receipt, entry: row, failures }),
@@ -279,10 +287,14 @@ export async function visualRun(
         validateRegions(width, registry.height, regions);
       }
       const path = `dark-${width}/${scene}.png`;
-      if (exportOnly || bootstrap) {
+      const firstCapture = bootstrap ||
+        (input
+          ? !Object.hasOwn(input.approved, path)
+          : exportOnly && !candidateFiles.includes(path));
+      if (exportOnly || firstCapture) {
         row.pngs.after = await artifact(`${key}-after`, bytes);
       }
-      if (bootstrap || exportOnly && !candidateFiles.includes(path)) {
+      if (firstCapture) {
         if (
           !exportOnly &&
           compareFrames(
@@ -321,6 +333,12 @@ export async function visualRun(
             exportOnly ? undefined : { edited, matchesCapture },
           )
         ) error(issue.id, issue.reason);
+        for (
+          const region of staleRegions(changed, expected.get(key) ?? new Set())
+        ) {
+          row.warnings[region] =
+            "stale declaration: no pixels changed; remove if no longer needed";
+        }
         if (diff || row.expected.length) {
           const difference = {
             width,
@@ -330,6 +348,11 @@ export async function visualRun(
           row.pngs.before = await artifact(`${key}-before`, previous);
           row.pngs.after ??= await artifact(`${key}-after`, bytes);
           row.pngs.diff = await artifact(`${key}-diff`, encode(difference));
+          for (const [id, change] of Object.entries(changed)) {
+            if (!expected.get(key)?.has(id)) {
+              error(id, spillSignal(change, row.pngs.diff, bounds));
+            }
+          }
           if (perCommit && row.expected.length && input?.diffs) {
             const attached = await pngBytes(
               diffRoot,
@@ -337,7 +360,6 @@ export async function visualRun(
               input.diffs[`${key}.png`],
             );
             if (
-              !diff ||
               compareFrames(
                 decode(attached, width, registry.height),
                 difference,

@@ -48,6 +48,27 @@ const base: IndexMetadata = {
 };
 const keys = (...values: string[]) => ({ keys: values, fresh: true });
 
+test("one publication packet derives and publishes one final Discovered roster", () => {
+  const { states, put, published } = owner();
+  states.publicationPacket(() => {
+    put({ ...base, id: "old" });
+    put({ ...base, id: "new" });
+    assertEquals(
+      published.flatMap(({ upserts }) => upserts).filter((state) =>
+        state.discovered
+      ),
+      [],
+    );
+  });
+  const roster = published.flatMap(({ upserts }) => upserts).flatMap((state) =>
+    state.discovered ? [state.discovered] : []
+  );
+  assertEquals(roster.map(({ roots, members }) => ({ roots, members })), [{
+    roots: 2,
+    members: 2,
+  }]);
+});
+
 function owner() {
   const clock = new ManualClock();
   const mature = () => clock.runNext();
@@ -283,7 +304,8 @@ test("composer link owns native work and task helper activity independently of l
   assertEquals(link(), "none");
   o.states.operation(base.id, "working");
   o.put(base);
-  assertEquals(o.get(base.id)?.state, "working");
+  // 2.265 addendum 1: operation feedback is not agent activity.
+  assertEquals(o.get(base.id)?.state, "none");
   assertEquals(link(), "none");
   o.states.operation(base.id);
   o.put({ ...base, activity: { work: keys("native-run") } });
@@ -332,7 +354,7 @@ test("composer link owns native work and task helper activity independently of l
 
 test("terminal dependencies stay independent of freshness and session lamps", () => {
   const o = owner();
-  let running = 2;
+  let running = [1, 2];
   o.states.terminalOwners(() => running);
   o.supervision.freshness(false);
   const native = o.put(base);
@@ -341,7 +363,7 @@ test("terminal dependencies stay independent of freshness and session lamps", ()
   assertEquals(o.get(base.id)?.dependencies, 2);
   o.put({ ...base, deleted: { at: 1, how: "provider" } });
   assertEquals(o.get(base.id), undefined);
-  running = 0;
+  running = [];
   o.put(base);
   assertEquals(o.get(base.id)?.dependencies, undefined);
 });
@@ -1111,7 +1133,7 @@ test("an aggregate blocked only by permissions shares their grace cause", () => 
   assertEquals(state("project", "/repo")?.requests, undefined);
 });
 
-test("a received operation is work on its target session and its wait blocks it immediately", () => {
+test("2.265 addendum 1: a received operation does not replace session work", () => {
   const o = owner();
   const entry = {
     ...base,
@@ -1121,13 +1143,13 @@ test("a received operation is work on its target session and its wait blocks it 
   assertEquals(o.get("s")?.state, "none");
   o.states.operation("s", "working");
   o.put(entry, 5);
-  assertEquals(o.get("s")?.state, "working");
-  assertEquals(o.get("s")?.evidence?.work, true);
-  assertEquals(o.get("s")?.counts.working, 1);
-  // D35/D69: an older unseen finish cannot mask work on that same session.
+  assertEquals(o.get("s")?.state, "none");
+  assertEquals(o.get("s")?.evidence?.work, false);
+  assertEquals(o.get("s")?.counts.working, 0);
+  // Only real work, not an operation, can mask an older unseen finish.
   o.put({ ...entry, activity: { ...entry.activity, terminal: 6 } }, 5);
   assertEquals(o.get("s")?.counts.unseen, 1);
-  assertEquals(o.get("s")?.state, "working");
+  assertEquals(o.get("s")?.state, "finished");
   // An operation waiting for input is immediate, never graced as a permission.
   o.states.operation("s", "blocked");
   o.put({
@@ -1142,7 +1164,7 @@ test("a received operation is work on its target session and its wait blocks it 
   assertEquals(o.get("s")?.previous, "blocked");
 });
 
-test("the inbox borrows received operations by target session", async () => {
+test("2.265 addendum 1: the inbox borrows operation blockers but not operation work", async () => {
   const db = new OtkDb(await fixture(), [
     projectsMigrations,
     tasksMigrations,
@@ -1177,7 +1199,8 @@ test("the inbox borrows received operations by target session", async () => {
       },
     );
     const key = entityKey("session", "s");
-    assertEquals(feature.get().entities?.[key]?.state, "working");
+    assertEquals(feature.get().entities?.[key]?.state, "none");
+    assertEquals(feature.get().entities?.[key]?.evidence?.work, false);
     operations.set("s", "blocked");
     notify("s");
     assertEquals(feature.get().entities?.[key]?.cause, "operation");
