@@ -250,7 +250,7 @@ export class ProjectPrograms {
   identityChanged(user: string): void {
     this.#reconcile(user);
   }
-  #placementScope(user: string, input: PlacementScope): ExecutionScope {
+  placementScope(user: string, input: PlacementScope): ExecutionScope {
     const root = this.identity.topology?.(input.directory)?.canonicalRoot;
     const id = this.order.alias(user, input.directory) ??
       (root && this.order.alias(user, root)) ??
@@ -260,7 +260,7 @@ export class ProjectPrograms {
     return id ? { kind: "project", id } : other;
   }
   desiredExecution(user: string, input: PlacementScope): DesiredExecution {
-    const scope = this.#placementScope(user, input);
+    const scope = this.placementScope(user, input);
     return resolveExecution(
       scope,
       scope.kind === "project"
@@ -273,7 +273,7 @@ export class ProjectPrograms {
     user: string,
     input: PlacementScope,
   ): ExecutionOwner | undefined {
-    const scope = this.#placementScope(user, input);
+    const scope = this.placementScope(user, input);
     const entry = this.frame(user).execution?.find((row) =>
       executionKey(row.scope) === executionKey(scope)
     );

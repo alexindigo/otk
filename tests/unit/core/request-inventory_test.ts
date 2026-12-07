@@ -22,6 +22,8 @@ import {
   savedBranchesMigrations,
   Seen,
   seenMigrations,
+  signingMigrations,
+  SigningStore,
   Tasks,
   tasksMigrations,
 } from "@otk/store";
@@ -43,6 +45,7 @@ import {
   RpcRegistry,
 } from "../../../core/mod.ts";
 import { InboxFeature } from "../../../core/features/inbox.ts";
+import { SigningHolder } from "../../../core/features/signing-holder.ts";
 import { NavigationDefault } from "../../../core/features/navigation-default.ts";
 import { InlineImages } from "../../../core/files/inline-images.ts";
 import { test } from "../../support/resources.ts";
@@ -70,6 +73,8 @@ const programMethods = [
   "programs.auto",
   "programs.container",
   "execution.set",
+  "signing.set",
+  "signing.volunteer",
 ] as const;
 
 function navigation(inbox: InboxFeature): NavigationDefault {
@@ -86,6 +91,7 @@ async function composition(withContainerLifecycle = false) {
   const db = new OtkDb(await fixture(), [
     projectsMigrations,
     programsMigrations,
+    signingMigrations,
     tasksMigrations,
     seenMigrations,
     finishesMigrations,
@@ -98,9 +104,11 @@ async function composition(withContainerLifecycle = false) {
     permissionMigrations,
   ], { busyms: 5000 });
   let now = 100;
+  const signing = new SigningStore(db);
   const stores = {
     projects: new Projects(db, () => ++now),
-    programs: new ProgramStore(db),
+    programs: new ProgramStore(db, signing),
+    signing: new SigningHolder(signing, () => Promise.resolve([])),
     tasks: new Tasks(db),
     seen: new Seen(db, () => ++now),
     finishes: new Finishes(db),
@@ -197,6 +205,7 @@ test("metadata feature registrations declare local atomic recovery and volatile 
   ];
   const reads = [
     "execution.get",
+    "signing.state",
     "navigation.default",
     "inbox.get",
     "projects.list",
@@ -527,6 +536,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "projects.templates",
     ...programMethods,
     "execution.get",
+    "signing.state",
     "programs.container.start",
     "programs.container.stop",
     "sessions.seen",
@@ -571,9 +581,9 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       );
     }
     assertEquals(counts, {
-      read: 51,
+      read: 52,
       native: 31,
-      local: 33,
+      local: 35,
       "prepared-local": 13,
       lease: 3,
     });
