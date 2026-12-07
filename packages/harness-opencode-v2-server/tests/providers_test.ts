@@ -105,3 +105,40 @@ Deno.test("provider integration maps V2 location, projects summaries and never r
   assertEquals(called.length, requests);
   assert(!called.includes("GET /api/credential"));
 });
+
+Deno.test("Claude external connection only switches OpenCode credentials after confirmed login", async () => {
+  let loggedIn = false;
+  const requests: string[] = [];
+  const native = new V2Client(
+    { endpoint: { url: "http://127.0.0.1:1" } } as DiscoveredService,
+    1000,
+    new AbortController().signal,
+    function fetchClaudeConnection(input, init) {
+      const request = new Request(input, init);
+      requests.push(`${request.method} ${new URL(request.url).pathname}`);
+      assert(loggedIn);
+      return Promise.resolve(new Response(null, { status: 204 }));
+    },
+  );
+  const providers = new V2Providers(() => native, {
+    status: () =>
+      Promise.resolve({
+        code: loggedIn ? 0 : 1,
+        stdout: JSON.stringify({ loggedIn }),
+      }),
+  });
+  const connect = {
+    kind: "external",
+    integrationID: "claude-agent",
+    methodID: "claude-login",
+    directory: "/work",
+  } as const;
+  assertEquals(await providers.start({ ...connect, signIn: true }), null);
+  await assertRejects(() => providers.start(connect), OperationFailure);
+  assertEquals(requests, []);
+  loggedIn = true;
+  await providers.start(connect);
+  assertEquals(requests, [
+    "POST /api/integration/claude-agent/connect/external",
+  ]);
+});
