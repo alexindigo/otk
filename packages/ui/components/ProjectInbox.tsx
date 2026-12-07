@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
-import { choicePaint, unsettled } from "./Unsettled.tsx";
+import { projectRowPaint } from "./project-row-paint.ts";
 import {
   collectionState,
   createInlineRename,
@@ -1262,8 +1262,6 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
         : requestedInactive()
         ? "Marking inactive..."
         : "Marking active...";
-    const paint = () =>
-      unsettled(choicePaint(requestedInactive() !== undefined));
     const reorderKey = node().key;
     const movable = () => !!row.section && reorderable(node());
     const lifetime = Symbol();
@@ -1367,24 +1365,15 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
                         }));
                     }
                   },
-                  class: unsettled(
-                    choicePaint(
-                      props.requestedInactive?.(project()) !== undefined,
-                    ),
-                    `${surface} otk-project-row otk-sidebar-selection${
-                      project().depth ? " is-subproject" : ""
-                    }`,
-                  )?.class ?? "",
+                  class: `${surface} otk-project-row otk-sidebar-selection${
+                    project().depth ? " is-subproject" : ""
+                  }`,
                   selected: selected(),
-                  unsettled: project().unsettled
-                    ? {
-                      settled: "var(--otk-fg-2)",
-                      requested: "var(--otk-fg)",
-                    }
-                    : undefined,
+                  unsettled: projectRowPaint(
+                    requestedInactive(),
+                    project().unsettled,
+                  ),
                   attributes: {
-                    "aria-busy": paint()?.["aria-busy"],
-                    style: paint()?.style,
                     "data-project": project().directory,
                     "data-server": project().sidecarId,
                     "data-project-sessions": project().sessionIDs,
