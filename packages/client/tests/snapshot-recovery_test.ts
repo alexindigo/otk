@@ -443,6 +443,55 @@ Deno.test("a newest read does not loop on the same superseding authority", async
   }
 });
 
+Deno.test("retired older cursor reacquires the head without clearing its visible message", async () => {
+  const f = fixture();
+  const version = { generation: 1, revision: 0 };
+  const clock = { epoch: "current", seq: 0 };
+  const observed: boolean[] = [];
+  try {
+    f.reply("session.messages", {
+      ...fixturePage("s", [message], undefined, info),
+      older: "old-cursor",
+    });
+    await f.until(() => f.owner.state.content.messages[0]?.id === message.id);
+    const release = f.owner.subscribe(() =>
+      observed.push(
+        f.owner.state.content.messages.some(({ id }) => id === message.id),
+      )
+    );
+    const pending = f.owner.older();
+    assertEquals(
+      f.frames.find((frame) => frame.method === "session.messages")?.params,
+      {
+        sessionID: "s",
+        before: "old-cursor",
+      },
+    );
+    f.reply("session.messages", {
+      kind: "superseded",
+      owner: { sessionID: "s" },
+      version,
+      clock,
+    });
+    await pending;
+    const newest = f.frames.find((frame) =>
+      frame.method === "session.messages"
+    );
+    assert(newest);
+    assertEquals(newest.params, { sessionID: "s" });
+    f.reply("session.messages", {
+      ...fixturePage("s", [message], undefined, info, clock),
+      version,
+    });
+    await f.until(() => f.owner.transcript?.state.version?.generation === 1);
+    release();
+    assert(observed.length > 0 && observed.every(Boolean));
+    assertEquals(f.reports, []);
+  } finally {
+    f.stop();
+  }
+});
+
 Deno.test("essential transcript publishes independently of failed or held attention reads", async () => {
   const f = fixture();
   try {
