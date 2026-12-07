@@ -177,35 +177,31 @@ test("transport.server-change-healthy-without-welcome", { tag }, async ({
   await prompt.fill("Keep this draft when the socket stalls");
   const protocol = welcomes[0].protocol;
   const documents = state.documents;
+  // D136 (addendum 6, rule 4): once the check finds the new build healthy,
+  // the page upgrades itself, once, with no click and no card.
+  await bootstrapNextDocument(page);
   state.next = true;
   state.holdWelcome = true;
   const restart = isolatedState.controller.call("restart", {
     lease: isolatedState.lease.lease,
     target: "sidecar",
   });
-  const card = page.locator(serverToast).locator("[data-check=updated]");
-  await Promise.all([restart, expect(card).toBeVisible({ timeout: 15_000 })]);
-  await expect(card.locator(".otk-dot-rail")).toHaveCount(0);
-  await expect(card.locator(".otk-connection-dot")).toHaveCount(0);
-  await expect(card).toContainText("This page can't reconnect yet");
-  await expect(
-    card.locator(".otk-server-check-screen, .otk-server-check-count"),
-  ).toHaveCount(0);
-  await expect(card.locator(":scope > *")).toHaveCount(3);
-  await expectPrompt(prompt, "Keep this draft when the socket stalls");
+  const upgrading = page.waitForRequest(
+    (request) =>
+      request.resourceType() === "document" &&
+      request.frame() === page.mainFrame(),
+    { timeout: 15_000 },
+  );
+  await Promise.all([restart, upgrading]);
   expect(welcomes).toHaveLength(1);
-  expect(state.documents).toBe(documents);
-
-  await bootstrapNextDocument(page);
   state.holdWelcome = false;
-  await Promise.all([
-    page.waitForEvent("load"),
-    card.getByRole("button", { name: "Reload", exact: true }).click(),
-  ]);
+  await page.waitForLoadState("load");
   await expectPrompt(prompt, "Keep this draft when the socket stalls");
   await expect(
     page.locator(footer).locator('[data-connection-state="connected"]'),
   ).toBeVisible();
+  await expect(page.locator(serverToast).locator("[data-check=updated]"))
+    .toHaveCount(0);
   expect(welcomes.at(-1)?.protocol).toBe(protocol);
   expect(state.documents).toBe(documents + 1);
 });
@@ -323,11 +319,20 @@ for (const [theme, preference] of Object.entries(themes)) {
       const prompt = promptBox(page);
       await prompt.fill("Draft survives the deploy");
       const { instance } = welcomes[0];
+      const opened = state.documents;
       state.next = true;
       await isolatedState.controller.call("restart", {
         lease: isolatedState.lease.lease,
         target: "sidecar",
       });
+      // Addendum 6 (rule 4): the open page first upgrades itself, once. This
+      // document still carries the old build, so the notice below is the
+      // one-attempt fallback; the checks run on that settled page.
+      await expect.poll(() => state.documents, { timeout: 12_000 }).toBe(
+        opened + 1,
+      );
+      await page.waitForLoadState("load");
+      await expectPrompt(prompt, "Draft survives the deploy");
       const toast = page.locator(serverToast);
       await expect(toast).toHaveAttribute("data-variant", "system", {
         timeout: 12_000,
@@ -654,16 +659,20 @@ for (const [theme, preference] of Object.entries(themes)) {
           expect(state.documents).toBe(documents + 1);
           return;
         }
+        // D136 (addendum 6, rule 4): the new build upgrades the page by
+        // itself, once, keeping the draft.
+        await bootstrapNextDocument(page);
         state.next = true;
         // The production backoff can already have reached its 30-second cap.
-        await expect(toast).toContainText("OTK was updated", {
-          timeout: 35_000,
-        });
-        await expect(toast).toHaveAttribute("data-mark", "same-toast");
-        const changed = (await geometry())!;
-        expect(changed.x + changed.width).toBe(initial!.x + initial!.width);
-        expect(changed.y + changed.height).toBe(initial!.y + initial!.height);
-        await expect(panel).toHaveCount(0);
+        await expect.poll(() => state.documents, { timeout: 35_000 }).toBe(
+          documents + 1,
+        );
+        await page.waitForLoadState("load");
+        await expectPrompt(prompt, "Draft stays while offline");
+        await expect(
+          server.locator("[data-connection-state=connected]"),
+        ).toBeVisible();
+        expect(state.documents).toBe(documents + 1);
       },
     );
   }

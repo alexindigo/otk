@@ -37,6 +37,7 @@ import { acceptHarnesses, instance, updateHarnesses } from "./harnesses.ts";
 import { ReloadRefused } from "./reload.ts";
 import { afterDelay } from "./clock.ts";
 import {
+  autoUpgradeKey,
   type ContinuityMemory,
   graceElapsed,
   lost,
@@ -138,6 +139,9 @@ export interface ConnectionOptions {
   retireRequestDisclosures?(scope: string): void;
   /** Application-owned lossless reload; the transport never reloads the page. */
   reload?(): void | Promise<void>;
+  /** Whether to upgrade in place now for this key (addendum 6): the reload
+   * keeps drafts and held Sends, and the pump resumes them. */
+  autoUpgrade?(key: string): boolean;
   page?: { build?: string };
   graceMs?: number;
   /** Application-supplied policy before this server returns its own authority. */
@@ -769,6 +773,8 @@ export class SidecarConnection {
     if (next === this.#continuity) return;
     this.#continuity = next;
     this.sink.continuity?.(next);
+    const upgrade = autoUpgradeKey(next, this.#memory);
+    if (upgrade && this.options.autoUpgrade?.(upgrade)) void this.reload();
   }
   #startGrace(): void {
     if (this.#continuity.kind !== "away" || this.#grace !== undefined) return;

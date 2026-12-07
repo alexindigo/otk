@@ -6,6 +6,7 @@ import {
   type BranchHistory,
   browserStorage,
   browserStorageNotice,
+  claimUpgrade,
   type ClientSession,
   type ConfirmActionOptions,
   connectBranchHistory,
@@ -164,6 +165,14 @@ export function createShellState(
           policy: o.policy,
           requests: { reconcileStorage: true },
           reload: () => reload.run(),
+          // A build or protocol change on this page's server upgrades in
+          // place once; the reload keeps drafts and held Sends (addendum 6).
+          autoUpgrade: (key) =>
+            claimUpgrade(
+              browserStorage("sessionStorage"),
+              `otk.auto-upgrade.v1:${o.api.href}`,
+              key,
+            ),
           retireRequestDisclosures: (scope) => disclosures.retire({ scope }),
         },
         sessionTitle: (sidecarId, sessionID) =>
