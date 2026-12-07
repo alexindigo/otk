@@ -368,8 +368,13 @@ test(
         sessionID: session.id,
         messageID: id,
       })
-    ).toMatchObject({ state: "forwarded" });
+    ).toMatchObject({ state: { phase: "started" } });
     await prompt.fill("Newer unsent draft must survive too");
+    frames.held.splice(0);
+    reloadMessageID = id;
+    let loads = 0;
+    page.on("load", () => loads++);
+    const loaded = page.waitForEvent("load");
     frames.fault({
       t: "error",
       code: "protocol",
@@ -377,12 +382,7 @@ test(
       protocol: 999,
       build: "next-build",
     });
-    frames.held.splice(0);
-    reloadMessageID = id;
-    await page.locator(".otk-server-connections").getByRole("button", {
-      name: "Reload",
-      exact: true,
-    }).click();
+    await loaded;
     await expectPrompt(prompt, "Newer unsent draft must survive too");
     await expectForwardedPromptHandoff(
       state,
@@ -402,5 +402,6 @@ test(
           .map(({ frame }) => frame.ref!.key),
       ),
     ).toEqual(new Set([key]));
+    expect(loads).toBe(1);
   },
 );
