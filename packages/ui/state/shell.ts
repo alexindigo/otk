@@ -149,9 +149,10 @@ export function createShellState(
     openExecutionSettings: o.openExecutionSettings,
     retirePermissionActivityDisclosures: (id) =>
       disclosures.retire({ scope: permissionActivityDisclosureScope(id) }),
-    sidecars: (receive) =>
+    sidecars: (receive, instanceProfile) =>
       createSidecars(receive, {
         storage,
+        instanceProfile,
         connection: {
           api: o.api,
           page: { build: o.build },

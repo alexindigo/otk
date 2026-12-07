@@ -15,6 +15,7 @@ import {
   discoveredRootID,
   entityKey,
   entityRequiresVisibility,
+  instanceLabel,
   type ProjectSelectionPhase,
   projectSelectionTransition,
   randomID,
@@ -1251,7 +1252,10 @@ export function createShellNavigation(o: {
         row: {
           id: randomID(),
           target,
-          label: profile?.label ?? execution.label ?? "Selected",
+          label: instanceLabel({
+            id: profile?.instance ?? "",
+            kind: "opencode-in-docker",
+          }, profile),
           profile: profile?.key,
           phase: "pending",
         },

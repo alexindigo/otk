@@ -31,8 +31,8 @@ function crumbFixture() {
       export default function CrumbRow(props) {
         return <><For each={props.items.filter(item => item.key)}>{item => <Crumb item={item()} menu />}</For>
           <OverflowRow items={props.items} presented={props.actions.onVisible}
-            measure={item => <Crumb item={item} measure="full" />}
-            compactMeasure={item => <Crumb item={item} measure="compact" />}>
+            measure={item => <Crumb item={item()} measure="full" />}
+            compactMeasure={item => <Crumb item={item()} measure="compact" />}>
             {item => <Crumb item={item()} />}
           </OverflowRow></>;
       }`,
@@ -89,6 +89,11 @@ Deno.test("S4/S19 reject a second crumb lamp or count source at every handoff", 
         "otherNav().visibleCrumbs(keys)",
       ],
       ["CrumbRow.tsx", "item={item()}", "item={other()}"],
+      [
+        "CrumbRow.tsx",
+        'item={item()} measure="full"',
+        'item={item} measure="full"',
+      ],
     ] satisfies [string, string, string][]
   ) {
     assertEquals(lampRules(edit), ["S19", "S4"], edit.join(" -> "));

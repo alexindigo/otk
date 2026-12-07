@@ -16,6 +16,10 @@ test(
       title: "Smoke seed",
     });
     await seedSessionTask(state, seed.id, "Smoke task");
+    await state.product("sessions.opened", {
+      sessionID: seed.id,
+      opened: true,
+    });
     await state.product("layout.patch", {
       rightCollapsed: false,
       rightView: "sessions",
@@ -32,9 +36,9 @@ test(
     const id = new URL(page.url()).hash.split("/").at(-1)!;
     const prompt = `Trusted native smoke ${state.lease.lease}`;
     const prefix = "A visible incremental prefix";
-    const final = `${prefix} and its final suffix.`;
+    const final = `${prefix}\nand its final suffix.`;
     const gate = await state.queue(
-      [prefix, " and its final suffix."],
+      [`${prefix}\n`, "and its final suffix."],
       "stepped",
     );
     const composer = promptBox(page);

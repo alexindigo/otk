@@ -28,7 +28,15 @@ test.describe("unknown prices", () => {
   }, async ({ isolatedState: state, page }) => {
     await page.goto(state.url + "/#/local/tstv1-core");
     const trigger = page.locator(".otk-turn-usage > button");
-    await expect(trigger).toHaveText("1 model call · 240 tokens · $0.43");
+    await expect(trigger).toHaveText("1 model call · 240 · $0.43");
+    await expect(trigger).toHaveAccessibleName(
+      "Turn usage: 1 model call · 240 tokens · $0.43; exact cost $0.43",
+    );
+    await expect(trigger.locator(".otk-token-count svg")).toBeVisible();
+    await expect(trigger.locator(".otk-token-count")).toHaveAttribute(
+      "title",
+      "240 tokens",
+    );
     await trigger.hover();
     await expect(page.locator(".otk-usage-breakdown tbody tr")).toHaveText(
       "1answered19010020304050$0.430s",
@@ -62,7 +70,7 @@ test.describe("queued provider identity", () => {
   }, async ({ isolatedState: state, page }) => {
     await page.goto(state.url + "/#/local/tstv1-core");
     const trigger = page.locator(".otk-turn-usage > button");
-    await expect(trigger).toHaveText("2 model calls · 480K tokens · $0.86");
+    await expect(trigger).toHaveText("2 model calls · 480K · $0.86");
     await expect(trigger).toHaveCount(1);
     await trigger.hover();
     await expect.poll(() =>

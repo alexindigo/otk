@@ -41,11 +41,15 @@ for (const draft of [false, true]) {
     async ({ isolatedState: state, page }) => {
       await page.setViewportSize({ width: 1280, height: 900 });
       await page.goto(`${state.url}/?interaction-failures`);
+      // 2.256: an async refusal alone can still copy through the fallback.
       await page.evaluate(() => {
         Object.defineProperty(navigator, "clipboard", {
           configurable: true,
           value: {
-            writeText: () => Promise.reject(new Error("Clipboard refused")),
+            writeText: () =>
+              Promise.reject(
+                new DOMException("Write permission denied.", "NotAllowedError"),
+              ),
           },
         });
         document.execCommand = () => false;
@@ -59,7 +63,7 @@ for (const draft of [false, true]) {
       await page.locator(".otk-copy-message").click();
       await expectOtkNotice(page, {
         title: /Copy.*failed/,
-        reason: "The browser refused access to the clipboard.",
+        reason: "Write permission denied. The fallback copy also failed.",
         recovery: /Ctrl\+C/,
         kind: "error",
         lifetime: "sticky",

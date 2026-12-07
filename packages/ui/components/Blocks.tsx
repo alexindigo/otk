@@ -4,9 +4,12 @@ import "./Blocks.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
 import {
   createContext,
+  createEffect,
   createMemo,
+  createSignal,
   For,
   Match,
+  onCleanup,
   Show,
   Switch,
   useContext,
@@ -23,6 +26,22 @@ import { usePathSemantics } from "./PathProvider.tsx";
 import { contextTarget } from "./context-target.ts";
 import { TEXT_SNIPPET } from "../features/content-target.ts";
 import { useContentIdentity } from "../features/transcript-context.tsx";
+import { framePublication } from "../features/frame-publication.ts";
+import { type ProseRecord, retainProseRecords } from "./prose-records.ts";
+
+function ProseRows<T>(props: {
+  items: readonly T[];
+  render(item: () => T, index: number): import("solid-js").Element;
+}) {
+  const records = createMemo((previous?: readonly ProseRecord<T>[]) =>
+    retainProseRecords(props.items, previous)
+  );
+  return (
+    <For each={records()} keyed={(item) => item.index}>
+      {(item) => props.render(() => item().value, item().index)}
+    </For>
+  );
+}
 const blockOf = <K extends Block["b"]>(block: Block, kind: K) =>
   block.b === kind ? block as Block & { b: K } : undefined;
 const inlineOf = <K extends Inline["i"]>(inline: Inline, kind: K) =>
@@ -265,8 +284,9 @@ function List(props: { block: Block & { b: "list" }; conceal?: boolean }) {
       class="otk-prose-list"
       start={props.block.ordered ? props.block.start : undefined}
     >
-      <For each={props.block.items} keyed={false}>
-        {(item) => (
+      <ProseRows
+        items={props.block.items}
+        render={(item) => (
           <li class={item().task ? "otk-prose-task-item" : undefined}>
             <Show when={item().task}>
               <TaskMarker
@@ -277,7 +297,7 @@ function List(props: { block: Block & { b: "list" }; conceal?: boolean }) {
             <BlockList blocks={item().blocks} conceal={props.conceal} />
           </li>
         )}
-      </For>
+      />
     </Tag>
   );
 }
@@ -295,23 +315,26 @@ function Table(props: { block: Block & { b: "table" } }) {
         <table>
           <thead>
             <tr>
-              <For each={props.block.header} keyed={false}>
-                {(cell, index) => (
+              <ProseRows
+                items={props.block.header}
+                render={(cell, index) => (
                   <th
                     style={{ "text-align": props.block.align[index] ?? "left" }}
                   >
                     <Inlines items={cell()} />
                   </th>
                 )}
-              </For>
+              />
             </tr>
           </thead>
           <tbody>
-            <For each={props.block.rows} keyed={false}>
-              {(row) => (
+            <ProseRows
+              items={props.block.rows}
+              render={(row) => (
                 <tr>
-                  <For each={row()} keyed={false}>
-                    {(cell, index) => (
+                  <ProseRows
+                    items={row()}
+                    render={(cell, index) => (
                       <td
                         style={{
                           "text-align": props.block.align[index] ?? "left",
@@ -320,10 +343,10 @@ function Table(props: { block: Block & { b: "table" } }) {
                         <Inlines items={cell()} />
                       </td>
                     )}
-                  </For>
+                  />
                 </tr>
               )}
-            </For>
+            />
           </tbody>
         </table>
       </ScrollRegion>
@@ -377,15 +400,16 @@ function BlockList(
   props: { blocks: Block[]; streaming?: boolean; conceal?: boolean },
 ): import("solid-js").Element {
   return (
-    <For each={props.blocks} keyed={false}>
-      {(block, index) => (
+    <ProseRows
+      items={props.blocks}
+      render={(block, index) => (
         <BlockView
           block={block()}
           streaming={props.streaming && index === props.blocks.length - 1}
           conceal={props.conceal}
         />
       )}
-    </For>
+    />
   );
 }
 
@@ -397,6 +421,23 @@ export default function Blocks(props: {
   prompt?: boolean;
 }): import("solid-js").Element {
   const paths = usePathSemantics();
+  const [live, setLive] = createSignal(props.blocks);
+  const publication = framePublication<Block[]>(
+    setLive,
+    (callback) => requestAnimationFrame(callback),
+    (handle) => cancelAnimationFrame(handle),
+  );
+  createEffect(
+    () => [props.blocks, !!props.streaming] as const,
+    ([blocks, streaming]) => {
+      publication.update(blocks, streaming);
+    },
+  );
+  onCleanup(publication.clear);
+  const blocks = () => props.streaming ? live() : props.blocks;
+  const records = createMemo((previous?: readonly ProseRecord<Block>[]) =>
+    retainProseRecords(blocks(), previous)
+  );
   return (
     <div
       class={["otk-text", {
@@ -405,18 +446,18 @@ export default function Blocks(props: {
       }]}
     >
       <ContentWindow
-        items={props.blocks.map((block, index) => ({ block, index }))}
+        items={records()}
         key={(row) => String(row.index)}
         label="Source blocks"
         render={(row) => {
           const streaming = createMemo(() =>
-            !!props.streaming && row().index === props.blocks.length - 1
+            !!props.streaming && row().index === blocks().length - 1
           );
           return (
             <div
               class={["otk-prose-block", {
                 "is-compact-start": row().index === 0,
-                "is-compact-end": row().index === props.blocks.length - 1,
+                "is-compact-end": row().index === blocks().length - 1,
               }]}
             >
               <PathContext
@@ -433,7 +474,7 @@ export default function Blocks(props: {
                 }}
               >
                 <BlockView
-                  block={row().block}
+                  block={row().value}
                   streaming={streaming()}
                   conceal={props.conceal}
                   compact={props.prompt}

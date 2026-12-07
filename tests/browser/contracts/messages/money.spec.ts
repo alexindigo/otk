@@ -39,7 +39,7 @@ test("messages.exact-money-accessibility-all-consumers", {
     const trigger = page.locator(".otk-turn-usage > button");
     const triggerName =
       `Turn usage: 1 model call · 100 tokens · ${label}; exact cost ${exact}`;
-    await expect(trigger).toHaveText(`1 model call · 100 tokens · ${label}`);
+    await expect(trigger).toHaveText(`1 model call · 100 · ${label}`);
     await expect(trigger).toHaveAttribute("aria-label", triggerName);
     // Issue 2.96: the shared row's action owns the accessible cost.
     const sessionDescription =
@@ -103,7 +103,7 @@ test("messages.exact-money-accessibility-all-consumers", {
   await page.keyboard.press("Escape");
   await page.reload();
   await expect(page.locator(".otk-turn-usage > button")).toHaveText(
-    "1 model call · 100 tokens",
+    "1 model call · 100",
   );
   await expect(
     page.locator(

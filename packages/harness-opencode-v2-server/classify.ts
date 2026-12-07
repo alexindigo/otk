@@ -460,11 +460,7 @@ function deriveMessage(
       cache = record(t.cache),
       input = Number(t.input ?? 0) + Number(cache.read ?? 0) +
         Number(cache.write ?? 0),
-      output = Number(t.output ?? 0) + Number(t.reasoning ?? 0),
-      count = new Intl.NumberFormat("en-US", {
-        notation: "compact",
-        maximumFractionDigits: 1,
-      });
+      output = Number(t.output ?? 0) + Number(t.reasoning ?? 0);
     const part = activityPart(raw, {
       kindLabel: "Compaction",
       layout: "boundary",
@@ -473,10 +469,9 @@ function deriveMessage(
       tone: outcome === "failed" ? "error" : "normal",
       // A failure's cause stays on the row; cancellation and interruption
       // have no error card natively.
-      detail: outcome === "failed"
-        ? summary
-        : input + output > 0
-        ? `${count.format(input)} to ${count.format(output)} tokens`
+      detail: outcome === "failed" ? summary : undefined,
+      tokenRange: outcome !== "failed" && input + output > 0
+        ? { from: input, to: output }
         : undefined,
       state: {
         key: outcome,

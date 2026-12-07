@@ -7,6 +7,7 @@ type StreamingPart = Extract<Part, { kind: "text" | "reasoning" }>;
 type Emit = (sessionID: string, event: ContentOp) => void;
 interface ActivePart {
   stream: StreamingMarkdown;
+  live: StreamingMarkdown;
   shell: StreamingPart;
   sessionID: string;
   messageID: string;
@@ -16,6 +17,20 @@ interface ActivePart {
   lastChunk: number;
   recovering: boolean;
   timer?: ReturnType<typeof setTimeout>;
+}
+
+/** Stop before the unterminated line, including a CR split across chunks. */
+function publishLines(active: ActivePart, final = false): boolean {
+  const raw = active.stream.text;
+  const from = active.live.text.length;
+  const lf = raw.lastIndexOf("\n");
+  const cr = raw.length > 1 ? raw.lastIndexOf("\r", raw.length - 2) : -1;
+  const end = final || active.shell.kind !== "text"
+    ? raw.length
+    : Math.max(lf, cr) + 1;
+  if (end <= from) return false;
+  active.live.append(raw.slice(from, end));
+  return true;
 }
 
 /** Owns authoritative unfinished text independently of its current viewers. */
@@ -49,7 +64,10 @@ export class StreamBuffers {
       part.published = 0;
     }
   }
-  #stamp(active: ActivePart): import("@otk/protocol").StreamStamp {
+  #stamp(
+    active: ActivePart,
+    live = false,
+  ): import("@otk/protocol").StreamStamp {
     let epoch = this.#epochs.get(active.sessionID);
     if (!epoch) this.#epochs.set(active.sessionID, epoch = randomID());
     return {
@@ -57,7 +75,7 @@ export class StreamBuffers {
       generation: active.generation,
       version: active.version,
       mode: "appendable",
-      sourceLength: active.stream.text.length,
+      sourceLength: (live ? active.live : active.stream).text.length,
       ...(active.recovering ? { recovering: true } : {}),
     };
   }
@@ -137,16 +155,19 @@ export class StreamBuffers {
     if (active) {
       if (!active.recovering || text.length >= active.stream.text.length) {
         active.stream.replace(text);
+        if (!text.startsWith(active.live.text)) active.live.replace("");
         active.recovering = false;
       }
       active.shell = shell;
+      publishLines(active);
       active.version = ++this.#version;
       active.generation = ++this.#generation;
       active.published = active.version;
       active.lastChunk = now;
     } else {
-      this.#parts.set(part.id, {
+      const next = {
         stream: new StreamingMarkdown(text),
+        live: new StreamingMarkdown(),
         shell,
         sessionID,
         messageID,
@@ -155,7 +176,9 @@ export class StreamBuffers {
         generation: ++this.#generation,
         lastChunk: now,
         recovering: false,
-      });
+      };
+      publishLines(next);
+      this.#parts.set(part.id, next);
     }
   }
   append(partID: string, delta: string, emit: Emit): boolean {
@@ -165,25 +188,46 @@ export class StreamBuffers {
     part.version = ++this.#version;
     part.lastChunk = Date.now();
     this.observeOutput(part.sessionID, part.messageID, part.lastChunk);
-    if (this.subscribed(part.sessionID) && part.timer === undefined) {
+    if (
+      this.subscribed(part.sessionID) && part.timer === undefined &&
+      (part.shell.kind !== "text" || /[\r\n]/.test(delta) ||
+        part.stream.text[part.stream.text.length - delta.length - 1] === "\r")
+    ) {
       part.timer = setTimeout(() => {
         part.timer = undefined;
         part.lastChunk = Date.now();
         this.observeOutput(part.sessionID, part.messageID, part.lastChunk);
-        const baseVersion = part.published;
-        part.published = part.version;
-        emit(part.sessionID, {
-          op: "part.blocks",
-          messageID: part.messageID,
-          partID,
-          ...part.stream.flush(),
-          stream: this.#stamp(part),
-          baseVersion,
-          lastOutput: part.lastChunk,
-        });
+        this.#publish(part, emit);
       }, 50);
     }
     return true;
+  }
+  #publish(active: ActivePart, emit: Emit, final = false): void {
+    if (!publishLines(active, final)) return;
+    const baseVersion = active.published;
+    // A terminal edge can publish more of the same received source revision.
+    // The reducer fences publication revisions, not token-arrival revisions.
+    active.version = ++this.#version;
+    active.published = active.version;
+    emit(active.sessionID, {
+      op: "part.blocks",
+      messageID: active.messageID,
+      partID: active.shell.id,
+      ...active.live.flush(),
+      stream: this.#stamp(active, true),
+      baseVersion,
+      lastOutput: active.lastChunk,
+    });
+  }
+  /** An idle/abort/error edge publishes the tail before its status changes. */
+  flushSession(sessionID: string, emit: Emit): void {
+    for (const active of this.#parts.values()) {
+      if (active.sessionID !== sessionID || active.recovering) continue;
+      clearTimeout(active.timer);
+      active.timer = undefined;
+      if (this.subscribed(sessionID)) this.#publish(active, emit, true);
+      else publishLines(active, true);
+    }
   }
   finishPart(
     sessionID: string,
@@ -234,6 +278,7 @@ export class StreamBuffers {
     partID: string,
     sessionID?: string,
     messageID?: string,
+    live = false,
   ): { part: StreamingPart; lastChunk: number } | undefined {
     const active = this.#parts.get(partID);
     if (
@@ -245,8 +290,8 @@ export class StreamBuffers {
       ? {
         part: {
           ...active.shell,
-          blocks: active.stream.snapshot().blocks,
-          stream: this.#stamp(active),
+          blocks: (live ? active.live : active.stream).snapshot().blocks,
+          stream: this.#stamp(active, live),
         },
         lastChunk: active.lastChunk,
       }
@@ -276,18 +321,19 @@ export class StreamBuffers {
       if (active.sessionID === sessionID) {
         clearTimeout(active.timer);
         active.timer = undefined;
-        active.stream.flush();
+        publishLines(active);
+        active.live.flush();
         active.published = active.version;
         emit(sessionID, {
           op: "part.upsert",
           messageID: active.messageID,
-          part: this.snapshot(id)!.part,
+          part: this.snapshot(id, sessionID, active.messageID, true)!.part,
           lastOutput: this.outputTime(active.messageID),
         });
       }
     }
   }
-  overlay(message: Message): Message {
+  overlay(message: Message, live = false): Message {
     if (message.role !== "assistant") return message;
     if (message.time.completed !== undefined) {
       this.removeMessage(message.id, message.sessionID);
@@ -300,7 +346,8 @@ export class StreamBuffers {
         active.messageID !== message.id
       ) continue;
       const index = parts.findIndex((part) => part.id === id);
-      const part = this.snapshot(id)!.part;
+      const part =
+        this.snapshot(id, active.sessionID, active.messageID, live)!.part;
       const current = parts[index];
       if (
         (current?.kind === "text" || current?.kind === "reasoning") &&

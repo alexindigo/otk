@@ -99,7 +99,8 @@ test("composer.interrupted-prompt-does-not-block-later-input", {
   if (v2) {
     await (await deliveryNoticeAction(bubble, "Check send")).click();
     await expect(bubble.getByText(/^Not sent/)).toBeVisible();
-    await (await deliveryNoticeAction(bubble, "Recover draft")).click();
+    // D116: confirmed absence is Not sent; Edit returns the same prompt.
+    await (await deliveryNoticeAction(bubble, "Edit")).click();
   } else {
     // V1 has no durable inbox acknowledgement. Absence permits explicit
     // Recall or Send again under Addendum 1, not a definite Not sent verdict.
