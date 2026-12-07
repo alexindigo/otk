@@ -7,6 +7,7 @@ import {
 } from "@std/assert";
 import * as client from "@otk/client";
 import {
+  type AssistantMessage,
   DEFAULT_PREFS,
   projectSessionHierarchy,
   type RpcMethod,
@@ -570,6 +571,8 @@ function fixture(
     },
   });
   const presence = { focused: true, visible: true };
+  const confirmOptions: (client.ConfirmActionOptions | undefined)[] = [];
+  const formattedForkTimes: number[] = [];
   const reports: client.OperationReport[] = [];
   const dismissed: client.OperationReport[] = [];
   const navigation = client.createShellNavigation({
@@ -586,9 +589,14 @@ function fixture(
     environment,
     factory,
     presence: () => presence,
-    confirm: (message) => {
+    confirm: (message, options) => {
       messages.push(message);
+      confirmOptions.push(options);
       return consent;
+    },
+    forkReplyTime(at) {
+      formattedForkTimes.push(at);
+      return "2:35 PM";
     },
   });
   if (preferencesReady) {
@@ -608,6 +616,8 @@ function fixture(
     location,
     pushes,
     messages,
+    confirmOptions,
+    formattedForkTimes,
     consent(value: boolean | Promise<boolean>) {
       consent = value;
     },
@@ -634,6 +644,7 @@ function fixture(
     },
     stop() {
       navigation.stop();
+      f.session.transcripts.stop();
       f.resources.stop();
       assertEquals(listener, undefined);
     },
@@ -1747,9 +1758,44 @@ Deno.test("legacy session links show the compatibility notice without requesting
   }
 });
 
-Deno.test("fork navigation preserves original drafts, notes successful forks and fences later navigation", async () => {
+const forkSource = { sidecarId: "local", sessionID: "tstv1-selected" };
+const forkSourceEntry = () => ({
+  ...shellEntry(forkSource.sessionID),
+  title: "Source",
+});
+
+function publishForkReply(f: ReturnType<typeof fixture>) {
+  const projection = f.session.transcripts.restoreTarget(forkSource).projection;
+  const at = Date.UTC(2026, 0, 2, 14, 35);
+  const first: AssistantMessage = {
+    id: "first",
+    sessionID: forkSource.sessionID,
+    role: "assistant",
+    time: { created: at - 1000, completed: at - 500 },
+    replyTo: "turn",
+    agent: "build",
+    model: { provider: "provider", model: "model" },
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    cost: null,
+    interrupted: false,
+    parts: [],
+  };
+  projection.merge([
+    first,
+    { ...first, id: "last", time: { created: at - 500, completed: at } },
+  ]);
+  return { at, projection, boundary: { messageID: "first", lastID: "last" } };
+}
+
+Deno.test("D135 confirmFork confirms once through the stable reply boundary and fences later navigation", async () => {
   const f = fixture(undefined, undefined, true, true, true);
   try {
+    f.entries("local", [forkSourceEntry(), shellEntry("tstv1-other")]);
+    await settled();
+    const pushCount = f.pushes.length;
+    const { boundary, at } = publishForkReply(f);
+    const consent = Promise.withResolvers<boolean>();
+    f.consent(consent.promise);
     f.drafts.writer("local/tstv1-selected")({
       ...client.emptyDraft(),
       input: "Keep me",
@@ -1759,27 +1805,42 @@ Deno.test("fork navigation preserves original drafts, notes successful forks and
         method === "session.fork" ? shellInfo("tstv1-fork") : null,
       )
     );
-    await f.navigation.fork({
-      sidecarId: "local",
-      sessionID: "tstv1-selected",
-      title: "Source",
-    }, "last");
+    const pendingConsent = f.navigation.confirmFork(forkSource, boundary);
+    assertEquals(f.formattedForkTimes, [at]);
+    assertEquals(f.messages, [
+      'Create a fork of "Source" through the reply at 2:35 PM.',
+    ]);
+    assertEquals(f.confirmOptions, [{
+      title: "Fork session?",
+      action: "Fork",
+    }]);
+    await settled();
+    assertEquals(f.calls.filter((call) => call[1] === "session.fork"), []);
+    assertEquals(f.actions.pendingWrites?.(forkSource), []);
+    assertEquals(f.pushes.length, pushCount);
+    assertEquals(f.reports, []);
+    consent.resolve(true);
+    await pendingConsent;
+    assertEquals(f.calls.filter((call) => call[1] === "session.fork"), [[
+      "local",
+      "session.fork",
+      { sessionID: forkSource.sessionID, through: "last" },
+    ]]);
     assertEquals(f.session.state.selection?.sessionID, "tstv1-fork");
     assertEquals(f.reports.map((report) => report.title), [
       'Forked from "Source"',
     ]);
     assertEquals(f.drafts.get("local/tstv1-fork").input, "");
     assertEquals(f.drafts.get("local/tstv1-selected").input, "Keep me");
-    assertEquals(f.messages, []);
     const held = Promise.withResolvers<unknown>();
     f.reply((_id, method) =>
       method === "session.fork" ? held.promise : Promise.resolve(null)
     );
-    const pending = f.navigation.fork({
-      sidecarId: "local",
-      sessionID: "tstv1-selected",
-      title: "Source",
-    });
+    const pending = f.navigation.confirmFork(forkSource);
+    assertEquals(
+      f.messages.at(-1),
+      'Create a fork of "Source" using the whole session.',
+    );
     await settled();
     f.navigation.navigate({ sidecarId: "local", sessionID: "tstv1-other" });
     held.resolve(shellInfo("tstv1-late-fork"));
@@ -1790,6 +1851,93 @@ Deno.test("fork navigation preserves original drafts, notes successful forks and
       'Forked from "Source"',
     ]);
     assert(f.reports[0].occurrence !== f.reports[1].occurrence);
+  } finally {
+    f.stop();
+  }
+});
+
+for (
+  const scenario of [
+    { name: "cancels without consent" },
+    {
+      name: "cancels when the source changed",
+      reason: /source session changed/,
+    },
+    {
+      name: "cancels when the source was deleted",
+      reason: /source session was deleted/,
+    },
+    { name: "cancels when the view intent changed", reason: /view changed/ },
+    {
+      name: "cancels when the reply boundary changed",
+      reason: /source session changed/,
+    },
+  ] as const
+) {
+  Deno.test(`D135 confirmFork ${scenario.name} without admitting a write`, async () => {
+    const f = fixture(undefined, undefined, true, true, true);
+    try {
+      f.entries("local", [forkSourceEntry(), shellEntry("tstv1-other")]);
+      await settled();
+      const consent = Promise.withResolvers<boolean>();
+      f.consent(consent.promise);
+      const reply = scenario.name === "cancels when the reply boundary changed"
+        ? publishForkReply(f)
+        : undefined;
+      const pending = f.navigation.confirmFork(forkSource, reply?.boundary);
+      assertEquals(f.messages.length, 1);
+      assertEquals(f.actions.pendingWrites?.(forkSource), []);
+      switch (scenario.name) {
+        case "cancels when the source changed":
+          f.entries("local", [{ ...forkSourceEntry(), title: "Renamed" }]);
+          break;
+        case "cancels when the source was deleted":
+          f.entries("local", [{
+            ...forkSourceEntry(),
+            deleted: { at: 3, how: "provider" },
+          }]);
+          break;
+        case "cancels when the view intent changed":
+          f.navigation.navigate({
+            sidecarId: "local",
+            sessionID: "tstv1-other",
+          });
+          break;
+        case "cancels when the reply boundary changed":
+          reply!.projection.reset([]);
+          break;
+      }
+      const reason = scenario.reason;
+      consent.resolve(reason !== undefined);
+      await pending;
+      assertEquals(f.calls.filter((call) => call[1] === "session.fork"), []);
+      assertEquals(f.actions.pendingWrites?.(forkSource), []);
+      if (reason !== undefined) {
+        assertEquals(f.reports.map(({ title }) => title), [
+          "Session not forked",
+        ]);
+        assert(reason.test(f.reports[0].facts?.reason ?? ""));
+      } else assertEquals(f.reports, []);
+    } finally {
+      f.stop();
+    }
+  });
+}
+
+Deno.test("D135 confirmFork refuses corrupt or unknown reply boundaries without offering a whole fork", async () => {
+  const f = fixture(undefined, undefined, true, true, true);
+  try {
+    f.entries("local", [forkSourceEntry()]);
+    const { boundary } = publishForkReply(f);
+    for (const lastID of ["", "unknown"]) {
+      await f.navigation.confirmFork(forkSource, { ...boundary, lastID });
+    }
+    assertEquals(f.messages, []);
+    assertEquals(f.calls.filter((call) => call[1] === "session.fork"), []);
+    assertEquals(f.reports.map(({ facts }) => facts?.reason), [
+      "The reply boundary is no longer available.",
+      "The reply boundary is no longer available.",
+    ]);
   } finally {
     f.stop();
   }

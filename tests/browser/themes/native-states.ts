@@ -191,6 +191,8 @@ export async function nativeStates({
       await reply.click({ button: "right" });
       await page.locator(':popover-open [data-context-command="reply.fork"]')
         .click();
+      await page.getByRole("dialog", { name: "Fork session?", exact: true })
+        .getByRole("button", { name: "Fork", exact: true }).click();
       await page.waitForURL((url) =>
         url.origin === source.origin && /^#\/local\/[^/]+$/.test(url.hash) &&
         url.hash !== source.hash

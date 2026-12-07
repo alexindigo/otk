@@ -45,6 +45,63 @@ Deno.test("session-target RPC operations have one framework-free owner", async (
   }
 });
 
+const forkOwner = "packages/client/shell-navigation.ts";
+function forkAdmission(files: Map<string, string>) {
+  const unauthorized: string[] = [];
+  let owned = 0;
+  for (const [path, text] of files) {
+    if (
+      !/^(packages\/(?:client|ui)\/|web\/src\/)/.test(path) ||
+      path.endsWith(".css")
+    ) continue;
+    const source = new Source(text, path);
+    for (const call of source.calls("fork")) {
+      const callee = source.name(call.callee) ?? "";
+      if (!callee.endsWith(".fork")) continue;
+      let scope = source.parent.get(call);
+      while (
+        scope && ![
+          "FunctionDeclaration",
+          "FunctionExpression",
+          "ArrowFunctionExpression",
+          "ObjectMethod",
+          "ClassMethod",
+        ].includes(scope.type)
+      ) scope = source.parent.get(scope);
+      if (
+        path === forkOwner && scope?.type === "FunctionDeclaration" &&
+        scope.id?.name === "confirmFork" &&
+        /(?:^|\.)actions\.fork$/.test(callee)
+      ) owned++;
+      else unauthorized.push(path);
+    }
+  }
+  return { owned, unauthorized };
+}
+
+Deno.test("D85/D135 confirmFork is the only product caller of actions.fork", async () => {
+  assertEquals(forkAdmission(await productionSources()), {
+    owned: 1,
+    unauthorized: [],
+  });
+  const command = "packages/ui/shell/commands/session-actions.ts";
+  assertEquals(
+    forkAdmission(
+      new Map([
+        [
+          forkOwner,
+          `
+          function confirmFork() { actions.fork(target); }
+          function bypass() { actions.fork(target); }
+        `,
+        ],
+        [command, `const { fork: admit } = actions; admit(target);`],
+      ]),
+    ),
+    { owned: 1, unauthorized: [forkOwner, command] },
+  );
+});
+
 function nativeMutationErrors(files: Map<string, string>): string[] {
   const errors: string[] = [];
   for (const [path, text] of files) {

@@ -357,7 +357,8 @@
         "packages/client/draft-revert.ts",
         "packages/client/drafts.ts",
         "packages/client/input-guard.ts",
-        "packages/client/shell-navigation.ts"
+        "packages/client/shell-navigation.ts",
+        "packages/ui/shell/commands/session-actions.ts"
       ],
       "specs": [
         "tests/browser/behavior/sessions/actions.spec.ts",

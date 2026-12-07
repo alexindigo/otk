@@ -11,7 +11,7 @@ import PaneState from "../components/PaneState.tsx";
 import PaneHero from "../components/PaneHero.tsx";
 import GlobalSurfaces from "../components/GlobalSurfaces.tsx";
 import ProgressStatus from "../components/ProgressStatus.tsx";
-import { clockTitle } from "../components/Clock.tsx";
+import { clockText, clockTitle } from "../components/Clock.tsx";
 import { TimeFace } from "../components/TimeText.tsx";
 import { POPOVER_BLOCK_CLEARANCE } from "../components/surface/Popover.tsx";
 import "./Shell.css" with { type: "text" };
@@ -31,6 +31,7 @@ import {
   canRenameProject,
   type CollectionState,
   CommandHub,
+  type ConfirmActionOptions,
   FeedbackFailure,
   historyTarget,
   LOCAL_SIDECAR,
@@ -171,8 +172,8 @@ export default function Shell(
   },
 ): import("solid-js").Element {
   const { parts, panels, tools } = useUiRegistries();
-  const confirmCommand = (message: string): Promise<boolean> =>
-    confirmAction(commands, message);
+  const confirmCommand = (message: string, options?: ConfirmActionOptions) =>
+    confirmAction(commands, message, options);
   const operationPort = operationReportsDuringStartup();
   const reportOperation = operationPort.report;
   const sendPort: {
@@ -206,6 +207,7 @@ export default function Shell(
     build: props.build,
     legacyTextSize: props.legacyTextSize,
     confirm: confirmCommand,
+    forkReplyTime: clockText,
     reportOperation,
     openExecutionSettings: (target) => openExecutionSettings(target),
     promptCommitted: (message) => recentModel(message),
@@ -720,7 +722,7 @@ export default function Shell(
         ? { ...target, title: value.title, directory: value.directory }
         : undefined;
     },
-    fork: navigation.fork,
+    confirmFork: navigation.confirmFork,
     revert,
     rolledBack: () => !!session.state.content.revert,
     revertAvailable: (target, capability, interrupt = false) =>
