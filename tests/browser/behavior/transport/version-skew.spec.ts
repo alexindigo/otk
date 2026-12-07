@@ -1,11 +1,33 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expectPrompt, promptBox } from "../../support/prompt.ts";
-import type { WebSocketRoute } from "@playwright/test";
+import type { Locator, Page, WebSocketRoute } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { chips } from "../../pages/composer.ts";
 import { expectForwardedPromptHandoff } from "./forwarded-prompt.ts";
+
+/** D136 (addendum 6, rule 4): the first build or protocol change upgrades
+ * the page by itself and keeps the draft. The same change again finds that
+ * upgrade spent: the page shows the notice and never reloads by itself again
+ * (no reload loop). Returns the check that no further load happened. */
+async function upgradesOnce(
+  page: Page,
+  prompt: Locator,
+  draft: string,
+  fault: () => void,
+): Promise<() => void> {
+  let loads = 0;
+  page.on("load", () => loads++);
+  await Promise.all([page.waitForEvent("load"), Promise.resolve(fault())]);
+  await expectPrompt(prompt, draft);
+  await expect(page.locator('[data-connection-state="connected"]').first())
+    .toBeVisible();
+  const upgraded = loads;
+  expect(upgraded).toBe(1);
+  fault();
+  return () => expect(loads, "a spent upgrade never reloads again").toBe(1);
+}
 
 test(
   "transport.reload checkpoint is shared by the badge and stable toast",
@@ -24,13 +46,19 @@ test(
     await openSession(state, page, session.id);
     const prompt = promptBox(page);
     await prompt.fill("Retained while Reload is pending");
-    client!.send(JSON.stringify({
-      t: "error",
-      code: "protocol",
-      reason: "client-outdated",
-      protocol: 999,
-      build: "next-test-build",
-    }));
+    const noReloadLoop = await upgradesOnce(
+      page,
+      prompt,
+      "Retained while Reload is pending",
+      () =>
+        client!.send(JSON.stringify({
+          t: "error",
+          code: "protocol",
+          reason: "client-outdated",
+          protocol: 999,
+          build: "next-test-build",
+        })),
+    );
     const card = page.locator('.otk-toast[data-kind="server"]');
     const toast = card.getByRole("button", { name: "Reload", exact: true });
     const badge = page.locator(".otk-server-connections").getByRole("button", {
@@ -72,6 +100,7 @@ test(
     expect(after.width).toBe(before.width);
     expect(after.x).toBe(before.x);
     await expectPrompt(prompt, "Retained while Reload is pending");
+    noReloadLoop();
   },
 );
 
@@ -91,14 +120,20 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     await openSession(state, page, session.id);
     const prompt = promptBox(page);
     await prompt.fill("This draft must survive the deployment and Reload");
-    client!.send(
-      JSON.stringify({
-        t: "error",
-        code: "protocol",
-        reason: "client-outdated",
-        protocol: 999,
-        build: "next-test-build",
-      }),
+    const noReloadLoop = await upgradesOnce(
+      page,
+      prompt,
+      "This draft must survive the deployment and Reload",
+      () =>
+        client!.send(
+          JSON.stringify({
+            t: "error",
+            code: "protocol",
+            reason: "client-outdated",
+            protocol: 999,
+            build: "next-test-build",
+          }),
+        ),
     );
     const status = page.locator(".otk-server-connections");
     await expect(status).toBeVisible();
@@ -135,6 +170,7 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     await expect(
       card.locator(".otk-server-check-screen, .otk-server-check-count"),
     ).toHaveCount(0);
+    noReloadLoop();
     await reload.click();
     await expectPrompt(
       prompt,
