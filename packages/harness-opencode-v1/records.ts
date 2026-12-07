@@ -154,18 +154,17 @@ export function recordPart(part: RawPart): ExternalPart {
         if (task) {
           const failed = task.state === "error";
           const description = helperResultDescription(task.summary);
+          const failure = failed
+            ? helperFailure(
+              task.text,
+              ids.encode(task.sessionID),
+              description,
+              part.id,
+            )
+            : undefined;
           return {
             ...common,
-            ...(failed
-              ? {
-                failure: helperFailure(
-                  task.text,
-                  ids.encode(task.sessionID),
-                  description,
-                  part.id,
-                ),
-              }
-              : {}),
+            ...(failure ? { failure } : {}),
             activity: {
               ...activity,
               category: "delegation",
@@ -193,7 +192,9 @@ export function recordPart(part: RawPart): ExternalPart {
                   terminal: task.state !== "running",
                 },
               },
-              body: markdown(task.text),
+              body: failure?.facts?.helperStart
+                ? undefined
+                : markdown(task.text),
             },
           };
         }

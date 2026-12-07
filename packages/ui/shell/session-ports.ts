@@ -122,6 +122,12 @@ export function sessionPorts(o: {
       ...target,
       label: resources.entry(target.sidecarId, target.sessionID)?.title,
     }),
+    failureExecutionName: () => {
+      const entry = resources.entry(target.sidecarId, target.sessionID);
+      return resources.programs(target.sidecarId).profile(entry?.owner)
+        ?.templateLabel ??
+        resources.executionOwner(target.sidecarId, entry)?.name;
+    },
     directory: () => actions.directory(target),
     entry: (id) => resources.entry(target.sidecarId, id),
     entities,
