@@ -19,6 +19,7 @@ import {
   belongsToSession,
   derivedValue,
   entityKey,
+  instanceLabel,
   type Preferences,
 } from "@otk/protocol";
 import type { SessionPorts } from "../registries/session.tsx";
@@ -122,6 +123,15 @@ export function sessionPorts(o: {
       ...target,
       label: resources.entry(target.sidecarId, target.sessionID)?.title,
     }),
+    failureExecutionName: () => {
+      const entry = resources.entry(target.sidecarId, target.sessionID);
+      if (!entry?.owner) return;
+      return resources.programs(target.sidecarId).profile(entry.owner)
+        ?.templateLabel ??
+        (entry.owner === "host"
+          ? instanceLabel({ id: entry.owner, kind: "host" })
+          : undefined);
+    },
     directory: () => actions.directory(target),
     entry: (id) => resources.entry(target.sidecarId, id),
     entities,

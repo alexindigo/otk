@@ -15,6 +15,21 @@ export function unknownPartFailure(
     : undefined;
 }
 
+/** The visible reason already owns a couldn't-start outcome. Name the work,
+ * not the outcome, while retaining the same row and disclosure. */
+export function recordRowHeading(part: Part, fallback: string, label?: string) {
+  const activity = part.kind === "external" ? part.activity : undefined;
+  if (
+    activity && part.kind === "external" && part.failure?.facts?.helperStart
+  ) {
+    return { label: activity.detail?.trim() || "Helper", detail: undefined };
+  }
+  return {
+    label: label ?? activity?.title ?? fallback,
+    detail: activity?.detail,
+  };
+}
+
 /** Copy carries only producer-declared content; source stays inspection-only.
  * Row records flow with a reply's work; boundaries, outgoing context and
  * records outside replies stand in the transcript. */

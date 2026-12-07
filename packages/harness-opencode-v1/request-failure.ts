@@ -6,6 +6,7 @@ import {
   type PublicFailure,
   publicFailureReason,
 } from "@otk/protocol";
+import { helperResultFailure } from "@otk/harness";
 
 /** V1's named HTTP errors have a legacy data envelope. Only selected native
  * user-facing facts cross the diagnostic boundary, never config/response bodies. */
@@ -83,17 +84,13 @@ export function helperFailure(
   label: string | undefined,
   recordID: string,
 ): PublicFailure {
-  return {
-    code: "helper.failure",
-    retry: "none",
-    diagnosticID: `helper/${recordID}`,
-    facts: {
-      actionLabel: "Running helper",
-      target: { sessionID, label },
-      recovery: "Open the helper to retry it.",
-      ...requestFailureFacts(cause),
-    },
-  };
+  return helperResultFailure(
+    requestFailureFacts(cause),
+    recordID,
+    sessionID,
+    label,
+    cause,
+  );
 }
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value)
