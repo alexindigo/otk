@@ -156,6 +156,8 @@ async function captureCanonical(
   const view = viewConversation(page);
   const settingsBody = page.locator(".otk-settings-body");
   const regions = {
+    "connect-dialog": () =>
+      page.getByRole("dialog", { name: "Connect Visual provider" }),
     "primary-cta": () => {
       if (!canonicalCta(scene)) throw new Error(`No CTA locator for ${scene}`);
       return ctaControl(page, scene);
@@ -316,6 +318,7 @@ async function captureCanonical(
   if (canonicalCta(scene)) {
     const registered = registry.frames[`${scene}@${width}`];
     const ids: Region[] = ["primary-cta"];
+    if (registered["connect-dialog"]) ids.push("connect-dialog");
     if (registered["settings-scroll-content"]) {
       ids.push("settings-scroll-content");
     }

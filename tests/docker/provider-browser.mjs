@@ -57,10 +57,19 @@ async function capture(page, theme, state) {
     });
   }
 }
-async function method(page, name) {
+async function changeOfferedMethod(page, method) {
+  const url = new URL("/method", check);
+  url.searchParams.set("value", method);
+  assert.equal((await fetch(url, { method: "POST" })).status, 204);
+  await button(page, "Close settings").click();
+  await button(page, "Settings").click();
+  await expect(button(page, "Add provider")).toBeVisible();
+}
+async function onlyMethod(page, submit = "Start sign-in") {
   const d = dialog(page);
-  await d.getByRole("button", { name: /Connection method/ }).click();
-  await page.getByText(name, { exact: true }).last().click();
+  await expect(d.getByRole("button", { name: /Connection method/ }))
+    .toHaveCount(0);
+  await expect(button(d, submit)).toBeVisible();
 }
 async function searchProvider(page, query = "Fixture Cloud") {
   await button(page, "Add provider").click();
@@ -76,9 +85,9 @@ async function rowAction(page, account, action) {
   await button(row(page), `Provider actions for ${account}`).click();
   await page.getByRole("menuitem", { name: action, exact: true }).click();
 }
-async function begin(page, name = "Browser sign-in") {
+async function begin(page) {
   await pickProvider(page);
-  await method(page, name);
+  await onlyMethod(page);
   await button(dialog(page), "Start sign-in").click();
 }
 async function authorize(page) {
@@ -96,7 +105,7 @@ async function authorize(page) {
 try {
   const one = await load(a), two = await load(b);
   await pickProvider(one, "otk-fixture");
-  await method(one, "Browser sign-in");
+  await onlyMethod(one);
   await button(dialog(one), "Start sign-in").click();
   await expect(dialog(one).getByRole("link", { name: "Open sign-in page" }))
     .toBeVisible();
@@ -113,7 +122,9 @@ try {
   await button(dialog(two), "Start sign-in").click();
   await authorize(two);
 
+  await changeOfferedMethod(one, "key");
   await rowAction(one, "Fixture Cloud", "Connect another account");
+  await onlyMethod(one, "Connect");
   const key = dialog(one).locator('input[name="key"]');
   await expect(key).toHaveAccessibleName("API key");
   await expect(key).toHaveAttribute("type", "password");
@@ -144,12 +155,13 @@ try {
     .toHaveCount(0);
   await expect(providers(one).getByRole("article")).toHaveCount(2);
   await capture(one, "dark", "list");
+  await changeOfferedMethod(one, "device");
   const connected = await searchProvider(one);
   await expect(connected.getByText("Connected", { exact: true })).toBeVisible();
   await capture(one, "dark", "picker");
   await connected.click();
 
-  await method(one, "Device code");
+  await onlyMethod(one);
   await button(dialog(one), "Start sign-in").click();
   await expect(dialog(one).getByText("DEMO-1234", { exact: true }))
     .toBeVisible();
@@ -159,6 +171,7 @@ try {
     .toBe("DEMO-1234");
   await button(dialog(one), "Cancel").click();
 
+  await changeOfferedMethod(two, "browser");
   const host = await load(h);
   await begin(host);
   await authorize(host);
@@ -173,6 +186,7 @@ try {
   await portState("free");
 
   if (shots) {
+    await changeOfferedMethod(one, "device");
     await one.keyboard.press("Control+k");
     await one.locator("input[name=command-search]").fill("Choose theme");
     await one.locator('[data-command="theme.open"]').click();
@@ -187,7 +201,7 @@ try {
     const option = await searchProvider(one);
     await capture(one, "linen", "picker");
     await option.click();
-    await method(one, "Device code");
+    await onlyMethod(one);
     await button(dialog(one), "Start sign-in").click();
     await expect(dialog(one).getByText("DEMO-1234", { exact: true }))
       .toBeVisible();

@@ -1,0 +1,33 @@
+{
+  "issue": "2.281",
+  "frames": {
+    "cta-connect-provider@1280": {
+      "primary-cta": {
+        "expect": "The Connect button moves up when the method selector is removed."
+      },
+      "connect-dialog": {
+        "expect": "The Connect dialog offers the API key field and Connect button without a method selector.",
+        "rects": [
+          [404, 245, 472, 192],
+          [404, 437, 361, 40],
+          [839, 437, 37, 40],
+          [404, 477, 472, 88]
+        ]
+      }
+    },
+    "cta-start-sign-in@1280": {
+      "primary-cta": {
+        "expect": "The Start sign-in button moves up when the method selector is removed."
+      },
+      "connect-dialog": {
+        "expect": "The OAuth dialog offers Start sign-in without a method selector.",
+        "rects": [
+          [404, 275, 472, 132],
+          [404, 407, 336, 40],
+          [839, 407, 37, 40],
+          [404, 447, 472, 88]
+        ]
+      }
+    }
+  }
+}

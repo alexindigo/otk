@@ -11,12 +11,14 @@ import {
   ReadAdmission,
 } from "@otk/harness";
 import type {
+  AgentOption,
   AgentsCapability,
   CatalogDemand,
   CommandOption,
   DirectoryCatalog,
   DirectoryCatalogKinds,
   FilesCapability,
+  ModelCatalog,
   ModelsCapability,
 } from "@otk/protocol";
 import type { V2Client } from "./client.ts";
@@ -242,6 +244,21 @@ export class V2Catalogs {
       this.catalogs.get(directory, "skills", signal),
     ]);
     return mergeCommands(commands, skills);
+  }
+  async readAgentModels(
+    directory: string,
+    signal?: AbortSignal,
+  ): Promise<{ agents: readonly AgentOption[]; catalog: ModelCatalog }> {
+    const lease = this.catalogs.acquire(directory, false, "read");
+    try {
+      const [agents, catalog] = await Promise.all([
+        lease.get("agents", signal),
+        lease.get("models", signal),
+      ]);
+      return { agents, catalog };
+    } finally {
+      lease.release();
+    }
   }
   watch(
     directory: string,

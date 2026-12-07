@@ -76,10 +76,6 @@ async function providerPose(page: Page, scene: CtaScene) {
     const dialog = page.getByRole("dialog", {
       name: "Connect Visual provider",
     });
-    await dialog.getByRole("button", { name: /Sign-in method|API key/ })
-      .click();
-    await page.getByRole("option", { name: "Browser sign-in", exact: true })
-      .click();
     if (scene === "cta-complete-sign-in") {
       await dialog.getByRole("button", { name: "Start sign-in", exact: true })
         .click();
@@ -151,6 +147,12 @@ export async function openCtaScene(
         lease: state.lease.lease,
         action: "release",
         target: "visual-terminal-paste",
+      });
+    }
+    if (scene === "cta-start-sign-in" || scene === "cta-complete-sign-in") {
+      await state.controller.call("scenario", {
+        lease: state.lease.lease,
+        action: "select-visual-provider-oauth",
       });
     }
     await openParent(scene === "cta-confirm-close");
