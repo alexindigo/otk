@@ -61,7 +61,7 @@ test(
         sessionID: session.id,
         messageID: id,
       })
-    ).toMatchObject({ state: "forwarded" });
+    ).toMatchObject({ state: { phase: "started" } });
     await prompt.fill("Keep this newer draft too");
     frames.fault({
       t: "error",
