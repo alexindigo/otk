@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertStrictEquals } from "@std/assert";
-import type {
-  AssistantMessage,
-  ClientFrame,
-  ClockedContent,
-  Message,
-  MessagePage,
-  Part,
+import {
+  assert,
+  assertEquals,
+  assertObjectMatch,
+  assertStrictEquals,
+} from "@std/assert";
+import {
+  type AssistantMessage,
+  type ClientFrame,
+  type ClockedContent,
+  type Message,
+  MESSAGE_PAGE_SIZE,
+  type MessagePage,
+  type Part,
+  type ServerFrame,
 } from "@otk/protocol";
 import { SidecarConnection } from "../connection.ts";
 import { createTranscripts } from "../transcripts.ts";
@@ -517,5 +524,94 @@ Deno.test("continuity recovery replaces an invalidated in-flight recovery", asyn
     assertEquals(f.transcript.state.continuity, "ready");
   } finally {
     f.stop();
+  }
+});
+
+Deno.test("a retained boundary reopens a warm stopped transcript without settling native recovery", async () => {
+  const f = fixture();
+  const cancellation = new AbortController();
+  let latest: Promise<void> | undefined;
+  try {
+    const a = f.transcript;
+    const original = await f.reply(1, (page) => {
+      page.items[0].parts = [{
+        id: "text",
+        kind: "text",
+        synthetic: false,
+        blocks: [{ b: "paragraph", inline: [{ i: "text", text: "finished" }] }],
+      }];
+    });
+    const body = a.state.messagesByID["0"];
+    const { clock, version } = a.state;
+    await a.latest();
+    const scope = { sidecarId: target.sidecarId, directory: "/a" };
+    f.owner.setDemand({ scope, sessions: [target] });
+    assertEquals(a.state.temperature, "warm");
+    const stop = f.receive(1, { op: "stream.reconcile" });
+    f.owner.setDemand({ scope, sessions: [target], selected: target });
+    assertStrictEquals(f.owner.get(target), a);
+    await new Promise((resolve) => setTimeout(resolve, policy.retryms));
+    await flush();
+    const recovery = f.next();
+    assertEquals(a.state.continuity, "missing");
+    let settled = false;
+    latest = a.latest(cancellation.signal).then(() => {
+      settled = true;
+    });
+    const chunk: Extract<ServerFrame, { t: "load.chunk" }> = {
+      t: "load.chunk",
+      request: recovery.ref,
+      epoch: f.connection.viewEpoch,
+      load: {
+        id: recovery.ref.key,
+        scope: { kind: "session-messages", sessionID: target.sessionID },
+        boundary: { kind: "page", limit: MESSAGE_PAGE_SIZE },
+        generation: "pending",
+        revision: 0,
+        state: "loading",
+      },
+      data: {
+        kind: "message-page",
+        page: null,
+        // Unversioned retained history can certify display, not replace a
+        // body this browser already acquired from native.
+        held: { generation: 0, items: [{ ...body, parts: [] }] },
+      },
+    };
+    f.owner.receive(
+      target.sidecarId,
+      {
+        ...chunk,
+        request: original.ref,
+        load: { ...chunk.load, id: original.ref.key },
+      },
+      true,
+    );
+    assertEquals(a.state.load, undefined, "the replaced request cannot paint");
+    f.owner.receive(target.sidecarId, chunk, true);
+    assertEquals(a.state.load, chunk.load);
+    assertObjectMatch(a.state, { retainedPreview: true });
+    assertStrictEquals(a.state.messagesByID["0"], body);
+    assertEquals(a.state.loading, true, "native acquisition is still pending");
+    assertEquals(a.state.continuity, "missing");
+    assertEquals(a.state.clock, clock);
+    assertEquals(a.state.version, version);
+    await flush();
+    assertEquals(settled, false, "retained preview cannot settle Latest");
+    assertEquals(f.requests, [], "preview does not acquire another boundary");
+
+    replyRequest(
+      f.connection.rpc,
+      recovery,
+      fixturePage("a", [body], undefined, undefined, stop.clock),
+    );
+    await flush();
+    assertEquals(settled, true);
+    assertEquals(a.state.continuity, "ready");
+    assertEquals(a.state.clock, stop.clock);
+  } finally {
+    cancellation.abort();
+    f.stop();
+    await latest?.catch(() => {});
   }
 });
