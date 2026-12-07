@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { commandHints } from "../keyboard/context.tsx";
 import { tooltip } from "./tooltip.ts";
-import FeedbackStatus from "./FeedbackStatus.tsx";
-import { bindFeedback } from "../state/feedback.ts";
-import { createPrimaryAction, requestIdle } from "@otk/client";
+import {
+  createPrimaryAction,
+  type requestIdle,
+  requestRefusal,
+} from "@otk/client";
+import type { Feedback, RequestResponse } from "@otk/client";
 import PrimaryAction from "./PrimaryAction.tsx";
 import { bindPrimaryAction } from "../state/primary-action.ts";
 import "./PermissionDock.css" with { type: "text" };
@@ -28,87 +31,26 @@ import {
 } from "solid-js";
 import type { PermissionRequest } from "@otk/protocol";
 import type { PermissionReply } from "@otk/protocol";
-import {
-  ownedCommand,
-  useCommandPorts,
-  useOperationReporter,
-} from "../keyboard/context.tsx";
-import { type SessionPorts, useSessionPorts } from "../registries/session.tsx";
-import { oldestPermission } from "@otk/client";
-import TakeoverHeader from "./TakeoverHeader.tsx";
+import { ownedCommand, useCommandPorts } from "../keyboard/context.tsx";
 import RequestDismiss from "./RequestDismiss.tsx";
 import { bindDirtyInput } from "../state/dirty-input.ts";
 import PermissionSummary from "./PermissionSummary.tsx";
 import RequestAge from "./RequestAge.tsx";
-import type {
-  SurfaceRegistry,
-  TakeoverDefinition,
-  TakeoverPorts,
-} from "../registries/shell.ts";
-export function registerPermissionTakeover(
-  registry: SurfaceRegistry<TakeoverDefinition>,
-): void {
-  registry.register({
-    id: "permissions",
-    capability: "permissions",
-    component: PermissionTakeover,
-    active: (session) =>
-      !!oldestPermission(
-        visiblePermissions(session),
-        session.sessionID(),
-        session.entry,
-      ),
-  });
+import type { TakeoverPorts } from "../registries/shell.ts";
+
+export interface PermissionDockInputs {
+  server?: string;
+  connected?: boolean;
+  feedback?: Feedback;
+  response?: RequestResponse;
+  message: string;
+  onMessage(value: string): void;
+  onBeforeReply(): void;
+  onReplyFailure(error: unknown): void;
 }
-function visiblePermissions(session: SessionPorts) {
-  return session.permissions().filter((request) =>
-    session.permissionVisible?.(request) ?? true
-  );
-}
-function PermissionTakeover(
-  props: TakeoverPorts = {},
-) {
-  const session = useSessionPorts(), { commands } = useCommandPorts();
-  const request = () =>
-    oldestPermission(
-      visiblePermissions(session),
-      session.sessionID(),
-      session.entry,
-    );
-  return (
-    <>
-      <PermissionDock
-        notice={props.notice}
-        focusNotice={props.focusNotice}
-        opened={props.opened}
-        request={request()}
-        activity={requestIdle(
-          session.entry(request()?.sessionID ?? "")?.timeUpdated,
-          Date.now(),
-        )}
-        where={request()
-          ? `${request()!.kind} in ${
-            session.location?.(request()!.sessionID) ??
-              session.entry(request()!.sessionID)?.title ?? request()!.sessionID
-          }`
-          : undefined}
-        childTitle={request()?.sessionID !== session.sessionID()
-          ? session.entry(request()?.sessionID ?? "")?.title ||
-            request()?.sessionID
-          : undefined}
-        onDirty={(value, input) => session.dirty("permissions", value, input)}
-        onDismiss={session.requests && (() => {
-          const current = request();
-          if (!current) return;
-          session.requests!.dismiss("permission", current.id);
-        })}
-        onReply={(input) => commands.run("permission.reply", input)}
-      />
-    </>
-  );
-}
-function RequestDock(
-  props: {
+
+export default function PermissionDock(
+  props: PermissionDockInputs & {
     request: PermissionRequest;
     activity?: ReturnType<typeof requestIdle>;
     notice?: () => import("solid-js").Element;
@@ -120,39 +62,32 @@ function RequestDock(
     onDismiss?(): void;
     onDirty(value: boolean, input?: string): void;
   },
-) {
-  const session = useSessionPorts();
-  const feedback = session?.feedback;
-  const operation = bindFeedback(() => feedback);
+): import("solid-js").Element {
   const [mode, setMode] = createSignal<"normal" | "always" | "reject">(
     "normal",
   );
-  const [message, changeMessage] = createSignal(
-      (session?.requests?.draft("permission", props.request.id) as
-        | string
-        | undefined) ?? "",
-    ),
-    [pending, setPending] = createSignal(false);
-  const report = useOperationReporter();
+  const message = () => props.message;
+  const response = () => props.response;
+  const pending = () => response()?.state === "sending";
+  const feedbackPending = {
+    kind: "pending",
+    text: "Sending response...",
+  } as const;
   let active = true,
     card!: HTMLElement,
-    pendingStatus!: HTMLDivElement,
+    pendingStatus: { focus(): void } | undefined,
     first: HTMLButtonElement | undefined;
   bindDirtyInput(
     () => ({ dirty: !!message(), text: message() }),
     (dirty, text) => props.onDirty(dirty, text),
   );
-  const setMessage = (value: string) => {
-    changeMessage(value);
-    session?.requests?.draft("permission", props.request.id, value);
-  };
   createEffect(
-    () => ({ pending: pending(), feedback: operation() }),
+    () => ({ pending: pending(), feedback: props.feedback }),
     (value) => {
       if (value.pending) {
         onSettled(() => {
-          if (props.focusNotice && value.feedback) props.focusNotice();
-          else pendingStatus?.focus();
+          if (pendingStatus) pendingStatus.focus();
+          else if (props.focusNotice && value.feedback) props.focusNotice();
         });
       }
     },
@@ -175,24 +110,13 @@ function RequestDock(
       reply,
       message: reply === "reject" ? message().trim() || undefined : undefined,
     };
-    setPending(true);
-    feedback?.clear();
-    const settled = session?.requests?.settlement(
-      "permission",
-      props.request.id,
-    );
+    props.onBeforeReply();
     try {
       await props.onReply(input);
-      settled?.();
       if (active) props.onDirty(false);
     } catch (error) {
-      if (feedback) feedback.fail(error);
-      report(error, {
-        actionLabel: "Sending permission response",
-        target: session?.failureTarget?.(),
-      });
-    } finally {
-      if (active) setPending(false);
+      if (response()?.state === "refused") return;
+      props.onReplyFailure(error);
     }
   };
   const primary = createPrimaryAction<PermissionReply["reply"]>({
@@ -205,7 +129,7 @@ function RequestDock(
     unavailable: () =>
       !active
         ? "Permission is no longer active"
-        : session?.connected?.() === false
+        : props.connected === false
         ? "Reconnect to respond"
         : undefined,
     pending,
@@ -302,19 +226,21 @@ function RequestDock(
       }}
     >
       <Takeover
+        request={props.request}
         notice={props.notice}
-        title={() => (
-          <TakeoverHeader
-            request={props.request}
-            entityKey={`session:${props.request.sessionID}`}
-            title={props.request.detail.kind === "bash"
-              ? "Run this command?"
-              : "Allow this action?"}
-            detail={props.request.title}
-            where={props.where ?? props.request.kind}
-            childTitle={props.childTitle}
-          />
-        )}
+        responseFeedback={pending()
+          ? feedbackPending
+          : requestRefusal(response())}
+        responseControl={(control) => pendingStatus = control}
+        heading={() => ({
+          entityKey: `session:${props.request.sessionID}`,
+          title: props.request.detail.kind === "bash"
+            ? "Run this command?"
+            : "Allow this action?",
+          detail: props.request.title,
+          where: props.where ?? props.request.kind,
+          childTitle: props.childTitle,
+        })}
         actions={() => (
           <div class="otk-permission-actions">
             <PrimaryAction
@@ -340,13 +266,6 @@ function RequestDock(
                 : hints.tooltip(answerCommand.commandId)}
               description={props.activity?.resume}
             />
-            <Show when={pending() && !(props.focusNotice && operation())}>
-              <FeedbackStatus
-                ref={(element) => pendingStatus = element}
-                focusable
-                feedback={{ kind: "pending", text: "Sending response..." }}
-              />
-            </Show>
             <Switch>
               <Match when={mode() === "normal"}>
                 <button
@@ -378,7 +297,7 @@ function RequestDock(
                   value={message()}
                   readonly={pending()}
                   onInput={(event) => {
-                    setMessage(event.currentTarget.value);
+                    props.onMessage(event.currentTarget.value);
                   }}
                 />
               </Match>
@@ -412,7 +331,7 @@ function RequestDock(
         <RequestAge value={props.activity?.lead ? props.activity : undefined} />
         <PermissionSummary
           request={props.request}
-          server={session.requests?.server}
+          server={props.server}
           focusHome={() => {
             if (card.isConnected) card.focus({ preventScroll: true });
             else props.focusNotice?.();
@@ -444,7 +363,7 @@ function RequestDock(
                 value={message()}
                 onInput={(event) => {
                   const value = event.currentTarget.value;
-                  setMessage(value);
+                  props.onMessage(value);
                 }}
               />
             </label>
@@ -452,41 +371,5 @@ function RequestDock(
         </Show>
       </Takeover>
     </section>
-  );
-}
-export default function PermissionDock(
-  props: {
-    request?: PermissionRequest;
-    activity?: ReturnType<typeof requestIdle>;
-    notice?: () => import("solid-js").Element;
-    focusNotice?(): void;
-    opened?: TakeoverPorts["opened"];
-    childTitle?: string;
-    where?: string;
-    onReply(input: PermissionReply): Promise<void>;
-    onDismiss?(): void;
-    onDirty(value: boolean, input?: string): void;
-  },
-): import("solid-js").Element {
-  return (
-    <For
-      each={props.request ? [props.request] : []}
-      keyed={(request) => request.id}
-    >
-      {(request) => (
-        <RequestDock
-          notice={props.notice}
-          focusNotice={props.focusNotice}
-          opened={props.opened}
-          request={request()}
-          activity={props.activity}
-          childTitle={props.childTitle}
-          where={props.where}
-          onReply={(input) => props.onReply(input)}
-          onDismiss={props.onDismiss}
-          onDirty={(value, input) => props.onDirty(value, input)}
-        />
-      )}
-    </For>
   );
 }

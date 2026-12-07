@@ -10,7 +10,7 @@ import {
 } from "@otk/client";
 import FeedbackStatus from "./FeedbackStatus.tsx";
 import ReplyRunStatus from "./ReplyRunStatus.tsx";
-import { createMemo, For, onSettled, Show } from "solid-js";
+import { createMemo, type Element, For, onSettled, Show } from "solid-js";
 import {
   type MessagePresentation,
   messagePresentation,
@@ -21,7 +21,7 @@ import WorkStrip from "./WorkStrip.tsx";
 import { InlineWorkFailureGroup } from "./WorkFailureGroup.tsx";
 import ActionButton from "./ActionButton.tsx";
 import EntityPill from "./EntityPill.tsx";
-import { MetaItem } from "./ChromeMeta.tsx";
+import ChromeMeta, { MetaItem } from "./ChromeMeta.tsx";
 import TimeValue from "./TimeValue.tsx";
 import { ContentWindow, type VirtualListControl } from "./VirtualList.tsx";
 import ResponseProgress from "./ResponseProgress.tsx";
@@ -90,6 +90,10 @@ export default function Message(
     sessionTitle?: string;
     ownerID?: string;
     message: OtkMessage;
+    articleLabel?: string;
+    answerLabel?: string;
+    endContent?: Element;
+    turnTiming?: import("@otk/protocol").TurnTiming;
     sourceTime?(messageID: string): number | undefined;
     sourceOutcomeTime?(
       messageID: string,
@@ -315,15 +319,32 @@ export default function Message(
       queued: !!props.queued,
     };
   };
-  const presentation = createMemo(() =>
-    props.presentation ??
-      messagePresentation(
+  const presentation = createMemo(
+    function presentMessage(): MessagePresentation {
+      const value = props.presentation ?? messagePresentation(
         props.message,
         props.summary,
         "live",
         props.activeRecord,
         { segments: segments() },
-      )
+      );
+      const timing = props.turnTiming;
+      if (!timing) return value;
+      const settled = timing.state === "known" ||
+        timing.state === "unknown" && timing.terminal;
+      const end = timing.state === "active" ? undefined : timing.end;
+      return {
+        ...value,
+        streaming: settled ? false : value.streaming,
+        progress: settled ? false : value.progress,
+        time: {
+          timing,
+          ...(end !== undefined
+            ? { outcome: { state: "known", at: end, source: "part" } }
+            : {}),
+        },
+      };
+    },
   );
   const agents = createMemo(() =>
     presentation().agentSummary ?? replyAgentSummary(props.message, segments())
@@ -357,6 +378,8 @@ export default function Message(
         onPointerEnter={copy.prepare}
         onFocusIn={copy.prepare}
         data-message={props.message.id}
+        role={props.articleLabel ? "article" : undefined}
+        aria-label={props.articleLabel}
         data-role={props.message.role}
         data-send-state={promptBubble()?.sendState === "failed"
           ? "failed"
@@ -414,6 +437,7 @@ export default function Message(
             </div>
           )}
         </For>
+        {props.endContent}
         <Show when={progress() && !frames().length}>
           <ResponseProgress />
         </Show>
@@ -438,6 +462,11 @@ export default function Message(
               target={target()}
               readOnly={props.readOnly}
               run={runPrompt}
+              metadata={
+                <Show when={props.answerLabel}>
+                  <ChromeMeta>{props.answerLabel}</ChromeMeta>
+                </Show>
+              }
             />
           )}
         </Show>
@@ -455,6 +484,7 @@ export default function Message(
                 items={["footer"]}
                 key={(key) => key}
                 label="Reply metadata"
+                scope={props.ownerID ? `${props.ownerID}:metadata` : undefined}
                 role="metadata"
                 control={(control) => {
                   footerControl = control;

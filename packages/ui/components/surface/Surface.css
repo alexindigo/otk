@@ -10,7 +10,7 @@
   min-width: 0;
   max-height: inherit;
   box-sizing: border-box;
-  padding-block: var(--space-2);
+  padding-block: var(--surface-block-inset, var(--space-2));
   padding-inline: var(--surface-content-inset);
   background: var(--overlay-bg);
   color: var(--otk-fg);
@@ -43,6 +43,7 @@
 }
 .otk-surface .otk-surface-title {
   flex-wrap: nowrap;
+  padding-block: var(--surface-title-block-inset, var(--space-1));
 }
 .otk-surface-title-action {
   display: flex;

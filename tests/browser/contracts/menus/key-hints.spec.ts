@@ -233,9 +233,9 @@ test.describe("question widget keys", () => {
     tag: ["@menus", "@isolated"],
   }, async ({ isolatedState: state, page }) => {
     await page.goto(`${state.url}/#/local/tstv1-core`);
-    const skip = page.getByRole("button", { name: "Skip", exact: true });
-    await expect(skip)
-      .toHaveAccessibleDescription("Question - skip it without answering."); // WP7a: Escape is local dismissal.
+    const dismiss = page.getByRole("button", { name: "Dismiss", exact: true });
+    await expect(dismiss)
+      .toHaveAccessibleDescription("Dismiss - ends the agent's run"); // D109/D111: Escape hides instead.
     const answer = page.locator("textarea[name=question-answer]");
     await answer.fill("Keep my answer");
     await page.keyboard.press("Escape");
@@ -246,12 +246,10 @@ test.describe("question widget keys", () => {
     await page.keyboard.press("Escape");
     await expect(page.locator(".otk-question-dock")).toHaveCount(0);
     expect((await state.observe<{ answers: unknown[] }>()).answers).toEqual([]);
-    await page.getByRole("button", {
-      name: "Pending question: reopen",
-      exact: true,
-    }).click();
+    await page.getByRole("region", { name: "Pending question", exact: true })
+      .getByRole("button", { name: "Show", exact: true }).click();
     await expect(answer).toHaveValue("Keep my answer");
-    await skip.click();
+    await dismiss.click();
     await expect.poll(async () =>
       (await state.observe<{ answers: unknown[] }>()).answers
     ).toEqual([null]);

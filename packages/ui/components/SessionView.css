@@ -139,3 +139,10 @@
   overflow-anchor: none;
   pointer-events: none;
 }
+/* Match the dock's compact lane gutter so stacked transcript records do not
+   lose a disproportionate share of the narrow pane to horizontal padding. */
+@container session-view (inline-size < 16em) {
+  .otk-messages {
+    --lane-gutter: var(--space-1);
+  }
+}

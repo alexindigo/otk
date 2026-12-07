@@ -199,7 +199,7 @@ test.describe("initial capabilities", () => {
       ).toBeVisible();
       await expectPrompt(promptBox(page), "Keep initial draft");
       await expect(page).toHaveURL(`${state.url}/#/local/tstv1-core`);
-      await page.getByRole("button", { name: "Skip", exact: true })
+      await page.getByRole("button", { name: "Dismiss", exact: true })
         .click();
       await expect(page.locator(".otk-question-dock")).toHaveCount(0);
       await expect(page.locator(".otk-prompt")).toBeVisible();
@@ -254,7 +254,8 @@ test.describe("pending input without transcript rows", () => {
     await expect.poll(async () => Math.abs((await gaps()).below))
       .toBeLessThanOrEqual(1);
     expect((await gaps()).overlap).toBeLessThanOrEqual(.5);
-    await question.getByRole("button", { name: "Skip", exact: true }).click();
+    await question.getByRole("button", { name: "Dismiss", exact: true })
+      .click();
     await expect(question).toHaveCount(0);
     await expect(field).toBeVisible();
     await expect(composer).toHaveAttribute("data-takeover", "false");

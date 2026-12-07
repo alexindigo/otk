@@ -1,39 +1,26 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
-import { For, Show } from "solid-js";
-import { useSessionPorts } from "../registries/session.tsx";
-export function RequestReopen() {
-  const session = useSessionPorts();
-  const dismissed = () => {
-    session.permissions();
-    session.questions();
-    session.forms?.();
-    return session.requests?.dismissed(session.sessionID(), session.entry) ??
-      [];
-  };
+import { Show } from "solid-js";
+import ActionButton from "./ActionButton.tsx";
+import { requestControl } from "./collapsed-request.ts";
+
+export function NativeQuestionDismiss(props: {
+  disabled?: boolean;
+  hidden?: boolean;
+  onDismiss(): void;
+}) {
   return (
-    <For each={dismissed()} keyed={(request) => request.id}>
-      {(request) => (
-        <button
-          {...tooltip(
-            "Pending request - reopen the response controls without answering yet.",
-          )}
-          type="button"
-          class="otk-pill"
-          onClick={() =>
-            session.requests?.show(
-              request().kind === "permission" ? "permission" : "form",
-              request().id,
-            )}
-        >
-          Pending {request().permission
-            ? "permission"
-            : request().question
-            ? "question"
-            : "form"}: reopen
-        </button>
-      )}
-    </For>
+    <Show when={!props.hidden}>
+      <ActionButton
+        class="otk-pill"
+        tooltip="Dismiss - ends the agent's run"
+        status="owner-tooltip"
+        action={requestControl(() => props.onDismiss(), () =>
+          props.disabled ? "Question response unavailable" : undefined)}
+      >
+        Dismiss
+      </ActionButton>
+    </Show>
   );
 }
 /** Presentation-only intent. It never answers or cancels native work. */
@@ -49,7 +36,7 @@ export default function RequestDismiss(props: { onDismiss?: () => void }) {
         data-request-dismiss
         onClick={() => props.onDismiss?.()}
       >
-        Dismiss locally
+        Hide
       </button>
     </Show>
   );

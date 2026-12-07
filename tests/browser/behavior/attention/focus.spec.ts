@@ -135,7 +135,7 @@ test(
     await tool(state, "question", { questions: [questions[0]] });
     await prompt(page, "Ask to skip");
     await expect(page.locator(".otk-question-dock")).toBeVisible();
-    await page.getByRole("button", { name: "Skip", exact: true }).click();
+    await page.getByRole("button", { name: "Dismiss", exact: true }).click();
     await expect(page.locator(".otk-question-dock")).toHaveCount(0);
     await expect(promptBox(page)).toBeFocused();
     await sessionStatus(page, session.id, "idle");

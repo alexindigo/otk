@@ -54,7 +54,7 @@ for (const kind of ["permission", "question"] as const) {
         ),
       ).toBe(0);
       await expect(
-        dock.getByRole("button", { name: "Dismiss locally", exact: true }),
+        dock.getByRole("button", { name: "Hide", exact: true }),
       ).toBeVisible();
       await expect(
         dock.getByRole("status").filter({
@@ -65,11 +65,13 @@ for (const kind of ["permission", "question"] as const) {
         lease: state.lease.lease,
         action: "release",
       });
-      const failure = page.locator('.otk-toast[data-kind="error"]');
+      // Snow Leopard packet 2: the request owns refusal in its own frame.
+      const failure = dock.locator(".otk-takeover-notice [role=alert]");
       await expect(failure).toHaveCount(1);
       await expect(failure).toBeVisible();
-      await expect(page.locator(".otk-takeover-notice [role=alert]"))
-        .toHaveCount(0);
+      await expect(page.locator('.otk-toast[data-kind="error"]')).toHaveCount(
+        0,
+      );
       if (kind === "question") {
         await expect(page.locator("textarea[name=question-answer]"))
           .toHaveValue("Keep my own answer");

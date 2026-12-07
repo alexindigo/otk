@@ -1,0 +1,43 @@
+{
+  "schema": 2,
+  "issue": "D109/D111",
+  "reason": "Separate presentation-only Hide from the native Dismiss action for questions.",
+  "changes": [
+    {
+      "scene": "form-dock",
+      "width": 1280,
+      "region": "form-dock",
+      "expect": "Hide replaces Dismiss locally in the form actions."
+    },
+    {
+      "scene": "permission-dock",
+      "width": 1280,
+      "region": "permission-dock",
+      "expect": "Hide replaces Dismiss locally in the permission actions."
+    },
+    {
+      "scene": "question-dock",
+      "width": 1280,
+      "region": "question-dock",
+      "expect": "Show Dismiss and Hide as separate actions beside the answer control."
+    },
+    {
+      "scene": "question-dock",
+      "width": 600,
+      "region": "question-dock",
+      "expect": "Show Dismiss and Hide as separate actions beside the answer control."
+    },
+    {
+      "scene": "question-composer-answer",
+      "width": 1280,
+      "region": "question-composer",
+      "expect": "Show Dismiss and Hide as separate actions in the question area."
+    },
+    {
+      "scene": "question-composer-answer",
+      "width": 600,
+      "region": "question-composer",
+      "expect": "Show Dismiss and Hide as separate actions in the question area."
+    }
+  ]
+}

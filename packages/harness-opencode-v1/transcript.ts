@@ -3,6 +3,8 @@ import { readTranscriptPage } from "@otk/harness";
 import { NATIVE_SCAN_ROWS } from "./messages.ts";
 import {
   HarnessError,
+  questionTurnBoundaries,
+  QuestionTurnWatch,
   type TranscriptIngress,
   type TranscriptMetadata,
 } from "@otk/harness";
@@ -32,6 +34,7 @@ import {
   mapStreamingShell,
   textCheckpoint,
 } from "./map.ts";
+import { partClocks, questionStep } from "./turn-timing.ts";
 import { isPrompt } from "./records.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import {
@@ -57,6 +60,7 @@ interface Baseline {
   epoch: string;
   prompt?: LatestPrompt;
   promptReady?: boolean;
+  questionWatch?: QuestionTurnWatch;
 }
 function encode(value: Cursor): string {
   return btoa(JSON.stringify(value)).replaceAll("+", "-").replaceAll("/", "_")
@@ -65,6 +69,18 @@ function encode(value: Cursor): string {
 /** Match retained key encoding, never locale-dependent identifier collation. */
 const compareID = (left: string, right: string): number =>
   left < right ? -1 : left > right ? 1 : 0;
+
+function retainedQuestionTurns(rows: readonly NativeMessage[]) {
+  return questionTurnBoundaries(
+    [...rows].sort((a, b) =>
+      a.info.time.created - b.info.time.created ||
+      compareID(a.info.id, b.info.id)
+    ).flatMap(({ info, parts }) => {
+      if (info.role !== "assistant" || info.summary) return [];
+      return [questionStep(info, partClocks(parts))];
+    }),
+  );
+}
 function decode(token: string): Cursor {
   try {
     if (
@@ -179,6 +195,18 @@ export class Transcript {
     },
   ) {
     if (options.policy) this.#cache = new MessagePrefetchCache(options.policy);
+  }
+  questionEdge(
+    id: string,
+    parent: string | undefined,
+    question = false,
+  ): boolean {
+    const baseline = this.#baselines.get(id);
+    if (!baseline) return false;
+    return (baseline.questionWatch ??= new QuestionTurnWatch()).edge(
+      parent,
+      question,
+    );
   }
   async #info(baseline: Baseline): Promise<ContentSession> {
     const info = await (baseline.info ??= this.options.info(
@@ -760,6 +788,8 @@ export class Transcript {
           );
         }
         const summaries = this.options.summaries(id, turns);
+        const questionTurns = metadata?.questionTurns ??
+          retainedQuestionTurns(page.items);
         return {
           sessionID: id,
           version: replay.version(id),
@@ -771,6 +801,7 @@ export class Transcript {
           helpers: {},
           recovering: [],
           catchup: [],
+          ...(questionTurns.length ? { questionTurns } : {}),
           turns: Object.fromEntries(turns.map((turnID) => [turnID, {
             summary: summaries[turnID],
             boundary: metadata?.boundaries.find((b) => b.turnID === turnID) ??
@@ -888,6 +919,9 @@ export class Transcript {
         catchup,
         helpers,
         recovering,
+        ...(metadata?.questionTurns?.length
+          ? { questionTurns: metadata.questionTurns }
+          : {}),
         turns: Object.fromEntries(
           turns.map((
             turnID,
@@ -913,6 +947,9 @@ export class Transcript {
           );
         }
         result.prompt = metadata?.prompt;
+        if (metadata?.questionTurns?.length) {
+          result.questionTurns = metadata.questionTurns;
+        }
         for (const [turnID, turn] of Object.entries(result.turns)) {
           turn.boundary = metadata?.boundaries.find((b) =>
             b.turnID === turnID
@@ -920,6 +957,12 @@ export class Transcript {
         }
       }
       owner.prompt = result.prompt;
+      if (result.questionTurns?.length) {
+        (owner.questionWatch ??= new QuestionTurnWatch()).seed(
+          result.prompt?.id,
+          result.questionTurns,
+        );
+      }
       owner.promptReady = true;
       this.#next(id, owner, page.next);
       return result;

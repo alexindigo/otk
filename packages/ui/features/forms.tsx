@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { For } from "solid-js";
 import FormDock from "../components/FormDock.tsx";
-import { tooltip } from "../components/tooltip.ts";
+import CollapsedTakeover from "../components/CollapsedTakeover.tsx";
 import { useSessionPorts } from "../registries/session.tsx";
 import type {
   GlobalSurfaceDefinition,
@@ -9,6 +9,7 @@ import type {
   TakeoverDefinition,
 } from "../registries/shell.ts";
 import { useShellPorts } from "../shell/context.tsx";
+import { bindFormDock } from "./request-dock-bindings.ts";
 
 export function registerGlobalForms(
   registry: SurfaceRegistry<GlobalSurfaceDefinition>,
@@ -32,20 +33,15 @@ export function registerGlobalForms(
                   keyed={(f) => f.id}
                 >
                   {(request) => (
-                    <button
-                      {...tooltip(
-                        "Pending form - reopen it to review or send answers.",
-                      )}
-                      type="button"
-                      class="otk-pill"
-                      onClick={() =>
+                    <CollapsedTakeover
+                      request={request()}
+                      entities={shell.inbox(server().id).entities}
+                      onShow={() =>
                         shell.connection(server().id).attention.show(
                           "form",
                           request().id,
                         )}
-                    >
-                      Pending form: reopen
-                    </button>
+                    />
                   )}
                 </For>
                 <For
@@ -56,39 +52,59 @@ export function registerGlobalForms(
                   ).slice(0, 1) ?? []}
                   keyed={(f) => f.id}
                 >
-                  {(request) => (
-                    <FormDock
-                      entities={shell.inbox(server().id).entities}
-                      connected={shell.formReady?.(server().id, request())}
-                      request={request()}
-                      retention={shell.connection(server().id).attention}
-                      onDismiss={() =>
-                        shell.connection(server().id).attention.dismiss(
-                          "form",
-                          request().id,
-                        )}
-                      failureTarget={{
-                        sidecarId: server().id,
-                        ...(request().owner.kind === "location"
-                          ? {
-                            directory:
-                              (request().owner as { directory: string })
-                                .directory,
-                          }
-                          : {}),
-                      }}
-                      onReply={(answer) =>
-                        shell.connection(server().id).rpc.call("form.reply", {
-                          requestID: request().id,
-                          answer,
-                        }).then(() => {})}
-                      onCancel={(message) =>
-                        shell.connection(server().id).rpc.call("form.cancel", {
-                          requestID: request().id,
-                          ...(message === undefined ? {} : { message }),
-                        }).then(() => {})}
-                    />
-                  )}
+                  {(request) => {
+                    const inputs = bindFormDock(
+                      request,
+                      shell.connection(server().id).attention,
+                    );
+                    return (
+                      <FormDock
+                        {...inputs}
+                        entities={shell.inbox(server().id).entities}
+                        connected={shell.formReady?.(server().id, request())}
+                        request={request()}
+                        onDismiss={() =>
+                          shell.connection(server().id).attention.dismiss(
+                            "form",
+                            request().id,
+                          )}
+                        failureTarget={{
+                          sidecarId: server().id,
+                          ...(request().owner.kind === "location"
+                            ? {
+                              directory:
+                                (request().owner as { directory: string })
+                                  .directory,
+                            }
+                            : {}),
+                        }}
+                        onReply={(answer) => {
+                          const { attention, rpc } = shell.connection(
+                            server().id,
+                          );
+                          return attention.dispatch(
+                            { kind: "form", requestID: request().id, answer },
+                            rpc,
+                            {
+                              presentation: "feature-owned",
+                            },
+                          );
+                        }}
+                        onCancel={(message) => {
+                          const { attention, rpc } = shell.connection(
+                            server().id,
+                          );
+                          return attention.dispatch(
+                            { kind: "form", requestID: request().id, message },
+                            rpc,
+                            {
+                              presentation: "feature-owned",
+                            },
+                          );
+                        }}
+                      />
+                    );
+                  }}
                 </For>
               </>
             )}
@@ -113,6 +129,7 @@ export function registerFormTakeover(
           keyed={(r) => r.id}
         >
           {(request) => {
+            const inputs = bindFormDock(request, session.requests);
             const target = () => {
               const owner = request().owner;
               const id = owner.kind === "session"
@@ -128,30 +145,34 @@ export function registerFormTakeover(
             };
             return (
               <FormDock
+                {...inputs}
                 opened={props?.opened}
                 entities={session.entities?.()}
                 connected={session.connected?.() ?? true}
                 request={request()}
-                retention={session.requests}
                 onDismiss={session.requests && (() => {
                   session.requests!.dismiss("form", request().id);
                 })}
                 failureTarget={target()}
                 onDirty={(value, text) => session.dirty("forms", value, text)}
                 onReply={(answer) =>
-                  session.rpc(
-                    "form.reply",
-                    { requestID: request().id, answer },
+                  session.requests!.dispatch(
+                    { kind: "form", requestID: request().id, answer },
+                    { call: session.rpc },
                     {
                       facts: { target: target() },
+                      presentation: "feature-owned",
                     },
-                  )
-                    .then(() => {})}
+                  )}
                 onCancel={(message) =>
-                  session.rpc("form.cancel", {
-                    requestID: request().id,
-                    ...(message !== undefined ? { message } : {}),
-                  }, { facts: { target: target() } }).then(() => {})}
+                  session.requests!.dispatch(
+                    { kind: "form", requestID: request().id, message },
+                    { call: session.rpc },
+                    {
+                      facts: { target: target() },
+                      presentation: "feature-owned",
+                    },
+                  )}
               />
             );
           }}

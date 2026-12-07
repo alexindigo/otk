@@ -29,8 +29,7 @@ for (const variant of ["normal", "checkpoint-quota", "file-reading"] as const) {
     await state.queue([firstReply]);
     await prompt(page, "Ask me for a rendering choice.");
     const dock = page.getByRole("region", { name: "Pending question" });
-    await dock.getByRole("button", { name: "Dismiss locally", exact: true })
-      .click();
+    await dock.getByRole("button", { name: "Hide", exact: true }).click();
     const pending = () => state.product("question.list", { sessionID: id });
     const requestID = (await pending())[0].id;
 

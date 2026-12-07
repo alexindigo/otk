@@ -24,12 +24,20 @@ import OperationFeedback from "../../components/OperationFeedback.tsx";
 import PermissionDock from "../../components/PermissionDock.tsx";
 import QuestionDock from "../../components/QuestionDock.tsx";
 import FormDock from "../../components/FormDock.tsx";
+import {
+  bindFormDock,
+  bindPermissionDock,
+  bindQuestionDock,
+} from "../../features/request-dock-bindings.ts";
+import type { FormRequest } from "@otk/protocol";
 import Toasts from "../../components/Toasts.tsx";
 import { useDisclosures } from "../../components/Disclosure.tsx";
 import { registerToastChannel } from "../../features/notify/toast.ts";
+import { useOperationReporter } from "../../keyboard/context.tsx";
 
 /** Controlled remount consumer: real client admission/feedback and shipped docks. */
 export default function SettlementConflicts() {
+  const report = useOperationReporter();
   const kind = new URL(location.href).searchParams.get("kind") ?? "permission";
   const sessionID = "tstv1-settlement-fixture";
   const requestID = "already-admitted-request";
@@ -129,6 +137,13 @@ export default function SettlementConflicts() {
       custom: false,
     }],
   };
+  const form: FormRequest = {
+    id: requestID,
+    owner: { kind: "session", sessionID },
+    directory: "/fixture",
+    title: "Form response fixture",
+    fields: [{ key: "choice", type: "string", title: "Choice", default: "A" }],
+  };
   return (
     <section data-settlement-frames={sent()}>
       <h2>Another {kind} response was already sent</h2>
@@ -141,6 +156,7 @@ export default function SettlementConflicts() {
         {kind === "permission"
           ? (
             <PermissionDock
+              {...bindPermissionDock(permission, ports, report)}
               request={permission}
               notice={notice}
               onDirty={() => {}}
@@ -154,6 +170,7 @@ export default function SettlementConflicts() {
           : kind === "question"
           ? (
             <QuestionDock
+              {...bindQuestionDock(() => question, ports)}
               request={question}
               notice={notice}
               onDirty={() => {}}
@@ -170,18 +187,8 @@ export default function SettlementConflicts() {
           )
           : (
             <FormDock
-              request={{
-                id: requestID,
-                owner: { kind: "session", sessionID },
-                directory: "/fixture",
-                title: "Form response fixture",
-                fields: [{
-                  key: "choice",
-                  type: "string",
-                  title: "Choice",
-                  default: "A",
-                }],
-              }}
+              {...bindFormDock(() => form)}
+              request={form}
               failureTarget={ports.failureTarget!()}
               connected
               onReply={(answer) =>
