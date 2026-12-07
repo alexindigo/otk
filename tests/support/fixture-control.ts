@@ -246,6 +246,8 @@ export interface Commands {
       | "permission-grace-before"
       | "permission-grace-settled"
       | "permission-grace-persistent"
+      | "permission-grace-handoff"
+      | "permission-grace-release"
       | "hold"
       | "release"
       | "freeze"
@@ -589,6 +591,8 @@ export function request(value: unknown): ControlRequest {
           "permission-grace-before",
           "permission-grace-settled",
           "permission-grace-persistent",
+          "permission-grace-handoff",
+          "permission-grace-release",
           "release",
           "freeze",
           "thaw",

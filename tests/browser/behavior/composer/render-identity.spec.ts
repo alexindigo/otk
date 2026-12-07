@@ -4,12 +4,13 @@ import type { Page, WebSocketRoute } from "@playwright/test";
 import { Buffer } from "node:buffer";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
+import { attachRenderProbe } from "../../fixtures/render-probe.ts";
 import { receivedPrompt } from "../../fixtures/provider.ts";
 import { type Frame, openSession, wire } from "../../fixtures/wire.ts";
 import { prompt, settledNativeReply } from "../../pages/transcript.ts";
 import { cleanup, tabs, viewport } from "../../pages/terminal.ts";
 
-test.use({ profile: "revert-native" });
+test.use({ profile: "revert-native", renderProbe: true });
 
 test("composer.streamed-markdown-preserves-earlier-nodes", {
   tag: ["@composer", "@messages", "@isolated"],
@@ -217,9 +218,13 @@ test("composer.ledger-events-preserve-other-rendered-records", {
   await page.setViewportSize({ width: 1600, height: 1400 });
   const frames = await wire(page);
   const terminal = await terminalWire(page);
+  const resolveExecutions = await attachRenderProbe(page);
   await page.addInitScript(
     `globalThis.renderWitness = (${mutationWitness})();`,
   );
+  // Keep browser Date fixed through ledger replay and terminal events, while
+  // timers and animation frames remain real for the protocol and rendering.
+  await page.clock.setFixedTime(Date.now());
   await openSession(state, page, id);
   const transcript = page.getByRole("region", {
     name: "Transcript",
@@ -296,7 +301,7 @@ test("composer.ledger-events-preserve-other-rendered-records", {
       text: "Helper completion: no source boundary violations.",
     });
   }
-  const now = Date.now();
+  const now = await page.evaluate(() => Date.now());
   frames.fault({
     t: "digest.progress",
     values: [{
@@ -355,7 +360,15 @@ test("composer.ledger-events-preserve-other-rendered-records", {
   let matrix;
   let terminalMatrix;
   try {
-    matrix = await eventMatrix(page, frames, delivered, id, helper, replyID);
+    matrix = await eventMatrix(
+      page,
+      frames,
+      delivered,
+      id,
+      helper,
+      replyID,
+      resolveExecutions,
+    );
     // Terminal creation is an actual action, not a replacement fixture for the
     // browser's terminal owner. Keep its socket separate from the app replica.
     frames.release();
@@ -419,6 +432,76 @@ test("composer.ledger-events-preserve-other-rendered-records", {
   }
 });
 
+test.describe("shared clock", () => {
+  test.use({
+    profile: "contract-visual-styles",
+    renderProbe: false,
+    locale: "en-US",
+    timezoneId: "UTC",
+  });
+
+  test("composer.clock-tick-writes-only-clock-text", {
+    tag: ["@composer", "@messages", "@isolated"],
+  }, async ({ isolatedState: state, page }) => {
+    await page.clock.install({ time: new Date("2026-01-10T00:00:00Z") });
+    await page.clock.pauseAt(new Date("2026-01-10T23:59:59Z"));
+    await page.goto(state.url + "?scene=clock-tick");
+    await expect(page.locator("html")).toHaveAttribute("data-ready", "true");
+
+    const clock = page.locator('time[data-record-time="clock-tick"]');
+    const datetime = "2026-01-10T12:34:00.000Z";
+    await expect(clock).toBeVisible();
+    await expect(clock).toHaveText("12:34 PM", { useInnerText: true });
+    await expect(clock).toHaveAttribute("datetime", datetime);
+    const title = await clock.getAttribute("title");
+    expect(title).not.toBeNull();
+
+    const witness = await clock.evaluateHandle((element) => {
+      const text = element.firstChild;
+      if (!(text instanceof Text)) throw new Error("Missing clock text node");
+      const records: MutationRecord[] = [];
+      const observer = new MutationObserver((batch) => records.push(...batch));
+      observer.observe(document, {
+        attributes: true,
+        childList: true,
+        characterData: true,
+        subtree: true,
+      });
+      return { element, text, records, observer };
+    });
+    try {
+      await page.clock.runFor(1000);
+      await expect(clock).toBeVisible();
+      await expect(clock).toHaveText("Yesterday 12:34 PM", {
+        useInnerText: true,
+      });
+      await expect(clock).toHaveAttribute("datetime", datetime);
+      expect(await clock.getAttribute("title")).toBe(title);
+      const tick = await witness.evaluate(
+        ({ element, text, records, observer }) => ({
+          sameText: element.firstChild === text && text.isConnected,
+          writes: [...records, ...observer.takeRecords()].map((record) => ({
+            type: record.type,
+            originalText: record.target === text,
+            attribute: record.attributeName,
+          })),
+        }),
+      );
+      expect(tick).toEqual({
+        sameText: true,
+        writes: [{
+          type: "characterData",
+          originalText: true,
+          attribute: null,
+        }],
+      });
+    } finally {
+      await witness.evaluate(({ observer }) => observer.disconnect());
+      await witness.dispose();
+    }
+  });
+});
+
 const burstSize = 4;
 
 /** Replay JSON against the actual socket. A fresh object is not a new record. */
@@ -429,8 +512,9 @@ async function eventMatrix(
   id: string,
   helper: string,
   messageID: string,
+  resolveExecutions: Awaited<ReturnType<typeof attachRenderProbe>>,
 ) {
-  const now = Date.now();
+  const now = await page.evaluate(() => Date.now());
   function captured<K extends ServerFrame["t"]>(kind: K) {
     return delivered.filter((frame) => frame.t === kind) as unknown as Extract<
       ServerFrame,
@@ -443,6 +527,7 @@ async function eventMatrix(
     owned?: string[];
     shown?(i: number): Promise<void>;
     notices?: boolean;
+    quiet?: boolean;
   }[] = [];
   const add = (
     kind: string,
@@ -450,8 +535,16 @@ async function eventMatrix(
     owned?: string[],
     shown?: (i: number) => Promise<void>,
     notices?: boolean,
+    quiet?: boolean,
   ) =>
-    suites.push({ kind, next: (i) => ({ ...next(i) }), owned, shown, notices });
+    suites.push({
+      kind,
+      next: (i) => ({ ...next(i) }),
+      owned,
+      shown,
+      notices,
+      quiet,
+    });
 
   const index = captured("index.snapshot").at(-1)!;
   const indexPatches = captured("index.patch");
@@ -466,16 +559,35 @@ async function eventMatrix(
   }
   const entry = entries.get(helper)!;
   if (!entry) throw new Error("Missing helper index entry");
-  add("index.patch", (i) => ({
-    t: "index.patch",
-    from: indexRev,
-    rev: ++indexRev,
-    ops: [{ op: "upsert", entry: { ...entry, title: `Helper ${i}` } }],
-  }), [
+  let publishedEntry = entry;
+  add("index.patch", (i) => {
+    publishedEntry = { ...entry, title: `Helper ${i}` };
+    return {
+      t: "index.patch",
+      from: indexRev,
+      rev: ++indexRev,
+      ops: [{ op: "upsert", entry: publishedEntry }],
+    };
+  }, [
     `[data-session="${helper}"]`,
     `[data-task-member="${helper}"]`,
     `[data-subagent="${helper}"]`,
   ]);
+  // A newer, accepted index patch carrying the exact published content is
+  // not equivalent to merely rejecting an outdated transport frame.
+  add(
+    "index.patch:same-content",
+    () => ({
+      t: "index.patch",
+      from: indexRev,
+      rev: ++indexRev,
+      ops: [{ op: "upsert", entry: structuredClone(publishedEntry) }],
+    }),
+    [],
+    undefined,
+    false,
+    true,
+  );
   add("index.snapshot", (i) => ({
     ...index,
     epoch: undefined,
@@ -506,6 +618,20 @@ async function eventMatrix(
       ops: [{ op: "seen", sessionID: helper, time: 1 + i }],
     };
   });
+  add(
+    "inbox.patch:same-content",
+    () => ({
+      t: "inbox.patch",
+      generation: inbox.generation,
+      from: inboxRev,
+      revision: ++inboxRev,
+      ops: [{ op: "seen", sessionID: helper, time: currentInbox.seen[helper] }],
+    }),
+    [],
+    undefined,
+    false,
+    true,
+  );
   const summary = captured("inbox.summaries").at(-1);
   let summaryRev = summary?.revision ?? inbox.summaryRevision ?? 0;
   const value =
@@ -1000,6 +1126,19 @@ async function eventMatrix(
       await paint(page);
     }
     const result = await page.evaluate(() => globalThis.renderWitness.finish());
+    const executions = await Promise.all(
+      result.frames.map(({ execution }) => resolveExecutions(execution)),
+    );
+    if (suite.quiet) {
+      for (let i = 0; i < executions.length; i++) {
+        expect.soft(executions[i], `${suite.kind} event ${i + 1}: graph`)
+          .toEqual([]);
+        expect.soft(
+          result.frames[i].writes,
+          `${suite.kind} event ${i + 1}: DOM`,
+        ).toEqual([]);
+      }
+    }
     const wireKind = suite.kind.startsWith("content:")
       ? suite.kind
       : suite.kind.split(":")[0];
@@ -1015,6 +1154,8 @@ async function eventMatrix(
       outside: result.frames.flatMap(({ changes }) =>
         changes.filter(({ outside }) => outside)
       ),
+      writes: result.frames.map(({ writes }) => writes),
+      executions,
     });
     console.log(
       `render identity ${suite.kind}: ${JSON.stringify(results.at(-1))}`,
@@ -1160,7 +1301,12 @@ function mutationWitness() {
     removed: number;
     outside: boolean;
   };
-  type Wire = { type: string; changes: Change[] };
+  type Wire = {
+    type: string;
+    changes: Change[];
+    execution: Record<string, number>;
+    writes: { outside: boolean; kind: string; name: string | null }[];
+  };
   let current: Wire | undefined;
   let observer: MutationObserver | undefined;
   let owned: WeakSet<Node>;
@@ -1187,6 +1333,16 @@ function mutationWitness() {
   function record(records: MutationRecord[]) {
     const wire = current;
     if (!wire) return;
+    for (const mutation of records) {
+      const target = mutation.target instanceof Element
+        ? mutation.target
+        : mutation.target.parentElement ?? mutation.target;
+      wire.writes.push({
+        outside: !owns(target),
+        kind: mutation.type,
+        name: mutation.attributeName,
+      });
+    }
     // Removed parents still own their descendants. Record ownership before
     // counting nested removals, which may target an already detached node.
     for (const mutation of records) {
@@ -1246,6 +1402,9 @@ function mutationWitness() {
         const terminal = this.url.endsWith("/terminal");
         if (!observer || !terminal && !this.url.endsWith("/ws")) return;
         record(observer.takeRecords());
+        if (current) {
+          current.execution = globalThis.otkRenderProbe?.drain() ?? {};
+        } else globalThis.otkRenderProbe?.start();
         const { t, event } = typeof data === "string"
           ? JSON.parse(data)
           : { t: "binary" };
@@ -1256,6 +1415,8 @@ function mutationWitness() {
             ? `content:${event.op}`
             : t,
           changes: [],
+          execution: {},
+          writes: [],
         };
         frames.push(current);
       });
@@ -1311,11 +1472,17 @@ function mutationWitness() {
         ) => [target, ...Array.from(target.querySelectorAll("*"))]),
       );
       observer = new MutationObserver(record);
-      observer.observe(document.body, { childList: true, subtree: true });
+      observer.observe(document, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        characterData: true,
+      });
     },
     snapshot,
     finish() {
       const result = snapshot();
+      if (current) current.execution = globalThis.otkRenderProbe?.stop() ?? {};
       observer?.disconnect();
       observer = undefined;
       return result;
