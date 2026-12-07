@@ -803,3 +803,49 @@ Deno.test("detached Copy reads the selected parked singleton without publishing 
     connection.stop();
   }
 });
+
+// Addendum 7 (2.279): stored busy handoff deferrals are read as the waits
+// they were; a genuine stored refusal stays one card.
+const storedRecord = (
+  id: string,
+  facts: Record<string, unknown>,
+  code = "session.busy",
+): Message => ({
+  id,
+  sessionID: "s",
+  role: "context",
+  time: { created: 1 },
+  parts: [{
+    kind: "external",
+    id: `${id}:failure`,
+    name: "opencode-v2/request-failure",
+    failure: {
+      code,
+      retry: "new-intent",
+      diagnosticID: id,
+      facts: {
+        action: "session.prompt",
+        origin: "composer",
+        outcome: "rejected",
+        ...facts,
+      },
+    },
+  }],
+} as Message);
+
+Deno.test("stored busy deferrals never become records; a genuine refusal stays", () => {
+  const projection = createTranscriptProjection();
+  const deferrals = [1, 2, 3].map((n) =>
+    storedRecord(`request:failure:d${n}`, {})
+  );
+  const refusal = storedRecord("request:failure:r", {}, "native.rejected");
+  const nativeBusy = storedRecord("request:failure:n", { status: 409 });
+  projection.reset([...deferrals, refusal]);
+  projection.merge([nativeBusy]);
+  projection.reconcile([deferrals[0]]);
+  projection.apply({ op: "message.upsert", message: deferrals[1] });
+  assertEquals(
+    projection.messages().map(({ id }) => id).sort(),
+    [refusal.id, nativeBusy.id].sort(),
+  );
+});

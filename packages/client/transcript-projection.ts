@@ -15,6 +15,7 @@ import {
   isRealPrompt,
   reduceMessage,
   retainStreamMessage,
+  storedHandoffDeferral,
 } from "@otk/protocol";
 import type { CoverageGap } from "./acquired-range.ts";
 import type { SessionRevertState } from "./session-revert.ts";
@@ -771,6 +772,9 @@ export function createTranscriptProjection(): TranscriptProjection {
     preservePartIndex = false,
     evidence?: "message" | "part",
   ) => {
+    // A stored handoff deferral was a wait, never a failure card, from any
+    // page, reload or live update (addendum 7).
+    if (storedHandoffDeferral(message)) return;
     const send = sends.get(message.id);
     if (isIncompletePromptHeader(message, send)) return;
     const promoted = evidence === "message" &&
@@ -1198,9 +1202,14 @@ export function createTranscriptProjection(): TranscriptProjection {
         }
         return true;
       }
-      if (op.op === "message.remove") {
-        records.retire(op.messageID);
-        remove(op.messageID);
+      const retired = op.op === "message.remove"
+        ? op.messageID
+        : op.op === "message.upsert" && storedHandoffDeferral(op.message)
+        ? op.message.id
+        : undefined;
+      if (retired !== undefined) {
+        records.retire(retired);
+        remove(retired);
         queues();
         return true;
       }

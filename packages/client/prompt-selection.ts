@@ -4,6 +4,7 @@ import type {
   ModelCatalog,
   ModelRef,
   PromptInput,
+  SelectionField as EditedField,
   UserMessage,
 } from "@otk/protocol";
 import type { Draft } from "./drafts.ts";
@@ -47,7 +48,11 @@ export interface PromptSelectionContext {
 }
 export interface PromptSelection {
   applies: { agent: true; model: true; variant: boolean };
+  /** The captured choices: what this draft would send. */
   input: PromptChoices;
+  /** Which of them the person changed; the rest keeps the session's applied
+   * selection (addendum 4). */
+  selectionEdits: EditedField[];
   agent: SelectionField<string> & {
     name?: string;
     color?: AgentOption["color"];
@@ -64,7 +69,34 @@ export interface PromptSelection {
   /** Selected menu row / cycle position, independent of the applied value. */
   variantChoice?: string;
 }
-export type PromptChoices = Pick<PromptInput, "agent" | "model" | "variant">;
+export type PromptChoices = Pick<
+  PromptInput,
+  "agent" | "model" | "variant" | "selectionEdits"
+>;
+
+/** What a Send carries: the captured choices and the edited fields. */
+export function submittedChoices(selection: PromptSelection): PromptChoices {
+  return { ...selection.input, selectionEdits: [...selection.selectionEdits] };
+}
+
+/** The selection fields the person changed on this draft (addendum 4). The
+ * rest is captured context, which keeps the session's applied value. A
+ * variant counts only as an explicit Default or a variant the model offers:
+ * an unavailable catalog value is never a reset. */
+export function selectionEdits(
+  draft: Readonly<Choices>,
+  variantApplies: boolean,
+  offered: (variant: string) => boolean,
+): EditedField[] {
+  const edits: EditedField[] = [];
+  if (draft.agent !== undefined) edits.push("agent");
+  if (draft.model !== undefined) edits.push("model");
+  if (
+    variantApplies && Object.hasOwn(draft, "variant") &&
+    (draft.variant === undefined || offered(draft.variant))
+  ) edits.push("variant");
+  return edits;
+}
 type Choices =
   & Pick<Draft, "agent" | "model" | "variant">
   & Partial<Pick<Draft, "mode">>;
@@ -160,6 +192,7 @@ export function effectiveSelection(
       model: model.value,
       ...(applies.variant ? { variant: requestedVariant.value } : {}),
     },
+    selectionEdits: selectionEdits(draft, applies.variant, (v) => !!valid(v)),
     agent: { ...agent, name: option?.name, color: option?.color },
     model: {
       ...model,
