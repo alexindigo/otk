@@ -4,6 +4,7 @@ import type { IndexEntry, PublicFailure } from "@otk/protocol";
 import {
   composerCommandProgress,
   composerPointer,
+  composerSubmitProgress,
   createFailurePresenter,
   notificationFailure,
   sessionComposerFeedback,
@@ -57,6 +58,30 @@ Deno.test("composerCommandProgress preserves the compact reconciliation readout,
       kind: "error",
       method: "session.compact",
       text: "Compact refused (HTTP 500)",
+    }),
+    undefined,
+  );
+});
+
+Deno.test("composerSubmitProgress belongs to retained sends, not to other controls", () => {
+  for (const method of ["session.prompt", "session.outbox.enqueue"]) {
+    for (const kind of ["pending", "connection"] as const) {
+      assertEquals(composerSubmitProgress({ kind, method, text: kind }), kind);
+    }
+  }
+  for (const method of ["permission.auto", "sessions.seen", undefined]) {
+    for (const kind of ["pending", "connection"] as const) {
+      assertEquals(
+        composerSubmitProgress({ kind, method, text: kind }),
+        undefined,
+      );
+    }
+  }
+  assertEquals(
+    composerSubmitProgress({
+      kind: "error",
+      method: "session.outbox.enqueue",
+      text: "Send failed",
     }),
     undefined,
   );
