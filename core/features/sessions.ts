@@ -9,6 +9,7 @@ import {
   MAX_MESSAGE_CURSOR_LENGTH,
   MAX_SESSION_LIST_SIZE,
   MESSAGE_PAGE_SIZE,
+  type MessagePage,
   SESSION_LIST_SIZE,
   type SessionListInput,
   type SessionListPage,
@@ -37,6 +38,7 @@ import { pinTarget, receiptTarget } from "./placed-target.ts";
 import type { HeldTranscriptWindow } from "./held-transcripts.ts";
 import { rawHeldPage } from "../held-transcript-input.ts";
 import { sessionMissing } from "../index/session-reads.ts";
+import type { HelperStartLabels } from "./helper-start-labels.ts";
 
 declare module "@otk/protocol" {
   interface RequestReceipts {
@@ -62,6 +64,7 @@ export function register(
   hierarchy?: SessionHierarchy,
   admitDiscovered?: (roots: readonly SessionMetadata[]) => void,
   held?: HeldTranscriptWindow,
+  helperStartLabels?: HelperStartLabels,
 ): void {
   const generation = crypto.randomUUID();
   const begin = (
@@ -424,7 +427,7 @@ export function register(
           }
         };
         requireCurrent();
-        const retainNewest = (page: import("@otk/protocol").MessagePage) => {
+        const retainNewest = (page: MessagePage) => {
           if (key && newest && generation !== undefined) {
             held?.newest(
               key,
@@ -434,6 +437,10 @@ export function register(
           }
         };
         const items = key && newest ? held?.messages(key) : undefined;
+        const preview = items &&
+          (target?.transcript
+            ? items.map((row) => target.transcript!.heldPreview(row))
+            : items);
         const load = begin(
           ctx,
           { kind: "session-messages", sessionID: p.sessionID },
@@ -441,13 +448,14 @@ export function register(
           {
             kind: "message-page",
             page: null,
-            ...(items?.length && generation !== undefined
+            ...(preview?.length && generation !== undefined
               ? {
                 held: {
                   generation,
-                  items: target?.transcript
-                    ? items.map((row) => target.transcript!.heldPreview(row))
-                    : items,
+                  items: helperStartLabels?.messages({
+                    instance: instanceID,
+                    directory: ctx.sessionMetadata?.(p.sessionID)?.directory,
+                  }, preview) ?? preview,
                 },
               }
               : {}),
@@ -472,7 +480,10 @@ export function register(
                 generation:
                   `${page.version.generation}:${page.version.revision}:${page.clock.epoch}`,
               },
-              data: { kind: "message-page", page },
+              data: {
+                kind: "message-page",
+                page: helperStartLabels?.page(page) ?? page,
+              },
             });
           },
         }, signal).catch((reason) => {
@@ -494,7 +505,7 @@ export function register(
         }
         if (!published) retainNewest(page);
         return {
-          ...page,
+          ...(helperStartLabels?.page(page) ?? page),
           load: {
             ...load,
             generation:

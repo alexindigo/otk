@@ -46,6 +46,7 @@ import { ExecutionFailure, publicFailure } from "../requests/failures.ts";
 import type { InstanceRuntime } from "../instances.ts";
 import type { SessionAdmission } from "../index/ownership.ts";
 import { layoutCommits } from "../features/layout-commits.ts";
+import type { HelperStartLabels } from "../features/helper-start-labels.ts";
 
 interface Connection {
   ws: WebSocket;
@@ -129,6 +130,7 @@ export class Connections {
     },
     readonly sources: readonly FrameSource[] = [],
     readonly diagnostics?: SectionObserver,
+    readonly helperStartLabels?: HelperStartLabels,
   ) {
     try {
       const ownership = rpc.context.sessionReads.ownership;
@@ -363,6 +365,12 @@ export class Connections {
       ...(target ? { target: this.#describe(target) } : {}),
     };
   }
+  #labelScope(id: string) {
+    return {
+      instance: this.index.sessionInstance(id),
+      directory: this.index.getMetadata(id)?.directory,
+    };
+  }
   content(sessionID: string, event: ContentOp, clock?: ContentClock): void {
     // Attention routed to an ancestor depends on the child's metadata. Publish
     // that authority before the event, including newly acquired scoped entries.
@@ -373,7 +381,10 @@ export class Connections {
     const delivered = this.#fanout({
       t: "content",
       sessionID,
-      event,
+      event: this.helperStartLabels?.event(
+        () => this.#labelScope(sessionID),
+        event,
+      ) ?? event,
       ...(clock ? { clock } : {}),
     }, (c) => c.welcomed && recipients.some((id) => c.sessions.has(id)));
     this.contentDelivery.record({
@@ -800,7 +811,19 @@ export class Connections {
             resumed = delta !== undefined;
             // Use one synchronous cut: no newer publication can overtake this
             // acknowledgement on the newly attached socket.
-            this.#send(c, { t: "transcript.resume", sessionID: id, delta });
+            this.#send(c, {
+              t: "transcript.resume",
+              sessionID: id,
+              delta: delta && this.helperStartLabels
+                ? {
+                  ...delta,
+                  events: this.helperStartLabels.events(
+                    this.#labelScope(id),
+                    delta.events,
+                  ),
+                }
+                : delta,
+            });
           }
           this.#subscribe(c, id, frame.t === "subscribe", { resumed });
         } else if (frame.t === "resnapshot") {

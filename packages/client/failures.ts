@@ -118,13 +118,16 @@ export function helperFailureText(
     item.id === facts.model.provider
   );
   const model = provider?.models.find((item) => item.id === facts.model.model);
-  const where = executionName ? ` in ${executionName}` : "";
-  const connection = provider?.name
-    ? `its ${provider.name} connection`
-    : "its provider connection";
-  return `${agent} couldn't start${where}: ${connection} doesn't offer ${
-    model?.name ?? "the assigned model"
-  }.`;
+  const providerLabel = provider?.name.trim();
+  const modelLabel = model?.name.trim();
+  const offeredName = modelLabel && modelLabel !== facts.model.model
+    ? modelLabel
+    : facts.modelLabel?.trim() || facts.model.model;
+  const where = executionName?.trim() ? ` in ${executionName.trim()}` : "";
+  const connection = providerLabel && providerLabel !== facts.model.provider
+    ? `its ${providerLabel} connection`
+    : "its connection";
+  return `${agent} couldn't start${where}: ${connection} doesn't offer ${offeredName}.`;
 }
 export function sameView(a?: FailureTarget, b?: FailureTarget): boolean {
   return !!a?.sessionID && a.sessionID === b?.sessionID &&

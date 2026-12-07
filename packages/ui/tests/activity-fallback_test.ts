@@ -18,12 +18,48 @@ import {
   messageFrames,
 } from "../components/message-layout.ts";
 import {
+  recordRowHeading,
   unknownPartFailure,
   unknownPartHasPreview,
   unknownPartPresentation,
   unknownPartPreview,
 } from "../components/parts/unknown-part.ts";
 import { createFailurePresenter } from "@otk/client";
+
+Deno.test("helper-start record headings name the task instead of repeating the outcome", () => {
+  const part: ExternalPart = {
+    kind: "external",
+    id: "failed-helper",
+    name: "fixture/helper-result",
+    activity: {
+      kindLabel: "Subagent result",
+      title: "failed",
+      detail: "Review the patch",
+      layout: "row",
+      category: "delegation",
+      tone: "error",
+    },
+  };
+  assertEquals(recordRowHeading(part, "Unsupported part"), {
+    label: "failed",
+    detail: "Review the patch",
+  });
+  part.failure = {
+    code: "helper.failure",
+    diagnosticID: "fixture",
+    retry: "none",
+    facts: { helperStart: { model: { provider: "known", model: "a-model" } } },
+  };
+  assertEquals(recordRowHeading(part, "Unsupported part"), {
+    label: "Review the patch",
+    detail: undefined,
+  });
+  part.activity!.detail = undefined;
+  assertEquals(recordRowHeading(part, "Unsupported part"), {
+    label: "Helper",
+    detail: undefined,
+  });
+});
 
 Deno.test("fallback inspection availability preserves empty previews and reference ownership without encoding", () => {
   const encode = TextEncoder.prototype.encode;
