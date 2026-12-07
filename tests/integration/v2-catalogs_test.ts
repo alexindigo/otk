@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../support/transcript-publication.ts";
 import { assert, assertEquals, assertFalse, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
@@ -84,6 +85,7 @@ for line in sys.stdin:
           digest: settings.digest,
           catalogs: settings.catalogs,
         },
+        testPublication(settings.messages),
         undefined,
         () => {},
         async (input, init) => {
@@ -231,7 +233,7 @@ Deno.test({
         messages: settings.messages,
         digest: settings.digest,
         catalogs: settings.catalogs,
-      });
+      }, testPublication(settings.messages));
       resources().defer("catalog adapter", () => adapter.core.stop());
       await adapter.core.start({
         connection: () => {},

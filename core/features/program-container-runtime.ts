@@ -259,6 +259,9 @@ export class ProgramContainerRuntime {
     if (!profile || (profile.instance.container?.status === status && !cause)) {
       return;
     }
+    if (status === "stopped" || status === "restarting") {
+      profile.instance.settleTranscript();
+    }
     const failure = cause && this.diagnostic && !isCancellation(cause)
       ? publicFailure(
         unavailableContainer(cause),

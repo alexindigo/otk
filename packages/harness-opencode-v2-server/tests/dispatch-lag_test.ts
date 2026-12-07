@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assertEquals } from "@std/assert";
 import { type DigestPort, SessionIndex } from "@otk/harness";
 import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
@@ -89,6 +90,7 @@ async function fixture(options?: {
   const diagnostics: unknown[] = [];
   const adapter = new OpencodeV2ServerAdapter(
     { serviceFile, harness: settings.harness, messages: settings.messages },
+    testPublication(settings.messages),
     undefined,
     (error) => diagnostics.push(error),
     undefined,

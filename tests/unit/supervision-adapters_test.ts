@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../support/transcript-publication.ts";
 import { assertEquals } from "@std/assert";
 import { type DigestPort, SessionIndex } from "@otk/harness";
 import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
@@ -77,7 +78,7 @@ test("V2 stale work stops counting, metadata cannot revive clocks, and shutdown 
     serviceFile,
     harness: settings.harness,
     messages: settings.messages,
-  });
+  }, testPublication(settings.messages));
   const supervision = new SessionSupervision();
   const lamp = () =>
     supervision.session(index.getMetadata(id)!, acknowledged).state;
@@ -271,7 +272,10 @@ test("V1 native status owns work; disconnect and candidate absence cannot refres
     },
   );
   settings.harness.url = `http://127.0.0.1:${server.addr.port}`;
-  const adapter = new OpencodeV1Adapter(settings);
+  const adapter = new OpencodeV1Adapter(
+    settings,
+    testPublication(settings.messages),
+  );
   const owner = new SessionSupervision();
   const lamp = () => owner.session(index.getMetadata(id)!, 50).state;
   const emit = (type: string, properties: unknown) =>
@@ -451,6 +455,7 @@ test("V2 a shell ending before its owner snapshot is still imported as terminal 
   );
   const adapter = new OpencodeV2ServerAdapter(
     { serviceFile, harness: settings.harness, messages: settings.messages },
+    testPublication(settings.messages),
     undefined,
     () => {},
     fetch,

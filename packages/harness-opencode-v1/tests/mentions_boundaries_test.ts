@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 import { OpencodeV1Adapter as Opencode1Adapter } from "../mod.ts";
 import { HarnessError, requireCapability } from "@otk/harness";
-import { StreamBuffers } from "@otk/content";
 import { mapPromptParts } from "../mod.ts";
 
 function adapterFor(root: string) {
@@ -18,27 +18,31 @@ function adapterFor(root: string) {
     title: "Files",
     time: { created: 1, updated: 1 },
   };
-  return new Opencode1Adapter(settings, new StreamBuffers(), (input) => {
-    const url = new URL(String(input));
-    if (url.pathname === "/session/ses_files") {
-      return Promise.resolve(Response.json(session));
-    }
-    assertEquals(url.pathname, "/file");
-    return (async () => {
-      const path = url.searchParams.get("path") ?? "";
-      const values = [];
-      for await (const item of Deno.readDir(join(root, path))) {
-        values.push({
-          name: item.name,
-          path: join(path, item.name),
-          absolute: join(root, path, item.name),
-          type: item.isDirectory ? "directory" : "file",
-          ignored: false,
-        });
+  return new Opencode1Adapter(
+    settings,
+    testPublication(settings.messages),
+    (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/session/ses_files") {
+        return Promise.resolve(Response.json(session));
       }
-      return Response.json(values);
-    })();
-  });
+      assertEquals(url.pathname, "/file");
+      return (async () => {
+        const path = url.searchParams.get("path") ?? "";
+        const values = [];
+        for await (const item of Deno.readDir(join(root, path))) {
+          values.push({
+            name: item.name,
+            path: join(path, item.name),
+            absolute: join(root, path, item.name),
+            type: item.isDirectory ? "directory" : "file",
+            ignored: false,
+          });
+        }
+        return Response.json(values);
+      })();
+    },
+  );
 }
 
 test("unreadable discovery subtrees make the catalog unavailable and explicit prompt files reject", async () => {

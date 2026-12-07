@@ -239,6 +239,12 @@ export interface TaskCall extends ToolBase {
   progress?: import("./transcript.ts").HelperSummary;
   duration?: number;
 }
+/** Raw display tail at an absolute block slot, not a semantic block. */
+export interface PendingMarkdown {
+  from: number;
+  text: string;
+}
+
 /** Features can contribute typed parts without changing a central union. */
 export interface PartKinds {
   meta: { kind: "meta"; id: string; source?: NativeSource };
@@ -247,6 +253,7 @@ export interface PartKinds {
     id: string;
     source?: NativeSource;
     blocks: Block[];
+    pending?: PendingMarkdown;
     synthetic: boolean;
     stream?: StreamStamp;
   };
@@ -256,6 +263,7 @@ export interface PartKinds {
     source?: NativeSource;
     title?: string;
     blocks: Block[];
+    pending?: PendingMarkdown;
     stream?: StreamStamp;
     time: { start: number; end?: number };
   };
@@ -591,6 +599,7 @@ export type ContentOp =
     partID: string;
     from: number;
     blocks: Block[];
+    pending?: PendingMarkdown;
     stream: StreamStamp;
     baseVersion: number;
     lastOutput?: number;
