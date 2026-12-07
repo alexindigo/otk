@@ -35,6 +35,18 @@ import {
 } from "./project-placement.ts";
 import type { ClientIntent, IntentGroups, RequestOptions } from "./requests.ts";
 
+/** Own a writable dictionary while retaining the unchanged received records. */
+function inboxRecords<T>(
+  previous: Record<string, T> | undefined,
+  incoming: Record<string, T>,
+): Record<string, T> {
+  return Object.fromEntries(reconcileKeyed(
+    previous && Object.entries(previous),
+    Object.entries(incoming),
+    ([key]) => key,
+  ));
+}
+
 /** Wait for the consumer's authoritative replica, not merely the write receipt. */
 export function awaitAcknowledged(
   store: EntityStateStore,
@@ -606,13 +618,18 @@ export function createInbox(
       seen: { ...value.inbox.seen },
       finishes: { ...value.inbox.finishes },
       ...(value.inbox.summaries
-        ? { summaries: { ...value.inbox.summaries } }
+        ? { summaries: inboxRecords(previous.summaries, value.inbox.summaries) }
         : {}),
       ...(value.inbox.supervision
-        ? { supervision: { ...value.inbox.supervision } }
+        ? {
+          supervision: inboxRecords(
+            previous.supervision,
+            value.inbox.supervision,
+          ),
+        }
         : {}),
       ...(value.inbox.entities
-        ? { entities: { ...value.inbox.entities } }
+        ? { entities: inboxRecords(previous.entities, value.inbox.entities) }
         : {}),
     };
     for (const [id, receipt] of taskReceipts) {

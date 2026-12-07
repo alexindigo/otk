@@ -37,9 +37,9 @@ export function sessionKey(sidecarId: string, sessionID: string): string {
 export function liveSessionInfo(
   info: ContentSession | undefined,
   entry: IndexEntry | undefined,
+  previous?: ContentSession,
 ): ContentSession | undefined {
-  if (!info || !entry) return info;
-  return {
+  const next = !info || !entry ? info : {
     ...info,
     title: entry.title,
     directory: entry.directory,
@@ -49,6 +49,7 @@ export function liveSessionInfo(
     archived: entry.archived,
     time: { created: entry.timeCreated, updated: entry.timeUpdated },
   };
+  return equalRecordContent(previous, next) ? previous : next;
 }
 type IndexFrame = Extract<ServerFrame, { t: "index.snapshot" | "index.patch" }>;
 export function acceptsPatch(

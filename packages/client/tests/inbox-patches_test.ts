@@ -270,6 +270,38 @@ Deno.test("entity patches use the existing inbox revision fence and preserve unr
   assertEquals(changes.at(-1)?.entities, [key]);
   model.stop();
 });
+Deno.test("changed inbox baselines preserve unchanged entity records by key", () => {
+  const model = createInbox({
+    call: () => Promise.reject(new Error("unused")),
+  });
+  const entity = (id: string): EntityState => ({
+    id,
+    kind: "session",
+    state: "working",
+    previous: "none",
+    counts: { blocked: 0, working: 1, finished: 0, unseen: 0 },
+  });
+  const a = entityKey("session", "a"), b = entityKey("session", "b");
+  const inbox = {
+    ...snapshot(),
+    entities: { [a]: entity("a"), [b]: entity("b") },
+  };
+  model.receive({ t: "inbox.snapshot", generation: "s", revision: 1, inbox });
+  const previousA = model.entities.get(a), previousB = model.entities.get(b);
+  const next = structuredClone(inbox);
+  next.entities[b].state = "blocked";
+  model.receive({
+    t: "inbox.snapshot",
+    generation: "s",
+    revision: 2,
+    inbox: next,
+  });
+  assertStrictEquals(model.entities.get(a), previousA);
+  assertEquals(previousB?.state, "working");
+  assertEquals(model.entities.get(b)?.state, "blocked");
+  model.stop();
+});
+
 Deno.test("accepted inbox facts and keyed observers are current before a deferred binding publishes", () => {
   const pending: (() => void)[] = [];
   const factory: StateFactory = (initial) => {
