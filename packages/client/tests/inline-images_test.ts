@@ -2,12 +2,90 @@
 import { assertEquals, assertRejects } from "@std/assert";
 import {
   attachmentImageUrl,
+  createImageReads,
   imageFactsLine,
   imageReason,
   imageSource,
   inlineImageUrl,
+  messageImageSource,
+  pictureSource,
   readInlineImage,
 } from "../inline-images.ts";
+
+const api = new URL("https://otk.test/api/");
+const session = "opcv2-ses_example";
+const ref = { messageID: "msg_example", partID: "file:0" };
+const dataURL = "data:image/png;base64,AAAA";
+
+Deno.test("sent image surfaces join stored bytes and fence a stale route failure", async () => {
+  const fetched = Promise.withResolvers<string>();
+  let requests = 0;
+  const read = createImageReads(() => {
+    requests++;
+    return fetched.promise;
+  });
+  const fromGallery = pictureSource(api, session, ref);
+  const thumbnail = read(fromGallery);
+  thumbnail.start();
+  assertEquals(requests, 1);
+  const fromMessage = messageImageSource({
+    url: dataURL,
+    mime: "image/png",
+    picture: ref,
+  }, { api, sessionID: session })!;
+  assertEquals(read(fromMessage), thumbnail);
+  const bytes = thumbnail.state.value!;
+  assertEquals(bytes.src, dataURL);
+  fetched.reject(new Error("image request failed"));
+  await fetched.promise.catch(() => {});
+  thumbnail.loaded(bytes);
+  assertEquals(read(fromGallery).state, { tag: "ready", value: bytes });
+  assertEquals(requests, 1);
+});
+
+Deno.test("sent images use only a stored data URL or an equivalent message reference", async () => {
+  const endpoint = { api, sessionID: session };
+  let requests = 0;
+  const denied = createImageReads(() => {
+    requests++;
+    return Promise.reject(new Error("HTTP 503"));
+  });
+  const stored = messageImageSource({
+    url: dataURL,
+    mime: "image/png",
+    picture: ref,
+  }, endpoint)!;
+  const picture = denied(stored);
+  picture.start();
+  assertEquals(picture.state.value?.src, dataURL);
+  assertEquals(requests, 0);
+  const part = {
+    mime: "image/png",
+    url: "file:///Downloads/a.png",
+    picture: ref,
+  };
+  assertEquals(
+    messageImageSource(part, endpoint),
+    pictureSource(api, session, ref),
+  );
+  assertEquals(messageImageSource(part), undefined);
+  const missing = createImageReads(() => Promise.resolve(null))(
+    pictureSource(api, session, ref),
+  );
+  missing.start();
+  await Promise.resolve();
+  assertEquals(missing.state, {
+    tag: "failed",
+    cause: { kind: "info", text: "Image unavailable" },
+  });
+  picture.failed(picture.state.value!);
+  await Promise.resolve();
+  assertEquals(requests, 1);
+  assertEquals(picture.state, {
+    tag: "failed",
+    cause: { kind: "info", text: "Couldn't load attachment" },
+  });
+});
 
 Deno.test("remote image reuse detects raster bytes behind a generic MIME type", async () => {
   const bytes = Uint8Array.fromBase64(

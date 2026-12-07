@@ -3,6 +3,7 @@ import {
   ATTACHMENT_IMAGE,
   INLINE_IMAGE_ROUTE,
   type InlineImageFact,
+  type Part,
   type PathSemantics,
   rasterType,
   type TaskImageRef,
@@ -16,6 +17,8 @@ export type ImageReadSource = {
   src: string;
   credentialed?: boolean;
   key?: string;
+  attachment?: true;
+  stored?: string;
 };
 export type ImageReadAttempt = ImageReadSource & { revision: number };
 export type ImageRead = {
@@ -27,15 +30,19 @@ export type ImageRead = {
 
 /** Track browser image results without fetching the URL through a different policy. */
 export function createImageReads(
-  acquire: (source: ImageReadSource) => Promise<string>,
+  acquire: (source: ImageReadSource) => Promise<string | null>,
   factory: StateFactory = createState,
 ): (source: ImageReadSource) => ImageRead {
-  const cells = new Map<string, ImageRead>();
+  const cells = new Map<
+    string,
+    ImageRead & { offerStored(src: string): void }
+  >();
   return (source: ImageReadSource): ImageRead => {
     const key = source.key ??
       JSON.stringify([source.src, !!source.credentialed]);
     const found = cells.get(key);
     if (found) {
+      if (source.stored) found.offerStored(source.stored);
       cells.delete(key);
       cells.set(key, found);
       return found;
@@ -43,40 +50,41 @@ export function createImageReads(
     let attempt: ImageReadAttempt = { ...source, revision: 0 };
     let current: ImageRead["state"] = { tag: "loading" };
     let started = false;
+    let stored = source.stored;
+    let usedStored = false;
+    let usedEquivalent = false;
     const binding = factory({ revision: 0 });
     const publish = (next: ImageRead["state"]) => {
       current = next;
       binding.update((s) => s.revision++);
     };
-    const read: ImageRead = {
-      get state() {
-        void binding.state.revision;
-        return current;
-      },
-      start() {
-        if (started || current.tag !== "loading") return;
-        started = true;
-        if (!source.key) {
-          publish({ tag: "loading", value: attempt });
-          return;
-        }
-        const captured = attempt;
-        void acquire(source).then((src) => {
-          if (captured !== attempt) return;
-          attempt = { src, revision: captured.revision };
-          publish({ tag: "ready", value: attempt });
-        }, () => read.failed(captured));
-      },
-      loaded(value) {
-        if (attempt === value && current.tag === "loading") {
-          publish({ tag: "ready", value });
-        }
-      },
-      failed(value) {
-        if (attempt !== value || current.tag === "failed") return;
-        publish({
-          tag: "failed",
-          cause: {
+    function presentStored(src: string) {
+      usedStored = true;
+      attempt = { src, revision: attempt.revision + 1 };
+      publish({ tag: "loading", value: attempt });
+    }
+    function acquireEquivalent() {
+      usedEquivalent = true;
+      attempt = { ...source, revision: attempt.revision + 1 };
+      const captured = attempt;
+      publish({ tag: "loading" });
+      void acquire(source).then((src) => {
+        if (captured !== attempt) return;
+        if (src === null) return fail(captured, !stored);
+        attempt = { src, revision: captured.revision };
+        publish({ tag: "ready", value: attempt });
+      }, () => fail(captured));
+    }
+    function fail(value: ImageReadAttempt, missing = false) {
+      if (attempt !== value || current.tag === "failed") return;
+      publish({
+        tag: "failed",
+        cause: source.attachment
+          ? {
+            kind: "info",
+            text: missing ? "Image unavailable" : "Couldn't load attachment",
+          }
+          : {
             kind: "info",
             text: "Image unavailable",
             action: {
@@ -90,7 +98,41 @@ export function createImageReads(
               },
             },
           },
-        });
+      });
+    }
+    const read: ImageRead & { offerStored(src: string): void } = {
+      get state() {
+        void binding.state.revision;
+        return current;
+      },
+      offerStored(src) {
+        if (stored) return;
+        stored = src;
+        if (started && current.tag !== "ready") presentStored(src);
+      },
+      start() {
+        if (started || current.tag !== "loading") return;
+        started = true;
+        if (stored) presentStored(stored);
+        else if (source.key) acquireEquivalent();
+        else {
+          publish({ tag: "loading", value: attempt });
+        }
+      },
+      loaded(value) {
+        if (attempt === value && current.tag === "loading") {
+          publish({ tag: "ready", value });
+        }
+      },
+      failed(value) {
+        if (attempt !== value || current.tag === "failed") return;
+        if (stored && value.src !== stored && !usedStored) {
+          presentStored(stored);
+        } else if (
+          stored && value.src === stored && source.key && !usedEquivalent
+        ) {
+          acquireEquivalent();
+        } else fail(value);
       },
     };
     cells.set(key, read);
@@ -102,12 +144,31 @@ export function pictureSource(
   api: URL,
   sessionID: string,
   ref: TaskImageRef,
+  stored?: string,
 ): ImageReadSource {
   return {
     key: JSON.stringify([api.href, sessionID, ref.messageID, ref.partID]),
     src: attachmentImageUrl(api, sessionID, ref.messageID, ref.partID),
     credentialed: true,
+    ...(ref.partID.startsWith("file:") && { attachment: true, stored }),
   };
+}
+
+/** Only bytes embedded in the part, or a read of its exact message identity. */
+export function messageImageSource(
+  part: Pick<Extract<Part, { kind: "file" }>, "mime" | "url" | "picture">,
+  endpoint?: { api: URL; sessionID: string },
+): ImageReadSource | undefined {
+  if (!part.mime.startsWith("image/")) return;
+  const data = part.url &&
+    /^data:image\/[\w.+-]+;base64,([A-Za-z0-9+/]+={0,2})$/i
+      .exec(part.url)?.[1];
+  const stored = data && data.length % 4 === 0 ? part.url : undefined;
+  return part.picture && endpoint
+    ? pictureSource(endpoint.api, endpoint.sessionID, part.picture, stored)
+    : stored
+    ? { src: stored, attachment: true }
+    : undefined;
 }
 
 export type ImageSource =
