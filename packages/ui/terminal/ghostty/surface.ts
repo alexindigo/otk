@@ -2419,6 +2419,11 @@ export class GhosttyTerminalSurface {
     );
   }
 
+  /** Resolve the same hit as pointer activation, without changing selection. */
+  linkTextAt(clientX: number, clientY: number): string | undefined {
+    return this.linkAt(clientX, clientY)?.text;
+  }
+
   private linkAt(
     clientX: number,
     clientY: number,

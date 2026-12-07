@@ -1480,8 +1480,12 @@ trailing destructive actions. At most two non-area target groups are shown, then
 the nearest enclosing area group. Areas declare `area: true` through the same
 binding. App actions follow on empty area space or no target, but never when a
 non-area target was hit, even when that target has no available actions. Shared
-area/app actions appear once. Built-in selection outside fields, link and image
-targets require no binding.
+area/app actions appear once. Built-in selection outside fields and image
+targets require no binding. `Link` declares the shared link target for
+recognized URLs; native navigation controls still contribute their anchor
+destination. The provider sign-in terminal contributes the same target from the
+painted URL at the captured pointer; it does not add a second listener or URL
+recognizer.
 
 Menu owns role/menuitem semantics, roving focus with arrows/Home/End, type-ahead
 and Enter/Space activation for all consumers. Tab reaches an optional title

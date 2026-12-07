@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { promptBox } from "../../support/prompt.ts";
-import { expect } from "../../fixtures/evidence.ts";
+import { expect, test as nativeTest } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
+import { replyPaths } from "../../pages/file-paths.ts";
 import {
   appActions,
   bounded,
@@ -15,6 +16,32 @@ import {
   rightClick,
 } from "../../pages/menus.ts";
 test.use({ profile: "contract-menus-inbox" });
+
+nativeTest("menus.markdown-links-use-the-same-destination-actions", {
+  tag: "@menus",
+}, async ({ state, page }) => {
+  const url = `${state.url}/api/health?next=%2Fsettings&flow=fixture`;
+  await replyPaths(
+    state,
+    page,
+    `[Status page](${url}) and [\`status\`](${url}).`,
+  );
+  await clipboard(page);
+  for (const label of ["Status page", "status"]) {
+    await rightClick(
+      page,
+      page.getByRole("link", { name: label, exact: true }),
+    );
+    const labels = await menuLabels(page);
+    expect(labels.filter((item) => item === "Open link in new tab"))
+      .toHaveLength(1);
+    expect(labels.filter((item) => item === "Copy link address"))
+      .toHaveLength(1);
+    expect(labels).not.toContain("Open command palette");
+    await pick(page, "Copy link address");
+    await copied(page, url);
+  }
+});
 
 test("menus.trusted-context-keyboard-fallback-escape-corners-and-create", {
   tag: ["@menus", "@isolated"],

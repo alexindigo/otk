@@ -4,6 +4,11 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { Frame } from "../../fixtures/wire.ts";
 import type { Page } from "@playwright/test";
+import { clipboard, contextMenu, copied, pick } from "../../pages/menus.ts";
+import {
+  openSignInLinkMenu,
+  signInOutput,
+} from "../../pages/provider-sign-in-link.ts";
 
 test.use({ profile: "contract-core" });
 
@@ -319,4 +324,64 @@ test("transport.external-provider-keeps-reference-and-reports-source-state", {
   await expect(dialog.getByText("Signed in", { exact: true })).toBeVisible();
   await dialog.getByRole("button", { name: "Done", exact: true }).click();
   await expect(row.getByText("Connected", { exact: true })).toBeVisible();
+});
+
+test("transport.sign-in-output-shares-link-menu", {
+  tag: ["@transport", "@isolated"],
+}, async ({ isolatedState, page }, info) => {
+  const rpc = await fixture(page);
+  const url =
+    `${isolatedState.url}/api/health?continue=%2Fsettings&flow=fixture`;
+  await signInOutput(page, url);
+  const panel = await settings(page, isolatedState.url);
+  const external = {
+    id: "claude-agent",
+    name: "Claude Agent",
+    methods: [{
+      kind: "external",
+      id: "claude-login",
+      label: "Claude Code",
+      source: {
+        description: "Uses Claude Code's own sign-in in this container",
+        state: "sign-in-needed",
+        signIn: true,
+      },
+    }],
+    connections: [],
+  };
+  (await rpc.take("providers.list")).ok([external]);
+  await panel.getByRole("button", { name: "Add provider" }).click();
+  await page.getByRole("option", { name: /Claude Agent/ }).click();
+  const dialog = page.getByRole("dialog", { name: "Connect Claude Agent" });
+  await dialog.getByRole("button", { name: "Sign in", exact: true }).click();
+  (await rpc.take("providers.start")).ok({
+    id: "fixture-login",
+    info: {
+      kind: "terminal",
+      terminal: { id: "fixture-pty", instance: "host", token: "fixture" },
+    },
+  });
+  (await rpc.take("providers.list")).ok([external]);
+  await clipboard(page);
+  await openSignInLinkMenu(dialog);
+  const menu = contextMenu(page);
+  await expect(menu.getByRole("menuitem")).toHaveText([
+    "Open link in new tab",
+    "Copy link address",
+  ]);
+  await expect(dialog.getByRole("menu", { name: "Context menu" }))
+    .toBeVisible();
+  await info.attach("sign-in-link-menu", {
+    body: await page.screenshot({ animations: "disabled", caret: "hide" }),
+    contentType: "image/png",
+  });
+  await pick(page, "Copy link address");
+  await copied(page, url);
+  await openSignInLinkMenu(dialog);
+  const popup = page.waitForEvent("popup");
+  await pick(page, "Open link in new tab");
+  const opened = await popup;
+  await expect(opened).toHaveURL(url);
+  await opened.close();
+  await expect(dialog).toBeVisible();
 });
