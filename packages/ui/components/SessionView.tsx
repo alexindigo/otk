@@ -63,6 +63,7 @@ import {
   createTranscriptInteraction,
   createTranscriptProjection,
   type FailureValue,
+  reconcileKeyed,
   replyKey,
   RequestFailure,
   revertFlowBoundary,
@@ -262,8 +263,14 @@ export default function SessionView(props: {
       ? "recovering"
       : undefined);
   };
+  const gapRows = createMemo(
+    (previous?: NonNullable<ReturnType<typeof liveState>>["gaps"]) => {
+      const next = liveState()?.gaps ?? [];
+      return reconcileKeyed(previous, next, (gap) => gap.key);
+    },
+  );
   const gaps = createMemo(() =>
-    new Map(liveState()?.gaps.map((gap) => [gap.key, gap] as const))
+    new Map(gapRows().map((gap) => [gap.key, gap] as const))
   );
   const gapKeys = createMemo(() => new Set(gaps().keys()));
   const [disclosureRevision, reviseDisclosures] = createSignal(0);
@@ -290,7 +297,7 @@ export default function SessionView(props: {
     disclosureRevision();
     const state = liveState();
     const prefs = props.prefs;
-    const rows = projectRenderableTranscriptRows({
+    return projectRenderableTranscriptRows({
       records: recordGroups(),
       replies: projection().repliesByID,
       read: readMessage,
@@ -315,14 +322,7 @@ export default function SessionView(props: {
       paging: props.paging,
       continuity: props.continuity,
       exhausted: props.exhausted,
-    });
-    // Pager, disclosure and metadata updates need not reset a stable key list.
-    const keys = previous?.keys;
-    if (
-      keys && keys.length === rows.keys.length &&
-      keys.every((key, index) => key === rows.keys[index])
-    ) rows.keys = keys;
-    return rows;
+    }, previous);
   });
   const renderableRowCount = () => renderableRows().keys.length;
   const paintFailure = () => renderableRowCount() ? paintWitness() : undefined;

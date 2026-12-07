@@ -256,6 +256,7 @@ export {
 } from "./session-tree.ts";
 export * from "./session-summary.ts";
 export * from "./window.ts";
+export * from "./window-layout.ts";
 export * from "./reconcile-keyed.ts";
 export * from "./list-scopes.ts";
 export * from "./requests.ts";
