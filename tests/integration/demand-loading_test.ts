@@ -191,6 +191,7 @@ test("@load @sessions @messages @transport replies complete only their requested
     assertEquals(reply.load.boundary, first.load.boundary);
     assert(reply.load.revision > first.load.revision);
   }
+  assert(!("kind" in replies[1]));
   assertEquals(replies[1].items[0].id, "message");
 });
 

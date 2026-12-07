@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { readTranscriptPage } from "@otk/harness";
 import { NATIVE_SCAN_ROWS } from "./messages.ts";
 import {
   HarnessError,
@@ -99,8 +100,8 @@ function decode(token: string): Cursor {
     return value;
   } catch {
     throw new HarnessError(
-      "cursor-stale",
-      "Message continuation is no longer valid. Refresh messages.",
+      "params",
+      "This message continuation is not valid.",
     );
   }
 }
@@ -406,7 +407,12 @@ export class Transcript {
     signal = new AbortController().signal,
     publish?: (page: MessagePage) => void,
   ): Promise<MessagePage> {
-    return this.#page(id, before, signal, publish);
+    return readTranscriptPage(
+      this.options.publication.replay,
+      id,
+      signal,
+      () => this.#page(id, before, signal, publish),
+    );
   }
   snapshot(
     id: string,
@@ -514,10 +520,16 @@ export class Transcript {
     this.options.requested?.();
     const { publication, reader } = this.options, { replay } = publication;
     const token = before === undefined ? undefined : decode(before);
+    if (token && (!!token.snapshot !== snapshot || token.session !== id)) {
+      throw new HarnessError(
+        "params",
+        "This continuation belongs to another transcript.",
+      );
+    }
     let baseline = this.#baselines.get(id);
     if (
       token &&
-      (!baseline || !!token.snapshot !== snapshot || token.session !== id ||
+      (!baseline ||
         token.epoch !== replay.clock(id).epoch ||
         token.cutoff !== (baseline.raw.revert?.messageID ?? null))
     ) {
