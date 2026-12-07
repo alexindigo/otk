@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  createEffect,
   createMemo,
   createSignal,
   createUniqueId,
@@ -7,7 +8,11 @@ import {
   onCleanup,
   Show,
 } from "solid-js";
-import { createForm, type ProviderControls } from "@otk/client";
+import {
+  createForm,
+  type ProviderControls,
+  type ProviderList,
+} from "@otk/client";
 import type {
   FormAnswer,
   ProviderConnection,
@@ -16,6 +21,7 @@ import type {
   ProviderLocation,
   ProviderMethod,
   ProviderStart,
+  SignInTerminal,
 } from "@otk/protocol";
 import { solidState } from "../state/binding.ts";
 import {
@@ -34,6 +40,7 @@ import Form, { FormInput } from "../components/Form.tsx";
 import FormField from "../components/FormField.tsx";
 import Select from "../components/Select.tsx";
 import FeedbackStatus from "../components/FeedbackStatus.tsx";
+import TerminalMount from "../components/TerminalMount.tsx";
 import "./provider-settings.css" with { type: "text" };
 
 interface ServerInput {
@@ -43,7 +50,14 @@ interface ServerInput {
 }
 interface ConnectInput extends ServerInput {
   integration: ProviderIntegration;
+  list: ProviderList;
+  mountTerminal: MountTerminal;
 }
+type MountTerminal = (
+  terminal: SignInTerminal,
+  element: HTMLElement,
+  unavailable: () => void,
+) => () => void;
 interface AccountInput extends ConnectInput {
   connection: Extract<
     ProviderIntegration["connections"][number],
@@ -86,6 +100,7 @@ export function ProviderSettings(props: {
   label: string;
   directory?: string;
   observe(listener: () => void, instance?: string): () => void;
+  mountTerminal: MountTerminal;
 }) {
   return (
     <section class="otk-provider-settings" aria-label="Providers">
@@ -112,6 +127,7 @@ export function ProviderSettings(props: {
               label={props.label}
               directory={props.directory}
               observe={(listener) => props.observe(listener, scope.instance)}
+              mountTerminal={props.mountTerminal}
             />
           );
         }}
@@ -125,6 +141,7 @@ function ProviderListSettings(props: {
   label: string;
   directory?: string;
   observe(listener: () => void): () => void;
+  mountTerminal: MountTerminal;
 }) {
   const { commands } = useCommandPorts();
   const target = { directory: props.directory };
@@ -147,6 +164,8 @@ function ProviderListSettings(props: {
     target,
     changed,
     integration,
+    list,
+    mountTerminal: props.mountTerminal,
   });
   const unsupported = () => {
     const state = list.state;
@@ -339,13 +358,21 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
     target,
     input.changed,
     input.integration.name,
+    { list: input.list, integration: input.integration },
   );
+  const methods = input.integration.methods;
+  const [choice, choose] = createSignal("0");
+  const method = () => methods[Number(choice())];
+  const external = createMemo(() => signIn.externalView(method()));
+  createEffect(() => {
+    const chosen = method();
+    return chosen?.kind === "external" ? chosen.id : undefined;
+  }, signIn.external);
+  const complete = () =>
+    signIn.state.phase === "complete" || external()?.complete;
   const close = ownedAction(
     "providers.close-connect",
-    () =>
-      signIn.state.phase === "complete"
-        ? props.close()
-        : props.requestDismiss(),
+    () => complete() ? props.close() : props.requestDismiss(),
   );
   const closeControl = useCommandPorts().commands.control(
     close.commandId,
@@ -358,8 +385,6 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
     },
   );
   onCleanup(signIn.dispose);
-  const methods = input.integration.methods;
-  const [choice, choose] = createSignal("0");
   let authorization: HTMLInputElement | undefined;
   let fieldsDirty: (() => boolean) | undefined;
   props.guard({
@@ -367,7 +392,7 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
       !!authorization?.isConnected && !!authorization.value ||
       fieldsDirty?.() === true,
   });
-  const method = () => methods[Number(choice())];
+  const [terminalUnavailable, setTerminalUnavailable] = createSignal(false);
   const oauth = () => {
     const attempt = signIn.state.attempt;
     return attempt?.kind === "oauth" ? attempt : undefined;
@@ -392,6 +417,14 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
       ? { ...target, kind: "key", key, answer }
       : method.kind === "command"
       ? { ...target, kind: "command", methodID: method.id }
+      : method.kind === "external"
+      ? {
+        ...target,
+        kind: method.kind,
+        methodID: method.id,
+        answer,
+        ...(external()?.signIn ? { signIn: true as const } : {}),
+      }
       : { ...target, kind: method.kind, methodID: method.id, answer };
     return signIn.connect(request);
   };
@@ -409,16 +442,57 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
           }))}
           value={choice()}
           onValue={choose}
-          readonly={signIn.state.pending}
+          readonly={signIn.state.pending || !!signIn.state.terminal}
         />
+        <Show when={external()}>
+          {(status) => (
+            <>
+              <p>{status().description}</p>
+              <FeedbackStatus
+                feedback={{ kind: "info", text: status().label }}
+              />
+              <Show when={status().reason}>
+                {(reason) => <p>{reason()}</p>}
+              </Show>
+            </>
+          )}
+        </Show>
+        <Show when={signIn.state.terminal} keyed>
+          {(terminal) => (
+            <div class="otk-provider-terminal">
+              <TerminalMount
+                id={terminal.id}
+                label="Sign-in terminal"
+                mount={(element) =>
+                  input.mountTerminal(
+                    terminal,
+                    element,
+                    () => setTerminalUnavailable(true),
+                  )}
+              />
+              <Show when={terminalUnavailable()}>
+                <FeedbackStatus
+                  feedback={{
+                    kind: "info",
+                    text: "The sign-in terminal is unavailable.",
+                  }}
+                />
+              </Show>
+            </div>
+          )}
+        </Show>
         <Show when={method()} keyed>
           {(current) => (
-            <ProviderInputs
-              method={current}
-              pending={signIn.state.pending}
-              onDirty={(dirty) => fieldsDirty = dirty}
-              start={(key, answer) => start(current, key, answer)}
-            />
+            <Show when={current.kind !== "external" || external()?.action}>
+              <ProviderInputs
+                method={current}
+                submitLabel={external()?.action}
+                pending={signIn.state.pending}
+                onDirty={(dirty) =>
+                  fieldsDirty = dirty}
+                start={(key, answer) => start(current, key, answer)}
+              />
+            </Show>
           )}
         </Show>
       </Show>
@@ -484,7 +558,7 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
         <FeedbackStatus feedback={{ kind: "info", text: "Connected" }} />
       </Show>
       <ActionButton class="otk-pill" action={closeControl}>
-        {signIn.state.phase === "complete" ? "Done" : "Cancel"}
+        {complete() ? "Done" : "Cancel"}
       </ActionButton>
     </>
   );
@@ -492,6 +566,7 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
 
 function ProviderInputs(props: {
   method: ProviderMethod;
+  submitLabel?: string;
   pending: boolean;
   onDirty(dirty?: () => boolean): void;
   start(key: string, answer: FormAnswer): Promise<void>;
@@ -521,7 +596,8 @@ function ProviderInputs(props: {
   return (
     <Form
       title="Connect provider"
-      submitLabel={props.method.kind === "oauth" ? "Start sign-in" : "Connect"}
+      submitLabel={props.submitLabel ??
+        (props.method.kind === "oauth" ? "Start sign-in" : "Connect")}
       pending={props.pending}
       onSubmit={async (values) => {
         attempt(true);

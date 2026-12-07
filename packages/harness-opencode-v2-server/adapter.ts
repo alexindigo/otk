@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { projectEditor } from "./project-edit.ts";
 import { V2Providers } from "./providers.ts";
+import type { ClaudeExternalRuntime } from "./claude-external.ts";
 import { nativeProjectMetadata } from "./project-presentation.ts";
 import { DeliveryBackfill, DeliveryJoin, reviewActivity } from "@otk/harness";
 import {
@@ -60,6 +61,7 @@ export interface OpencodeV2ServerConfig {
   digest?: DigestPolicy;
   catalogs?: { pending: number; concurrency: number };
   attachments?: import("@otk/protocol").AttachmentPolicy;
+  claude?: ClaudeExternalRuntime;
 }
 type MetadataRefresh = {
   event: V2Event;
@@ -343,7 +345,7 @@ export class OpencodeV2ServerAdapter implements Harness {
         // Catalog metadata remains available. V2 cannot materialize MCP URI inputs.
       }
       : {};
-    this.providers = new V2Providers(() => this.stream.client);
+    this.providers = new V2Providers(() => this.stream.client, config.claude);
     const capabilities: Capabilities = {
       ...(digest ? { images: imageReads(digest) } : {}),
       providers: this.providers,

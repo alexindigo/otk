@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { dirname, isAbsolute, join, relative } from "@std/path";
-import type { ProgramContainerStatus } from "@otk/protocol";
+import type {
+  ProgramContainerStatus,
+  SignInTerminalLaunch,
+} from "@otk/protocol";
 import { setTimeout as delay } from "node:timers/promises";
 import { type DockerConfig, validateMounts } from "./config.ts";
 import { type PodmanRunner, runPodman } from "./podman.ts";
+import { containerSignIn } from "./sign-in.ts";
 import { register, removeFile, writePrivate } from "./registration.ts";
 import { ensureReleases, type ReleaseFiles } from "./releases.ts";
 import {
@@ -151,6 +155,7 @@ export class DockerInstance {
   #snapshot?: LaunchSnapshot;
   #watch?: { abort: AbortController; done: Promise<void> };
   #port?: number;
+  readonly #signIns = new Set<SignInTerminalLaunch>();
 
   constructor(config: DockerConfig, ports: InstancePorts) {
     this.#config = config;
@@ -193,6 +198,31 @@ export class DockerInstance {
     ];
   }
 
+  claudeStatus(signal: AbortSignal): Promise<{ code: number; stdout: string }> {
+    if (!this.running) return Promise.resolve({ code: 125, stdout: "" });
+    return this.#run([
+      "exec",
+      "-w",
+      this.#config.home,
+      this.#name,
+      "claude",
+      "auth",
+      "status",
+    ], { signal });
+  }
+
+  claudeSignIn(): SignInTerminalLaunch | undefined {
+    const id = this.#snapshot?.id;
+    if (!this.running || !id) return;
+    return containerSignIn(
+      this.#run,
+      id,
+      this.#config.home,
+      this.#signIns,
+      () => this.running && this.#snapshot?.id === id,
+    );
+  }
+
   async start(
     signal: AbortSignal,
     explicit = false,
@@ -233,6 +263,9 @@ export class DockerInstance {
     this.#port = undefined;
     await this.#unwatch();
     this.#port = undefined;
+    await Promise.allSettled(
+      [...this.#signIns].map((launch) => launch.close?.()),
+    );
     await removeFile(this.#paths.activeServiceFile);
   }
 

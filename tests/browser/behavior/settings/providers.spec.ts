@@ -268,3 +268,55 @@ test("transport.provider-dialog-guards-unsaved-key-and-pending-remove", {
   await page.mouse.click(1, 1);
   await expect(remove).toBeHidden();
 });
+
+test("transport.external-provider-keeps-reference-and-reports-source-state", {
+  tag: ["@transport", "@isolated"],
+}, async ({ isolatedState, page }) => {
+  const rpc = await fixture(page);
+  const panel = await settings(page, isolatedState.url);
+  const external = {
+    id: "claude-agent",
+    name: "Claude Agent",
+    methods: [{
+      kind: "external",
+      id: "claude-login",
+      label: "Claude Code",
+      source: {
+        description: "Uses Claude Code's own sign-in in this container",
+        state: "sign-in-needed",
+        signIn: true,
+      },
+    }],
+    connections: [{
+      kind: "credential",
+      id: "claude-reference",
+      label: "Claude Code",
+      method: "claude-login",
+      needsAuth: true,
+    }],
+  };
+  (await rpc.take("providers.list")).ok([external]);
+  const row = panel.getByRole("article", { name: "Claude Agent" });
+  await expect(row.getByText("Sign-in needed", { exact: true })).toBeVisible();
+  await panel.getByRole("button", { name: "Add provider" }).click();
+  await page.getByRole("option", { name: /Claude Agent/ }).click();
+  const dialog = page.getByRole("dialog", { name: "Connect Claude Agent" });
+  await expect(dialog.getByText(external.methods[0].source.description))
+    .toBeVisible();
+  await expect(dialog.getByText("Sign-in needed", { exact: true }))
+    .toBeVisible();
+  await expect(dialog.getByText("Connected", { exact: true })).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Sign in", exact: true }))
+    .toBeEnabled();
+  (await rpc.take("providers.list")).ok([{
+    ...external,
+    methods: [{
+      ...external.methods[0],
+      source: { ...external.methods[0].source, state: "signed-in" },
+    }],
+    connections: [{ ...external.connections[0], needsAuth: false }],
+  }]);
+  await expect(dialog.getByText("Signed in", { exact: true })).toBeVisible();
+  await dialog.getByRole("button", { name: "Done", exact: true }).click();
+  await expect(row.getByText("Connected", { exact: true })).toBeVisible();
+});
