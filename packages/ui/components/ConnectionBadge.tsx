@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./ConnectionBadge.css" with { type: "text" };
-import { SERVER_RELOAD, type SidecarState } from "@otk/client";
+import {
+  equalRecordContent,
+  SERVER_RELOAD,
+  type SidecarState,
+} from "@otk/client";
 import { createMemo, Show } from "solid-js";
 import { useCommandPorts } from "../keyboard/context.tsx";
 import { useReloadPending } from "../state/reload.tsx";
@@ -19,11 +23,21 @@ export default function ConnectionBadge(props: {
 }) {
   const { commands } = useCommandPorts();
   const reloadPending = useReloadPending();
-  const offered = () =>
-    commands.has(SERVER_RELOAD) ? serverReload(props.sidecar) : undefined;
+  const identity = createMemo((previous?: { id: string; label: string }) => {
+    const { id, label } = props.sidecar;
+    return previous?.id === id && previous.label === label
+      ? previous
+      : { id, label };
+  });
+  const offered = createMemo((previous?: ReturnType<typeof serverReload>) => {
+    const offer = commands.has(SERVER_RELOAD)
+      ? serverReload(props.sidecar)
+      : undefined;
+    return equalRecordContent(previous, offer) ? previous : offer;
+  });
   const collapsed = () => props.label === false;
   const reload = createMemo(() => {
-    const { id, label } = props.sidecar;
+    const { id, label } = identity();
     const control = commands.control(SERVER_RELOAD, { sidecarId: id }, {
       target: { sidecarId: id, label },
       active: () => !!offered(),
