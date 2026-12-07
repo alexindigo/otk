@@ -89,6 +89,7 @@ test("V2 API image reads use a scoped point request without SQL", async () => {
   };
   let media: Uint8Array<ArrayBuffer> = new Uint8Array(3), padding = "";
   let sessionID: string | undefined, version = "2.2.6";
+  let inboxOwner = "ses_one";
   const hash = Array.from(
     new Uint8Array(await crypto.subtle.digest("SHA-256", media)),
     (byte) => byte.toString(16).padStart(2, "0"),
@@ -116,6 +117,24 @@ test("V2 API image reads use a scoped point request without SQL", async () => {
           media,
           { headers: { "Content-Type": "image/png" } },
         );
+      }
+      if (path === "/api/session/ses_one/inbox") {
+        return Response.json({
+          data: [{
+            id: "msg_queued",
+            sessionID: inboxOwner,
+            type: "user",
+            time: { created: 1 },
+            delivery: "queue",
+            payload: {
+              text: "Queued prompt",
+              files: [{
+                ...attached,
+                source: { type: "inline" },
+              }],
+            },
+          }],
+        });
       }
       if (path === "/api/session/ses_one/message/msg_prompt") {
         return Response.json({
@@ -190,6 +209,10 @@ test("V2 API image reads use a scoped point request without SQL", async () => {
       sink.readers["images.attachment"]!(ref, signal);
     assertEquals((await read(input))[0]?.part.dataBase64, "AAAA");
     assertEquals(requests, ["/api/session/ses_one/message/msg_prompt"]);
+    const queued = { ...input, messageID: "msg_queued" };
+    assertEquals((await read(queued))[0]?.part.dataBase64, "AAAA");
+    inboxOwner = "ses_foreign";
+    assertEquals(await read(queued), []);
     const toolInput = {
       ...input,
       messageID: "msg_reply",
@@ -250,6 +273,42 @@ test("V2 API image reads use a scoped point request without SQL", async () => {
     await sink.close();
     await server.shutdown();
   }
+});
+
+Deno.test("V2 native attachment identity resolves before and after inbox promotion", () => {
+  using db = new DatabaseSync(":memory:");
+  db.exec(`
+    CREATE TABLE session_inbox(id TEXT,session_id TEXT,type TEXT,payload TEXT);
+    CREATE TABLE session_message(id TEXT,session_id TEXT,type TEXT,data TEXT);
+  `);
+  const payload = JSON.stringify({
+    files: [{
+      name: "queue.png",
+      mime: "image/png",
+      data: "AAAA",
+      source: { type: "inline" },
+    }],
+  });
+  db.prepare(`INSERT INTO session_inbox VALUES('msg_inbox','ses_one','user',?)`)
+    .run(payload);
+  const ref = {
+    sessionID: "opcv2-ses_one",
+    messageID: "msg_inbox",
+    partID: "file:0",
+    maxBytes: 3,
+  };
+  const read = () => sqlImageAttachment(db, ref);
+  assertEquals(read()[0]?.part.dataBase64, "AAAA");
+  assertEquals(
+    sqlImageAttachment(db, { ...ref, sessionID: "opcv2-ses_other" }),
+    [],
+  );
+  db.exec(`BEGIN;
+    INSERT INTO session_message SELECT * FROM session_inbox;
+    DELETE FROM session_inbox;
+    COMMIT;
+  `);
+  assertEquals(read()[0]?.part.dataBase64, "AAAA");
 });
 
 Deno.test("V2 whole-history digest owns API image backfill, message sweep and session deletion", async () => {

@@ -20,65 +20,75 @@ test("sessions.upload-shares-image-verdict-and-exact-retry", {
     sessions: [session.id],
   });
   await openSession(state, page, session.id);
-  let release!: () => void;
-  const response = new Promise<void>((resolve) => release = resolve);
-  let refuse = true;
   const requests: string[] = [];
-  await page.route((url) =>
+  const readAttachment = (url: URL) =>
     url.pathname.endsWith("/inline-image") &&
-    url.searchParams.get("part") === "file:0", async (route) => {
+    url.searchParams.get("part") === "file:0";
+  await page.route(readAttachment, async (route) => {
     requests.push(route.request().url());
-    await response;
-    if (refuse) await route.abort("failed");
-    else await route.continue();
+    await route.abort("failed");
   });
-  try {
-    await state.queue(["Image received"]);
-    await state.product("session.prompt", {
-      sessionID: session.id,
-      mode: "normal",
-      parts: [{
-        kind: "file",
-        source: "upload",
-        name: "shared-picture.png",
-        mime: "image/png",
-        dataBase64: samplePng(72, 48, 1).toString("base64"),
-      }],
-    });
-    await page.getByRole("tab", { name: "Images", exact: true }).click();
-    const panel = page.locator(".otk-task-images");
-    const transcript = page.getByRole("region", {
-      name: "Transcript",
-      exact: true,
-    });
-    const tile = panel.getByRole("button", {
-      name: "Open image: shared-picture.png",
-    });
-    await tile.click();
-    const dialog = page.getByRole("dialog", { name: "shared-picture.png" });
-    await expect(dialog.getByText("Loading image...", { exact: true }))
-      .toBeVisible();
-    await expect.poll(() => requests.length).toBe(1);
-    release();
-    const unavailable = (scope: Locator) =>
-      scope.getByText("Image unavailable", { exact: true });
-    await expect(unavailable(dialog)).toBeVisible();
-    await expect(unavailable(panel)).toHaveCount(1);
-    await expect(unavailable(transcript)).toHaveCount(1);
-    refuse = false;
-    await dialog.getByRole("button", { name: "Retry", exact: true }).click();
-    await expect(dialog.getByRole("img", { name: "shared-picture.png" }))
-      .toHaveJSProperty("naturalWidth", 72);
-    await page.keyboard.press("Escape");
-    await expect(tile.locator("img")).toHaveJSProperty("naturalWidth", 72);
-    await expect(transcript.getByRole("img", { name: "shared-picture.png" }))
-      .toHaveJSProperty("naturalWidth", 72);
-    expect(requests).toHaveLength(2);
-    expect(new Set(requests).size).toBe(1);
-    await settledNativeReply(state, session.id, "Image received");
-  } finally {
-    release();
+  await state.queue(["Image received"]);
+  const name = "shared-picture.png";
+  await state.product("session.prompt", {
+    sessionID: session.id,
+    mode: "normal",
+    parts: [{
+      kind: "file",
+      source: "upload",
+      name,
+      mime: "image/png",
+      dataBase64: samplePng(72, 48, 1).toString("base64"),
+    }],
+  });
+  await settledNativeReply(state, session.id, "Image received");
+  const messages = await state.product("session.messages", {
+    sessionID: session.id,
+  });
+  if (!("items" in messages)) {
+    throw new Error("Transcript read was superseded");
   }
+  const { items } = messages;
+  const attachment = items.flatMap((message) => message.parts)
+    .find((part) => part.kind === "file" && part.name === name);
+  expect(attachment?.kind).toBe("file");
+  if (attachment?.kind !== "file" || !attachment.picture) {
+    throw new Error("Sent image is missing its native attachment reference");
+  }
+  const endpoint = new URL("/api/inline-image", state.url);
+  endpoint.search = new URLSearchParams({
+    session: session.id,
+    message: attachment.picture.messageID,
+    part: attachment.picture.partID,
+  }).toString();
+  expect(
+    await page.evaluate(
+      (url) => fetch(url).then(() => true, () => false),
+      endpoint.href,
+    ),
+  ).toBe(false);
+
+  await page.getByRole("tab", { name: "Images", exact: true }).click();
+  const panel = page.locator(".otk-task-images");
+  const transcript = page.getByRole("region", {
+    name: "Transcript",
+    exact: true,
+  });
+  const tile = panel.getByRole("button", { name: `Open image: ${name}` });
+  await expect(tile.locator("img")).toHaveJSProperty("naturalWidth", 72);
+  await tile.click();
+  const dialog = page.getByRole("dialog", { name });
+  for (const surface of [dialog, transcript]) {
+    await expect(surface.getByRole("img", { name, exact: true }))
+      .toHaveJSProperty("naturalWidth", 72);
+  }
+  for (const surface of [dialog, panel, transcript]) {
+    await expect(surface.getByText("Image unavailable", { exact: true }))
+      .toHaveCount(0);
+    await expect(surface.getByRole("button", { name: "Retry", exact: true }))
+      .toHaveCount(0);
+  }
+  expect(requests).toEqual([endpoint.href]);
 });
 
 test.use({ profile: "sessions-tasks", timezoneId: "America/Los_Angeles" });
