@@ -69,7 +69,7 @@ export default function ContextMenu(
       ? []
       : browserContextTargets(
         path,
-        (node) => contextTargets([node]),
+        (node, point) => contextTargets([node], point),
         reason === "pointer" ? anchor : undefined,
       );
     returnFocus = () => {
