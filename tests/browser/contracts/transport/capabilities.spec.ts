@@ -53,7 +53,7 @@ test.describe("core capabilities", () => {
     expect(
       frames.sent.filter(({ frame }) => frame.method === "session.messages")
         .map(({ frame }) => frame.params),
-    ).toEqual([{ sessionID: "tstv1-core" }]);
+    ).toEqual([{ sessionID: "tstv1-core", readOutcome: true }]);
     const allowed = [
       "session.get",
       "session.messages",
