@@ -14,7 +14,7 @@ import { resources } from "./resources.ts";
 import { WsClient } from "./ws-client.ts";
 
 // A fixture assertion of the contract, not a configurable product duration.
-const DEADLINE_MS = 500;
+import { PERMISSION_GRACE_MS } from "../../core/index/entity-states.ts";
 
 export async function permissionGraceScenario() {
   const { oc, fake } = await nativeFixture({ bash: "ask" });
@@ -147,8 +147,8 @@ export async function permissionGraceScenario() {
               10_000,
             );
             requestID = pending!.keys[0];
-            clock.advanceTo(DEADLINE_MS - 1);
-          } else if (requestID && clock.now() === DEADLINE_MS - 1) {
+            clock.advanceTo(PERMISSION_GRACE_MS - 1);
+          } else if (requestID && clock.now() === PERMISSION_GRACE_MS - 1) {
             if (action === "permission-grace-settled") {
               // The spec already witnessed the exact native removal. Join the
               // index update too; V1's empty inventory need not be fresh.
@@ -166,7 +166,7 @@ export async function permissionGraceScenario() {
                 throw new Error("Permission grace request no longer pending");
               }
             } else throw new Error("Unknown permission grace step");
-            clock.advanceTo(DEADLINE_MS);
+            clock.advanceTo(PERMISSION_GRACE_MS);
           } else throw new Error("Out-of-order permission grace step");
           // Inbox publishes its synchronous clock effects in a microtask.
           await Promise.resolve();
