@@ -8,6 +8,7 @@ import {
   type ContentClock,
   ContentDeliveryDiagnostics,
   type HeldMessageWindow,
+  isTranscriptSuperseded,
   type LatestPrompt,
   type LoadCoverage,
   MESSAGE_PAGE_SIZE,
@@ -15,10 +16,14 @@ import {
   type MessageCursor,
   type MessagePage,
   type MessagePolicy,
+  supersededTranscript,
   type TranscriptDelta,
   transcriptInvalidationOwner,
   type TranscriptOwnerKey,
   type TranscriptPosition,
+  type TranscriptReadOutcome,
+  type TranscriptReadWitness,
+  type TranscriptSuperseded,
   type TranscriptVersion,
 } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
@@ -254,7 +259,11 @@ export function createTranscript(
     readNotice?.();
     readNotice = undefined;
   };
-  const reportReadFailure = (cause: unknown, actionLabel: string) => {
+  type FailedRead = Extract<TranscriptReadOutcome<never>, { kind: "failed" }>;
+  const reportReadFailure = (
+    { reason: cause }: FailedRead,
+    actionLabel: string,
+  ) => {
     readNotice?.();
     readNotice = reportOperation?.(
       operationFailure(cause, {
@@ -429,7 +438,9 @@ export function createTranscript(
     const requestSignal = AbortSignal.any([signal, deadline]);
     const sidecar = connection(target.sidecarId), rpc = sidecar.rpc;
     const intent = rpc.intent();
-    const early = Promise.withResolvers<MessagePage & { load: LoadCoverage }>();
+    const early = Promise.withResolvers<
+      TranscriptReadOutcome<MessagePage & { load: LoadCoverage }>
+    >();
     let pending: NonNullable<typeof boundaryRead> | undefined;
     // Atomic body delivery may paint early, but the admitted native read owns
     // its slot through metadata coverage. Otherwise warm bodies admit an
@@ -444,23 +455,29 @@ export function createTranscript(
           before,
           revision: -1,
           prompt: state.latestPrompt?.id,
-          deliver: early.resolve,
+          deliver: (value) => early.resolve({ kind: "current", value }),
         };
         boundaryRead = request;
         return rpc.call("session.messages", {
           sessionID: target.sessionID,
           before,
+          ...(sidecar.transcriptReadOutcomes ? { readOutcome: true } : {}),
           ...(retryRecovery ? { retryRecovery: true } : {}),
         }, { intent, signal: requestSignal }).then((page) => {
           if (requestSignal.aborted || boundaryRead !== request) {
-            early.reject(
-              requestSignal.reason ??
+            early.resolve({
+              kind: "failed",
+              reason: requestSignal.reason ??
                 new DOMException("Message boundary was replaced", "AbortError"),
-            );
+            });
             return;
           }
-          if (!request.streamed) early.resolve(page);
-          else {
+          if (isTranscriptSuperseded(page)) {
+            if (request.streamed) reconcileSuperseded(page);
+            else early.resolve(page);
+          } else if (!request.streamed) {
+            early.resolve({ kind: "current", value: page });
+          } else {
             request.complete = page;
             finishCoverage();
           }
@@ -479,9 +496,10 @@ export function createTranscript(
               "History is taking longer than expected. Retry messages.",
             )
             : error;
-          if (!pending?.streamed) early.reject(cause);
+          const failed: FailedRead = { kind: "failed", reason: cause };
+          if (!pending?.streamed) early.resolve(failed);
           else if (!signal.aborted && boundaryRead === pending) {
-            reportReadFailure(cause, "Loading messages");
+            reportReadFailure(failed, "Loading messages");
             if (readFacts) readStage("ready", readFacts.generation);
             setState((draft) => {
               draft.load = undefined;
@@ -833,7 +851,6 @@ export function createTranscript(
   // It is not a metadata read, page or content clock.
   let creation = false;
   let creationHasMessage = false;
-  let initialResync = false;
   let authority: TranscriptVersion | undefined,
     minimum: TranscriptVersion | undefined;
   let minimumOwner: TranscriptOwnerKey | undefined;
@@ -845,7 +862,62 @@ export function createTranscript(
     };
   }
   let nativeConnected = true;
-  let retriedVersion: TranscriptVersion | undefined;
+  let requestedWitness: TranscriptReadWitness | undefined;
+  let scheduledWitness: TranscriptReadWitness | undefined;
+
+  function witnessAdvanced(
+    value: TranscriptReadWitness,
+    previous?: TranscriptReadWitness,
+  ): boolean {
+    if (!previous) return true;
+    const order = compareOwnedTranscriptVersion(
+      value.owner,
+      value.version,
+      previous.owner,
+      previous.version,
+    );
+    return order === undefined || order > 0 || order === 0 && !!value.clock &&
+        !!previous.clock && (value.clock.epoch !== previous.clock.epoch ||
+          value.clock.seq > previous.clock.seq);
+  }
+
+  /** Discard only the replaced acquisition. The accepted projection stays visible. */
+  function reconcileSuperseded(
+    result: TranscriptSuperseded,
+    after?: () => Promise<void>,
+  ): void {
+    const key = transcriptInvalidationOwner({
+      ...result.owner,
+      version: result.version,
+    }, readOwner(state.info?.owner));
+    if (!key) return;
+    const pending = scheduledWitness;
+    const value = minimum && minimumOwner && (compareOwnedTranscriptVersion(
+          key,
+          result.version,
+          minimumOwner,
+          minimum,
+        ) ?? 0) < 0
+      ? { owner: minimumOwner, version: minimum }
+      : { ...result, owner: key };
+    minimum = value.version;
+    minimumOwner = value.owner;
+    if (!witnessAdvanced(value, pending ?? requestedWitness)) return;
+    scheduledWitness = value;
+    if (pending) return;
+    const lifetime = generation;
+    queueMicrotask(() => {
+      if (lifetime !== generation || !selected || !scheduledWitness) return;
+      const latest = scheduledWitness;
+      scheduledWitness = undefined;
+      if (!witnessAdvanced(latest, requestedWitness)) return;
+      void reacquireNewest("resync", false, latest).then(() => {
+        if (
+          lifetime === generation && !fetching && !missing && !scheduledWitness
+        ) return after?.();
+      });
+    });
+  }
   let attentionReads: {
     events: Map<string, ContentOp>;
     bytes: number;
@@ -1092,7 +1164,6 @@ export function createTranscript(
     hasBaseline = true;
     uninterruptedLive = true;
     creation = false;
-    initialResync = false;
     setState((draft) => {
       const { deleted } = acquired.head(page, held, { same });
       projection.reconcile(items, page);
@@ -1151,7 +1222,11 @@ export function createTranscript(
       });
     }
   };
-  const reacquireNewest = async (cause: NewestCause, retryRecovery = false) => {
+  const reacquireNewest = async (
+    cause: NewestCause,
+    retryRecovery = false,
+    witness?: TranscriptReadWitness,
+  ) => {
     if (!selected) return;
     if (!policy()) return;
     clearTimeout(retry);
@@ -1171,7 +1246,10 @@ export function createTranscript(
       return;
     }
     const recovering = missing;
-    initialResync = false;
+    requestedWitness = witness ??
+      (minimum && minimumOwner
+        ? { owner: minimumOwner, version: minimum, clock: state.clock }
+        : undefined);
     const target = selected, id = generation, request = ++load;
     const progressGeneration = `${id}:${request}`;
     readLabel = "Loading messages";
@@ -1199,7 +1277,7 @@ export function createTranscript(
     });
     try {
       refreshAttention();
-      const page = await readBoundary(
+      const outcome = await readBoundary(
         undefined,
         abort.signal,
         retryRecovery,
@@ -1208,6 +1286,13 @@ export function createTranscript(
         },
       );
       if (!current(id, request)) return;
+      if (outcome.kind === "superseded") {
+        fetching = false;
+        reconcileSuperseded(outcome);
+        return;
+      }
+      if (outcome.kind === "failed") throw outcome.reason;
+      const page = outcome.value;
       const messages = page.items;
       if (boundaryRead) {
         boundaryRead.deliver = undefined;
@@ -1224,10 +1309,11 @@ export function createTranscript(
             minimum,
           ) ?? 0) < 0
       ) {
-        initialResync = retriedVersion === undefined ||
-          compareTranscriptVersion(retriedVersion, minimum) < 0;
-        retriedVersion = minimum;
-        throw new Error("Message authority was invalidated during baseline");
+        fetching = false;
+        reconcileSuperseded(
+          supersededTranscript({ owner: minimumOwner, version: minimum }),
+        );
+        return;
       }
       if (
         page.sessionID !== target.sessionID ||
@@ -1242,11 +1328,27 @@ export function createTranscript(
           // are still in flight. The new read's marker fences those frames;
           // matching-epoch frames and everything after it still prove continuity.
           if (at < replayStart) continue;
-          throw new Error("Message epoch changed during baseline");
+          fetching = false;
+          reconcileSuperseded(
+            supersededTranscript({
+              owner: readOwner(page.session.owner),
+              version: page.version,
+              clock: frame.clock,
+            }),
+          );
+          return;
         }
         if (frame.clock.seq <= nextClock.seq) continue;
         if (frame.clock.seq !== nextClock.seq + 1) {
-          throw new Error("Message baseline has a gap");
+          fetching = false;
+          reconcileSuperseded(
+            supersededTranscript({
+              owner: readOwner(page.session.owner),
+              version: page.version,
+              clock: frame.clock,
+            }),
+          );
+          return;
         }
         nextClock = frame.clock;
         replay.push(frame);
@@ -1269,15 +1371,13 @@ export function createTranscript(
       retireReadNotice();
     } catch (error) {
       if (!current(id, request)) return;
-      reportReadFailure(error, "Loading messages");
+      reportReadFailure({ kind: "failed", reason: error }, "Loading messages");
       // A replaced read never reaches this lifetime's failure path.
       if (cause === "recovery") recoveryAttempted = true;
       buffer = [];
       bufferBytes = 0;
       fetching = false;
       missing = true;
-      const resynced = initialResync;
-      initialResync = false;
       setState((draft) => {
         draft.loading = false;
         draft.continuity = "missing";
@@ -1286,14 +1386,7 @@ export function createTranscript(
         draft.pageError = draft.error;
       });
       if (isSessionMissing(error)) return;
-      if (resynced) {
-        retriedVersion = minimum;
-        queueMicrotask(() => {
-          if (selected && current(id, request) && !fetching) {
-            void reacquireNewest("resync");
-          }
-        });
-      } else schedule();
+      schedule();
     }
   };
   const resumePosition = (): TranscriptPosition | undefined =>
@@ -1420,7 +1513,7 @@ export function createTranscript(
     resuming = false;
     authority = minimum = undefined;
     minimumOwner = undefined;
-    retriedVersion = undefined;
+    requestedWitness = scheduledWitness = undefined;
     acquired.clear();
     // Body acquisition can reset without retiring the tab's interaction scope.
     // Deletion and stop own retirement of disclosure choices and anchors.
@@ -1430,7 +1523,6 @@ export function createTranscript(
     fetching = false;
     hasBaseline = false;
     uninterruptedLive = false;
-    initialResync = false;
     attentionReads = undefined;
     setState((draft) => {
       draft.selection = selection;
@@ -2013,20 +2105,23 @@ export function createTranscript(
           return;
         }
         if (fetching && !hasBaseline) {
-          initialResync = true;
           return;
         }
         clock = undefined;
         uninterruptedLive = false;
         sources.invalidate();
         missing = true;
-        void reacquireNewest("invalidated");
+        void reacquireNewest("invalidated", false, {
+          owner: key,
+          version: minimum,
+        });
         return;
       }
       if (frame.t === "welcome") {
         uninterruptedLive = false;
-        minimum = retriedVersion = undefined;
+        minimum = undefined;
         minimumOwner = undefined;
+        requestedWitness = scheduledWitness = undefined;
         resuming =
           connection(sidecarId).resumingTranscript?.(target.sessionID) ?? false;
         if (!resuming) {
@@ -2274,23 +2369,30 @@ export function createTranscript(
           }`;
           readLabel = "Loading earlier messages";
           readStage("queued", progressGeneration);
-          const page = await readBoundary(
+          const outcome = await readBoundary(
             before,
             controller!.signal,
             false,
             () => {
               readStage("reading", progressGeneration);
             },
-          ).catch((error) => {
-            if (boundary.current()) throw error;
-          });
+          );
           if (!current(id, request)) return;
-          if (!page || !boundary.current()) {
+          if (!boundary.current()) {
             boundary.release();
             lease = acquired.leasePage();
             repair = !lease && acquired.frontier === undefined;
             continue;
           }
+          if (outcome.kind === "superseded") {
+            reconcileSuperseded(
+              outcome,
+              () => paginate(gapKey, requested, until, limit - i),
+            );
+            return;
+          }
+          if (outcome.kind === "failed") throw outcome.reason;
+          const page = outcome.value;
           if (boundaryRead) boundaryRead.deliver = undefined;
           if (page.load && !coverage(page.load)) {
             throw new Error("Invalid message coverage");
@@ -2298,17 +2400,28 @@ export function createTranscript(
           if (
             page.sessionID !== target.sessionID ||
             page.from.epoch !== page.clock.epoch ||
-            page.from.seq > page.clock.seq ||
-            page.clock.epoch !== clock?.epoch || !authority ||
-            compareTranscriptVersion(page.version, authority) !== 0
+            page.from.seq > page.clock.seq
           ) {
-            invalidate();
-            return;
+            throw new Error("Invalid earlier message page");
           }
           if (
+            page.clock.epoch !== clock?.epoch || !authority ||
+            (compareOwnedTranscriptVersion(
+                readOwner(page.session.owner),
+                page.version,
+                readOwner(state.info?.owner),
+                authority,
+              ) ?? -1) !== 0 ||
             mutationEpoch === page.clock.epoch && page.clock.seq < mutationFloor
           ) {
-            invalidate();
+            reconcileSuperseded(
+              supersededTranscript({
+                owner: readOwner(page.session.owner),
+                version: page.version,
+                clock: clock ?? page.clock,
+              }),
+              () => paginate(gapKey, requested, until, limit - i),
+            );
             return;
           }
           const pageIDs = new Set(page.items.map(({ id }) => id));
@@ -2415,7 +2528,10 @@ export function createTranscript(
             current(id, request) && state.retryOlderPage === retry
               ? paginate(failedGap, requested, undefined, 1, cursor)
               : Promise.resolve();
-          reportReadFailure(error, "Loading earlier messages");
+          reportReadFailure(
+            { kind: "failed", reason: error },
+            "Loading earlier messages",
+          );
           setState((draft) => {
             draft.paging = false;
             draft.error = failureValue(error);

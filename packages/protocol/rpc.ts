@@ -384,9 +384,14 @@ export interface RpcMethods
   };
   "session.messages": {
     params: import("./transcript.ts").MessagePageInput;
-    result: import("./transcript.ts").MessagePage & {
-      load: import("./session-list.ts").LoadCoverage;
-    };
+    result:
+      & (
+        | import("./transcript.ts").MessagePage
+        | import("./transcript.ts").TranscriptSuperseded
+      )
+      & {
+        load: import("./session-list.ts").LoadCoverage;
+      };
   };
   "session.create": {
     params: { directory: string; title?: string; parentID?: string };

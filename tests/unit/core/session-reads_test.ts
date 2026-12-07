@@ -9,6 +9,7 @@ import { startInstance } from "../../../core/service.ts";
 import { fixturePage } from "../../support/message-pages.ts";
 import { test } from "../../support/resources.ts";
 import { WsClient } from "../../support/ws-client.ts";
+import { TranscriptReadRace } from "@otk/harness";
 import { cfg, fixture } from "./support.ts";
 
 const directory = "/project";
@@ -137,6 +138,53 @@ async function socket(port: number) {
   await client.connect();
   return client;
 }
+
+test("a native transcript race settles the read without a public failure", async () => {
+  const config = await settings(), item = row("superseded", 1);
+  const host = backend("host", [item]);
+  const read = host.harness.core.listMessages;
+  const version = { generation: 1, revision: 0 };
+  const clock = { epoch: "current", seq: 0 };
+  host.harness.core.listMessages = (sessionID, options, signal) =>
+    options.before
+      ? Promise.reject(
+        new TranscriptReadRace({ owner: { sessionID }, version, clock }),
+      )
+      : read(sessionID, options, signal);
+  const instances = new InstanceRegistry(
+    { id: "host", kind: "fixture" },
+    host.harness,
+  );
+  const app = await startApplication(config, instances, config.state.path);
+  try {
+    host.sink.indexUpsert(item);
+    const client = await socket(app.server.addr.port);
+    const result = await client.rpc<RpcResult<"session.messages">>(
+      "session.messages",
+      {
+        sessionID: item.id,
+        before: "retired-cursor",
+        readOutcome: true,
+      },
+    );
+    assertEquals("kind" in result ? result.kind : undefined, "superseded");
+    assertEquals("owner" in result ? result.owner : undefined, {
+      instanceID: "host",
+      sessionID: item.id,
+    });
+    assertEquals(result.version, version);
+    assertEquals(result.clock, clock);
+    assertEquals(
+      client.frames.filter((frame) =>
+        frame.t === "error" || frame.t === "request.rejected" ||
+        frame.t === "request.result" && !frame.outcome.ok
+      ),
+      [],
+    );
+  } finally {
+    await app.stop();
+  }
+});
 
 test("a producer reset reaches only its admitted transcript subscriptions", async () => {
   const config = await settings();

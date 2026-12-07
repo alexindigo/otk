@@ -12,6 +12,7 @@ import {
   type TranscriptPosition,
   type TranscriptVersion,
 } from "@otk/protocol";
+import { TranscriptCaptureRace } from "./transcript-read.ts";
 interface Capture {
   events: ClockedContent[];
   bytes: number;
@@ -177,9 +178,9 @@ export class ContentReplay {
     return {
       from,
       seal: () => {
-        if (capture.error) throw new Error(capture.error);
+        if (capture.error) throw new TranscriptCaptureRace(capture.error);
         if (released || this.#sessions.get(id) !== session) {
-          throw new Error("capture-stale");
+          throw new TranscriptCaptureRace("capture-stale");
         }
         const events = capture.events;
         session.captures.delete(capture);

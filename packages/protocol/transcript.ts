@@ -36,6 +36,31 @@ export interface TranscriptOwnerKey {
   sessionID: string;
   instanceID?: string;
 }
+export interface TranscriptReadWitness {
+  owner: TranscriptOwnerKey;
+  version: TranscriptVersion;
+  clock?: ContentClock;
+}
+export interface TranscriptSuperseded extends TranscriptReadWitness {
+  kind: "superseded";
+}
+export type TranscriptReadOutcome<T> =
+  | { kind: "current"; value: T }
+  | TranscriptSuperseded
+  | { kind: "failed"; reason: unknown };
+
+export function supersededTranscript(
+  witness: TranscriptReadWitness,
+): TranscriptSuperseded {
+  return { kind: "superseded", ...witness };
+}
+
+export function isTranscriptSuperseded(
+  value: unknown,
+): value is TranscriptSuperseded {
+  return typeof value === "object" && value !== null &&
+    "kind" in value && value.kind === "superseded";
+}
 export function compareOwnedTranscriptVersion(
   owner: TranscriptOwnerKey,
   candidate: TranscriptVersion,
@@ -164,6 +189,8 @@ export interface MessagePage {
 export interface MessagePageInput {
   sessionID: string;
   before?: MessageCursor;
+  /** Request typed read settlements when the sidecar offers them. */
+  readOutcome?: true;
   /** Explicit user retry, never implied by paging or baseline acquisition. */
   retryRecovery?: boolean;
 }
