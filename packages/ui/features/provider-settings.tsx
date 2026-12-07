@@ -239,6 +239,21 @@ function ProviderListSettings(props: {
                 integration
               />
             </div>
+            <Show when={row().integration.mismatch}>
+              {(issue) => (
+                <ProviderMismatch
+                  issue={issue()}
+                  connect={() =>
+                    commands.run("dialog.open", {
+                      id: "provider-connect",
+                      input: capture({
+                        ...row().integration,
+                        methods: [issue().method],
+                      }),
+                    })}
+                />
+              )}
+            </Show>
             <For
               each={row().otherAccounts}
               keyed={(account) =>
@@ -279,6 +294,31 @@ function ProviderListSettings(props: {
         </div>
       </Show>
     </>
+  );
+}
+
+function ProviderMismatch(props: {
+  issue: NonNullable<ProviderIntegration["mismatch"]>;
+  connect(): Promise<unknown>;
+}) {
+  const { commands } = useCommandPorts();
+  const open = ownedAction("providers.connect-other-way", props.connect);
+  const action = commands.control(open.commandId, undefined, {
+    target: { label: props.issue.agent },
+    shown: () => true,
+    unshown: "The provider dialog did not open.",
+    recovery: "Select Sign in the other way again.",
+  });
+  return (
+    <div class="otk-provider-mismatch">
+      <p>
+        {props.issue.agent}'s model {props.issue.model}{" "}
+        isn't available with this sign-in
+      </p>
+      <ActionButton class="otk-pill" action={action}>
+        Sign in the other way
+      </ActionButton>
+    </div>
   );
 }
 
@@ -360,13 +400,11 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
     input.integration.name,
     { list: input.list, integration: input.integration },
   );
-  const methods = input.integration.methods;
-  const [choice, choose] = createSignal("0");
-  const method = () => methods[Number(choice())];
-  const external = createMemo(() => signIn.externalView(method()));
+  // The provider owner projects one method; the dialog performs that action.
+  const method = input.integration.methods[0];
+  const external = createMemo(() => signIn.externalView(method));
   createEffect(() => {
-    const chosen = method();
-    return chosen?.kind === "external" ? chosen.id : undefined;
+    return method?.kind === "external" ? method.id : undefined;
   }, signIn.external);
   const complete = () =>
     signIn.state.phase === "complete" || external()?.complete;
@@ -434,16 +472,6 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
         when={signIn.state.phase === "idle" ||
           signIn.state.phase === "failed" || signIn.state.phase === "expired"}
       >
-        <Select
-          label="Connection method"
-          options={methods.map((m, i) => ({
-            value: String(i),
-            label: m.label,
-          }))}
-          value={choice()}
-          onValue={choose}
-          readonly={signIn.state.pending || !!signIn.state.terminal}
-        />
         <Show when={external()}>
           {(status) => (
             <>
@@ -481,7 +509,7 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
             </div>
           )}
         </Show>
-        <Show when={method()} keyed>
+        <Show when={method} keyed>
           {(current) => (
             <Show when={current.kind !== "external" || external()?.action}>
               <ProviderInputs
