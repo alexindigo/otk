@@ -280,20 +280,19 @@ export function createSessionActions(o: {
         stop,
       ));
     }
-    if (accepted && stop) {
+    if (accepted && stop && recovery) {
       const finish = (run: () => void) => () => {
         run();
         o.sendNotice?.(target, messageID);
       };
       o.sendNotice?.(target, messageID, {
         kind: "info",
-        text: recovery
-          ? "Stopped before it started. Draft kept separately."
-          : "Stopped before it started. Your message is back in the composer.",
-        action: recovery &&
-          { label: "Recover draft", run: finish(recovery.run) },
-        secondaryAction: recovery &&
-          { label: "Discard draft", run: finish(recovery.discard) },
+        text: "Stopped before it started. Draft kept separately.",
+        action: { label: "Recover draft", run: finish(recovery.run) },
+        secondaryAction: {
+          label: "Discard draft",
+          run: finish(recovery.discard),
+        },
       });
     }
     return accepted;

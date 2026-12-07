@@ -536,7 +536,7 @@ export class NotificationTriggers {
         );
       }
     }
-    if (failure) {
+    if (failure?.kind === "error") {
       const retained = this.#outcomes.get(id);
       // Preserve the receipt for a live terminal upgrade. The hub replaces
       // it quietly only if still current; an independent failure has its ID.

@@ -77,22 +77,14 @@ Deno.test("server notes are selected from continuity and use one action and dism
     "updated:protocol:protocol-999",
   );
   const restart = { instance: "two", updated: false };
-  assertEquals(note({ kind: "live", restarted: restart }), {
-    id: "server/x",
-    kind: "info",
-    title: "OTK server restarted",
-    body: "Reconnected",
-    dismissalKey: "restarted:two",
-    actions: [],
-  });
+  assertEquals(note({ kind: "live", restarted: restart }), undefined);
   assertEquals(
-    note({ kind: "live", restarted: restart }, false)?.title,
-    "Lab restarted",
+    note({ kind: "live", restarted: restart }, false),
+    undefined,
   );
   assertEquals(
-    note({ kind: "live", restarted: { ...restart, updated: true } }, false)
-      ?.title,
-    "Lab was updated",
+    note({ kind: "live", restarted: { ...restart, updated: true } }, false),
+    undefined,
   );
 });
 

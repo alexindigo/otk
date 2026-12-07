@@ -36,7 +36,6 @@ import {
   failureValue,
   feedbackError,
   operationFailure,
-  operationNotice,
 } from "./failure-features.ts";
 import type { ContentOp, ContentSession, Message, Part } from "@otk/protocol";
 import { isAttentionOp, isCancellation } from "@otk/protocol";
@@ -303,6 +302,7 @@ export function createTranscript(
   }
   const reportNotices = (info: ContentSession) => {
     for (const notice of info.notices ?? []) {
+      if (notice.code === "queued-messages.unsupported") continue;
       const options = {
         facts: {
           target: { ...target, directory: info.directory, label: info.title },
@@ -310,15 +310,7 @@ export function createTranscript(
         severity: "quiet" as const,
       };
       const cause = new RequestFailure(notice);
-      reportOperation?.(
-        notice.code === "queued-messages.unsupported"
-          ? operationNotice("info", "Queued messages unavailable", {
-            ...options,
-            cause,
-            occurrence: notice.diagnosticID,
-          })
-          : operationFailure(cause, options),
-      );
+      reportOperation?.(operationFailure(cause, options));
     }
   };
   const requests = connection(target.sidecarId).attention;

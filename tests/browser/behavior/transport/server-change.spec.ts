@@ -411,17 +411,14 @@ for (const [theme, preference] of Object.entries(themes)) {
         target: "sidecar",
       });
       const toast = page.locator(serverToast);
-      await expect(toast).toHaveCount(1, { timeout: 20_000 });
+      await expect.poll(() => welcomes.at(-1)?.instance, { timeout: 20_000 })
+        .not.toBe(first.instance);
       expect(welcomes.at(-1)?.build).toBe(first.build);
       expect(welcomes.at(-1)?.instance).not.toBe(first.instance);
-      await expect(toast).toContainText("OTK server restarted");
-      await expect(toast).toContainText("Reconnected");
-      await expect(toast.getByRole("button", { name: "Reload" })).toHaveCount(
-        0,
-      );
+      await expect(toast).toHaveCount(0);
       await expect(page.locator("body")).not.toContainText("OTK was updated");
       await shot(page, info, "restarted", theme);
-      await expect(toast).toHaveCount(0, { timeout: 8000 });
+      await expect(toast).toHaveCount(0);
       expect(state.documents).toBe(documents);
     },
   );

@@ -87,13 +87,6 @@ export function createFailurePresenter(): FailurePresenter {
     kind: "info",
     text: "Sending makes the revert permanent",
   }));
-  presenter.register(
-    "storage.recovered",
-    () => ({
-      kind: "info",
-      text: "Observation was interrupted; current state is being refreshed.",
-    }),
-  );
   const contribute = (codes: string[], text: string, field?: string) => {
     for (const code of codes) {
       presenter.register(code, () => ({ kind: "error", text, field }));
@@ -572,24 +565,12 @@ export function storageFailureNote(
   sidecarId: string,
   state: import("@otk/protocol").StorageState,
 ): Note | undefined {
-  const failure = state.degraded ? state.failure : state.gap
-    ? {
-      code: "storage.recovered",
-      retry: "none" as const,
-      diagnosticID: `storage-recovered-${state.gap}`,
-    }
-    : undefined;
+  const failure = state.degraded ? state.failure : undefined;
   if (!failure) return;
   const note = operationFailureNote(
-    state.degraded
-      ? operationFailure(new RequestFailure(failure), {
-        facts: { target: { sidecarId } },
-      })
-      : operationNotice("info", "Storage is available again", {
-        cause: new RequestFailure(failure),
-        occurrence: failure.diagnosticID,
-        facts: { target: { sidecarId } },
-      }),
+    operationFailure(new RequestFailure(failure), {
+      facts: { target: { sidecarId } },
+    }),
   );
   return note &&
     {
