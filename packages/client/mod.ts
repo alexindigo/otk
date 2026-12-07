@@ -313,6 +313,12 @@ export {
   createExecutionEditor,
   type ExecutionEditor,
 } from "./execution-editor.ts";
+export {
+  type ProjectSigning,
+  type Signing,
+  signingDefaultScope,
+  type SigningPickerView,
+} from "./signing.ts";
 export type { ExecutionIndicator } from "./execution-owner.ts";
 export type {
   PendingCreationTarget,

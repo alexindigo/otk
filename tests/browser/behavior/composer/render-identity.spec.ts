@@ -667,6 +667,27 @@ async function eventMatrix(
     }),
   );
   const conflicts = '[data-note][data-kind="conflict"]';
+  add("signing", function signingFrame(i) {
+    const current = captured("signing").at(-1);
+    return {
+      t: "signing",
+      revision: (current?.revision ?? 0) + i + 1,
+      installation: current?.installation ?? { id: "isolated-render-test" },
+      sources: [],
+      keys: [],
+      pool: [],
+      policy: [],
+    };
+  });
+  add("signing.conflict", function signingConflict() {
+    return {
+      t: "signing.conflict",
+      survivor: "surviving-project",
+      retired: "retired-project",
+      kept: "inherit",
+      discarded: { holderID: "isolated-render-test", fingerprint: "test-key" },
+    };
+  });
   add(
     "execution.conflict",
     (i) => ({
@@ -939,6 +960,8 @@ async function eventMatrix(
     "projects.order": true,
     "programs": true,
     "execution.conflict": true,
+    "signing": true,
+    "signing.conflict": true,
     "storage": true,
     "catalog.snapshot": true,
     "catalog.chunk": true,

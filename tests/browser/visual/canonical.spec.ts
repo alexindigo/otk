@@ -154,11 +154,18 @@ async function captureCanonical(
   });
   const page = await newPage();
   const view = viewConversation(page);
+  const settingsBody = page.locator(".otk-settings-body");
   const regions = {
     "primary-cta": () => {
       if (!canonicalCta(scene)) throw new Error(`No CTA locator for ${scene}`);
       return ctaControl(page, scene);
     },
+    "settings-scroll-content": () => settingsBody,
+    "scrollbar-thumb": () =>
+      (scene === "cta-save-project"
+        ? page.getByRole("dialog", { name: /^Project settings:/ })
+        : page.locator(".otk-scroll-frame:has(> .otk-settings-body)"))
+        .locator(".otk-scroll-track-y:not([hidden]) > .otk-scroll-thumb"),
     "composer-toolbar": () => prompt(page).locator(".otk-prompt-actions"),
     "composer-input": () => prompt(page).locator(".otk-prompt-field"),
     "composer-frame": () => page.locator(".otk-composer:not([hidden])"),
@@ -307,7 +314,13 @@ async function captureCanonical(
     );
   const projectVisit = () => projectRow().locator(".otk-project-visit time");
   if (canonicalCta(scene)) {
-    return await shot(["primary-cta"], () =>
+    const registered = registry.frames[`${scene}@${width}`];
+    const ids: Region[] = ["primary-cta"];
+    if (registered["settings-scroll-content"]) {
+      ids.push("settings-scroll-content");
+    }
+    if (registered["scrollbar-thumb"]) ids.push("scrollbar-thumb");
+    return await shot(ids, () =>
       openCtaScene(
         page,
         state,

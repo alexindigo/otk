@@ -22,6 +22,7 @@ export interface LaunchSnapshot {
   readonly containerPort?: number;
   readonly password: string;
   readonly stopped: boolean;
+  readonly signing?: { readonly compatibility: boolean };
 }
 
 export const snapshotFile = (data: string) => join(data, "otk/launch.json");
@@ -47,9 +48,12 @@ export async function loadSnapshot(
       containerPort,
       password,
       stopped,
+      signing,
     } = JSON.parse(await Deno.readTextFile(path));
     if (
-      schema !== 1 || typeof home !== "string" ||
+      (schema !== 1 && schema !== 2) || typeof home !== "string" ||
+      (schema === 1 && signing !== undefined) ||
+      (schema === 2 && typeof signing?.compatibility !== "boolean") ||
       (id !== undefined && !validContainerID(id)) ||
       !Number.isInteger(port) || port < 0 || port > 65535 ||
       (port === 0 && containerPort === undefined) ||
@@ -72,6 +76,7 @@ export async function loadSnapshot(
       containerPort,
       password,
       stopped,
+      ...(signing ? { signing } : {}),
     };
   } catch (error) {
     if (error instanceof Deno.errors.NotFound) return undefined;
@@ -87,7 +92,7 @@ export function saveSnapshot(snapshot: LaunchSnapshot): Promise<void> {
   return writePrivate(
     snapshotFile(config.data),
     JSON.stringify({
-      schema: 1,
+      schema: snapshot.signing ? 2 : 1,
       template: templateOf(config),
       home: config.home,
       ...generation,
@@ -97,7 +102,7 @@ export function saveSnapshot(snapshot: LaunchSnapshot): Promise<void> {
 
 /** An immutable Podman label binds the container to the recipe that launched it. */
 export async function launchFingerprint(
-  { config, port, containerPort, password }: LaunchSnapshot,
+  { config, port, containerPort, password, signing }: LaunchSnapshot,
 ) {
   return new Uint8Array(
     await crypto.subtle.digest(
@@ -109,6 +114,7 @@ export async function launchFingerprint(
         containerPort ?? port,
         password,
         validateContainerTemplate(templateOf(config), config.name),
+        ...(signing ? [2, signing.compatibility] : []),
       ])),
     ),
   ).toHex();

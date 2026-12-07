@@ -22,6 +22,8 @@ import {
   savedBranchesMigrations,
   Seen,
   seenMigrations,
+  signingMigrations,
+  SigningStore,
   Tasks,
   tasksMigrations,
 } from "@otk/store";
@@ -43,6 +45,7 @@ import {
   RpcRegistry,
 } from "../../../core/mod.ts";
 import { InboxFeature } from "../../../core/features/inbox.ts";
+import { SigningHolder } from "../../../core/features/signing-holder.ts";
 import { NavigationDefault } from "../../../core/features/navigation-default.ts";
 import { InlineImages } from "../../../core/files/inline-images.ts";
 import { test } from "../../support/resources.ts";
@@ -60,6 +63,8 @@ import { cfg, fixture } from "./support.ts";
 import { registerTerminals } from "../../../core/features/terminals.ts";
 import { TerminalHost } from "../../../core/terminals/host.ts";
 import { registerTaskImages } from "../../../core/features/task-images.ts";
+import { SigningPeers } from "../../../core/peers/pool.ts";
+import { WebSocketPeerTransport } from "../../../core/peers/websocket.ts";
 
 const programMethods = [
   "programs.create",
@@ -70,6 +75,11 @@ const programMethods = [
   "programs.auto",
   "programs.container",
   "execution.set",
+  "signing.peers.accept",
+  "signing.peers.add",
+  "signing.peers.remove",
+  "signing.set",
+  "signing.volunteer",
 ] as const;
 
 function navigation(inbox: InboxFeature): NavigationDefault {
@@ -86,6 +96,7 @@ async function composition(withContainerLifecycle = false) {
   const db = new OtkDb(await fixture(), [
     projectsMigrations,
     programsMigrations,
+    signingMigrations,
     tasksMigrations,
     seenMigrations,
     finishesMigrations,
@@ -98,9 +109,19 @@ async function composition(withContainerLifecycle = false) {
     permissionMigrations,
   ], { busyms: 5000 });
   let now = 100;
+  const signing = new SigningStore(db);
+  const holder = new SigningHolder(signing, () => Promise.resolve([]));
   const stores = {
     projects: new Projects(db, () => ++now),
-    programs: new ProgramStore(db),
+    programs: new ProgramStore(db, signing),
+    signing: holder,
+    signingPeers: new SigningPeers(signing, new WebSocketPeerTransport(), {
+      id: holder.id,
+      label: "Inventory fixture",
+      offers: () => [],
+      refresh: () => holder.refresh(),
+      sign: (key, data, flags) => holder.sign(key, data, flags),
+    }),
     tasks: new Tasks(db),
     seen: new Seen(db, () => ++now),
     finishes: new Finishes(db),
@@ -197,6 +218,7 @@ test("metadata feature registrations declare local atomic recovery and volatile 
   ];
   const reads = [
     "execution.get",
+    "signing.state",
     "navigation.default",
     "inbox.get",
     "projects.list",
@@ -527,6 +549,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "projects.templates",
     ...programMethods,
     "execution.get",
+    "signing.state",
     "programs.container.start",
     "programs.container.stop",
     "sessions.seen",
@@ -571,9 +594,9 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       );
     }
     assertEquals(counts, {
-      read: 51,
+      read: 52,
       native: 31,
-      local: 33,
+      local: 38,
       "prepared-local": 13,
       lease: 3,
     });

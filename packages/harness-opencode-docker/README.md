@@ -95,3 +95,11 @@ The command does not start OTK, run Podman, or change the live container. Until
 it is bound, the profile reports **Needs recovery** and is not attached or
 modified. Restart the owning OTK to discover the binding; a running container is
 reattached, and a stopped one waits for explicit use.
+
+### Signing socket pilot
+
+OTK checks each component of the private signing directory without following
+symlinks and checks its ownership marker before creating each randomly named
+Unix socket. A concurrent rename between those checks and creation can still
+redirect creation to another location writable by the OTK user. Race-free socket
+creation is a follow-up after authentication lands.

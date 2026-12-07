@@ -10,6 +10,7 @@ export interface SelectProps {
   tooltip?: string;
   name?: string;
   value?: string;
+  triggerDetail?: string;
   options: readonly {
     value: string;
     label: string;
@@ -29,7 +30,7 @@ export default function Select(props: SelectProps): Element {
   const value = () => props.value ?? props.options[0]?.value ?? "";
   const selected = () => props.options.find((item) => item.value === value());
   const label = () => selected()?.label ?? value();
-  const detail = () => selected()?.detail;
+  const detail = () => props.triggerDetail ?? selected()?.detail;
   const fullLabel = () => [label(), detail()].filter(Boolean).join(": ");
   const paint = () => unsettled(choicePaint(!!props.unsettled));
   return (

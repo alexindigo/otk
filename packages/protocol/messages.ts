@@ -88,6 +88,8 @@ type ServerMessage =
   | import("./project-order.ts").ProjectOrderFrame
   | import("./programs.ts").ProgramsFrame
   | import("./programs.ts").ExecutionConflict
+  | import("./signing.ts").SigningFrame
+  | import("./signing.ts").SigningConflict
   | import("./session-list.ts").LoadChunk
   | { t: "sessions.changed"; directory: string }
   | { t: "providers.changed"; instance?: string }
