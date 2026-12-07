@@ -8,6 +8,7 @@ import {
   createUiRegistries,
   DialogHost,
   Palette,
+  registerCommandDialogs,
   registerOtkThemes,
   registerTaskDialogs,
   ThemeEngine,
@@ -36,6 +37,7 @@ if (server) {
   await connection.connect();
 }
 registerTaskDialogs(ui.dialogs);
+registerCommandDialogs(ui.dialogs);
 const events: string[] = [],
   closes: (() => void)[] = [],
   dismissCloses: (() => void)[] = [],
@@ -83,6 +85,14 @@ const driver = {
   theme: (id: string) => theme.commit(id),
   finish: () => finish?.(),
   close: () => commands.run("dialog.close"),
+  openForkConfirmation(message: string) {
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    void commands.run("dialog.open", {
+      id: "confirm-action",
+      input: { title: "Fork session?", message, action: "Fork", resolve },
+    }).catch(() => resolve(false));
+    void promise.then((accepted) => events.push(`fork:${accepted}`));
+  },
   probe: (name: string) =>
     commands.run<{ close(): void }>("dialog.open", {
       id: "probe",
