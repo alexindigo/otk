@@ -96,11 +96,21 @@ export function bindSourceSelectionCopy(): () => void {
     ) return;
     const text = sourceSelectionText(selection);
     if (text === undefined) return;
-    event.clipboardData.setData("text/plain", text);
+    writeClipboardData(event.clipboardData, text);
     event.preventDefault();
   };
   document.addEventListener("copy", copy);
   return () => document.removeEventListener("copy", copy);
+}
+
+/** Native Copy/Cut already owns permission and the browser's clipboard event. */
+export function writeClipboardData(
+  data: Pick<DataTransfer, "setData"> | null | undefined,
+  value: string,
+): boolean {
+  if (!data) return false;
+  data.setData("text/plain", value);
+  return true;
 }
 
 /** Optional shortcut read. Native paste remains available when unavailable or
@@ -116,19 +126,61 @@ export async function readText(): Promise<string | undefined> {
 
 /** One browser write boundary. Rejections are structured FP1 failures so every
  * existing action surface can display action, target, reason and next step. */
-export async function copyText(
+export function copyText(
   value: string,
   context?: { actionLabel: string; target: string; recovery: string },
 ): Promise<void> {
-  let cause: unknown;
-  if (globalThis.isSecureContext && navigator.clipboard?.writeText) {
+  const secure = globalThis.isSecureContext;
+  const clipboard = navigator.clipboard;
+  const focused = document.hasFocus();
+  const fallback = (cause?: unknown) => {
     try {
-      await navigator.clipboard.writeText(value);
-      return;
+      if (copyWithTextarea(value)) return Promise.resolve();
     } catch (error) {
-      cause = error;
+      cause ??= error;
     }
+    const failure = new RequestFailure({
+      code: "clipboard.unavailable",
+      retry: "new-intent",
+      diagnosticID: randomID(),
+      facts: {
+        actionLabel: context?.actionLabel ?? "Copy",
+        target: { label: context?.target ?? "Selected source" },
+        reason: clipboardFailureReason({ secure, focused, cause }),
+        recovery: context?.recovery ??
+          "Select the source text and press Ctrl+C (Cmd+C on macOS).",
+      },
+    });
+    failure.cause = cause;
+    return Promise.reject(failure);
+  };
+  try {
+    if (secure && clipboard?.writeText) {
+      return clipboard.writeText(value).catch(fallback);
+    }
+  } catch (cause) {
+    return fallback(cause);
   }
+  return fallback();
+}
+
+export function clipboardFailureReason({ secure, focused, cause }: {
+  secure: boolean;
+  focused: boolean;
+  cause?: unknown;
+}): string {
+  const message = cause instanceof Error ? cause.message : "";
+  if (!focused || /document is not focused/i.test(message)) {
+    return "The browser page wasn't focused when Copy ran.";
+  }
+  if (!secure) {
+    return "Clipboard access requires HTTPS, and the browser refused the fallback copy.";
+  }
+  if (message) return `${message} The fallback copy also failed.`;
+  return "The browser did not accept the fallback clipboard copy.";
+}
+
+function copyWithTextarea(value: string): boolean {
   const focused = document.activeElement;
   const selection = document.getSelection();
   const direction = selection?.rangeCount === 1 && selection.anchorNode &&
@@ -155,9 +207,8 @@ export async function copyText(
   field.style.cssText = "position:fixed;inset:0;opacity:0;pointer-events:none";
   let copied = false;
   const write = (event: ClipboardEvent) => {
-    if (!event.clipboardData) return;
     // Textarea values normalize CR/CRLF. The source, not that value, is copied.
-    event.clipboardData.setData("text/plain", value);
+    if (!writeClipboardData(event.clipboardData, value)) return;
     event.preventDefault();
     copied = true;
   };
@@ -165,9 +216,7 @@ export async function copyText(
   try {
     host.append(field);
     field.select();
-    if (document.execCommand("copy") && copied) return;
-  } catch (error) {
-    cause = error;
+    return document.execCommand("copy") && copied;
   } finally {
     field.removeEventListener("copy", write);
     field.remove();
@@ -186,18 +235,4 @@ export async function copyText(
       }
     }
   }
-  const failure = new RequestFailure({
-    code: "clipboard.unavailable",
-    retry: "new-intent",
-    diagnosticID: randomID(),
-    facts: {
-      actionLabel: context?.actionLabel ?? "Copy",
-      target: { label: context?.target ?? "Selected source" },
-      reason: "The browser refused access to the clipboard.",
-      recovery: context?.recovery ??
-        "Select the source text and press Ctrl+C (Cmd+C on macOS).",
-    },
-  });
-  failure.cause = cause;
-  throw failure;
 }

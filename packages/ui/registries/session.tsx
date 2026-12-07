@@ -58,6 +58,7 @@ export interface SessionPorts {
   directory(): Promise<string>;
   entry(id: string): IndexEntry | undefined;
   entityFacts?(identity: EntityIdentity): EntityFacts;
+  retainSessionReference?(id: string): () => void;
   entities?(): EntityStateStore;
   status?(id: string): import("@otk/client").InboxStatus | undefined;
   /** Consumer-supplied project/task context for a session's surfaces. */

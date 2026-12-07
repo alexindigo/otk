@@ -29,11 +29,14 @@ requiring a click. Native execution failures remain transcript history. Send
 announces its queue policy and capable connections expose a one-shot Steer
 action during ordinary work.
 
-All Copy actions borrow `clipboard.ts`: native clipboard writes on secure pages,
-then a selection-preserving textarea/execCommand fallback, including plain HTTP.
-If both refuse, the owner rejects with FP1 action, target, reason and
-manual-copy instructions; existing action surfaces render that failure and
-retain content.
+All Copy actions borrow `clipboard.ts`. Programmatic writes start with literal
+text in the input gesture. The owner tries the browser clipboard, then a
+selection-preserving textarea/execCommand fallback, including plain HTTP. Native
+Copy and Cut events write through the same owner without asking for programmatic
+permission. Reply Copy borrows resident source from the transcript; hover or
+focus can prepare missing text, but activating Copy does no reads. If both write
+paths refuse, existing action surfaces show the browser reason and manual-copy
+instructions without discarding the source.
 
 Reusable Solid **2.0.0-rc.13** components, isolated feature registries, syntax
 rendering and thin Solid bindings over `@otk/client`. The only OTK dependencies
@@ -146,6 +149,11 @@ Settings borrows discovery's retained pending value and receives the next
 URL/label draft plus edit callbacks from its consumer. It neither owns discovery
 cancellation on unmount nor imports its consumer. Reopening keeps the captured
 operation and editable next input separate, including a working Cancel action.
+
+Form's `control` callback exposes `pendingFieldValue(name)` to read one captured
+text entry only while the local FormIntent is pending, independently of borrowed
+pending feedback. The task name editor exempts the exact captured value from
+discard review only until the intent settles.
 
 `OverflowRow` receives keyed data, required/preferred identities, noninteractive
 measurement content, live content and one overflow-menu callback. Its ordered
@@ -468,7 +476,12 @@ lookups. This reply uses canonical working time and completed endpoints; Session
 now is explicitly the live session's supervision. Unknown timing stays unknown.
 Hover/focus detail, click pinning, anchoring and dismissal belong to Popover,
 not the pill. Available session/model facts retain their scope; a session click
-uses the same guarded navigation as the existing Open task action.
+uses the same guarded navigation as Open helper. Row previews use Popover's
+native below-first placement, flip above when clipped, and own clicks on their
+painted face. Touching edges bridge pointer travel between anchor and preview;
+leaving both by pointer or focus dismisses it. The Agent and Session fields use
+session facts, not the trigger label or a raw ID. Session now reports own
+execution evidence rather than treating a cleared attention lamp as idle.
 
 Reply footers show outcome instants independently of working-duration
 availability. A native `outcomeTime` is shown in local time for success, failure

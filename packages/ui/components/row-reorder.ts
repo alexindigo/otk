@@ -19,6 +19,32 @@ export function rowDropElement<T extends Pick<Element, "closest">>(
   return hits.find((hit) => !hit.closest(".otk-project-drop"));
 }
 
+/** The lift and marker may outlive pointer ownership while a move settles. */
+export function createRowReorderPresentation<S extends string>() {
+  const [snapshot, setSnapshot] = createSignal<{
+    readonly key: string;
+    readonly drop?: RowDrop<S>;
+  }>();
+
+  function showPreview(key: string, drop?: RowDrop<S>) {
+    setSnapshot({ key, drop });
+  }
+
+  function clearPreview() {
+    setSnapshot(undefined);
+  }
+
+  function retainDrop(key: string, drop: RowDrop<S>) {
+    const pending = { key, drop };
+    setSnapshot(pending);
+    return function settle() {
+      setSnapshot((current) => current === pending ? undefined : current);
+    };
+  }
+
+  return { snapshot, showPreview, clearPreview, retainDrop };
+}
+
 /** Pointer intent only. The published project order never changes here. */
 export function createRowReorder<S extends string>(options: {
   items(section: S): Row[];
@@ -30,9 +56,8 @@ export function createRowReorder<S extends string>(options: {
   menu(key: string): void;
   failure(key: string, error: unknown): void;
 }) {
-  const [lift, setLift] = createSignal<string>();
+  const presentation = createRowReorderPresentation<S>();
   const [touchRow, setTouchRow] = createSignal<string>();
-  const [drop, setDrop] = createSignal<RowDrop<S>>();
   let gesture: {
     section: S;
     key: string;
@@ -102,7 +127,7 @@ export function createRowReorder<S extends string>(options: {
   function update() {
     const g = gesture;
     if (!g?.active) return;
-    setDrop(g.moved ? candidate() : undefined);
+    presentation.showPreview(g.key, g.moved ? candidate() : undefined);
   }
   function tick() {
     const g = gesture, scroller = options.scroller();
@@ -125,7 +150,7 @@ export function createRowReorder<S extends string>(options: {
     if (!g || g.active) return;
     g.element.setPointerCapture(g.pointer);
     g.active = true;
-    setLift(g.key);
+    presentation.showPreview(g.key);
     frame = requestAnimationFrame(tick);
   }
   function stop() {
@@ -139,13 +164,10 @@ export function createRowReorder<S extends string>(options: {
       g.element.releasePointerCapture(g.pointer);
     }
   }
-  function clear() {
-    setLift(undefined);
-    setDrop(undefined);
-  }
   function cancel() {
+    const g = gesture;
     stop();
-    clear();
+    if (g?.active) presentation.clearPreview();
   }
   function move(event: PointerEvent) {
     const g = gesture;
@@ -168,7 +190,9 @@ export function createRowReorder<S extends string>(options: {
     const g = gesture;
     if (!g || event.pointerId !== g.pointer) return;
     const result = g.active && g.moved ? candidate() : undefined;
-    stop();
+    // The gesture ends on pointerup, not when the move settles.
+    if (result) stop();
+    else cancel();
     if (g.active) {
       // The click dispatched after this pointerup belongs to the gesture.
       suppressClick?.abort();
@@ -180,15 +204,14 @@ export function createRowReorder<S extends string>(options: {
       setTimeout(() => listener.abort(), g.touch ? 500 : 0);
     }
     if (!result) {
-      clear();
       if (g.touch && g.active && !g.moved) options.menu(g.key);
       return;
     }
-    setDrop(result);
+    const settle = presentation.retainDrop(g.key, result);
     void options.move(g.key, result).catch((error) => {
       if (mounted) options.failure(g.key, error);
     }).finally(() => {
-      if (mounted) clear();
+      if (mounted) settle();
     });
   }
   onCleanup(() => {
@@ -201,7 +224,7 @@ export function createRowReorder<S extends string>(options: {
       return {
         onPointerDown(event: PointerEvent & { currentTarget: HTMLElement }) {
           if (
-            gesture || lift() || event.button !== 0 || !event.isPrimary ||
+            gesture || event.button !== 0 || !event.isPrimary ||
             (event.target instanceof Element &&
               event.target.closest(
                 "[data-no-reorder], input, .otk-project-menu",
@@ -251,14 +274,14 @@ export function createRowReorder<S extends string>(options: {
         },
       };
     },
-    lifted: (key: string) => lift() === key,
+    lifted: (key: string) => presentation.snapshot()?.key === key,
     defersTouchMenu: (key: string) => touchRow() === key,
-    active: () => lift() !== undefined,
+    active: () => presentation.snapshot() !== undefined,
     before: (section: S, key?: string) => {
-      const marker = drop();
+      const marker = presentation.snapshot()?.drop;
       return !!marker && marker.section === section && !!marker.target &&
         marker.before === key;
     },
-    onto: (key: string) => drop()?.onto === key,
+    onto: (key: string) => presentation.snapshot()?.drop?.onto === key,
   };
 }

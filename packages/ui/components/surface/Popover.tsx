@@ -59,6 +59,7 @@ export function anchorBounds(origin: HTMLElement): DOMRect {
 
 export const POPOVER_BOUNDS = "otk-popover-bounds";
 export const POPOVER_BLOCK_START = "otk-popover-block-start";
+export const POPOVER_BLOCK_CLEARANCE = "otk-popover-block-clearance";
 
 type Layer = {
   panel: HTMLElement;
@@ -153,7 +154,7 @@ export default function Popover(props: {
   title?: string;
   titleAction?: Element;
   size?: "wide" | "content" | "fit" | "picker";
-  place?: "bounds-end" | "beside";
+  place?: "bounds-end" | "beside" | "row";
   /** Optional named CSS anchor, independent of the initiating control. */
   anchorName?: string;
   restoreOnLightDismiss?: boolean;
@@ -388,8 +389,11 @@ export default function Popover(props: {
     if (props.tooltipOnly || !props.preview) return;
     hover = hoverIntent(root()!, {
       open: preview,
+      closeOn: props.place === "row" ? "preview-leave" : undefined,
       close: () => {
-        if (props.preview && !pinned) panel.hidePopover();
+        if (props.preview && (props.place === "row" || !pinned)) {
+          panel.hidePopover();
+        }
       },
     });
     return () => hover?.dispose();
@@ -604,6 +608,7 @@ export default function Popover(props: {
               "otk-popover-picker": props.size === "picker",
               "otk-popover-bounds-end": props.place === "bounds-end",
               "otk-popover-beside": props.place === "beside",
+              "otk-popover-row": props.place === "row",
               "otk-popover-point": !!point() && !point()!.width &&
                 !point()!.height,
               "otk-popover-tooltip": props.tooltipOnly,

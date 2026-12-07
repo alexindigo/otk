@@ -16,7 +16,11 @@ import { Client } from "../client.ts";
 import { Messages, type NativeMessage } from "../messages.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { V1RecordRetention } from "../record-retention.ts";
-import { eventRecord, parseSourceRef } from "../records.ts";
+import {
+  eventRecord,
+  helperResultDescription,
+  parseSourceRef,
+} from "../records.ts";
 import { RecordProjection } from "../records.ts";
 const info: Info = {
   id: "m",
@@ -80,7 +84,7 @@ Deno.test("V1 helper results supply neutral interval nouns and retain their chil
   });
   assertEquals(part.activity?.child, {
     sessionID: "opcv1-child",
-    label: "Open task",
+    label: "Open helper",
   });
 });
 Deno.test("V1 maps every native bookkeeping, delegation, retry and unknown identity visibly with source", () => {
@@ -259,6 +263,22 @@ Deno.test("V1 request outcomes summarize native or inventory request facts, neve
   assertEquals(detail("permission.replied"), "Permission request");
   assertEquals(detail("question.rejected"), "Question");
 });
+Deno.test("V1 helper results strip envelope boilerplate without editing entered descriptions", () => {
+  for (
+    const [summary, description] of [
+      [undefined, undefined],
+      ["Background task started", undefined],
+      ["Background task updated", undefined],
+      ["Background task failed: investigate", "investigate"],
+      [
+        "Background task completed: Background task example",
+        "Background task example",
+      ],
+      ["Keep the user's own title", "Keep the user's own title"],
+    ]
+  ) assertEquals(helperResultDescription(summary), description);
+});
+
 Deno.test("V1 failed task result and independent assistant failure retain both error texts", () => {
   const error = "The usage limit has been reached";
   const envelope =
@@ -279,6 +299,7 @@ Deno.test("V1 failed task result and independent assistant failure retain both e
   // Declared content keeps its exact text for Copy.
   assertEquals(row.source?.payload, envelope);
   assertEquals(row.activity?.tone, "error");
+  assertEquals(row.activity?.detail, "investigate");
   assertEquals(row.activity?.child?.sessionID, "opcv1-child");
   assert(JSON.stringify(row.activity?.body).includes(error));
   const failure = mapMessage({

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { type Element, Show } from "solid-js";
 import ListPicker from "./ListPicker.tsx";
+import PickerTrigger from "./PickerTrigger.tsx";
 import "./Select.css" with { type: "text" };
 
 export interface SelectProps {
@@ -34,12 +35,11 @@ export default function Select(props: SelectProps): Element {
       <Show
         when={!props.readonly}
         fallback={
-          <input
-            class="otk-select-value"
-            readonly
+          <PickerTrigger
+            kind="static"
             value={fullLabel()}
-            aria-label={props.label}
-            aria-describedby={props["aria-describedby"]}
+            label={props.label}
+            describedBy={props["aria-describedby"]}
           />
         }
       >

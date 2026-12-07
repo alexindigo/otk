@@ -78,14 +78,17 @@
 .otk-transcript-stage > * {
   grid-area: 1 / 1;
 }
-/* A protected inline action or dock popover and the notices use separate
-   tracks. The notice track is capped so conversation controls retain room. */
+/* Divide the overlay space while a dock popover or inline confirmation is
+   open. A floating dock control does not reallocate the transcript itself. */
 .otk-session-view:has([data-popover-placement="bounds-end"]:popover-open) .otk-transcript-stage,
 .otk-transcript-stage[data-inline-confirmation] {
   grid-template-rows: fit-content(50%) minmax(0, 1fr);
 }
-.otk-session-view:has([data-popover-placement="bounds-end"]:popover-open) .otk-transcript-stage > .otk-transcript-viewport,
+.otk-session-view:has([data-popover-placement="bounds-end"]:popover-open) .otk-transcript-stage:not([data-inline-confirmation]) > .otk-transcript-viewport {
+  grid-row: 1 / -1;
+}
 .otk-transcript-stage[data-inline-confirmation] > .otk-transcript-viewport {
+  /* The inline action belongs to the transcript, not a floating surface. */
   grid-row: 2;
 }
 .otk-transcript-stage.has-bounded-viewport > .otk-transcript-viewport {

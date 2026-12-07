@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
 import { type Element, For, Show } from "solid-js";
+import { fittedActionControl } from "./fitted-action-control.ts";
 import OverflowRow from "./OverflowRow.tsx";
 import { MoreIcon } from "./ChromeIcons.tsx";
 import Menu from "./surface/Menu.tsx";
+import MenuItem from "./surface/MenuItem.tsx";
 import "./FittedActions.css" with { type: "text" };
 
 export interface FittedAction {
@@ -49,16 +51,14 @@ export default function FittedActions(
                 item.key}
             >
               {(item) => (
-                <button
-                  type="button"
-                  disabled={item().disabled}
-                  {...tooltip(item().title)}
-                  aria-label={item().ariaLabel}
+                <MenuItem
+                  kind="plain"
+                  label={item().label}
+                  tooltip={item().title}
+                  ariaLabel={item().ariaLabel}
                   class={item().class}
-                  onClick={() => item().run()}
-                >
-                  {item().label}
-                </button>
+                  action={fittedActionControl(item)}
+                />
               )}
             </For>
           </Menu>

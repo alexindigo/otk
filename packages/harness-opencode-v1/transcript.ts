@@ -454,7 +454,7 @@ export class Transcript {
     }
     signal.throwIfAborted();
     const raw = owner.raw;
-    const session = scope.validate
+    const session = scope.validate || scope.bodyOnly
       ? {
         ...mapSession(raw),
         ...(raw.revert && {
@@ -472,7 +472,7 @@ export class Transcript {
         items.map((m) => m.role === "assistant" ? m.replyTo ?? m.id : m.id),
       ),
     ];
-    const summaries = this.options.summaries(id, turns);
+    const summaries = scope.bodyOnly ? {} : this.options.summaries(id, turns);
     return {
       sessionID: id,
       session,

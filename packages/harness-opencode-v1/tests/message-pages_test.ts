@@ -806,6 +806,23 @@ Deno.test("retained archive pages include staged V1 history without moving live 
   }
 });
 
+Deno.test("V1 single-body history skips cold revert reconstruction", async () => {
+  const f = fixture();
+  f.cutoff("m11");
+  try {
+    const reply = await f.adapter.core.snapshotMessages!("opcv1-s", {
+      scope: { messageIDs: ["m10"], bodyOnly: true },
+    });
+    assertEquals(reply.items.map((item) => item.id), ["m10"]);
+    assertEquals(f.reads.map((url) => url.pathname), [
+      "/session/s",
+      "/session/s/message/m10",
+    ]);
+  } finally {
+    await f.adapter.core.stop();
+  }
+});
+
 Deno.test("concurrent initial viewers share one raw session read and one caller cannot cancel another", async () => {
   const settings = cfg();
   const held = Promise.withResolvers<Session>();

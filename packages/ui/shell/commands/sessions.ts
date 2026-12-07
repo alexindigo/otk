@@ -77,8 +77,8 @@ export function registerSessionCommands(commands: CommandHub, actions: {
     }),
     commands.register({
       id: "session.child",
-      title: "Open subagent",
-      description: "Sub-session - open this helper's conversation.",
+      title: "Open helper",
+      description: "Opens the helper's session.",
       category: "Session",
       arguments: { type: "string" },
       // An Open offer for the session on screen is not a transition.

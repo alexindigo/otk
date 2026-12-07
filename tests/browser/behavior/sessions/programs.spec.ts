@@ -334,6 +334,24 @@ test(
 );
 
 test("sessions.programs-drag", tags, async ({ page, isolatedState: state }) => {
+  let assignKey: string | undefined;
+  let releaseAssignment: (() => void) | undefined;
+  await page.routeWebSocket("**/ws", (browser) => {
+    const serving = browser.connectToServer();
+    browser.onMessage((message) => {
+      const request = JSON.parse(String(message));
+      if (request.t === "request" && request.method === "programs.assign") {
+        assignKey ??= request.ref.key;
+      }
+      serving.send(message);
+    });
+    serving.onMessage((message) => {
+      const frame = JSON.parse(String(message)) as ServerFrame;
+      if (frame.t === "request.result" && frame.ref.key === assignKey) {
+        releaseAssignment = () => browser.send(message);
+      } else browser.send(message);
+    });
+  });
   const [a, b, c] = await openSidebar(page, state);
   const { id: studio } = await state.product("programs.create", {
     name: "Studio",
@@ -377,9 +395,16 @@ test("sessions.programs-drag", tags, async ({ page, isolatedState: state }) => {
   expect(await paths(lab)).toEqual([bp, cp]);
   await drag(project(page, cp), button(studio));
   await page.mouse.up();
-  await expect.poll(() => paths(studio)).toEqual([ap, cp]);
-  await drag(project(page, bp), project(page, cp), true);
-  await expect(page.locator(".otk-project-drop")).toHaveCount(1);
+  try {
+    await expect.poll(() => paths(studio)).toEqual([ap, cp]);
+    await expect.poll(() => !!releaseAssignment).toBe(true);
+    // A new pointer gesture can start after the order has painted, even
+    // while the previous move's receipt is still in flight.
+    await drag(project(page, bp), project(page, cp), true);
+    await expect(page.locator(".otk-project-drop")).toHaveCount(1);
+  } finally {
+    releaseAssignment?.();
+  }
   await page.mouse.up();
   await expect.poll(() => paths(studio)).toEqual([ap, bp, cp]);
   await drag(button(lab), button(studio), true);

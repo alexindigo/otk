@@ -54,7 +54,7 @@ Deno.test("identical helper folds retain their entity and original child action"
   const p = createTranscriptProjection();
   const facts: Partial<Activity> = {
     entity: { label: "Junior", sessionID: "child" },
-    child: { label: "Open task", sessionID: "child" },
+    child: { label: "Open helper", sessionID: "child" },
     state: settled,
   };
   p.reset([record(1, facts), record(2, facts)]);
@@ -78,7 +78,7 @@ Deno.test("background interval survives queued admission, singleton append and h
         plural: "helpers finished",
       },
       entity: { label: "Junior", sessionID: "child" },
-      child: { label: "Open task", sessionID: "child" },
+      child: { label: "Open helper", sessionID: "child" },
       state: queued,
     }),
   });
@@ -93,7 +93,7 @@ Deno.test("background interval survives queued admission, singleton append and h
         plural: "helpers finished",
       },
       entity: { label: "Junior", sessionID: "child" },
-      child: { label: "Open task", sessionID: "child" },
+      child: { label: "Open helper", sessionID: "child" },
       state: settled,
     }),
   });
@@ -152,7 +152,7 @@ Deno.test("failed helpers share one summary and frame, without successful run fr
     },
     tone: "error",
     state: settled,
-    child: { sessionID: "child", label: "Open task" },
+    child: { sessionID: "child", label: "Open helper" },
   };
   p.reset([
     record(1, run),
