@@ -304,7 +304,7 @@ export default function SessionView(props: {
         ),
       recovery,
       confirmationID: props.rollback
-        ? rollbackPresentation().confirmationMessageID
+        ? props.presentation.confirmationMessageID()
         : undefined,
       progressID: progressRecord(),
       revertKey: revertKey(),

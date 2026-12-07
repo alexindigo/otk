@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createState, type StateFactory } from "./state.ts";
+import { equalRecordContent, reconcileKeyed } from "./reconcile-keyed.ts";
 import type {
   IndexEntry,
   IndexMetadata,
@@ -139,8 +140,7 @@ export function createIndex(factory: StateFactory = createState): ClientIndex {
     const different = (field: string) => {
       const before = previous && Reflect.get(previous, field);
       const after = next && Reflect.get(next, field);
-      return before !== after &&
-        JSON.stringify(before) !== JSON.stringify(after);
+      return !equalRecordContent(before, after);
     };
     const changedMetadata = !previous || !next ||
       Object.keys({ ...previous, ...next }).some((field) =>
@@ -434,11 +434,10 @@ export function createIndex(factory: StateFactory = createState): ClientIndex {
         // A complete replacement also owns order. Preserve borrowed identities
         // when the order is unchanged, including ordinary warm resnapshots.
         for (const [p, members] of order) {
-          const next = [...members], previous = partitions.get(p)!;
+          const previous = partitions.get(p)!;
           const old = previous.ids ?? [...previous.members];
-          if (
-            old.length !== next.length || old.some((id, i) => id !== next[i])
-          ) {
+          const next = reconcileKeyed(old, [...members], (id) => id);
+          if (next !== old) {
             partitions.set(p, {
               ...previous,
               members,

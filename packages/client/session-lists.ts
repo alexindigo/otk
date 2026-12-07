@@ -12,6 +12,7 @@ import { createState, type StateFactory } from "./state.ts";
 import { createProgress } from "./progress.ts";
 import type { ReadState } from "./collection-state.ts";
 import { actionFeedback, errorFeedback } from "./failure-features.ts";
+import { reconcileKeyed } from "./reconcile-keyed.ts";
 export function createSessionLists(
   rpc: Rpc,
   epoch: () => number,
@@ -122,7 +123,12 @@ export function createSessionLists(
       ) => [item.id, item]),
     );
     for (const item of page.items) values.set(item.id, item);
-    list.items = [...values.values()];
+    list.items = reconcileKeyed(
+      list.items,
+      [...values.values()],
+      (row) => row.id,
+    );
+    const previousStructures = list.structures;
     list.structures = list.items;
     list.older = page.older;
     list.readout = {
@@ -202,8 +208,15 @@ export function createSessionLists(
         parent = undefined;
       }
       if (entries.size !== list.items.length) {
-        list.structures = [...entries.values()];
-        changed();
+        const next = reconcileKeyed(
+          previousStructures,
+          [...entries.values()],
+          (row) => row.id,
+        );
+        if (list.structures !== next) {
+          list.structures = next;
+          changed();
+        }
       }
     };
     if (page.load.state === "complete") void context();
