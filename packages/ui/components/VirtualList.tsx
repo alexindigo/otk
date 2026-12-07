@@ -6,7 +6,7 @@ import ScrollRegion from "./ScrollRegion.tsx";
 import ContentSlot from "./ContentSlot.tsx";
 import { isCancellation, type TranscriptPaintWitness } from "@otk/protocol";
 import { intersectsViewport } from "./transcript-paint.ts";
-import { createWindow, type WindowAnchor } from "@otk/client";
+import { createWindow, reconcileKeyed, type WindowAnchor } from "@otk/client";
 import {
   acquireViewport,
   type ViewportNavigation,
@@ -79,7 +79,9 @@ export function ContentWindow<T>(props: {
   const indexed = createMemo(() =>
     new Map(props.items.map((value) => [props.key(value), value]))
   );
-  const keys = createMemo(() => [...indexed().keys()]);
+  const keys = createMemo((previous?: readonly string[]) =>
+    reconcileKeyed(previous, [...indexed().keys()], (key) => key)
+  );
   return (
     <Show
       when={viewport}
@@ -102,7 +104,6 @@ export function ContentWindow<T>(props: {
         overscan={0}
         retainExcluded={false}
         control={props.control}
-        revision={indexed()}
         measurementKey={props.measurementKey
           ? (key) => {
             const value = indexed().get(key);
@@ -157,7 +158,6 @@ export default function VirtualList(props: {
   anchorable?(key: string): boolean;
   livePrompt?(key: string): boolean;
   openingReady?: boolean;
-  revision?: unknown;
   intrinsic?: boolean;
   overscan?: number;
   viewport?(): HTMLElement | undefined;
@@ -476,42 +476,48 @@ export default function VirtualList(props: {
       }
     };
   }
-  const changing = (revision = false) => {
+  const changing = (keys: Iterable<string> = elements.keys()) => {
     beginMeasurement();
-    if (revision) {
-      // A zero-height source cannot intersect a future range while unmounted.
-      // Its content revision revokes that old measurement and restores demand
-      // geometry, allowing empty streaming/bookkeeping rows to acquire content.
-      let invalidated = false;
-      for (const key of currentKeys ?? []) {
-        if (model.measured(key) && model.size(key) === 0) {
-          invalidated = model.invalidate(key) || invalidated;
-        }
-      }
-      if (invalidated) {
-        refresh();
-      }
-    }
-    for (const key of elements.keys()) {
-      if (!measuring.has(key)) measuring.set(key, 0);
+    for (const key of keys) {
+      if (elements.has(key) && !measuring.has(key)) measuring.set(key, 0);
     }
     queueMeasurement();
   };
-  createEffect(() => props.revision, () =>
-    transaction(() => {
-      // Presentation changes can revoke a measured extent without changing keys.
-      // Rebuild the index before range demand, including formerly empty rows.
-      if (currentKeys) {
-        if (intrinsic()) {
-          renewFootprint(currentKeys.filter((key) => model.measured(key)));
+  if (props.measurementKey) {
+    type Footprint = { key: string; token: string };
+    const footprints = createMemo((previous?: readonly Footprint[]) =>
+      reconcileKeyed(
+        previous,
+        props.keys.map((key) => ({
+          key,
+          token: props.measurementKey!(key),
+        })),
+        (record) => record.key,
+      )
+    );
+    let previous = new Map<string, Footprint>();
+    createEffect(footprints, (records) => {
+      const changed = records.filter((record) => {
+        const old = previous.get(record.key);
+        return old !== undefined && old !== record;
+      }).map(({ key }) => key);
+      previous = new Map(records.map((record) => [record.key, record]));
+      if (!changed.length || !currentKeys) return;
+      transaction(() => {
+        if (intrinsic()) renewFootprint(changed);
+        // A previously empty row has nothing visible to replace. Let it
+        // materialize at an estimate if its new footprint can contain content.
+        let invalidated = false;
+        for (const key of changed) {
+          if (model.size(key) === 0) {
+            invalidated = model.invalidate(key) || invalidated;
+          }
         }
-        model.clearInline();
-        model.update(currentKeys, (key) =>
-          estimates.get(props.role?.(key) ?? "row") ?? props.estimate ?? 1);
-        refresh();
-      }
-      changing(true);
-    }));
+        if (invalidated) refresh();
+        changing(changed);
+      });
+    });
+  }
   const remember = () => {
     if (!currentKeys || restoring || disposed || !container.isConnected) return;
     props.onPosition?.(readPosition());
@@ -725,23 +731,26 @@ export default function VirtualList(props: {
       });
     },
   );
-  const items = createMemo(() => {
+  type SpacedItem = { key: string; before: number };
+  const items = createMemo((previous?: readonly SpacedItem[]) => {
     void version();
     let end = 0;
-    return range().visibleKeys.map((key) => {
+    const next = range().visibleKeys.map((key) => {
       const start = model.offset(key)!;
       const item = { key, before: start - end };
       end = start + model.size(key);
       return item;
     });
+    return reconcileKeyed(previous, next, (item) => item.key);
   });
-  const after = () => {
+  const inlineSize = createMemo(() => (version(), model.inlineSize()));
+  const after = createMemo(() => {
     void version();
     const last = range().visibleKeys.at(-1);
     return last
       ? model.total() - model.offset(last)! - model.size(last)
       : model.total();
-  };
+  });
   const keyFor = (target: EventTarget | null): string | undefined => {
     let element = target instanceof Node
       ? (target instanceof HTMLElement ? target : target.parentElement)
@@ -1193,7 +1202,7 @@ export default function VirtualList(props: {
         <div
           class="otk-virtual-inline"
           aria-hidden="true"
-          style={{ "inline-size": `${(version(), model.inlineSize())}px` }}
+          style={{ "inline-size": `${inlineSize()}px` }}
         />
         <Rows />
         <div

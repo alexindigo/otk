@@ -20,12 +20,36 @@ Deno.test("window inline footprint survives range retirement and shared-cache re
   assertEquals(remounted.inlineSize(), 230);
   revision = "lane-125";
   remounted.update(["image"], () => 30);
-  assertEquals(remounted.inlineSize(), 0);
+  assertEquals(remounted.inlineSize(), 230);
+  assertEquals(remounted.measured("image"), false);
   remounted.measure("image", 247.5, 287.5);
   assertEquals(remounted.inlineSize(), 287.5);
   remounted.clearInline();
   assertEquals(remounted.inlineSize(), 0);
   assertEquals(remounted.size("image"), 247.5);
+});
+
+Deno.test("a measured row keeps committed block and inline geometry until replacement", () => {
+  let footprint = "settled";
+  const window = createWindow(new Map(), (key) => `${key}:${footprint}`);
+  window.update(["source", "following"], () => 30);
+  window.measure("source", 820, 664);
+  window.measure("following", 40, 240);
+  const anchor = window.anchor(558);
+  assertEquals(anchor, { key: "source", offset: 558 });
+
+  footprint = "new-content";
+  window.update(["source", "following"], () => 20);
+  assertEquals(window.measured("source"), false);
+  assertEquals(window.range(558, 100).visibleKeys, ["source"]);
+  assertEquals(window.restore(anchor), 558);
+  assertEquals(window.offset("following"), 820);
+  assertEquals(window.inlineSize(), 664);
+
+  window.measure("source", 780, 650);
+  assertEquals(window.measured("source"), true);
+  assertEquals(window.offset("following"), 780);
+  assertEquals(window.inlineSize(), 650);
 });
 
 Deno.test("a new source measurement revokes its previous inline contribution", () => {

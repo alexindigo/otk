@@ -1052,7 +1052,6 @@ export default function SessionView(props: {
                                   return (
                                     <VirtualList
                                       keys={renderableRows().keys}
-                                      revision={recordGroups().revision}
                                       anchorable={(key) => !gapKey(key)}
                                       openingReady={!props.loading &&
                                         props.continuity !== "loading" &&

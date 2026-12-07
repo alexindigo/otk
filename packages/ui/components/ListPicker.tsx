@@ -319,7 +319,17 @@ export default function ListPicker<T = string>(props: {
                 }}
                 label={props.label}
                 keys={snapshot().keys}
-                revision={snapshot()}
+                measurementKey={(key) => {
+                  const row = snapshot().rows.get(key);
+                  return row?.kind === "option"
+                    ? JSON.stringify([
+                      key,
+                      row.label,
+                      row.item?.description,
+                      row.item?.unavailable,
+                    ])
+                    : key;
+                }}
                 pinned={pins()}
                 samples={[
                   { role: "heading", class: "otk-picker-group-heading" },
