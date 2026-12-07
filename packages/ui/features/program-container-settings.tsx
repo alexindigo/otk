@@ -18,6 +18,7 @@ import {
   ExecutionPicker,
   ProfileActions,
   ProfileStatus,
+  ProfileTemplateChanges,
 } from "./execution-cells.tsx";
 
 export function ContainerTemplates(
@@ -82,6 +83,7 @@ export function ProgramExecutionSettings(props: {
     action: "start" | "stop",
     target: ProgramContainerAction,
   ): Promise<void>;
+  onApplyTemplate(instance: string): Promise<void>;
   onProject(project: ExecutionState): void;
   onDetails?(failure: PublicFailure): void;
 }) {
@@ -104,6 +106,17 @@ export function ProgramExecutionSettings(props: {
       )}
     </Show>
   );
+  function templateChanges(profile?: ExecutionProfile) {
+    return profile && (profile.templateChanged || profile.templateError)
+      ? (
+        <ProfileTemplateChanges
+          profile={profile}
+          connected={props.connected}
+          apply={props.onApplyTemplate}
+        />
+      )
+      : undefined;
+  }
   const status = (profile?: ExecutionProfile, name = true) => (
     <Show when={props.showStatus}>
       <ProfileStatus profile={profile} name={name} />
@@ -174,6 +187,7 @@ export function ProgramExecutionSettings(props: {
                   }
                   status={status(profile())}
                   actions={actions(profile())}
+                  followup={templateChanges(profile())}
                 />
                 <For
                   each={retained(scope(), projects())}
@@ -190,6 +204,7 @@ export function ProgramExecutionSettings(props: {
                       }
                       status={status(profile(), false)}
                       actions={actions(profile())}
+                      followup={templateChanges(profile())}
                     />
                   )}
                 </For>
@@ -216,6 +231,7 @@ export function ProgramExecutionSettings(props: {
                           </>
                         }
                         status={status(profile())}
+                        followup={templateChanges(profile())}
                         actions={
                           <>
                             {actions(profile())}

@@ -22,6 +22,7 @@ import { basename, join } from "@std/path";
 import { publishUsage, turnDetail } from "./usage-summary.ts";
 import { PermissionStore, Projects } from "@otk/store";
 import { ProgramContainerRuntime } from "../../core/features/program-container-runtime.ts";
+import { InstanceRuntime } from "../../core/instances.ts";
 import { readAnsweredQuestion } from "./visual-answered-native.ts";
 import {
   followUp,
@@ -307,6 +308,23 @@ export async function visualCanonScenario(
       }],
     }],
   }];
+  const programContainers = rich || cta
+    ? new ProgramContainerRuntime(
+      "debian",
+      [{
+        name: "debian",
+        label: "Code review (Debian)",
+        network: "host",
+        opencode: "2.2.6",
+        mounts: [],
+      }],
+      undefined,
+      () =>
+        Promise.reject(
+          new Error("Canonical scenes do not start execution containers"),
+        ),
+    )
+    : undefined;
   const f = await inboxBrowserFixture(
     root,
     [],
@@ -335,23 +353,7 @@ export async function visualCanonScenario(
       environment,
       now,
       port: originIsPrinted ? 46245 : undefined,
-      programContainers: rich || cta
-        ? new ProgramContainerRuntime(
-          "debian",
-          [{
-            name: "debian",
-            label: "Code review (Debian)",
-            network: "host",
-            opencode: "2.2.6",
-            mounts: [],
-          }],
-          undefined,
-          () =>
-            Promise.reject(
-              new Error("Canonical scenes do not start execution containers"),
-            ),
-        )
-        : undefined,
+      programContainers,
       seed(entries) {
         if (completionCatalog) {
           // Slash currently exposes the project-path submenu's internal close
@@ -907,6 +909,36 @@ export async function visualCanonScenario(
                   template: "debian",
                 });
                 executionConfigured = true;
+                break;
+              }
+              case "template-changed": {
+                const programs = client.frames.findLast((frame) =>
+                  frame.t === "programs"
+                );
+                const program = programs?.programs.find((row) =>
+                  row.name === "Release engineering"
+                );
+                if (!program || !programContainers) {
+                  throw new Error("Missing template-apply program");
+                }
+                const id = "p-01234567890123456789";
+                programContainers.add({
+                  instance: new InstanceRuntime({
+                    id,
+                    kind: "opencode-in-docker",
+                  }, f.app.backend),
+                  lifecycle: {
+                    startContainer: () => Promise.resolve(),
+                    stopContainer: () => Promise.resolve(),
+                  },
+                  scope: { kind: "program", id: program.id },
+                  template: "debian",
+                  generation: 1,
+                });
+                programContainers.publishStatus(id, "running");
+                programContainers.publishTemplateStatus(id, {
+                  templateChanged: ["+ mount ~/Sources"],
+                });
                 break;
               }
               case "succeed":

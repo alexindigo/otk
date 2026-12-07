@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { join } from "@std/path";
+import { dirname, join } from "@std/path";
 import { stringify } from "@std/toml";
 import { createHash } from "node:crypto";
 import {
@@ -216,6 +216,22 @@ Deno.test("docker release cache validates both pins before publishing and reuses
     for (const path of [first.opencode, first.claude!, published]) {
       assertEquals((await Deno.stat(path)).mode! & 0o777, 0o555);
     }
+    const updated = new TextEncoder().encode("mock Claude repin");
+    const next = await ensureReleases(
+      {
+        ...config,
+        claude: { ...template.claude, sha256: sha256(updated) },
+      },
+      signal,
+      (url) =>
+        String(url) === template.opencode.url
+          ? Promise.resolve(new Response(archive.stdout))
+          : Promise.resolve(new Response(updated)),
+    );
+    assert(next.claude !== first.claude);
+    assertEquals(await Deno.readFile(next.claude!), updated);
+    assertEquals(await Deno.readFile(first.claude!), claude);
+    await Deno.chmod(dirname(next.opencode), 0o700);
   } finally {
     await Deno.chmod(published, 0o700).catch(() => {});
     await Deno.remove(root, { recursive: true });

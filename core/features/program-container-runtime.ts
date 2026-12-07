@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  type ContainerTemplateStatus,
   type DesiredExecution,
   type DiagnosticSink,
   type ExecutionProfile,
@@ -17,6 +18,7 @@ import { operationDiagnostic, publicFailure } from "../requests/failures.ts";
 interface ContainerLifecycle {
   startContainer(): Promise<void>;
   stopContainer(): Promise<void>;
+  applyContainerTemplate?(): Promise<void>;
 }
 
 type ContainerTarget = Extract<DesiredExecution, { mode: "container" }>;
@@ -44,7 +46,7 @@ export const unavailableContainer = (cause: unknown) =>
     },
   );
 
-/** A profile's recipe is fixed; its placement and readiness can change live. */
+/** A profile's identity is fixed; its recipe only changes by explicit action. */
 export class ProgramContainerRuntime {
   #profiles = new Map<string, Managed>();
   #selected?: (scope: ExecutionScope) => DesiredExecution;
@@ -208,6 +210,8 @@ export class ProgramContainerRuntime {
         ...counts(id),
         failure: state.failure,
         fact: state.failure?.facts?.reason,
+        templateChanged: state.templateChanged,
+        templateError: state.templateError,
         controls: state.status !== "needs-recovery",
       });
     }
@@ -279,11 +283,9 @@ export class ProgramContainerRuntime {
       )
       : undefined;
     profile.instance.container = {
+      ...profile.instance.container,
       status,
-      ...(profile.instance.container?.existingSessionsOnly
-        ? { existingSessionsOnly: true }
-        : {}),
-      ...(failure ? { failure } : {}),
+      failure,
     };
     this.#life?.publish(profile.instance);
     for (const listener of this.#listeners) listener();
@@ -378,6 +380,37 @@ export class ProgramContainerRuntime {
 
   knows(id: string): boolean {
     return this.#profiles.has(id);
+  }
+
+  publishTemplateStatus(id: string, next: ContainerTemplateStatus): void {
+    if (this.#abort.signal.aborted) return;
+    const profile = this.#profiles.get(id);
+    const state = profile?.instance.container;
+    if (
+      !profile || !state || state.templateError === next.templateError &&
+        JSON.stringify(state.templateChanged) ===
+          JSON.stringify(next.templateChanged)
+    ) return;
+    profile.instance.container = {
+      ...state,
+      templateChanged: next.templateChanged,
+      templateError: next.templateError,
+    };
+    this.#life?.publish(profile.instance);
+    for (const listener of this.#listeners) listener();
+  }
+
+  async applyInstanceTemplate(id: string): Promise<void> {
+    this.#abort.signal.throwIfAborted();
+    const profile = this.#profiles.get(id);
+    if (!profile?.lifecycle.applyContainerTemplate) {
+      throw unavailableContainer(
+        new Error(`Unknown container instance: ${id}`),
+      );
+    }
+    await profile.instance.maintainContainer(() =>
+      profile.lifecycle.applyContainerTemplate!()
+    );
   }
 
   async closeAdmission(): Promise<void> {

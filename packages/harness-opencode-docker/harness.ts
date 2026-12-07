@@ -7,10 +7,13 @@ import { OPENCODE_VERSION } from "./templates.ts";
 import { DockerInstance, dockerPaths, type InstancePorts } from "./instance.ts";
 import { CallbackRelays, relayProviders } from "./callbacks.ts";
 import { NeedsRecovery } from "./snapshot.ts";
+import type { LoadedContainerTemplate } from "./template.ts";
+import type { TemplateUpdate } from "./template-changes.ts";
 
 export interface DockerLifecycle {
   startContainer(): Promise<void>;
   stopContainer(): Promise<void>;
+  applyContainerTemplate(): Promise<void>;
 }
 
 export function createDockerHarness(
@@ -18,6 +21,8 @@ export function createDockerHarness(
     config: DockerConfig;
     statePath: string;
     attachOnly?: boolean;
+    loadTemplates?: () => Promise<readonly LoadedContainerTemplate[]>;
+    templateStatus?: (update: TemplateUpdate | undefined) => void;
     makeInner(
       paths: { serviceFile: string; db: string; statePath: string },
       claude: {
@@ -25,14 +30,14 @@ export function createDockerHarness(
         status: DockerInstance["claudeStatus"];
         signIn: DockerInstance["claudeSignIn"];
       },
-    ): Harness;
+    ): Harness & { activeSessions?(signal: AbortSignal): Promise<number> };
   },
 ): Harness & DockerLifecycle {
   const { config, statePath, makeInner } = options;
   let capabilitySink: HarnessSink | undefined;
   const callbacks = new CallbackRelays(
     `otk-oc-${config.instance}`,
-    config.network,
+    () => instance.network,
     () => instance.running,
   );
   const instance = new DockerInstance(config, {
@@ -56,6 +61,47 @@ export function createDockerHarness(
   let boot: AbortController | undefined;
   let innerAttempted = false;
   let control: Promise<void> | undefined;
+  let templateTimer: ReturnType<typeof setInterval> | undefined;
+  let refreshing: Promise<void> | undefined;
+  let templateEpoch = 0;
+  async function readTemplateUpdate() {
+    if (!options.loadTemplates) return;
+    return await instance.templateUpdate(await options.loadTemplates());
+  }
+  function refreshTemplateUpdate() {
+    if (!options.loadTemplates || refreshing || control || stopping) return;
+    const epoch = templateEpoch;
+    refreshing = readTemplateUpdate().then((update) => {
+      if (!stopping && templateEpoch === epoch) {
+        options.templateStatus?.(update);
+      }
+    }).catch(() => {
+      // A missing/unverifiable launch has no trustworthy comparison baseline.
+    }).finally(() => refreshing = undefined);
+  }
+  async function applyTemplate(signal: AbortSignal) {
+    const update = await readTemplateUpdate();
+    signal.throwIfAborted();
+    options.templateStatus?.(update);
+    if (!update) return;
+    if ("error" in update) {
+      throw new OperationFailure(
+        "rejected",
+        "container-template-invalid",
+        undefined,
+        {
+          reason: update.error,
+        },
+      );
+    }
+    await instance.applyTemplate(update.config, signal, (current) => {
+      if (!inner.activeSessions) {
+        throw new Error("Cannot verify active sessions");
+      }
+      return inner.activeSessions(current);
+    });
+    options.templateStatus?.(undefined);
+  }
   const release = async () => {
     callbacks.stop();
     try {
@@ -124,15 +170,21 @@ export function createDockerHarness(
       }
     })();
     await startup;
+    if (options.loadTemplates && !signal.aborted) {
+      refreshTemplateUpdate();
+      templateTimer = setInterval(refreshTemplateUpdate, 2_000);
+    }
   };
   const stop = () =>
     stopping ??= (async () => {
       boot?.abort();
+      clearInterval(templateTimer);
       await startup?.catch(() => {});
       await control?.catch(() => {});
+      await refreshing;
       await release();
     })();
-  const change = (action: "start" | "stop") => {
+  function change(action: "start" | "stop" | "apply") {
     if (!boot || !capabilitySink || stopping || control) {
       return Promise.reject(
         new OperationFailure(
@@ -144,11 +196,15 @@ export function createDockerHarness(
     }
     const signal = boot.signal;
     const sink = capabilitySink;
+    templateEpoch++;
     return control = (async () => {
       await startup;
       signal.throwIfAborted();
       if (action === "stop") {
         await instance.halt(signal);
+      } else if (action === "apply") {
+        await applyTemplate(signal);
+        await connect(sink, signal);
       } else if (!instance.running || !innerAttempted) {
         if (!instance.running) {
           await instance.stop(); // join a retired watcher before installing a new one
@@ -157,6 +213,7 @@ export function createDockerHarness(
         await connect(sink, signal);
       }
     })().catch((error) => {
+      if (action === "apply" && !(error instanceof NeedsRecovery)) throw error;
       if (!(error instanceof NeedsRecovery)) {
         if (!signal.aborted) options.status?.("error", error);
         throw error;
@@ -173,8 +230,11 @@ export function createDockerHarness(
           reason: "Container needs recovery. OTK did not modify it.",
         },
       );
-    }).finally(() => control = undefined);
-  };
+    }).finally(() => {
+      control = undefined;
+      refreshTemplateUpdate();
+    });
+  }
   const prompt = inner.capabilities.prompt;
   const inherited = prompt
     ? Object.freeze({
@@ -230,6 +290,7 @@ export function createDockerHarness(
   return {
     startContainer: () => change("start"),
     stopContainer: () => change("stop"),
+    applyContainerTemplate: () => change("apply"),
     storage: inner.storage?.bind(inner),
     catalogSnapshots: inner.catalogSnapshots?.bind(inner),
     capabilities: Object.freeze({ ...inherited, ...registry.capabilities }),

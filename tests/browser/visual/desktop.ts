@@ -57,6 +57,7 @@ export const desktopScenes = new Set([
   "settings-execution",
   "cta-save-execution",
   "settings-program-execution-held",
+  "settings-template-changes",
   "settings-project-execution-held",
   "form-dock",
   "discovered-working",
@@ -80,6 +81,7 @@ export async function desktopScene(
       | "succeed"
       | "fail"
       | "seed-visual-discovered"
+      | "template-changed"
       | "disconnect"
       | "stop",
     sessionID = VISUAL_REVIEW,
@@ -96,7 +98,8 @@ export async function desktopScene(
       rightWidth: 320,
       leftCollapsed: width === 600 &&
         (scene === "permission-hidden" || scene === "discovered-working" ||
-          scene.endsWith("-execution-held")),
+          scene.endsWith("-execution-held") ||
+          scene === "settings-template-changes"),
       rightCollapsed: true,
       rightView: "sessions",
     });
@@ -716,6 +719,39 @@ export async function desktopScene(
         });
         await blur();
       });
+    }
+    case "settings-template-changes": {
+      const section = page.getByRole("region", {
+        name: "Programs",
+        exact: true,
+      });
+      const row = section.getByRole("row").filter({
+        has: page.getByRole("rowheader", {
+          name: "Release engineering",
+          exact: true,
+        }),
+      });
+      return await shot(
+        { "program-execution": row },
+        async function showTemplateChanges() {
+          await failedReview();
+          await act("disconnect");
+          await act("template-changed");
+          await button("Settings").click();
+          await expect(row.getByText("+ mount ~/Sources", { exact: true }))
+            .toBeVisible();
+          await expect(
+            row.getByRole("button", {
+              name: "Apply template changes (restarts the container)",
+              exact: true,
+            }),
+          ).toBeEnabled();
+          await section.evaluate((region) =>
+            region.scrollIntoView({ block: "start" })
+          );
+          await blur();
+        },
+      );
     }
     case "cta-save-execution":
     case "settings-execution":
