@@ -141,7 +141,10 @@ import { deletedFacts, sessionRunning } from "@otk/client";
 import { entityKey } from "@otk/protocol";
 import { contextTarget } from "../components/context-target.ts";
 import { insertChip } from "../components/prompt/model.ts";
-import { createTerminalConnectionOwner } from "../terminal/connections.ts";
+import {
+  createTerminalConnectionOwner,
+  mountSignInTerminal,
+} from "../terminal/connections.ts";
 import { confirmAction } from "../features/dialogs.tsx";
 
 function TranscriptToastSlot(props: {
@@ -1802,6 +1805,18 @@ export default function Shell(
                                           unavailable,
                                         )}
                                       label={server().label}
+                                      mountTerminal={(
+                                        terminal,
+                                        element,
+                                        unavailable,
+                                      ) =>
+                                        mountSignInTerminal(
+                                          sidecars.connection(server().id),
+                                          props.theme,
+                                          terminal,
+                                          element,
+                                          unavailable,
+                                        )}
                                       directory={project()?.sidecarId ===
                                           server().id
                                         ? actions.selectedEntry()

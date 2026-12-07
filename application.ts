@@ -422,7 +422,6 @@ export async function startApplication(
     registerStorageReconciliation(rpc, promptLedger.storageEvidence);
     sources.push(promptLedger);
     registerProjectEdit(rpc, backend);
-    registerProviders(rpc, backend);
     registerShell(rpc);
     registerCommands(rpc);
     registerHistory(rpc);
@@ -502,6 +501,7 @@ export async function startApplication(
     });
     options.phase?.("pty-handoff-complete");
     registerTerminals(rpc, terminals);
+    registerProviders(rpc, backend, terminals);
     const home = environment.HOME ?? "";
     const files = new LocalFiles({
       home,

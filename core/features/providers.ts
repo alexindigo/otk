@@ -11,6 +11,7 @@ import {
   type ProviderStart,
   randomID,
   requestFingerprint,
+  type SignInTerminalLaunch,
 } from "@otk/protocol";
 import { readExecution } from "../requests/policies.ts";
 import type { RpcExecutionPolicy } from "../requests/types.ts";
@@ -19,6 +20,11 @@ import type { RpcContext, RpcRegistry, SessionTarget } from "../ws/registry.ts";
 import { projectPath } from "./project-scan.ts";
 import { capability } from "./session-capability.ts";
 import { pinTarget } from "./placed-target.ts";
+import {
+  TerminalHost,
+  TerminalRejected,
+  TerminalUnavailable,
+} from "../terminals/host.ts";
 
 function instanceSelector(
   p: Record<string, unknown>,
@@ -114,7 +120,59 @@ function unavailable(): never {
   });
 }
 
-export function registerProviders(rpc: RpcRegistry, _harness?: Harness): void {
+async function prepareSignInTerminal(
+  host: TerminalHost | undefined,
+  ctx: RpcContext,
+  target: SessionTarget,
+  launch: SignInTerminalLaunch | undefined,
+  current: () => boolean,
+) {
+  const request = ctx.request;
+  const instance = target.sessionAdmission?.instanceID;
+  if (!host || !launch || !instance || !request) {
+    throw new OperationFailure("rejected", "providers.external", undefined, {
+      reason: "This instance cannot open a sign-in terminal.",
+    });
+  }
+  const live = () => current() && !request.signal.aborted;
+  const prepared = host.prepareSignIn(instance, launch, live);
+  const spawn = await (ctx.execution?.wait?.(prepared) ?? prepared);
+  return async function startSignInTerminal(): Promise<ProviderAttemptHandle> {
+    try {
+      const terminal = await spawn();
+      const lifetime = new AbortController();
+      const close = function close() {
+        lifetime.abort();
+        return host!.closeSignIn(terminal);
+      };
+      if (!live()) {
+        await close();
+        unavailable();
+      }
+      return {
+        signal: lifetime.signal,
+        info: { kind: "terminal", terminal },
+        status: () => Promise.resolve("pending"),
+        complete: () => Promise.reject(new Error("Sign in in the terminal")),
+        cancel: close,
+      };
+    } catch (cause) {
+      if (
+        !(cause instanceof TerminalRejected ||
+          cause instanceof TerminalUnavailable)
+      ) throw cause;
+      throw new OperationFailure("rejected", "providers.external", undefined, {
+        reason: "The sign-in terminal could not be opened.",
+      });
+    }
+  };
+}
+
+export function registerProviders(
+  rpc: RpcRegistry,
+  _harness?: Harness,
+  terminals?: TerminalHost,
+): void {
   const attempts = new Map<string, Attempt>();
   function owned(ctx: RpcContext, id: string): Attempt {
     const entry = attempts.get(id);
@@ -179,8 +237,15 @@ export function registerProviders(rpc: RpcRegistry, _harness?: Harness): void {
       switch (p.kind) {
         case "key":
           return { ...common, kind: p.kind, key: text(p, "key")!, answer };
-        case "oauth":
         case "external":
+          return {
+            ...common,
+            kind: p.kind,
+            methodID: text(p, "methodID")!,
+            answer,
+            ...(p.signIn === true ? { signIn: true as const } : {}),
+          };
+        case "oauth":
           return {
             ...common,
             kind: p.kind,
@@ -203,18 +268,35 @@ export function registerProviders(rpc: RpcRegistry, _harness?: Harness): void {
         principal,
       });
       const port = capability(target, "providers");
+      const terminal = input.kind === "external" && input.signIn
+        ? await prepareSignInTerminal(
+          terminals,
+          ctx,
+          target,
+          port.signIn?.(input),
+          current,
+        )
+        : undefined;
       await ctx.execution?.beforeEffect();
       check();
       const pending = port.start(input, ctx.execution);
-      const handle =
+      let handle =
         await (ctx.execution?.wait ? ctx.execution.wait(pending) : pending);
+      if (terminal) {
+        check();
+        const start = terminal();
+        handle = await (ctx.execution?.wait?.(start) ?? start);
+      }
       if (!handle) return null;
       const request = ctx.request;
-      const remaining = handle.info.expires - Date.now();
+      const remaining = handle.info.kind === "terminal"
+        ? undefined
+        : handle.info.expires - Date.now();
       if (
         request?.signal.aborted || handle.signal.aborted ||
         !current() ||
-        !Number.isFinite(remaining) || remaining <= 0
+        (remaining !== undefined &&
+          (!Number.isFinite(remaining) || remaining <= 0))
       ) {
         await handle.cancel().catch(() => {});
         unavailable();
@@ -224,7 +306,9 @@ export function registerProviders(rpc: RpcRegistry, _harness?: Harness): void {
         retire();
         void handle!.cancel().catch(() => {});
       }
-      const timer = setTimeout(abandon, Math.min(remaining, 2_147_483_647));
+      const timer = remaining === undefined
+        ? undefined
+        : setTimeout(abandon, Math.min(remaining, 2_147_483_647));
       const release = request?.defer(abandon);
       function retire() {
         attempts.delete(id);

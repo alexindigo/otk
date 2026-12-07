@@ -3,6 +3,7 @@ import type { ReadState } from "./collection-state.ts";
 import {
   type FailureTarget,
   randomID,
+  type SignInTerminal,
   type TerminalInfo,
   type TerminalTarget,
 } from "@otk/protocol";
@@ -51,7 +52,7 @@ export interface TerminalClock {
   schedule(run: () => void, ms: number): () => void;
 }
 interface Channel {
-  session: string;
+  owner: string | SignInTerminal;
   terminal: string;
   sink: TerminalSink;
   wire?: Wire;
@@ -130,21 +131,22 @@ export class TerminalSocket {
   #connected(channel: Channel, connected: boolean): void {
     const revision = ++channel.connectionRevision;
     channel.sink.meta({ connected });
+    if (typeof channel.owner !== "string") return;
     this.#emit({
       kind: "connection",
-      session: channel.session,
+      session: channel.owner,
       terminal: channel.terminal,
       connected,
     }, () => channel.connectionRevision === revision);
   }
   attach(
-    session: string,
+    owner: string | SignInTerminal,
     terminal: string,
     sink: TerminalSink,
   ): TerminalAttachment {
     if (this.#stopped) throw new Error("Terminal socket is stopped");
     const channel: Channel = {
-      session,
+      owner,
       terminal,
       sink,
       ready: false,
@@ -222,10 +224,20 @@ export class TerminalSocket {
     this.#send({
       t: "attach",
       ch: wire.number,
-      session: channel.session,
+      ...(typeof channel.owner === "string" ? { session: channel.owner } : {
+        signIn: {
+          instance: channel.owner.instance,
+          token: channel.owner.token,
+        },
+      }),
       terminal: channel.terminal,
     });
     this.#watch();
+  }
+  #refreshChannel(channel: Channel): void {
+    if (typeof channel.owner === "string") {
+      this.#emit({ kind: "refresh", session: channel.owner });
+    }
   }
   #owns(wire: Wire): boolean {
     return !this.#stopped && this.#socket === wire.socket &&
@@ -413,16 +425,16 @@ export class TerminalSocket {
       case "exited":
         channel.sink.meta({ exited: message.exitCode, status: "exited" });
         this.#drop(channel);
-        this.#emit({ kind: "refresh", session: channel.session });
+        this.#refreshChannel(channel);
         break;
       case "error":
         this.#drop(channel);
-        this.#emit({ kind: "refresh", session: channel.session });
+        this.#refreshChannel(channel);
         break;
       case "detached": {
         if (message.reason === "terminated") {
           this.#drop(channel);
-          this.#emit({ kind: "refresh", session: channel.session });
+          this.#refreshChannel(channel);
           break;
         }
         this.#unbind(channel);

@@ -221,6 +221,7 @@ export function relayProviders(
   };
   return {
     list: inner.list.bind(inner),
+    signIn: inner.signIn?.bind(inner),
     observe: inner.observe.bind(inner),
     account: inner.account.bind(inner),
     async start(input, operation) {
