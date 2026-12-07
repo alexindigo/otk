@@ -7,7 +7,10 @@ export {
   type ReloadOwner,
   ReloadRefused,
 } from "./reload.ts";
-export { createPromptReloadReconciliation } from "./prompt-record.ts";
+export {
+  createPromptReloadReconciliation,
+  durableSends,
+} from "./prompt-record.ts";
 export * from "./prompt-record-legacy.ts";
 export { connectStorageReconciliation } from "./storage-reconciliation.ts";
 export * from "./project-editor.ts";

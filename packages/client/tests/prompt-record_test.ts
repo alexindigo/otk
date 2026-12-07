@@ -449,14 +449,21 @@ Deno.test("D116 persists Sending synchronously before publishing the bubble, or 
 Deno.test("D117 reload asks the server before D116 publishes Not sent; Edit moves the same ID", async () => {
   const owner = createPromptRecords({ save() {}, publish() {} });
   owner.restore([{ ...draft("a", "input"), phase: "sending" }]);
-  const pending = Promise.withResolvers<boolean>();
+  // D136 (addendum 6, rules 2 and 5): absence keeps the Send held for the
+  // pump; only a typed refusal ends it as Not sent.
+  const pending = Promise.withResolvers<"absent">();
   const reconciliation = owner.reconcile("a", (row) => {
     assertEquals(row.messageID, "a");
     return pending.promise;
   });
   assertEquals(owner.bubbles("local/opcv1-test")[0]?.phase, "sending");
-  pending.resolve(false);
-  await reconciliation;
+  pending.resolve("absent");
+  assertEquals(await reconciliation, "absent");
+  assertEquals(owner.bubbles("local/opcv1-test")[0]?.phase, "sending");
+  await owner.reconcile(
+    "a",
+    () => Promise.resolve({ notSent: "OTK refused this message." }),
+  );
   assertEquals(owner.bubbles("local/opcv1-test")[0]?.phase, "not-sent");
   assertEquals(owner.draft("local/opcv1-test"), undefined);
   assertEquals(owner.edit("a"), "a");
