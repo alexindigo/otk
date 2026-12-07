@@ -10,6 +10,8 @@ import { resources } from "./resources.ts";
 import { fixturePage } from "./message-pages.ts";
 import { copyTree } from "./snapshots.ts";
 
+type FixtureBackend = (owns?: (entry: IndexEntry) => boolean) => Harness;
+
 /** Deterministic external backend through the real shipped core and inbox stores. */
 export async function inboxBrowserFixture(
   root: string,
@@ -29,6 +31,7 @@ export async function inboxBrowserFixture(
     port?: number;
     programContainers?:
       import("../../core/features/program-container-runtime.ts").ProgramContainerRuntime;
+    instances?(backend: FixtureBackend): InstanceRegistry;
   },
 ) {
   const scope = resources();
@@ -63,7 +66,12 @@ export async function inboxBrowserFixture(
   setup?.seed?.(entries);
   const projectSeeds = await setup?.projectSeeds?.(entries);
   const newSessionTemplate = entries[0];
-  let sink!: HarnessSink;
+  const publishers: { owns(entry: IndexEntry): boolean; sink: HarnessSink }[] =
+    [];
+  const publisher = (entry: IndexEntry | undefined) =>
+    (publishers.length === 1
+      ? publishers[0]
+      : publishers.find(({ owns }) => entry && owns(entry)))!.sink;
   const content = (entry: IndexEntry): ContentSession => ({
     id: entry.id,
     directory: entry.directory,
@@ -127,33 +135,36 @@ export async function inboxBrowserFixture(
     }
     entry.activity = patch.activity ?? evidence(entry, previous, requests);
     entries[at] = entry;
-    sink.indexUpsert(entry);
+    publisher(entry).indexUpsert(entry);
   };
-  const backend: Harness = {
+  const backend: FixtureBackend = (owns = () => true) => ({
     core: {
       kind: "external",
       version: "1",
       start(value) {
-        sink = value;
-        sink.connection("connected");
-        sink.indexReset(entries);
-        if (projectSeeds) sink.projectSeeds?.(projectSeeds);
+        publishers.push({ owns, sink: value });
+        value.connection("connected");
+        value.indexReset(entries.filter(owns));
+        if (projectSeeds) value.projectSeeds?.(projectSeeds);
         return Promise.resolve();
       },
       stop: () => Promise.resolve(),
       subscriptions() {},
       identities: (ids) =>
         Promise.resolve(
-          entries.filter((e) => ids.includes(e.id)).map((
+          entries.filter((e) => owns(e) && ids.includes(e.id)).map((
             { id, directory, parentID },
           ) => ({ id, directory, parentID })),
         ),
       getSession: (id) =>
-        Promise.resolve(content(entries.find((e) => e.id === id)!)),
+        Promise.resolve(content(entries.find((e) => owns(e) && e.id === id)!)),
       listChildren: (id) =>
-        Promise.resolve(entries.filter((e) => e.parentID === id).map(content)),
+        Promise.resolve(
+          entries.filter((e) => owns(e) && e.parentID === id).map(content),
+        ),
       listSessions: (input) => {
         const values = entries.filter((entry) =>
+          owns(entry) &&
           (typeof input.parentID === "string" ||
             entry.directory === input.directory) &&
           (input.parentID === undefined ||
@@ -201,7 +212,7 @@ export async function inboxBrowserFixture(
               }],
             }],
             opts.before,
-            content(entries.find((entry) => entry.id === id)!),
+            content(entries.find((entry) => owns(entry) && entry.id === id)!),
           ),
         ),
       createSession(input) {
@@ -213,7 +224,7 @@ export async function inboxBrowserFixture(
           parentID: input.parentID,
         };
         entries.push(entry);
-        sink.indexUpsert(entry);
+        publisher(entry).indexUpsert(entry);
         return Promise.resolve(content(entry));
       },
     },
@@ -224,7 +235,7 @@ export async function inboxBrowserFixture(
       },
       ...setup?.capabilities,
     },
-  };
+  });
   const settings = cfg();
   settings.auth = { ...settings.auth, type: "none", ...setup?.auth };
   settings.server.port = setup?.port ?? 0;
@@ -240,13 +251,19 @@ export async function inboxBrowserFixture(
       throw new Error(`Expected a built consumer index in ${assets}`);
     }
   }
-  const id = "standalone", kind = backend.core.kind;
+  const standalone = () => {
+    const harness = backend();
+    const id = "standalone", kind = harness.core.kind;
+    return new InstanceRegistry(
+      { id, kind, pluginNamespace: kind, upgradeOwner: id },
+      harness,
+    );
+  };
+  const instances = setup?.instances?.(backend) ?? standalone();
+  const { id, kind } = instances.default.descriptor;
   const app = await startApplication(
     settings,
-    new InstanceRegistry(
-      { id, kind, pluginNamespace: kind, upgradeOwner: id },
-      backend,
-    ),
+    instances,
     staticRoot,
     {
       environment: setup?.environment,
@@ -268,13 +285,16 @@ export async function inboxBrowserFixture(
       sessionID: string,
       operation: Parameters<HarnessSink["content"]>[1],
     ) {
-      sink.content(sessionID, operation);
+      publisher(entries.find((entry) => entry.id === sessionID)).content(
+        sessionID,
+        operation,
+      );
     },
     add(entry: IndexEntry) {
       // A new native session has no earlier facts; copied activity is not its own.
       entry = { ...entry, activity: evidence(entry) };
       entries.push(entry);
-      sink.indexUpsert(entry);
+      publisher(entry).indexUpsert(entry);
     },
     url: `http://127.0.0.1:${app.server.addr.port}`,
   };
