@@ -21,14 +21,53 @@ export interface TranscriptVersion {
 }
 export interface TranscriptInvalidation {
   version: TranscriptVersion;
-  /** Absent means a new producer generation, affecting every session. */
+  /** Native reset may omit the session; core projects it to each owned demand. */
   sessionID?: string;
+  /** Core stamps the admitted producer on the wire. */
+  instanceID?: string;
 }
 export function compareTranscriptVersion(
   a: TranscriptVersion,
   b: TranscriptVersion,
 ): number {
   return a.generation - b.generation || a.revision - b.revision;
+}
+export interface TranscriptOwnerKey {
+  sessionID: string;
+  instanceID?: string;
+}
+export function compareOwnedTranscriptVersion(
+  owner: TranscriptOwnerKey,
+  candidate: TranscriptVersion,
+  other: TranscriptOwnerKey,
+  observed: TranscriptVersion,
+): number | undefined {
+  if (
+    owner.sessionID !== other.sessionID || owner.instanceID !== other.instanceID
+  ) {
+    return;
+  }
+  return compareTranscriptVersion(candidate, observed);
+}
+
+/** A scoped frame for an as-yet unlabelled session already passed core admission. */
+export function transcriptInvalidationOwner(
+  frame: TranscriptInvalidation,
+  target: TranscriptOwnerKey,
+): TranscriptOwnerKey | undefined {
+  if (frame.sessionID !== undefined && frame.sessionID !== target.sessionID) {
+    return;
+  }
+  if (
+    frame.instanceID !== undefined &&
+    (frame.sessionID === undefined ||
+      (target.instanceID !== undefined &&
+        frame.instanceID !== target.instanceID))
+  ) return;
+  return {
+    sessionID: target.sessionID,
+    instanceID: frame.instanceID ?? target.instanceID,
+  };
 }
 export interface ContentClock {
   epoch: string;

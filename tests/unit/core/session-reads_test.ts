@@ -138,6 +138,45 @@ async function socket(port: number) {
   return client;
 }
 
+test("a producer reset reaches only its admitted transcript subscriptions", async () => {
+  const config = await settings();
+  const a = row("owned-a", 1), b = row("owned-b", 1);
+  const host = backend("host", [a]), other = backend("other", [b]);
+  const instances = new InstanceRegistry(
+    { id: "host", kind: "fixture" },
+    host.harness,
+  );
+  const second = instances.add({ id: "other", kind: "fixture" }, other.harness);
+  const app = await startApplication(config, instances, config.state.path);
+  try {
+    await startInstance(second, app.index, app.ownership, app.connections);
+    host.sink.indexUpsert(a);
+    other.sink.indexUpsert(b);
+    const client = await socket(app.server.addr.port);
+    for (const sessionID of [a.id, b.id]) {
+      client.send({ t: "subscribe", sessionID });
+      await client.rpc("session.messages", { sessionID });
+    }
+    const version = { generation: 2, revision: 0 };
+    host.sink.invalidate({ version });
+    other.sink.invalidate({ sessionID: a.id, version });
+    await client.rpc("session.messages", { sessionID: b.id }); // wire barrier
+    assertEquals(
+      client.frames.filter((frame) => frame.t === "transcript.invalidated"),
+      [
+        {
+          t: "transcript.invalidated",
+          instanceID: "host",
+          sessionID: a.id,
+          version,
+        },
+      ],
+    );
+  } finally {
+    await app.stop();
+  }
+});
+
 test("session reads partition by owner, preserve request order and never probe unknown IDs", async () => {
   const config = await settings();
   const root = row("b", 3),

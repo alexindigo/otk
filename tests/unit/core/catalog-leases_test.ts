@@ -131,6 +131,7 @@ test("native retained identities are partitioned at startup and refreshed for th
   const index = new IndexStore();
   const transport = {
     broadcast() {},
+    transcriptInvalidated() {},
     content() {},
     publishHarness() {},
     connection() {},

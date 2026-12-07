@@ -3,6 +3,7 @@ import { entityKey, randomID, sessionMissingReason } from "@otk/protocol";
 import { type EntityStateStore, sessionRunning } from "./entity-state.ts";
 import {
   type ClockedContent,
+  compareOwnedTranscriptVersion,
   compareTranscriptVersion,
   type ContentClock,
   ContentDeliveryDiagnostics,
@@ -15,6 +16,8 @@ import {
   type MessagePage,
   type MessagePolicy,
   type TranscriptDelta,
+  transcriptInvalidationOwner,
+  type TranscriptOwnerKey,
   type TranscriptPosition,
   type TranscriptVersion,
 } from "@otk/protocol";
@@ -833,6 +836,14 @@ export function createTranscript(
   let initialResync = false;
   let authority: TranscriptVersion | undefined,
     minimum: TranscriptVersion | undefined;
+  let minimumOwner: TranscriptOwnerKey | undefined;
+  function readOwner(instanceID?: string): TranscriptOwnerKey {
+    return {
+      sessionID: target.sessionID,
+      instanceID: instanceID ??
+        entry(target.sidecarId, target.sessionID)?.owner,
+    };
+  }
   let nativeConnected = true;
   let retriedVersion: TranscriptVersion | undefined;
   let attentionReads: {
@@ -1073,6 +1084,7 @@ export function createTranscript(
     if (clock.epoch !== mutationEpoch) resetMutations(clock.epoch);
     for (const frame of [...page.catchup, ...replay]) noteMutation(frame);
     authority = minimum = page.version;
+    minimumOwner = readOwner(page.session.owner);
     baseline(items);
     buffer = [];
     bufferBytes = 0;
@@ -1204,7 +1216,14 @@ export function createTranscript(
       if (page.load && !coverage(page.load)) {
         throw new Error("Invalid message coverage");
       }
-      if (minimum && compareTranscriptVersion(page.version, minimum) < 0) {
+      if (
+        minimum && minimumOwner && (compareOwnedTranscriptVersion(
+            readOwner(page.session.owner),
+            page.version,
+            minimumOwner,
+            minimum,
+          ) ?? 0) < 0
+      ) {
         initialResync = retriedVersion === undefined ||
           compareTranscriptVersion(retriedVersion, minimum) < 0;
         retriedVersion = minimum;
@@ -1400,6 +1419,7 @@ export function createTranscript(
     resetMutations();
     resuming = false;
     authority = minimum = undefined;
+    minimumOwner = undefined;
     retriedVersion = undefined;
     acquired.clear();
     // Body acquisition can reset without retiring the tab's interaction scope.
@@ -1965,15 +1985,31 @@ export function createTranscript(
         return;
       }
       if (frame.t === "transcript.invalidated") {
+        const key = transcriptInvalidationOwner(
+          frame,
+          readOwner(state.info?.owner),
+        );
+        if (!key) return;
         if (
-          frame.sessionID !== undefined &&
-          frame.sessionID !== selected.sessionID
-        ) return;
-        if (minimum && compareTranscriptVersion(frame.version, minimum) <= 0) {
+          minimum && minimumOwner && (compareOwnedTranscriptVersion(
+              key,
+              frame.version,
+              minimumOwner,
+              minimum,
+            ) ?? 1) <= 0
+        ) {
           return;
         }
         minimum = frame.version;
-        if (authority && compareTranscriptVersion(authority, minimum) >= 0) {
+        minimumOwner = key;
+        if (
+          authority && (compareOwnedTranscriptVersion(
+              readOwner(state.info?.owner),
+              authority,
+              key,
+              minimum,
+            ) ?? -1) >= 0
+        ) {
           return;
         }
         if (fetching && !hasBaseline) {
@@ -1990,6 +2026,7 @@ export function createTranscript(
       if (frame.t === "welcome") {
         uninterruptedLive = false;
         minimum = retriedVersion = undefined;
+        minimumOwner = undefined;
         resuming =
           connection(sidecarId).resumingTranscript?.(target.sessionID) ?? false;
         if (!resuming) {
