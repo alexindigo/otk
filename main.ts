@@ -22,10 +22,12 @@ import { InstanceDigest } from "./core/digest/runtime.ts";
 import type { ServingDiagnostics } from "./core/diagnostics.ts";
 import { diagnosticsLog } from "./core/diagnostics-log.ts";
 import {
+  type ClaudeExternalRuntime,
   opencodeV2ReadCodecs,
   OpencodeV2ServerAdapter,
   opencodeV2SessionID,
 } from "@otk/harness-opencode-v2-server";
+import { hostClaudeStatus } from "./core/features/host-claude-status.ts";
 import {
   bindLegacyOther,
   createDockerHarness,
@@ -168,7 +170,7 @@ export async function start(
     }
     let dispatchReportAt = 0;
     const transcript = new TranscriptPublication(cfg.messages);
-    const makeInner = () =>
+    const makeInner = (_paths?: unknown, claude?: ClaudeExternalRuntime) =>
       new OpencodeV2ServerAdapter(
         {
           serviceFile: native.serviceFile,
@@ -177,6 +179,7 @@ export async function start(
           digest: cfg.digest,
           catalogs: cfg.catalogs,
           attachments: cfg.attachments,
+          claude: claude ?? { status: hostClaudeStatus },
         },
         transcript,
         "initialService" in native ? native.initialService : undefined,
