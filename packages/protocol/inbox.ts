@@ -53,6 +53,15 @@ export const inboxRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
   },
   "programs.auto": { kind: "mutation", pending: "Saving setting" },
   "execution.get": { kind: "read", pending: "Loading execution setting" },
+  "signing.state": { kind: "read", pending: "Loading signing settings" },
+  "signing.set": { kind: "mutation", pending: "Saving signing setting" },
+  "signing.volunteer": { kind: "mutation", pending: "Saving signing key" },
+  "signing.peers.add": { kind: "mutation", pending: "Adding signing peer" },
+  "signing.peers.remove": {
+    kind: "mutation",
+    pending: "Removing signing peer",
+  },
+  "signing.peers.accept": { kind: "mutation", pending: "Saving peer access" },
   "execution.set": { kind: "mutation", pending: "Saving execution setting" },
   "programs.container": {
     kind: "mutation",
@@ -411,6 +420,30 @@ export interface InboxRpcMethods {
     params: import("./programs.ts").ExecutionSet;
     result: { revision: number };
   };
+  "signing.state": {
+    params: Record<string, never>;
+    result: import("./signing.ts").SigningFrame;
+  };
+  "signing.set": {
+    params: import("./signing.ts").SigningSet;
+    result: { revision: number };
+  };
+  "signing.volunteer": {
+    params: import("./signing.ts").SigningVolunteer;
+    result: { revision: number };
+  };
+  "signing.peers.add": {
+    params: { address: string };
+    result: { revision: number };
+  };
+  "signing.peers.remove": {
+    params: { id: string };
+    result: { revision: number };
+  };
+  "signing.peers.accept": {
+    params: { accept: boolean };
+    result: { revision: number };
+  };
   "programs.container": {
     params: import("./programs.ts").ProgramContainer;
     result: { revision: number };
@@ -527,6 +560,7 @@ export interface InboxRequestReceipts {
   "project-order-move": true;
   "program-created": string;
   "program-changed": true;
+  "signing-changed": true;
   "project-templates": string[];
   "session-seen": number;
   "session-opened": boolean;

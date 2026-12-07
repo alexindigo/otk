@@ -105,6 +105,12 @@ export {
 } from "./features/frecency.ts";
 export { ProjectOrderStore } from "./features/project-order.ts";
 export { programsMigrations, ProgramStore } from "./features/programs.ts";
+export {
+  type SigningKeyRecord,
+  signingMigrations,
+  type SigningSourceRecord,
+  SigningStore,
+} from "./features/signing.ts";
 export * from "./features/catalog-snapshots.ts";
 export * from "./features/held-transcripts.ts";
 export * from "./features/session-directory.ts";

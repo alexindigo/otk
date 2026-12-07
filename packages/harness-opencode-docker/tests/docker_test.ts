@@ -89,6 +89,83 @@ Deno.test("docker detaches and reattaches without another run", () =>
     await second.stop();
   }));
 
+Deno.test("docker restores signing before registering a live named container", () =>
+  withFixture(async ({ config, paths }) => {
+    const { runner, calls } = fakeContainer(config);
+    const signal = new AbortController().signal;
+    const wrapper = "#!/bin/sh\nexit 0\n";
+    const wrapperPath = join(paths.home, ".local/bin/git-ssh-sign");
+    const directory = join(paths.home, ".local/share/otk-signing");
+    const leases: string[] = [];
+    const ports = {
+      releases,
+      runner,
+      choosePort: () => 41414,
+      signing: {
+        wrapper,
+        hasKey: () => true,
+        async open({ home, required }: { home: string; required: boolean }) {
+          assertEquals(home, paths.home);
+          assert(required);
+          await Deno.mkdir(directory, { recursive: true });
+          await Deno.mkdir(join(home, ".local/bin"), { recursive: true });
+          await Deno.writeTextFile(wrapperPath, wrapper, { mode: 0o700 });
+          leases.push("open");
+          return {
+            close() {
+              leases.push("close");
+              return Promise.resolve();
+            },
+          };
+        },
+      },
+    };
+    function assertSigningFiles() {
+      assertEquals(Deno.readTextFileSync(wrapperPath), wrapper);
+      assert(Deno.statSync(directory).isDirectory);
+    }
+
+    const first = new DockerInstance(config, {
+      ...ports,
+      fetcher: () => Promise.resolve(info()),
+    });
+    try {
+      await first.start(signal);
+      assert(first.running);
+      assertEquals(leases, ["open"]);
+      assertSigningFiles();
+    } finally {
+      await first.stop();
+    }
+    assertEquals(leases, ["open", "close"]);
+    assertSigningFiles();
+
+    // Simulate missing private-home signing artifacts while Podman stays live.
+    await Deno.remove(wrapperPath);
+    await Deno.remove(directory);
+    let probes = 0;
+    const second = new DockerInstance(config, {
+      ...ports,
+      fetcher: (input) => {
+        assertEquals(input, "http://127.0.0.1:41414/api/info");
+        assertEquals(leases, ["open", "close", "open"]);
+        assertSigningFiles();
+        ++probes;
+        return Promise.resolve(info());
+      },
+    });
+    try {
+      await second.start(signal);
+      assert(second.running);
+      assertEquals(probes, 1);
+      assertEquals(calls.filter(([verb]) => verb === "run").length, 1);
+    } finally {
+      await second.stop();
+    }
+    assertEquals(leases, ["open", "close", "open", "close"]);
+    assertSigningFiles();
+  }));
+
 Deno.test("legacy Other reattaches to its original single-port launch without Podman relaunch", () =>
   withFixture(async ({ resolve }) => {
     const config = await resolve({}, "other");

@@ -5,6 +5,7 @@ import type {
   ExecutionEditor,
   ProjectEditor,
   ProjectSettingConflict,
+  SigningPickerView,
 } from "@otk/client";
 import type { ProjectSettingField as ProjectEditField } from "@otk/client";
 import {
@@ -20,6 +21,7 @@ import "./project-settings.css" with { type: "text" };
 import { retainForReload } from "../state/reload.tsx";
 import ActionButton from "../components/ActionButton.tsx";
 import ScrollRegion from "../components/ScrollRegion.tsx";
+import SigningPicker from "../components/SigningPicker.tsx";
 import ExecutionList, { ExecutionRow } from "../components/ExecutionList.tsx";
 import {
   ExecutionButton,
@@ -38,6 +40,7 @@ export interface ProjectSettingsInput {
   name: string;
   editor?: ProjectEditor;
   execution?: ExecutionEditor;
+  signing?: { readonly picker?: SigningPickerView; pick(value: string): void };
   openPrograms?(): void;
 }
 export function registerProjectSettings(dialogs: DialogRegistry): void {
@@ -188,12 +191,35 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
               Execution still applies.
             </p>
             <ProjectExecutionSlot {...props} />
+            <ProjectSigningSlot signing={props.input.signing} />
           </>
         }
       >
         {(editor) => <NativeProjectSettings {...props} editor={editor()} />}
       </Show>
     </section>
+  );
+}
+
+function ProjectSigningSlot(
+  props: { signing?: ProjectSettingsInput["signing"] },
+) {
+  return (
+    <Show when={props.signing?.picker}>
+      {(picker) => (
+        <section class="otk-project-execution" aria-label="Signing">
+          <header>
+            <h2>Signing</h2>
+            <p>The signing key for this project's next Git signature.</p>
+          </header>
+          <SigningPicker
+            label="Signing key"
+            view={picker()}
+            onPick={(value) => props.signing?.pick(value)}
+          />
+        </section>
+      )}
+    </Show>
   );
 }
 
@@ -564,6 +590,7 @@ function NativeProjectSettings(
         />
       </Show>
       <ProjectExecutionSlot {...props} />
+      <ProjectSigningSlot signing={props.input.signing} />
       {feedback()}
     </>
   );

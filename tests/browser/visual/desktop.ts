@@ -727,7 +727,7 @@ export async function desktopScene(
       });
       return await shot(
         scene === "cta-save-execution"
-          ? { "primary-cta": save }
+          ? { "primary-cta": save, "settings-dialog": dialog }
           : { "settings-dialog": dialog },
         async () => {
           const held = scene === "settings-project-execution-held"
