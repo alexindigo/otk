@@ -365,8 +365,9 @@ for (const recovery of ["absent", "endpoint", "partial", "legacy"] as const) {
       receipts,
       policy: cfg().requests,
     });
-    const now = Date.now();
     const window = coordinator.window();
+    // The admission timestamp must not predate its window.
+    const now = Date.now();
     const ref = {
       id: crypto.randomUUID(),
       clientID: crypto.randomUUID(),
