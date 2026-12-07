@@ -12,6 +12,7 @@ export async function expectOtkNotice(page: Page, notice: {
   kind: "error" | "warning" | "conflict" | "info" | "server";
   lifetime: "sticky" | "timed";
   reason?: NoticeText;
+  summaryOnlyReason?: NoticeText;
   recovery?: NoticeText;
   inspectDetails?: (details: Locator) => Promise<void>;
 }) {
@@ -34,6 +35,14 @@ export async function expectOtkNotice(page: Page, notice: {
   await expect(close).toBeEnabled();
   await expect(close.locator("svg")).toBeVisible();
   const trigger = card.getByRole("button", { name: "Details", exact: true });
+  if (notice.summaryOnlyReason) {
+    await expect(
+      card.locator(".otk-toast-preview").getByText(notice.summaryOnlyReason, {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await expect(trigger).toHaveCount(0);
+  }
   if (notice.reason || notice.recovery || notice.inspectDetails) {
     const id = await trigger.getAttribute("aria-controls");
     expect(id).toBeTruthy();
