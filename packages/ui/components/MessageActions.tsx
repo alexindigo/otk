@@ -3,6 +3,7 @@ import { tooltip } from "./tooltip.ts";
 import { unsettled } from "./Unsettled.tsx";
 import "./MessageActions.css" with { type: "text" };
 import {
+  createMemo,
   createSignal,
   For,
   Match,
@@ -47,16 +48,18 @@ export default function MessageActions(props: {
     setRevision((value) => value + 1);
     return release;
   });
-  const available = () => {
+  const available = createMemo((previous?: ContextAction[]) => {
     revision();
-    const commands = ports.commands.contextActions({
-      kind: props.kind === "code" ? CODE_CONTROLS : props.kind,
-      data: props.target,
-    }, props.kind === "code");
-    return actions[props.kind].flatMap((id) =>
-      commands.filter((command) => command.id === id)
+    return ports.commands.contextActionPublication(
+      previous,
+      {
+        kind: props.kind === "code" ? CODE_CONTROLS : props.kind,
+        data: props.target,
+      },
+      actions[props.kind],
+      props.kind === "code",
     );
-  };
+  });
   const run = async (action: ContextAction) => {
     if (pending() || action.unavailable) return;
     const { id } = action;
