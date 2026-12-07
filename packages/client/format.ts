@@ -65,7 +65,7 @@ function build(
       parts,
       word: "now",
       text: "now",
-      spoken: age.reference === "run" ? "less than a minute" : "just now",
+      spoken: age.reference === "run" ? "Running, just started" : "just now",
       iso: new Date(age.at).toISOString(),
     };
   }
@@ -76,13 +76,13 @@ function build(
   if (age) {
     const suffix = age.reference === "inactive"
       ? " before it became inactive"
-      : age.reference === "run"
-      ? ""
       : " ago";
     return {
       parts,
       text,
-      spoken: spoken + suffix,
+      spoken: age.reference === "run"
+        ? `Running for ${spoken}`
+        : spoken + suffix,
       iso: new Date(age.at).toISOString(),
     };
   }

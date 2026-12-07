@@ -10,6 +10,7 @@ export function TimeFace(props: {
   title?: string;
   tone?: "default" | "muted";
   label?: string;
+  role?: "timer";
   recordTime?: string;
   children: Element;
 }): Element {
@@ -19,6 +20,7 @@ export function TimeFace(props: {
       datetime={props.datetime}
       data-tone={props.tone}
       aria-label={props.label}
+      role={props.role}
       title={props.title}
       data-record-time={props.recordTime}
     >
@@ -34,7 +36,7 @@ export default function TimeText(
     class?: string;
     title?: string;
     suffix?: string;
-    prefix?: string;
+    role?: "timer";
     tone?: "default" | "muted";
   },
 ): Element {
@@ -43,14 +45,10 @@ export default function TimeText(
       class={["otk-time", props.class]}
       datetime={props.time.iso}
       tone={props.tone}
-      label={props.prefix
-        ? `${props.prefix}: ${props.time.spoken}`
-        : props.time.spoken}
+      label={props.time.spoken}
+      role={props.role}
       title={props.title}
     >
-      <Show when={props.prefix}>
-        {(prefix) => <span aria-hidden="true">{`${prefix()} `}</span>}
-      </Show>
       <Show
         when={props.time.word}
         fallback={
