@@ -87,13 +87,18 @@ function fixture(
 ) {
   const time = clock();
   const requests: Extract<ClientFrame, { t: "request" }>[] = [];
+  let onNextRequest: ((request: (typeof requests)[number]) => void) | undefined;
   const subscriptions = new Set<string>();
   const connection = new SidecarConnection("http://example.test", {
     status() {},
     frame() {},
   }, { messages: policy });
   connection.send = (frame) => {
-    if (frame.t === "request") requests.push(frame);
+    if (frame.t !== "request") return;
+    requests.push(frame);
+    const notify = onNextRequest;
+    onNextRequest = undefined;
+    notify?.(frame);
   };
   Object.defineProperty(connection, "connected", {
     configurable: true,
@@ -137,6 +142,12 @@ function fixture(
   return {
     owner,
     requests,
+    waitForNextRequest() {
+      assert(!onNextRequest, "already waiting for the next request");
+      const next = Promise.withResolvers<(typeof requests)[number]>();
+      onNextRequest = next.resolve;
+      return next.promise;
+    },
     reply,
     subscriptions,
     connection,
@@ -769,10 +780,22 @@ Deno.test("refetch reacquires older source after a same-version clock gap", asyn
     const olderWork = a.older();
     const older = f.requests.shift()!;
     assertEquals((older.params as { before?: string }).before, "fixture:70");
+    const nextRequest = f.waitForNextRequest();
     replyRequest(f.connection.rpc, older, page("fixture:70"));
+    const next = await Promise.race([
+      nextRequest,
+      olderWork.then(() => undefined),
+    ]);
+    assert(next, "older batch finished without requesting the next page");
+    assertEquals(next.method, "session.messages");
+    assertEquals(next.params, { sessionID: "a", before: "fixture:60" });
+    assertStrictEquals(f.requests.shift(), next);
+    replyRequest(f.connection.rpc, next, page("fixture:60"));
     await olderWork;
     assertEquals(a.residentSource?.("a-060", (part) => part.id), "edited");
     assertEquals(a.state.messagesByID["a-060"].parts[0].id, "edited");
+    assertEquals(a.state.pageError, undefined);
+    assertEquals(f.requests.length, 0);
   } finally {
     f.stop();
   }
