@@ -20,7 +20,16 @@ for (const interruption of ["restart", "disconnect"] as const) {
       title: "Leave this session",
       messages: [{ parts: [{ type: "text", text: "Session B transcript" }] }],
     });
+    for (const session of [a, b]) {
+      await state.product("sessions.opened", {
+        sessionID: session.id,
+        opened: true,
+      });
+    }
     await openSession(state, page, a.id);
+    // Wait for B in A's view so openSession cannot insert a project visit
+    // between these two history entries while the index is catching up.
+    await expect(page.locator(`[data-session="${b.id}"]`)).toBeVisible();
     await openSession(state, page, b.id);
     // The URL is accepted before task membership and the view lease settle.
     // Cut the actual B attachment, not A's still-active prior view.
@@ -59,9 +68,8 @@ for (const interruption of ["restart", "disconnect"] as const) {
 
     await page.goBack();
     await expect(page).toHaveURL(new RegExp(`${a.id}$`));
-    // D69/D86: the last committed view stays visible while the accepted
-    // history route waits for authoritative task membership on the new socket.
-    await expect(currentCrumb).toHaveAttribute("data-crumb", b.id);
+    // D98: the cached destination paints before the socket proves membership.
+    await expect(currentCrumb).toHaveAttribute("data-crumb", a.id);
     expect(outgoing().some((f) => f.t === "view" && f.selected === a.id))
       .toBe(false);
     const connection = page.locator(
