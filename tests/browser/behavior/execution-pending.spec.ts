@@ -7,6 +7,8 @@ import { newSessionInTask } from "../pages/crumbs.ts";
 
 test.use({ profile: "messages-private-home" });
 
+const instance = "Other: opencode + Claude Code (Debian)";
+
 test("sessions.execution-waits-and-retries-without-falling-back", {
   tag: ["@sessions"],
 }, async ({ isolatedState: state, page }, info) => {
@@ -54,7 +56,8 @@ test("sessions.execution-waits-and-retries-without-falling-back", {
   await newSessionInTask(page).click();
   const pane = page.getByRole("region", { name: "New session", exact: true });
   const crumb = page.locator('[data-task-member][aria-current="true"]');
-  await expect(pane.getByText(/^Starting the .* container/)).toBeVisible();
+  await expect(pane.getByText(`Starting ${instance}...`, { exact: true }))
+    .toBeVisible();
   await expect(crumb).toHaveAttribute("data-task-member", /.+/);
   const pendingID = await crumb.getAttribute("data-task-member");
   await expect(crumb.locator('[data-connection-state="connecting"]'))
@@ -87,7 +90,7 @@ test("sessions.execution-waits-and-retries-without-falling-back", {
   for (
     const reply of stream.held.filter(({ request }) => createReply(request))
   ) reply.deliver();
-  const failure = pane.getByText(/^Couldn't start the .* container/);
+  const failure = pane.getByText(`Couldn't start ${instance}`, { exact: true });
   await expect(failure).toBeVisible();
   await expect(crumb.locator('[data-connection-state="error"]')).toBeVisible();
   const toast = page.locator(".otk-toast").filter({
@@ -185,7 +188,8 @@ test("sessions.execution-pending-does-not-hide-an-explicit-selection", {
     "link",
   );
   const realPane = page.getByRole("region", { name: "Session", exact: true });
-  await expect(waiting.getByText(/^Starting the .* container/)).toBeVisible();
+  await expect(waiting.getByText(`Starting ${instance}...`, { exact: true }))
+    .toBeVisible();
   await expect(pending).toHaveAttribute("aria-current", "true");
   await selected.click();
   await expect(selected).toHaveAttribute("aria-current", "page");
