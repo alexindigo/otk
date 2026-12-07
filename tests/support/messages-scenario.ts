@@ -53,6 +53,9 @@ export async function messagesScenario(profile: Profile) {
     return await v1NoticesScenario();
   }
   if (profile === "contract-messages-notices") return await noticesScenario();
+  if (profile === "contract-messages-helper-model") {
+    return await noticesScenario("helper-model");
+  }
   if (profile === "contract-messages-pending-inventory") {
     return await pendingInventoryScenario();
   }
