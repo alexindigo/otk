@@ -3,6 +3,7 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import {
+  completionDetails,
   highlightedRange,
   prompt,
   wheelTranscript,
@@ -19,6 +20,21 @@ test("messages.highlight-2000-lines-passive-latency", {
   tag: ["@messages", "@scale"],
 }, async ({ isolatedState: state, page, context }, info) => {
   test.setTimeout(180_000);
+  // Release at the source publication boundary, independent of DOM, workers,
+  // scroll and paint. Native/provider batching must not collapse the samples.
+  let publication: { marker: RegExp; seen(): void } | undefined;
+  page.on("websocket", (socket) => {
+    if (!new URL(socket.url()).pathname.endsWith("/api/ws")) return;
+    socket.on("framereceived", ({ payload }) => {
+      if (
+        typeof payload === "string" && publication?.marker.test(payload) &&
+        /"(?:part\.blocks|part\.upsert|message-page)"/.test(payload)
+      ) {
+        publication.seen();
+        publication = undefined;
+      }
+    });
+  });
   const session = await state.native<{ id: string }>("/session", "POST", {
     title: "Highlight budget",
   });
@@ -117,8 +133,9 @@ test("messages.highlight-2000-lines-passive-latency", {
       JSON.stringify(measured + " .otk-code code")
     },'passive')`,
   );
-  await state.controller.call("queueScript", {
+  const passive = await state.controller.call<{ gate: string }>("queueScript", {
     lease: state.lease.lease,
+    gate: "stepped",
     chunks: [
       "```ts\nconst freeRunning: number = 0;\n",
       ...Array.from(
@@ -127,9 +144,18 @@ test("messages.highlight-2000-lines-passive-latency", {
       ),
       "```\n",
     ],
-    delay: 100,
+    delay: 0,
   });
   await prompt(page, "Stream without waiting for paint");
+  await state.release(passive.gate);
+  for (let index = 0; index < freeUpdates; index++) {
+    const published = new Promise<void>((seen) => {
+      publication = { marker: new RegExp(`\\bpassive${index}\\b`), seen };
+    });
+    await state.release(passive.gate);
+    await published;
+  }
+  await state.release(passive.gate);
   // Before the new reply mounts, the last virtual row is still the previous
   // two-code-block turn. Join this stream's source identity, not that old row.
   await expect(
@@ -152,12 +178,13 @@ test("messages.highlight-2000-lines-passive-latency", {
       ),
     { timeout: 30_000 },
   ).toBe(true);
-  // WP16 puts successful native completion in the reply footer, not a trailing
-  // status row. Keep the completion witness without disclosing it during paint.
-  if (state.controller.info!.version.startsWith("2.")) {
-    await expect(
-      page.locator(measuredReply + " .otk-record-completion button"),
-    ).toHaveAttribute("aria-expanded", "false");
+  // A text-only reply has no Work strip for step or completion bookkeeping.
+  const reply = page.locator(measuredReply);
+  await expect(reply.locator(".otk-work-strip")).toHaveCount(0);
+  const v2 = state.controller.info!.version.startsWith("2.");
+  const details = completionDetails(reply);
+  if (v2) {
+    await expect(details).toHaveAttribute("aria-expanded", "false");
   }
   await expect.poll(() =>
     page.locator(".otk-messages").evaluate((root) => {
@@ -260,11 +287,12 @@ test("messages.highlight-2000-lines-passive-latency", {
   ).toBe(true);
   assertHighlightBudget(evidence.blocks.slice(1), 20);
   assertHighlightBudget(evidence.revisions, 200);
-  if (state.controller.info!.version.startsWith("2.")) {
-    await page.locator(measuredReply + " .otk-record-completion button")
-      .click();
-    await expect(page.getByText("Execution succeeded", { exact: true }).last())
-      .toBeVisible();
+  if (v2) {
+    await details.click();
+    await expect(details).toHaveAttribute("aria-expanded", "true");
+    await expect(
+      reply.getByRole("button", { name: "Execution succeeded", exact: true }),
+    ).toBeVisible();
   }
   console.info(
     "Highlight measurements",

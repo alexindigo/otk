@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assertEquals } from "@std/assert";
 import { Transcript } from "../transcript.ts";
 import { cfg } from "../../../tests/support/config.ts";
@@ -6,6 +7,7 @@ import { cfg } from "../../../tests/support/config.ts";
 Deno.test("V2 first normal metadata observation establishes authority without retiring an opening page", async () => {
   const notices: unknown[] = [];
   const transcript = new Transcript({
+    publication: testPublication(cfg().messages),
     client() {
       throw new Error("No body reads");
     },

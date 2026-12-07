@@ -55,10 +55,14 @@ Deno.test("question request state survives view replacement until successful rep
   const input = request("retained-answer");
   try {
     const form = createQuestionForm(input);
+    assertEquals(form.hasReview, true);
+    assertEquals(form.primary(), "next");
     form.pick(0, 0);
     form.next();
+    assertEquals(form.primary(), "review");
     form.typeOwn(1, "Unsent");
     form.next();
+    assertEquals(form.primary(), "send");
     const reopened = createQuestionForm(input);
     assertEquals(reopened.state.step, reopened.review);
     assertEquals(reopened.answers(), [["One"], ["Unsent"]]);
@@ -69,6 +73,22 @@ Deno.test("question request state survives view replacement until successful rep
     const fresh = createQuestionForm(input);
     assertEquals(fresh.state.step, 0);
     assertEquals(fresh.answers(), [[], []]);
+  } finally {
+    forgetQuestionForm(input.id);
+  }
+});
+Deno.test("a single question sends directly without a review step", () => {
+  const input = request("direct-answer");
+  input.questions = input.questions.slice(0, 1);
+  try {
+    const form = createQuestionForm(input);
+    assertEquals(form.hasReview, false);
+    assertEquals(form.primary(), "send");
+    form.pick(0, 1);
+    form.next();
+    form.goTo(form.review);
+    assertEquals(form.state.step, 0);
+    assertEquals(form.answers(), [["Two"]]);
   } finally {
     forgetQuestionForm(input.id);
   }

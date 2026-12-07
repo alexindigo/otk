@@ -21,28 +21,21 @@ Deno.test("successful session actions and submissions retain their result when v
       },
     });
     let submitted = 0;
-    const value = { messageID: "submitted", state: "accepted" as const };
+    const value = {
+      outbox: { messageID: "submitted", state: { phase: "admitted" as const } },
+    };
     const submit = createSessionSubmission({
       sessionID: "s",
-      delivery: {
-        send: async (action) => {
-          await action(() => {});
-          return { kind: "committed", messageID: "submitted" };
-        },
-      },
       directory: () => Promise.resolve("/p"),
       inbox,
       report: console.error,
-      tabs: () => ({
-        ensureTask: () => Promise.withResolvers<never>().promise,
-      }),
     });
     assertEquals(
       await submit(() => {
         submitted++;
         return Promise.resolve(value);
-      }),
-      { kind: "committed", messageID: "submitted" },
+      }, "submitted"),
+      { kind: "accepted", messageID: "submitted" },
     );
     for (const action of ["approval", "answer", "interrupt"]) {
       assertEquals(

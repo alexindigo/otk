@@ -97,6 +97,35 @@ function frame(ch: number, bytes: Uint8Array): Uint8Array {
   value.set(bytes, 4);
   return value;
 }
+Deno.test("control recovery joins a terminal mux already restored by its own socket", () => {
+  const sockets = [new Socket(), new Socket()], clock = new Clock();
+  let next = 0;
+  let recovered!: Parameters<SidecarConnection["onRecovered"]>[0];
+  const terminal = new TerminalSocket({
+    base: new URL("http://otk.test/api/"),
+    options: { socket: () => sockets[next++] as unknown as WebSocket },
+    onRecovered(listener) {
+      recovered = listener;
+      return () => {};
+    },
+  }, clock);
+  try {
+    const lease = terminal.attach("session", "pty", sink());
+    sockets[0].open();
+    sockets[0].snapshot(1);
+    sockets[0].fail();
+    clock.tick(1000);
+    sockets[1].open();
+    sockets[1].snapshot(1);
+    recovered({ instance: "replacement", replaced: true });
+    lease.input(new TextEncoder().encode("\r"));
+    assertEquals(next, 2);
+    assertEquals(sockets[1].closed, 0);
+    assertEquals(sockets[1].sent.at(-1), frame(1, new Uint8Array([13])));
+  } finally {
+    terminal.stop();
+  }
+});
 function sink() {
   const events: unknown[] = [], metas: TerminalMeta[] = [];
   return {
@@ -131,6 +160,7 @@ function fixture(base = "http://otk.test/mount/api/") {
   const calls: { method: string; params: unknown; signal?: AbortSignal }[] = [];
   let list = Array.from({ length: 6 }, (_, i) => info(String(i + 1)));
   let read: ((signal?: AbortSignal) => Promise<TerminalInfo[]>) | undefined;
+  let close: (() => Promise<null>) | undefined;
   const conn = {
     base: new URL(base),
     options: {
@@ -156,6 +186,7 @@ function fixture(base = "http://otk.test/mount/api/") {
           list = [...list, next];
           return Promise.resolve(next);
         }
+        if (close) return close();
         list = list.filter((v) => v.id !== params.terminalID);
         return Promise.resolve(null);
       },
@@ -174,6 +205,9 @@ function fixture(base = "http://otk.test/mount/api/") {
     },
     setRead: (v: typeof read) => {
       read = v;
+    },
+    setClose: (v: typeof close) => {
+      close = v;
     },
   };
 }
@@ -456,6 +490,34 @@ Deno.test("unexpected close backs off 1/2/4/8/10 seconds, reattaches every retai
   }
 });
 
+Deno.test("terminal list Retry preserves retained rows and reads only the same list", async () => {
+  const f = fixture(),
+    owner = new SessionTerminals(f.socket, f.conn, "tstv1-a");
+  try {
+    f.setList([info("1")]);
+    await owner.refresh();
+    f.setRead(() => Promise.reject(new Error("List refused")));
+    await owner.refresh();
+    const verdict = owner.state.read;
+    assert(verdict.tag === "failed" && verdict.cause.action);
+    assertEquals(verdict.value?.map((item) => item.id), ["1"]);
+    f.setRead(undefined);
+    f.setList([]);
+    await verdict.cause.action.run();
+    assertEquals(
+      f.calls.map(({ method, params }) => [method, params]),
+      Array.from(
+        { length: 3 },
+        () => ["terminal.list", { sessionID: "tstv1-a" }],
+      ),
+    );
+    assertEquals(owner.state.read.tag, "empty");
+  } finally {
+    owner.dispose();
+    f.socket.stop();
+  }
+});
+
 Deno.test("terminated and natural exit refresh lists without reattach; gone refreshes all sessions", async () => {
   const f = fixture(),
     owner = new SessionTerminals(f.socket, f.conn, "tstv1-a"),
@@ -681,7 +743,7 @@ Deno.test("list reads fence stale results, preserve last-good state on failure, 
     assertEquals(owner.state.list.map((v) => v.id), ["2"]);
     f.setRead(() => Promise.reject(new Error("offline")));
     await owner.refresh();
-    assert(owner.state.error);
+    assertEquals(owner.state.read.tag, "failed");
     assertEquals(owner.state.list.map((v) => v.id), ["2"]);
     f.setRead(undefined);
     const created = await owner.create(120, 40);
@@ -711,6 +773,108 @@ Deno.test("list reads fence stale results, preserve last-good state on failure, 
     assert(!owner.state.list.some((v) => v.id === "stale"));
     await assertRejects(() => owner.create(80, 24), Error, "disposed");
   } finally {
+    owner.dispose();
+    f.socket.stop();
+  }
+});
+
+Deno.test("terminal close publishes the removed row and released lease before list reconciliation", async () => {
+  const f = fixture(),
+    owner = new SessionTerminals(f.socket, f.conn, "tstv1-a");
+  const stale = Promise.withResolvers<TerminalInfo[]>();
+  const followUp = Promise.withResolvers<TerminalInfo[]>();
+  try {
+    f.setList([info("1"), info("2")]);
+    await owner.refresh();
+    const lease = owner.show("1", sink());
+    f.setRead(() => stale.promise);
+    const staleRead = owner.refresh();
+    f.setRead(() => followUp.promise);
+    const publications: unknown[] = [];
+    const closed = owner.close("1", () => {
+      publications.push({
+        list: owner.state.list.map(({ id }) => id),
+        selected: owner.state.selected,
+        retained: owner.state.retained,
+        leaseRetained: lease.retained,
+      });
+    });
+    await flush();
+    assertEquals(publications, [{
+      list: ["2"],
+      selected: "2",
+      retained: [],
+      leaseRetained: false,
+    }]);
+    stale.resolve([info("1"), info("2")]);
+    await staleRead;
+    assertEquals(owner.state.list.map(({ id }) => id), ["2"]);
+
+    // A newer refresh may supersede the close's own refresh, not its result.
+    const replacement = { ...info("1"), startedAt: 2 };
+    f.setRead(() => Promise.resolve([replacement, info("2")]));
+    await owner.refresh();
+    followUp.resolve([info("2")]);
+    await closed;
+    assertEquals(owner.state.list, [replacement, info("2")]);
+    assertEquals(publications.length, 1);
+  } finally {
+    stale.resolve([]);
+    followUp.resolve([]);
+    owner.dispose();
+    f.socket.stop();
+  }
+});
+
+Deno.test("terminal create paints its receipt while a terminal list response is held", async () => {
+  const f = fixture();
+  const owner = new SessionTerminals(f.socket, f.conn, "tstv1-a");
+  const held = Promise.withResolvers<TerminalInfo[]>();
+  try {
+    f.setList([info("1")]);
+    await owner.refresh();
+    f.setRead(() => held.promise);
+    const creating = owner.create(80, 24);
+    await flush();
+    try {
+      assertEquals(owner.state.list.map(({ id }) => id), ["1", "7"]);
+      assertEquals(owner.state.selected, "7");
+      assertEquals(
+        f.calls.filter(({ method }) => method === "terminal.list").length,
+        1,
+      );
+    } finally {
+      held.resolve([info("1"), info("7")]);
+      await creating;
+    }
+  } finally {
+    owner.dispose();
+    f.socket.stop();
+  }
+});
+
+Deno.test("an older close receipt does not remove a replacement shell with the same ID", async () => {
+  const f = fixture(),
+    owner = new SessionTerminals(f.socket, f.conn, "tstv1-a");
+  const receipt = Promise.withResolvers<null>();
+  try {
+    f.setList([info("1")]);
+    await owner.refresh();
+    f.setClose(() => receipt.promise);
+    let publications = 0;
+    const closed = owner.close("1", () => publications++);
+    const replacement = { ...info("1"), startedAt: 2 };
+    f.setList([replacement]);
+    await owner.refresh();
+    const lease = owner.show("1", sink());
+    receipt.resolve(null);
+    await closed;
+    assertEquals(publications, 1);
+    assertEquals(owner.state.list, [replacement]);
+    assertEquals(owner.state.selected, "1");
+    assert(lease.retained);
+  } finally {
+    receipt.resolve(null);
     owner.dispose();
     f.socket.stop();
   }

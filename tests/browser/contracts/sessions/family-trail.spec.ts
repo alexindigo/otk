@@ -21,6 +21,8 @@ test(
       name: "Family trail",
       sessions: [root],
     });
+    // D104: give the URL-visited nested session an Open root to return to.
+    await state.product("sessions.opened", { sessionID: root, opened: true });
     await state.product("layout.patch", {
       leftCollapsed: true,
       rightCollapsed: true,
@@ -76,7 +78,7 @@ test(
     await crumb(root).click();
     await expect(crumb(nested)).toHaveCount(0);
     await inventory.click();
-    await visibleOnScreen(agent(nested));
+    await expect(agent(nested)).toHaveCount(0);
     await state.controller.call("scenario", {
       lease: state.lease.lease,
       action: "release",
@@ -87,14 +89,8 @@ test(
     await visibleOnScreen(agent(helper));
     await activity(state, helper, "release");
     await visibleOnScreen(agent(helper));
-    await viewByUrl(state, page, helper);
-    await expect(crumb(helper).locator(".otk-status-light")).toHaveAttribute(
-      "data-state",
-      "none",
-    );
-    await crumb(root).click();
-    await inventory.click();
-    await visibleOnScreen(agent(helper));
+    await expect(agent(helper).locator(".otk-status-light"))
+      .toHaveAttribute("data-state", "finished");
     await state.controller.call("scenario", {
       lease: state.lease.lease,
       action: "release",
@@ -103,5 +99,8 @@ test(
     });
     await expect(agent(helper)).toHaveCount(0);
     await expect(inventory).toHaveCount(0);
+    await viewByUrl(state, page, helper);
+    await expect(crumb(helper).locator(".otk-status-light"))
+      .toHaveAttribute("data-state", "none");
   },
 );

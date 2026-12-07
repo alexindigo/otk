@@ -21,7 +21,3 @@
   color: var(--secondary);
   overflow-wrap: anywhere;
 }
-.otk-empty {
-  padding: var(--space-3) var(--empty-inline-inset, var(--space-3));
-  font-size: var(--text-meta);
-}

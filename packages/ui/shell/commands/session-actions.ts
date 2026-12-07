@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type {
   CommandHub,
+  ForkReplyBoundary,
   Selection,
   SessionRename,
   SessionRevert,
@@ -20,9 +21,12 @@ export function registerSessionActionCommands(commands: CommandHub, ports: {
   rename: SessionRename;
   working(target: Selection): boolean;
   helpers(target: Selection): number;
+  attention?(target: Selection): number;
+  clearAttention?(target: Selection): Promise<void>;
   remove(target: Selection): Promise<boolean>;
   current(): SessionContextTarget | undefined;
-  fork(target: Selection & { title?: string }, through?: string): Promise<void>;
+  confirmFork(target: Selection, through?: ForkReplyBoundary): Promise<void>;
+  forking?(target: Selection, through?: string): boolean;
   revert?: SessionRevert;
   revertAvailable?(
     target: Selection,
@@ -31,6 +35,16 @@ export function registerSessionActionCommands(commands: CommandHub, ports: {
   ): boolean;
   rolledBack?(): boolean;
 }): () => void {
+  const recall = commands.register({
+    id: "prompt.recall",
+    title: "Recall",
+    description: "Recall to composer",
+    category: "Transcript",
+    arguments: { type: "object" },
+    context: { kind: "prompt", order: 0 },
+    enabled: (_ctx, target?: ContentTarget) => !!target?.recall,
+    run: (_ctx, target: ContentTarget) => target.recall?.(),
+  });
   const rollback = commands.register({
     id: "prompt.revert",
     title: "Revert from here",
@@ -152,13 +166,18 @@ export function registerSessionActionCommands(commands: CommandHub, ports: {
     arguments: { type: "object", optional: true },
     title: "Fork session",
     category: "Session",
-    context: { kind: "session", order: 30 },
+    context: {
+      kind: "session",
+      order: 30,
+      unsettled: (target?: SessionContextTarget) =>
+        !!target && !!ports.forking?.(target),
+    },
     enabled: (_ctx, input?: SessionContextTarget) => {
       const target = input ?? ports.current();
       return !!target && ports.available(target);
     },
     run: (_ctx, input?: SessionContextTarget) =>
-      ports.fork((input ?? ports.current())!),
+      ports.confirmFork((input ?? ports.current())!),
   });
   const reply = commands.register({
     id: "reply.fork",
@@ -169,21 +188,31 @@ export function registerSessionActionCommands(commands: CommandHub, ports: {
       properties: {
         sidecarId: { type: "string" },
         sessionID: { type: "string" },
+        messageID: { type: "string" },
         lastID: { type: "string" },
       },
     },
-    context: { kind: "reply", order: 5 },
+    context: {
+      kind: "reply",
+      order: 5,
+      unsettled: (target?: ContentTarget) =>
+        !!target?.sidecarId && !!target.sessionID &&
+        !!ports.forking?.({
+          sidecarId: target.sidecarId,
+          sessionID: target.sessionID,
+        }, target.lastID),
+    },
     enabled: (_ctx, target?: ContentTarget) =>
-      !!target?.sidecarId && !!target.sessionID && !!target.lastID &&
-      !!target.completed &&
+      !!target?.sidecarId && !!target.sessionID && !!target.messageID &&
+      !!target.lastID && !!target.completed &&
       ports.available({
         sidecarId: target.sidecarId,
         sessionID: target.sessionID,
       }),
     run: (_ctx, target: ContentTarget) =>
-      ports.fork(
+      ports.confirmFork(
         { sidecarId: target.sidecarId!, sessionID: target.sessionID! },
-        target.lastID,
+        { messageID: target.messageID!, lastID: target.lastID! },
       ),
   });
   const rename = commands.register({
@@ -223,6 +252,28 @@ export function registerSessionActionCommands(commands: CommandHub, ports: {
       if (target) ports.openSavedCopies?.(target);
     },
   });
+  const clearAttention = commands.register({
+    id: "session.clearAttention",
+    title: "Clear attention",
+    category: "Session",
+    arguments: {
+      type: "object",
+      properties: {
+        sidecarId: { type: "string" },
+        sessionID: { type: "string" },
+      },
+    },
+    context: {
+      kind: "session",
+      order: 22,
+      title: (target: SessionContextTarget) =>
+        `Clear attention (${ports.attention?.(target) ?? 0})`,
+    },
+    enabled: (_ctx, target?: SessionContextTarget) =>
+      !!target && !!ports.clearAttention &&
+      (ports.attention?.(target) ?? 0) > 0,
+    run: (_ctx, target: SessionContextTarget) => ports.clearAttention?.(target),
+  });
   const remove = commands.register({
     id: "session.delete",
     title: "Delete",
@@ -249,6 +300,8 @@ export function registerSessionActionCommands(commands: CommandHub, ports: {
     run: (_ctx, target: SessionContextTarget) => ports.remove(target),
   });
   return () => {
+    recall();
+    clearAttention();
     rename();
     saved();
     remove();

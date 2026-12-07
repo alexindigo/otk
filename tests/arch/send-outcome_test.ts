@@ -81,7 +81,7 @@ function silentPaths(text: string): string[] {
     const settled = node.body.body.some((item) =>
       item.type === "ExpressionStatement" &&
       item.expression.type === "CallExpression" &&
-      property(item.expression.callee) === "finish"
+      ["finish", "fail"].includes(property(item.expression.callee) ?? "")
     );
     const thrown = last?.type === "ThrowStatement";
     if (!returned && !settled && !thrown) {
@@ -147,6 +147,7 @@ Deno.test("all exported submission entry contracts are closed outcomes", async (
     outcomeKinds(await Deno.readTextFile("packages/client/send-outcome.ts")),
     [
       "accepted",
+      "canceled",
       "committed",
       "failed",
       "refused",
@@ -158,8 +159,8 @@ Deno.test("all exported submission entry contracts are closed outcomes", async (
   for (
     const [file, owner, method] of [
       ["session-submission.ts", "SessionSubmission", undefined],
-      ["session-delivery.ts", "SessionDelivery", "send"],
       ["session-actions.ts", "SessionActions", "prompt"],
+      ["session-actions.ts", "SessionActions", "send"],
     ] as const
   ) {
     const text = await Deno.readTextFile(`packages/client/${file}`);

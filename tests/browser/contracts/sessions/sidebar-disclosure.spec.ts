@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { wire } from "../../fixtures/wire.ts";
 import { activity } from "../../pages/sessions.ts";
+import { disclosureArrows } from "../disclosure-contract.ts";
 
 test.describe("sidebar disclosure intent", () => {
   test.use({ profile: "contract-sessions-worktrees" });
@@ -124,8 +126,10 @@ test.describe("sidebar disclosure intent", () => {
     );
     await toggle.click();
     await expect(toggle).toHaveAttribute("aria-expanded", "false");
-    const feedback = parent.locator(
-      ":scope > .otk-tree-feedback .otk-project-disclosure-error",
+    const feedback = page.locator(".otk-toast[data-note^='operation/']").filter(
+      {
+        has: page.locator("[aria-label*='The project layout is not valid.']"),
+      },
     );
     await expect(feedback).toBeVisible();
     await expect(feedback).toContainText("The project layout is not valid.");
@@ -134,7 +138,7 @@ test.describe("sidebar disclosure intent", () => {
         ":scope > .otk-tree-heading .otk-tree-toggle",
       )!.getBoundingClientRect();
       const row = node.querySelector(
-        ":scope > .otk-tree-heading .otk-project-row",
+        ":scope > .otk-tree-heading .otk-sidebar-row-main",
       )!.getBoundingClientRect();
       const lamp = node.querySelector(
         ":scope > .otk-tree-heading .otk-status-light",
@@ -157,17 +161,101 @@ test.describe("sidebar disclosure intent", () => {
     });
     refuse = false;
     await feedback.getByRole("button", { name: "Retry", exact: true }).click();
-    await expect(feedback).toHaveCount(0);
     await expect.poll(async () =>
       (await state.product("prefs.get", {})).shellLayout.projectCollapsed
         ?.[JSON.stringify(["local", entries[0].directory])]
     ).toBe(true);
+    await expect(feedback).toHaveCount(0);
     expect(saves).toBe(2);
   });
 });
 
 test.describe("sidebar row-level presentation", () => {
   test.use({ profile: "contract-sessions-removed" });
+  test("projects.compact-archive-and-inactive-share-disclosure-intent", {
+    tag: ["@sessions", "@contracts"],
+  }, async ({ isolatedState: state, page }, info) => {
+    await state.product("layout.patch", { leftCollapsed: true });
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await page.goto(state.url);
+    const archive = page.locator(".otk-archived-toggle");
+    const inactive = page.locator(".otk-inactive-toggle");
+    for (const scale of ["100", "125", "150"] as const) {
+      await setTextSize(state, page, scale);
+      await expect.poll(() =>
+        page.locator("html").evaluate((html) =>
+          Number(getComputedStyle(html).getPropertyValue("--otk-scale"))
+        )
+      ).toBe(Number(scale) / 100);
+      await page.keyboard.press("Tab");
+      await archive.focus();
+      await expect(archive).toBeFocused();
+      await expect(archive).toHaveCSS("outline-style", "solid");
+      await page.keyboard.press("ArrowRight");
+      await expect(archive).toHaveAttribute("aria-expanded", "true");
+      await page.keyboard.press("ArrowLeft");
+      await expect(archive).toHaveAttribute("aria-expanded", "false");
+      await expect(archive).toBeFocused();
+      const geometry = await archive.evaluate((button) => {
+        const row = button.closest(".otk-tree-heading")!
+          .getBoundingClientRect();
+        const box = button.querySelector(".otk-disclosure-icon svg")!
+          .getBoundingClientRect();
+        const lamp = button.querySelector(".otk-lamp-body")!
+          .getBoundingClientRect();
+        const inner = button.getBoundingClientRect();
+        const center = (rect: DOMRect) => rect.left + rect.width / 2;
+        return {
+          lampDelta: Math.abs(center(lamp) - center(row)),
+          iconGapDelta: Math.abs(
+            (lamp.left - box.right) - (box.left - inner.left),
+          ),
+          iconToLamp: lamp.left - box.right,
+          iconOnControl: button.contains(
+            document.elementFromPoint(center(box), box.y + box.height / 2),
+          ),
+        };
+      });
+      expect(geometry.lampDelta).toBeLessThanOrEqual(1);
+      expect(geometry.iconGapDelta).toBeLessThanOrEqual(1);
+      expect(geometry.iconToLamp).toBeGreaterThan(0);
+      expect(geometry.iconOnControl).toBe(true);
+    }
+    for (
+      const [theme, name] of [["otk-dark", "dark"], ["otk-light", "linen"]]
+    ) {
+      await state.product("prefs.set", { key: "theme", value: theme });
+      await expect(page.locator("html")).toHaveAttribute(
+        "data-otk-theme",
+        theme,
+      );
+      await page.screenshot({
+        path: info.outputPath(`compact-archive-focus-150-${name}.png`),
+        fullPage: true,
+      });
+    }
+    await archive.click();
+    await expect(archive).toHaveAttribute("aria-expanded", "true");
+    await expect(archive).toBeFocused();
+    expect((await state.product("prefs.get", {})).shellLayout.leftCollapsed)
+      .toBe(true);
+    await expect(
+      page.locator(".otk-project-row[data-project-archived=true]").first(),
+    )
+      .toBeVisible();
+    await expect(
+      page.locator(".otk-project-row[data-project$='/archived-tree']"),
+    ).toHaveCount(0);
+    await inactive.press("ArrowRight");
+    await expect(
+      page.locator(".otk-project-row[data-project$='/archived-tree']"),
+    ).toBeVisible();
+    await inactive.press("ArrowLeft");
+    await disclosureArrows(inactive, false);
+    await state.product("layout.patch", { leftCollapsed: false });
+    await expect(archive).toHaveAttribute("aria-expanded", "true");
+    await expect(inactive).toHaveAttribute("aria-expanded", "false");
+  });
   test("projects.sidebar-meta-and-project-only-artwork-three-themes", {
     tag: ["@sessions", "@contracts"],
   }, async ({ isolatedState: state, page }, info) => {
@@ -182,7 +270,7 @@ test.describe("sidebar row-level presentation", () => {
       `.otk-project-row[data-project=${JSON.stringify(entries[0].directory)}]`,
     );
     await expect(parent.locator(".otk-project-avatar")).toHaveCount(1);
-    await expect(parent.locator(".otk-project-name")).toHaveText(
+    await expect(parent.locator(".otk-sidebar-title-text")).toHaveText(
       "Fixture project",
     );
     for (const name of ["feature-one", "feature-two", "archived-tree"]) {
@@ -197,10 +285,17 @@ test.describe("sidebar row-level presentation", () => {
         page.locator(
           `.otk-project-row[data-project=${
             JSON.stringify(root + "/worktrees/" + name)
-          }] .otk-project-name`,
+          }] .otk-sidebar-title-text`,
         ),
       ).toHaveText(name);
     }
+    // D79: use a grey worktree as the ChromeMeta reference, not the working parent.
+    const reference = page.locator(
+      `.otk-project-row[data-project=${
+        JSON.stringify(root + "/worktrees/feature-two")
+      }]`,
+    );
+    await expect(reference).toHaveAttribute("data-rollup", "none");
     for (
       const [theme, name] of [["otk-dark", "dark"], ["otk-light", "linen"], [
         "otk-light-stone",
@@ -212,23 +307,24 @@ test.describe("sidebar row-level presentation", () => {
         "data-otk-theme",
         theme,
       );
+      const visit = await reference.locator(".otk-project-visit")
+        .evaluate((el) => {
+          const style = getComputedStyle(el);
+          return { font: style.fontSize, color: style.color };
+        });
       const values = await page.locator(
         ".otk-archived-toggle, .otk-inactive-toggle, .otk-discovered-toggle",
       ).evaluateAll((headers) =>
         headers.map((header) => {
           const meta = header.querySelector(".otk-chrome-meta")!;
-          const visit = document.querySelector(".otk-project-visit")!;
           const label = header.querySelector(".otk-control-label")!;
           const m = meta.getBoundingClientRect(),
             l = label.getBoundingClientRect();
-          const style = getComputedStyle(meta),
-            reference = getComputedStyle(visit);
+          const style = getComputedStyle(meta);
           return {
             text: meta.textContent,
             font: style.fontSize,
             color: style.color,
-            referenceFont: reference.fontSize,
-            referenceColor: reference.color,
             centerDelta: Math.abs(m.y + m.height / 2 - l.y - l.height / 2),
           };
         })
@@ -236,8 +332,8 @@ test.describe("sidebar row-level presentation", () => {
       expect(values.length).toBeGreaterThanOrEqual(2);
       for (const value of values) {
         expect(value.text).toMatch(/^\d+$/);
-        expect(value.font).toBe(value.referenceFont);
-        expect(value.color).toBe(value.referenceColor);
+        expect(value.font).toBe(visit.font);
+        expect(value.color).toBe(visit.color);
         expect(value.centerDelta).toBeLessThanOrEqual(1);
       }
       await page.screenshot({
@@ -283,13 +379,16 @@ test.describe("sidebar branch topology cases", () => {
         await expect(row(`${root}/sidebar/all-required-child-${n}`))
           .toBeVisible();
       }
-      await expect(branch("archive-only").locator(".otk-archived-toggle"))
+      const archive = branch("archive-only")
+        .locator("xpath=parent::div[@data-project-root]")
+        .locator(".otk-archived-toggle");
+      await expect(archive)
         .toBeVisible();
       await toggle("archive-only").click();
-      await expect(branch("archive-only").locator(".otk-archived-toggle"))
+      await expect(archive)
         .toHaveCount(0);
       await toggle("archive-only").click();
-      await branch("archive-only").locator(".otk-archived-toggle").click();
+      await archive.click();
       await expect(row(`${root}/sidebar/archive-only-child-0`)).toBeVisible();
       await expect(row(`${root}/sidebar/missing-root-child-0`)).toBeAttached();
       await expect(
@@ -312,6 +411,47 @@ test.describe("sidebar branch topology cases", () => {
 
 test.describe("discovered disclosure", () => {
   test.use({ profile: "contract-sessions-catalog" });
+  test("projects.discovered-reloads-latest-unconfirmed-choice", {
+    tag: ["@sessions", "@contracts"],
+  }, async ({ isolatedState: state, page }) => {
+    const frames = await wire(page);
+    await state.product("layout.patch", { discoveredCollapsed: true });
+    await page.goto(state.url);
+    const header = page.getByRole("button", { name: /Discovered projects/ });
+    await expect(header).toHaveAttribute("aria-expanded", "false");
+    let beforeReload = true;
+    frames.hold((frame, request) =>
+      beforeReload && (frame.t === "prefs" ||
+        (frame.t === "request.result" && request?.method === "layout.patch" &&
+          request.params?.discoveredCollapsed === false))
+    );
+    await header.click();
+    await expect(header).toHaveAttribute("aria-expanded", "true");
+    await expect.poll(() =>
+      frames.held.some(({ request }) =>
+        request?.params?.discoveredCollapsed === false
+      )
+    ).toBe(true);
+    await header.click();
+    await expect(header).toHaveAttribute("aria-expanded", "false");
+    const closingSaves = () =>
+      frames.sent.filter(({ frame }) =>
+        frame.t === "request" && frame.method === "layout.patch" &&
+        frame.params?.discoveredCollapsed === true
+      ).length;
+    expect(closingSaves()).toBe(0);
+    expect(
+      (await state.product("prefs.get", {})).shellLayout.discoveredCollapsed,
+    ).toBe(false);
+    beforeReload = false;
+    await page.reload();
+    await expect(header).toHaveAttribute("aria-expanded", "false");
+    await expect.poll(closingSaves).toBe(1);
+    await expect.poll(async () =>
+      (await state.product("prefs.get", {})).shellLayout.discoveredCollapsed
+    ).toBe(true);
+  });
+
   test("projects.discovered-immediate-intent-and-shared-count-meta", {
     tag: ["@sessions", "@contracts"],
   }, async ({ isolatedState: state, page }) => {
@@ -322,6 +462,7 @@ test.describe("discovered disclosure", () => {
     const text = await header.locator(".otk-chrome-meta").textContent();
     expect(text).toMatch(/^\d+$/);
     await expect(header).toHaveAccessibleName(`Discovered projects, ${text}`);
+    await disclosureArrows(header, true);
     frames.hold((frame, request) =>
       frame.t === "prefs" || request?.method === "layout.patch"
     );

@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createState, type StateFactory } from "./state.ts";
-import type { IndexEntry, IndexMetadata } from "@otk/protocol";
+import type {
+  IndexEntry,
+  IndexMetadata,
+  TaskProjectionReceipt,
+} from "@otk/protocol";
 import type { ContentSession } from "@otk/protocol";
 import type { ServerFrame } from "@otk/protocol";
 
@@ -11,6 +15,20 @@ export interface MergedEntry extends IndexEntry {
 export interface MergedMetadata extends IndexMetadata {
   sidecarId: string;
   operationStatus?: import("./inbox.ts").InboxStatus;
+}
+
+/** Decode raw index facts for legacy frame readers. Application attention
+ * consumes entity publications; session diagnostics are not run verdicts. */
+export function decodeIndexObservation(entry: IndexEntry): {
+  diagnostic: IndexEntry["attention"];
+  native?: IndexEntry["activity"];
+  phase: IndexEntry["status"];
+} {
+  return {
+    diagnostic: entry.attention,
+    native: entry.activity,
+    phase: entry.status,
+  };
 }
 export function sessionKey(sidecarId: string, sessionID: string): string {
   return `${sidecarId}/${sessionID}`;
@@ -64,12 +82,23 @@ export interface ClientIndex {
   changes(sidecarId: string): IndexChanges | undefined;
   subscribe(listener: (state: IndexState) => void): () => void;
   receive(sidecarId: string, frame: IndexFrame): boolean;
+  resetHierarchyVersion(sidecarId: string): void;
+  taskFamilies(
+    sidecarId: string,
+    facts: TaskProjectionReceipt["index"],
+  ): boolean;
+  confirmSession(
+    sidecarId: string,
+    value: ContentSession,
+    field: "title" | "archived",
+  ): boolean;
   remove(sidecarId: string): void;
 }
 export function createIndex(factory: StateFactory = createState): ClientIndex {
   // Data is synchronous and framework-free. The binding publishes only keyed
   // clocks, so deferred painting can never govern action admission.
   const entries: Record<string, MergedEntry> = {};
+  const newBaseline = new Set<string>();
   const children = new Map<string, Set<string>>();
   const clock = factory({ revision: 0, keys: {} as Record<string, number> });
   const partitions = new Map<
@@ -106,6 +135,18 @@ export function createIndex(factory: StateFactory = createState): ClientIndex {
   const changes = new Map<string, IndexChanges>();
   const put = (key: string, next?: MergedEntry) => {
     const previous = entries[key];
+    if (previous === next) return false;
+    const different = (field: string) => {
+      const before = previous && Reflect.get(previous, field);
+      const after = next && Reflect.get(next, field);
+      return before !== after &&
+        JSON.stringify(before) !== JSON.stringify(after);
+    };
+    const changedMetadata = !previous || !next ||
+      Object.keys({ ...previous, ...next }).some((field) =>
+        field !== "digest" && different(field)
+      );
+    if (!changedMetadata && !different("digest")) return false;
     if (previous?.parentID !== next?.parentID) {
       if (previous?.parentID) {
         const parent = sessionKey(previous.sidecarId, previous.parentID);
@@ -119,13 +160,6 @@ export function createIndex(factory: StateFactory = createState): ClientIndex {
         values.add(next.id);
       }
     }
-    const changedMetadata = !previous || !next ||
-      Object.keys({ ...previous, ...next }).some((field) =>
-        field !== "digest" &&
-        Reflect.get(previous, field) !== Reflect.get(next, field) &&
-        JSON.stringify(Reflect.get(previous, field)) !==
-          JSON.stringify(Reflect.get(next, field))
-      );
     if (changedMetadata) metadataChanged.add(key);
     else if (next && previous) {
       metadataValues.set(next, metadataValue(previous));
@@ -177,11 +211,38 @@ export function createIndex(factory: StateFactory = createState): ClientIndex {
           ? (value === next ? 1 : -1)
           : 0);
     }
+    return true;
   };
   const members = (server: string, directory?: string) => {
     const key = partitionKey(server, directory);
     const partition = partitions.get(key);
     return partition ? partition.ids ??= [...partition.members] : emptyIDs;
+  };
+  const upsert = (sidecarId: string, row: IndexEntry, preserve: boolean) => {
+    const key = sessionKey(sidecarId, row.id);
+    const previous = entries[key];
+    const next = { ...structuredClone(row), sidecarId };
+    if (
+      preserve && previous &&
+      (previous.hierarchyRevision ?? -1) > (row.hierarchyRevision ?? -1)
+    ) {
+      next.hierarchy = previous.hierarchy;
+      next.hierarchyRevision = previous.hierarchyRevision;
+    }
+    return put(key, next);
+  };
+  const publishChanged = (sidecarId: string, changed: Set<string>) => {
+    if (!changed.size) return false;
+    changes.set(sidecarId, {
+      revision: revisions.get(sidecarId) ?? 0,
+      ids: [...changed].map((key) => key.slice(sidecarId.length + 1)),
+      metadata: [...metadataChanged].map((key) =>
+        key.slice(sidecarId.length + 1)
+      ),
+      structural,
+    });
+    publish(changed);
+    return true;
   };
   const ids = (server: string, directory?: string) => {
     void membershipClock.state.keys[partitionKey(server, directory)];
@@ -242,13 +303,15 @@ export function createIndex(factory: StateFactory = createState): ClientIndex {
     });
     metadataTouched.clear();
     metadataChanged.clear();
-    clock.update((draft) => {
-      draft.revision++;
-      for (const key of changed) {
-        if (entries[key]) draft.keys[key] = (draft.keys[key] ?? 0) + 1;
-        else delete draft.keys[key];
-      }
-    });
+    if (changed.size) {
+      clock.update((draft) => {
+        draft.revision++;
+        for (const key of changed) {
+          if (entries[key]) draft.keys[key] = (draft.keys[key] ?? 0) + 1;
+          else delete draft.keys[key];
+        }
+      });
+    }
   };
   const revisions = new Map<string, number>();
   const epochs = new Map<string, number>();
@@ -293,6 +356,40 @@ export function createIndex(factory: StateFactory = createState): ClientIndex {
       return entries[key];
     },
     subscribe: (listener) => clock.subscribe(() => listener(state)),
+    resetHierarchyVersion: (sidecarId) => {
+      newBaseline.add(sidecarId);
+    },
+    taskFamilies(sidecarId, { revision, families }) {
+      if (newBaseline.has(sidecarId)) return false;
+      structural = false;
+      const changed = new Set<string>();
+      for (const { id, hierarchy } of families) {
+        const key = sessionKey(sidecarId, id), entry = entries[key];
+        if (!entry || (entry.hierarchyRevision ?? -1) >= revision) continue;
+        put(key, {
+          ...entry,
+          hierarchy: structuredClone(hierarchy),
+          hierarchyRevision: revision,
+        });
+        changed.add(key);
+      }
+      return publishChanged(sidecarId, changed);
+    },
+    confirmSession(sidecarId, value, field) {
+      const key = sessionKey(sidecarId, value.id), entry = entries[key];
+      if (
+        !entry || entry.deleted || (value.time.updated ?? 0) < entry.timeUpdated
+      ) return false;
+      const confirmed = field === "title" ? value.title : value.archived;
+      if (confirmed === undefined || confirmed === entry[field]) return false;
+      structural = false;
+      put(key, {
+        ...entry,
+        [field]: confirmed,
+        timeUpdated: value.time.updated ?? entry.timeUpdated,
+      });
+      return publishChanged(sidecarId, new Set([key]));
+    },
     receive(sidecarId: string, frame: IndexFrame): boolean {
       const epoch = epochs.get(sidecarId);
       if (
@@ -310,6 +407,7 @@ export function createIndex(factory: StateFactory = createState): ClientIndex {
       structural = false;
       const changed = new Set<string>();
       if (frame.t === "index.snapshot") {
+        const preserve = !newBaseline.delete(sidecarId);
         const incoming = new Set(frame.entries.map((e) => e.id));
         const order = new Map<string, Set<string>>();
         for (const id of ids(sidecarId)) {
@@ -321,8 +419,7 @@ export function createIndex(factory: StateFactory = createState): ClientIndex {
         }
         for (const entry of frame.entries) {
           const key = sessionKey(sidecarId, entry.id);
-          put(key, { ...structuredClone(entry), sidecarId });
-          changed.add(key);
+          if (upsert(sidecarId, entry, preserve)) changed.add(key);
           for (
             const p of [
               partitionKey(sidecarId),
@@ -359,7 +456,7 @@ export function createIndex(factory: StateFactory = createState): ClientIndex {
             op.op === "upsert" ? op.entry.id : op.id,
           );
           if (op.op === "upsert") {
-            put(key, { ...structuredClone(op.entry), sidecarId });
+            if (!upsert(sidecarId, op.entry, true)) continue;
           } else if (op.op === "digest") {
             const entry = entries[key];
             if (!entry || op.revision < entry.digest.revision) continue;
@@ -396,9 +493,10 @@ export function createIndex(factory: StateFactory = createState): ClientIndex {
             else if (op.helper) next.digest.helper = structuredClone(op.helper);
             if (op.deleted) next.deleted = structuredClone(op.deleted);
             else delete next.deleted;
-            put(key, next);
-          } else if (op.op === "remove" || op.op === "evict") put(key);
-          else {
+            if (!put(key, next)) continue;
+          } else if (op.op === "remove" || op.op === "evict") {
+            if (!put(key)) continue;
+          } else {
             const unhandled: never = op;
             throw new Error(
               `Unhandled index operation: ${JSON.stringify(unhandled)}`,
@@ -419,6 +517,7 @@ export function createIndex(factory: StateFactory = createState): ClientIndex {
       return true;
     },
     remove(sidecarId: string): void {
+      newBaseline.delete(sidecarId);
       revisions.delete(sidecarId);
       epochs.delete(sidecarId);
       changes.delete(sidecarId);

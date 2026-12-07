@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox, promptValue } from "../../support/prompt.ts";
 import { readFile } from "node:fs/promises";
 import type { Page } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import type { PublicFailure } from "@otk/protocol";
-import { pick, rightClick } from "../../pages/menus.ts";
+import { clickFittedAction, pick, rightClick } from "../../pages/menus.ts";
 import {
   expectNoConversation,
   expectRestoredPrompts,
@@ -15,6 +16,7 @@ import {
 } from "../../pages/transcript.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
 import { chips, messages, pendingChips, upload } from "../../pages/composer.ts";
+import { expectCurrentSessionStatus } from "../../pages/crumbs.ts";
 
 test.use({ profile: "revert-native" });
 async function palette(page: Page, command: string) {
@@ -53,10 +55,7 @@ async function reply(
     (await state.observe<{ requests: unknown[] }>()).requests.length
   ).toBeGreaterThan(before);
   await expect(page.locator(".otk-messages")).toContainText(result);
-  await expect(page.locator(`[data-session="${id}"]`)).toHaveAttribute(
-    "data-status",
-    "idle",
-  );
+  await expectCurrentSessionStatus(page, id, "idle");
 }
 async function action(
   state: TestState,
@@ -97,7 +96,7 @@ test("revert.restore-visible-with-full-draft-and-exact-transcript", {
   const before = await messages(state, source.id);
   const transcript = await page.locator(".otk-messages .otk-text")
     .allTextContents();
-  const input = page.locator("textarea[name=prompt]");
+  const input = promptBox(page);
   await input.pressSequentially("@READ");
   await expect(page.locator(".otk-autocomplete")).toContainText("README.md");
   await input.press("Enter");
@@ -108,7 +107,7 @@ test("revert.restore-visible-with-full-draft-and-exact-transcript", {
   }]);
   await expect(chips(page)).toHaveCount(2);
   await expect(pendingChips(page)).toHaveCount(0);
-  const draft = await input.inputValue();
+  const draft = await promptValue(input);
   const attachments = await chips(page).allTextContents();
   await page.locator(".otk-user-bubble").focus();
   await page.locator('[data-message-command="prompt.revert"]').click();
@@ -126,7 +125,7 @@ test("revert.restore-visible-with-full-draft-and-exact-transcript", {
       "false",
     );
   await expect(page.locator(".otk-revert-records")).toHaveCount(0);
-  await expect(input).toHaveValue("Original prompt");
+  await expectPrompt(input, "Original prompt");
   for (
     const [name, id] of [["dark", "otk-dark"], ["linen", "otk-light"], [
       "stone",
@@ -143,7 +142,7 @@ test("revert.restore-visible-with-full-draft-and-exact-transcript", {
   }
   await restore.click();
   await expect(strip).toHaveCount(0);
-  await expect(input).toHaveValue(draft);
+  await expectPrompt(input, draft);
   expect(await chips(page).allTextContents()).toEqual(attachments);
   await expect.poll(() =>
     page.locator(".otk-messages .otk-text").allTextContents()
@@ -174,13 +173,13 @@ test("revert.undo-restore-after-navigation-and-command-surfaces", {
     "Bring back this reply.",
   );
   await palette(page, "session.undo");
-  const input = page.locator("textarea[name=prompt]");
-  await expect(input).toHaveValue("Undo this prompt");
+  const input = promptBox(page);
+  await expectPrompt(input, "Undo this prompt");
   await openSession(state, page, other.id);
   await openSession(state, page, source.id);
   await page.getByRole("button", { name: "Restore conversation", exact: true })
     .click();
-  await expect(input).toHaveValue("");
+  await expectPrompt(input, "");
   await expect(page.locator(".otk-messages")).toContainText(
     "Bring back this reply.",
   );
@@ -194,7 +193,7 @@ test("revert.undo-restore-after-navigation-and-command-surfaces", {
   await expect(page.locator(".otk-autocomplete")).toContainText("restore");
   await input.press("Enter");
   await expect(page.locator(".otk-revert-group")).toHaveCount(0);
-  await expect(input).toHaveValue("");
+  await expectPrompt(input, "");
   await expect(page.locator(".otk-messages")).toContainText(
     "Bring back this reply.",
   );
@@ -235,9 +234,15 @@ test("revert.shared-directory-native-rollback-restore-other-edit", {
     code: "ENOENT",
   });
   expect(await state.native(`/session/${b.id}/message`)).toEqual(transcript);
-  await page.locator(".otk-revert-group .otk-record-group-toggle").click();
-  await page.locator(".otk-revert-restore").click();
-  await expect(page.locator(".otk-revert-group")).toHaveCount(0);
+  const group = page.locator(".otk-revert-group");
+  await group.locator(".otk-record-group-toggle").click();
+  // Successful copy capture changes the heading's fitted action set.
+  await expect(group).toHaveAttribute("data-phase", "saved");
+  await clickFittedAction(
+    group.locator(".otk-record-group-heading"),
+    "Restore conversation",
+  );
+  await expect(group).toHaveCount(0);
   expect(await readFile(path, "utf8")).toBe("B\n");
   expect(await state.native(`/session/${b.id}/message`)).toEqual(transcript);
   expect(dialogs).toEqual([]);
@@ -255,8 +260,8 @@ test("revert.restore-settles-origin-draft-after-leaving-during-native-clear", {
   await openSession(state, page, source.id);
   await reply(state, page, source.id, "Undo then navigate", "Restored reply.");
   await palette(page, "session.undo");
-  const input = page.locator("textarea[name=prompt]");
-  await expect(input).toHaveValue("Undo then navigate");
+  const input = promptBox(page);
+  await expectPrompt(input, "Undo then navigate");
   await action(state, "hold", "unrevert");
   await page.getByRole("button", { name: "Restore conversation", exact: true })
     .click();
@@ -276,9 +281,9 @@ test("revert.restore-settles-origin-draft-after-leaving-during-native-clear", {
   await expect.poll(async () =>
     (await state.product("session.get", { sessionID: source.id })).revert
   ).toBeFalsy();
-  await expect(input).toHaveValue("Other draft stays");
+  await expectPrompt(input, "Other draft stays");
   await openSession(state, page, source.id);
-  await expect(input).toHaveValue("");
+  await expectPrompt(input, "");
   await expect(page.locator(".otk-messages")).toContainText("Restored reply.");
 });
 
@@ -307,10 +312,10 @@ test("revert.restore-settles-origin-draft-after-cancelled-reconciliation", {
     "Restore after reconciliation cancellation",
     "Native conversation restored.",
   );
-  const input = page.locator("textarea[name=prompt]");
-  await expect(input).toHaveValue("");
+  const input = promptBox(page);
+  await expectPrompt(input, "");
   await palette(page, "session.undo");
-  await expect(input).toHaveValue("Restore after reconciliation cancellation");
+  await expectPrompt(input, "Restore after reconciliation cancellation");
   frames.hold((frame, request) => {
     if (!restoreID) return false;
     if (frame.t === "content") return frame.sessionID === restoreID;
@@ -354,10 +359,10 @@ test("revert.restore-settles-origin-draft-after-cancelled-reconciliation", {
     await openSession(state, page, other.id);
     await input.fill("Other draft stays");
     frames.release();
-    await expect(input).toHaveValue("Other draft stays");
+    await expectPrompt(input, "Other draft stays");
     await openSession(state, page, source.id);
     await expect(page.locator(".otk-revert-group")).toHaveCount(0);
-    await expect(input).toHaveValue("");
+    await expectPrompt(input, "");
     await expect(page.locator(".otk-messages")).toContainText(
       "Native conversation restored.",
     );
@@ -424,14 +429,19 @@ test("revert.files-conversation-copy-reload-restore-and-commit", {
     .toBe("Run edit");
   await page.reload();
   await expectRevert(state, page, s.id);
-  await expect(page.locator(".otk-revert-group .otk-record-group-toggle"))
+  const group = page.locator(".otk-revert-group");
+  await expect(group.locator(".otk-record-group-toggle"))
     .toHaveAttribute(
       "aria-expanded",
       "false",
     );
-  await page.locator(".otk-revert-group .otk-record-group-toggle").click();
-  await page.locator(".otk-revert-restore").click();
-  await expect(page.locator(".otk-revert-group")).toHaveCount(0);
+  await group.locator(".otk-record-group-toggle").click();
+  await expect(group).toHaveAttribute("data-phase", "saved");
+  await clickFittedAction(
+    group.locator(".otk-record-group-heading"),
+    "Restore conversation",
+  );
+  await expect(group).toHaveCount(0);
   await expectRestoredPrompts(state, page, s.id, 2);
   expect(await readFile(state.directory + "/revert.txt", "utf8")).toBe(
     "after\n",
@@ -452,6 +462,7 @@ test("revert.files-conversation-copy-reload-restore-and-commit", {
 test("revert.pending-error-owned-feedback-retry", {
   tag: ["@revert", "@isolated"],
 }, async ({ isolatedState: state, page }) => {
+  await page.clock.install();
   const traffic = await wire(page);
   const s = await state.native<{ id: string }>("/session", "POST", {
     title: "Rollback feedback",
@@ -471,10 +482,11 @@ test("revert.pending-error-owned-feedback-retry", {
   )
     .toContainText("Reverting");
   await action(state, "release");
-  await expect(page.locator(".otk-revert-confirmation [role=alert]"))
-    .toHaveCount(
-      1,
-    );
+  const failure = page.locator('.otk-toast[data-kind="error"]').filter({
+    has: page.getByRole("alert", { name: /^Rolling back failed/ }),
+  });
+  await expect(failure).toHaveCount(1);
+  await expect(failure).toHaveAttribute("data-note", /operation\//);
   const request = traffic.sent.filter((item) =>
     item.frame.method === "session.revert"
   ).at(-1)!.frame;
@@ -484,14 +496,28 @@ test("revert.pending-error-owned-feedback-retry", {
   expect(result.ok).toBe(false);
   expect(result.error.facts?.reason).toBeTruthy();
   expect(result.error.facts?.status).toBe(409);
-  const failure = page.locator(".otk-revert-confirmation [role=alert]");
   // FP1 retains the producer's public reason instead of per-code fixed copy.
   await expect(failure).toContainText(result.error.facts!.reason!);
   await expect(failure).toContainText("HTTP 409");
-  await expect(failure.locator(".otk-failure-target")).toHaveCount(0);
+  await page.clock.fastForward(7000);
+  await expect(failure).toBeVisible();
+  await failure.getByRole("button", { name: "Details", exact: true }).click();
+  await expect(failure.locator(".otk-toast-details")).toContainText(
+    result.error.diagnosticID,
+  );
+  await expect(failure.getByRole("button", { name: "Rollback feedback" }))
+    .toHaveCount(0);
+  await expect(page.locator(".otk-revert-confirmation [role=alert]"))
+    .toHaveCount(0);
   expect(result.error.facts?.target).toMatchObject({ sessionID: s.id });
   await expect(page.locator(".otk-revert-group")).toHaveCount(0);
   await expect(page.locator("[data-role=user]")).toHaveCount(1);
+  await failure.getByRole("button", {
+    name: "Dismiss notification",
+    exact: true,
+  })
+    .click();
+  await expect(failure).toHaveCount(0);
   await action(state, "thaw");
   await page.locator(".otk-user-bubble").focus();
   await page.locator('[data-message-command="prompt.revert"]').click();
@@ -518,11 +544,11 @@ test("revert.undo-redo-aliases-draft-guard-and-busy-interruption", {
   for (const text of ["First prompt", "Second prompt"]) {
     await reply(state, page, s.id, text, `Reply to ${text}.`);
   }
-  const input = page.locator("textarea[name=prompt]");
+  const input = promptBox(page);
   await prompt(page, "/undo");
   await page.getByRole("button", { name: "Confirm revert", exact: true })
     .click();
-  await expect(input).toHaveValue("Second prompt");
+  await expectPrompt(input, "Second prompt");
   await expectRevert(state, page, s.id);
   await page.keyboard.press("Control+k");
   await expect(page.locator('[data-command="session.undo"]')).toBeVisible();
@@ -534,7 +560,7 @@ test("revert.undo-redo-aliases-draft-guard-and-busy-interruption", {
   await prompt(page, "/undo");
   await page.getByRole("button", { name: "Confirm revert", exact: true })
     .click();
-  await expect(input).toHaveValue("First prompt");
+  await expectPrompt(input, "First prompt");
   await expectRevert(state, page, s.id);
   await action(state, "hold", "unrevert");
   await prompt(page, "/redo");
@@ -551,7 +577,7 @@ test("revert.undo-redo-aliases-draft-guard-and-busy-interruption", {
   )
     .toContainText("Restoring");
   await action(state, "release");
-  await expect(input).toHaveValue("");
+  await expectPrompt(input, "");
   await expect(page.locator(".otk-revert-group")).toHaveCount(0);
   // Redo restores both prompts. Visible native idle records (decision 1, plus
   // the one native adds on unrevert) can move the first out of the mounted
@@ -560,40 +586,50 @@ test("revert.undo-redo-aliases-draft-guard-and-busy-interruption", {
   await input.fill("Keep this edited draft");
   await palette(page, "session.undo");
   await expectRevert(state, page, s.id);
-  await expect(input).toHaveValue("Second prompt");
+  await expectPrompt(input, "Second prompt");
   await palette(page, "session.redo");
   await expect(page.locator(".otk-revert-group")).toHaveCount(0);
-  await expect(input).toHaveValue("Keep this edited draft");
-  await state.controller.call("queueScript", {
-    lease: state.lease.lease,
-    chunks: Array(30).fill("Still working. "),
-    delay: 1000,
-  });
-  await prompt(page, "Interrupt this prompt");
-  await expect(page.locator(`[data-session="${s.id}"]`)).toHaveAttribute(
-    "data-status",
-    "busy",
-  );
-  // Native busy admission precedes the provider request. Exercise interruption
-  // of the scripted reply, rather than cancellation before that reply is owned.
-  await expect.poll(async () =>
-    (await state.observe<{ requests: unknown[] }>()).requests.some((request) =>
-      JSON.stringify(request).includes("Interrupt this prompt")
-    )
-  ).toBe(true);
-  const before =
-    (await state.observe<{ transport: { mutations: string[] } }>()).transport
-      .mutations.length;
-  await palette(page, "session.undo");
-  await expectRevert(state, page, s.id);
-  await expect(input).toHaveValue("Interrupt this prompt");
-  expect(
-    (await state.observe<{ transport: { mutations: string[] } }>()).transport
-      .mutations.slice(before),
-  ).toEqual(["abort", "revert"]);
+  await expectPrompt(input, "Keep this edited draft");
+  const partial = "Still working.";
+  const { gate } = await state.queue([partial], "held");
+  try {
+    await prompt(page, "Interrupt this prompt");
+    const chunk = page.locator(".otk-messages [data-role=assistant]")
+      .getByText(partial, { exact: true });
+    // Join the published, measured reply before opening the review. The held
+    // provider can neither add another chunk nor finish under the click.
+    await expect(chunk).toBeVisible();
+    await page.evaluate(() =>
+      document.fonts.ready.then(() =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+        )
+      )
+    );
+    await expect(chunk).toBeInViewport();
+    await expectCurrentSessionStatus(page, s.id, "busy");
+    expect(
+      (await state.observe<{ requests: unknown[] }>({ fields: ["requests"] }))
+        .requests.some((request) =>
+          JSON.stringify(request).includes("Interrupt this prompt")
+        ),
+    ).toBe(true);
+    const before =
+      (await state.observe<{ transport: { mutations: string[] } }>()).transport
+        .mutations.length;
+    await palette(page, "session.undo");
+    await expectRevert(state, page, s.id);
+    await expectPrompt(input, "Interrupt this prompt");
+    expect(
+      (await state.observe<{ transport: { mutations: string[] } }>()).transport
+        .mutations.slice(before),
+    ).toEqual(["abort", "revert"]);
+  } finally {
+    await state.release(gate);
+  }
   await palette(page, "session.redo");
   await expect(page.locator(".otk-revert-group")).toHaveCount(0);
-  await expect(input).toHaveValue("");
+  await expectPrompt(input, "");
   expect(dialogs).toEqual([]);
 });
 

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../support/transcript-publication.ts";
 import { assert, assertEquals } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import { createTranscriptProjection } from "@otk/client";
@@ -26,7 +27,7 @@ import { resources, tempDir, withResources } from "../support/resources.ts";
 /** Match the client page consumer: the baseline and its sealed replay are one read. */
 function pageMessages(page: Pick<MessagePage, "items" | "catchup">): Message[] {
   const projection = createTranscriptProjection();
-  projection.replace(page.items);
+  projection.reset(page.items);
   for (const { event } of page.catchup) projection.apply(event);
   return projection.messages();
 }
@@ -47,6 +48,7 @@ async function observed(
       harness: config.harness,
       messages: config.messages,
     },
+    testPublication(config.messages),
     undefined,
     (e) => errors.push(e),
   );
@@ -66,7 +68,7 @@ async function observed(
     content: (_id, op) => projection.apply(op),
   });
   adapter.core.subscriptions(id, 1);
-  projection.replace(pageMessages(await adapter.core.listMessages(id, {})));
+  projection.reset(pageMessages(await adapter.core.listMessages(id, {})));
   return { adapter, projection, errors, removed, connections };
 }
 function record(message: Message) {
@@ -250,6 +252,15 @@ Deno.test({
       );
     }),
 });
+async function connectNativeEventObserver(ws: WsClient): Promise<void> {
+  await ws.connect();
+  // These cases mutate OpenCode directly. D124's welcome does not establish
+  // its event subscription, and native settled forms have no replay inventory.
+  await ws.wait((frame) =>
+    frame.t === "harness" && frame.state === "connected"
+  );
+}
+
 Deno.test({
   name:
     "NT2R7 unviewed settled request follows existing native history on the newest page",
@@ -268,7 +279,7 @@ Deno.test({
       const app = await SidecarTest.start(native), ws = new WsClient(app.url);
       resources().defer("V2 unviewed request socket", () =>
         ws.close());
-      await ws.connect();
+      await connectNativeEventObserver(ws);
       const form = await native.api.session.form.create({
         sessionID: target.nativeID,
         title: "Newest unviewed request",
@@ -385,6 +396,8 @@ Deno.test({
         await turn(fake, native, target, `Prompt ${index}`);
       }
       let app = await SidecarTest.start(native, { state: { path: state } });
+      const watch = new WsClient(app.url);
+      await connectNativeEventObserver(watch);
       const forms: string[] = [];
       for (const title of ["First", "Second", "Third"]) {
         const form = await native.api.session.form.create({
@@ -461,6 +474,8 @@ Deno.test({
       const app = await SidecarTest.start(native),
         file = `${app.statePath}/otk.db`;
       resources().defer("V2 request revert sidecar", () => app.stop());
+      const watch = new WsClient(app.url);
+      await connectNativeEventObserver(watch);
       const settle = async (title: string) => {
         const form = await native.api.session.form.create({
           sessionID: target.nativeID,
@@ -574,6 +589,76 @@ Deno.test({
       }
     }),
 });
+// Documented upstream limitation, not an OTK delivery acceptance condition.
+// ~/Documents/otk/notes/2026-12-04-opencode-human-first-issue.md
+Deno.test({
+  name:
+    "OpenCode 2.2.6 upstream limitation: synthetic turns can overtake admitted human Queue",
+  ignore: nativeKind !== "opencode-v2-server",
+  fn: () =>
+    withResources("V2 native queue starvation witness", async () => {
+      const fake = new FakeLlm();
+      const initial = "Initial reply for the upstream arbitration witness";
+      const A = "Queued human alpha from the upstream arbitration witness";
+      const B = "Queued human beta from the upstream arbitration witness";
+      const syntheticA = "Synthetic first at the native boundary";
+      const syntheticB = "Synthetic next at the native boundary";
+      const first = fake.queueHeld({
+        forPrompt: initial,
+        chunks: ["Initial reply"],
+      });
+      const second = fake.queueHeld({ chunks: ["First notification reply"] });
+      const third = fake.queueHeld({ chunks: ["Next notification reply"] });
+      const native = await OpencodeV2Test.start(fake);
+      const { id, nativeID: sessionID } = await native.createSession();
+      const api = native.api.session;
+      const markers = [initial, syntheticA, A, B, syntheticB];
+      function introductions() {
+        const seen = new Set<string>();
+        return fake.requests.filter((request) => request.stream === true)
+          .map((request) => {
+            const text = JSON.stringify(request.messages);
+            const added = markers.filter((marker) =>
+              !seen.has(marker) && text.includes(marker)
+            );
+            for (const marker of added) seen.add(marker);
+            return added;
+          }).filter((added) => added.length);
+      }
+      try {
+        await native.prompt(id, initial);
+        await waitFor(introductions, (rows) => rows.length === 1);
+        await api.synthetic({ sessionID, text: syntheticA });
+        const a = await api.prompt({ sessionID, text: A, delivery: "queue" });
+        const b = await api.prompt({ sessionID, text: B, delivery: "queue" });
+        assertEquals(
+          (await api.inbox.list({ sessionID })).filter((row) =>
+            row.type === "user"
+          ).map((row) => row.id),
+          [a.id, b.id],
+        );
+        first.release();
+        assertEquals(
+          await waitFor(introductions, (rows) => rows.length === 2),
+          [[initial], [syntheticA]],
+        );
+        await api.synthetic({ sessionID, text: syntheticB });
+        second.release();
+        assertEquals(
+          await waitFor(introductions, (rows) => rows.length === 3),
+          [[initial], [syntheticA], [syntheticB]],
+        );
+        third.release();
+        assertEquals(
+          await waitFor(introductions, (rows) => rows.length === 5),
+          [[initial], [syntheticA], [syntheticB], [A], [B]],
+        );
+      } finally {
+        fake.releaseAll();
+      }
+    }),
+});
+
 async function nativeRows(
   native: OpencodeV2Test,
   sessionID: string,
@@ -849,26 +934,26 @@ Deno.test({
           native,
           target.id,
         );
-      // Acquire a native page before the independent outcomes arrive, then join
-      // its read with live delivery. MessagePage carries new rows in catchup.
-      const readPage = adapter.transcript.reader.page.bind(
-        adapter.transcript.reader,
-      );
+      // Hold after both native and retained history are in the baseline, but
+      // before replay is sealed. Holding the native read alone still lets the
+      // retained read pick up the failed child's notice as a baseline row.
+      const reader = adapter.transcript.reader;
+      const readInbox = reader.inbox;
       const captured = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
       let hold = true;
-      adapter.transcript.reader.page = async (...args) => {
-        const page = await readPage(...args);
-        if (hold) {
+      reader.inbox = async (...args) => {
+        const result = await readInbox.apply(reader, args);
+        if (hold && args[0] === target.id) {
           hold = false;
           captured.resolve();
           await release.promise;
         }
-        return page;
+        return result;
       };
       resources().defer("release overlapping notice page", () => {
         release.resolve();
-        adapter.transcript.reader.page = readPage;
+        reader.inbox = readInbox;
       });
       const overlapping = adapter.core.listMessages(target.id, {});
       await captured.promise;
@@ -879,8 +964,11 @@ Deno.test({
         return p?.kind === "external" && p.activity?.title === "failed" &&
           p.activity.entity?.label === "Explore";
       };
+      const parentFailed = (m: Message) =>
+        m.role === "assistant" &&
+        !!m.error?.message.includes("The usage limit has been reached");
       const rows = await waitFor(() => projection.messages(), (rows) =>
-        rows.some(failed), 30000);
+        rows.some(failed) && rows.some(parentFailed));
       const notice = record(rows.find(failed)!);
       assert(notice?.kind === "external" && notice.activity?.tone === "error");
       assert(notice.activity.child?.sessionID);
@@ -897,17 +985,11 @@ Deno.test({
       );
       const replayed = pageMessages(concurrent);
       assert(replayed.some(failed));
-      assert(replayed.some((m) =>
-        m.role === "assistant" &&
-        m.error?.message.includes("The usage limit has been reached")
-      ));
+      assert(replayed.some(parentFailed));
       const snapshot = pageMessages(
         await adapter.core.listMessages(target.id, {}),
       );
-      assert(snapshot.some((m) =>
-        m.role === "assistant" &&
-        m.error?.message.includes("The usage limit has been reached")
-      ));
+      assert(snapshot.some(parentFailed));
       assert(snapshot.some(failed));
       native.proxy.freeze();
       try {

@@ -14,7 +14,3 @@ export function ViewHeader(
     </header>
   );
 }
-
-export function EmptyState(props: { children: Element }): Element {
-  return <p class="otk-muted otk-empty">{props.children}</p>;
-}

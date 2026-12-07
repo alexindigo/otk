@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import {
@@ -30,8 +31,16 @@ for (const count of [2, 10]) {
       leftCollapsed: true,
       rightCollapsed: true,
     });
+    if (count === 2) {
+      // D103: returning to this tab must restore its Open root so that the
+      // subsequent helper inventory check is on the root's composer.
+      await state.product("sessions.opened", {
+        sessionID: "tstv1-otk",
+        opened: true,
+      });
+    }
     await page.goto(`${state.url}/#/local/tstv1-otk`);
-    await expect(page.locator("textarea[name=prompt]")).toBeVisible();
+    await expect(promptBox(page)).toBeVisible();
     const samples = [];
     for (const width of [600, 800, 1280, 1920]) {
       await page.setViewportSize({ width, height: 800 });

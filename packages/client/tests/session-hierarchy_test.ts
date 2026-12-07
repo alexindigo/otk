@@ -36,12 +36,20 @@ Deno.test("cross-checkout helpers do not enter the breadcrumb until selected", (
       },
     },
   });
-  tabs.preview(root.id);
-  assertEquals(tabs.taskFor(child.id), undefined);
+  tabs.observeSelection(root.id);
+  assertEquals(tabs.taskFor(child.id)?.id, "task");
   assertEquals(tabs.crumbs().map((row) => [row.id, !!row.external]), [[
     root.id,
     false,
   ]]);
+  tabs.observeSelection(child.id);
+  assertEquals(tabs.state.sessionID, child.id);
+  assertEquals(tabs.entry(child.id)?.directory, child.directory);
+  assertEquals(tabs.crumbs().map((row) => row.id), [child.id]); // D103
+  assertEquals(tabs.path().map((row) => [row.id, !!row.external]), [
+    [root.id, true],
+    [child.id, false],
+  ]);
   tabs.stop();
 });
 
@@ -77,9 +85,10 @@ Deno.test("tabs and crumbs borrow the same PH1-local task projection for nested 
       },
     },
   });
-  tabs.preview(child.id);
+  tabs.observeSelection(child.id);
   assertEquals(tabs.taskFor(child.id)?.id, "task");
-  assertEquals(tabs.crumbs().map((crumb) => crumb.id), [root.id, child.id]);
+  assertEquals(tabs.crumbs().map((crumb) => crumb.id), [child.id]); // D103
+  assertEquals(tabs.path().map((crumb) => crumb.id), [root.id, child.id]);
   tabs.stop();
 });
 
@@ -91,10 +100,12 @@ for (const prefix of ["opcv1", "opcv2"]) {
     f.entries("local", [child, root]);
     try {
       const project = { sidecarId: "local", directory: "/repo" };
-      assertEquals(await f.resources.projectSession(project), root.id);
+      assertEquals(await f.resources.projectSession(project), {
+        destination: root.id,
+      });
       assertEquals(
         await f.resources.projectSession(project, child.id),
-        child.id,
+        { destination: child.id, remembered: "selected" },
       );
     } finally {
       f.resources.stop();
@@ -131,6 +142,7 @@ for (const prefix of ["opcv1", "opcv2"]) {
       guard,
       drafts,
       confirm: () => true,
+      forkReplyTime: String,
       presence: () => ({ focused: true, visible: true }),
       environment: {
         location,
@@ -163,7 +175,7 @@ for (const prefix of ["opcv1", "opcv2"]) {
   });
 
   for (const status of ["working", "blocked", "unseen-finished"] as const) {
-    Deno.test(`SH1 ${prefix}: AXIOM 1 worktree child ${status} has a mandatory phantom`, () => {
+    Deno.test(`SH1 ${prefix}: AXIOM 1 worktree child ${status} rolls up to Discovered at its root`, () => {
       const f = shellFixture();
       const root = shellEntry(`${prefix}-root`, "/repo");
       const child = shellEntry(`${prefix}-child`, "/tree", root.id);
@@ -221,16 +233,20 @@ for (const prefix of ["opcv1", "opcv2"]) {
           ),
           [[child.id, 0]],
         );
-        const tabs = f.resources.tabs(project);
+        assertEquals(f.resources.tabs(project).discovered(), undefined);
+        const tabs = f.resources.tabs({ ...project, directory: "/repo" });
         assert(
           tabs.tabs().some((tab) =>
-            tab.kind === "phantom" && tab.id === root.id &&
+            tab.kind === "discovered" && tab.id === "discovered" &&
             tabs.belongsToTab(tab.id, child.id)
           ),
-          "Child is visible in Sessions but no mandatory tab exists in its own worktree project",
+          "The root checkout's Discovered tab includes work from the foreign helper",
         );
-        tabs.preview(child.id);
-        assertEquals(tabs.state.selected?.id, root.id);
+        tabs.observeSelection(child.id);
+        assertEquals(tabs.state.selected, {
+          kind: "discovered",
+          sessionID: child.id,
+        });
         assertEquals(tabs.crumbs()[0], {
           id: root.id,
           kind: "ancestor",
@@ -240,7 +256,7 @@ for (const prefix of ["opcv1", "opcv2"]) {
           status: "none",
         });
         assert(
-          tabs.tabs().some((tab) => tab.id === tabs.state.selected?.id),
+          tabs.tabs().some((tab) => tab.id === "discovered"),
           "The open child's selected root tab must exist even across checkouts",
         );
       } finally {

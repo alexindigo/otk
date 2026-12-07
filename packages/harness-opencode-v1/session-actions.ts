@@ -27,6 +27,7 @@ export function sessionActions(
         "compact",
         `/session/${encodeURIComponent(ids.decode(id))}/summarize`,
         {
+          lane: "interactive",
           method: "POST",
           query: { directory: dir },
           classification: "effect",
@@ -66,6 +67,7 @@ export function sessionActions(
         await client.json<Session>(
           `/session/${encodeURIComponent(ids.decode(id))}/fork`,
           {
+            lane: "interactive",
             method: "POST",
             ...(operation
               ? { classification: "effect" as const, operation }
@@ -78,6 +80,7 @@ export function sessionActions(
     },
     async remove(id, operation) {
       await client.json(`/session/${encodeURIComponent(ids.decode(id))}`, {
+        lane: "interactive",
         method: "DELETE",
         ...(operation ? { classification: "effect" as const, operation } : {}),
         query: { directory: await directory.resolve(id) },
@@ -88,6 +91,7 @@ export function sessionActions(
         await client.json<Session>(
           `/session/${encodeURIComponent(ids.decode(id))}`,
           {
+            lane: "interactive",
             method: "PATCH",
             ...(operation
               ? { classification: "effect" as const, operation }

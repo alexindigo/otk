@@ -34,14 +34,12 @@ test("menus.captured-session-task-and-project-effects", {
   });
   await expect(page.locator(`[data-tab="${task.id}"]`)).toBeVisible();
   const expected = [
-    "Pin as task",
-    "Add to task: Review",
-    "Add to task: Delivery",
+    "Add to task...",
     "Copy session title",
     "Close session",
   ];
   for (
-    const [name, selector] of [["tab", '[data-tab="tstv1-otk"]'], [
+    const [name, selector] of [[
       "chip",
       '[data-crumb="tstv1-otk"]',
     ], ["row", '[data-session="tstv1-otk"]']]
@@ -56,23 +54,23 @@ test("menus.captured-session-task-and-project-effects", {
     );
     expect(
       await contextMenu(page).getByRole("menuitem").filter({
-        hasText: "Add to task:",
+        hasText: "Add to task...",
       }).evaluateAll((items) =>
         items.map((el) => el.getAttribute("data-context-command"))
       ),
-    ).toEqual(["task.add", "task.add"]);
+    ).toEqual(["task.add"]);
     await expect(contextMenu(page)).toBeFocused();
     await expect(contextMenu(page)).toHaveCSS("outline-style", "none");
     await pick(page, "Copy session title");
     await copied(page, "Execution");
     await expect(contextMenu(page)).toHaveCount(0);
   }
-  await page.locator('[data-tab="tstv1-otk"]').focus();
+  await page.locator('[data-crumb="tstv1-otk"]').focus();
   for (const key of ["ContextMenu", "Shift+F10"]) {
     await page.keyboard.press(key);
     await expect(
       contextMenu(page).getByRole("menuitem", {
-        name: "Pin as task",
+        name: "Open link in new tab",
         exact: true,
       }),
     ).toBeFocused();
@@ -84,14 +82,15 @@ test("menus.captured-session-task-and-project-effects", {
       }),
     ).toBeFocused();
     await dismiss(page);
-    await expect(page.locator('[data-tab="tstv1-otk"]')).toBeFocused();
+    await expect(page.locator('[data-crumb="tstv1-otk"]')).toBeFocused();
   }
   await rightClick(page, '[data-session="tstv1-second"]');
   await pick(page, "Open");
   await expect(page).toHaveURL(/\/tstv1-second$/);
   await expect(page.locator('[data-message="second-message"]')).toBeVisible();
   await rightClick(page, '[data-session="tstv1-otk"]');
-  await pick(page, "Add to task: Delivery");
+  await pick(page, "Add to task...");
+  await page.getByRole("option", { name: "Delivery", exact: true }).click();
   await expect.poll(() =>
     page.locator('[data-session="tstv1-otk"]').evaluate((row) => {
       const items = Array.from(
@@ -107,13 +106,12 @@ test("menus.captured-session-task-and-project-effects", {
   await rightClick(page, '[data-session="tstv1-otk"]');
   expect(await menuLabels(page)).toEqual([
     "Open",
-    "Open as task",
-    "Add to task: Review",
+    "Move to task...",
     "Copy session title",
     "Close session",
     ...panelActions,
   ]);
-  await pick(page, "Open as task");
+  await pick(page, "Open");
   await expect(page).toHaveURL(/\/tstv1-otk$/);
   await expect(page.locator(`[data-tab="${task.id}"]`)).toHaveAttribute(
     "aria-selected",
@@ -131,8 +129,10 @@ test("menus.captured-session-task-and-project-effects", {
     /agent service reconnecting/,
   );
   await rightClick(page, '[data-crumb="tstv1-second"]');
-  expect(await menuLabels(page)).toContain("Pin as task");
-  await pick(page, "Pin as task");
+  expect(await menuLabels(page)).toContain("Add to task...");
+  await pick(page, "Add to task...");
+  await page.getByRole("button", { name: "New task...", exact: true }).click();
+  await page.locator(".otk-tab input").press("Escape");
   await expect(page.locator(".otk-tab[data-kind=task]")).toHaveCount(3);
   expect(
     (await state.product("tasks.list", { directory: state.directory })).some(
@@ -167,16 +167,20 @@ test("menus.captured-session-task-and-project-effects", {
   await pick(page, "Close task");
   await expect(page.locator(`[data-tab="${task.id}"]`)).toHaveCount(0);
   expect(
-    (await state.product("tasks.list", { directory: state.directory })).some(
+    (await state.product("tasks.list", { directory: state.directory })).find(
       (t) => t.id === task.id,
-    ),
-  ).toBe(false);
+    )?.closed,
+  ).toBe(true);
   await expect(page).toHaveURL(/\/tstv1-second$/);
   const project = '[data-project$="/projects/otk"] .otk-project-open';
   await rightClick(page, project);
   expect(await menuLabels(page)).toEqual([
+    "Move up",
+    "Move down",
+    "Move to program...",
     "Mark inactive",
     "Add project",
+    "New program",
     "Collapse projects",
   ]);
   await pick(page, "Mark inactive");
@@ -185,8 +189,12 @@ test("menus.captured-session-task-and-project-effects", {
     .toHaveAttribute("data-inactive", "true");
   await rightClick(page, project);
   expect(await menuLabels(page)).toEqual([
+    "Move up",
+    "Move down",
+    "Move to program...",
     "Mark active",
     "Add project",
+    "New program",
     "Hide inactive projects",
     "Collapse projects",
   ]);
@@ -230,15 +238,26 @@ test("menus.stale-task-and-session-commands-preserve-captured-identities", {
       "tstv1-otk"
   );
   await expect(page).toHaveURL(/\/tstv1-otk$/);
-  await rightClick(page, '[data-tab="tstv1-otk"]');
+  // D69 / 2.139: single sessions don't own persistent tabs. Capture the
+  // original session from its Sessions row, which stays mounted in this project.
+  await rightClick(page, '[data-session="tstv1-otk"]');
+  // Right click completes before the owner's post-pointerup opening task.
+  // Capture the original session action before changing the route.
+  const copyTitle = contextMenu(page).getByRole("menuitem", {
+    name: "Copy session title",
+    exact: true,
+  });
+  await expect(copyTitle).toBeVisible();
   await page.evaluate(() =>
     location.hash = location.hash.slice(0, location.hash.lastIndexOf("/") + 1) +
-      "tstv1-atmosphera"
+      "tstv1-second"
   );
-  await expect(page).toHaveURL(/\/tstv1-atmosphera$/);
-  await pick(page, "Copy session title");
+  await expect(page).toHaveURL(/\/tstv1-second$/);
+  await expect(page.locator('[data-crumb="tstv1-second"][aria-current=page]'))
+    .toBeVisible();
+  await copyTitle.click();
   await copied(page, "Execution");
-  await expect(page).toHaveURL(/\/tstv1-atmosphera$/);
+  await expect(page).toHaveURL(/\/tstv1-second$/);
 });
 
 test("menus.shared-menu-pointer-keyboard-focus-and-selection-isolation", {
@@ -254,12 +273,8 @@ test("menus.shared-menu-pointer-keyboard-focus-and-selection-isolation", {
   const task = await state.product("tasks.create", {
     directory: state.directory,
     name: "Compact menus",
+    sessions: ["tstv1-r2-session-1"],
   });
-  const ids = [
-    "tstv1-otk",
-    ...Array.from({ length: 9 }, (_, n) => `tstv1-r2-session-${n + 1}`),
-  ];
-  await state.product("tasks.sessions", { id: task.id, sessions: ids });
   await page.locator(`[data-tab="${task.id}"]`).click();
   await expect(page.locator(".otk-subagents > button")).toBeVisible();
   await page.locator('[data-crumb="tstv1-otk"]').click();
@@ -285,6 +300,18 @@ test("menus.shared-menu-pointer-keyboard-focus-and-selection-isolation", {
   expect(await menuLabels(page)).not.toContain("Copy");
   await dismiss(page);
   expect(await page.evaluate(() => !!getSelection()!.toString())).toBe(true);
+  // D91: explicitly opened, seen helpers stay listed without Clear finished.
+  const opened = "tstv1-r2-session-2";
+  await state.product("sessions.opened", { sessionID: opened, opened: true });
+  await state.controller.call("scenario", {
+    lease: state.lease.lease,
+    action: "release",
+    sessionID: opened,
+  });
+  await state.product("sessions.acknowledge", {
+    scope: "subtree",
+    sessionID: opened,
+  });
   for (
     const [trigger, menu, arrow, last] of [
       [
@@ -308,10 +335,32 @@ test("menus.shared-menu-pointer-keyboard-focus-and-selection-isolation", {
     await page.keyboard.press(arrow);
     await keyboardItem(panel.getByRole("menuitem").nth(last ? -1 : 0));
     await page.keyboard.press("Escape");
-    await expect(page.locator(":popover-open")).toHaveCount(0);
+    await expect(page.locator(":popover-open:not(.otk-popover-tooltip)"))
+      .toHaveCount(0);
     await page.keyboard.press("Enter");
-    await keyboardItem(panel.getByRole("menuitem").first());
+    const first = panel.getByRole("menuitem").first();
+    await keyboardItem(first);
+    if (last) {
+      await expect(
+        panel.getByRole("group", { name: /Opened \d+$/ })
+          .locator(`[data-subagent="${opened}"]`),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: "Clear finished", exact: true }),
+      )
+        .toHaveCount(0);
+    }
     await page.keyboard.press("Escape");
-    await expect(page.locator(":popover-open")).toHaveCount(0);
+    await expect(page.locator(":popover-open:not(.otk-popover-tooltip)"))
+      .toHaveCount(0);
+    if (last) {
+      const origin = page.locator(trigger);
+      await expect(origin).toBeFocused();
+      await page.keyboard.press("Enter");
+      await keyboardItem(first);
+      await page.keyboard.press("Tab");
+      await expect(panel).toHaveCount(0);
+      await expect(origin).toBeFocused();
+    }
   }
 });

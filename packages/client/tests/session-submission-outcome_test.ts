@@ -1,31 +1,26 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import { createSessionSubmission } from "../session-submission.ts";
-import { createSessionDelivery } from "../session-delivery.ts";
-import { createTranscriptProjection } from "../transcript-projection.ts";
-import type { TranscriptOwner } from "../transcript.ts";
 import { RequestFailure } from "../failures.ts";
 import { FeedbackFailure } from "../failures.ts";
 import { requireCommittedSend } from "../send-outcome.ts";
 
-Deno.test("synchronous source acquisition failure is a closed refusal before native submission", async () => {
-  const delivery = createSessionDelivery({
-    target: { sidecarId: "server", sessionID: "session" },
-    title: () => "Submission",
-    transcript: () => {
-      throw new RequestFailure({
-        code: "source.unavailable",
-        diagnosticID: "source",
-        retry: "new-intent",
-        facts: { reason: "Session source unavailable" },
-      });
-    },
+Deno.test("a synchronous refusal before admission is a closed refusal, never a throw", async () => {
+  let dispatched = 0;
+  const submit = createSessionSubmission({
+    sessionID: "session",
+    directory: () => Promise.resolve("/p"),
+    inbox: { visit: () => Promise.resolve() },
+    beforeDispatch: () => dispatched++,
   });
-  let calls = 0;
-  const result = await delivery.send(() => {
-    calls++;
-    return Promise.resolve(null);
-  }).catch(() => ({ kind: "threw" }));
+  const result = await submit(() => {
+    throw new RequestFailure({
+      code: "source.unavailable",
+      diagnosticID: "source",
+      retry: "new-intent",
+      facts: { reason: "Session source unavailable" },
+    });
+  }, "msg_refused").catch(() => ({ kind: "threw" }));
   assertEquals(result, {
     kind: "refused",
     reason: "Session source unavailable",
@@ -36,8 +31,7 @@ Deno.test("synchronous source acquisition failure is a closed refusal before nat
       facts: { reason: "Session source unavailable" },
     },
   });
-  assertEquals(calls, 0);
-  delivery.stop();
+  assertEquals(dispatched, 0);
 });
 
 Deno.test("the composer adapter retains the draft and exposes failed Retry through the existing feedback owner", () => {
@@ -70,27 +64,6 @@ for (
   ] as const
 ) {
   Deno.test(`every submission returns one visible outcome after ${fault}`, async () => {
-    const projection = createTranscriptProjection();
-    projection.merge([{
-      id: "native-message",
-      sessionID: "session",
-      role: "user",
-      time: { created: 1 },
-      parts: [],
-    }]);
-    const transcript = {
-      projection,
-      state: { clock: { epoch: "source", seq: 1 } },
-      subscribe: () => () => {},
-      pin: () => () => {},
-      refetch: () => Promise.resolve(),
-      reconcile: () => Promise.resolve(),
-    } as unknown as TranscriptOwner;
-    const delivery = createSessionDelivery({
-      target: { sidecarId: "server", sessionID: "session" },
-      title: () => "Submission",
-      transcript: () => transcript,
-    });
     const failure = new RequestFailure({
       code: "submission.test",
       diagnosticID: fault,
@@ -102,7 +75,6 @@ for (
     };
     const options = {
       sessionID: "session",
-      delivery,
       directory: async () => {
         await Promise.resolve();
         fail("directory");
@@ -133,15 +105,20 @@ for (
     };
     const submit = createSessionSubmission(options);
     let draft = "Retained input", count = 0;
-    try {
+    {
       const result: unknown = await submit(async (...args: unknown[]) => {
         await Promise.resolve();
         fail("preparation");
         (args[1] as (() => void) | undefined)?.();
         await Promise.resolve();
         fail("native");
-        return { messageID: "native-message", state: "accepted" as const };
-      }).catch(() => ({ kind: "threw" }));
+        return {
+          outbox: {
+            messageID: "native-message",
+            state: { phase: "admitted" as const },
+          },
+        };
+      }, "native-message").catch(() => ({ kind: "threw" }));
       count++;
       const outcome = result as {
         kind: string;
@@ -149,20 +126,17 @@ for (
         reason?: string;
         retry?: () => void;
       };
-      if (outcome.kind === "committed") draft = "";
+      if (outcome.kind === "accepted") draft = "";
+      // The ledger's receipt is the only success; any refusal before it is
+      // a closed refusal (native has nothing yet).
       const committed = fault === "none" || fault === "directory" ||
         fault === "promotion";
-      assertEquals(
-        outcome.kind,
-        committed ? "committed" : fault === "native" ? "failed" : "refused",
-      );
+      assertEquals(outcome.kind, committed ? "accepted" : "refused");
       assertEquals(count, 1);
       assertEquals(draft, committed ? "" : "Retained input");
       if (committed) assertEquals(outcome.messageID, "native-message");
       else assertEquals(outcome.reason, `${fault} refused`);
-      if (fault === "native") assertEquals(typeof outcome.retry, "function");
-    } finally {
-      delivery.stop();
+      if (fault === "native") assertEquals(outcome.retry, undefined);
     }
   });
 }

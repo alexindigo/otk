@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../../support/prompt.ts";
+import { send } from "../../pages/primary-action.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import {
@@ -26,20 +28,39 @@ test(
       "\n",
     );
     await pasteText(page, source);
-    await expect(chips(page)).toContainText("[Pasted ~200 lines]");
+    await expect(chips(page)).toContainText("Pasted 200 lines");
     await chips(page).locator("button").first().click();
     const editor = page.locator("textarea[name=editor]");
     await expect(editor).toHaveValue(source);
     await editor.fill(source + "\nedited line");
     await page.locator(".otk-editor footer button").last().click();
     await expect(page.locator("dialog[open]")).toHaveCount(0);
-    await expect(chips(page)).toContainText("~201 lines");
+    await expect(chips(page)).toContainText("Pasted 201 lines");
     await chips(page).locator("button").first().click();
+    const originalEditor = await editor.elementHandle();
     await editor.fill("cancel this");
     await page.keyboard.press("Escape");
+    const review = page.getByRole("group", {
+      name: "Discard changes?",
+      exact: true,
+    });
+    const keep = review.getByRole("button", {
+      name: "Keep editing",
+      exact: true,
+    });
+    await expect(keep).toBeFocused();
+    await keep.click();
+    await expect(editor).toHaveValue("cancel this");
+    await expect(editor).toBeFocused();
+    expect(await originalEditor.evaluate((node) => node.isConnected)).toBe(
+      true,
+    );
+    await page.keyboard.press("Escape");
+    await expect(keep).toBeFocused();
+    await review.getByRole("button", { name: "Discard", exact: true }).click();
     await expect(page.locator("dialog[open]")).toHaveCount(0);
     await state.queue(["Expanded paste received."]);
-    await page.locator(".otk-prompt button[type=submit]").click();
+    await send(page).click();
     await expect(chips(page)).toHaveCount(0);
     // insertChip owns a trailing separator; expanding the inline token preserves it.
     const expanded = source + "\nedited line ";
@@ -56,18 +77,20 @@ test(
     await prompt(page).press("Enter");
     await expect(editor).toHaveValue(verbatim);
     await page.keyboard.press("Escape");
-    await expect(prompt(page)).toHaveValue(verbatim);
+    await expectPrompt(prompt(page), verbatim);
     await prompt(page).fill("/editor surrounding [Pasted ~201 lines]");
     await prompt(page).press("Enter");
     await expect(editor).toHaveValue("surrounding [Pasted ~201 lines]");
     await editor.fill("edited whole prompt");
     await page.locator(".otk-editor footer button").last().click();
-    await expect(prompt(page)).toHaveValue("edited whole prompt");
+    await expectPrompt(prompt(page), "edited whole prompt");
     await expect(page.locator("dialog[open]")).toHaveCount(0);
     await state.queue(["Whole editor prompt received."]);
     await prompt(page).press("Enter");
     await expect.poll(() =>
-      frames.sent.filter(({ frame }) => frame.method === "session.prompt")
+      frames.sent.filter(({ frame }) =>
+        frame.method === "session.outbox.enqueue"
+      )
         .length
     ).toBe(2);
     await expect.poll(async () =>
@@ -117,11 +140,9 @@ test(
     await expect(pendingChips(page)).toHaveCount(0);
     await expect(editor).toHaveValue("editor before [File 1] editor after");
     await page.locator(".otk-editor footer button").last().click();
-    await expect(prompt(page)).toHaveValue(
-      "editor before [File 1] editor after",
-    );
+    await expectPrompt(prompt(page), "editor before [File 1] editor after");
     await state.queue(["Editor attachment received."]);
-    await page.locator(".otk-prompt button[type=submit]").click();
+    await send(page).click();
     await expect.poll(async () =>
       (await messages(state, session.id)).find((row) =>
         row.info.role === "user"

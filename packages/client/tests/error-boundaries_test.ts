@@ -12,21 +12,21 @@ Deno.test("catalog failure publication normalizes unknown values and keeps last-
     load: () => read(),
   });
   try {
-    await owner.ready();
+    await owner.settle();
     read = () => failure.promise;
     const pending = owner.refresh();
     failure.reject(null);
     await pending;
     assertEquals(
-      owner.state.error && owner.state.error.failure?.reason,
+      owner.state.tag === "failed" && owner.state.cause.failure?.reason,
       "OTK has no further details",
     );
     assertEquals(owner.state.value, { providers: [], defaultState: "unknown" });
-    assertEquals(owner.state.loading, false);
+    assertEquals((await owner.settle()).tag, "failed");
     read = () => Promise.reject("catalog offline");
     await owner.refresh();
     assertEquals(
-      owner.state.error && owner.state.error.failure?.reason,
+      owner.state.tag === "failed" && owner.state.cause.failure?.reason,
       "OTK has no further details",
     );
   } finally {

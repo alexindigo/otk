@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { randomID } from "@otk/protocol";
 import { createSignal, onCleanup, Show } from "solid-js";
-import { RequestTracker, Rpc } from "@otk/client";
+import {
+  CommandHub,
+  NotificationHub,
+  operationFailure,
+  operationFailureNote,
+  RequestTracker,
+  Rpc,
+} from "@otk/client";
 import {
   DEFAULT_PREFS,
   type PermissionRequest,
@@ -17,6 +24,9 @@ import OperationFeedback from "../../components/OperationFeedback.tsx";
 import PermissionDock from "../../components/PermissionDock.tsx";
 import QuestionDock from "../../components/QuestionDock.tsx";
 import FormDock from "../../components/FormDock.tsx";
+import Toasts from "../../components/Toasts.tsx";
+import { useDisclosures } from "../../components/Disclosure.tsx";
+import { registerToastChannel } from "../../features/notify/toast.ts";
 
 /** Controlled remount consumer: real client admission/feedback and shipped docks. */
 export default function SettlementConflicts() {
@@ -38,6 +48,22 @@ export default function SettlementConflicts() {
   const rpc = new Rpc(() => {}, tracker);
   const feedback = rpc.feedback(sessionID);
   const current = bindFeedback(() => feedback);
+  const commands = new CommandHub();
+  const hub = new NotificationHub(
+    () => ({ channels: ["toast"] }),
+    (command, args) => commands.run(command, args),
+    () => {},
+  );
+  const toast = registerToastChannel(hub, useDisclosures());
+  onCleanup(toast.stop);
+  const replyFailure = (cause: unknown) => {
+    const note = operationFailureNote(operationFailure(cause, {
+      facts: {
+        target: { sidecarId: "remote", sessionID, label: "Reply target" },
+      },
+    }));
+    if (note) hub.publish(note);
+  };
   const options = { owner: sessionID };
   if (kind === "permission") {
     rpc.start(
@@ -66,19 +92,18 @@ export default function SettlementConflicts() {
     entry: () => undefined,
     permissions: () => [],
     questions: () => [],
+    questionResponse: (id) => rpc.questionResponse(id),
+    observeQuestionResponse: (listener) => tracker.subscribe(listener),
     prefs: () => DEFAULT_PREFS,
     dirty() {},
     act: (action) => action(),
-    submit: async (action) => {
-      await action(undefined, () => {}, "msg_fixture");
-      return { kind: "committed", messageID: "msg_fixture" };
-    },
+    send: () => Promise.resolve({ kind: "accepted", messageID: "msg_fixture" }),
     history: () => Promise.resolve([]),
     attachments: (parts) => Promise.resolve(parts),
   };
   const notice = () => (
     <ComposerNotice>
-      <Show when={current()}>
+      <Show when={current()?.kind === "pending" ? current() : undefined}>
         {(value) => <OperationFeedback feedback={value()} />}
       </Show>
     </ComposerNotice>
@@ -108,8 +133,9 @@ export default function SettlementConflicts() {
     <section data-settlement-frames={sent()}>
       <h2>Another {kind} response was already sent</h2>
       <p>
-        A fresh view attempts a different response; the first reply remains
-        pending.
+        {kind === "question"
+          ? "A fresh dock shows the response already in flight."
+          : "A fresh view attempts a different response; the first reply remains pending."}
       </p>
       <SessionProvider ports={ports}>
         {kind === "permission"
@@ -119,7 +145,10 @@ export default function SettlementConflicts() {
               notice={notice}
               onDirty={() => {}}
               onReply={(input) =>
-                rpc.call("permission.reply", input, options).then(() => {})}
+                rpc.call("permission.reply", input, options).then(
+                  () => {},
+                  replyFailure,
+                )}
             />
           )
           : kind === "question"
@@ -158,12 +187,14 @@ export default function SettlementConflicts() {
               onReply={(answer) =>
                 rpc.call("form.reply", { requestID, answer }, options).then(
                   () => {},
+                  replyFailure,
                 )}
               onCancel={() =>
                 rpc.call("form.cancel", { requestID }, options).then(() => {})}
             />
           )}
       </SessionProvider>
+      <Toasts model={toast.model} onMore={() => {}} />
     </section>
   );
 }

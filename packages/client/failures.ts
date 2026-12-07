@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { isCancellation, randomID } from "@otk/protocol";
+import { FailureCause, isCancellation, randomID } from "@otk/protocol";
 import type {
   FailureFacts,
   FailureTarget,
   PublicFailure,
   RequestProgress,
 } from "@otk/protocol";
+import type { Disclosures } from "./disclosure.ts";
 interface FailureContent {
   value: PublicFailure;
+  /** Client-local presentation lifetime; not a diagnostic or burst group. */
+  occurrence: string;
   action: string;
   heading: string;
   target: { label: string; href?: string };
@@ -22,6 +25,41 @@ interface FailureContent {
   /** A retained record owns the facts; another surface only points to it. */
   reference?: { messageID: string; label: string };
 }
+
+let failureSequence = 0;
+const occurrences = new WeakMap<object, string>();
+// Browser causes are diagnostic evidence, not wire DTO or presentation facts.
+const localCauses = new WeakMap<object, unknown>();
+export function localFailureCause(failure: PublicFailure): unknown {
+  return localCauses.get(failure);
+}
+export function failureOccurrence(source: object): string {
+  let id = occurrences.get(source);
+  if (!id) {
+    occurrences.set(source, id = `failure-occurrence/${++failureSequence}`);
+  }
+  return id;
+}
+
+/** Snapshot/enrich the facts without starting another occurrence. */
+export function inheritFailureOccurrence<T extends object>(
+  source: object,
+  value: T,
+): T {
+  occurrences.set(value, failureOccurrence(source));
+  if (localCauses.has(source)) {
+    localCauses.set(value, localCauses.get(source));
+  }
+  return value;
+}
+
+export function retireFailureOccurrence(
+  owner: Disclosures | undefined,
+  source: object,
+) {
+  const scope = occurrences.get(source);
+  if (scope) owner?.retire({ scope });
+}
 /** Outcome and visual signal cannot disagree, even for independent consumers. */
 export type FailurePresentation =
   & FailureContent
@@ -35,11 +73,15 @@ export const GENERIC_FAILURE_REASON = "OTK has no further details";
 export interface Feedback {
   /** Opaque operation and failure correlation, never display copy. */
   identity?: string;
+  /** The operation that owns this pending feedback. */
+  method?: string;
   diagnosticID?: string;
   kind: "pending" | "connection" | "error" | "info";
   text: string;
   field?: string;
-  action?: { label: string; run(): void };
+  action?: { label: string; description?: string; run(): void };
+  /** Owner-provided intent to hide settled feedback, not undo the action. */
+  dismiss?(): void;
   failure?: FailurePresentation;
 }
 export interface FeedbackOwner {
@@ -52,8 +94,14 @@ export interface FeedbackOwner {
 export type FailurePlacement = "record" | {
   surface: "feedback" | "session" | "notification" | "record";
   view?: FailureTarget;
+  /** The live transcript projection, not a mounted DOM or a retained observation. */
+  hasRecord?(messageID: string): boolean;
 };
-function sameView(a?: FailureTarget, b?: FailureTarget): boolean {
+/** A retained record's own card, as opposed to a live feedback surface. */
+export function recordPlacement(placement?: FailurePlacement): boolean {
+  return placement === "record" || placement?.surface === "record";
+}
+export function sameView(a?: FailureTarget, b?: FailureTarget): boolean {
   return !!a?.sessionID && a.sessionID === b?.sessionID &&
     (a.sidecarId ?? "local") === (b.sidecarId ?? "local");
 }
@@ -63,8 +111,8 @@ export class RequestFailure extends Error {
   }
 }
 export class RequestReleased extends Error {
-  constructor() {
-    super("Request released");
+  constructor(message = "Request released") {
+    super(message);
     this.name = "RequestReleased";
   }
 }
@@ -73,6 +121,11 @@ export class FeedbackFailure extends Error {
   constructor(readonly feedback: Feedback) {
     super(feedback.text);
   }
+}
+export function unconfirmedHeading(action: string): string {
+  return `Checking whether ${action.charAt(0).toLowerCase()}${
+    action.slice(1)
+  } finished`;
 }
 export class FailurePresenter {
   #contributions = new Map<string, (failure: PublicFailure) => Feedback>();
@@ -99,7 +152,8 @@ export class FailurePresenter {
     // Public facts are a wire DTO. Snapshot its owned object levels so a
     // framework-bound feedback value cannot leak proxies into delivery ports.
     const sourceFacts = failure.facts;
-    failure = {
+    const occurrence = failureOccurrence(failure);
+    failure = inheritFailureOccurrence(failure, {
       ...failure,
       ...(sourceFacts
         ? {
@@ -114,15 +168,13 @@ export class FailurePresenter {
           },
         }
         : {}),
-    };
+    });
     const enrichment = this.#contributions.get(failure.code)?.(failure);
     const facts = failure.facts ?? {};
     const retained = placement === "record" || placement.surface === "record";
-    const reference = !retained &&
-      placement.surface !== "notification" && placement.view?.sessionID &&
-      placement.view.sessionID === facts.target?.sessionID &&
-      (placement.view.sidecarId ?? "local") ===
-        (facts.target?.sidecarId ?? "local");
+    const reference = !retained && placement.surface !== "notification" &&
+      sameView(facts.target, placement.view) && facts.record &&
+      placement.hasRecord?.(facts.record.messageID);
     const action = (facts.action && this.context.action?.(facts.action)) ||
       facts.actionLabel || "The requested action";
     const target =
@@ -131,16 +183,16 @@ export class FailurePresenter {
         ? { label: "" }
         : this.context.target?.(facts.target ?? {}) ??
           { label: facts.target?.label ?? "OTK" };
-    const known = [facts.reason, enrichment?.text].find((text) => text?.trim());
+    const known = [facts.reason, enrichment?.text, facts.details].find((text) =>
+      text?.trim()
+    );
     const reason = known ?? GENERIC_FAILURE_REASON;
     const status = facts.status === undefined ? "" : ` (HTTP ${facts.status})`;
     const pending = facts.outcome === "unknown" ||
       facts.outcome === "unavailable" || enrichment?.kind === "pending";
     const informational = !pending && enrichment?.kind === "info";
     const heading = pending
-      ? `Checking whether ${action.charAt(0).toLowerCase()}${
-        action.slice(1)
-      } finished`
+      ? unconfirmedHeading(action)
       : informational || /(?:^|\s)failed[.!]?$/i.test(action)
       ? action
       : `${action} failed`;
@@ -154,6 +206,7 @@ export class FailurePresenter {
         ? { kind: "info", tone: "info" } as const
         : { kind: "error", tone: "error" } as const),
       value: failure,
+      occurrence,
       action,
       heading,
       target,
@@ -227,12 +280,14 @@ export class FailurePresenter {
     occupant?: Feedback,
   ): Feedback | undefined {
     const value = this.#present(failure, placement);
+    if (
+      placement !== "record" && placement.surface === "feedback" &&
+      failure.facts?.record && sameView(failure.facts.target, placement.view) &&
+      failure.facts.origin !== "composer"
+    ) return;
     if (value.failure?.reference && placement !== "record") {
       const origin = failure.facts?.origin ?? "session";
-      if (
-        placement.surface === "session" && origin === "composer" ||
-        placement.surface === "feedback" && origin !== "composer"
-      ) return;
+      if (placement.surface === "session" && origin === "composer") return;
       const held = occupant?.failure;
       if (
         placement.surface === "session" && held?.reference &&
@@ -254,13 +309,18 @@ export class FailurePresenter {
     }
     group.occurrences.add(failure.diagnosticID);
     const value = this.#present(failure, placement);
+    // A record card is one stored failure: it counts its own, never the
+    // group's running total (addendum 7).
+    const occurrences = recordPlacement(placement)
+      ? [failure.diagnosticID]
+      : [...group.occurrences];
     return {
       ...value,
       identity: group.identity,
       failure: {
         ...value.failure!,
-        count: group.occurrences.size,
-        occurrences: [...group.occurrences],
+        count: occurrences.length,
+        occurrences,
       },
     };
   }
@@ -278,6 +338,7 @@ export class FailurePresenter {
       publishing: "Updating the conversation",
       "backend-unavailable": "Waiting for the server",
       "checking-outcome": "Checking whether this finished",
+      "prompt-attempted": "Working",
       "input-required": "Review the input to continue",
     };
     return { kind: "pending", text: text[progress.code] };
@@ -301,7 +362,14 @@ export function localFailure(
   try {
     diagnostic(diagnosticID, cause);
   } catch { /* Diagnostics do not replace failure facts. */ }
-  return { code: "action.local", retry: "new-intent", diagnosticID, facts };
+  const failure: PublicFailure = {
+    code: "action.local",
+    retry: "new-intent",
+    diagnosticID,
+    facts: cause instanceof FailureCause ? { ...facts, ...cause.facts } : facts,
+  };
+  localCauses.set(failure, cause);
+  return failure;
 }
 
 /** Captured failure facts win; later surface context only fills missing facts. */
@@ -312,14 +380,14 @@ export function contextualFailure(
   if (!context) return failure;
   const target = { ...context.target, ...failure.facts?.target };
   const label = failure.facts?.target?.label || context.target?.label;
-  return {
+  return inheritFailureOccurrence(failure, {
     ...failure,
     facts: {
       ...context,
       ...failure.facts,
       target: { ...target, ...(label ? { label } : {}) },
     },
-  };
+  });
 }
 
 /** One entry for definite failures and local exceptions; release is silent. */

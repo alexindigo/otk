@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -27,18 +28,20 @@ test.describe("complete-content inline footprint", () => {
     test(`messages.inline-footprint-${session}`, {
       tag: ["@messages", "@contracts"],
     }, async ({ isolatedState: state, page }, info) => {
-      await state.product("layout.patch", {
+      await page.setViewportSize({ width: 1000, height: 760 });
+      await openSession(state, page, `tstv1-${session}`, {
         leftCollapsed: true,
         rightCollapsed: true,
       });
-      await page.setViewportSize({ width: 1000, height: 760 });
-      await openSession(state, page, `tstv1-${session}`);
+      for (const side of ["left", "right"]) {
+        await expect(page.locator(`aside[data-side=${side}]`)).toHaveAttribute(
+          "data-collapsed",
+          "true",
+        );
+      }
       for (const [width, scale] of [[1000, 100], [840, 100], [1000, 125]]) {
         await page.setViewportSize({ width, height: 760 });
-        await state.product("prefs.set", {
-          key: "textSize",
-          value: String(scale),
-        });
+        await setTextSize(state, page, String(scale));
         await scrollTranscript(page, false);
         const bubble = page.locator(
           '[data-message="geometry-prompt"] .otk-user-bubble',

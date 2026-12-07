@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../support/transcript-publication.ts";
 import { assert, assertEquals, assertObjectMatch } from "@std/assert";
 import { join } from "@std/path";
 import { start } from "../../main.ts";
@@ -13,11 +14,11 @@ import type { DigestPressure } from "../../core/digest/protocol.ts";
 import { DigestBridge } from "../../core/digest/bridge.ts";
 import { sessionListReadCodec } from "@otk/harness";
 import { coreBackendFixture } from "../support/core-backend.ts";
+import { startWithManualWorkerClock } from "../fixtures/core/manual-worker-clock.ts";
 import {
   OpencodeV1Adapter,
   opencodeV1ReadCodecs,
 } from "@otk/harness-opencode-v1";
-import { StreamBuffers } from "@otk/content";
 
 // The native's project directory exists: a missing one has no known repository.
 const idle = Deno.makeTempDirSync({ prefix: "demand-project-" });
@@ -72,7 +73,7 @@ test("@load @messages @transport idle prefetch serves the next older batch with 
   });
   const adapter = new OpencodeV1Adapter(
     native.settings,
-    new StreamBuffers(),
+    testPublication(native.settings.messages),
     fetch,
     observed,
   );
@@ -190,6 +191,7 @@ test("@load @sessions @messages @transport replies complete only their requested
     assertEquals(reply.load.boundary, first.load.boundary);
     assert(reply.load.revision > first.load.revision);
   }
+  assert(!("kind" in replies[1]));
   assertEquals(replies[1].items[0].id, "message");
 });
 
@@ -805,53 +807,19 @@ test("@load @sessions @transport project demand returns 20 of 500, bounded SQL i
 
 test("@load @transport @attention real client ingress postpones idle batches, passive acknowledgements do not, and a new request parks the next chunk", async () => {
   const native = await nativeFixture();
-  const app = await start(native.settings);
+  const { idlems } = native.settings.digest;
+  const pressure: DigestPressure[] = [];
+  const { value: app, advanceTo } = await startWithManualWorkerClock(
+    new URL("../../core/digest/worker.ts", import.meta.url),
+    () =>
+      start(native.settings, {
+        section() {},
+        pressure: (sample) => pressure.push(sample),
+      }),
+  );
   const url = `http://127.0.0.1:${app.server.addr.port}`;
   const client = new WsClient(url);
-  let producing = false, producer: Promise<void> | undefined;
-  const responses: Promise<unknown>[] = [];
-  const stopIngress = async () => {
-    producing = false;
-    const results = await Promise.allSettled([producer, ...responses]);
-    const errors = results.filter((result) => result.status === "rejected")
-      .map((result) => result.reason);
-    if (errors.length) {
-      throw new AggregateError(errors, "Client ingress failed");
-    }
-  };
-  const startIngress = (
-    actions: (() => unknown)[],
-    minimumRounds: number,
-    expectedReads: number,
-    message: string,
-  ) => {
-    const rounds = Promise.withResolvers<void>();
-    producing = true;
-    // Ingress is the workload. Slow response settlement must not turn its
-    // producer into an idle client while the assertion still calls it frequent.
-    producer = (async () => {
-      for (let i = 0; producing; i++) {
-        for (const action of actions) {
-          if (!producing) break;
-          const started = performance.now();
-          const response = Promise.resolve(action());
-          responses.push(response);
-          void response.catch(() => {}); // stopIngress joins every outcome.
-          await new Promise((resolve) => setTimeout(resolve, 40));
-          assertEquals(
-            native.reads(),
-            expectedReads,
-            `${message} (round ${i}, action ${
-              actions.indexOf(action)
-            }, elapsed ${performance.now() - started}ms)`,
-          );
-        }
-        if (i + 1 === minimumRounds) rounds.resolve();
-      }
-    })();
-    void producer.catch(rounds.reject);
-    return rounds.promise;
-  };
+  const sessionID = "opcv1-ses_idle0";
   try {
     // Q1 removes startup admission; demand one unfinished entry to retain this proof's single-chunk fence.
     await app.backend.core.listSessions({ directory: idle, limit: 1 });
@@ -862,46 +830,35 @@ test("@load @transport @attention real client ingress postpones idle batches, pa
       "no welcomed viewer means no optional acquisition",
     );
     await client.connect();
-    const actions = [
-      async () => {
-        await client.rpc("prefs.get", {});
-        // A late response observer must not suspend the ingress workload.
-        await new Promise((resolve) =>
-          setTimeout(resolve, native.settings.digest.idlems + 50)
-        );
-      },
-      () => client.rpc("layout.patch", {}),
-      async () => {
-        client.lease({ directory: idle, crumbs: [], rows: [] });
-        await client.rpc("prefs.get", {});
-      },
-      () => {
-        client.send({ t: "request.resume", items: [] });
-      },
-      () => {
-        client.send({ t: "request.release", refs: [] });
-      },
-      async () => {
-        const response = await fetch(url + "/api/session");
-        await response.text();
-      },
-      async () => {
-        const response = await fetch(url + "/");
-        await response.text();
-      },
-    ];
-    await startIngress(
-      actions,
-      3,
-      0,
-      "requests more frequent than idlems must admit no idle batch",
-    );
+    // Renew ingress before the welcome's idle boundary, then cross that old
+    // boundary while the worker's clock is still inside the renewed window.
+    const renewedAt = idlems - 1;
+    await advanceTo(renewedAt);
+    const prefs = client.rpc("prefs.get", {});
+    const layout = client.rpc("layout.patch", {});
+    client.lease({ directory: idle, crumbs: [], rows: [] });
+    client.send({ t: "request.resume", items: [] });
+    client.send({ t: "request.release", refs: [] });
+    const settled = await Promise.allSettled([
+      prefs,
+      layout,
+      client.rpc("prefs.get", {}),
+      fetch(url + "/api/session").then((response) => response.text()),
+      fetch(url + "/").then((response) => response.text()),
+    ]);
+    for (const response of settled) {
+      if (response.status === "rejected") throw response.reason;
+    }
+    await advanceTo(idlems);
+    await waitForParkedBatch(0);
+    assertEquals(native.reads(), 0, "active requests postpone the first batch");
+
     native.emit("session.status", {
       sessionID: "ses_idle0",
       status: { type: "busy" },
     });
     await waitFor(
-      () => app.index.getMetadata("opcv1-ses_idle0")?.status,
+      () => app.index.getMetadata(sessionID)?.status,
       (s) => s === "busy",
     );
     assertEquals(
@@ -909,65 +866,61 @@ test("@load @transport @attention real client ingress postpones idle batches, pa
       0,
       "lamp activity cannot bypass idle for header work",
     );
-    const passive = setInterval(() => {
-      client.send({ t: "pong" });
-      client.send({ t: "request.received", refs: [] });
-    }, 30);
-    try {
-      // Install passive acknowledgements before ending active ingress. Pending
-      // response delivery can now take time without extending active ingress.
-      await stopIngress();
-      await waitFor(native.reads, (n) => n === 1);
-    } finally {
-      clearInterval(passive);
-    }
-    await client.rpc("prefs.get", {});
-    const parked = startIngress(
-      [async () => {
-        await client.rpc("layout.patch", {});
-        await new Promise((resolve) =>
-          setTimeout(resolve, native.settings.digest.idlems + 50)
-        );
-      }],
-      4,
+    client.send({ t: "pong" });
+    client.send({ t: "request.received", refs: [] });
+    // A rejected frame acknowledges server processing of the preceding frames
+    // on this socket without itself counting as active ingress.
+    client.send({ t: "request.resume", items: "invalid" });
+    await client.wait((frame) => frame.t === "error" && frame.code === "frame");
+    const firstIdle = renewedAt + idlems;
+    await advanceTo(firstIdle);
+    await waitFor(native.reads, (n) => n === 1);
+
+    await client.rpc("layout.patch", {});
+    await advanceTo(firstIdle); // Fence the worker's receipt without advancing time.
+    native.release();
+    // The admitted chunk still publishes. Then the worker reports queued work
+    // with no executing turn, held publication credit or native read.
+    await waitFor(
+      () => app.index.get(sessionID)?.digest.messageCount,
+      (n) => n === 1,
+    );
+    await waitForParkedBatch(1);
+    assertEquals(
+      native.reads(),
       1,
       "admitted chunk drains; its successor waits for idle",
     );
-    const successorStarted = performance.now(),
-      requiredWindowMs = native.settings.digest.idlems + 50;
-    native.release();
-    await parked;
-    await waitFor(
-      () => performance.now() - successorStarted,
-      (elapsed) => elapsed >= requiredWindowMs,
-    );
-    const successorWindowMs = performance.now() - successorStarted;
-    assert(
-      successorWindowMs >= requiredWindowMs,
-      `successor ingress observation ended before its idle boundary: ${
-        JSON.stringify({ successorWindowMs, requiredWindowMs })
-      }`,
-    );
-    await stopIngress();
+    await advanceTo(firstIdle + idlems);
     await waitFor(
       () => [...app.index.values()].every((e) => e.digest.state === "ready"),
       Boolean,
     );
     assert(native.reads() > 1);
     console.info("Q2 IDLE PROOF", {
-      activeRequests: responses.length + 1,
       optionalDuringRequests: 0,
       firstChunkReads: 1,
-      successorWindowMs,
-      requiredWindowMs,
       finalReads: native.reads(),
       parallel: native.settings.digest.parallel,
     });
   } finally {
-    await resources().observe("client ingress producer", stopIngress);
     native.release();
     await client.close();
     await app.stop();
+  }
+
+  async function waitForParkedBatch(expectedReads: number) {
+    const observed = pressure.length;
+    await waitFor(
+      () => pressure.slice(observed),
+      (samples) =>
+        native.reads() > expectedReads ||
+        samples.some((sample) =>
+          sample.queued > 0 && sample.active === 0 &&
+          sample.nativeActive === 0 &&
+          sample.publicationWaiting === 0 && sample.heldCredits === 0
+        ),
+    );
   }
 });
 

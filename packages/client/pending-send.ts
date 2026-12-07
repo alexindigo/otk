@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   ascendingID,
-  type Block,
+  type OutboxItem,
   type Part,
-  type PromptPart,
+  promptTextBlocks,
   type UserMessage,
 } from "@otk/protocol";
 import type { Feedback } from "./failures.ts";
@@ -14,7 +14,8 @@ export interface PendingSend {
   intent: ClientIntent;
   message: UserMessage;
   phase: "pending" | "failed" | "committed";
-  /** Captured by SessionDelivery at its dispatch boundary, not inferred by a view. */
+  /** Whether the send left the browser, as an older version's checkpoint
+   * recorded it; never inferred by a view. */
   dispatched?: boolean;
   feedback?: Feedback;
   retry?(): void;
@@ -28,8 +29,7 @@ export function pendingMessageID(_intent: ClientIntent): string {
 export function pendingMessage(
   id: string,
   sessionID: string,
-  parts: readonly PromptPart[],
-  textBlocks?: (text: string) => Block[],
+  parts: readonly OutboxItem["parts"][number][],
 ): UserMessage {
   return {
     id,
@@ -43,13 +43,7 @@ export function pendingMessage(
           id: key,
           kind: "text",
           synthetic: false,
-          blocks: textBlocks?.(part.text) ?? [{
-            b: "paragraph",
-            inline: part.text.split("\n").flatMap((text, n) => [
-              ...(n ? [{ i: "break" as const }] : []),
-              { i: "text" as const, text },
-            ]),
-          }],
+          blocks: promptTextBlocks(part.text),
         };
       }
       if (part.kind === "agent") {

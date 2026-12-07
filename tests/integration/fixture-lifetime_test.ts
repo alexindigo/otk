@@ -11,6 +11,7 @@ import { attentionScenario } from "../support/attention-scenario.ts";
 import { nativeKind } from "../support/native.ts";
 import { OpencodeV2Test } from "../support/opencode-v2.ts";
 import { v1NativeTests } from "../support/native-contract.ts";
+import { nativeStartupPath } from "../support/native-startup.ts";
 const v1Test = v1NativeTests(
   "V1 npm custom tools and restarted tool registry",
   [
@@ -146,7 +147,9 @@ v1Test(
         : originalFetch(input, init);
     };
     try {
-      await assertRejects(() => oc.restart(), Error, "forced restart failure");
+      const error = await assertRejects(() => oc.restart(), Error, "HTTP 503");
+      assert(!error.message.includes("forced restart failure"));
+      assert(/Native tools after \d+ms/.test(error.message));
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -298,7 +301,7 @@ Deno.test({
   fn: () =>
     withResources("V2 failed readiness", async () => {
       const original = globalThis.fetch;
-      let endpoint = "";
+      let endpoint = "", root = "", directory = "";
       globalThis.fetch = (input, init) => {
         const url = new URL(
           input instanceof Request ? input.url : String(input),
@@ -312,9 +315,33 @@ Deno.test({
         return original(input, init);
       };
       try {
-        await assertRejects(() => OpencodeV2Test.start(new FakeLlm()));
+        const error = await assertRejects(
+          () =>
+            OpencodeV2Test.start(new FakeLlm(), {
+              prepare(fixture) {
+                ({ root, directory } = fixture);
+                return Promise.resolve();
+              },
+            }),
+          Error,
+          "HTTP 503",
+        );
+        assert(/Native models after \d+ms/.test(error.message));
+        assert(!error.message.includes("forced V2 catalog failure"));
       } finally {
         globalThis.fetch = original;
+      }
+      // Failed acquisition can retire the fixture root; an explicit log root
+      // keeps the evidence available to the controller after cleanup.
+      if (Deno.env.get("OTK_TEST_LOG_ROOT")) {
+        const rows = (await Deno.readTextFile(nativeStartupPath(root)))
+          .trim().split("\n").map((line) => JSON.parse(line))
+          .filter((row) => row.directory === directory);
+        assertEquals(rows.at(-1)?.status, "failed");
+        assertEquals(
+          rows.at(-1)?.detail,
+          "GET /api/model; HTTP 503; request rejected",
+        );
       }
       assert(endpoint);
       await closed(endpoint);

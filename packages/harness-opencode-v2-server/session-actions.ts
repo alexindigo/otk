@@ -17,7 +17,11 @@ import {
 import { mapSession, millis } from "./map.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { readSessionActivity } from "./recency.ts";
-import { applySelection, type SelectionInput } from "./selection.ts";
+import {
+  applySelection,
+  deliberateSelection,
+  type SelectionInput,
+} from "./selection.ts";
 
 /** Selection checkpoints contain metadata only, never command or prompt bodies. */
 export async function selectAction(
@@ -26,7 +30,8 @@ export async function selectAction(
   input: SelectionInput,
   operation?: OperationContext,
 ): Promise<void> {
-  await applySelection(client, raw, input, operation, async (raw) => {
+  const request = deliberateSelection(input);
+  await applySelection(client, raw, request, operation, async (raw) => {
     await operation?.checkpoint("session-selection", {
       kind: "session-selection",
       value: {
@@ -156,7 +161,12 @@ export function sessionActions(ports: {
     run: () => Promise<T>,
   ) => ports.client().sequence(ids.decode(id), run, operation);
   const get = (id: string, operation?: OperationContext) =>
-    readSessionActivity(ports.client(), ids.decode(id), operation?.signal);
+    readSessionActivity(
+      ports.client(),
+      ids.decode(id),
+      operation?.signal,
+      "interactive",
+    );
   const result = async (id: string, operation?: OperationContext) => {
     const raw = await get(id, operation);
     ports.observed(raw);

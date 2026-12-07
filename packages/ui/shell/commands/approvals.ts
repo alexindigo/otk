@@ -7,10 +7,17 @@ export interface ApprovalCommandTarget {
   sessionID: string;
   connected: boolean;
 }
+type ApprovalCommandInput = Partial<SessionContextTarget> & {
+  choice?: boolean | null;
+};
+const sessionTarget = (input?: ApprovalCommandInput) =>
+  input?.sessionID && input.sidecarId
+    ? input as SessionContextTarget
+    : undefined;
 /** Capture the invocation target once; a late RPC never toggles another session. */
 export function registerApprovalCommands(commands: CommandHub, ports: {
   current(input?: SessionContextTarget): ApprovalCommandTarget | undefined;
-  beforeEnable(target: ApprovalCommandTarget): boolean;
+  beforeEnable(target: ApprovalCommandTarget): boolean | Promise<boolean>;
 }): () => void {
   return commands.register({
     id: "permission.auto",
@@ -27,18 +34,24 @@ export function registerApprovalCommands(commands: CommandHub, ports: {
       },
       order: 30,
     },
-    enabled: (_ctx, input?: SessionContextTarget) => {
-      const target = ports.current(input);
+    enabled: (_ctx, input?: ApprovalCommandInput) => {
+      const target = ports.current(sessionTarget(input));
       return !!target?.connected && target.model.state.ready;
     },
-    async run(_ctx, input?: SessionContextTarget) {
-      const target = ports.current(input);
+    async run(_ctx, input?: ApprovalCommandInput) {
+      const target = ports.current(sessionTarget(input));
       if (!target?.connected) {
         throw new Error("Session approvals are unavailable");
       }
-      const enabled = !target.model.owner(target.sessionID);
-      if (enabled && !ports.beforeEnable(target)) return;
-      await target.model.setAuto(target.sessionID, enabled);
+      const enabled = input?.choice !== undefined
+        ? input.choice
+        : !(target.model.policy(target.sessionID).requested?.on ??
+          target.model.owner(target.sessionID));
+      if (enabled !== false) {
+        const consent = ports.beforeEnable(target);
+        if (!(typeof consent === "boolean" ? consent : await consent)) return;
+      }
+      target.model.setAuto(target.sessionID, enabled);
     },
   });
 }

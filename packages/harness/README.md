@@ -65,6 +65,13 @@ database or UI dependency. `DigestPort.transcriptMetadata` is a cancellable
 scalar-only worker read for the latest user header, requested turn boundaries
 and optional rollback creation clock.
 
+Composition injects one `TranscriptIngress` per native producer. It receives raw
+streaming text and accepted lifecycles before numbering operations. Adapters
+still decide which native records, reads and recoveries are authoritative. An
+HTTP checkpoint can replace the published view but cannot authorize a native
+delta append. Browser events, page overlays and reconnect suffixes all use the
+producer's same publication checkpoint.
+
 `ContentReplay.version(id)` supplies the producer generation and
 session-boundary revision on every page. `invalidate(id?)` advances that ordered
 version, retires captures and returns the notice for `HarnessSink.invalidate`.
@@ -123,10 +130,11 @@ producer-selected copy through the existing server-error notification path.
 Original causes remain diagnostic; this port never changes session errors or
 supervision freshness. Publications must obey the same connection lifetime
 fence. Capabilities do not own the sink. `SessionIndex` owns session metadata. A
-consumer can supply that owner as `HarnessSink.index`, with index callbacks
-writing it; the native connector reads the same owner instead of retaining a
-second copy. Omitting it preserves the standalone sink API. The application
-index extends this owner with wire batching and revision notifications.
+consumer can lend a `SessionIndexView` as `HarnessSink.index`, with index
+callbacks writing the same backing store. The application gives each adapter
+only its own sessions and filters observations after its lifetime is retired.
+Omitting the view preserves the standalone sink API. The application index
+extends the backing store with wire batching and revision notifications.
 
 License: LGPL-3.0-only. Workspace validation: `deno task test:unit` and
 `deno task test:arch`.
@@ -170,6 +178,11 @@ uses user priority. Promotion cancels and joins an unfinished acquisition before
 restarting it in the same kind lifetime. Complete last-good values, invalidation
 and native-generation fences remain owned by that resource. Refresh can select
 kinds; unused catalogs and unopened directories are not bootstrapped.
+
+Composition can inject a snapshot port into this owner for model and agent
+catalogs bound to one instance. A new watch may publish a complete last-good
+value as refreshing; it is not a native result or an implicit demand. Only a
+complete successful replacement updates the stored kind.
 
 `DigestPort` separates catalog/detail reads and their cancellation from metadata
 invalidations, visible-scope priority, deletion intents and lifecycle. Libraries

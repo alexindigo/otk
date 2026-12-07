@@ -8,11 +8,16 @@ import {
 } from "../../registries/session.tsx";
 import Form, { FormInput } from "../../components/Form.tsx";
 import Dialog from "../../components/surface/Dialog.tsx";
-import ListRow from "../../components/ListRow.tsx";
+import SidebarRow, {
+  SidebarFeedback,
+  SidebarFrame,
+} from "../../components/SidebarRow.tsx";
+import { TreeNode } from "../../components/Tree.tsx";
 import TitleEditor, { TitleFeedback } from "../../components/TitleEditor.tsx";
 import Prompt from "../../components/Prompt.tsx";
 import AuthColumn from "../../components/AuthColumn.tsx";
 import { solidState } from "../../state/binding.ts";
+import { useCommandPorts } from "../../keyboard/context.tsx";
 import NoticeLifetime from "./notice-lifetime.tsx";
 import "./feedback-stability.css" with { type: "text" };
 import "../../shell/Shell.css" with { type: "text" };
@@ -33,7 +38,9 @@ function failure(field?: string) {
   });
 }
 
-function FormScene(props: { auth?: boolean }) {
+type ModalPort = { onModal?(element?: HTMLDialogElement): void };
+
+function FormScene(props: ModalPort & { auth?: boolean }) {
   const [open, setOpen] = createSignal(true);
   let settled: ReturnType<typeof Promise.withResolvers<void>> | undefined;
   styleTest.fieldFailure = (name) =>
@@ -48,10 +55,10 @@ function FormScene(props: { auth?: boolean }) {
       }}
     >
       <label>
-        Name<FormInput name="taskName" value="Retained task name" />
+        Name<FormInput name="taskName" required />
       </label>
       <label>
-        Description<FormInput name="description" value="Retained description" />
+        Description<FormInput name="description" />
       </label>
     </Form>
   );
@@ -69,10 +76,12 @@ function FormScene(props: { auth?: boolean }) {
       <button type="button" onClick={() => setOpen(true)}>New task</button>
       <Show when={open()}>
         <Dialog
+          occurrence={props}
           id="feedback-stability"
           title="New task"
           size="form"
           onClose={() => setOpen(false)}
+          onModal={styleTest.modal}
         >
           {form()}
         </Dialog>
@@ -83,8 +92,10 @@ function FormScene(props: { auth?: boolean }) {
 
 function InlineScene() {
   let settled: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+  const { reportOperation } = useCommandPorts();
   const owner = createSessionRename({
     factory: solidState,
+    reportOperation,
     rename() {
       settled = Promise.withResolvers<void>();
       return settled.promise;
@@ -99,15 +110,40 @@ function InlineScene() {
   return (
     <section aria-label="Session name" class="feedback-stability-inline">
       <h2>Rename session</h2>
-      <ListRow
-        as="div"
+      <TreeNode
+        path={[]}
+        class="otk-sidebar-tree"
         selected
-        editing
-        feedback={<TitleFeedback owner={owner} id="rename-feedback" />}
-        trailing={<button type="button">Session actions</button>}
-      >
-        <TitleEditor owner={owner} feedbackID="rename-feedback" />
-      </ListRow>
+        node={() => null}
+        frame={({ class: surface, children }) => (
+          <SidebarFrame
+            frame={{ selected: true, class: `${surface} otk-session-row` }}
+          >
+            {children}
+          </SidebarFrame>
+        )}
+        feedback={() => (
+          <SidebarFeedback>
+            <TitleFeedback owner={owner} id="rename-feedback" />
+          </SidebarFeedback>
+        )}
+        header={() => (
+          <SidebarRow
+            editing={owner.editing}
+            control={<button type="button">Session actions</button>}
+            title={{ text: "Original task", pending: owner.state.pendingTitle }}
+            editor={owner.editing
+              ? (
+                <TitleEditor
+                  owner={owner}
+                  feedbackID="rename-feedback"
+                  label="Rename session"
+                />
+              )
+              : undefined}
+          />
+        )}
+      />
     </section>
   );
 }
@@ -127,10 +163,7 @@ function StandaloneScene() {
     prefs: () => DEFAULT_PREFS,
     dirty() {},
     act: (action) => action(),
-    submit: async (action) => {
-      await action(undefined, () => {}, "msg_fixture");
-      return { kind: "committed", messageID: "msg_fixture" };
-    },
+    send: () => Promise.resolve({ kind: "accepted", messageID: "msg_fixture" }),
     history: () => Promise.resolve([]),
     attachments: (parts) => Promise.resolve(parts),
   };
@@ -157,10 +190,10 @@ function StandaloneScene() {
   );
 }
 
-export default function FeedbackStability() {
+export default function FeedbackStability(props: ModalPort) {
   const surface = new URL(location.href).searchParams.get("surface");
   return surface === "dialog"
-    ? <FormScene />
+    ? <FormScene onModal={props.onModal} />
     : surface === "auth"
     ? <FormScene auth />
     : surface === "inline"

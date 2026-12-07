@@ -1,0 +1,35 @@
+/* SPDX-License-Identifier: LGPL-3.0-only */
+.otk-composer-notice {
+  background: var(--composer-notice-bg, var(--otk-surface-2));
+  padding-block: var(--space-1);
+  padding-inline: var(--composer-content-inset, var(--composer-notice-inset,
+    var(--space-4)));
+  font: 400 var(--text-ui)/var(--line-ui) var(--font-ui);
+  color: var(--otk-fg-2);
+  border-radius: var(--radius-composer) var(--radius-composer) 0 0;
+}
+.otk-composer-notice-row {
+  --overflow-items-justify: end;
+  display: block;
+  inline-size: 100%;
+  padding: 0;
+  text-align: start;
+}
+.otk-composer-notice-content {
+  inline-size: 100%;
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.otk-composer-notice-icon {
+  display: grid;
+  place-items: center;
+  inline-size: var(--control-size);
+  block-size: var(--control-size);
+}
+.otk-composer-notice-row.is-error .otk-composer-notice-icon {
+  color: var(--danger);
+}
+.otk-notice-inline-content {
+  display: contents;
+}

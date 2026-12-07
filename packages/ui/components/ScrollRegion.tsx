@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import "./ScrollRegion.css" with { type: "text" };
 import { type ComponentProps, dynamic } from "@solidjs/web";
 import {
+  createEffect,
   createSignal,
   createUniqueId,
   type Element,
@@ -10,10 +12,37 @@ import {
 } from "solid-js";
 import { nativeAttributes } from "./native-attributes.ts";
 import { acquireViewport, type ViewportPosition } from "./viewport.ts";
-import { scrollbarGeometry, scrollbarPosition } from "./scrollbar.ts";
+import {
+  revealScrollItem,
+  scrollbarGeometry,
+  scrollbarPosition,
+} from "./scrollbar.ts";
 
 export type ScrollAxis = "both" | "x" | "y";
 export type ScrollbarPaint = "otk" | "native" | "thin" | "hidden";
+/** Committed geometry borrowed by layout consumers, never measured again by them. */
+export interface ScrollRegionGeometry {
+  top: number;
+  height: number;
+  content: number;
+  left: number;
+  width: number;
+  wide: number;
+}
+export interface ScrollRegionControl {
+  scrollTo(left: number, top: number): void;
+}
+
+interface ScrollReveal {
+  selector: string;
+  key: string;
+}
+interface HorizontalPaging {
+  item: string;
+  reveal: ScrollReveal;
+  previous(visible: () => boolean, page: () => void): Element;
+  next(visible: () => boolean, page: () => void): Element;
+}
 
 /** Native elements borrow the same scroll policy without adding a wrapper. */
 export function scrollRegion(
@@ -35,21 +64,38 @@ export default function ScrollRegion<
     frameClass?: string;
     /** Borrowed windows are flow content, not a second scroll boundary. */
     borrowed?: boolean;
+    /** Keep the content mounted while a consumer toggles its scroll boundary. */
+    inactive?: boolean;
     axis?: ScrollAxis;
     scrollbar?: ScrollbarPaint;
+    /** For horizontal-only lanes: reveal the track in its own row on overflow. */
+    horizontalTrack?: "in-flow";
+    paging?: HorizontalPaging;
+    reveal?: ScrollReveal;
+    onGeometry?(geometry: ScrollRegionGeometry): void;
+    control?(control: ScrollRegionControl): void;
   },
 ): Element {
   // The dynamic tag preserves T at the public boundary. Native event/ref types
   // are consumed by this binding, not passed to a union of intrinsic tags.
-  const native = nativeAttributes<Record<string, unknown>>(() => props, [
-    "children",
-    "class",
-    "axis",
-    "scrollbar",
-    "as",
-    "frameClass",
-    "borrowed",
-  ]);
+  const native = nativeAttributes<Record<string, unknown>>(
+    () => props.paging ? { ...props, onWheel: pageWheel } : props,
+    [
+      "children",
+      "class",
+      "axis",
+      "scrollbar",
+      "as",
+      "frameClass",
+      "borrowed",
+      "inactive",
+      "horizontalTrack",
+      "paging",
+      "reveal",
+      "onGeometry",
+      "control",
+    ],
+  );
   const Tag = dynamic(() => props.as ?? "div");
   const field = untrack(() => props.as === "textarea");
   const Frame = dynamic(() => field ? "span" : "div");
@@ -71,30 +117,76 @@ export default function ScrollRegion<
     clearTimeout(idle);
     idle = setTimeout(() => setActive(false), 1200);
   };
+  const revealTarget = () => props.reveal ?? props.paging?.reveal;
+  const reveal = () => {
+    const target = revealTarget();
+    if (target) revealScrollItem(viewport, target.selector);
+  };
+  createEffect(() => revealTarget()?.key, () => onSettled(reveal));
+  const apply = (direction: -1 | 1) => {
+    if (!props.paging) return;
+    const bounds = viewport.getBoundingClientRect();
+    const items = Array.from(viewport.querySelectorAll(props.paging.item));
+    const visible = items.filter((item) => {
+      const box = item.getBoundingClientRect();
+      return box.left >= bounds.left - 1 && box.right <= bounds.right + 1;
+    });
+    const boundary = direction > 0 ? visible.at(-1) : visible[0];
+    // Overlap pages when possible; a page containing one item moves to its
+    // neighbour instead so it can make progress in either direction.
+    const target = boundary && visible.length === 1
+      ? items[items.indexOf(boundary) + direction]
+      : boundary;
+    const box = target?.getBoundingClientRect();
+    viewport.scrollBy({
+      left: box
+        ? direction > 0 ? box.left - bounds.left : box.right - bounds.right
+        : direction * viewport.clientWidth,
+    });
+  };
   onSettled(() => {
     if (props.borrowed) return;
     const lease = acquireViewport(viewport);
     owner = lease.owner;
-    const update = () => {
+    props.control?.({
+      scrollTo(left, top) {
+        viewport.scrollTo({ left });
+        owner?.input(top);
+      },
+    });
+    let width: number | undefined;
+    const update = (horizontal = false) => {
+      if (horizontal) {
+        const next = { ...metrics(), left: viewport.scrollLeft };
+        setMetrics(next);
+        props.onGeometry?.(next);
+        return;
+      }
       const committed = owner!.snapshot();
       // Revision zero precedes the first measurement transaction. Do not paint
       // a provisional virtual estimate while descendant leases are still held.
       if (!committed.revision) return;
-      setMetrics({
+      if (props.paging && width !== viewport.clientWidth) {
+        width = viewport.clientWidth;
+        reveal();
+      }
+      const next = {
         top: committed.scrollTop,
         height: committed.viewportHeight,
         content: committed.contentHeight,
         left: viewport.scrollLeft,
         width: viewport.clientWidth,
         wide: viewport.scrollWidth,
-      });
+      };
+      setMetrics(next);
+      props.onGeometry?.(next);
     };
-    const release = owner.subscribeSnapshot(update);
+    const release = owner.subscribeSnapshot(() => update());
     // Nonvirtual flow has no measurement transaction; the same position owner
     // commits its changing extents. Virtual descendants retain their barriers.
     const flow = owner.observe(viewport);
     const scroll = () => {
-      update();
+      update(true);
       wake();
     };
     viewport.addEventListener("scroll", scroll, { passive: true });
@@ -160,13 +252,19 @@ export default function ScrollRegion<
         ref={track}
         class={["otk-scroll-track", `otk-scroll-track-${input.axis}`]}
         role="scrollbar"
+        {...tooltip(
+          `${
+            horizontal ? "Horizontal" : "Vertical"
+          } scroll - click the track or drag the thumb to move through the content.`,
+        )}
         aria-controls={props.id ?? id}
         aria-label={horizontal ? "Horizontal scroll" : "Vertical scroll"}
         aria-orientation={horizontal ? "horizontal" : "vertical"}
         aria-valuemin={0}
         aria-valuemax={geometry().maximum}
         aria-valuenow={values().position}
-        hidden={props.scrollbar === "hidden" || !geometry().maximum ||
+        hidden={props.inactive || props.scrollbar === "hidden" ||
+          !geometry().maximum ||
           (props.axis === "x" && !horizontal) ||
           (props.axis === "y" && horizontal)}
         onPointerDown={(event: PointerEvent) => {
@@ -188,7 +286,9 @@ export default function ScrollRegion<
           wake();
         }}
         onPointerMove={(event: PointerEvent) => {
-          if (drag?.id === event.pointerId) {
+          if (
+            drag?.id === event.pointerId && coordinate(event) !== drag.start
+          ) {
             apply(
               drag.offset + coordinate(event) - drag.start,
             );
@@ -228,6 +328,19 @@ export default function ScrollRegion<
       </div>
     );
   }
+  function pageWheel(event: WheelEvent) {
+    if (
+      !props.paging || event.ctrlKey || event.metaKey ||
+      Math.abs(event.deltaY) <= Math.abs(event.deltaX)
+    ) return;
+    event.preventDefault();
+    const unit = event.deltaMode === 1
+      ? 16
+      : event.deltaMode === 2
+      ? metrics().width
+      : 1;
+    viewport.scrollBy({ left: event.deltaY * unit });
+  }
   const content = () => (
     <Tag
       {...native.attributes}
@@ -238,7 +351,8 @@ export default function ScrollRegion<
         (element: HTMLElement) => viewport = element,
       ]}
       class={[
-        !props.borrowed && scrollRegion(props.axis, props.scrollbar),
+        !props.borrowed && !props.inactive &&
+        scrollRegion(props.axis, props.scrollbar),
         props.class,
       ]}
     >
@@ -247,17 +361,26 @@ export default function ScrollRegion<
   );
   if (untrack(() => props.borrowed)) return content();
   return (
-    <Frame
-      class={["otk-scroll-frame", props.frameClass, {
-        "otk-scroll-field": field,
-        "is-scrolling": active(),
-        "is-dragging": dragging(),
-      }]}
-      hidden={props.hidden}
-    >
-      {content()}
-      <Bar axis="y" />
-      <Bar axis="x" />
-    </Frame>
+    <>
+      {props.paging?.previous(() => metrics().left > 1, () => apply(-1))}
+      <Frame
+        class={["otk-scroll-frame", props.frameClass, {
+          "otk-scroll-field": field,
+          "has-in-flow-track": props.axis === "x" &&
+            props.horizontalTrack === "in-flow",
+          "is-scrolling": active(),
+          "is-dragging": dragging(),
+        }]}
+        hidden={props.hidden}
+      >
+        {content()}
+        <Bar axis="y" />
+        <Bar axis="x" />
+      </Frame>
+      {props.paging?.next(
+        () => metrics().left + metrics().width < metrics().wide - 1,
+        () => apply(1),
+      )}
+    </>
   );
 }

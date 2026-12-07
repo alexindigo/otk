@@ -30,40 +30,57 @@ async function paint(page: Page, theme: string, scale: number) {
 async function openList(page: Page, url: string) {
   await page.clock.setFixedTime(new Date("2026-11-20T01:23:00.107-08:00"));
   await open(page, url + subagentsScene);
-  await page.getByRole("button", { name: /^Subagents:/ }).click();
+  await page.getByRole("button", {
+    name: "Subagents: 1 needs you, 1 finished, 3 running",
+    exact: true,
+  }).click();
   await expect(page.getByRole("menu", { name: "Subagents", exact: true }))
     .toBeVisible();
 }
 
 async function aligned(rows: Locator, info: TestInfo, name: string) {
-  const samples = await rows.evaluateAll((rows) =>
-    rows.flatMap((row) => {
-      const time = row.querySelector("time.otk-time");
-      if (!time || getComputedStyle(time).visibility !== "visible") return [];
-      const lastValue = Array.from(
-        time.querySelectorAll(".otk-time-part .otk-time-value"),
-      ).at(-1);
-      return [{
-        text: time.textContent,
-        digit: lastValue?.getBoundingClientRect().right,
-        right: time.getBoundingClientRect().right,
-        rowRight: row.getBoundingClientRect().right,
-      }];
-    })
-  );
-  await info.attach(name, {
-    body: JSON.stringify(samples, null, 2),
-    contentType: "application/json",
-  });
-  const digits = samples.flatMap(({ digit }) =>
-    digit === undefined ? [] : [digit]
-  );
-  expect(digits.length).toBeGreaterThanOrEqual(4);
-  expect.soft(Math.max(...digits) - Math.min(...digits), name)
-    .toBeLessThanOrEqual(.5);
-  for (const { text, right, rowRight } of samples) {
-    expect.soft(right - rowRight, `${name}: ${text} stays in its row`)
-      .toBeLessThanOrEqual(.5);
+  const measure = () =>
+    rows.evaluateAll((rows) =>
+      rows.flatMap((row) => {
+        const time = row.querySelector("time.otk-time");
+        if (!time || getComputedStyle(time).visibility !== "visible") return [];
+        const lastValue = Array.from(
+          time.querySelectorAll(".otk-time-part .otk-time-value"),
+        ).at(-1);
+        return [{
+          text: time.textContent,
+          digit: lastValue?.getBoundingClientRect().right,
+          right: time.getBoundingClientRect().right,
+          rowRight: row.getBoundingClientRect().right,
+        }];
+      })
+    );
+  let samples: Awaited<ReturnType<typeof measure>> = [];
+  try {
+    // Theme and font readiness precede the MetaRow ResizeObserver's fit.
+    // Sample the whole layout together; no single row can prove shared fit.
+    await expect.poll(async () => {
+      samples = await measure();
+      const digits = samples.flatMap(({ digit }) =>
+        digit === undefined ? [] : [digit]
+      );
+      return {
+        complete: digits.length >= 4,
+        aligned: Math.max(...digits) - Math.min(...digits) <= .5,
+        contained: samples.every(({ right, rowRight }) =>
+          right - rowRight <= .5
+        ),
+      };
+    }, { message: name }).toEqual({
+      complete: true,
+      aligned: true,
+      contained: true,
+    });
+  } finally {
+    await info.attach(name, {
+      body: JSON.stringify(samples, null, 2),
+      contentType: "application/json",
+    });
   }
 }
 

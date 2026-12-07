@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { expect } from "../../fixtures/evidence.ts";
+import { promptBox } from "../../support/prompt.ts";
+import { expect, test as nativeTest } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
+import { replyPaths } from "../../pages/file-paths.ts";
 import {
   appActions,
   bounded,
@@ -14,6 +16,32 @@ import {
   rightClick,
 } from "../../pages/menus.ts";
 test.use({ profile: "contract-menus-inbox" });
+
+nativeTest("menus.markdown-links-use-the-same-destination-actions", {
+  tag: "@menus",
+}, async ({ state, page }) => {
+  const url = `${state.url}/api/health?next=%2Fsettings&flow=fixture`;
+  await replyPaths(
+    state,
+    page,
+    `[Status page](${url}) and [\`status\`](${url}).`,
+  );
+  await clipboard(page);
+  for (const label of ["Status page", "status"]) {
+    await rightClick(
+      page,
+      page.getByRole("link", { name: label, exact: true }),
+    );
+    const labels = await menuLabels(page);
+    expect(labels.filter((item) => item === "Open link in new tab"))
+      .toHaveLength(1);
+    expect(labels.filter((item) => item === "Copy link address"))
+      .toHaveLength(1);
+    expect(labels).not.toContain("Open command palette");
+    await pick(page, "Copy link address");
+    await copied(page, url);
+  }
+});
 
 test("menus.trusted-context-keyboard-fallback-escape-corners-and-create", {
   tag: ["@menus", "@isolated"],
@@ -113,7 +141,7 @@ test("menus.trusted-context-keyboard-fallback-escape-corners-and-create", {
   await rightClick(page, ".otk-project-chip-trigger");
   await pick(page, "New session");
   await expect(page).not.toHaveURL(previous);
-  await expect(page.locator("textarea[name=prompt]")).toBeVisible();
+  await expect(promptBox(page)).toBeVisible();
   const entries =
     (await state.observe<{ entries: { id: string }[] }>()).entries;
   expect(entries).toHaveLength(before + 1);
@@ -141,7 +169,7 @@ test("menus.semantic-links-images-selection-real-clipboard-and-popup", {
     p.append(image);
     host.prepend(p);
   });
-  const tail = ["Pin as task", "Copy session title", "Close session"];
+  const tail = ["Add to task...", "Copy session title", "Close session"];
   await rightClick(page, "#context-probe a");
   expect(await menuLabels(page)).toEqual([
     "Open link in new tab",
@@ -205,4 +233,32 @@ test("menus.semantic-links-images-selection-real-clipboard-and-popup", {
   ]);
   await pick(page, "Copy");
   await copied(page, "Context link");
+  await page.evaluate(() => navigator.clipboard.writeText("before Ctrl+C"));
+  await page.locator("#context-probe a").evaluate((el) => {
+    el.querySelector("img")?.remove();
+    (document.activeElement as HTMLElement).blur();
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    getSelection()!.removeAllRanges();
+    getSelection()!.addRange(range);
+  });
+  await page.keyboard.press("Control+c");
+  await copied(page, "Context link");
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = () =>
+      Promise.reject(
+        new DOMException("Write permission denied.", "NotAllowedError"),
+      );
+    document.addEventListener("copy", (event) => {
+      document.documentElement.dataset.fallbackCopy = event.clipboardData
+        ?.getData("text/plain");
+    }, { once: true });
+  });
+  await rightClick(page, "#context-probe a");
+  await pick(page, "Copy");
+  await expect(page.locator("html")).toHaveAttribute(
+    "data-fallback-copy",
+    "Context link",
+  );
+  await expect(page.getByText("Copy failed", { exact: true })).toHaveCount(0);
 });

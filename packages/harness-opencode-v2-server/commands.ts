@@ -141,12 +141,21 @@ export function commands(
       raw = await c.read(
         (api) => api.session.get({ sessionID: ids.decode(id) }, { signal }),
         signal,
+        "interactive",
       );
     const location = raw.location;
     if (list) return { raw, options: await list(id, signal) };
     const [commands, skills] = await Promise.all([
-      c.read((api) => api.command.list({ location }, { signal }), signal),
-      c.read((api) => api.skill.list({ location }, { signal }), signal),
+      c.read(
+        (api) => api.command.list({ location }, { signal }),
+        signal,
+        "interactive",
+      ),
+      c.read(
+        (api) => api.skill.list({ location }, { signal }),
+        signal,
+        "interactive",
+      ),
     ]);
     return {
       raw,
@@ -237,10 +246,13 @@ export function commands(
             operation,
           );
         }
-        if (operation) await c.settled(raw.id, operation);
+        // Return on native acceptance, not completion: the command runs in
+        // native's session, which orders later input after it (decision on
+        // 2.x commands). Holding the session sequence until it finished kept
+        // a person's prompt in OTK behind it.
         return messageID ? { messageID, state: "queued" as const } : {
           state: "unconfirmed" as const,
-          reason: `opencode completed the ${
+          reason: `opencode accepted the ${
             command ? "command" : "skill"
           }, but did not provide a way to confirm its message.`,
         };

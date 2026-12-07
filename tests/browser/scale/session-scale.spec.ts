@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../support/prompt.ts";
 import { isolatedTest as test } from "../fixtures/isolated.ts";
 import { expect } from "../fixtures/evidence.ts";
 import { type ScaleFrame, scaleWire } from "../fixtures/scale-wire.ts";
@@ -7,8 +8,10 @@ import {
   requestReads,
 } from "../fixtures/request-evidence.ts";
 import { sendPrompt } from "../pages/composer.ts";
+import { taskCrumb } from "../pages/crumbs.ts";
 import { contextCommand } from "../pages/menus.ts";
-import type { Page } from "@playwright/test";
+import { taskTab } from "../pages/task-strip.ts";
+import type { Locator, Page } from "@playwright/test";
 import type { ServerFrame } from "@otk/protocol";
 
 interface Session {
@@ -40,8 +43,7 @@ const viewport = ".otk-project-session-tree",
   search = '[aria-label="Search sessions by title"]';
 const framesAhead =
   "new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))";
-async function light(page: Page, selector: string) {
-  const node = page.locator(selector);
+async function light(page: Page, node: Locator) {
   await expect(node).toBeVisible();
   const r = await node.boundingBox();
   expect(r).toBeTruthy();
@@ -206,21 +208,16 @@ test(
     const frames = scaleWire(page),
       runs: unknown[] = [],
       observations: Record<string, unknown> = {};
-    // Sessions supplies ListRow's session-title slot; the legacy Sidebar title
-    // is not part of this consumer's paint, rename or geometry contract.
     await page.addInitScript(`(()=>{
-    const Native=WebSocket,titles=new Set(${
-      JSON.stringify([
-        ...sessions.slice(0, 251).map((s) => s.title),
-        "Scale interactive outcome",
-      ])
-    });globalThis.scale={snapshots:[],calls:[],cancels:[],results:[],paints:[]};
+    const Native=WebSocket,titles=new Map(${
+      JSON.stringify(sessions.slice(0, 251).map(({ id, title }) => [id, title]))
+    }),added=new Map(JSON.parse(sessionStorage.getItem('scale-created-titles')??'[]'));globalThis.scale={snapshots:[],calls:[],cancels:[],results:[],paints:[]};
     globalThis.WebSocket=class extends Native{
       constructor(...args){super(...args);this.addEventListener('message',event=>{const f=JSON.parse(event.data),at=performance.now();if(f.t==='request.result')scale.results.push({at,wall:Date.now(),...f,id:f.ref.key,ok:f.outcome.ok});const entries=f.t==='index.snapshot'?f.entries:f.t==='index.patch'?f.ops.filter(op=>op.op==='upsert').map(op=>op.entry):[];if(!entries.some(e=>e.id==='${selected.id}')||!location.hash.endsWith('/${selected.id}'))return;
       const scoped=entries.filter(e=>e.directory===${
       JSON.stringify(selected.directory)
     }),snapshot={at,ready:scoped.every(e=>e.digest.state==='ready'),count:entries.length,ids:entries.map(e=>e.id),unready:scoped.filter(e=>e.digest.state!=='ready').slice(0,20).map(e=>({id:e.id,state:e.digest.state,revision:e.digest.revision}))};scale.snapshots.push(snapshot);
-      const paint=()=>{const rows=[...document.querySelectorAll('.otk-session-row')],v=document.querySelector('${viewport}'),chosen=document.querySelector('[data-session="${selected.id}"]'),boxes=rows.map(r=>r.getBoundingClientRect()),bound=v?Math.ceil(v.clientHeight/Math.min(...boxes.map(r=>r.height)))+12:0;const valid=rows.length>0&&rows.length<=bound&&v&&chosen?.getAttribute('aria-current')==='page'&&rows.every((row,i)=>boxes[i].width>0&&boxes[i].height>0&&row.querySelector('.otk-status-light')&&titles.has(row.querySelector('.otk-session-title')?.textContent));if(valid)scale.paints.push({snapshot,at:performance.now(),elapsed:performance.now()-at,rows:rows.length,bound});else requestAnimationFrame(paint)};requestAnimationFrame(paint);});}
+      const paint=()=>{const rows=[...document.querySelectorAll('.otk-session-row')],v=document.querySelector('${viewport}'),chosen=document.querySelector('[data-session="${selected.id}"]'),boxes=rows.map(r=>r.getBoundingClientRect()),bound=v?Math.ceil(v.clientHeight/Math.min(...boxes.map(r=>r.height)))+12:0;const valid=rows.length>0&&rows.length<=bound&&v&&chosen?.getAttribute('aria-current')==='page'&&rows.every((row,i)=>{const title=row.querySelector('.otk-sidebar-title-text')?.textContent,id=row.dataset.session;return boxes[i].width>0&&boxes[i].height>0&&row.querySelector('.otk-status-light')&&typeof title==='string'&&(titles.get(id)??added.get(id))===title});if(valid)scale.paints.push({snapshot,at:performance.now(),elapsed:performance.now()-at,rows:rows.length,bound});else requestAnimationFrame(paint)};requestAnimationFrame(paint);});}
       send(data){const f=JSON.parse(data);if(f.t==='request')scale.calls.push({at:performance.now(),wall:Date.now(),...f,id:f.ref.key});if(f.t==='request.release')scale.cancels.push(...f.refs.map(ref=>({at:performance.now(),id:ref.key,ref})));super.send(data);}
     };
   })()`);
@@ -392,7 +389,7 @@ test(
       await page.locator(".otk-task-new").click();
       await page.locator("input[name=taskName]").fill("Scale pending task");
       await page.locator('dialog button[type="submit"]').click();
-      await expect(page.locator("dialog")).toHaveCount(0);
+      await expect(page.locator("dialog[open]")).toHaveCount(0);
       await expect(page.locator(".otk-project-tabs")).toContainText(
         "Scale pending task",
       );
@@ -400,6 +397,12 @@ test(
         (await state.product("tasks.list", { directory: state.directory }))
           .find((t) => t.name === "Scale pending task");
       expect(actionTask).toBeTruthy();
+      // D86: creating a task also creates a native session in the foreground
+      // checkout. The paint oracle must witness its actual title and identity.
+      expect(actionTask!.sessions).toHaveLength(1);
+      const taskRoot = await state.product("session.get", {
+        sessionID: actionTask!.sessions[0],
+      });
       await page.locator(`[data-tab="${actionTask!.id}"]`).click({
         button: "right",
       });
@@ -420,11 +423,17 @@ test(
           title: "Scale interactive outcome",
         }),
         liveID = `${selected.id.split("-")[0]}-${live.id}`;
+      await page.evaluate((rows) => {
+        sessionStorage.setItem("scale-created-titles", JSON.stringify(rows));
+      }, [[taskRoot.id, taskRoot.title], [
+        liveID,
+        "Scale interactive outcome",
+      ]]);
       await page.locator(search).fill("Scale interactive outcome");
       await page.locator(`[data-session="${liveID}"]`).click();
-      await expect(page.locator("textarea[name=prompt]")).toBeVisible();
+      await expect(promptBox(page)).toBeVisible();
       const held = await state.queue(["Scale accepted reply"], "held");
-      await page.locator("textarea[name=prompt]").fill(
+      await promptBox(page).fill(
         "Scale interactive prompt",
       );
       await sendPrompt(page);
@@ -448,7 +457,7 @@ test(
         },
       });
       await state.queue(["Scale approval confirmed"]);
-      await page.locator("textarea[name=prompt]").fill(
+      await promptBox(page).fill(
         "Approval during scale backfill",
       );
       await sendPrompt(page);
@@ -477,7 +486,17 @@ test(
           project: "secondary",
           body: { title },
         });
-        return { native: s.id, id: `${selected.id.split("-")[0]}-${s.id}` };
+        const id = `${selected.id.split("-")[0]}-${s.id}`;
+        // D69 / D92: a task tab aggregates its members, while Discovered
+        // aggregates unassigned sessions. Give each supervision witness its own
+        // task so all three exact lamps remain visible with the panels closed.
+        const task = await state.product("tasks.create", {
+          directory: background,
+          name: title,
+          sessions: [id],
+        });
+        expect(task.sessions).toEqual([id]);
+        return { native: s.id, id, taskID: task.id };
       };
       const begin = (s: { native: string }, text: string) =>
         state.controller.call("nativeRequest", {
@@ -507,8 +526,12 @@ test(
       await begin(finished, "Background first work");
       await status(finished.id, "busy");
       await providerRequests("Background first work");
-      const project = `[data-project=${JSON.stringify(background)}]`;
-      await light(page, `${project} .otk-status-light[data-state=working]`);
+      const project = page.locator(
+        `[data-project=${JSON.stringify(background)}]`,
+      );
+      const lamp = (owner: Locator, value: string) =>
+        owner.locator(`.otk-status-light[data-state=${value}]`);
+      await light(page, lamp(project, "working"));
       await state.product("session.abort", { sessionID: finished.id });
       await status(finished.id, "idle");
       await state.release(firstHold.gate);
@@ -530,7 +553,7 @@ test(
           entry: finished.id,
         })).entry?.attention.permissions ?? 0
       ).toBeGreaterThan(0);
-      await light(page, `${project} .otk-status-light[data-state=blocked]`);
+      await light(page, lamp(project, "blocked"));
       const permissions = await state.product("permission.list", {
         sessionID: finished.id,
       });
@@ -541,7 +564,7 @@ test(
       });
       await state.release(finishHold.gate);
       await status(finished.id, "idle");
-      await light(page, `${project} .otk-status-light[data-state=finished]`);
+      await light(page, lamp(project, "finished"));
       const working = await createBackground("Background working");
       await state.queue(["Still working"], "held");
       await begin(working, "Keep background work active");
@@ -584,37 +607,39 @@ test(
       await page.reload();
       // Navigation may still emit old-document requests before closing its
       // socket. The new hello, not the host's reload call, starts this phase.
-      const backgroundEnd = frames.findIndex((event, index) =>
-        index >= reloadStart && event.direction === "sent" &&
-        event.frame.t === "hello"
-      );
-      expect(backgroundEnd).toBeGreaterThanOrEqual(reloadStart);
+      const newHello = () =>
+        frames.findIndex((event, index) =>
+          index >= reloadStart && event.direction === "sent" &&
+          event.frame.t === "hello"
+        );
+      await expect.poll(newHello).toBeGreaterThanOrEqual(reloadStart);
+      const backgroundEnd = newHello();
       await expect(page.locator(".otk-project-inbox")).toHaveAttribute(
         "data-collapsed",
         "true",
       );
       await expect(page.locator(".otk-right-panel")).toBeHidden();
       await expect(page.locator(".otk-project-sessions")).toHaveCount(0);
-      await light(page, `${project} .otk-status-light[data-state=blocked]`);
+      await light(page, lamp(project, "blocked"));
       // The compact rail exposes the attention lamp, not the hidden name cell.
-      await page.locator(`${project} .otk-project-attention`).click();
+      await project.locator(".otk-sidebar-lamp-action").click();
       // Decision 7: blocked attention precedes the exact remembered working session.
       await expect(page).toHaveURL(new RegExp(`/${blocked.id}$`));
+      const blockedCrumb = taskCrumb(page, blocked.id);
+      await expect(blockedCrumb).toHaveAttribute("aria-current", "page");
+      await light(page, lamp(blockedCrumb, "blocked"));
       await expect(page.locator(".otk-permission-dock")).toBeVisible();
       await expect(page.locator(".otk-permission-dock")).toContainText(
         "scale_blocked",
       );
       const blockedDockEnd = frames.length;
       for (
-        const [id, status] of [[finished.id, "finished"], [
-          working.id,
+        const [id, status] of [[finished.taskID, "finished"], [
+          working.taskID,
           "working",
-        ], [blocked.id, "blocked"]]
+        ], [blocked.taskID, "blocked"]]
       ) {
-        await light(
-          page,
-          `[data-tab="${id}"] .otk-status-light[data-state=${status}]`,
-        );
+        await light(page, lamp(taskTab(page, id), status));
       }
       await expect(page.locator(".otk-project-sessions")).toHaveCount(0);
       observations.background = { finished, working, blocked };
@@ -638,7 +663,15 @@ test(
           fields: ["readyCount"],
         })).readyCount;
       let ready = await readyCount();
-      const target = 4619;
+      const expectedReady = [
+        ...sessions.map(({ id }) => id),
+        taskRoot.id,
+        liveID,
+        finished.id,
+        working.id,
+        blocked.id,
+      ].sort();
+      const target = expectedReady.length;
       while (ready < target) {
         const previous = ready;
         await expect.poll(readyCount, { timeout: 30_000 })
@@ -647,6 +680,9 @@ test(
         progress.push({ elapsed: performance.now() - readinessStart, ready });
       }
       expect(ready).toBe(target);
+      expect((await state.observe<Pick<Observation, "ready">>({
+        fields: ["ready"],
+      })).ready.sort()).toEqual(expectedReady);
       await status(working.id, "busy");
       observations.warmReadiness = { target, progress };
       runs.push(await page.evaluate("scale"));
@@ -664,7 +700,9 @@ test(
       expect(
         warm.snapshot.ids.filter((id) =>
           !sessions.slice(0, 251).some((session) => session.id === id) &&
-          ![liveID, finished.id, working.id, blocked.id].includes(id)
+          ![taskRoot.id, liveID, finished.id, working.id, blocked.id].includes(
+            id,
+          )
         ),
       ).toEqual([]);
       await status(working.id, "busy");
@@ -782,9 +820,12 @@ test(
       ).toHaveText(warmState.expectedCosts[last.id]);
       observations.window = await windowBound();
       await page.evaluate(
-        `globalThis.pinnedScale=document.querySelector('[data-session="${last.id}"]');pinnedScale.focus()`,
+        `globalThis.pinnedScale=document.querySelector('[data-session="${last.id}"] .otk-session-open');pinnedScale.focus()`,
       );
-      await expect(page.locator(`[data-session="${last.id}"]`)).toBeFocused();
+      await expect(
+        page.locator(`[data-session="${last.id}"] .otk-session-open`),
+      )
+        .toBeFocused();
       await page.evaluate(framesAhead);
       await wheel(-100000);
       await expect.poll(() =>
@@ -801,7 +842,7 @@ test(
       // owns the panel. Retire that interaction, then reveal the target in the
       // settled complete projection before measuring mutation retention.
       await page.locator(".otk-project-tabs").hover();
-      await page.locator("textarea[name=prompt]").focus();
+      await promptBox(page).focus();
       await page.evaluate(framesAhead);
       await wheel(100000);
       const before = await anchor();
@@ -838,7 +879,11 @@ test(
       const renameBefore = await state.product("session.get", {
         sessionID: last.id,
       });
-      await page.locator(`[data-session="${last.id}"]`).click({
+      // The title owns the row's action. Clicking the full row's box can hit
+      // the overlaid scrollbar instead of the session at the panel edge.
+      await page.locator(
+        `[data-session="${last.id}"] .otk-sidebar-title-text`,
+      ).click({
         button: "right",
       });
       Object.assign(observations.anchors!, { menu: await anchor() });
@@ -853,7 +898,7 @@ test(
       await page.keyboard.press("Enter");
       await expect(page.locator(".otk-title-editor")).toHaveCount(0);
       await expect(
-        page.locator(`[data-session="${last.id}"] .otk-session-title`),
+        page.locator(`[data-session="${last.id}"] .otk-sidebar-title-text`),
       )
         .toHaveText(last.title + " renamed");
       const renamed = await state.product("session.get", {
@@ -878,7 +923,7 @@ test(
         ).toBe(width);
         await page.evaluate(framesAhead);
         const geometry = await page.evaluate(
-          `({aligned:[...document.querySelectorAll('.otk-session-row')].every(row=>{const a=row.querySelector('.otk-status-light').getBoundingClientRect(),b=row.querySelector('.otk-session-title').getBoundingClientRect();return Math.abs(a.y+a.height/2-b.y-b.height/2)<=1}),nowrap:[...document.querySelectorAll('.otk-session-row .otk-session-title')].every(e=>getComputedStyle(e).whiteSpace==='nowrap'),gaps:(()=>{const c=document.querySelector('.otk-panel-new-session').getBoundingClientRect(),i=document.querySelector('.otk-panel-new-session svg').getBoundingClientRect();return [i.left-c.left,c.right-i.right,i.top-c.top,c.bottom-i.bottom]})()})`,
+          `({aligned:[...document.querySelectorAll('.otk-session-row')].every(row=>{const a=row.querySelector('.otk-status-light').getBoundingClientRect(),b=row.querySelector('.otk-sidebar-title-text').getBoundingClientRect();return Math.abs(a.y+a.height/2-b.y-b.height/2)<=1}),nowrap:[...document.querySelectorAll('.otk-session-row .otk-sidebar-title-text')].every(e=>getComputedStyle(e).whiteSpace==='nowrap'),gaps:(()=>{const c=document.querySelector('.otk-panel-new-session').getBoundingClientRect(),i=document.querySelector('.otk-panel-new-session svg').getBoundingClientRect();return [i.left-c.left,c.right-i.right,i.top-c.top,c.bottom-i.bottom]})()})`,
         ) as { aligned: boolean; nowrap: boolean; gaps: number[] };
         expect(geometry.aligned && geometry.nowrap).toBe(true);
         expect(Math.max(...geometry.gaps) - Math.min(...geometry.gaps))

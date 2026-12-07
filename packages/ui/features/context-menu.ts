@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { CommandHub, ContextTarget } from "@otk/client";
-import { copyText } from "../clipboard.ts";
+import { type CommandHub, type ContextTarget, runnableText } from "@otk/client";
+import { copyText, selectionTextAt } from "../clipboard.ts";
+import { nativeTextField } from "../keyboard/ownership.ts";
+import { type ContentIdentity, TEXT_SNIPPET } from "./content-target.ts";
+import type { ContextPoint } from "../components/context-target.ts";
+import { linkContext } from "./link-target.ts";
 
 interface TextTarget {
   text: string;
@@ -10,57 +14,76 @@ interface ImageTarget extends TextTarget {
 }
 /** Text-field menus belong to the browser, including its spelling/dictionary UI. */
 export function nativeTextContext(path: readonly EventTarget[]): boolean {
-  return path.some((node) =>
-    node instanceof HTMLTextAreaElement ||
-    (node instanceof HTMLInputElement &&
-      ["text", "search", "tel", "url", "email", "password", "number"].includes(
-        node.type,
-      )) ||
-    (node instanceof HTMLElement && node.isContentEditable)
+  return path.some(nativeTextField);
+}
+
+/** A selection is the snippet under review, not a second copy/run of its block. */
+export function selectedContextTargets(
+  targets: ContextTarget[],
+  snippet: string,
+): ContextTarget[] {
+  if (!snippet) return targets;
+  const owner = targets.find(({ kind }) =>
+    kind === TEXT_SNIPPET || kind === "reply" || kind === "prompt"
   );
+  if (!owner || !runnableText({ selection: snippet })) {
+    return [{ kind: "selection", data: { text: snippet } }, ...targets];
+  }
+  const { sessionID, sidecarId } = owner.data as ContentIdentity;
+  return [
+    { kind: TEXT_SNIPPET, data: { sessionID, sidecarId, snippet } },
+    ...targets.filter(({ kind }) => kind !== TEXT_SNIPPET),
+  ];
 }
 
 /** Browser built-ins are contributed just like feature actions, never dispatched
  * by the menu view. Non-field selections are captured before focus moves. */
 export function browserContextTargets(
   path: readonly EventTarget[],
-  declared: (element: HTMLElement) => ContextTarget[] = () => [],
-  point?: { x: number; y: number },
+  declared: (element: HTMLElement, point?: ContextPoint) => ContextTarget[] =
+    () => [],
+  point?: ContextPoint,
 ): ContextTarget[] {
   if (nativeTextContext(path)) return [];
   const nodes = path.filter((node): node is HTMLElement =>
     node instanceof HTMLElement
   );
-  const selection = document.getSelection();
   const targets: ContextTarget[] = [];
-  const selectedHere = !!selection?.toString() &&
-    Array.from(
-      { length: selection.rangeCount },
-      (_, index) => selection.getRangeAt(index),
-    ).some((range) =>
-      point
-        ? [...range.getClientRects()].some((rect) =>
-          point.x >= rect.left && point.x <= rect.right &&
-          point.y >= rect.top && point.y <= rect.bottom
-        )
-        : !!nodes[0] && selection.containsNode(nodes[0], true)
-    );
-  if (selectedHere) {
-    targets.push({ kind: "selection", data: { text: selection!.toString() } });
-  }
+  const selectedText = selectionTextAt(
+    document.getSelection(),
+    nodes[0],
+    point,
+  );
+  const images: { index: number; target: ContextTarget }[] = [];
   for (const node of nodes) {
-    if (node instanceof HTMLAnchorElement && node.href) {
-      targets.push({ kind: "link", data: { text: node.href } });
+    const bound = declared(node, point);
+    if (
+      node instanceof HTMLAnchorElement && node.href &&
+      !bound.some(({ kind }) => kind === "link")
+    ) {
+      targets.push(linkContext(node.href));
     }
     if (node instanceof HTMLImageElement && (node.currentSrc || node.src)) {
-      targets.push({
-        kind: "image",
-        data: { text: node.currentSrc || node.src, name: node.alt || "Image" },
+      images.push({
+        index: targets.length,
+        target: {
+          kind: "image",
+          data: {
+            text: node.currentSrc || node.src,
+            name: node.alt || "Image",
+          },
+        },
       });
     }
-    targets.push(...declared(node));
+    targets.push(...bound);
   }
-  return targets;
+  // A declared file target owns its image in the ancestor path.
+  if (!targets.some((target) => target.kind === "file")) {
+    for (const { index, target } of images.reverse()) {
+      targets.splice(index, 0, target);
+    }
+  }
+  return selectedContextTargets(targets, selectedText);
 }
 
 export function registerBrowserContextCommands(

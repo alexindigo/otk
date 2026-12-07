@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assertEquals, assertRejects } from "@std/assert";
 import { OpencodeV1Adapter } from "../adapter.ts";
-import { StreamBuffers } from "@otk/content";
 import { cfg } from "../../../tests/support/config.ts";
 import { Transcript } from "../transcript.ts";
-import { ContentReplay } from "@otk/harness";
 import { Messages } from "../messages.ts";
 import { Client } from "../client.ts";
 import { mapMessage, mapPart, mapSession } from "../map.ts";
@@ -16,11 +15,7 @@ import { sessionErrorMessage } from "@otk/protocol";
 
 Deno.test("V1 warm point and page metadata borrow current errors without reacquiring cached native info", async () => {
   const settings = cfg();
-  const replay = new ContentReplay({
-    ...settings.messages,
-    nonce: () => crypto.randomUUID(),
-    emit() {},
-  });
+  const publication = testPublication(settings.messages);
   const raw: Session = {
     id: "s",
     directory: "/p",
@@ -39,9 +34,8 @@ Deno.test("V1 warm point and page metadata borrow current errors without reacqui
   let state: SessionErrorState = { revision: 0, observations: [] },
     infoReads = 0;
   const transcript = new Transcript({
-    replay,
+    publication,
     reader,
-    buffers: new StreamBuffers(),
     raw: () => Promise.resolve(raw),
     info: (raw) => {
       infoReads++;
@@ -99,12 +93,8 @@ for (
     const settings = cfg(), id = "opcv1-s";
     const held = Promise.withResolvers<void>(),
       entered = Promise.withResolvers<void>();
-    const replay = new ContentReplay({
-      ...settings.messages,
-      nonce: () => crypto.randomUUID(),
-      emit() {},
-    });
-    const buffers = new StreamBuffers();
+    const publication = testPublication(settings.messages);
+    const { replay } = publication;
     const raw: Session = {
       id: "s",
       directory: "/p",
@@ -124,8 +114,7 @@ for (
       finish: "stop",
     };
     const transcript = new Transcript({
-      replay,
-      buffers,
+      publication,
       reader: new Messages(
         new Client(settings.harness, () =>
           Promise.resolve(Response.json([{
@@ -194,7 +183,7 @@ for (
         time: { start: 1 },
       });
       if (part.kind === "text" || part.kind === "reasoning") {
-        part.stream = buffers.replacement(id, 13);
+        part.stream = publication.replacement(id, 13);
       }
       replay.publish(id, { op: "part.upsert", messageID: "m", part });
     }
@@ -223,11 +212,8 @@ for (
 for (const update of ["body", "selection"] as const) {
   Deno.test(`V1 cached prompt ${update} catchup retains worker selection authority`, async () => {
     const settings = cfg(), id = "opcv1-s";
-    const replay = new ContentReplay({
-      ...settings.messages,
-      nonce: () => crypto.randomUUID(),
-      emit() {},
-    });
+    const publication = testPublication(settings.messages);
+    const { replay } = publication;
     const raw: Session = {
       id: "s",
       directory: "/p",
@@ -273,9 +259,8 @@ for (const update of ["body", "selection"] as const) {
       return Promise.resolve({ items: [row], next: "older" });
     };
     const transcript = new Transcript({
-      replay,
+      publication,
       reader,
-      buffers: new StreamBuffers(),
       policy: settings.messages,
       raw: () => Promise.resolve(raw),
       info: (value) => Promise.resolve(mapSession(value)),
@@ -346,7 +331,7 @@ Deno.test("@load @messages standalone demanded miss joins canceled speculative I
   let reads = 0, active = 0, maximum = 0;
   const adapter = new OpencodeV1Adapter(
     settings,
-    new StreamBuffers(),
+    testPublication(settings.messages),
     async (input, init) => {
       const url = new URL(String(input));
       if (url.pathname === "/session/s") {
@@ -446,11 +431,8 @@ Deno.test("@load @messages standalone successor prefetch waits for idle and serv
 
 Deno.test("@load @messages prefetched bodies and scalar metadata reuse current replay clocks and mutations fence late completion", async () => {
   const settings = cfg();
-  const replay = new ContentReplay({
-    ...settings.messages,
-    nonce: () => crypto.randomUUID(),
-    emit() {},
-  });
+  const publication = testPublication(settings.messages);
+  const { replay } = publication;
   const raw: Session = {
     id: "s",
     directory: "/p",
@@ -482,9 +464,8 @@ Deno.test("@load @messages prefetched bodies and scalar metadata reuse current r
     metadata: { boundaries: [], prompt: { id: "new" } },
   };
   const transcript = new Transcript({
-    replay,
+    publication,
     reader,
-    buffers: new StreamBuffers(),
     policy: settings.messages,
     raw: () => Promise.resolve(raw),
     info: (raw) => Promise.resolve(mapSession(raw)),
@@ -553,12 +534,7 @@ Deno.test("@load @messages native page publishes atomic bodies before held metad
     import("@otk/protocol").MessagePage
   >();
   const transcript = new Transcript({
-    replay: new ContentReplay({
-      ...settings.messages,
-      nonce: () => "epoch",
-      emit() {},
-    }),
-    buffers: new StreamBuffers(),
+    publication: testPublication(settings.messages),
     reader: new Messages(
       new Client(settings.harness, () => {
         reads++;
@@ -675,7 +651,11 @@ function fixture() {
     }
     throw new Error(`Unexpected native read ${url}`);
   };
-  const adapter = new OpencodeV1Adapter(settings, new StreamBuffers(), fetcher);
+  const adapter = new OpencodeV1Adapter(
+    settings,
+    testPublication(settings.messages),
+    fetcher,
+  );
   return {
     adapter,
     settings,
@@ -806,6 +786,23 @@ Deno.test("retained archive pages include staged V1 history without moving live 
   }
 });
 
+Deno.test("V1 single-body history skips cold revert reconstruction", async () => {
+  const f = fixture();
+  f.cutoff("m11");
+  try {
+    const reply = await f.adapter.core.snapshotMessages!("opcv1-s", {
+      scope: { messageIDs: ["m10"], bodyOnly: true },
+    });
+    assertEquals(reply.items.map((item) => item.id), ["m10"]);
+    assertEquals(f.reads.map((url) => url.pathname), [
+      "/session/s",
+      "/session/s/message/m10",
+    ]);
+  } finally {
+    await f.adapter.core.stop();
+  }
+});
+
 Deno.test("concurrent initial viewers share one raw session read and one caller cannot cancel another", async () => {
   const settings = cfg();
   const held = Promise.withResolvers<Session>();
@@ -818,12 +815,7 @@ Deno.test("concurrent initial viewers share one raw session read and one caller 
     time: { created: 1, updated: 1 },
   };
   const transcript = new Transcript({
-    replay: new ContentReplay({
-      ...settings.messages,
-      nonce: () => crypto.randomUUID(),
-      emit() {},
-    }),
-    buffers: new StreamBuffers(),
+    publication: testPublication(settings.messages),
     reader: new Messages(
       new Client(settings.harness, () => Promise.resolve(Response.json([]))),
       () => "/p",
@@ -858,12 +850,7 @@ Deno.test("a rollback observed while initial session metadata is held retires th
     time: { created: 1, updated: 1 },
   };
   const transcript = new Transcript({
-    replay: new ContentReplay({
-      ...settings.messages,
-      nonce: () => crypto.randomUUID(),
-      emit() {},
-    }),
-    buffers: new StreamBuffers(),
+    publication: testPublication(settings.messages),
     reader: new Messages(
       new Client(settings.harness, () => Promise.resolve(Response.json([]))),
       () => "/p",
@@ -888,15 +875,10 @@ Deno.test("ordinary observations during initial metadata acquisition preserve pa
     title: "S",
     time: { created: 1, updated: 1 },
   };
-  const replay = new ContentReplay({
-    ...settings.messages,
-    nonce: () => crypto.randomUUID(),
-    emit() {},
-  });
+  const publication = testPublication(settings.messages);
   let reads = 0;
   const transcript = new Transcript({
-    replay,
-    buffers: new StreamBuffers(),
+    publication,
     reader: new Messages(
       new Client(settings.harness, () => Promise.resolve(Response.json([]))),
       () => "/p",
@@ -934,12 +916,7 @@ Deno.test("cold session observations do not become a second native session index
   };
   let rawReads = 0;
   const transcript = new Transcript({
-    replay: new ContentReplay({
-      ...settings.messages,
-      nonce: () => crypto.randomUUID(),
-      emit() {},
-    }),
-    buffers: new StreamBuffers(),
+    publication: testPublication(settings.messages),
     reader: new Messages(
       new Client(settings.harness, () => Promise.resolve(Response.json([]))),
       () => "/p",
@@ -972,12 +949,7 @@ Deno.test("an independent session lookup joins newer rollback authority instead 
   };
   let reads = 0;
   const transcript = new Transcript({
-    replay: new ContentReplay({
-      ...settings.messages,
-      nonce: () => crypto.randomUUID(),
-      emit() {},
-    }),
-    buffers: new StreamBuffers(),
+    publication: testPublication(settings.messages),
     reader: new Messages(
       new Client(settings.harness, () => Promise.resolve(Response.json([]))),
       () => "/p",
@@ -1005,11 +977,8 @@ Deno.test("an independent session lookup joins newer rollback authority instead 
 
 Deno.test("native transcript authority versions change for rollback/restore and producer resets, never ordinary metadata or demand release", async () => {
   const settings = cfg();
-  const replay = new ContentReplay({
-    ...settings.messages,
-    nonce: () => crypto.randomUUID(),
-    emit() {},
-  });
+  const publication = testPublication(settings.messages);
+  const { replay } = publication;
   const raw: Session = {
     id: "s",
     directory: "/p",
@@ -1019,8 +988,7 @@ Deno.test("native transcript authority versions change for rollback/restore and 
   };
   const invalidations: unknown[] = [];
   const transcript = new Transcript({
-    replay,
-    buffers: new StreamBuffers(),
+    publication,
     reader: new Messages(
       new Client(settings.harness, () => Promise.resolve(Response.json([]))),
       () => "/p",

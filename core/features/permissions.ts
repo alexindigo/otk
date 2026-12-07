@@ -9,6 +9,8 @@ import {
   readExecution,
 } from "../requests/policies.ts";
 import { completionReceipt } from "./session-receipts.ts";
+import { capability as requirePort } from "./session-capability.ts";
+import type { RequestHandles } from "./request-handles.ts";
 
 export function register(
   rpc: RpcRegistry,
@@ -17,16 +19,34 @@ export function register(
     input: PermissionReply,
     operation?: OperationContext,
   ) => Promise<void>,
+  handles?: RequestHandles,
 ): void {
-  const capability = harness.capabilities.permissions;
-  if (!capability) return;
+  if (
+    !harness.capabilities.permissions && !handles?.qualified &&
+    !handles?.instances.expandable
+  ) return;
   const receipt = completionReceipt("permission-replied");
   rpc.register("permission.list", {
+    legacyCapability: "permissions",
     execution: readExecution((id: string) => ({ sessionID: id })),
     params: (p) => sessionID(p)!,
-    handler: (ctx, id) => capability.listPermissions(id, ctx.execution?.signal),
+    handler: async (ctx, id) => {
+      const target = ctx.sessionTarget(id);
+      const rows = await requirePort(target, "permissions").listPermissions(
+        id,
+        ctx.execution?.signal,
+      );
+      const owner = target.sessionAdmission;
+      return handles?.qualified && owner
+        ? rows.filter((row) => owner.owns(row.sessionID)).map((row) => ({
+          ...row,
+          id: handles.id(owner, "permission", row.id),
+        }))
+        : rows;
+    },
   });
   rpc.register("permission.reply", {
+    legacyCapability: "permissions",
     execution: nativeExecution(
       (p: PermissionReply) => ({
         sessionID: p.sessionID,
@@ -46,12 +66,25 @@ export function register(
         message: text(p, "message", true),
       };
     },
-    handler: (ctx, input) =>
-      nativeEffect(ctx, async (operation) => {
+    handler: (ctx, input) => {
+      const target = ctx.sessionTarget(input.sessionID);
+      const port = requirePort(target, "permissions");
+      if (handles?.qualified) {
+        const route = handles.route(ctx, "permission", input.requestID);
+        if (route.instance !== target.sessionAdmission?.instanceID) {
+          throw new HarnessError(
+            "permission",
+            "The permission does not belong to this session's harness",
+          );
+        }
+        input = { ...input, requestID: route.id };
+      }
+      return nativeEffect(ctx, async (operation) => {
         await (reply
           ? reply(input, operation)
-          : capability.replyPermission(input, operation));
+          : port.replyPermission(input, operation));
         return null;
-      }, receipt),
+      }, receipt);
+    },
   });
 }

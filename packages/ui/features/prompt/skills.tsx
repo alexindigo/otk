@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "../../components/tooltip.ts";
 import "./skills.css" with { type: "text" };
 import { createSignal, Show } from "solid-js";
-import { requireCommittedSend, skillChoices } from "@otk/client";
+import { skillChoices } from "@otk/client";
 import type { SkillOption } from "@otk/protocol";
 import ListPicker, {
   type ListPickerControl,
@@ -12,9 +13,25 @@ import { ownedCommand } from "../../keyboard/context.tsx";
 import type { PromptContext, PromptRegistry } from "../../registries/prompt.ts";
 import { submitPromptCommand } from "./slash.ts";
 
+const skillPorts = [
+  "directoryCatalog",
+  "active",
+  "props",
+  "supports",
+  "focus",
+  "mount",
+  "fail",
+  "commands",
+  "send",
+  "ready",
+  "nextSelection",
+  "change",
+] as const;
+
 export function registerSkillsPrompt(prompt: PromptRegistry): void {
   prompt.register({
     id: "skills",
+    ports: skillPorts,
     create(ctx) {
       const picker = createSkillPicker(
         ctx,
@@ -23,7 +40,7 @@ export function registerSkillsPrompt(prompt: PromptRegistry): void {
             name: skill.name,
             aliases: [],
             source: "skill",
-          }, { skill }).then(requireCommittedSend),
+          }, { skill }).then(() => {}),
       );
       return {
         overlay: picker,
@@ -34,7 +51,7 @@ export function registerSkillsPrompt(prompt: PromptRegistry): void {
 
 /** One picker command, one activation command; skill identities never become slash rows. */
 export function createSkillPicker(
-  ctx: PromptContext,
+  ctx: PromptContext<typeof skillPorts[number]>,
   activate: (skill: SkillOption) => Promise<void>,
 ) {
   const [revision, setRevision] = createSignal(0);
@@ -65,7 +82,7 @@ export function createSkillPicker(
         width: rect.width,
         height: rect.height,
         origin: anchor,
-        focus: ctx.focus,
+        focus: () => ctx.focus("draft-edit"),
       });
     },
   });
@@ -107,6 +124,9 @@ export function createSkillPicker(
     >
       <ListPicker<SkillOption>
         label="Skills"
+        tooltip="Skills - open the list of skills you can add to the next prompt."
+        optionTooltip={(item) =>
+          `Skill ${item.label} - add its instructions to the next prompt.`}
         class="otk-skills-picker"
         header={<PickerHeading>Skills</PickerHeading>}
         search="Search skills"
@@ -133,12 +153,15 @@ export function createSkillPicker(
               <PickerStatus role="status">Loading skills...</PickerStatus>
             </Show>
             <Show when={values()?.skills?.state === "unavailable"}>
-              <PickerStatus role="alert">
+              <PickerStatus role="status">
                 Skills are unavailable
               </PickerStatus>
             </Show>
             <PickerStatus>
               <button
+                {...tooltip(
+                  "Skill list - fetch a fresh copy of this directory's skills.",
+                )}
                 type="button"
                 onClick={() =>
                   void ctx.directoryCatalog?.view("skills").refresh().catch(
@@ -164,7 +187,7 @@ export function createSkillPicker(
             name: skill.name,
             ...(skill.id ? { id: skill.id } : {}),
           }).catch(ctx.fail)}
-        focusAfterPick={ctx.focus}
+        focusAfterPick={() => ctx.focus("pick")}
       />
     </div>
   );

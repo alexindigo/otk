@@ -1,14 +1,44 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import {
+  actionFeedback,
   attachmentFailure,
   createFailurePresenter,
   errorFeedback,
   FailurePresenter,
   failureValue,
+  feedbackError,
   notificationFailure,
+  operationFailure,
+  operationFailureNote,
   RequestFailure,
 } from "../mod.ts";
+
+Deno.test("an earlier-page exception survives feedback conversion without becoming toast copy", () => {
+  const cause = new Error("Invalid message coverage: secret=private-value");
+  const feedback = actionFeedback(cause)!;
+  const failure = notificationFailure(
+    operationFailureNote(
+      operationFailure(feedbackError(feedback), {
+        facts: { actionLabel: "Loading earlier messages" },
+      }),
+    )!,
+  )!;
+  assertEquals(failure.heading, "Loading earlier messages failed");
+  assertEquals(failure.value.diagnosticID, feedback.diagnosticID);
+  assert(!failure.reason.includes("OTK has no further details"));
+  assert(!JSON.stringify(failure).includes("private-value"));
+});
+
+Deno.test("a reveal failure keeps the supplied read cause in operation Details", () => {
+  const reason = "The requested message page is no longer available";
+  const cause = feedbackError({ kind: "error", text: reason });
+  const note = operationFailureNote(operationFailure(cause, {
+    facts: { actionLabel: "Revealing messages" },
+  }))!;
+  assertEquals(note.title, "Revealing messages failed");
+  assertEquals(notificationFailure(note)?.details, reason);
+});
 
 Deno.test("attachment errors carry file identity through the app's presentation owner", () => {
   const value = attachmentFailure(
@@ -228,4 +258,30 @@ Deno.test("FP1 informational contributions cannot downgrade an uncertain outcome
   const error = presenter.describe({ ...info, code: "other.failure" });
   assertEquals(error.kind, "error");
   assertEquals(error.failure?.tone, "error");
+});
+
+// Addendum 7, rule 2: a records card counts its own failures, never the
+// shared total of every card with the same wording.
+Deno.test("a record card counts only its own failure; live feedback still groups", () => {
+  const failure = (diagnosticID: string) => ({
+    code: "native.rejected",
+    retry: "new-intent" as const,
+    diagnosticID,
+    facts: {
+      action: "session.prompt",
+      reason: "Refused",
+      target: { sessionID: "s" },
+      outcome: "rejected" as const,
+    },
+  });
+  const presenter = createFailurePresenter();
+  for (const id of ["a", "b", "c"]) {
+    const card = presenter.present(failure(id), {
+      surface: "record",
+      view: { sessionID: "s" },
+    });
+    assertEquals(card.failure?.count, 1);
+    assertEquals(card.failure?.occurrences, [id]);
+  }
+  assertEquals(presenter.present(failure("d")).failure?.count, 4);
 });

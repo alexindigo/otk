@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../support/prompt.ts";
 import { expect, type Page } from "@playwright/test";
 import type { TestState } from "../fixtures/test-state.ts";
 import type { wire } from "../fixtures/wire.ts";
@@ -34,7 +35,7 @@ export async function rejectedComposerInput(
       settled: true,
       failure: { code: error },
     });
-  await expect(prompt(page)).toHaveValue("keep this draft");
+  await expectPrompt(prompt(page), "keep this draft");
   await expect(page.locator(".otk-session-error")).toHaveCount(0);
   expect((await state.product("session.get", { sessionID: id })).error)
     .toBeUndefined();
@@ -58,8 +59,8 @@ export async function composerError(
 ) {
   await expect.poll(async () =>
     (await state.product("session.get", { sessionID: id })).errorState
-      ?.observations.some((o) => o.source === "http")
-  ).toBe(true);
+      ?.observations.map((o) => o.source).sort()
+  ).toEqual(["event", "http"]);
   const snapshot = await state.product("session.get", { sessionID: id }),
     current = snapshot.errorState!;
   expect(snapshot.error).toBeTruthy();
@@ -77,15 +78,19 @@ export async function composerError(
       ),
     ),
   ];
+  const rows = page.locator('[data-native-record$="/request-failure"]');
+  const verdicts = page.locator('.otk-reply-end [aria-label^="Failed:"]');
   const sink = retained
-    ? page.locator(
-      `[data-message="${retained.messageID}"] [data-native-record$="/request-failure"]`,
-    )
+    ? verdicts.and(page.locator(`[data-message="${retained.messageID}"] *`))
     : page.locator(".otk-session-error-message");
   if (retained) {
+    // 2.229 / D105: one request has two retained observations. The HTTP
+    // refusal keeps its record row; the native run verdict paints once in
+    // the reply footer, not again as a record or a session pointer.
+    expect(observation.failure?.facts?.runVerdict).toBe(true);
     await expect(sink).toHaveCount(1);
-    const rows = page.locator('[data-native-record$="/request-failure"]');
-    await expect(rows).toHaveCount(2);
+    await expect(verdicts).toHaveCount(1);
+    await expect(rows).toHaveCount(1);
     expect(recordIDs).toHaveLength(2);
     for (const report of current.observations) {
       const facts = report.failure?.facts;
@@ -95,10 +100,13 @@ export async function composerError(
           facts!.record!.messageID
         }"] [data-native-record$="/request-failure"]`,
       );
-      await expect(record).toContainText(facts?.reason ?? report.message);
       if (report.source === "http") {
+        await expect(record).toContainText(facts?.reason ?? report.message);
         await expect(record).toContainText("HTTP 500");
-      } else await expect(record).not.toContainText("HTTP 500");
+      } else {
+        await expect(record).toHaveCount(0);
+        await expect(sink).not.toContainText("HTTP 500");
+      }
     }
     const arrival = [
       ...new Set(
@@ -114,33 +122,18 @@ export async function composerError(
     ];
     expect(arrival).toHaveLength(2);
     expect(
-      await rows.evaluateAll((nodes) =>
+      await rows.or(sink).evaluateAll((nodes) =>
         nodes.map((node) =>
           node.closest("article")?.getAttribute("data-message")
         )
       ),
     ).toEqual(arrival);
-    const composerOwnsPointer = current.observations.some((report) =>
-      !report.cleared && report.failure?.facts?.origin === "composer"
-    );
-    const pointer = page.locator(".otk-session-error");
-    await expect(pointer).toHaveCount(composerOwnsPointer ? 0 : 1);
-    if (!composerOwnsPointer) {
-      await expect(pointer).toHaveAttribute(
-        "data-error-revision",
-        String(current.revision),
-      );
-      await expect(
-        pointer.getByRole("button", {
-          name: "See the session error",
-          exact: true,
-        }),
-      )
-        .toBeVisible();
-      await expect(pointer).not.toContainText(
-        observation.failure?.facts?.reason ?? observation.message,
-      );
-    }
+    await expect(page.locator(".otk-session-error")).toHaveCount(0);
+    await expect(
+      page.locator(".otk-composer-notice").filter({
+        hasText: observation.failure?.facts?.reason ?? observation.message,
+      }),
+    ).toHaveCount(0);
   } else {
     await expect(page.locator(".otk-session-error")).toHaveAttribute(
       "data-error-revision",
@@ -179,8 +172,7 @@ export async function composerError(
   ).toHaveAttribute("title", "The agent reported a session failure");
   await expect(page.locator(".otk-session-error-details")).toHaveCount(0);
   const rendered = retained
-    ? await page.locator('[data-native-record$="/request-failure"]')
-      .allTextContents()
+    ? await rows.or(sink).allTextContents()
     : [await sink.textContent()];
   for (const observation of current.observations) {
     for (
@@ -208,15 +200,6 @@ export async function reloadComposerError(
   expect(await page.evaluate(() => performance.timeOrigin)).toBeGreaterThan(
     origin,
   );
-  const retained = errorObservation(snapshot.errorState!)?.failure?.facts
-    ?.record;
-  if (retained) {
-    await expect(page.locator('[data-native-record$="/request-failure"]'))
-      .toHaveCount(2);
-  } else {await expect(page.locator(".otk-session-error")).toHaveAttribute(
-      "data-error-revision",
-      String(snapshot.errorState!.revision),
-    );}
   const current = await composerError(state, page, frames, id);
   expect(current.errorState).toEqual(snapshot.errorState);
   expect(current.error).toBe(snapshot.error);

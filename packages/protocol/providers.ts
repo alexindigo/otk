@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import type { FormAnswer, FormField } from "./forms.ts";
+import type { OperationContext } from "./requests.ts";
+import type { RequestMetadata } from "./request-metadata.ts";
+import type { SignInTerminal, SignInTerminalLaunch } from "./terminals.ts";
+
+export interface ExternalProviderSource {
+  description: string;
+  state: "signed-in" | "sign-in-needed" | "unavailable";
+  reason?: string;
+  signIn?: boolean;
+}
+
+export type ProviderMethod =
+  | { kind: "key"; label: string; fields?: FormField[] }
+  | {
+    kind: "oauth";
+    id: string;
+    label: string;
+    fields?: FormField[];
+  }
+  | {
+    kind: "external";
+    id: string;
+    label: string;
+    fields?: FormField[];
+    source?: ExternalProviderSource;
+  }
+  | { kind: "command"; id: string; label: string; command: string[] };
+export type ProviderConnection =
+  | {
+    kind: "credential";
+    id: string;
+    label: string;
+    method: string;
+    needsAuth: boolean;
+  }
+  | { kind: "environment"; label: string; needsAuth: boolean };
+export interface ProviderIntegration {
+  id: string;
+  name: string;
+  mcp?: boolean;
+  mcpNeedsAuth?: boolean;
+  methods: ProviderMethod[];
+  connections: ProviderConnection[];
+}
+export interface ProviderLocation {
+  directory?: string;
+}
+/** Only OTK RPCs route instances; adapter inputs keep native location alone. */
+export interface ProviderInstanceSelector {
+  instance?: string;
+}
+/** Echoed from the authenticated view that opened a provider dialog. */
+export interface ProviderDialogTarget extends ProviderInstanceSelector {
+  generation?: string;
+  principal?: string;
+}
+export type ProviderStart =
+  & ProviderLocation
+  & { integrationID: string }
+  & (
+    | { kind: "key"; key: string; answer?: FormAnswer }
+    | { kind: "oauth"; methodID: string; answer?: FormAnswer }
+    | { kind: "external"; methodID: string; answer?: FormAnswer; signIn?: true }
+    | { kind: "command"; methodID: string }
+  );
+export type ProviderAccountAction = ProviderLocation & {
+  integrationID: string;
+  connectionID: string;
+} & ({ kind: "rename"; label: string } | { kind: "activate" | "remove" });
+export type ProviderAttemptInfo =
+  | { kind: "terminal"; terminal: SignInTerminal }
+  | (
+    & { expires: number }
+    & (
+      | { kind: "command" }
+      | {
+        kind: "oauth";
+        url: string;
+        instructions: string;
+        deviceCode?: string;
+        mode: "auto" | "code";
+        paste?: true;
+      }
+    )
+  );
+export type ProviderAttemptState =
+  | "pending"
+  | "complete"
+  | "failed"
+  | "expired";
+export interface ProviderAttemptHandle {
+  info: ProviderAttemptInfo;
+  /** The native generation that created the attempt, never a reconnecting facade. */
+  signal: AbortSignal;
+  status(signal?: AbortSignal): Promise<ProviderAttemptState>;
+  complete(code: string, operation?: OperationContext): Promise<void>;
+  cancel(operation?: OperationContext): Promise<void>;
+}
+export interface ProvidersCapability {
+  /** Fixed launch specification; never accepts a command or cwd from the view. */
+  signIn?(input: Extract<ProviderStart, { kind: "external" }>):
+    | SignInTerminalLaunch
+    | undefined;
+  list(
+    target: ProviderLocation,
+    signal?: AbortSignal,
+  ): Promise<ProviderIntegration[]>;
+  start(
+    input: ProviderStart,
+    operation?: OperationContext,
+  ): Promise<ProviderAttemptHandle | null>;
+  account(
+    input: ProviderAccountAction,
+    operation?: OperationContext,
+  ): Promise<void>;
+  observe(listener: () => void): () => void;
+}
+export type ProviderStartResult =
+  | { id: string; info: ProviderAttemptInfo }
+  | null;
+export interface ProvidersCapabilities {
+  providers: ProvidersCapability;
+}
+export interface ProviderRpcMethods {
+  "providers.list": {
+    params: ProviderLocation & ProviderInstanceSelector;
+    result: ProviderIntegration[];
+  };
+  "providers.watch": { params: ProviderInstanceSelector; result: null };
+  "providers.start": {
+    params: ProviderStart & ProviderDialogTarget;
+    result: ProviderStartResult;
+  };
+  "providers.status": { params: { id: string }; result: ProviderAttemptState };
+  "providers.complete": { params: { id: string; code: string }; result: null };
+  "providers.cancel": { params: { id: string }; result: null };
+  "providers.account": {
+    params: ProviderAccountAction & ProviderDialogTarget;
+    result: null;
+  };
+}
+
+export const providerRequestMetadata: Readonly<
+  Record<string, RequestMetadata>
+> = {
+  "providers.list": {
+    kind: "read",
+    pending: "Loading providers",
+    presentation: "feature-owned",
+  },
+  "providers.watch": {
+    kind: "lease",
+    pending: "Watching providers",
+    presentation: "feature-owned",
+  },
+  "providers.start": {
+    kind: "mutation",
+    pending: "Connecting provider",
+    presentation: "feature-owned",
+    privatePayload: true,
+  },
+  "providers.status": {
+    kind: "read",
+    pending: "Checking sign-in",
+    presentation: "feature-owned",
+  },
+  "providers.complete": {
+    kind: "mutation",
+    pending: "Completing sign-in",
+    presentation: "feature-owned",
+    privatePayload: true,
+  },
+  "providers.cancel": {
+    kind: "mutation",
+    pending: "Cancelling sign-in",
+    presentation: "feature-owned",
+  },
+  "providers.account": {
+    kind: "mutation",
+    pending: "Updating account",
+    presentation: "feature-owned",
+  },
+};

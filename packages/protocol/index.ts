@@ -3,6 +3,12 @@ import type { SessionErrorState } from "./errors.ts";
 import type { DigestDelta, SessionDigest, Tombstone } from "./digest.ts";
 export interface SessionMetadata {
   id: string;
+  /** Opaque V1 native create correlation; never task membership. */
+  taskCreateMarker?: string;
+  /** Stable, sidecar-local instance ID. Omission is legacy singleton metadata. */
+  owner?: string;
+  ownerKind?: import("./programs.ts").ExecutionOwnerKind;
+  ownerSource?: string;
   parentID?: string;
   directory: string;
   projectID: string;
@@ -10,6 +16,7 @@ export interface SessionMetadata {
   checkoutRoot?: string;
   /** Application-owned family/task/visibility projection, independent of leases. */
   hierarchy?: import("./session-hierarchy.ts").SessionHierarchyNode;
+  hierarchyRevision?: number;
   title: string;
   /** The native session's agent (V2 Session.Info.agent, V1 session.agent); absent when the native recorded none. */
   agent?: string;

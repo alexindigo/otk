@@ -11,19 +11,32 @@ pending sends stay with their existing client owners. Normal browser reload uses
 the same checkpoint boundary; a failed checkpoint prevents the owned Reload and
 requests browser unload protection.
 
-Local sends use ordinary Message, not a receipt bubble. Its transcript-owned
-`send` input supplies pending/committed/failed state. Pending metadata borrows
-ChromeMeta and the shared ActivityIndicator; failures borrow FeedbackStatus and
-its owner-provided Retry. One user-column grid bounds both the bubble and
-failure and gives them the same trailing edge. The user metadata track retains
-the shared control height through commitment, and native-only actions are absent
-before commitment.
+The server notice borrows one checked, kind-specific publication from the
+continuity owner. Only reachability mounts the shared single-row DotRail:
+waiting fills toward the published deadline, checking moves a segment, and a
+returned check lights every dot green. Update has no readout panel, rail or
+check count. A required reload explains why the page can't reconnect; an
+advisory needs only the title, drafts note and Reload. Both reuse the same toast
+frame, dismissal and current action. A check's pending status borrows the
+persistent action's slot and restores its focus without a second probe.
 
-All Copy actions borrow `clipboard.ts`: native clipboard writes on secure pages,
-then a selection-preserving textarea/execCommand fallback, including plain HTTP.
-If both refuse, the owner rejects with FP1 action, target, reason and
-manual-copy instructions; existing action surfaces render that failure and
-retain content.
+Local sends use ordinary Message, not a receipt bubble. The send lifecycle
+supplies its read-only footer presentation and Recall callback, shared with the
+message context menu. The footer uses ChromeMeta and the shared control height.
+Errors and recovery go through the existing dismissible notification stack; a
+late confirmation retracts the exact notice without changing the composer or
+requiring a click. Native execution failures remain transcript history. Send
+announces its queue policy and capable connections expose a one-shot Steer
+action during ordinary work.
+
+All Copy actions borrow `clipboard.ts`. Programmatic writes start with literal
+text in the input gesture. The owner tries the browser clipboard, then a
+selection-preserving textarea/execCommand fallback, including plain HTTP. Native
+Copy and Cut events write through the same owner without asking for programmatic
+permission. Reply Copy borrows resident source from the transcript; hover or
+focus can prepare missing text, but activating Copy does no reads. If both write
+paths refuse, existing action surfaces show the browser reason and manual-copy
+instructions without discarding the source.
 
 Reusable Solid **2.0.0-rc.13** components, isolated feature registries, syntax
 rendering and thin Solid bindings over `@otk/client`. The only OTK dependencies
@@ -45,31 +58,37 @@ available. The entity pill itself pins its details instead of navigating.
 Every style fix adds its check to `tests/arch/ui-conventions_test.ts`. A
 component's stylesheet owns its internal classes; a consumer uses public props,
 class slots or its own grid track, never a selector reaching into a child. The
-syntax-aware style-boundary check inventories native classes, state bindings and
-every DisclosureToggle caller, rather than naming a few consumers.
-DisclosureToggle's `tree` variant owns the compact box; Tree positions its slot.
-Surface likewise owns its fill/popover layout and signal variants.
+syntax-aware style-boundary check inventories native classes and state bindings.
+`Disclosure` owns the compact box; Tree positions its slot. Surface likewise
+owns its fill/popover layout and signal variants. Containers own their chrome: a
+frame renders its heading and available actions around an explicit empty body.
+Tabs is an item collection without chrome slots. The terminal frame uses
+Surface's `panel` density. Known-empty terminals offer New terminal in the body;
+once a terminal exists the same action is offered in the header. Creating from
+the body retains focus while pending and transfers it to the header action if
+settlement would otherwise leave focus on the document.
 
-Project inbox rows and section headers borrow `SidebarRow`: scaled lamp/artwork
-tracks, a shrinkable single-line label and intrinsic metadata. Empty metadata
-consumes no track. Narrow rows reflow the metadata as a whole beneath the label;
-availability stays with visit metadata, not inside the shrinking name. Missing
-artwork retains its slot. `Tree` alone owns disclosure, nesting and compact
-flattening; its selected heading paints the mark outside the row highlight in
-both column and rail. The real-app geometry contract uses the removed/sidebar/
-catalog profiles at 200/298px and 100/125% text in all three themes. It measures
-painted SVGs and lamp bodies, full section names and at least 6ch of project
-names, in addition to the same shared contract on the style scene. The composer
-destination port returns task/session facts separately; the view borrows
-ChevronIcon and ChromeMeta, yielding the task name before the destination
-session. Per-kind offsets, absolute row positioning and replacement row tracks
-are rejected. Conventions are executable owner contracts, not a one-time grep
-sweep: Clock owns instants, the client duration formatter owns elapsed text,
-icon slots take components, FailurePresenter owns targets and outcome tone, and
-shared controls own their geometry. Include reject and accept fixtures so a gate
-catches the problem class without banning legitimate numeric formatting or
-intrinsic layout. Style scenes build failures through the same production
-presenters as the app.
+Projects, Sessions and their section headers pass lamps, labels and feedback to
+`TreeNode`. `Tree` owns the shared row grid and all lane paint; `--tree-indent`
+is both the lane width and the depth step. The client derives lane states from
+the row path even when other rows are unmounted. A row surface borrows both grid
+axes, so hover, focus and selection still include the lamp without owning a
+track. The selection mark remains outside that surface. `SidebarRow` owns the
+artwork slot, shrinkable single-line title and ranked whole metadata. Missing
+artwork retains its slot; availability and visit facts yield independently. The
+real-app geometry contract uses the removed/sidebar/ catalog profiles at
+200/298px and 100/125% text in all three themes. It measures painted SVGs and
+lamp bodies, full section names and at least 6ch of project names, in addition
+to the same shared contract on the style scene. The composer destination port
+returns task/session facts separately; the view borrows ChevronIcon and
+ChromeMeta, yielding the task name before the destination session. Per-kind
+offsets, absolute row positioning and replacement row tracks are rejected.
+Conventions are executable owner contracts, not a one-time grep sweep: Clock
+owns instants, the client duration formatter owns elapsed text, icon slots take
+components, FailurePresenter owns targets and outcome tone, and shared controls
+own their geometry. Include reject and accept fixtures so a gate catches the
+problem class without banning legitimate numeric formatting or intrinsic layout.
+Style scenes build failures through the same production presenters as the app.
 
 Settings owns a two-row page frame: the header stays in flow at its top and one
 `ScrollRegion` fills the remaining row. Its padded content is inside that
@@ -89,7 +108,9 @@ attributes, events and `ref` address the actual viewport. Scrollbar paint is
 `otk` by default or `hidden`; legacy `native` and `thin` inputs select OTK paint
 too. Native artwork is always hidden. The transcript retains its persisted
 default-on opt-out. Hover, drag and scrolling reveal the themed thumb; idle
-hides it. Track and drag use the same proportional geometry. Keyboard and wheel
+hides overlay thumbs. `horizontalTrack="in-flow"` gives a horizontal-only lane,
+such as a Markdown table, a visible track in a separate row only when content
+overflows. Track and drag use the same proportional geometry. Keyboard and wheel
 remain native viewport input. Layout, content and scroll-position owners stay
 with their components. Borrowed VirtualLists do not create another scrollport.
 Component CSS never redeclares scrolling or overscroll policy; the architecture
@@ -128,6 +149,11 @@ Settings borrows discovery's retained pending value and receives the next
 URL/label draft plus edit callbacks from its consumer. It neither owns discovery
 cancellation on unmount nor imports its consumer. Reopening keeps the captured
 operation and editable next input separate, including a working Cancel action.
+
+Form's `control` callback exposes `pendingFieldValue(name)` to read one captured
+text entry only while the local FormIntent is pending, independently of borrowed
+pending feedback. The task name editor exempts the exact captured value from
+discard review only until the intent settles.
 
 `OverflowRow` receives keyed data, required/preferred identities, noninteractive
 measurement content, live content and one overflow-menu callback. Its ordered
@@ -175,8 +201,8 @@ glyphs borrow the theme's UI font and escape it when serializing SVG. Exact
 usage counts and elapsed clocks delegate to the shared client formatters.
 
 `OperationFeedback`, `FieldFeedback` and `PaneState` consume client `Feedback`
-data and callbacks only. OperationFeedback supplies a row inside the caller's
-single joined ComposerNotice. FieldFeedback preserves its empty one-line field
+data and callbacks only. OperationFeedback supplies a `NoticeRow` inside the
+caller's joined `NoticeFrame`. FieldFeedback preserves its empty one-line field
 track or two-line action track in normal flow; callers associate its ID with
 their actual field. Form owns one feedback region after its actions, including
 field failures; native fields borrow that region's ID and retain field-specific
@@ -204,24 +230,22 @@ absent next step has no empty row or replacement advice; all inline and toast
 consumers borrow that same optional-recovery presentation.
 
 FailureContent owns the neutral reason and recovery text, available action and
-initially collapsed DisclosureToggle Details disclosure. Its record placement
-borrows the surrounding row's action/target heading rather than repeating it.
-Standalone feedback retains its heading. DisclosureToggle owns a control-height
-square gutter and the shared disclosure-layout grid: headings, reasons, actions
-and Details labels share its content edge, independently of whether a signal is
-painted. Toast messages borrow that same grid and failure content borrows its
-subgrid without size containment. Record headers borrow the same content gutter;
-TreeIcon keeps its artwork and guide in the native tree-indent cell, with any
-remaining gutter in a trailing track. Error colour belongs to the shared
-FailureSignal stripe, never paragraph paint; Toast instead owns that signal at
-its surface edge. Compact callers and containers at or below 320px show the
-heading and controls, with complete reasons inside Details. The shared
-ScrollRegion bounds expanded details; target labels and diagnostic IDs truncate
-with full-value titles. FeedbackStatus normalizes text-only errors through the
-client presenter too. ConnectionBadge owns the lamp, optional label/action and
-ConnectionStatus grid on every surface. A containing title replaces its label;
-otherwise the single state line shares that label's column. Quiet connection
-copy borrows ChromeMeta.
+initially collapsed Details disclosure. Its record placement borrows the
+surrounding row's action/target heading rather than repeating it. Standalone
+feedback retains its heading. `Disclosure` owns a control-height square gutter
+and the shared disclosure-layout grid: headings, reasons, actions and Details
+labels share its content edge, independently of whether a signal is painted.
+Toast messages borrow that same grid and failure content borrows its subgrid
+without size containment. Record tree feedback can borrow the artwork and label
+tracks directly. Error colour belongs to the shared FailureSignal stripe, never
+paragraph paint; Toast instead owns that signal at its surface edge. Compact
+callers and containers at or below 320px show the heading and controls, with
+complete reasons inside Details. The shared ScrollRegion bounds expanded
+details; target labels and diagnostic IDs truncate with full-value titles.
+FeedbackStatus normalizes text-only errors through the client presenter too.
+ConnectionBadge owns the lamp, optional label/action and ConnectionStatus grid
+on every surface. A containing title replaces its label; otherwise the single
+state line shares that label's column. Quiet connection copy borrows ChromeMeta.
 
 FailurePresenter receives the current view and suppresses that session's target
 on every inline surface; notifications and genuinely cross-session targets keep
@@ -249,15 +273,18 @@ feedback owns the signal, without a second error outline on the chip. StateShape
 owns real SVG fallback artwork for activity, supervision and connection
 indicators; their state definitions name shapes rather than font glyphs.
 
-SessionView never renders acquisition status inside its message flow. It exports
-the transcriptStatus projection; Shell shows it in its existing reserved header
-metadata slot, so loading and paging never displace a message. A load error with
-no messages remains in PaneState. Permission scope and failure Details use the
-same DisclosureToggle, which owns its tracks, gap and inline padding. Tree
-guides end at the junction cell; no box/artwork paints a background mask. Folded
-interval meta borrows ChromeMeta's shared metaList join, also used by
-tool/footer meta. All metadata stays plain muted; failure breakouts own the
-signal.
+SessionView never renders acquisition status inside its message flow. Shell
+routes the published transcript readout to PaneHero on initial acquisition or to
+its reserved header slot while paging and refreshing. PaneHero also owns the
+welcome and project landing presentations. Its grid reserves the context track
+without mounting a paragraph unless context exists. A known empty session uses
+equal transcript and spacer tracks around the same composer dock. A read failure
+notifies separately from the neutral pane state. Permission scope and failure
+Details use the same `Disclosure`, which owns its tracks, gap and inline
+padding. Tree guides end at the junction cell; no box/artwork paints a
+background mask. Folded interval meta borrows ChromeMeta's shared metaList join,
+also used by tool/footer meta. All metadata stays plain muted; failure breakouts
+own the signal.
 
 FailureContent also renders FP1's short retained-record reference without
 repeating the full facts. The session composer injects the existing transcript
@@ -302,10 +329,12 @@ present, rather than reserving a field-feedback track. The primary action
 remains in the question footer even when its pending status lives in the joined
 notice.
 
-CommandProvider can inject `failureOwned(cause)` from the client resource owner.
-Menus, palette and message actions then defer an exactly correlated failure to
-its retained target sink; independent/local failures keep their own in-flow
-feedback. No component infers ownership from error prose or a method name.
+CommandProvider supplies an operation report port. Owners submit typed outcomes
+with their captured targets; menus, palette and message actions do not maintain
+an independent error sink. The client resource owner's `failureOwned(cause)`
+port lets those controls defer an exactly correlated failure to its retained
+target sink. Independent local failures keep their in-flow feedback. No
+component infers ownership from error prose or a method name.
 
 Import from `@otk/ui`. `createUiRegistries()` creates empty `tools`, `parts`,
 `prompt`, `dialogs`, `panels`, `takeovers` and legacy `docks` collections.
@@ -313,6 +342,10 @@ Choose feature-owned `register*` functions in your composition root, then
 provide the collection through `UiProvider`. Registration rejects duplicate IDs;
 distinct consumers have independent collections. Register before mounting.
 Registries import no implementations.
+
+`DisclosuresProvider` mounts the client disclosure owner. The shell passes its
+live owner; standalone consumers mount the same provider at their root with one
+`createDisclosures` instance for that scene's lifetime.
 
 `tools.register(name, Component)` receives `ToolProps`: the live protocol call,
 display preferences, width, directory, waiting state and an injected child-open
@@ -368,12 +401,11 @@ the same work fold. Reply metadata combines contiguous source parts for one
 whole-reply copy.
 
 `frame: "transcript"` places a contributed part outside the ordinary message
-bubble, preserving adjacent normal content in its own frame even in mixed
-messages. Compaction owns that declaration and renders a shared DividerLabel:
-"Compacting..." for a pending request and "Session compacted" afterward. The
-generic message view dispatches no concrete part kinds. Part renderers receive
-the client projection's optional `pending` input; the summary reply retains its
-normal rendering.
+bubble without dispatching concrete part kinds in the message view. Native
+boundary entries are top-level in the transcript; in-reply boundary parts reuse
+`Boundary`. The client `boundaryView` owns lifecycle and presentation facts.
+`DotRail` owns the dotted trail used by both the boundary and the composer. The
+`record` disclosure retains `boundary:<key>` and `boundary:<key>:more`.
 
 Shared message framing separates `userBubble` presentation from `prompt` action
 eligibility. Only ordinary user prompts get bubbles. Neutral `context` records
@@ -410,12 +442,12 @@ Unfinished assistant replies end with a thin in-flow glimmer beneath their last
 content and before metadata. The grouped reply's completion clock owns its
 lifetime, so continued backend steps share one indicator and terminal replies
 have none. A native record its plugin reports as running (`state.facts.active`,
-e.g. a compaction summary still being written) ends with the same indicator. The
-transcript keeps one per active turn: an unfinished reply owns it, otherwise the
-turn's newest active record does. OS reduced motion and the persisted Animations
-off preference replace the shimmer with quiet “response in progress” text
-between flowing rules. The same named status remains available to assistive
-technology in either mode.
+e.g. a scheduled retry) ends with the same indicator. An active compaction uses
+its boundary lamp and rail instead. The transcript keeps one per active turn: an
+unfinished reply owns it, otherwise the turn's newest active record does. OS
+reduced motion and the persisted Animations off preference replace the shimmer
+with quiet “response in progress” text between flowing rules. The same named
+status remains available to assistive technology in either mode.
 
 The plain `activeProgressRecord` projection borrows canonical `queuedIDs`, so
 queued input cannot hide the active record. Real user boundaries, missing source
@@ -444,7 +476,12 @@ lookups. This reply uses canonical working time and completed endpoints; Session
 now is explicitly the live session's supervision. Unknown timing stays unknown.
 Hover/focus detail, click pinning, anchoring and dismissal belong to Popover,
 not the pill. Available session/model facts retain their scope; a session click
-uses the same guarded navigation as the existing Open task action.
+uses the same guarded navigation as Open helper. Row previews use Popover's
+native below-first placement, flip above when clipped, and own clicks on their
+painted face. Touching edges bridge pointer travel between anchor and preview;
+leaving both by pointer or focus dismisses it. The Agent and Session fields use
+session facts, not the trigger label or a raw ID. Session now reports own
+execution evidence rather than treating a cleared attention lamp as idle.
 
 Reply footers show outcome instants independently of working-duration
 availability. A native `outcomeTime` is shown in local time for success, failure
@@ -454,33 +491,34 @@ retaining positive measured numbers but never presenting a provisional zero as
 Worked for 0s. Only explicit unknown evidence uses the shared unknown label.
 Reply footers also show model-call count, charged turn tokens and
 backend-reported cost after working time. Footers and opened detail bind the
-adapter's whole-turn result. The footer alone presents reply working time;
-work-log headers always say Work log and show category counts, never a second
-duration or counting cue. Entity previews and usage tables pass the same client
-timing presentation through TimeValue unchanged; Time columns request the
-presenter's bare-value form rather than stripping the fact's wording. There is
-no loaded-page turn timing fallback; missing turn evidence stays counting until
-digested; explicit unknown timing says Time unknown with the adapter's
-explanation on hover. The shared Popover's hover/focus preview reveals an
-ordered per-call table: existing tool labels or answered, full prompt Context,
-five token categories, reported cost and time. New input is the uncached part; a
-footnote explains New input + Cache read + Cache write = Context. The Total row
-sums calls' Context and retains category tokens and catalog-priced costs;
-unknown category prices show token counts only. Category pricing is provided by
-the framework-free reply usage owner, never reconstructed in the view. Display's
-persisted Show cost toggle defaults on; turning it off hides all footer/detail
-and context-meter cost figures while retaining tokens. Popover's generic wide
-size accommodates comparison tables; it continues to own native anchoring,
-available-side viewport bounds, dismissal and keyboard focus return. Hover/focus
-previews have no native title tooltip; their accessible trigger label and linked
-detail description are supplied by that same owner. Click-only controls retain
-their name tooltips. ShellPorts exposes the same framework-free usage owner to
-registered panel adapters. The Sessions adapter reads keyed index digests for
-the selected project's sessions; rows present total.cost as quiet trailing
-metadata using the shared cost formatter, including known zero. Show cost also
-hides these amounts and their accessible labels. Footers, rows and meter never
-sum transcript pages; unavailable metadata stays unknown while content remains
-usable.
+adapter's whole-turn result. The footer shows one agent fact per distinct agent.
+The Work strip above it shows action counts or the active run's elapsed time,
+not reply working time; it opens that reply's work in the right panel. The
+panel's turn header reads the same working-time presentation as the footer.
+Entity previews and usage tables pass the same client timing presentation
+through TimeValue unchanged; Time columns request the presenter's bare-value
+form rather than stripping the fact's wording. There is no loaded-page turn
+timing fallback; missing turn evidence stays counting until digested; explicit
+unknown timing says Time unknown with the adapter's explanation on hover. The
+shared Popover's hover/focus preview reveals an ordered per-call table: existing
+tool labels or answered, full prompt Context, five token categories, reported
+cost and time. New input is the uncached part; a footnote explains New input +
+Cache read + Cache write = Context. The Total row sums calls' Context and
+retains category tokens and catalog-priced costs; unknown category prices show
+token counts only. Category pricing is provided by the framework-free reply
+usage owner, never reconstructed in the view. Display's persisted Show cost
+toggle defaults on; turning it off hides all footer/detail and context-meter
+cost figures while retaining tokens. Popover's generic wide size accommodates
+comparison tables; it continues to own native anchoring, available-side viewport
+bounds, dismissal and keyboard focus return. Hover/focus previews have no native
+title tooltip; their accessible trigger label and linked detail description are
+supplied by that same owner. Click-only controls retain their name tooltips.
+ShellPorts exposes the same framework-free usage owner to registered panel
+adapters. The Sessions adapter reads keyed index digests for the selected
+project's sessions; rows present total.cost as quiet trailing metadata using the
+shared cost formatter, including known zero. Show cost also hides these amounts
+and their accessible labels. Footers, rows and meter never sum transcript pages;
+unavailable metadata stays unknown while content remains usable.
 
 `TurnUsage` receives a cheap nullable turn summary and injected
 detail/open/close ports. Its preview keeps one Model calls scroll/focus region
@@ -564,12 +602,12 @@ disposes it. History/editor/clear content replacement shares
 explicit Default. Prompt model and history compatibility modules re-export the
 plain client transforms/projections.
 
-The prompt textarea uses native content sizing, retaining its 48px minimum and
-growing in 24px prose lines to the component's named 240px cap. It then scrolls
-internally with the caret; deleting text or clearing a sent draft shrinks it.
-The footer stays in flow beneath the input as the dock gives space back to the
-transcript above. Editor/history replacements use the same textarea value path,
-and automatic sizing has no manual resize grip or per-caller sizing logic. The
+PromptText displays the draft as prose runs and atomic inline pills. It owns the
+browser selection, not draft text. Cancellable native edits become draft-writer
+intents; IME commits the composition event data once and redraws the surface.
+Draft edit history never restores browser markup. The editable text grows from
+48px to 240px in 24px prose lines and scrolls internally above the in-flow
+footer. Editor, history and Recall all re-render the draft owner's value. The
 Send control stays mounted in its shared geometry for empty, pending, offline,
 unsupported and attachment-blocked drafts. It is disabled with its actual reason
 in its tooltip and accessible description. This primary-action exception does
@@ -584,11 +622,17 @@ blocked or pending draft. Native request replies are additionally admitted once
 per request by the connection, whatever the view lifetime. Running turns keep
 Send and today's native delivery.
 
-Image uploads contribute independent chips: one contained thumbnail beside the
-label and explicit remove button, without inserting a textarea token. Shared
-draft transforms preserve them across text/editor changes; normal image-only
-drafts are sendable. New history image entries do not manufacture text markers,
-and history bytes retain their lazy send-time resolution.
+Image uploads contribute independent pills in the tray: one contained thumbnail
+beside the label and explicit remove button, without inserting a text token.
+Shared draft transforms preserve them across text/editor changes; normal
+image-only drafts are sendable. New history image entries do not manufacture
+text markers, and history bytes retain their lazy send-time resolution.
+
+The Images panel borrows the selected prompt's attachment port. Its preview and
+dialog use the same Add to prompt action: the selected session's Drafts writer
+adds a pending pill before its image bytes are read. A pending or completed copy
+of the same history part is not offered twice. The dialog returns focus to the
+captured composer only if that composer is still current.
 
 `registerFilePart` renders source-bearing image parts as contained thumbnail
 buttons; other files keep the existing chip. Consumers also select
@@ -599,7 +643,10 @@ original aspect ratio and semantic role radii in both themes. Image buttons
 expose content-scoped native IDs across rendering lifetimes. Dialog captures the
 opening control's ID before showing the modal and resolves the current element
 at close; controls without an ID retain connected-node focus return. Feature
-content supplies no dialog-close focus handler.
+content supplies no dialog-close focus handler. File and image previews borrow
+attention without resetting the composer's visibility, so dismissal can return
+to their opener. A form that obscures the composer still permits autofocus on
+reveal.
 
 Features may contribute `settings()` content to the existing footer and one
 `selection(draft)` projection. `PromptContext.nextSelection()` reads that shared
@@ -634,10 +681,10 @@ agent/model, matching its wire projection. Unknown catalog metadata preserves
 and displays a restored variant rather than silently dropping it. Palette-native
 slash execution shares the same readiness and projection.
 
-`ChoiceFrame` in FormField owns the bordered label/detail frame for ordinary,
-custom-answer and typed-form choices. It imports its own paint, binds selection
-through the shared state class, and accepts an editor and a trailing accessory.
-QuestionDock supplies behaviour only; it no longer activates option styling.
+`FormChoices` owns the shared list border and row dividers. `ChoiceFrame`
+renders each option with a leading mark and inline label/detail or editor, binds
+selection through the shared state class and accepts a trailing accessory.
+QuestionDock supplies values and intents, not another choice presentation.
 
 `ListPicker` is the shared, data-injected interaction component inside
 `Popover`: typed groups/items/values, selected key, optional
@@ -686,14 +733,16 @@ remain unmuted. The client supplies both applied values and selected variant
 row; choosing Default can show a configured variant while the Default row
 retains its pointer and names that applied value in secondary text.
 
-`registerAutoApprovePrompt` contributes a28px Auto-approve shield, selected
+`registerAutoApprovePrompt` contributes a 28px Auto-approve shield, selected
 before the variable-width pickers in application composition to lead the footer.
 Its enabled state uses the theme's action-text accent through the shared
 `toggle({on})` binding: `is-on` and `aria-pressed`, without selection marks. Its
-accessible name and state tooltip remain stable. The shell selects the same
-server-owned approval resource for session ports, tabs and panels.
-`permission.auto` captures its writable session at invocation, has the
-Mod+Shift+A binding and remains discoverable in palette/Keys; enabling asks
+accessible name remains stable. The shield menu chooses Use project setting,
+Auto-accept, or Always ask for the root session and its helpers. The project
+default is edited in Project settings; native rules always take priority. The
+shell selects the same server-owned approval resource for session ports, tabs
+and panels. `permission.auto` captures its writable session at invocation, has
+the Mod+Shift+A binding and remains discoverable in palette/Keys; enabling asks
 before superseding dirty permission feedback. The browser never runs an approval
 loop or clears the form optimistically. Helpers remain read-only and inherit
 their session's policy. Auto policy is shown only by the composer footer, with
@@ -709,8 +758,9 @@ panel registry. Its thin adapter forwards idempotent selection to the client
 owner through an identity-bound mounted Activity lease; unmount releases it. Row
 titles borrow `ShellPorts.entry(server,id)`, never a full-index search.
 PermissionActivity receives data/actions, shows manual and automatic reply
-outcomes with the same PermissionSummary as approval surfaces, and offers
-earlier-page loading. The panel host knows no permission implementation.
+outcomes with the same PermissionSummary as approval surfaces and the deciding
+rule for automatic replies, and offers earlier-page loading. The panel host
+knows no permission implementation.
 
 The add-project adapter binds the client `createProjectPicker` owner to selected
 sidecar/welcome metadata and typed scan/add RPC ports. The owner holds scan
@@ -728,52 +778,58 @@ RevertGroup borrows Tree/ActivityGroup's tracks without adding an inset.
 `ComposerTakeovers` mounts capability-available components; they read session
 state from context and construct their own UI. Optional feature-owned
 `active(session)` predicates suspend the ordinary composer while attention owns
-its area. The prompt's draft and intrinsic track survive the takeover. Runtime
-chrome uses structural tracks: helper presence uses a reserved control-height
-track, and every composer notice occupies normal flow above the input. Notice
-arrival resizes the transcript instead of covering its newest records; the
-existing viewport owner keeps a following transcript at its tail. Overflowing
-takeovers keep their bounded presentation. Revert records belong to the
-transcript, not a composer overlay. Breadcrumbs stay in one measured row and
-fold optional controls under pressure. RecordList owns record spacing and
-supplies topology to the shared Tree; views borrow canonical span identities and
-retained disclosure state rather than regrouping mounted neighbours. Background
-intervals share one outer conversation gap and compact internal record rhythm,
-including actionable breakouts. Their folded line is plain muted meta text with
-producer-owned counts and client-owned failure wording, no Activity prefix or
-time range. Footer-borrowed successful completions never add a title count.
-Successful completion-only intervals borrow a footer junction instead of adding
-a status row; direct reveal opens the same retained interval. Read-only helper
-transcripts mount those same attention owners; only prompt submission is
-unavailable. With no active takeover, helpers mount no empty composer. That same
-owner provides composer availability to takeover headers, so draft-kept copy
-appears only when the open session offers a composer. Permission docks and
-notifications share RequestAge presentation and the client's requestIdle
-formatter/resumption threshold, using the asking session's activity clock rather
-than request age. Permission and question surfaces replace the composer with a
-raised, bordered, 20px-radius Takeover and a common blocked-light header.
-Consumer-supplied session location names the project/task; question tabs/options
-use shared underline/pointer primitives. Static keyboard hints are in titles,
-Keys and the palette, not the surface. Question step/collapse changes focus a
-visible option or review action; leaving an own-answer field focuses Answer.
-Arrival does not focus an answer action. Takeover layout sections are
-programmatic-only landmarks, not Tab stops. The prompt restores its own input
-when a takeover releases focus to the document, while preserving focus the
-reader moved elsewhere. Shared focus paint admits semantic controls and
-explicitly marked visible content (message/date reveals), never layout wrappers
-or programmatic-only targets, including browser-focusable scroll containers.
-Actual keyboard controls retain visible focus. The composer's rounded border
-owns focus-within rather than a second textarea rectangle; own-answer input
-focuses its visible row. ComposerTakeovers delegates field paint through
-`--prompt-input-outline`; without that enclosing box, a standalone Prompt
-retains its own field focus outline. Permission takeovers and notification
-toasts share one PermissionSummary: exact tool, command/working directory, edit
-file paths/counts or generic target and requested patterns. Notification
-enrichment carries the neutral request alongside its originating action through
-the hub's opaque detail port. A permission-owned adapter supplies injected toast
-content; the generic hub and toast host know no permission schema. Permission
-and question owners preserve dirty state through reconnects. The legacy `Docks`
-API remains independently reusable for existing consumers.
+its slot. The prompt stays mounted but hidden and inert; its draft and intrinsic
+size return when the takeover releases the slot. Runtime chrome uses structural
+tracks: helper presence uses a reserved control-height track, and every composer
+notice occupies normal flow above the input. Notice arrival resizes the
+transcript instead of covering its newest records; the existing viewport owner
+keeps a following transcript at its tail. Takeovers also occupy normal flow in
+the shared composer slot. The dock's entire in-flow allocation, including its
+chrome and insets, takes at most half the session view for a single takeover.
+Concurrent takeovers each have that cap so one cannot consume the other's
+response body. In both layouts the transcript takes the remaining space and
+overflow scrolls in the Surface body. Revert records belong to the transcript,
+not a composer overlay.
+
+Breadcrumbs stay in one measured row and fold optional controls under pressure.
+RecordList owns record spacing and supplies topology to the shared Tree; views
+borrow canonical span identities and retained disclosure state rather than
+regrouping mounted neighbours. Background intervals share one outer conversation
+gap and compact internal record rhythm, including actionable breakouts. Their
+folded line is plain muted meta text with producer-owned counts and client-owned
+failure wording, no Activity prefix or time range. Footer-borrowed successful
+completions never add a title count. Successful completion-only intervals borrow
+a footer junction instead of adding a status row; direct reveal opens the same
+retained interval. Read-only helper transcripts mount those same attention
+owners; only prompt submission is unavailable. With no active takeover, helpers
+mount no empty composer. That same owner supplies the open session's draft
+presence, so draft-kept copy appears only while an unsent draft is retained.
+Permission docks and notifications share RequestAge presentation and the
+client's requestIdle formatter/resumption threshold, using the asking session's
+activity clock rather than request age. Permission and question surfaces replace
+the composer with a raised, bordered, 20px-radius Takeover and a common
+blocked-light header. Consumer-supplied session location names the project/task;
+question tabs/options use shared underline/pointer primitives. Static keyboard
+hints are in titles, Keys and the palette, not the surface. Question
+step/collapse changes focus a visible option or review action; leaving an
+own-answer field focuses Answer. Arrival does not focus an answer action.
+Takeover layout sections are programmatic-only landmarks, not Tab stops. The
+prompt restores its own input when a takeover releases focus to the document,
+while preserving focus the reader moved elsewhere. Shared focus paint admits
+semantic controls and explicitly marked visible content (message/date reveals),
+never layout wrappers or programmatic-only targets, including browser-focusable
+scroll containers. Actual keyboard controls retain visible focus. The composer's
+rounded border owns focus-within rather than a second textarea rectangle;
+own-answer input focuses its visible row. ComposerTakeovers delegates field
+paint through `--prompt-input-outline`; without that enclosing box, a standalone
+Prompt retains its own field focus outline. Permission takeovers and
+notification toasts share one PermissionSummary: exact tool, command/working
+directory, edit file paths/counts or generic target and requested patterns.
+Notification enrichment carries the neutral request alongside its originating
+action through the hub's opaque detail port. A permission-owned adapter supplies
+injected toast content; the generic hub and toast host know no permission
+schema. Permission and question owners preserve dirty state through reconnects.
+The legacy `Docks` API remains independently reusable for existing consumers.
 
 Context part renderers receive their original canonical message clock through
 `recordTime`. The fallback shows it, including milliseconds and the local zone,
@@ -796,16 +852,18 @@ through the command hub. Every invocation owns its mounted content, input,
 dismissal and close callbacks, even when opening the same dialog ID again. It
 returns an identity-bound close handle, so a stale completion or feature
 teardown cannot close a replacement dialog. Command, keymap, theme, editor and
-add-project features own their registrations. `DialogHost` wraps every
-registration in the native `Dialog` owner; optional `commandId` preserves
-feature close IDs and `dismiss(input, close)` routes dismissal through feature
-state when needed; its close callback is bound to that invocation and remains
-safe after asynchronous confirmation or replacement. Palette likewise invokes
-its injected `onClose` after a successful action rather than requiring a
-host-generated command. Content never creates a second dialog, title or card.
-The internal `Surface` owns boundary, paint, padding and title/body/action flow;
-only `Dialog`, `Popover`, `Menu`, `Toast` and `Takeover` specialisations may
-consume it. `Popover` owns native top-layer anchoring and outside-click/Escape
+add-project features own their registrations. `DialogHost` mounts one native
+`Dialog` frame; only its registered content and actions change per invocation.
+X, Escape and the backdrop use the same dismissal request. The feature supplies
+dirty and pending callbacks; the frame presents discard review in place and
+rejects dismissal during a pending destructive action. Optional `commandId`
+preserves feature close IDs, and `dismiss(input, close)` runs after consent when
+the feature needs its own close semantics. Palette likewise invokes its injected
+`onClose` after a successful action rather than requiring a host-generated
+command. Content never creates a second dialog, title or card. The internal
+`Surface` owns boundary, paint, padding and title/body/action flow; only
+`Dialog`, `Popover`, `Menu`, `Toast` and `Takeover` specialisations may consume
+it. `Popover` owns native top-layer anchoring and outside-click/Escape
 dismissal, `Menu` supplies a normal-flow item column and `Toast` supplies the
 card in the fixed notification stack. Overlay tokens and the
 content/popover/dialog/toast layer scale live in `theme.css`. Fieldsets and
@@ -852,12 +910,12 @@ SessionView; Message exposes a reveal control that scrolls and focuses its own
 bubble, while the viewport suspends tail following for that explicit navigation.
 No panel reads another component's DOM or maintains a second transcript store.
 
-Sessions and Timeline use the same `ListRow` frame: shared 30px height,
-selection pointer, highlight bounds, padding and leading/label/trailing slots.
-Consumers inject content and callbacks. Timeline's trailing slot borrows the
-same persistent MessageFooter as the transcript, with no clock/action hover
-swap. Action hit targets do not move, and the label has no independent inset
-hover highlight.
+Projects, Sessions, and Timeline use `SidebarRow` for the row track, highlight,
+and inner gutters. `TreeNode` owns the selection pointer and indentation;
+Projects and Sessions both supply flat tree paths. Consumers inject content and
+callbacks. Timeline's meta slot borrows the same persistent MessageFooter as the
+transcript, with no clock/action hover swap. Action hit targets do not move, and
+the label has no independent inset hover highlight.
 
 ListRow's `--list-row-height` is also its editing control track. Primary
 leading, input and trailing slots share that track while validation prose wraps
@@ -896,11 +954,12 @@ One root-shared position owner in `viewport.ts` alone writes the viewport's
 scroll position. Every borrowed window registers identity geometry from
 `createWindow` and requests layout/reveal/restoration intents; it never restores
 the root independently. `followViewport` is an intent facade over that same
-owner. The owner retains anchored identity through measurement transactions,
-distinguishes native clamping from newer input, and follows the physical bottom
-only while follow intent is active. Frame/hunk scopes distinguish sibling
-collections without duplicating geometry math. Scrollbar input calls that same
-position owner's input port, including anchor capture and navigation
+owner. Its intent is Follow, Read at a painted identity, or Navigate to an
+explicit target. Only scoped reader input, navigation, accepted own send, or
+opening a selection can replace the intent. Native clamps and owner echoes are
+geometry notifications, never reader input. Frame/hunk scopes distinguish
+sibling collections without duplicating geometry math. Scrollbar input calls
+that same position owner's input port, including anchor capture and navigation
 cancellation. Thumb paint consumes committed scrollTop/contentHeight in the
 revisioned snapshot, never provisional virtual estimates. Message's exposed
 reveal control focuses its visible bubble after owner-controlled positioning.
@@ -917,15 +976,18 @@ and retirement cancel it, including late readiness. SessionView registers
 an absolute overlay inside a relative transcript wrapper, centred at its bottom
 edge with one `--jump-bottom-inset`. Composer/takeover content stays outside
 that wrapper, so the control never covers it. The live transcript's block rhythm
-supplies its only tail gap; there is no additional scrollport inset after a
-reply. Delivery feedback joins that flow only while a receipt needs a visible
-status. Hidden or shown, the jump control reserves no layout space and never
-changes transcript/composer geometry. It appears only more than one viewport
-from the bottom; temporary coverage of transcript text is permitted there. Only
-the visible button accepts pointer input; the lane passes it through. The
-existing icon button borrows menu/popover background, border, foreground and
-shadow tokens, so its raised surface separates the arrow from underlying text
-without introducing paint tokens or changing its geometry.
+supplies its tail gap. The viewport can temporarily bridge a natural range
+shortfall only for the measured extent of revision-proven live rows inserted
+ahead of the same painted prompt. Older pages, baseline repairs, focus and
+layout cannot earn that extent. Natural growth or reader input retires it.
+Delivery feedback joins that flow only while a receipt needs a visible status.
+Hidden or shown, the jump control reserves no layout space and never changes
+transcript/composer geometry. It appears only more than one viewport from the
+bottom; temporary coverage of transcript text is permitted there. Only the
+visible button accepts pointer input; the lane passes it through. The existing
+icon button borrows menu/popover background, border, foreground and shadow
+tokens, so its raised surface separates the arrow from underlying text without
+introducing paint tokens or changing its geometry.
 
 The same viewport intent owner admits return-anchor acquisition through
 `restore(ready, apply)`. Later latest/reveal/input or retirement aborts its
@@ -959,8 +1021,18 @@ boundary joins its deferred DOM reconciliation to the same geometry commit. The
 root's shared flow observer also commits DOM-content mutations outside window
 rows, such as loading/control replacement, before another task can observe an
 uncompensated flow. It shares flow leases and the same position application;
-ResizeObserver retains font/CSS size ownership. Neither observer changes reader
-intent or bypasses pending measurement leases.
+ResizeObserver retains font/CSS size ownership. When the viewport box resizes,
+the owner can compensate an unchanged, committed Follow tail during resize
+delivery. Neither observer changes reader intent or bypasses pending measurement
+leases for settlement.
+
+On opening, the viewport owner drains range demand and measurements before
+choosing a position. It restores only a connected, measured, nonzero anchor;
+otherwise, once a tail is acquired, it retires the anchor and follows the native
+scroll extent. Following does not depend on the last logical row mounting. The
+paint witness uses that owner's settled geometry; a held page can paint while
+native acquisition replaces it, but a blank intermediate measurement cannot
+replace the viewport with a failure notice.
 
 Reader displacement marks source transfer pending even when the target rows have
 not materialized and no measurement barrier has started yet. The old attachment
@@ -1013,19 +1085,19 @@ keyboard intent starts another. Selection, search and membership can therefore
 change without retaining stale interactive rows, while automatic changes remain
 held during a live choice.
 
-`SidebarRail` is the shared frame for both collapsed sides: one 48px rail, 52px
-corner reservation, leading controls, scrolling body and optional footer. The
-shared `--rail-width`, `--chrome-header-height` and `--control-size` tokens own
-those dimensions and compact controls; corner clearance derives from the control
-size. Collapsed width belongs to the rail's CSS, never a second numeric view
-policy. Expanded width defaults and validated bounds come from protocol's
-immutable `SHELL_WIDTHS`, also consumed by ARIA, keyboard and pointer resizing.
-ProjectInbox also uses this frame when expanded. Search stays in its expanded
-vertical slot above the project lights; collapsing never moves their y
-positions. The right rail stacks available registered panel icons with vertical
-selection; activating one atomically selects and opens that panel through
-`onLayout`. Its selected content unmounts when collapsed; retained interaction
-belongs to the feature's framework-free scope owner.
+`SidebarRail` is the shared frame for both sides: one 48px rail when collapsed,
+a 52px header, leading controls, body and optional footer. The shared
+`--rail-width`, `--chrome-header-height` and `--control-size` tokens own those
+dimensions and compact controls. Header controls sit in flow. Collapsed width
+belongs to the rail's CSS, never a second numeric view policy. Expanded width
+defaults and validated bounds come from protocol's immutable `SHELL_WIDTHS`,
+also consumed by ARIA, keyboard and pointer resizing. ProjectInbox also uses
+this frame when expanded. Search stays in its expanded vertical slot above the
+project lights; collapsing never moves their y positions. The right rail stacks
+available registered panel icons with vertical selection; activating one
+atomically selects and opens that panel through `onLayout`. Its selected content
+unmounts when collapsed; retained interaction belongs to the feature's
+framework-free scope owner.
 
 `Shell({ theme, api, policy? })` binds `createShellState({api, policy?})` and
 composes the reusable three-region shell with selected UI registrations. The
@@ -1055,33 +1127,33 @@ validation/save/broadcast. No control constructs a whole-layout replacement from
 props. `ProjectTabs` consumes the public client tabs model,
 server/project-scoped task actions and injected guarded navigation. It renders
 task/phantom/preview tabs, the data-only `TaskTrail` and reported usage, using
-8px status lights. Shell-owned 28px corner toggles stay at a shared 12px offset
-across full/rail and right-open/closed layouts; each top bar reserves the corner
-zone. The 52px centre bar contains quiet task pills and injected Display
-options. `TaskTrail` renders the canonical model's ancestry only, with clickable
-titles and chevron boundaries. Shared `OverflowRow` measures matching inert
-content for full and whole-first-word/fitting-tail compact states, preserving
-every ancestor. The composer's `Subagents` control renders that model's separate
-D66 helper set once: lamps and titles left, shared duration-owner values right,
-with navigation and existing Stop admission. `LiveWork` displays shell jobs
-only. Reported usage fills the context bar against the reporting model's catalog
-context window; unknown windows show tokens without an invented denominator or
-bar. The inbox has 32px rows, hover-revealed menus, Search and a compact
-settings/keys/server footer; Sessions has 30px rows and CSS child guides. Chrome
-uses the shared selection pointer/underline, and shortcuts remain in tooltips,
-Keys and the palette. `registerTaskDialogs` contributes its name editor to the
-dialog host. Tabs have no per-tab menu; their owner-scoped commands and
-package-internal task handlers retain pin, naming, moving, adding and closing
-actions independently of presentation. Project rows own selection around their
-flowing open button and trailing cell. That cell reserves visit time and menu
-trigger in the same grid cell, revealing the trigger on hover or focus without
-shifting content or positioning it over the row. `session.preview` and
-`session.pin` are guarded command ports for the Sessions panel; preview
-replacement cannot remove required activity tabs. `ProjectSessions` consumes the
-framework-free client hierarchy and injected open/pin/create actions. The
-shell's existing navigation guard protects draft/attention input, including
-same-event slash navigation and browser history. Project-only URLs support empty
-projects. Opening or acting resets visits; a loaded viewed session records seen.
+8px status lights. Shell injects the corner controls into the panel headers,
+where they share the header centerline in either layout. The 52px centre bar
+contains quiet task pills and injected Display options. `TaskTrail` renders the
+canonical model's ancestry only, with clickable titles and chevron boundaries.
+Shared `OverflowRow` measures matching inert content for full and
+whole-first-word/fitting-tail compact states, preserving every ancestor. The
+composer's `Subagents` control renders that model's separate D66 helper set
+once: lamps and titles left, shared duration-owner values right, with navigation
+and existing Stop admission. `LiveWork` displays shell jobs only. Reported usage
+fills the context bar against the reporting model's catalog context window;
+unknown windows show tokens without an invented denominator or bar. The inbox
+has 32px rows, hover-revealed menus, Search and a compact settings/keys/server
+footer; Sessions has 30px rows and CSS child guides. Chrome uses the shared
+selection pointer/underline, and shortcuts remain in tooltips, Keys and the
+palette. `registerTaskDialogs` contributes its name editor to the dialog host.
+Tabs have no per-tab menu; their owner-scoped commands and package-internal task
+handlers retain pin, naming, moving, adding and closing actions independently of
+presentation. Project rows own selection around their flowing open button and
+trailing cell. That cell reserves visit time and menu trigger in the same grid
+cell, revealing the trigger on hover or focus without shifting content or
+positioning it over the row. `session.preview` and `session.pin` are guarded
+command ports for the Sessions panel; preview replacement cannot remove required
+activity tabs. `ProjectSessions` consumes the framework-free client hierarchy
+and injected open/pin/create actions. The shell's existing navigation guard
+protects draft/attention input, including same-event slash navigation and
+browser history. Project-only URLs support empty projects. Opening or acting
+resets visits; a loaded viewed session records seen.
 
 `createIndex`, `createSession`, `createSidecars` and `solidState` bind the
 framework-free client models to Solid stores. Connection options, including the
@@ -1132,32 +1204,35 @@ travel and re-entry retain the preview. Keyboard focus and explicit opening
 bypass the hover delay. Reduced motion does not change either interaction
 deadline.
 
-`TreeNode` owns the Explorer-style dotted connectors, square SVG +/- junction,
-header, optional feedback track and lazy body grid. Feedback grows below the
-header instead of moving its junction away from the row's lamp. `TreeItem`
-supplies last-child and direction facts, including across virtual record
-boundaries; outgoing branches mirror that same grid. Disclosure state and
-callbacks remain in the existing interaction owner. `TreeGuide` borrows the same
-junction cells for already-expanded virtual session hierarchies, using plain
-client `treePaths` rather than mounted neighbours. No component paints a second
-nesting rail or elbow. Horizontal levels use the named 19u tree indent,
-independent of row height, with the named 9u box size and half-cell dotted
-stubs. Outgoing grids reverse their tracks and header flow, never text
-direction. `TreeIcon` owns the leading artwork slot and the downward child rail;
-callers inject their lamp or kind artwork. The child junction is aligned with
-that parent icon, not its disclosure box. TreeIcon never invents artwork: it
-renders the caller's semantic kind icon or lamp, or an empty slot when there is
-none. Body-only leaf content needs no icon or disclosure. Header and body
-factories borrow ContentSlot so record updates retain the mounted preview
-lifetime.
+`TreeNode` owns the Explorer-style lane grid for both flat and nested rows.
+Callers inject artwork, label, trigger, feedback and body content; only Tree
+positions those slots. `TreeItem` supplies nested topology, including across
+virtual record boundaries. Flat lists supply explicit client `treePaths`. The
+same client `laneStates` paints both. `--tree-indent` is both the 19-unit lane
+width and depth step. A child's junction occupies its parent's artwork lane.
+Regions are not indented; row gaps carry the active continuation lanes. Outgoing
+branches reverse tracks, not text direction. Feedback extends the lanes below
+the first line without moving its junction. Disclosure choices and callbacks
+stay in the existing interaction owner. Factories borrow ContentSlot so record
+updates retain mounted content.
 
-DisclosureToggle owns that SVG artwork, keyboard expansion and one button.
-TreeNode's toggleHeader associates its decorative junction label with the
-header's single native button. The button keeps its text and focus target;
-clicking the box activates that same control, without a hit-area overlay or a
-second tab stop. Sibling entity/navigation controls remain independent. Feedback
-resets branch and direction context. Standalone failure disclosures borrow only
-DisclosureToggle, never the tree's topology or connectors.
+`Disclosure` binds transcript and failure folds to the client disclosure owner
+by kind and identity (2.114). `BoundDisclosure` borrows the same binding when a
+tool command, membership projection or Source lease also needs it. Native record
+Details use the record's generation and placement, not the identity of its
+current failure projection. One native button owns the glyph, keyboard, focus
+and always-mounted ARIA region. For transcript labels, TreeNode places the box,
+artwork and caption on its lane subgrid and starts the child branch at the box;
+sibling actions and facts remain independent. Standalone folds use Disclosure's
+own layout, not the tree lanes.
+
+Use the shared `Disclosure` or `BoundDisclosure` for any new fold; use the
+existing pane/terminal adapters or `Popover` for surface triggers. A consumer
+can place a trigger with layout slots and publish child eligibility, but does
+not add `aria-expanded`, a custom box or a second expanded signal. For an
+anchored picker, read expansion from Popover's published control handle, not
+from `onOpen`/`onClose` mirrors. D85 S9 checks this on the staged tree and in
+G0.
 
 Project branches come from the client's server-scoped topology projection. Their
 boxes precede lamps and names. Per-project collapse intents persist in
@@ -1181,7 +1256,7 @@ rule after them. ChromeMeta owns the visit clock's exact `--text-meta` size,
 `--otk-fg-3` colour and weight 400, including inside buttons. Reply clocks,
 record summaries/counts, running-work elapsed time and project annotations use
 that same owner. Project metadata borrows SidebarRow's intrinsic metadata slot
-and reflows below the label under pressure. Counts and annotations have no
+and yields as whole facts under pressure. Counts and annotations have no
 parentheses. The hierarchy projection supplies artwork eligibility, never
 section-local depth.
 
@@ -1190,14 +1265,13 @@ interval header's plain muted category count. MetaRow owns the single-line gap
 track shared with MessageFooter. Work and interval frames both borrow that row.
 Its measured optional controls retain intrinsic width and are hidden and inert
 as whole items when they cannot fit; the primary label truncates first.
-Measurement frames are inert and hidden from accessibility. RecordKinds borrows
-the meta DisclosureToggle variant: no button padding, ChromeMeta weight and
-shared +/- artwork for its open/closed state. `RecordKinds` borrows the client's
-`foldRecords` projection and the transcript's retained category choices. Folding
-changes only rendered membership: native identities, chronology, details and
-Source remain intact. The count reveals every record; Settings supplies each
-category's default independently of explicit choices and record-body disclosure.
-Failure, pending and active facts remain visible.
+Measurement frames are inert and hidden from accessibility. `RecordKinds` uses
+the shared meta disclosure and the client's `foldRecords` projection. Each count
+controls its category in the named membership region; it does not regroup
+records or change their individual fold choices. A Work category can return
+focus to its count when a default change removes the focused record. Settings
+supplies the default independently of explicit choices and record-body
+disclosure. Failure, pending and active facts remain visible.
 
 ## Example
 
@@ -1235,12 +1309,12 @@ selection binding and underline, separate from focus paint. Upload/remove, name
 and startup text commit through Save changes; dirty dismissal asks before
 discarding. No project auto-accept field is shown.
 
-`ProjectTabs.reserveTrailing` reserves consumer chrome space without reading a
-Shell ancestor. Popover's `triggerClass`, forwarded by Menu, CommandMenu and
-ListPicker, is the caller-owned trigger style slot. Chrome search/chevron icons,
-ModelLabel and SelectionContent likewise accept a caller class. Consumers style
-their supplied class/content rather than another component's private wrapper or
-descendants.
+`ProjectTabs.trailing` renders optional consumer chrome in its own flex slot
+without reading a Shell ancestor. Popover's `triggerClass`, forwarded by Menu,
+CommandMenu and ListPicker, is the caller-owned trigger style slot. Chrome
+search/chevron icons, ModelLabel and SelectionContent likewise accept a caller
+class. Consumers style their supplied class/content rather than another
+component's private wrapper or descendants.
 
 Breadcrumb folding and command-menu separators are projected from one coherent
 list snapshot into identity-bound rows. Keyed views consume those flags instead
@@ -1326,11 +1400,13 @@ suppression to protect handlers from missing input. Consumers continue to supply
 data and callbacks.
 
 Providers expose explicit port values, never their composition props object.
-`CommandProvider` preserves live `commands` and `keyboard` access without
-exposing `children` or unrelated props. Consumers may copy those ports without
-evaluating render factories or constructing another component lifetime. The
-architecture gate rejects provider props passthrough, including aliases and
-implicit copies.
+`CommandProvider` preserves live `commands`, `keyboard`, `failureOwned` and
+`reportOperation` access without exposing `children` or unrelated props.
+`failureOwned` identifies failures the command already reported; under D87,
+`reportOperation` forwards typed outcomes to the host's single notification
+owner. Consumers may copy the current ports without evaluating render factories
+or constructing another component lifetime. The architecture gate rejects
+provider props passthrough, including aliases and implicit copies.
 
 Native event bindings follow their component's DOM lifetime. The shared native
 compiler configuration disables delegated dispatch getters; forwarded attributes
@@ -1348,6 +1424,19 @@ stop function runs. Layers contain close-command IDs, a predicate and priority,
 with latest registration breaking ties. Composition and repeat events do not
 invoke commands.
 
+The shell enables the keyboard owner's window/tab focus recovery only with an
+open session. It leaves existing focus, overlay focus and selections alone;
+otherwise it returns to the last live text target or the mounted prompt's
+registered editor. The composer fallback places the caret at the end without
+scrolling or modifying the draft. Views install no reactivation listeners.
+
+The keyboard's browser focus owner resolves returns and accepted navigation with
+live control references. Projects, task/session tabs, the right Sessions tree
+and the trail register their existing selection and natural focus home; changing
+selection elsewhere moves stale focus without intercepting keyboard browsing.
+Returns preserve the invoking modality. A late edit/reorder return cannot take
+focus from a newer navigation or another control.
+
 `Palette` and slash completion enumerate the injected CommandHub, with no
 per-command surface tables or opt-in flags. Slash spelling and typed invocation
 use the hub's single resolution/schema owner. Both surfaces currently omit
@@ -1364,13 +1453,15 @@ outside-text `?` help and top-layer Esc before double-Esc interrupt. Shift+Enter
 inserts a newline through the prompt-owned input port.
 
 The shared `commandHints` binding observes keymap registration, override/reset
-and command lifetimes. Prompt and inbox tooltips consume current command keys,
-including prompt input commands; unbound actions have no shortcut hint. Dialog
-and Editor contain no static surface hints. Permission's 1/2/3 keys are fixed
-widget data shared by its local dispatch and titles, active only on non-text
-controls in normal mode. Question's fixed Escape layer first leaves an answer
-field; with question controls focused it dismisses locally without answering.
-These widget/layer interactions are separate from remappable command bindings.
+and command lifetimes. The palette and tooltips read the keymap owner's indexed
+platform labels; neither copies or scans the keymap inventory for each control.
+Prompt and inbox tooltips consume current command keys, including prompt input
+commands; unbound actions have no shortcut hint. Dialog and Editor contain no
+static surface hints. Permission's 1/2/3 keys are fixed widget data shared by
+its local dispatch and titles, active only on non-text controls in normal mode.
+Question's fixed Escape layer first leaves an answer field; with question
+controls focused it dismisses locally without answering. These widget/layer
+interactions are separate from remappable command bindings.
 
 ## Context menus
 
@@ -1392,35 +1483,41 @@ trailing destructive actions. At most two non-area target groups are shown, then
 the nearest enclosing area group. Areas declare `area: true` through the same
 binding. App actions follow on empty area space or no target, but never when a
 non-area target was hit, even when that target has no available actions. Shared
-area/app actions appear once. Built-in selection outside fields, link and image
-targets require no binding.
+area/app actions appear once. Built-in selection outside fields and image
+targets require no binding. `Link` declares the shared link target for
+recognized URLs; native navigation controls still contribute their anchor
+destination. The provider sign-in terminal contributes the same target from the
+painted URL at the captured pointer; it does not add a second listener or URL
+recognizer.
 
 Menu owns role/menuitem semantics, roving focus with arrows/Home/End, type-ahead
-and Enter/Space activation for all consumers. Tab closes and restores origin
-focus; Popover alone owns Escape and its focus return. `CommandMenu` shares hub
-projection, registration-change subscription, invocation-time reprojection and
-owner-bound execution between pointer and visible-trigger menus. Failed actions
-use a sibling alert described by the corresponding item, outside `role=menu`,
-with an optional injected error callback for row feedback. The supplied
-`feedbackID` associates that row-owned error with its action. Pointer opening
-focuses the programmatic-only menu container, without a ring; the first arrow
-moves focus to an item. Keyboard opening focuses the first item with the shared
-focus paint. Popover carries that opening reason for both native triggers and
-its control port, including modal re-hosting. All Menu callers share one compact
-token set: 28px rows, 8px inline/4px block inset and no inter-row gap. Menu
-passes that density through Popover to Surface; command errors mount only while
-present, below the menu rather than reserving empty feedback space. Point
-anchors prefer their bottom/right quadrant at the captured pointer, flipping
-only for overflow. Popover owns point placement, viewport flipping and focus
-return through its `open(anchor, reason)` control port. A rect anchor supplies
-x/y, optional width/height (zero for a point), origin and a focus callback. One
-Popover-owned anchor box uses the same CSS position-area and native flip
-fallbacks as triggered popovers; it needs no resize listener/ResizeObserver.
-Content never measures or positions its parent. Selection Copy outside fields
-writes its captured text through the browser clipboard API. App fallback actions
-use the existing session, palette and registered display-settings command
-owners. DisplayPreferences shares one control body between the anchored Display
-menu and the registered app-level dialog.
+and Enter/Space activation for all consumers. Tab reaches an optional title
+action after the active item; Shift+Tab returns from the title action to that
+item. Leaving these stops closes and restores origin focus; Popover alone owns
+Escape and its focus return. `CommandMenu` shares hub projection,
+registration-change subscription, invocation-time reprojection and owner-bound
+execution between pointer and visible-trigger menus. Failed actions use a
+sibling alert described by the corresponding item, outside `role=menu`, with an
+optional injected error callback for row feedback. The supplied `feedbackID`
+associates that row-owned error with its action. Pointer opening focuses the
+programmatic-only menu container, without a ring; the first arrow moves focus to
+an item. Keyboard opening focuses the first item with the shared focus paint.
+Popover carries that opening reason for both native triggers and its control
+port, including modal re-hosting. All Menu callers share one compact token set:
+28px rows, 8px inline/4px block inset and no inter-row gap. Menu passes that
+density through Popover to Surface; command errors mount only while present,
+below the menu rather than reserving empty feedback space. Point anchors prefer
+their bottom/right quadrant at the captured pointer, flipping only for overflow.
+Popover owns point placement, viewport flipping and focus return through its
+`open(anchor, reason)` control port. A rect anchor supplies x/y, optional
+width/height (zero for a point), origin and a focus callback. One Popover-owned
+anchor box uses the same CSS position-area and native flip fallbacks as
+triggered popovers; it needs no resize listener/ResizeObserver. Content never
+measures or positions its parent. Selection Copy outside fields writes its
+captured text through the browser clipboard API. App fallback actions use the
+existing session, palette and registered display-settings command owners.
+DisplayPreferences shares one control body between the anchored Display menu and
+the registered app-level dialog.
 
 Display, Appearance and Notifications delegate native fields to
 PreferenceControls. Each accepts the consumer's selected preference registry;
@@ -1468,14 +1565,15 @@ no task-opening item. Background grouped sessions offer Open as task, using the
 same guarded navigation and task owner. Ordinary visible-control reselection
 remains available independently of context projection. `session.close`
 contributes Close session to every session target and the command palette. The
-navigation owner removes explicit task membership through the single-member
-operation, releases the tab view and returns helpers to their immediate parent.
-Sessions remain in the Sessions panel and backend. Closing working, blocked or
-unseen-finished sessions asks for confirmation and retains the mandatory phantom
-until idle and seen. Project rows share their existing Mark active / Mark
-inactive command with the visible project CommandMenu projection, including
-shared invocation and row error feedback. Project/task kinds carry sidecar,
-directory and task identities instead of component-specific kinds.
+navigation owner releases the view and returns helpers to their immediate
+parent. Task membership, the Sessions panel row, and the conversation stay; the
+close feedback points to Move to task if the session remains a task member.
+Closing working, blocked or unseen-finished sessions asks for confirmation and
+retains the mandatory phantom until idle and seen. Project rows share their
+existing Mark active / Mark inactive command with the visible project
+CommandMenu projection, including shared invocation and row error feedback.
+Project/task kinds carry sidecar, directory and task identities instead of
+component-specific kinds.
 
 Session targets also carry their title origin (`tab`, `chip` or `row`). The
 session-action command owner contributes Rename when `sessionActions` is
@@ -1492,9 +1590,13 @@ interruption and the helper count. A second activation executes; row-to-row
 pointer/focus movement, Tab and dismissal disarm it. Generic Menu owns row
 transitions; CommandMenu owns confirmation state and prevents concurrent
 execution. The shell passes deletion to the shared client view-release owner.
-The guard's draft-survival input asks only when a stored draft would be lost;
-Close keeps ordinary drafts, while successful native deletion drops the family
-drafts.
+Switching sessions (including history) and Close keep per-session drafts. Only
+actions that lose input request confirmation, through the existing Dialog host.
+Successful native deletion drops the affected family drafts. Closing a deleted
+view keeps unsent text without prompting (2.159). Reopening its Sessions row
+uses the shared recovery notice (2.145): Recover shows the value as selectable
+read-only text, and the explicit discard X removes only that parked draft. A
+deleted session never mounts a sending composer.
 
 The session-action owner also contributes Fork session to session targets and
 the palette, and Fork from here to completed replies. `MessageFooter` owns the
@@ -1518,21 +1620,20 @@ behind a reply.
 
 Revert from here uses the prompt context/hover command and selected-session
 client revert owner. Root idle sessions advertise it only with `revert`; queued
-prompts and read-only helpers omit it. An in-flow confirmation under the clicked
-prompt lists the actual message identities before any native mutation.
-`RevertGroup` borrows `ActivityGroup`, RecordList, Clock and the shared failure
-presenter. It renders one boundary-anchored transcript group with the full
-retained messages, collapsed by default, and Restore. Saving and failure states
-stay in its header; failures expose the reason, Retry and Restore. Restore and
-Dismiss are absent while unavailable, rather than disabled secondary controls.
-Dismiss persists per session/boundary and leaves a muted marker with
-context-menu Restore. No revert overlay covers the transcript or composer.
-Restore requires the separately advertised `restore` capability. An
-independently advertised `revertCode` capability adds Revert code changes to the
-same prompt context menu. It uses the same owner and confirmation. Session
-targets similarly offer Archive or Unarchive only with `sessionArchive`, using
-authoritative state and the shared CommandMenu. No overlay or style is added to
-these native actions.
+prompts and helpers omit it. An in-flow confirmation under the clicked prompt
+lists the actual message identities before any native mutation. `RevertGroup`
+borrows `ActivityGroup`, RecordList, Clock and the shared failure presenter. It
+renders one boundary-anchored transcript group with the full retained messages,
+collapsed by default, and Restore. Saving and failure states stay in its header;
+failures expose the reason, Retry and Restore. Restore and Dismiss are absent
+while unavailable, rather than disabled secondary controls. Dismiss persists per
+session/boundary and leaves a muted marker with context-menu Restore. No revert
+overlay covers the transcript or composer. Restore requires the separately
+advertised `restore` capability. An independently advertised `revertCode`
+capability adds Revert code changes to the same prompt context menu. It uses the
+same owner and confirmation. Session targets similarly offer Archive or
+Unarchive only with `sessionArchive`, using authoritative state and the shared
+CommandMenu. No overlay or style is added to these native actions.
 
 The active revert offers Open copy from its own group. Dismiss hides that action
 with the rest of the header, and Restore leaves no saved-copy row in the
@@ -1565,10 +1666,12 @@ choice in the existing joined ComposerNotice: Save copy, Send anyway and Cancel.
 It uses informational shared feedback for the confirmation and ordinary failure
 feedback if saving fails. The draft stays intact while the choice waits.
 
-Primary notice content shares `ComposerNoticeRow`: error and fork facts use one
-control-height row with the same leading icon slot and flex-centred content.
-Error reasons are plain text in that row, not paragraphs with independent
-margins or placement. The joined frame remains owned by ComposerNotice.
+`NoticeFrame` owns the joined in-flow notice; `NoticeRow` owns its content,
+icon, action and announcement slots. `ComposerNotice` and `ComposerNoticeRow`
+are public aliases for those same components. Error and fork facts use the same
+control-height row, not paragraphs with independent margins or placement. Saved
+draft choices remain content in that frame. Revert history uses the existing
+`ActivityGroup` disclosure, not a second notice frame.
 
 Undo previous prompt and Redo share that same client owner through palette
 commands and `/undo` / `/redo` aliases. Undo can interrupt root-session work
@@ -1638,14 +1741,17 @@ inside the shared Dialog; preview cleanup restores the latest committed paint.
 OTK preserves its anthracite Dark default and Phosphor Orange identity. Linen
 (`otk-light`, default System light) uses warm beige, Stone (`otk-light-stone`)
 uses warm grey. The feature-owned `systemLightTheme` preference is edited in the
-theme picker and follows the serving host's persistence/broadcast flow. Primary
-fills remain `#ff4d00`, with contrast-safe CTA labels and separate
-accent-text/focus slots. Existing CSS names are aliases, not another palette.
-Shiki's genuine css-variable token categories alias semantic code slots;
-categories shared by Shiki retain their shared mapping (constant includes
-numbers/types; foreground covers variables). Switching only changes paint, never
-source, grammar, worker lifecycle or cache. Hosts must select/apply a theme; the
-UI provider does not install concrete data.
+theme picker and follows the serving host's persistence/broadcast flow. The
+brand accent remains `#ff4d00`. `ButtonFace` owns the native primary button
+face, while forms and action owners keep their existing activation semantics.
+`theme.css` supplies the white outlined label and interaction states. Primary,
+destructive, reduced-color and local fills retain their existing theme roles.
+Accent text and focus remain separate theme roles. Shiki's genuine css-variable
+token categories alias semantic code slots; categories shared by Shiki retain
+their shared mapping (constant includes numbers/types; foreground covers
+variables). Switching only changes paint, never source, grammar, worker
+lifecycle or cache. Hosts must select/apply a theme; the UI provider does not
+install concrete data.
 
 `StatusLight` takes a state (`blocked`, `working`, `finished`, `none`), optional
 small sizing and an event identity. Rows use 10px marbles, small lights 8px;
@@ -1683,29 +1789,31 @@ Notifications borrow the same owner's request eligibility and subscription; no
 surface installs grace timers. `presentedOnScreen` keeps reserving the request
 for its one presentation throughout grace.
 
-Connection health uses `ConnectionLight` and its own connected, connecting,
-reconnecting, updated, disconnected and error states. Its pure `connectionState`
-projection requires both the serving transport and agent link to be connected
-for green; authentication/setup failures and reported errors are red. Version
-skew uses the neutral updated state and the owner-supplied Reload action. Four
-`connection-*` theme slots paint quiet discs/rings, independently of session
-attention lamps. The flat, steady health disc/ring stays distinct from the
-glossy working marble and its breathing halo, even though both use green.
-Sidebar column/rail, legacy server listing and Settings use this same component;
-reduced colours exposes connection-owned glyphs and descriptions.
+Connection health uses `ConnectionLight` and its own connected, reachable,
+connecting, reconnecting, updated, disconnected and error states. Its pure
+`connectionState` projection requires both the serving transport and agent link
+to be connected for Connected; HTTP-only recovery has its own reachable label
+and half-disc. Authentication/setup failures and reported errors are red.
+Version skew uses the neutral retry artwork and the owner-supplied Reload
+action. Four `connection-*` theme slots paint quiet discs/rings, independently
+of session attention lamps. The flat, steady health disc/ring stays distinct
+from the glossy working marble and its breathing halo, even though both use
+green. Sidebar column/rail, legacy server listing and Settings use this same
+component; reduced colours exposes connection-owned glyphs and descriptions.
 `ActivityIndicator` owns the neutral tool/thinking spinner, without a session
 state input. It retains reduced-colour and reduced-motion support.
 
-`paintVisualPreferences` paints authoritative `textSize`, `reducedColors` /
+`paintVisualPreferences` paints authoritative `reducedColors` and
 `animationsOff` preferences supplied by the consumer; `VisualSettings` takes
-those preferences, readiness and an async setter. These settings are contributed
+those preferences, readiness and an async setter. Those settings are contributed
 by their shared protocol feature. Reduced colours replaces lamps with shapes and
 supplies `.otk-age-0` through `.otk-age-3` underline styles; the action accent
 is mixed towards content. Animations off and OS reduced motion suppress all
 component animation and transitions, including breathing and event blink.
 
-Appearance's Text size segments contribute five validated percentages through
-the same preference registry and prefs.set owner. The painter applies one root
+Appearance's Text size segments use the same control presentation and bind to
+the browser's synchronous `createTextSize` owner, not `prefs.set`. The shell
+paints the stored size before mounting. The painter applies one root
 `--otk-scale`; `--otk-unit` derives type, line, control and spacing dimensions.
 Production component gaps, padding and margins consume the shared `--space-*`
 roles, including menus and tool content; the visual preference units reject
@@ -1719,22 +1827,31 @@ continue to measure their actual CSS boxes.
 ## Notification channels
 
 Consumers select `registerToastChannel`, `registerOsChannel`,
-`registerSoundChannel` and `registerBadgeChannel` against their injected public
-client hub. Registrations own their presentation and teardown; they import no
-application, RPC implementation or native backend. `Toasts` renders the returned
-toast model: information/done chips expire after six seconds, keyed input chips
-are active and errors sticky. Each message borrows the shared feedback binding's
-alert/status semantics and names itself with the owner's complete notification
-text. Toast's Surface body scrolls when the viewport constrains it. The stack
-shows at most three cards, newest first, and delegates its overflow row to an
-injected Sessions-opening callback. Opening that view detaches the stack so it
-cannot cover the session lamps. Each card has a square top-right close slot and
-a trailing Dismiss action. Both dismiss presentation; action buttons use
-delivery-scoped public command IDs. Permission details use the shared summary's
-compact, single-line target with the full text in its title. Session activity
-labels and stale-resume descriptions come from the client formatter. Attention
-is cleared by actual viewing/resolution, not by dismissal or command promise
-completion.
+`registerSoundChannel` against their injected public client hub. The favicon
+uses `attentionBadge` with the canonical connected-sidecar session count; it
+does not subscribe to notification delivery. Registrations own their
+presentation and teardown; they import no application, RPC implementation or
+native backend. `Toasts` renders the returned toast model: information/done
+chips expire after six seconds, keyed input chips are active and errors sticky.
+Each message borrows the shared feedback binding's alert/status semantics and
+names itself with the owner's complete notification text. Toast's Surface body
+scrolls when the viewport constrains it. The stack shows at most three cards,
+newest first, and the overflow control pages through the remaining cards. The
+shell mounts its one stack in the transcript's overlay grid cell, above the
+composer even as its height changes. When the cards do not fit, the stack
+scrolls without shrinking its cards and reveals new notifications. Without an
+interactive transcript, toasts retain window placement. Modal notices stay
+inside their native dialog's interactive layer. Each card has one square
+top-right dismiss control. Session notes show the same live lamp as the sidebar
+(failures use their own tone), then the project badge/name, task and, when
+distinct, session. The shared whole-item row yields lower priority facts without
+clipping; the announcement retains the full location. The target offers the
+guarded Open action, and failures retain their disclosure. Dismissal affects
+presentation only; action buttons use delivery-scoped public command IDs.
+Permission details use the shared summary's compact, single-line target with the
+full text in its title. Session activity labels and stale-resume descriptions
+come from the client formatter. Attention is cleared by actual
+viewing/resolution, not by dismissal or command promise completion.
 
 The OS channel uses secure-context browser `Notification`, tag replacement,
 silent OS presentation and a focus/default-command click handler. `request`

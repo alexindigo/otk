@@ -2,7 +2,10 @@
 import { assertEquals, assertRejects } from "@std/assert";
 import type { HarnessCore } from "@otk/harness";
 import type { IndexMetadata, ProjectStatus } from "@otk/protocol";
-import { NavigationDefault } from "../../../core/features/navigation-default.ts";
+import {
+  NavigationDefault,
+  rememberedOutcome,
+} from "../../../core/features/navigation-default.ts";
 import { SessionHierarchy } from "../../../core/index/session-hierarchy.ts";
 import { ProjectIdentity } from "../../../core/index/project-identity.ts";
 
@@ -75,6 +78,35 @@ function fixture() {
   return { resolver, core, states, rows, reads, hierarchy, identity };
 }
 
+Deno.test("rememberedOutcome distinguishes proof, open intent and owner availability", () => {
+  const ready = {
+    deleted: false,
+    owner: "ready",
+    inProject: true,
+    mark: "open",
+  } as const;
+  assertEquals(rememberedOutcome(ready), "selected");
+  assertEquals(rememberedOutcome({ ...ready, mark: "closed" }), "closed");
+  assertEquals(rememberedOutcome({ ...ready, mark: "notOpened" }), "notOpened");
+  assertEquals(
+    rememberedOutcome({ ...ready, inProject: false }),
+    "outOfProject",
+  );
+  assertEquals(
+    rememberedOutcome({ ...ready, inProject: undefined }),
+    "unproven",
+  );
+  assertEquals(rememberedOutcome({ ...ready, owner: "pending" }), "unproven");
+  assertEquals(
+    rememberedOutcome({ ...ready, owner: "unavailable" }),
+    "ownerUnavailable",
+  );
+  assertEquals(
+    rememberedOutcome({ ...ready, owner: "unavailable", deleted: true }),
+    "deleted",
+  );
+});
+
 Deno.test("explicit checkout and repository attention targets never redirect to a foreign human root", async () => {
   const f = fixture();
   f.identity.learn([{
@@ -102,26 +134,26 @@ Deno.test("explicit checkout and repository attention targets never redirect to 
   });
   assertEquals(
     await resolver.resolve(f.core, { directory: "/tree" }),
-    child.id,
+    { destination: child.id },
   );
   assertEquals(
     await resolver.resolve(f.core, { directory: "/repo", attention: true }),
-    child.id,
+    { destination: child.id },
   );
   // Ordinary project-name clicks still obey decision 56.
   f.states.set("tstv1-child", "blocked");
   assertEquals(
     await f.resolver.resolve(f.core, { directory: "/repo" }),
-    "tstv1-old",
+    { destination: "tstv1-old" },
   );
   f.states.clear();
   assertEquals(
     await resolver.resolve(f.core, { directory: "/tree" }),
-    child.id,
+    { destination: child.id },
   );
   assertEquals(
     await resolver.resolve(f.core, { directory: "/tree", preferred: child.id }),
-    child.id,
+    { destination: child.id, remembered: "selected" },
   );
 });
 
@@ -130,19 +162,31 @@ Deno.test("project memory preserves exact selection before attention and fresh d
   f.states.set("tstv1-old", "working");
   f.states.set("tstv1-new", "finished");
   f.states.set("tstv1-child", "blocked");
-  assertEquals(await f.resolver.resolve(f.core, input), "tstv1-child");
+  assertEquals(await f.resolver.resolve(f.core, input), {
+    destination: "tstv1-child",
+    remembered: "selected",
+  });
   f.states.delete("tstv1-child");
-  assertEquals(await f.resolver.resolve(f.core, input), "tstv1-child");
+  assertEquals(await f.resolver.resolve(f.core, input), {
+    destination: "tstv1-child",
+    remembered: "selected",
+  });
   f.states.delete("tstv1-new");
-  assertEquals(await f.resolver.resolve(f.core, input), "tstv1-child");
+  assertEquals(await f.resolver.resolve(f.core, input), {
+    destination: "tstv1-child",
+    remembered: "selected",
+  });
   f.reads.length = 0;
   f.states.clear();
-  assertEquals(await f.resolver.resolve(f.core, input), "tstv1-child");
+  assertEquals(await f.resolver.resolve(f.core, input), {
+    destination: "tstv1-child",
+    remembered: "selected",
+  });
   assertEquals(f.reads, [["tstv1-child"]]);
   f.reads.length = 0;
   assertEquals(
     await f.resolver.resolve(f.core, { directory: "/repo" }),
-    "tstv1-new",
+    { destination: "tstv1-new" },
   );
   assertEquals(
     f.reads,
@@ -157,10 +201,18 @@ Deno.test("project memory preserves exact selection before attention and fresh d
 Deno.test("navigation default rejects missing, foreign and deleted memories, excludes children from fresh defaults", async () => {
   const f = fixture();
   f.rows[2].timeUpdated = 100;
-  for (const preferred of ["tstv1-missing", "tstv1-foreign"]) {
+  for (
+    const [preferred, result] of [
+      ["tstv1-missing", { destination: null, remembered: "unproven" }],
+      ["tstv1-foreign", {
+        destination: "tstv1-new",
+        remembered: "outOfProject",
+      }],
+    ] as const
+  ) {
     assertEquals(
       await f.resolver.resolve(f.core, { directory: "/repo", preferred }),
-      "tstv1-new",
+      result,
     );
   }
   f.rows[2].deleted = { at: 10, how: "otk" };
@@ -169,7 +221,7 @@ Deno.test("navigation default rejects missing, foreign and deleted memories, exc
       directory: "/repo",
       preferred: "tstv1-child",
     }),
-    "tstv1-new",
+    { destination: "tstv1-new", remembered: "deleted" },
   );
 });
 
@@ -182,7 +234,7 @@ Deno.test("archive retains memory and explicit attention alone overrides a remem
       directory: "/repo",
       preferred: "tstv1-old",
     }),
-    "tstv1-old",
+    { destination: "tstv1-old", remembered: "selected" },
   );
   assertEquals(
     await f.resolver.resolve(f.core, {
@@ -190,22 +242,22 @@ Deno.test("archive retains memory and explicit attention alone overrides a remem
       preferred: "tstv1-old",
       attention: true,
     }),
-    "tstv1-new",
+    { destination: "tstv1-new" },
   );
 });
 
-Deno.test("navigation urgency still chooses finished over working despite the working rollup lamp", async () => {
+Deno.test("D7/D78: navigation chooses blocked then finished over working", async () => {
   const f = fixture();
   f.states.set("tstv1-old", "working");
   f.states.set("tstv1-new", "finished");
   assertEquals(
     await f.resolver.resolve(f.core, { directory: "/repo" }),
-    "tstv1-new",
+    { destination: "tstv1-new" },
   );
   f.states.set("tstv1-old", "blocked");
   assertEquals(
     await f.resolver.resolve(f.core, { directory: "/repo" }),
-    "tstv1-old",
+    { destination: "tstv1-old" },
   );
   assertEquals(
     f.reads,
@@ -235,7 +287,7 @@ for (const change of ["deleted", "moved", "parented"] as const) {
     else f.rows[0].parentID = "tstv1-new";
     f.hierarchy.entry(f.rows[0]);
     release.resolve();
-    assertEquals(await pending, "tstv1-new");
+    assertEquals(await pending, { destination: "tstv1-new" });
   });
 }
 
@@ -253,7 +305,9 @@ for (const ancestry of ["missing", "cyclic"] as const) {
           directory: "/repo",
           ...(candidate === "remembered" ? { preferred: f.rows[2].id } : {}),
         }),
-        candidate === "remembered" ? f.rows[2].id : "tstv1-new",
+        candidate === "remembered"
+          ? { destination: f.rows[2].id, remembered: "selected" }
+          : { destination: "tstv1-new" },
       );
     });
   }
@@ -270,7 +324,7 @@ Deno.test("navigation with no proven human root returns no default, never a help
     await f.resolver.resolve(f.core, {
       directory: "/repo",
     }),
-    null,
+    { destination: null },
   );
 });
 
@@ -302,7 +356,7 @@ Deno.test("navigation uses late proven ancestry rather than returning an unresol
     await f.resolver.resolve(f.core, {
       directory: "/repo",
     }),
-    "tstv1-late",
+    { destination: "tstv1-late" },
   );
 });
 
@@ -331,6 +385,6 @@ for (const change of ["deleted", "moved", "cyclic"] as const) {
     else child.parentID = child.id;
     f.hierarchy.entry(child);
     held.resolve();
-    assertEquals(await pending, "tstv1-new");
+    assertEquals(await pending, { destination: "tstv1-new" });
   });
 }

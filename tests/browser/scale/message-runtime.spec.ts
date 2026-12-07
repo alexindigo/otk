@@ -37,6 +37,15 @@ async function open(state: TestState, page: Page) {
   await expect.poll(() =>
     page.locator("#heap-state").getAttribute("data-a-count")
   ).toMatch(/^(?:[2-9]\d|\d{3,})$/);
+  const pane = page.locator(".heap-view .otk-messages");
+  await expect.poll(() =>
+    pane.evaluate((element) => {
+      const view = element.closest(".heap-view")!.getBoundingClientRect();
+      const bounds = element.getBoundingClientRect();
+      return bounds.height > 0 && bounds.bottom <= view.bottom + 1 &&
+        element.scrollHeight > element.clientHeight;
+    })
+  ).toBe(true);
   await page.evaluate("document.fonts.ready");
 }
 test.describe("scroll", () => {
@@ -245,13 +254,14 @@ test.describe("stream", () => {
         expect(await page.evaluate<number>("stableHistoryNodes.length"))
           .toBeGreaterThan(0);
         const historyPhase = async (phase: string) => {
-          const sample = await page.evaluate(
+          const sample = await page.evaluate<{ connected: boolean }[]>(
             "stableHistoryNodes.map(({node,message,row,top,bottom})=>({message,row,top,bottom,connected:!!node.deref()?.isConnected,now:node.deref()?.getBoundingClientRect().top}))",
           );
           await info.attach(`history-${phase}`, {
             body: JSON.stringify(sample),
             contentType: "application/json",
           });
+          expect(sample.every(({ connected }) => connected), phase).toBe(true);
         };
         await historyPhase("sampled");
         const task = await state.product("tasks.create", {

@@ -3,9 +3,10 @@ import { fixturePage } from "../../support/message-pages.ts";
 import { assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { type Capabilities, type Harness, HarnessError } from "@otk/harness";
-import type { PermissionReply } from "@otk/protocol";
+import { FailureCause, type PermissionReply } from "@otk/protocol";
 import { OtkDb, Prefs, prefsMigrations } from "@otk/store";
 import {
+  InstanceRegistry,
   prefsOptions,
   registerPermissions,
   registerSessions,
@@ -15,8 +16,14 @@ import {
 import { test } from "../../support/resources.ts";
 import { WsClient } from "../../support/ws-client.ts";
 import { cfg, fixture } from "./support.ts";
-import { RequestFailure } from "@otk/client";
-import { requestsMigrations } from "@otk/store";
+import {
+  notificationFailure,
+  operationFailure,
+  operationFailureNote,
+  RequestFailure,
+} from "@otk/client";
+import { requestsMigrations, sessionOwnersMigrations } from "@otk/store";
+import { diagnosticsLog } from "../../../core/diagnostics-log.ts";
 
 function backend(get: (id: string) => never = () => {
   throw new Error("unused");
@@ -110,15 +117,26 @@ test("permission reply validates original literals before capability or journal 
 });
 
 test("unknown backend failures always reach the real WS caller with nonempty text and typed codes", async () => {
-  const failures = [null, undefined, "native unavailable", {
-    message: "plain failure",
-  }, new HarnessError("owned", "typed failure")];
+  const failures = [
+    null,
+    undefined,
+    "native unavailable",
+    {
+      message: "plain failure",
+    },
+    new HarnessError("owned", "typed failure"),
+    new FailureCause(
+      "provider connection failed internally",
+      { reason: "The provider rejected this read" },
+    ),
+  ];
   const expected = [
     "Unknown error",
     "Unknown error",
     "native unavailable",
     "plain failure",
     "typed failure",
+    "provider connection failed internally",
   ];
   const root = await fixture(), settings = cfg();
   settings.server.port = 0;
@@ -130,16 +148,19 @@ test("unknown backend failures always reach the real WS caller with nonempty tex
   const db = new OtkDb(settings.state.path, [
       prefsMigrations,
       requestsMigrations,
+      sessionOwnersMigrations,
     ], { busyms: 5000 }),
     rpc = new RpcRegistry(harness, db);
   registerSessions(rpc, harness);
+  const lines: string[] = [];
   const app = await startCore({
     cfg: settings,
-    backend: harness,
+    instances: InstanceRegistry.standalone(harness),
     store: db,
     prefs: new Prefs(db, prefsOptions),
     rpc,
     staticRoot: root,
+    diagnostic: diagnosticsLog("warn", (_, line) => lines.push(line)),
   });
   const ws = new WsClient(`http://127.0.0.1:${app.server.addr.port}`);
   try {
@@ -151,7 +172,11 @@ test("unknown backend failures always reach the real WS caller with nonempty tex
       );
       assertEquals(
         failure.message,
-        index === 4 ? "typed failure" : "Request rejected",
+        index === 4
+          ? "typed failure"
+          : index === 5
+          ? "The provider rejected this read"
+          : "Request rejected",
       );
       assertEquals(
         failure.failure.code,
@@ -160,6 +185,20 @@ test("unknown backend failures always reach the real WS caller with nonempty tex
       assertEquals(
         JSON.stringify(failure.failure).includes(message),
         index === 4,
+      );
+      assertEquals(
+        lines.filter((line) => line.includes(failure.failure.diagnosticID)),
+        [`operation session.get ${failure.failure.diagnosticID}: ${message}`],
+      );
+      const note = operationFailureNote(operationFailure(failure))!;
+      const details = notificationFailure(note)?.details;
+      assertEquals(
+        details,
+        index === 4
+          ? "typed failure"
+          : index === 5
+          ? "The provider rejected this read"
+          : "The server could not complete the operation (action.rejected).",
       );
     }
   } finally {

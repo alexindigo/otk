@@ -4,11 +4,51 @@ import type {
   DigestPriority,
   DigestScheduler,
 } from "@otk/harness";
+import type { ProviderReadCommand } from "./protocol.ts";
+
+type ScheduledDigestCommand =
+  | Pick<ProviderReadCommand, "t" | "priority">
+  | {
+    t:
+      | "hydrate"
+      | "projects"
+      | "catalog"
+      | "deleted"
+      | "transcript"
+      | "detail"
+      | "retained.list"
+      | "deleteIntent";
+  };
+
+export function digestRequestPriority(
+  message: ScheduledDigestCommand,
+): DigestPriority {
+  switch (message.t) {
+    case "hydrate":
+    case "projects":
+    case "catalog":
+      // Mandatory inventory does not borrow foreground native capacity.
+      return "attention";
+    case "read":
+      return message.priority === "user" ? "interactive" : message.priority;
+    case "deleted":
+    case "transcript":
+    case "detail":
+    case "retained.list":
+    case "deleteIntent":
+      return "interactive";
+  }
+}
+
 /** Worker-local request lifetimes. Finished/unknown cancellation is a no-op. */
 export class DigestRequests {
   #active = new Map<
     number,
-    { controller: AbortController; task: Promise<unknown> }
+    {
+      controller: AbortController;
+      task: Promise<unknown>;
+      promotion?: AbortController;
+    }
   >();
   #closed = false;
   #last = 0;
@@ -19,11 +59,16 @@ export class DigestRequests {
   run<T>(
     generation: string,
     id: number,
-    read: (signal: AbortSignal, execution: DigestExecution) => Promise<T>,
+    read: (
+      signal: AbortSignal,
+      execution: DigestExecution,
+      promotion?: AbortSignal,
+    ) => Promise<T>,
     priority: DigestPriority = "interactive",
     interruptible = false,
     optional = false,
     finishing: boolean | (() => boolean) = false,
+    promotable = false,
   ): Promise<T> {
     if (
       this.#closed || generation !== this.generation ||
@@ -31,19 +76,29 @@ export class DigestRequests {
     ) return Promise.reject(new Error("Invalid digest request lifetime"));
     this.#last = id;
     const controller = new AbortController();
+    const promotion = promotable ? new AbortController() : undefined;
     const task = this.scheduler.execute(
-      read,
+      (signal, execution) => read(signal, execution, promotion?.signal),
       controller.signal,
       priority,
       interruptible,
       finishing,
       optional,
+      promotion?.signal,
     )
       .finally(() => {
         this.#active.delete(id);
       });
-    this.#active.set(id, { controller, task });
+    this.#active.set(id, { controller, task, promotion });
     return task;
+  }
+  promote(generation: string, id: number): void {
+    if (!this.#closed && generation === this.generation) {
+      const request = this.#active.get(id);
+      if (request && !request.controller.signal.aborted) {
+        request.promotion?.abort();
+      }
+    }
   }
   cancel(generation: string, id: number): void {
     if (generation === this.generation) {

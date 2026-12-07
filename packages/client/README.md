@@ -7,6 +7,22 @@ socket/retry lifetime while retaining request and input owners. The application
 supplies Reload; the client never navigates implicitly. Legacy `error/protocol`
 frames and incompatible welcomes share this classification.
 
+A different asset build is not a wire rejection. A compatible welcome and its
+current view baseline can reattach without navigation. The connection owns a
+bounded attachment attempt independent of heartbeat traffic. During an outage
+the serving-origin health probe can identify newer assets before a socket
+recovers, yielding a reload offer without stopping compatible retries. The
+shared server card distinguishes that blocked state and explicit handshake
+refusals from an advisory on a recovered connection. Reload still uses the same
+lossless checkpoint.
+
+After the connection grace period, `SidecarConnection` owns one outage health
+check with bounded backoff and immediate checks on explicit Reload, online and
+visibility regained. `HttpRequests` supplies the cancellable health read. The
+toast borrows the outage deadline and recovery verdict; dismissal or recovery
+releases the check without affecting normal socket reconnection. Reachability
+alone never navigates or starts the reload checkpoint.
+
 `createReload` joins feature-owned snapshot/restore ports in one tab-local
 sessionStorage checkpoint. It preserves own-undefined values and Sets, writes
 and reads back the complete checkpoint before navigation, and refuses reload
@@ -26,28 +42,24 @@ stays visible as not sent; reload never repeats that preparation. Corrupt or
 unrestorable checkpoints leave startup usable but prevent overwriting the saved
 work or navigating through the owned Reload action.
 
-`createTranscriptProjection` owns local sends and native messages in the same
-entry collection. Normal Send captures its request identity and native message
-ID together before preparation, publishes the ordinary user message immediately,
-then commits that entry on native identity evidence, including evidence
-preceding acknowledgement. Pending and failed entries survive reconnect and OTK
-process replacement in the open browser; no prompt payload is persisted in
-server request receipts. Cooling releases committed local bindings, while
-unresolved input stays owned by its entry. The ten-second observation bound
-starts at Send. Timeout Retry only reacquires existing source; definitive
-refusal offers an explicit send retry.
+`SessionDelivery` owns the captured prompt lifecycle and its single notice. The
+transcript owns row identity, source provenance and content, never the send
+verdict. Queue admission takes the captured draft once and publishes the same
+outgoing row used after commitment. V1 waits in the per-session owner; V2 can
+admit to the native inbox when no ordered effect or selection change blocks it.
+Exact native evidence ends observation independent of the viewport. Check send
+only reacquires that identity; a definite failure can restore the captured draft
+without creating a new send. Recall removes only that queued identity and asks
+Drafts to merge its text and attachments with current input. The tab checkpoint
+restores the lifecycle; only a known unforwarded queue entry can start later
+under the original identity.
 
-The delivery callback marks the native dispatch boundary. A refusal before that
-boundary retires only the unsubmitted local entry, retaining the draft and its
-preparation owner's feedback. Native identity evidence still wins over late
-refusal; dispatched failures retain their original entry and Retry action.
-
-`SessionActions` also owns source-free, session-bound submission receipts.
-Native acceptance carries a message identity; only the canonical transcript can
-admit it, and only the viewport can report its presentation. The ten-second
-observation deadline is not a mutation timeout: recovery reloads canonical
-messages and never resends input. Own sends switch the existing viewport to
-follow; canonical append revisions expose new messages even near the tail.
+The transcript uses a local rank without setting native `sourceOrder`. The first
+native message header replaces that rank with source chronology, keeping the
+same request-keyed row. Native part evidence can confirm delivery but does not
+supply header chronology. Cooling releases committed local bindings; unresolved
+input remains owned by delivery. The viewport reports presentation, not
+delivery.
 
 `entityFacts(identity, sources)` projects explicit session, turn and tool
 scopes. Reply facts use canonical `TurnTiming`, retain known/final/active
@@ -55,19 +67,20 @@ markers and never borrow session/helper clocks. Session-now presentation borrows
 the serving entity replica handle, including when a metadata entry is not
 leased. The same retained historical fact uses current state and permission
 grace instead of copying a status from its record. Every EntityPill producer
-uses that binding. `liveWork(session)` reads the owner's helper and shell
-inventory; helper labels may borrow acquired digest metadata, never its
-attention. Transcript paging is not an input. `createLiveWork` owns capability
-checks and joined stop admission across presentation lifetimes; elapsed labels
-describe running time, not working time.
+uses that binding. `sessionShells` reads the owner's fresh session shell roster,
+count and lamp. `liveWork` supplies current helper stop candidates; transcript
+paging is not an input. `createLiveWork` owns capability checks and joined stop
+admission across presentation lifetimes; elapsed labels describe running time,
+not working time.
 
 The helper inventory follows native ancestry and fresh positive work keys,
 independently of task/checkout boundaries and attention priority. Blocked
 helpers remain in the count with their own attention lamps. Cross-project
 routing keeps work facts for these demanded descendants while unrelated pending
 identities remain request-only. Helper title/work changes refresh only family
-ancestors even when the lamp counts do not change. The task entity supplies the
-work-chip lamp; each popover item uses its own session entity.
+ancestors even when the lamp counts do not change. The task's helper roster
+supplies the helper pill and subgroup lamps, separate from the task verdict.
+Each helper popover item uses its own session entity.
 
 `EntityStateStore.observeChanges` observes accepted evidence and staleness
 independently of `subscribe`'s notification transitions. Canonical transcripts
@@ -124,13 +137,17 @@ selected warm baseline uses the same callback. No view component owns background
 admission.
 
 ServerResources owns project/selection/crumb demand and visible Sessions keys.
-SidecarConnection retains that view across reconnects, sends it with hello and
-fences older scoped frames. Project changes incrementally acquire their entries
-and evict retired entries without deleting native or user metadata. Sessions
-borrows the project's structural catalog, keeps hierarchy/task grouping in its
-shared client owner and reports its VirtualList range; rows acquire scalar
-digests while only selection receives turn summaries. Standalone connections
-call `view({selected, crumbs: [], rows: []})` before connecting. Other projects
+SidecarConnection retains that view across reconnects and fences older scoped
+frames. Hello borrows the current lease; at welcome, the connection reconciles
+any newer intent before replaying subscription and request demand. A fresh index
+baseline and the peer's `view.ready` for the latest epoch precede the recovered
+status. First-page acceptance waits for that lease's acknowledgement before
+settling. Project changes incrementally acquire their entries and evict retired
+entries without deleting native or user metadata. Sessions borrows the project's
+structural catalog, keeps hierarchy/task grouping in its shared client owner and
+reports its VirtualList range; rows acquire scalar digests while only selection
+receives turn summaries. Standalone connections call
+`view({selected, crumbs: [], rows: []})` before connecting. Other projects
 remain visible through P3 summaries. Prompt recall uses only the currently
 viewed server/project.
 
@@ -140,8 +157,7 @@ search and older pages near the projected end, retains last-good rows while
 loading, and acquires necessary ancestor context by key. Same-project
 visible-row lease changes keep readiness and keyed row DOM, including focus and
 retained scroll anchors. Query replacement and reconnect fence retired request
-identities, epochs and revisions. Child navigation follows the same bounded list
-cursor.
+identities, epochs and revisions.
 
 List advancement borrows the current hierarchy/task/stable-order projection from
 ServerResources, including after request settlement. Native activity-page order
@@ -149,10 +165,9 @@ never defines the visible paging frontier. Standalone lists can use their source
 order; projected consumers supply the current visible-order accessor at the same
 viewport boundary.
 
-Changing tasksFollowParent sends the new view before refreshing hierarchy list
-owners. Active lists replace their reads; inactive cached lists become dirty
-without I/O and refresh on reactivation. Existing cancellation still fences late
-results from retired reads.
+The retired `tasksFollowParent` preference does not change list membership or
+invalidate a list read. Existing cancellation still fences late results from
+retired reads.
 
 After synchronous consumer acceptance, SidecarConnection acknowledges the index
 epoch/revision. Consumers return `false` for rejected frames. Epoch replacement
@@ -177,25 +192,26 @@ transcripts do not acquire another inventory.
 
 `createDirectoryCatalogs({watch,demand,refresh,codecs,factory?})` owns one
 demanded resource per canonical directory; `ServerResources` owns one such
-collection per sidecar. `acquire(directory)` returns an identity-bound borrower
-with `state`, `subscribe`, `ready(kind?)`, `refresh`, `view(kind)` and
-`release`. Kind views implement the existing catalog-owner contract without
-another read or cache. The shipped selected session, composer and meter borrow
-those views. Active-project demand keeps them across same-directory session
-visits. Last release retires the watch, incomplete transfers and volatile
-values; reconnect rebinds current demand and fences old results. Watching alone
-performs no native acquisition. `warm(kinds)` releases low-priority, revocable
-reads without an idle delay; `ready(kind)` promotes/joins that kind on consumer
-intent. A kind view refreshes only itself. File mentions request files, and
-resources only when supported. ServerResources has one injected
-`pageReady(project, release)` input; its current default releases models,
-agents, commands and skills at project acquisition. The selected session's
-native working folder wins over its displayed repository root; project-only
-routes use the project folder. Metadata moves rebind the same directory lease
-and release input. The input can move once decision 30 is settled without
-changing the owner. External compositions inject equivalent leases through the
-ordinary session/composer ports. Standalone `createModelCatalog` and load-port
-composers remain independently usable.
+collection per sidecar and harness instance. `acquire(directory)` returns an
+identity-bound borrower with `state`, `subscribe`, `ready(kind?)`, `refresh`,
+`view(kind)` and `release`. Kind views implement the existing catalog-owner
+contract without another read or cache. The shipped selected session, composer
+and meter borrow those views. Active-project demand keeps them across
+same-directory session visits. Last release retires the watch, incomplete
+transfers and volatile values; reconnect rebinds current demand and fences old
+results. A durable server snapshot can supply a refreshing value on the first
+watch. Watching alone performs no native acquisition. `warm(kinds)` releases
+low-priority, revocable reads without an idle delay; `ready(kind)`
+promotes/joins that kind on consumer intent. A kind view refreshes only itself.
+File mentions request files, and resources only when supported. ServerResources
+has one injected `pageReady(project, release)` input; its current default
+releases models, agents, commands and skills at project acquisition. The
+selected session's native working folder wins over its displayed repository
+root; project-only routes use the project folder. Metadata moves rebind the same
+directory lease and release input. The input can move once decision 30 is
+settled without changing the owner. External compositions inject equivalent
+leases through the ordinary session/composer ports. Standalone
+`createModelCatalog` and load-port composers remain independently usable.
 
 Session bootstrap/reconnect facts are scoped to the selected server. A borrowed
 directory model view keeps its own native invalidation lifetime; the selected
@@ -207,7 +223,9 @@ revision changes reconcile command registrations and recompute completion;
 typing, range edits, agent cycling and picker opening do not refresh
 inventories. Explicit Refresh and real native invalidation acquire replacements.
 Pending or unavailable replacements retain last-good choices and explicit
-drafts.
+drafts. The model picker opens against the last complete publication, shows
+"Updating..." during a replacement, and promotes a read only when there is no
+published value yet.
 
 `createFrecencyCatalogs` shares one revisioned directory baseline and keyed
 updates across borrowers, exposing one path-to-entry lookup per revision.
@@ -244,12 +262,13 @@ there is no recall-specific failure timer.
 
 ## Request event consumers
 
-`createPrimaryAction` owns the composer's persistent primary affordance, live
-availability/reason, synchronous pending admission and invocation. Its inputs
-borrow current draft, connection and request state; it retains no second draft
-or RPC lifetime. `promptUnavailable` projects ordinary Send's draft facts. Every
-invocation rechecks the same contract, including after asynchronous preparation,
-while the existing submission intent retains captured send settlement.
+`createComposerAction` owns composer activation. Its `composerAction` projection
+combines draft, transport, capability, takeover and session activity facts for
+the button, Enter and explicit interrupt. One reservation spans preparation and
+Send; after preparation the owner rechecks the same projection. Explicit local
+commands do not acquire a native Send reservation. Refusals leave the draft
+untouched and publish the live reason; custody begins only at dispatch.
+`createPrimaryAction` is the generic primary owner for request docks.
 
 `createFormIntent({capture, presenter, diagnostic?})` owns a form's captured
 values, synchronous pending reservation, joined submission promise and safe
@@ -259,22 +278,6 @@ the captured values and a later explicit submit gets a new key. Presentation
 subscriptions can detach without cancelling the captured work. `failureFeedback`
 handles typed request failures, silent releases and locally diagnosed exceptions
 through one presenter, without rendering arbitrary exception text.
-
-`createSubmissionIntent` separates input preparation from captured send
-settlement. Repeated preparation joins synchronously and repeated sends cannot
-replace an in-flight payload. A later input command can still prepare and run
-while a send or its follow-up bookkeeping remains pending; command handling is
-not mistaken for a duplicate send. Send eligibility is captured at activation:
-preparation that starts during Sending cannot admit a prompt, shell or native
-command effect after the earlier send settles. A later explicit activation can
-send the retained draft. Both lifetimes stay framework-free, with native input
-and focus owned by the UI adapter.
-
-Submission readiness rechecks use the intent owner's `require()` boundary.
-Readiness loss and captured-send admission refusal publish classified feedback
-with action, target, reason and recovery instead of resolving as an unsent
-success. An explicitly handled input command remains distinct from refused
-dispatch.
 
 The protocol's `RequestMetadataRegistry` is an empty, injectable description
 registry. `createRequestMetadata()` selects the shipped feature-owned kind and
@@ -317,7 +320,9 @@ and Undo retain interrupt/boundary identities. Successful action settlement is
 independent of later visit bookkeeping. `Rpc.feedback(owner)` borrows request
 state and retains classified local feedback by target across view replacement;
 it never renders method names or exception prose. `RequestTracker.subscribe`
-observes these state transitions without a second pending map.
+observes these state transitions without a second pending map. Feature-owned
+archive RPCs keep their normal receipts and rejected results, but only
+BranchHistory presents the composed preservation or recovery outcome.
 
 Request metadata `settles` names the native request a mutation answers
 (`permission`, or `input` for questions and forms, which share V2 form
@@ -338,10 +343,10 @@ retry. Conflict feedback borrows a passive captured/admitted target projection;
 reading its facts cannot initialize native work through the equal-join operation
 getter.
 
-`Rpc.ownsFailure(cause)` identifies a structured failure only when that exact
-diagnostic belongs to an installed target feedback sink. Transient command
-surfaces can defer to it without swallowing unrelated local failures. Server
-resources expose the same optional query across their connections.
+The request owner retains the exact diagnostic and captured target across view
+replacement. The application notification owner correlates that diagnostic with
+other observations of the same operation. Server resources expose the same
+optional query across their connections.
 
 `requestAttention` decorates the existing project/task/session projections from
 tracked mutation state. Pending work retains working lights and mandatory
@@ -389,6 +394,17 @@ the editable next input separate from the captured attempt. Client-owned
 `FeedbackFailure` passes classified action/target/reason/recovery copy through
 the existing failure feedback path, never arbitrary transport exception prose.
 
+`operationFailure(cause, report)` captures a failure or a structured conflict or
+unknown outcome from a shared catch. `operationNotice(kind, title, report)`
+publishes an observed conflict, warning or informational outcome. The
+notification owner supplies failure wording and keeps conflicts sticky, info
+timed and other notices sticky unless quiet. Both ports carry the captured
+occurrence, target and optional recovery into the same in-page channel,
+independent of attention preferences and OS alerts. Keep request, resource,
+draft and native history state with their producers; never use them as a second
+operation-error renderer. Releases and cancellations are silent. Dismissal
+doesn't change operation, draft or session state.
+
 `FailurePresenter` derives action, linked target, reason and optional recovery
 from public facts. Opaque `facts.action` keys resolve through the selected core
 and bootstrap descriptions; they are never fallback display copy.
@@ -427,15 +443,12 @@ create input attention or badges, and paging does not dismiss evidence. This
 adds no history surface, raw Details view or new persistence lifetime; those
 decisions remain open.
 
-When a producer supplies `FailureFacts.record`, that transcript identity owns
-the single full presentation in its session view. FP1 scopes placement by
-surface, view and origin: composer-origin failures use only target-bound
-feedback; native session failures use only the session indicator. Each is a
-short linked reference; a different server/session view and notification
-surfaces keep the full facts. `describe/present(failure, "record")` always
-renders full facts. `sessionFailure` never drops an observation for presentation
-reasons. Group counts and diagnostic identity stay with the same owner; this
-does not choose cross-session grouping or a new persistence lifetime.
+When a native outcome supplies `FailureFacts.record`, that transcript identity
+owns the full record presentation. Composer and session indicators may keep
+short links to it; they don't also render operation errors. A request-side
+failure is still an operation notification even if its intent has a transcript
+reference. `describe/present(failure, "record")` renders the native facts. Group
+counts and diagnostic identity stay with the existing presenter.
 
 Session composer feedback projects current retained composer failures into the
 same value the notice actually renders. Local feedback wins, cleared or foreign
@@ -499,6 +512,13 @@ Import only `@otk/client` (the `mod.ts` entry).
 | 12 | `createSessionActions`, `SessionActions`, `sessionFamily`, `familyTask`, `familySelection` | Shared session-target operations and pure family projections                                                         |
 | 13 | `createInputGuard`, `InputGuard`                                                           | Owner-current draft release and dirty-input permission checks                                                        |
 | 14 | `createShellNavigation`, `ShellNavigation`, `shellTitle`                                   | Guarded routes, creation revisions, project/settings state and seen/visit bookkeeping                                |
+
+The tab owner keeps membership separate from the entity replica's display
+revision. Strip rows and the Discovered aggregate retain their identities while
+their rendered facts are unchanged. The selected trail borrows only its known
+ancestry links and path lamps, and keeps its identity across publications that
+change neither. The breadcrumb renderer measures geometry independently of lamp
+paint; a lamp update does not refit or reveal an otherwise unchanged trail.
 
 Models expose `state` and `subscribe(listener)`; subscriptions return an
 unsubscribe function and notify after updates, without an initial notification.
@@ -568,12 +588,12 @@ consumers, while the existing full-entry ports remain available for digest
 consumers.
 
 Session pages publish essential session/message data independently of optional
-attention and sibling reads. Optional failures retain last-good data and expose
-diagnostics. Live attention changes replay over their own resource snapshot. The
-selected owner consumes the coordinated `MessagePage` directly; it makes no
-parallel `session.get`. Continuation stays opaque, and exhaustion comes only
-from `older: null`, including exact-multiple and short pages. `latestPrompt()`
-and `state.latestPrompt` supply composer/Undo metadata outside the loaded ten
+attention reads. Optional failures retain last-good data and expose diagnostics.
+Live attention changes replay over their own resource snapshot. The selected
+owner consumes the coordinated `MessagePage` directly; it makes no parallel
+`session.get`. Continuation stays opaque, and exhaustion comes only from
+`older: null`, including exact-multiple and short pages. `latestPrompt()` and
+`state.latestPrompt` supply composer/Undo metadata outside the loaded ten
 messages. `state.clock` identifies accepted page authority. Pending live replay
 is bounded by the connection's injected/welcomed policy. Duplicates are ignored;
 gaps, epoch changes and overflow invalidate the baseline and coalesce a retry.
@@ -682,6 +702,14 @@ composition. Explicit null disables sidecar persistence, not local connectivity;
 committing branch preservation still refuses visibly when storage is
 unavailable.
 
+`createTextSize` owns Appearance's browser-local size. It reads through the
+shell's `browserStorage()` before the shell mounts, accepts the retired server
+value from the page bootstrap only for a missing key, and saves the result to
+`otk.textSize`. Settings and document paint consume the same synchronous owner;
+tabs on the same origin see storage changes without an RPC. When persistence is
+blocked, the shell uses its normal operation feedback and changes last only
+until reload.
+
 `createSession().transcripts` exposes this collection and `.transcript` borrows
 the selected resource. The compatibility `state.content` references its
 canonical content. Model catalogs and usage leases retain their existing
@@ -689,10 +717,14 @@ selected/open-detail owners. Tool-completion observers start a silent baseline
 on selection of an already-warm resource; hydration/history cannot trigger a
 historical agent switch. `createTranscriptScopes` borrows task ownership from
 the shared project tabs selector. Its body demand contains only the selected
-session; crumbs and other task members remain metadata-only. Attention edges in
-other projects never preload transcripts. Initial membership waits for inbox
-readiness. Visibility/Settings releases only screen demand. Metadata, drafts and
-seen/finish state are independent of body cooling.
+session; crumbs and quiet task members remain metadata-only. In addition, the
+transcript collection borrows the canonical entity verdict for working, blocked
+and finished-unseen sessions, including outside the current project and on other
+sidecars. Those sessions and selection retain their own native tail
+independently of timed scope warmth. Stale evidence keeps last-good content, but
+cannot admit new residency or prove fresh attention. Visibility/Settings
+releases screen demand. Metadata, drafts and seen/finish state are independent
+of body cooling.
 
 `rpc.call(method, params, signal?)` derives its input and result types from
 `@otk/protocol`'s declaration-mergeable `RpcMethods` interface. Callers do not
@@ -818,9 +850,12 @@ owns composer catalogs and intents without a UI framework. Its derived
 `state.pending` reports current catalog work, including an unknown initial
 directory catalog while connected; consumers borrow it without another readiness
 store. Its StateFactory notification uses the same revision pattern as
-`createDrafts`: owner-current snapshots expose
-capability/loading/error/last-good data even before a framework publishes its
-revision. `connect()` keys in-flight work to the welcomed connection identity,
+`createDrafts`: owner-current snapshots expose tagged unsupported,
+first-loading, ready, refreshing or failed state even before a framework
+publishes its revision. `agentPicker()` and `modelPicker()` admit only nonempty
+post-filter choices; a complete empty result is a readout, not an actionable
+list. Draft, session and native-default provenance is independent of catalog
+admission. `connect()` keys in-flight work to the welcomed connection identity,
 never joining or applying older work; `ready()` follows invalidation and waits
 for current work. Refresh errors retain good data and do not repeatedly retry on
 submission. `choose*`, serialized `cycleAgent`, `cycleVariant`, serialized
@@ -890,8 +925,9 @@ ports; the owner requires no browser, Solid or ranking dependency.
 `createQuestionForm(request, factory?)` owns the framework-free question steps,
 single/multiple option picks and typed own answers. `answers()` derives the wire
 reply from that state; choosing a single option retains unselected typed text.
-The request-keyed form survives view replacement until `forgetQuestionForm(id)`
-after a successful reply. The UI owns focus, collapse and reply progress only.
+The request-keyed form retains its draft, step and collapse across view
+replacement. Only multi-question requests offer review. The request lifetime
+owns retirement and reply progress; the UI adapts focus and forwards intents.
 
 `createTranscriptProjection` owns canonical message/part indexes, ordered reply
 membership, borrowed source segments and queued state. Ordinary part changes
@@ -1038,20 +1074,22 @@ Breadcrumbs use the one-line shrinking contract, with independent More controls
 for omitted identities. Task strips render the client-owned stable saved order
 directly in a horizontal scroll lane, without overflow fitting or wrapping.
 
-`createInputGuard({drafts, key, confirm})` owns dirty-input marks and
-confirmation policy. Release reads the invocation-current draft through
-`Drafts.current(key)` (non-creating and independent of framework publication)
-and clears only an accepted editor, preserving the prompt and choices;
-navigation clears attention marks only when the session identity changes.
-`permit` checks a single input owner without consuming its dirty state.
-`release({draft: "kept" | "dropped", keys?})` states whether released stored
-drafts survive. Ordinary navigation defaults to kept. Dropping unsent content
-asks first, including background/family drafts named by keys; consent does not
-consume those drafts before the mutation succeeds. Deleted native lifetimes keep
-unsent attention input in the same guard until normal guarded release; the
-metadata-only details surface can display it without a native send control.
-`Drafts.drop(key)` removes committed deletions and retires captured writers, so
-late uploads/sends cannot resurrect their deleted draft lifetime.
+`createInputGuard({drafts, key, confirm})` owns loss checks, not draft custody.
+Ordinary routing keeps keyed prompt/editor drafts and request-owned drafts;
+navigation clears only view marks when the session identity changes. `permit`
+checks one input owner without consuming it. A destructive release reads
+invocation-current input through `Drafts.current(key)` without creating drafts.
+`release({draft: "dropped", keys?})` asks only if it would lose input and
+returns a captured discard callback to run after successful deletion, not on
+consent or later navigation. It checks recoveries only for the keys that would
+be dropped. Native deletion retains request-owned input for the metadata-only
+details view. Closing that view calls `keepDeleted()` after membership succeeds
+and while the route is still current (2.159). Exact request values from proven
+deletions transfer to the selected key's existing `Drafts` recovery entries
+before request custody is released. Recover exchanges any nonempty current draft
+and X discards only the offered value (2.145); no send is created. `Drafts.drop`
+removes committed deletions and retires captured writers, so late uploads/sends
+cannot resurrect their deleted draft lifetime.
 
 `createShellNavigation({resources, actions, guard, drafts, session, presence,
 environment?, factory?})`
@@ -1089,19 +1127,19 @@ preference broadcasts own the saved snapshot. Current task membership resolves
 the restored session's tab, including helper ancestry. Missing, foreign or
 closed locations use the same resolver's newest-root fallback.
 
-`close(target?)` captures the target's server/project and removes only explicit
-task membership through `TaskActions.remove`. It releases the tab view without
-deleting backend metadata, returns helpers to their immediate parent, and keeps
-later navigation authoritative across an asynchronous mutation. Current input
-uses the same release guard; mandatory activity uses an injected confirmation.
-`ClientTabs.close` clears only preview/selection and remembered member state, so
-the ordinary activity projection still retains every mandatory phantom.
-`remove(target)` shares that same captured view-release owner, declares that the
-family's drafts will be dropped, then invokes SessionActions.remove. Only a
-successful native deletion drops those drafts and releases the affected view.
-Cancellation or failure preserves the draft; later navigation remains
-authoritative. Authoritative deletion retains task membership and a tombstone;
-`removeFromTask` is a separate user-metadata-only action.
+`close(target?)` releases the view locally and saves the explicit opened flag
+separately. It returns helpers to their immediate parent, keeps drafts and
+backend metadata, and cannot restore the released view on a persistence failure.
+Mandatory activity uses an injected confirmation. `ClientTabs.close` clears
+remembered member state, not membership. When a closed session remains in its
+task, the close owner explains why and points to Move to task. `remove(target)`
+shares that same captured view-release owner, declares that the family's drafts
+will be dropped, then invokes SessionActions.remove. Only a successful native
+deletion drops those drafts and releases the affected view. Cancellation or
+failure preserves the draft; later navigation remains authoritative. A changed
+release or discard scope refuses the action with a visible reason. Authoritative
+deletion retains task membership and a tombstone; `removeFromTask` is a separate
+user-metadata-only action.
 
 `createSessionActions({resources, session, current})` owns session-target
 directory resolution (index, matching selected info, then authoritative lookup),
@@ -1113,17 +1151,14 @@ with the UI.
 
 SessionActions `rename(target, title)` captures the target's server and performs
 the typed mutation inside `act`, preserving directory and successful-action
-bookkeeping. A phantom task's rename reserves the tab owner's existing promotion
-with the captured new name, commits it only after native rename succeeds, and
-does not select a late result. Pin and send share that same reservation; helpers
-and already-grouped sessions retain their membership. `createSessionRename` owns
-one identity-and-origin-scoped editor (`tab`, `chip` or `row`),
-trimmed/empty/unchanged admission, pending state and retryable errors.
-Replacement editors retire late results. With a title lookup, `observe()` keeps
-the typed editor mounted until the authoritative index catches up to a
-successful rename. `remove(target)` captures the same server identity, aborts a
-working session before the typed delete RPC and records one successful `act`
-without promotion.
+bookkeeping. Renaming and sending leave task membership alone.
+`createSessionRename` owns one identity-and-origin-scoped editor (`tab`, `chip`
+or `row`), trimmed/empty/unchanged admission, pending state and retryable
+errors. Replacement editors retire late results. With a title lookup,
+`observe()` keeps the typed editor mounted until the authoritative index catches
+up to a successful rename. `remove(target)` captures the same server identity,
+aborts a working session before the typed delete RPC and records one successful
+`act` without promotion.
 
 `fork(target, through?)` captures the same target and `act` bookkeeping. The
 navigation owner's fork intent preserves stored drafts, creates a
@@ -1144,20 +1179,21 @@ rewriting stored data.
 
 `revert(target, messageID)` and `restore(target)` use the same captured-target
 `act` owner. `createSessionRevert({session, actions, drafts, status, factory?})`
-owns a boundary-keyed flow per session: confirming, staging, staged, saving,
-saved, failed and restoring. Revert and Undo first publish the actual message
-identities for confirmation. Only Confirm starts a native mutation; Cancel sends
-nothing. A changed preview requires confirmation again. The authoritative native
-publication still settles the action, never its RPC result alone. The same owner
-ingests reverts staged by another client. Dismissal is a separate browser-stored
-choice per server, session and boundary, with no native effect; clear or commit
-retires the record. `dispose` releases its subscriptions. The owner's published
-phase gives an active native mutation priority over background archive outcomes
-until authoritative reconciliation settles. A late save success or failure
-cannot replace an ongoing Restore with saved/failed UI. Its target-bound `ready`
-port joins authoritative publication and draft settlement, not merely native RPC
-completion. SessionActions borrows that wait and joins its own in-flight native
-boundary changes before any committing submission or Compact.
+owns the current confirmation or native mutation separately from the staged
+record and its browser-copy status. Revert and Undo first publish the actual
+message identities for confirmation. Only Confirm starts a native mutation;
+Cancel sends nothing. A changed preview requires confirmation again. The
+authoritative native publication still settles the action, never its RPC result
+alone. The same owner ingests reverts staged by another client. Dismissal is a
+separate browser-stored choice per server, session and boundary, with no native
+effect; clear or commit retires the record. `dispose` releases its
+subscriptions. Archive observations and async capture outcomes update only the
+exact record that owns the copy. Its transcript projection keeps that record's
+messages while confirmation owns the preview and feedback and an active mutation
+owns progress. Its target-bound `ready` port joins authoritative publication and
+draft settlement, not merely native RPC completion. SessionActions borrows that
+wait and joins its own in-flight native boundary changes before any committing
+submission or Compact.
 
 After confirmation, Undo targets the last visible prompt, interrupts a working
 captured session, then remains pending until authoritative idle before
@@ -1180,7 +1216,7 @@ clear still settles its captured draft through an identity-fenced restorer,
 never the replacement view or transaction. `abort(target?)` accepts a captured
 target for that same owner.
 
-`createBranchHistory` owns browser-local earlier branches, separately from live
+`createBranchHistory` owns the saved-branch projection, separately from live
 transcripts and Drafts. On a history-capable server, OTK-initiated revert
 captures exactly the staged identities after authoritative settlement, including
 unloaded messages. `connectBranchHistory` composes its ports in the client.
@@ -1202,13 +1238,35 @@ elsewhere cannot recover content this browser never captured.
 Prompt-history absence is a separate capability result, not an exception-based
 fallback. Revert still proceeds without archive reads or writes, while
 `preservationWarning()` supplies the visible in-flow limitation after reload.
-Before Send enters SessionDelivery, `beforeSend` captures the target, draft and
-staged boundary/IDs. An unsaved stage presents Save copy, Send anyway or Cancel.
-Save copy retries preservation; only Send anyway grants explicit discard
-consent. The invocation-scoped BranchSendPermit is revalidated after attachment
-preparation, including continued copy existence unless discard was explicitly
-chosen. Restore cancels a waiting Send. Failed saving keeps both the draft and
-choice.
+Normal Send durably moves the same prompt ID to `sending` before clearing its
+composer. D116/D117 keep only that bubble visible while the browser owns the
+body. `sendPromptRecord` admits it to the outbox without a browser branch read;
+only unresolved recalled attachment bodies may be read before enqueue. Its
+receipt removes the browser record. On reload, `restorePrompt` asks for status
+by that exact ID before offering recovery on proven absence. For an active item,
+the reply carries the same redacted outbox row as the subscription.
+`adoptOutboxItem` replaces the existing projection in the receipt transition,
+before publication of the browser record's removal; it does not replace the
+session's queue or replay Send.
+
+Under addenda 7 and 8, normal Send no longer uses the browser `beforeSend` or
+`BranchSendPermit` to gate enqueue. That path remains for command and Compact.
+For normal Send, `decidePromptBranch` checks the exact native stage after
+admission. The archive owner (`preservePromptBranch` and `finishCapture`)
+publishes or reuses one saved copy for that stage. Otherwise the bubble offers
+Send anyway or Edit. `sameBranchAdmission` and `assertPromptBranchCurrent` fence
+changes during preservation and before POST, respectively. A retired stage
+leaves the earlier hold editable; Restore does not start a replacement Send.
+Direct native clients are not serialized by the OTK lane.
+
+D113 coverage for this move: `prompt-outbox-branch_test.ts` tests preservation,
+exact consent, restaging, Restore and the pre-POST fence;
+`branch-history_test.ts` keeps the command/Compact permit and archive-scope
+checks. `prompt-record_test.ts` tests the local handoff, receipt removal,
+exact-ID absence and Recall write fence. `session-delivery_test.ts` observes the
+handoff before the subscription publishes. The `send-queue.spec.ts` and
+`archive-ownership.spec.ts` browser journeys observe those transitions through
+the composer and transcript.
 
 The capture owner keeps its exact ID record and retained drafts independently of
 the worker lifetime. Restore recapture requires that record and cannot fall back
@@ -1219,23 +1277,19 @@ copy. Background failures use those same controls if the reverted group is
 dismissed or no longer present. Neither choice clears the current draft or
 bypasses the separate Send consent gate.
 
-Pre-publication Send admission borrows an acquired, connected transcript
-baseline instead of adding an unconditional native read before the local pending
-entry. Native state and exact permit identities are still revalidated at
-dispatch.
+Normal Send uses the acquired transcript for its immediate local bubble, not as
+an admission check. The outbox revalidates native state at forwarding.
 
-Entries are kept in this browser's localStorage, keyed by exact server URL and
-session plus a branch ID, across reloads until explicit per-branch Delete. No
-automatic eviction, count limit or expiry exists. Serialized UTF-16 storage size
-includes the key. Quota or storage rejection preserves older entries, retains
-the current composer and reports action/target/reason/next step through FP1;
-preparation failure prevents native dispatch. Post-action status bookkeeping
-cannot make a native send appear unsent. Prompt/draft reuse preserves displaced
-drafts in the same archive before offering the saved/current choice. Explicit
-Default variant ownership and editor/attachment state survive serialization.
-Clearing browser data, private-profile lifetime or changing origin removes or
-isolates these browser copies; they are not server backups or filesystem
-backups.
+Copies live in the target server's `otk.db`. The browser keeps only a small
+profile reference for each exact configured server. Clearing site data loses
+that reference, but does not delete the server copy. Delete copy explicitly
+retires it; there is no automatic eviction or expiry. The upgrader removes
+individual old localStorage archives only after a durable receipt is read back
+and the source bytes still match. Older bundles cannot read migrated copies.
+Prompt/draft reuse preserves displaced drafts in the same archive before
+offering the saved/current choice, including explicit Default and attachments.
+These copies are not filesystem backups. Draft-owned unsent and pending-send
+attachment bytes use IndexedDB during reload; sessionStorage handoff uses IDs.
 
 Intent completion waits for authoritative transcript publication, including an
 in-flight resync. A rollback must remove its boundary prompt; restoring must
@@ -1362,14 +1416,13 @@ template-only, and Inactive requires explicit user policy unless mandatory
 activity lifts it. `source` retains provenance separately. Scalar seeds own
 population counts, so hydrating an existing session cannot increment them. Every
 project row has a light. The protocol's `ROLLUP_PRIORITY` / `rollupStatus` own
-aggregate lamp display: needs you, working, finished but unseen, none.
-Navigation instead uses `URGENCY_PRIORITY` / `urgentStatus`: needs you, finished
-but unseen, working, none. Never use display order to choose the most urgent
-session, or urgency to paint a rollup. Project and task lights consume
-supervision; presentation does not rank states. Finished children retain unseen
-attention until acknowledged. Task tabs use saved task order, and phantoms use
-immutable creation order. Discovery retains source inventory order when it has
-no saved position or native creation clock. Activity never orders these lists.
+aggregate lamp display (D78). Navigation borrows those ranks through
+`urgentStatus`; it still owns the session candidates and tie-breaking. Project
+and task lights consume supervision; presentation does not rank states. Finished
+children retain unseen attention until acknowledged. Task tabs use saved task
+order, and phantoms use immutable creation order. Discovery retains source
+inventory order when it has no saved position or native creation clock. Activity
+never orders these lists.
 
 `projectHierarchy` orders explicit worktree rows beneath their repo within each
 server, without merging equal repo IDs across connections. The keyed project
@@ -1386,23 +1439,26 @@ affected repo membership.
 
 Server-proven archived worktrees carry `archived` separately from manual
 `inactive`. `projectPlacement` owns section and removal annotation together for
-both snapshot and keyed projections. Only working or blocked attention keeps an
-archived leaf live. Finished-unseen leaves belong to Archived;
-`archiveAttention` borrows the shared rollup order and sums their unseen counts
-for the always-visible disclosure. Manual activity-policy changes cannot
-unarchive a checkout.
+both snapshot and keyed projections. The client placement owner combines that
+verdict with the stored inactive intent and live-child context. Archived
+children have a separate disclosure and never lift a quiet parent to Active.
+Live work and blockers keep an archived leaf live, even when an unseen finish
+wins its lamp. The Archived disclosure reads the server's archive entity for the
+lamp and unseen count. Manual activity-policy changes cannot unarchive a
+checkout.
 
 `projectTree` supplies the branch representation shared by `projectHierarchy`
 and the sidebar. Server, repository and canonical-root identity prove each edge;
 missing or cyclic parents remain visible roots. Disclosure is independent of
 project status, which remains with the existing rollup owner. `projectHierarchy`
-also assigns row level and artwork before section filtering; worktrees keep
-their own checkout basename and never receive project avatars, including when
-their root is absent. Native repository names remain project-only.
+also assigns row level and artwork before section filtering. Worktrees never
+receive project avatars, including when their root is absent. Their sidebar
+title drops the main checkout prefix or the shared sibling prefix, while the
+tooltip retains the full basename and path. Native names remain project-only.
 `projectBranchPresentation` hides all descendants and the archive when
 collapsed, regardless of attention, from one topology/disclosure snapshot.
-`createProjectDisclosure` retains immediate local choices by kind, server and
-directory. Per-key saves are ordered, old outcomes cannot overwrite newer
+`createTreeDisclosure` retains immediate local choices by kind, server and
+stable ID. Per-key saves are ordered, old outcomes cannot overwrite newer
 intent, and the affected branch retains a refusal and explicit retry. Archive
 and Inactive borrow the same owner without adding persistence; Discovered and
 project choices retain their existing preference stores. A matching
@@ -1412,41 +1468,39 @@ keyed `layout.project` intent to the serving layout owner. `treePaths` supplies
 virtual session-row continuation flags from the complete projected preorder,
 never mounted DOM neighbours.
 
-`createTabs(inbox.promote, factory?)` takes
-`update({directory, entries, inbox, entities?})` and exposes saved task and
-human-root phantom groups. `projectTabGroups` is the task-identity owner:
-helpers belong to their proven human root's group, never an independent
-activity/selection group. Legacy helper-only task records cannot split that
-group. Unresolved or cyclic ancestry cannot establish a task identity; Sessions
-retains those rows. Group member sets are disjoint, including quiet descendants.
-Selection, remembered views, lamps, breadcrumbs and metadata demand borrow this
-partition. Opening a helper keeps its exact view but selects the human group's
-tab. Pin and send promote that root, never the helper; helper rename is not task
-promotion. Native ancestry comes from SessionHierarchy. `tasksFollowParent`
-defaults off and crosses server connections through the view, not by rewriting
-stored membership or native paths. `select`, `preview`, `pin` (also the
-double-click action), `rename(sessionID, title, callback)` and
-`send(sessionID, callback)` own tab transitions. Required activity tabs never
-disappear when a preview is replaced; an idle/seen selected phantom remains
-until selection leaves. Inputs remain owned by their index/metadata models, and
-tabs never delete sessions. Concurrent pins share promotion; late completion
-cannot steal a newer selection. `projectTabGroups` lives in protocol and is
-re-exported by client: server demand and browser placement share the same
-partition. The server publishes task states only for open view projections.
-Their opaque identities include group kind, group ID, directory and
-follow-parent mode; unpinned human groups are task aggregates too. Last view
-release retires those aggregates. `belongsToTab(tabID, sessionID)` borrows
-complete membership, including quiet descendants. `tabEntityKey(tab)` names that
-server aggregate, while each crumb reads its own session entity (D35).
-`entities()` exposes the borrowed replica to presentation. Standalone callers
-can supply `inbox.entities` instead. Metadata, supervision and client operation
-overlays never manufacture tab state. State revision and grace expiry invalidate
-cached paint without borrowing the catalog.
+`createTabs(inbox.promote, factory?)` projects published task records and
+`SessionHierarchy` membership. `publishedTaskGroups` groups these verdicts
+without looking through parent links or deciding membership from a local
+catalog. A missing verdict is pending. Stored anchors are not default
+destinations: only owner-proven assigned roots qualify. A record with no known
+anchors can still launch a task page, but unknown anchors do not make a proven
+helper-only record launchable. Closed tasks stay in the Sessions tree but are
+absent from the strip. Proven unassigned roots and their descendants share one
+Discovered tab outside the task scroller. Published per-directory entities
+provide the root count and aggregate lamp; neither depends on loading a session
+list. The tab, tree, trail and session actions consume the same membership.
 
-Directly selecting a validated phantom preserves that exact tab and viewed
-session across metadata updates. Preview and reconciliation share that same
-group selection. The trail owner supplies complete ancestry and a separate
-eligible in-task helper inventory to the two D67 views.
+Task tab clicks pass only the task ID to `ShellNavigation.selectTask`. The owner
+selects the task and publishes its loading pane before asking the server to
+verify the remembered member. Session and project clicks also publish their
+destination before fetching. A locally proven session can render its retained
+transcript immediately; unresolved destinations show their own loading or retry
+state, never the outgoing transcript. Reconnect resumes that same destination,
+and revision and connection fences keep old results from navigating. The server
+still verifies current membership; a stale hint never creates an invalid
+task/session pair. Session opens, history and direct links use the same route
+owner. It selects the owning project without changing the native checkout used
+by the session. Close keeps the task ID, roots, order and drafts. `entities()`
+exposes the borrowed replica to presentation. Standalone callers can supply
+`inbox.entities` instead. Metadata, supervision and client operation overlays
+never manufacture tab state. State revision and grace expiry invalidate cached
+paint without borrowing the catalog.
+
+Opening a Discovered member remembers that exact session, not its root. The
+Discovered page is a separate history entry; the page crumb returns without
+changing membership. Add to task and Move to task capture the chosen root and
+destination; only an explicit successful edit moves the family. The existing
+trail owner supplies ancestry and the separate eligible helper inventory.
 
 `task-breadcrumbs.ts/buildTrail` alone builds the D67/D66/D3 model. It borrows
 the disjoint partition and entity-state replica. `crumbs` and `path` contain
@@ -1466,10 +1520,11 @@ set in the composer header, using the shared Menu and duration formatter.
 signal settles only its own wait as false; the shared model and other waiters
 remain available.
 
-`selectedTitle()` borrows the selected task/phantom name from the same keyed
-task/session maps, without constructing or searching the tab population. Header
-presentation can share that scalar calculation across its rendered rows instead
-of repeating a population lookup per row during reconnect and settlement.
+`selectedTitle()` borrows the selected task or Discovered title from the same
+keyed task/session maps, without constructing or searching the tab population.
+Header presentation can share that scalar calculation across its rendered rows
+instead of repeating a population lookup per row during reconnect and
+settlement.
 
 An optional third `sources` argument supplies `input()` (owner-current tab
 inputs) and `session(sessionID)` (authoritative identity/title/directory
@@ -1484,33 +1539,34 @@ that update synchronously.
 
 Tab state also exposes its selected `sessionID` and an input `revision` for
 reactive bindings. `sessionFor(taskID)` resolves a still-owned remembered
-member, then the first projected root, then the first projected member when no
-root is local. A foreign ancestor link is never a default member.
-`select(selection, sessionID?)` keeps that session inside its task.
-`createTaskActions(rpc, directory)` captures server/project ownership for task
-editors before asynchronous interaction. `contextMeter(messages, catalog?)` uses
-the latest reported assistant token footprint (including reasoning and caches).
-Charged costs belong exclusively to the usage owner. When the catalog reports a
-finite positive context limit for that exact assistant provider/model, it also
-supplies the limit and a clamped fill fraction; unknown windows stay unknown.
-The session's shared catalog loads independently of the transcript and rejects
-stale results; refresh errors retain last good metadata. The meter binds the
-owner's whole-session reported cost directly, independently of its
-latest-context footprint. `taskBreadcrumbs(task, entries, tasks?)` delegates to
-the same trail owner and disjoint partition. Quiet selected helpers remain
-visible as the final crumb; quiet background helpers remain orientation
-metadata. The separate helper disclosure borrows the same entity replica's
-activity, delivery and run-clock evidence; task and phantom lamps read their
-published task entities. Tabs and standalone crumbs share hierarchy resolution:
-compatible published nodes survive mixed catalogs, while missing or mismatched
-nodes use the neutral projection. An explicit absent task member can pass
-ownership to a present child within its resolved checkout scope; unknown parents
-cannot create phantoms or cross checkout boundaries. `TaskCrumb.kind`
-distinguishes local `member`, orientation `ancestor` and disclosure `helper`
-links. Cross-checkout ancestors are orientation links even with inherited
-membership. Traversal is iterative and cycle-safe. Helper URLs retain native
-ancestry independently of selected group; removing task membership preserves the
-human group's phantom while its helpers need attention.
+member, then an admitted reopen member, then the first proven assigned root. A
+foreign ancestor link is never a default member. When the server returns a task
+without a session, `select(selection, "task-home")` does not choose a local
+fallback member. `createTaskActions(rpc, directory)` captures server/project
+ownership for task editors before asynchronous interaction.
+`contextMeter(messages, catalog?)` uses the latest reported assistant token
+footprint (including reasoning and caches). Charged costs belong exclusively to
+the usage owner. When the catalog reports a finite positive context limit for
+that exact assistant provider/model, it also supplies the limit and a clamped
+fill fraction; unknown windows stay unknown. The session's shared catalog loads
+independently of the transcript and rejects stale results; refresh errors retain
+last good metadata. The meter binds the owner's whole-session reported cost
+directly, independently of its latest-context footprint.
+`taskBreadcrumbs(task, entries, tasks?)` delegates to the same trail owner and
+disjoint partition. Quiet selected helpers remain visible as the final crumb;
+quiet background helpers remain orientation metadata. The separate helper
+disclosure borrows the same entity replica's activity, delivery and run-clock
+evidence; task and phantom lamps read their published task entities. Tabs and
+standalone crumbs share hierarchy resolution: compatible published nodes survive
+mixed catalogs, while missing or mismatched nodes use the neutral projection. An
+explicit absent task member can pass ownership to a present child within its
+resolved checkout scope; unknown parents cannot create phantoms or cross
+checkout boundaries. `TaskCrumb.kind` distinguishes local `member`, orientation
+`ancestor` and disclosure `helper` links. Cross-checkout ancestors are
+orientation links even with inherited membership. Traversal is iterative and
+cycle-safe. Helper URLs retain native ancestry independently of selected group;
+removing task membership preserves the human group's phantom while its helpers
+need attention.
 
 Task actions `add(task, sessionID)` and `remove(task, sessionID)` need only the
 task's ID. They send `tasks.addSession` / `tasks.removeSession` intents;
@@ -1520,11 +1576,13 @@ unrelated removals survive delayed metadata delivery and session creation.
 Repeating an intent is idempotent; adding a member owned by another task still
 rejects rather than moving it implicitly.
 
-`sessionTree(entries, tasks, directory, query?)` projects ordered task groups
-followed by “Not in a task”, with parent/child depth. Helpers inherit the same
-human-root task partition; helper membership never creates a new heading. Title
-search retains matching ancestor paths, while missing parents and malformed
-cycles cannot hide sessions. Keep each server's entries separate at the caller.
+`sessionTree(entries, tasks, directory, query?)` projects ordered task groups,
+then unavailable rows and a non-empty Discovered group, with parent/child depth.
+Discovered accepts only proven unassigned roots and their subtrees. Helpers
+inherit the same human-root task partition; helper membership never creates a
+new heading. Title search retains matching ancestor paths, while missing parents
+and malformed cycles cannot hide sessions. Keep each server's entries separate
+at the caller.
 
 Hierarchy construction indexes parents, explicit membership, inherited ownership
 and child adjacency once, then walks iteratively. Deep chains cannot overflow
@@ -1604,6 +1662,13 @@ choice. `toolFailure` consumes neutral lifecycle/result evidence, never native
 metadata; adapters can supply `ToolBase.failure.message` independently of
 lifecycle status.
 
+`DISCLOSURE_KINDS` owns fold defaults, persistence and retirement. Bind its kind
+and stable identity through `Disclosures.bind` (or the UI's `useDisclosure`) to
+read the choice and send intent; do not copy the choice into view state. Pane
+visibility remains in `ShellLayout`, terminal visibility and size in
+`TerminalBox`, and popup settlement in the UI's `Popover` browser adapter. The
+staged D85 S9 check protects these boundaries.
+
 `createListScopes()` owns plain query/scroll/anchor interaction values keyed by
 server, directory and optional task. It retains no DOM, content or observers;
 server removal retires only that server's values. Views can unmount and borrow
@@ -1611,14 +1676,18 @@ the same interaction on return.
 
 ## Commands
 
-`CommandHub.control(id, args, {target, shown, unshown, recovery, active?})`
+`CommandHub.control(id, args, {target, shown?, unshown, recovery, active?})`
 binds an action's availability and effect to the same registered owner. Each
 activation rechecks availability, joins repeat activation while pending and
-resolves to `shown`, `refused` or `failed`. Success requires the injected
-consumer observation, not just a fulfilled effect. Failure wording is captured
-from the invoking registration before awaiting it. A borrowed `active` lifetime
-fences retired presentations. `subscribe` forwards registry changes without
-retaining the view. Existing direct command ports remain during M6 migration.
+resolves to `shown`, `refused` or `failed`. A command owner calls
+`context.published?.()` when its invocation publishes the requested change. That
+settles the control, not the command's follow-up work. Later choices cannot
+reverse that verdict; an operation or feature owner reports follow-up failures
+separately. Controls for completed effects can provide `shown`; a fulfilled
+effect alone does not imply success. Failure wording is captured from the
+invoking registration before awaiting it. A borrowed `active` lifetime fences
+retired presentations. `subscribe` forwards registry changes without retaining
+the view. Existing direct command ports remain during M6 migration.
 `CommandContext.viewing` distinguishes a presented session from a retained
 selection behind Settings; navigation availability and its observation borrow
 that same input without dropping the selected command scope.
@@ -1650,17 +1719,19 @@ Native names and version rules never enter this owner.
 `session.command` can carry an explicit skill identity independently of a
 same-named server command.
 
-`list(context?)` returns every registered descriptor, its availability/reason
-and injected key labels. `metadata(id)` returns a frozen, serializable snapshot
-including the argument schema, never a closure. `run(id, args)` captures current
-context and rechecks the same schema and availability before invoking the owner.
-The existing `enabled` predicate remains supported with a generic refusal
-reason; owners can supply `availability` for a specific reason. A context action
-requiring confirmation uses the hub's injected third constructor port for
-ordinary invocation; an already-confirmed context-menu action does not ask
-again. `subscribe` observes registration changes; release/unregister retire the
-owner identity. There is no surface-wide hidden flag or slash opt-in.
-IPC/API/MCP exposure is not implemented by descriptor serialization.
+`discover()` returns the ordered, frozen descriptors until registrations change.
+`metadata(id)` indexes that same data, including the argument schema, never a
+closure. `availableCommands(context?)` applies live admission on demand;
+`list(context?)` also returns refusal reasons and injected key labels.
+`run(id, args)` captures current context and rechecks the same schema and
+availability before invoking the owner. The existing `enabled` predicate remains
+supported with a generic refusal reason; owners can supply `availability` for a
+specific reason. A context action requiring confirmation uses the hub's injected
+third constructor port for ordinary invocation; an already-confirmed
+context-menu action does not ask again. `subscribe` observes registration
+changes; release/unregister retire the owner identity. There is no surface-wide
+hidden flag or slash opt-in. IPC/API/MCP exposure is not implemented by
+descriptor serialization.
 
 `kind: "submission"` denotes an operation using the prompt's captured-send and
 successful-clear lifecycle; ordinary actions default to `"action"`. Provenance
@@ -1732,18 +1803,19 @@ activity when upstream supervision has already cleared it.
 
 `createApprovals(rpc, lookup, factory?)` is a per-sidecar authoritative policy
 and activity resource. Welcome invalidates older operations; `approvals` frames
-own explicit enabled IDs and revisions. `owner(sessionID)` uses the shared
-ancestor projection, and `setAuto` never applies an optimistic browser policy or
-lets a stale RPC result replace a newer broadcast. `retainActivity(sessionID)`
-returns an idempotent identity-bound release. At least one matching lease is
-required for selection, refresh or earlier-page reads. Last release aborts the
-read, fences its result/trailing refresh and releases journal rows, retaining
-only source-free selection/cursor state. Hidden invalidations and reconnects
-issue no Activity reads; reacquisition joins one latest first page. Metadata
-invalidations affect only their selected family; policy revisions do not refetch
-the journal. Old cleanup cannot retire a replacement family. The registered
-Activity adapter borrows this lease only while mounted and resolves row titles
-through the shell's keyed `entry` port.
+publish the server's effective decisions. `setAuto` sends an intent only; its
+receipt does not replace the publication. The project editor uses the same
+resource's policy revision and project read/write ports alongside its native
+settings resource. `retainActivity(sessionID)` returns an idempotent
+identity-bound release. At least one matching lease is required for selection,
+refresh or earlier-page reads. Last release aborts the read, fences its
+result/trailing refresh and releases journal rows, retaining only source-free
+selection/cursor state. Hidden invalidations and reconnects issue no Activity
+reads; reacquisition joins one latest first page. Metadata invalidations affect
+only their selected family; policy revisions do not refetch the journal. Old
+cleanup cannot retire a replacement family. The registered Activity adapter
+borrows this lease only while mounted and resolves row titles through the
+shell's keyed `entry` port.
 
 `approvalAttention(enabled, lookup, linked)` is the shared waiting-for-user
 projection for permission requests and index attention.
@@ -1765,20 +1837,23 @@ rows, tabs, badges, toasts and takeovers consume this same projection. The pure
 Owners register a `NotificationChannel` through `registerChannel`, returning an
 identity-bound release. A data-only `Note` has an ID, kind, optional
 sidecar/root reference and command-ID actions. Native input notes also carry a
-request-scoped dismissal key. The hub retains dismissed request identities
-across presentation replacement and connection resets; a new request ID can
-notify again. The shipped policy suppresses dismissed presentation and sound
-while the badge and canonical blocked attention remain. `publish` replaces the
-ID; `replace(previous,
-input)` enriches only the current identity without
-replaying sound. Delivery ports scope `current`, `dismiss`, `invoke` and
-`unavailable` to the exact note and channel registration. `currentNote` and
-`invokeDefault` retain a live logical note's default action across
-focus-triggered presentation retraction, including a native click queued after
-focus. Viewing, replacement and channel release invalidate that port. Stale
-timers, clicks and async lookups cannot consume a newer note. Invocation never
-assumes that a resolved command actually selected the session. Consumers call
-`viewed` after real guarded selection and focus.
+request-scoped dismissal key. The application supplies `notificationLocation` to
+project session deliveries through the current project, task membership and
+title owners. The hub snapshots the same location for both toast and OS
+channels; server and application notices without a session stay unscoped. The
+hub retains dismissed request identities across presentation replacement and
+connection resets; a new request ID can notify again. The shipped policy
+suppresses dismissed presentation and sound while the badge and canonical
+blocked attention remain. `publish` replaces the ID; `replace(previous,
+input)`
+enriches only the current identity without replaying sound. Delivery ports scope
+`current`, `dismiss`, `invoke` and `unavailable` to the exact note and channel
+registration. `currentNote` and `invokeDefault` retain a live logical note's
+default action across focus-triggered presentation retraction, including a
+native click queued after focus. Viewing, replacement and channel release
+invalidate that port. Stale timers, clicks and async lookups cannot consume a
+newer note. Invocation never assumes that a resolved command actually selected
+the session. Consumers call `viewed` after real guarded selection and focus.
 
 `NotificationTriggers.entriesChanged(server,changes)` consumes accepted shared
 projected deltas. It retains only per-root comparison facts and current note

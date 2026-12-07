@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import { For, Show } from "solid-js";
 import type {
   PermissionActivity as Activity,
@@ -9,7 +10,8 @@ import "./PermissionActivity.css" with { type: "text" };
 import Clock from "./Clock.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
 import FeedbackStatus from "./FeedbackStatus.tsx";
-import { errorFeedback, type FailureValue, presentFailure } from "@otk/client";
+import PaneState from "./PaneState.tsx";
+import { errorFeedback, presentFailure, type ReadState } from "@otk/client";
 
 const action = (entry: Activity) =>
   entry.reply === "reject"
@@ -18,39 +20,34 @@ const action = (entry: Activity) =>
     ? "Allow always"
     : "Allow once";
 export default function PermissionActivity(props: {
-  value: PermissionActivityPage & { loading: boolean; error?: FailureValue };
+  server?: string;
+  value: ReadState<PermissionActivityPage>;
   title(sessionID: string): string;
   onMore(): Promise<void>;
-  onRetry(): Promise<void>;
 }) {
+  const status = () => {
+    const read = props.value;
+    return read.tag === "failed"
+      ? read.cause
+      : read.tag === "loading"
+      ? { kind: "pending" as const, text: "Loading activity..." }
+      : undefined;
+  };
   return (
     <ScrollRegion
       as="section"
       class="otk-permission-activity"
       aria-label="Permission activity"
     >
-      <FeedbackStatus
-        feedback={props.value.error
-          ? {
-            ...errorFeedback(props.value.error)!,
-            action: {
-              label: "Retry activity",
-              run: () => void props.onRetry(),
-            },
-          }
-          : props.value.loading
-          ? { kind: "pending", text: "Loading activity..." }
-          : undefined}
-      />
-      <Show
-        when={!props.value.loading && !props.value.entries.length &&
-          !props.value.error}
-      >
-        <p class="otk-muted">Permission replies will appear here.</p>
+      <PaneState placement="flow">
+        <FeedbackStatus feedback={status()} />
+      </PaneState>
+      <Show when={props.value.tag === "empty"}>
+        <PaneState message="Permission replies will appear here." />
       </Show>
       <ol class="otk-activity-list">
         <For
-          each={props.value.entries}
+          each={props.value.value?.entries ?? []}
           keyed={(entry) => entry.id}
         >
           {(entry) => (
@@ -63,7 +60,29 @@ export default function PermissionActivity(props: {
                 <Clock at={entry().time} />
               </header>
               <p class="otk-muted">{props.title(entry().request.sessionID)}</p>
-              <PermissionSummary request={entry().request} />
+              <Show when={entry().rule}>
+                {(rule) => (
+                  <p
+                    class="otk-muted"
+                    {...tooltip(
+                      rule().id
+                        ? `Deciding ${rule().scope}: ${rule().id}`
+                        : undefined,
+                    )}
+                  >
+                    {rule().scope === "project"
+                      ? "Project auto-accept"
+                      : `Session auto-accept: ${
+                        props.title(rule().id ?? entry().request.sessionID)
+                      }`}
+                  </p>
+                )}
+              </Show>
+              <PermissionSummary
+                request={entry().request}
+                server={props.server}
+                occurrence={entry().id}
+              />
               <Show
                 when={entry().outcome === "failed"}
                 fallback={
@@ -98,8 +117,17 @@ export default function PermissionActivity(props: {
           )}
         </For>
       </ol>
-      <Show when={props.value.before && !props.value.loading}>
-        <button type="button" onClick={() => void props.onMore()}>
+      <Show
+        when={props.value.tag === "ready" &&
+          props.value.value.before !== undefined}
+      >
+        <button
+          {...tooltip(
+            "Earlier activity - load the previous page of permission events.",
+          )}
+          type="button"
+          onClick={() => void props.onMore()}
+        >
           Load earlier activity
         </button>
       </Show>

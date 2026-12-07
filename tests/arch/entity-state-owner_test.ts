@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
 import { productionSources, Source } from "./analysis.ts";
+import { selectorInput } from "./entity-lamp.ts";
+import { verifiedCrumbLamp } from "./state-lint-crumb-lamp.ts";
+import { ViewSource } from "./state-lint-source.ts";
 import { nodes, property, type t } from "./syntax.ts";
 
 const contract = "packages/protocol/inbox.ts";
@@ -106,7 +109,7 @@ function rawAttention(source: Source): boolean {
       node.type !== "OptionalMemberExpression"
     ) return false;
     const key = field(source, node);
-    if (["supervision", "unseenCount", "errorState"].includes(key ?? "")) {
+    if (["supervision", "unseenCount"].includes(key ?? "")) {
       return true;
     }
     if (
@@ -115,7 +118,9 @@ function rawAttention(source: Source): boolean {
     ) return true;
     // Native metadata fields share names with tool, HTTP and connection states.
     // Resolve aliases and typed metadata receivers, not those separate entities.
-    if (!["status", "retry", "attention"].includes(key ?? "")) return false;
+    if (!["status", "retry", "attention", "errorState"].includes(key ?? "")) {
+      return false;
+    }
     // Callable retry belongs to a request/delivery resource, not native retry
     // evidence (which is a data object). Do not classify it by a local name.
     const parent = source.parent.get(node);
@@ -167,83 +172,15 @@ function rawAttention(source: Source): boolean {
           )
         )
       );
+    if (key === "errorState") {
+      // Content session diagnostics and request failures have their own
+      // lifetime; only native index diagnostics are an attention input here.
+      return !!typed || /(^|\.)attention$/.test(receiver) ||
+        /^(meta|metadata|entry|raw|deleted)$/.test(receiver);
+    }
     return !!typed ||
       /^(meta|metadata|entry|raw|known|deleted)$/.test(receiver);
   });
-}
-
-/** Only immutable caller inputs typed by the canonical owner can forward lamps.
- * Casts, local lookalike types, reassigned bindings and computed states do not
- * establish provenance. Trail construction itself is policed by trail-owner. */
-function trailInputType(
-  source: Source,
-  node: t.Node | undefined,
-): t.TSType | undefined {
-  if (!node) return;
-  if (node.type === "Identifier") {
-    const access = source.access(node);
-    if (!access || access.binding.value || access.binding.written) return;
-    const scope = access.binding.scope;
-    if (
-      scope.type !== "FunctionDeclaration" &&
-      scope.type !== "FunctionExpression" &&
-      scope.type !== "ArrowFunctionExpression" &&
-      scope.type !== "ObjectMethod" && scope.type !== "ClassMethod"
-    ) return;
-    const param = scope.params.find((param) =>
-      param.type === "Identifier" &&
-      source.binding(param.name, param) === access.binding
-    );
-    return param?.type === "Identifier" &&
-        param.typeAnnotation?.type === "TSTypeAnnotation"
-      ? param.typeAnnotation.typeAnnotation
-      : undefined;
-  }
-  if (node.type === "CallExpression" && node.arguments.length === 0) {
-    const type = trailInputType(source, node.callee);
-    return type?.type === "TSFunctionType"
-      ? type.typeAnnotation?.typeAnnotation
-      : undefined;
-  }
-  if (node.type === "MemberExpression" && !node.computed) {
-    const type = trailInputType(source, node.object);
-    const name = property(node.property);
-    const member = type?.type === "TSTypeLiteral"
-      ? type.members.find((member) =>
-        member.type === "TSPropertySignature" && property(member.key) === name
-      )
-      : undefined;
-    return member?.type === "TSPropertySignature"
-      ? member.typeAnnotation?.typeAnnotation
-      : undefined;
-  }
-}
-function canonicalTrailType(
-  source: Source,
-  type: t.TSType | undefined,
-): boolean {
-  if (type?.type === "TSIntersectionType") {
-    return type.types.some((type) => canonicalTrailType(source, type));
-  }
-  if (type?.type !== "TSTypeReference") return false;
-  const imported = source.imported(type.typeName);
-  return imported?.module === "@otk/client" &&
-    ["TrailCrumb", "TrailModel"].includes(imported.name);
-}
-function lampInput(source: Source, value: t.Node | undefined): boolean {
-  const resolved = source.value(value);
-  if (
-    resolved?.type === "MemberExpression" && !resolved.computed &&
-    property(resolved.property) === "status"
-  ) {
-    return canonicalTrailType(source, trailInputType(source, resolved.object));
-  }
-  if (!resolved || resolved.type !== "CallExpression") return false;
-  const origin = source.imported(resolved.callee);
-  return origin?.name === "lamp" &&
-    ["@otk/client", "./entity-state.ts", "../entity-state.ts"].includes(
-      origin.module,
-    );
 }
 
 function timeAttention(source: Source): boolean {
@@ -275,14 +212,14 @@ function timeAttention(source: Source): boolean {
   });
 }
 
-function violations(path: string, text: string): string[] {
+function violations(path: string, text: string, scene?: ViewSource): string[] {
   const found = new Set<string>();
   if (/\.css$/.test(path)) {
     if (/(?:\.otk-age-|--otk-age-)/.test(text)) found.add("visit-age-paint");
     return [...found];
   }
   if (!/\.tsx?$/.test(path)) return [];
-  const source = new Source(text, path);
+  const source = scene ?? new Source(text, path);
   const names = symbols(source);
   if (path !== contract) {
     if (
@@ -303,12 +240,26 @@ function violations(path: string, text: string): string[] {
     found.add("state-producer");
   }
   for (const node of source.all) {
-    if (
-      node.type === "JSXOpeningElement" &&
-      (source.name(node.name)?.split(".").at(-1) === "StatusLight" ||
-        source.imported(node.name)?.name === "StatusLight") &&
-      !lampInput(source, source.attr(node, "state"))
-    ) found.add("lamp-input");
+    if (node.type !== "JSXOpeningElement") continue;
+    const uses = (name: string) =>
+      source.imported(node.name)?.name === name ||
+      source.name(node.name)?.split(".").at(-1) === name;
+    if (uses("StatusLight")) {
+      if (
+        !selectorInput(source, source.attr(node, "state"), "lamp") &&
+        !(scene && verifiedCrumbLamp(scene, node))
+      ) {
+        found.add("lamp-input");
+      }
+      // The renderer animates changes to the accepted verdict. A raw native
+      // event or metadata timestamp cannot independently flash a lamp.
+      if (source.attr(node, "event")) found.add("lamp-event");
+    } else if (
+      uses("LiveLink") &&
+      !selectorInput(source, source.attr(node, "state"), "sessionComposerLink")
+    ) {
+      found.add("composer-link-input");
+    }
   }
   if (path !== client && timeAttention(source)) found.add("attention-clock");
   if (/(?:\.otk-age-|--otk-age-|otk-age-\$\{)/.test(text)) {
@@ -317,27 +268,21 @@ function violations(path: string, text: string): string[] {
   return [...found].sort();
 }
 
-// WP3.1 records existing violations. Each migration removes its entries. WP3.11
-// removes this mechanism and requires an empty result, not an expanding allowlist.
-const PENDING: string[] = [
-  "packages/client/entry-observations.ts: raw-attention",
-  "packages/client/notification-triggers.ts: raw-attention",
-  "packages/client/project-projection.ts: raw-attention",
-  "packages/client/reduce.ts: raw-attention",
-  "packages/client/transcript.ts: raw-attention",
-  "packages/ui/components/ProjectInbox.tsx: lamp-input",
-  "packages/ui/components/ProjectInbox.tsx: raw-attention",
-  "packages/ui/components/SessionView.tsx: raw-attention",
-  "packages/ui/features/timeline.tsx: raw-attention",
-  "packages/ui/shell/Shell.tsx: raw-attention",
-];
-
-Deno.test("entity state ownership ratchets every existing independent computation", async () => {
+Deno.test("entity state ownership has no independent attention computation exemptions", async () => {
   const found: string[] = [];
-  for (const [path, text] of await productionSources()) {
-    for (const rule of violations(path, text)) found.push(`${path}: ${rule}`);
+  const sources = await productionSources();
+  const views = new Map<string, ViewSource>();
+  for (const [path, text] of sources) {
+    if (path.startsWith("packages/ui/") && /\.tsx?$/.test(path)) {
+      views.set(path, new ViewSource(path, text, views));
+    }
   }
-  assertEquals(found.sort(), PENDING);
+  for (const [path, text] of sources) {
+    for (const rule of violations(path, text, views.get(path))) {
+      found.push(`${path}: ${rule}`);
+    }
+  }
+  assertEquals(found.sort(), []);
 });
 
 Deno.test("entity state ownership catches priority copies and crossed owners", () => {
@@ -407,6 +352,7 @@ Deno.test("entity state ownership detects raw metadata including aliases without
       "owner.attention;",
       "connection.attention.permissions(id, lookup, true);",
       "entry.retry?.();",
+      "content.errorState;",
     ]
   ) assertEquals(violations("packages/client/example.ts", text), []);
   assertEquals(violations(client, "meta.status; inbox.supervision;"), []);
@@ -445,6 +391,12 @@ Deno.test("entity state lamps require the selector, directly or through its bind
       'const lamp = () => "working"; <StatusLight state={lamp()} />;',
       'import {StatusLight as Light} from "@otk/ui"; <Light state="blocked" />;',
       'import {lamp} from "@otk/client"; let state = lamp(store,key,options); state = other; <StatusLight state={state} />;',
+      '<StatusLight state={shell.status === "running" ? "working" : "none"} />;',
+      '<StatusLight state={terminal.count ? "dependencies" : "none"} />;',
+      '<StatusLight state={permission ? "blocked" : "none"} />;',
+      'import {lamp} from "@otk/client"; const read = () => shell.state; <StatusLight state={read()} />;',
+      'import {lamp} from "@otk/client"; const constructed = {state: "working"} as const; <StatusLight state={lamp(constructed)} />;',
+      "const read = () => read(); <StatusLight state={read()} />;",
     ]
   ) assert(violations("packages/ui/example.tsx", text).includes("lamp-input"));
   for (
@@ -452,8 +404,36 @@ Deno.test("entity state lamps require the selector, directly or through its bind
       'import {lamp} from "@otk/client"; <StatusLight state={lamp(store,key,options)} />;',
       'import {lamp as select} from "@otk/client"; const state = select(store,key,options); <StatusLight state={state} />;',
       'import * as model from "@otk/client"; <StatusLight state={model.lamp(store,key,options)} />;',
+      'import {lamp} from "@otk/client"; const read = () => lamp(store,key); <StatusLight state={read()} />;',
     ]
   ) assertEquals(violations("packages/ui/example.tsx", text), []);
+});
+
+Deno.test("entity state lamps cannot pulse on separately supplied raw events", () => {
+  assertEquals(
+    violations(
+      "packages/ui/example.tsx",
+      'import Light from "./StatusLight.tsx"; import {lamp} from "@otk/client"; <Light state={lamp(store,key)} event={entry.timeUpdated} />;',
+    ),
+    ["lamp-event"],
+  );
+});
+
+Deno.test("composer link only reads its published verdict", () => {
+  assertEquals(
+    violations(
+      "packages/ui/example.tsx",
+      'import Link from "./LiveLink.tsx"; <Link state={shells.length ? "running" : "idle"} />;',
+    ),
+    ["composer-link-input"],
+  );
+  assertEquals(
+    violations(
+      "packages/ui/example.tsx",
+      'import {sessionComposerLink} from "@otk/client"; <LiveLink state={sessionComposerLink(store,id)} />;',
+    ),
+    [],
+  );
 });
 
 Deno.test("entity state lamps accept canonical trail input provenance, never lookalikes or casts", () => {

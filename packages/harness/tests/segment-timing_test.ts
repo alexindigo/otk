@@ -10,6 +10,7 @@ Deno.test("segments use the timing owner's busy union minus waits, independently
   ];
   assertEquals(TurnTimingAccumulator.segment(first), 700);
   assertEquals(TurnTimingAccumulator.segment(second), 900);
+  assertEquals(TurnTimingAccumulator.segment([...first, ...second]), 1600);
   const owner = new TurnTimingAccumulator();
   owner.add({
     start: 0,

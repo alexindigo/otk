@@ -5,12 +5,39 @@ import {
   Transcript,
 } from "@otk/harness-opencode-v2-server";
 import { cfg, fixture } from "./config.ts";
+import { testPublication } from "./transcript-publication.ts";
 import { inboxBrowserFixture } from "./inbox-browser.ts";
+import { helperModelFixture } from "./helper-model-fixture.ts";
 import { WsClient } from "./ws-client.ts";
 import { nativeBinary, nativeVersion } from "./native.ts";
 import type { ControlRequest, Json, TestLease } from "./fixture-control.ts";
 import type { Message } from "@otk/protocol";
-export async function noticesScenario() {
+const helperTitles = [
+  "Write lifetime regression coverage",
+  "Implement owner-bound private teardown",
+];
+
+function failedHelperRecords(): NativeMessage[] {
+  return helperTitles.map((description, index) => {
+    const childID = `ses_junior${index}`;
+    return {
+      id: `msg_failed${index}`,
+      type: "synthetic",
+      description,
+      text:
+        `<subagent sessionID="${childID}" state="error" description="${description}">\nModel unavailable: openai/gpt-6.2-sol\n</subagent>`,
+      metadata: {
+        source: "subagent",
+        agent: "junior",
+        state: "error",
+        childID,
+      },
+      time: { created: 2000 + index },
+    };
+  });
+}
+
+export async function noticesScenario(scene?: "helper-model") {
   const root = await fixture(),
     sessionID = "tstv1-otk",
     limit = "The usage limit has been reached";
@@ -164,11 +191,12 @@ export async function noticesScenario() {
       time: { created: 2790 },
     },
   ];
-  const messages = raw.map((m, order) =>
-    mapMessage(m, sessionID, { order: order + 1 })
+  const messages = (scene === "helper-model" ? failedHelperRecords() : raw).map(
+    (m, order) => mapMessage(m, sessionID, { order: order + 1 }),
   );
   // Exercise the real retention/classification seam, not hand-authored outcome UI.
   const transcript = new Transcript({
+    publication: testPublication(cfg().messages),
     policy: cfg().messages,
     client: () => {
       throw new Error("No native read expected");
@@ -181,47 +209,74 @@ export async function noticesScenario() {
     diagnostic() {},
     invalidated() {},
   });
-  transcript.subscriptions("opcv2-ses_fixture", 1);
-  await transcript.event({
-    type: "form.created",
-    data: {
-      form: {
-        id: "frm_fixture",
-        metadata: { kind: "question" },
-        sessionID: "ses_fixture",
-        title: "Choose a direction",
+  if (!scene) {
+    transcript.subscriptions("opcv2-ses_fixture", 1);
+    await transcript.event({
+      type: "form.created",
+      data: {
+        form: {
+          id: "frm_fixture",
+          metadata: { kind: "question" },
+          sessionID: "ses_fixture",
+          title: "Choose a direction",
+        },
       },
-    },
-  });
-  await transcript.event({
-    type: "form.cancelled",
-    created: 2800,
-    data: { id: "frm_fixture", sessionID: "ses_fixture" },
-  });
-  await transcript.event({
-    type: "session.retry.scheduled",
-    id: "evt_retry",
-    created: 2790,
-    data: {
-      sessionID: "ses_fixture",
-      assistantMessageID: "msg_retry",
-      attempt: 2,
-      at: 30000,
-      error: { type: "provider", message: "Provider temporarily unavailable" },
-    },
-  });
+    });
+    await transcript.event({
+      type: "form.cancelled",
+      created: 2800,
+      data: { id: "frm_fixture", sessionID: "ses_fixture" },
+    });
+    await transcript.event({
+      type: "session.retry.scheduled",
+      id: "evt_retry",
+      created: 2790,
+      metadata: { parentID: "msg_retry" },
+      data: {
+        sessionID: "ses_fixture",
+        assistantMessageID: "msg_retry",
+        attempt: 2,
+        at: 30000,
+        error: {
+          type: "provider",
+          message: "Provider temporarily unavailable",
+        },
+      },
+    });
+  }
   await transcript.stop();
-  const f = await inboxBrowserFixture(root, [], {
-    [sessionID]: messages as Message[],
-  });
-  f.add({
-    ...f.entries[0],
-    id: "opcv2-ses_child",
-    parentID: sessionID,
-    title: "Inspect fixture",
-  });
+  const bySession = { [sessionID]: messages as Message[] };
+  const f = scene === "helper-model"
+    ? await helperModelFixture(root, sessionID, bySession)
+    : await inboxBrowserFixture(root, [], bySession);
+  if (scene === "helper-model") {
+    helperTitles.forEach((title, index) =>
+      f.add({
+        ...f.entries[0],
+        id: `opcv2-ses_junior${index}`,
+        parentID: sessionID,
+        title,
+      })
+    );
+  } else {f.add({
+      ...f.entries[0],
+      id: "opcv2-ses_child",
+      parentID: sessionID,
+      title: "Inspect fixture",
+    });}
   const client = new WsClient(f.url);
   await client.connect(f.entries[0].directory);
+  if (scene === "helper-model") {
+    for (const instance of ["p-0123456789abcdef0123", "host"]) {
+      const location = { instance, directory: f.entries[0].directory };
+      await client.rpc("catalogs.watch", location);
+      await client.rpc("catalogs.demand", {
+        ...location,
+        kinds: ["models"],
+        intent: "consumer",
+      });
+    }
+  }
   await client.rpc("prefs.set", { key: "theme", value: "otk-dark" });
   const baseline = await client.rpc<Record<string, Json>>("prefs.get", {});
   const info = {

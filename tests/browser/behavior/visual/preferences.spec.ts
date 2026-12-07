@@ -1,9 +1,42 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
+import { isolatedTest } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
-import { openWorkLogs, prompt } from "../../pages/transcript.ts";
+import { openLatestWork, prompt } from "../../pages/transcript.ts";
 import { receivedPrompt } from "../../fixtures/provider.ts";
 import { independentPage } from "../../pages/visual.ts";
+
+isolatedTest("visual.appearance-applies-before-the-preference-publication", {
+  tag: ["@visual"],
+}, async ({ isolatedState: state, page }) => {
+  const traffic = await wire(page);
+  await page.goto(state.url);
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const reduce = page.getByRole("checkbox", { name: "Reduced colours" });
+  await expect(reduce).toBeEnabled();
+  await expect(reduce).not.toBeChecked();
+  traffic.hold((frame, request) =>
+    frame.t === "prefs" ||
+    frame.t === "request.result" && request?.method === "prefs.set"
+  );
+  try {
+    await reduce.click();
+    await expect.poll(() =>
+      traffic.held.some(({ frame }) =>
+        (frame.prefs as { reducedColors?: boolean } | undefined)
+          ?.reducedColors === true
+      )
+    ).toBe(true);
+    await expect(reduce).toBeChecked();
+    await expect(page.locator("html")).toHaveAttribute(
+      "data-otk-reduced-colors",
+      "",
+    );
+  } finally {
+    traffic.release();
+  }
+});
 test("visual.reasoning-display-persists-broadcasts-and-retains-exact-writes", {
   tag: ["@visual", "@smoke", "@smoke.preferences"],
 }, async ({ state, page, browser }) => {
@@ -34,15 +67,11 @@ test("visual.reasoning-display-persists-broadcasts-and-retains-exact-writes", {
     }),
   ).toHaveText("Preference proof.");
   await expect(page.locator(".otk-response-progress")).toHaveCount(0);
-  // Step-finish follows the answer text on both lanes, so transparent bookkeeping forms
-  // a second work group. Observe the completed turn, not a streaming prefix.
-  const folds = page.locator(".otk-work-fold");
-  const count = 2;
-  await expect(folds).toHaveCount(count);
-  for (let i = 0; i < count; i++) {
-    await expect(folds.nth(i)).toHaveAttribute("aria-expanded", "false");
-  }
-  await openWorkLogs(page);
+  // The reply owns one Work log, including bookkeeping after the answer.
+  const folds = page.locator(".otk-work-strip");
+  await expect(folds).toHaveCount(1);
+  await expect(folds).not.toHaveAttribute("aria-current", "true");
+  await openLatestWork(page);
   await expect(page.locator(".otk-reasoning-heading")).toContainText(
     "Thought",
   );
@@ -55,6 +84,8 @@ test("visual.reasoning-display-persists-broadcasts-and-retains-exact-writes", {
   await expect(page.locator("input[name=thinking]")).not.toBeChecked();
   await page.locator("input[name=thinking]").click();
   await expect(page.locator("input[name=thinking]")).toBeChecked();
+  await expect.poll(async () => (await state.product("prefs.get", {})).thinking)
+    .toBe("show");
   await expect(page.locator("input[name=timestamps]")).toHaveCount(0);
   await expect.poll(() =>
     page.locator(".otk-user-meta time").evaluate((el) =>
@@ -62,12 +93,12 @@ test("visual.reasoning-display-persists-broadcasts-and-retains-exact-writes", {
     )
   ).toBe("visible");
   await page.reload();
-  await openWorkLogs(page);
+  await openLatestWork(page);
   await expect(page.locator(".otk-reasoning-body")).toBeVisible();
   await expect(page.locator("input[name=thinking]")).toBeChecked();
   const { page: other, errors } = await independentPage(state, browser);
   await other.goto(state.url + `/#/local/${session.id}`);
-  await openWorkLogs(other);
+  await openLatestWork(other);
   await expect(other.locator(".otk-reasoning-body")).toBeVisible();
   await page.locator(".otk-display-menu > button").click();
   await page.locator("input[name=thinking]").click();
@@ -75,6 +106,7 @@ test("visual.reasoning-display-persists-broadcasts-and-retains-exact-writes", {
     await expect(p.locator(".otk-reasoning-body")).toHaveCount(0);
     await expect(p.locator("input[name=thinking]")).not.toBeChecked();
   }
+  expect((await state.product("prefs.get", {})).thinking).toBe("hide");
   expect(
     traffic.sent.filter(({ frame }) => frame.method === "prefs.set").map((
       { frame },
@@ -98,7 +130,7 @@ test("visual.appearance-real-working-lights-preferences-and-reload", {
   );
   await expect(light).toHaveAttribute("data-state", "none");
   expect(
-    await page.locator("textarea[name=prompt]").evaluate(async (el) => {
+    await promptBox(page).evaluate(async (el) => {
       await document.fonts.ready;
       return getComputedStyle(el).fontFamily;
     }),

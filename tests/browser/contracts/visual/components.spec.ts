@@ -1,9 +1,19 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import {
+  newSessionInTask,
+  subagentRows,
+  subagents,
+  taskAncestry,
+} from "../../pages/crumbs.ts";
+import type { InboxSnapshot, IndexEntry } from "@otk/protocol";
 import type { Page } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { readyMenuBox } from "../../pages/menus.ts";
-import { expandedFailure } from "../../pages/failure-geometry.ts";
+import {
+  expectBrowserOperationDiagnostic,
+  expectOtkNotice,
+} from "../../pages/otk-notice.ts";
 test.use({ profile: "contract-visual-styles" });
 const tags = { tag: ["@visual", "@isolated"] };
 async function scene(page: Page, url: string, name: string) {
@@ -46,6 +56,7 @@ test(
         "refreshNotice()",
         "settleNotice()",
         "feedback('pending')",
+        "reconnectNotice()",
         "feedback('error')",
         "feedback('clear')",
       ]
@@ -55,11 +66,28 @@ test(
       expect(await strip.evaluate((el, old) => el === old, original)).toBe(
         true,
       );
-      await expect(page.locator(".otk-composer-notice")).toHaveCount(
-        operation === "feedback('pending')" || operation === "feedback('error')"
-          ? 1
-          : 0,
+      await expect(page.locator(".otk-composer-notice")).toHaveCount(0);
+      const primary = page.locator(".otk-prompt [data-primary-action]");
+      await expect(primary).toHaveAttribute(
+        "aria-busy",
+        String(
+          operation === "feedback('pending')" ||
+            operation === "reconnectNotice()",
+        ),
       );
+      if (operation === "reconnectNotice()") {
+        await expect(primary).toHaveAccessibleDescription(
+          /Reconnecting\. Your pending action is kept\./,
+        );
+      }
+      if (operation === "feedback('error')") {
+        await expectOtkNotice(page, {
+          title: "Sending prompt failed",
+          reason: "Could not finish this action. Try again",
+          kind: "error",
+          lifetime: "sticky",
+        });
+      }
       if (operation !== "refreshNotice()") {
         await expect(page.locator(".otk-revert-restore"))
           .toBeAttached();
@@ -143,9 +171,18 @@ test(
       await expect(surface.getByRole("status")).not.toHaveText("");
       await expect(surface.getByRole("status")).toBeFocused();
       await page.evaluate("styleTest.settlePreference()");
-      await expect(surface.getByRole("alert")).not.toHaveText("");
-      await expandedFailure(page, `[data-preference-surface=${name}]`, before);
-      await page.evaluate("styleTest.settlePreference()");
+      const { close } = await expectBrowserOperationDiagnostic(
+        page,
+        name === "theme"
+          ? "Saving theme failed"
+          : "Saving keyboard shortcuts failed",
+        "/secret/path",
+      );
+      await expect(surface.getByRole("alert")).toHaveCount(0);
+      expect(await bounds(page, `[data-preference-surface=${name}]`)).toEqual(
+        before,
+      );
+      await close.click();
     }
   },
 );
@@ -173,8 +210,12 @@ test(
     await expect(page.locator("input").first()).toHaveValue("perf");
     expect(await bounds(page, ".otk-form")).toEqual(before);
     await page.evaluate("styleTest.feedback('error')");
-    await expect(page.getByRole("alert")).not.toHaveText("");
-    await expandedFailure(page, ".otk-form", before);
+    await expectBrowserOperationDiagnostic(
+      page,
+      "Save task failed",
+      "/secret/path",
+    );
+    expect(await bounds(page, ".otk-form")).toEqual(before);
     await expect(page.locator("body")).not.toContainText("/secret/path");
     await expect(page.locator("input").first()).not.toHaveAttribute("readonly");
   },
@@ -184,6 +225,18 @@ test(
   tags,
   async ({ isolatedState: state, page }) => {
     await scene(page, state.url, "forms");
+    const nameInput = page.locator('input[name="taskName"]');
+    await nameInput.fill("");
+    await page.locator(".otk-form button[type=submit]").click();
+    await expect(nameInput).toBeFocused();
+    await expect(nameInput).toHaveAttribute("aria-invalid", "true");
+    await expect(nameInput).toHaveAccessibleDescription("Fill in this field.");
+    await expect(page.locator("[data-form-calls]")).toHaveAttribute(
+      "data-form-calls",
+      "0",
+    );
+    await nameInput.fill("perf");
+    await expect(nameInput).not.toHaveAttribute("aria-invalid", "true");
     for (const name of ["notes", "kind"]) {
       const field = page.locator(
         name === "notes" ? 'textarea[name="notes"]' : 'button[name="kind"]',
@@ -198,7 +251,19 @@ test(
       await expect(page.locator("textarea")).toHaveAttribute("readonly", "");
       await expect(page.locator(".otk-select-value")).toHaveValue("Alpha");
       await page.evaluate(`styleTest.fieldFailure('${name}')`);
+      // Form's rejected-field accessibility contract (b3e54d04): mark
+      // the named field, but keep the operation reason in the D87 toast.
+      const { close } = await expectOtkNotice(page, {
+        title: "Save task failed",
+        reason: "OTK has no further details",
+        kind: "error",
+        lifetime: "sticky",
+      });
       await expect(field).toHaveAttribute("aria-invalid", "true");
+      const other = page.locator(
+        name === "notes" ? 'button[name="kind"]' : 'textarea[name="notes"]',
+      );
+      await expect(other).not.toHaveAttribute("aria-invalid", "true");
       const description = await field.evaluate((el) => {
         const ids = el.getAttribute("aria-describedby")!.split(" ");
         return {
@@ -208,13 +273,16 @@ test(
           ).filter((e) => e?.getAttribute("role") === "alert").length,
         };
       });
-      expect(description.errors).toBe(1);
-      if (name === "notes") expect(description.ids).toContain("notes-help");
-      await expect(page.getByRole("alert")).toHaveText(
-        /OTK has no further details/,
-      );
-      await expandedFailure(page, ".otk-form", before);
+      expect(description.errors).toBe(0);
+      if (name === "notes") {
+        expect(description.ids).toContain("notes-help");
+        await expect(field).toHaveAccessibleDescription(
+          "Notes stay with this action",
+        );
+      }
+      expect(await bounds(page, ".otk-form")).toEqual(before);
       await expect(page.locator("textarea")).toHaveValue("Keep this text");
+      await close.click();
     }
   },
 );
@@ -236,6 +304,14 @@ test(
           const pane = document.querySelector(".request-feedback-pane")!;
           const content = pane.querySelector(".otk-pane-state-content")!;
           const operation = document.querySelector(".otk-operation-feedback")!;
+          const row = operation.querySelector(".otk-record-row-grid")!;
+          const fold = operation.parentElement?.querySelector(
+            ".otk-failure-details button",
+          );
+          const axis = (element: Element) => {
+            const box = element.getBoundingClientRect();
+            return box.x + box.width / 2;
+          };
           return {
             boxes: [
               rect(document.querySelector(".request-feedback-form input")!),
@@ -243,7 +319,9 @@ test(
             ],
             pane: rect(pane),
             content: rect(content),
-            centres: Array.from(operation.children).map((el) => {
+            centres: Array.from(
+              row.children,
+            ).map((el) => {
               const r = el.getBoundingClientRect();
               return r.y + r.height / 2;
             }),
@@ -251,11 +329,14 @@ test(
               document.querySelectorAll('[disabled],[aria-disabled="true"]')
                 .length,
             colour: getComputedStyle(operation).color,
-            signal: operation.querySelector(".otk-failure-signal")
-              ? getComputedStyle(
-                operation.querySelector(".otk-failure-signal")!,
-              ).boxShadow
-              : undefined,
+            fold: fold && {
+              below: fold.getBoundingClientRect().top >=
+                row.getBoundingClientRect().bottom,
+              gutter: Math.abs(
+                axis(fold.querySelector(".otk-disclosure-icon")!) -
+                  axis(row.querySelector(".otk-composer-notice-icon")!),
+              ),
+            },
           };
         });
         expect(g.disabled).toBe(0);
@@ -265,7 +346,13 @@ test(
         expect(
           Math.abs(g.pane[1] + g.pane[3] / 2 - g.content[1] - g.content[3] / 2),
         ).toBeLessThan(1);
+        // 2.114 R2/R11: Details is a second row, not a fitted third cell.
+        expect(g.centres).toHaveLength(2);
         expect(Math.max(...g.centres) - Math.min(...g.centres)).toBeLessThan(1);
+        if (feedback === "error") {
+          expect(g.fold?.below).toBe(true);
+          expect(g.fold?.gutter).toBeLessThanOrEqual(1);
+        } else expect(g.fold).toBeNull();
         if (feedback === "clear") baseline = g.boxes;
         else {
           expect(g.boxes[0]).toEqual(baseline![0]);
@@ -275,9 +362,12 @@ test(
           expect(g.boxes[1][3]).toBeGreaterThanOrEqual(baseline![1][3]);
         }
         if (feedback === "error") {
-          // Failure content keeps foreground text; its shared signal owns danger.
+          // WP5 paints danger on the icon, not the text or a second stripe.
           expect(g.colour).toBe("rgb(230, 234, 239)");
-          expect(g.signal).toBe("rgb(255, 128, 128) 2px 0px 0px 0px inset");
+          const notice = page.locator(".otk-operation-feedback");
+          await expect(notice.locator(".otk-failure-signal")).toHaveCount(0);
+          await expect(notice.locator(".otk-composer-notice-icon svg"))
+            .toHaveCSS("color", "rgb(255, 128, 128)");
         }
       }
     }
@@ -291,7 +381,9 @@ test(
     await page.evaluate("styleTest.holdMenu(true)");
     await page.getByRole("button", { name: "Reactive list menu", exact: true })
       .click();
-    const panel = page.locator(":popover-open"),
+    const panel = page.locator(":popover-open").filter({
+        has: page.getByRole("menu"),
+      }),
       action = panel.locator('[data-context-command="list.one"]');
     const before = await readyMenuBox(panel, ["one", "two", "delete"]);
     await action.focus();
@@ -305,19 +397,14 @@ test(
     expect((await panel.boundingBox())!.width).toBe(before.width);
     expect((await panel.boundingBox())!.height).toBe(before.height);
     await page.evaluate("styleTest.settleMenu(true)");
-    await expect(panel.getByRole("alert")).toHaveText(
-      /OTK has no further details/,
-    );
-    await expect(panel.getByRole("alert")).toHaveCount(1);
     await expect(action).toBeFocused();
     expect((await panel.boundingBox())!.width).toBe(before.width);
-    const feedbackHeight = await panel.getByRole("alert").evaluate((el) =>
-      el.getBoundingClientRect().height +
-      parseFloat(getComputedStyle(el.parentElement!).rowGap)
-    );
-    expect((await panel.boundingBox())!.height).toBe(
-      before.height + feedbackHeight,
-    );
+    expect((await panel.boundingBox())!.height).toBe(before.height);
+    await expectBrowserOperationDiagnostic(page, "one failed", "/secret/path");
+    await expect(panel.getByRole("alert")).toHaveCount(0);
+    await page.getByRole("button", { name: "Reactive list menu", exact: true })
+      .click();
+    await expect(panel).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(panel).toHaveCount(0);
     await page.evaluate("styleTest.holdMenu(false)");
@@ -328,19 +415,24 @@ test(
   tags,
   async ({ isolatedState: state, page }) => {
     await scene(page, state.url, "lists");
-    const ids = Array.from({ length: 10 }, (_, i) => `session-${i}`);
+    const { lists } = await state.observe<{
+      lists: { entries: IndexEntry[]; inbox: InboxSnapshot };
+    }>();
+    const ids = lists.entries.map(({ id }) => id);
+    const selected = `[data-crumb="${ids[9]}"]`;
+    const editing = `[data-crumb="${ids[7]}"]`;
+    const other = `[data-crumb="${ids[1]}"]`;
     await page.evaluate(
-      `styleTest.lists(${JSON.stringify(ids)},'session-9','session-7')`,
+      `styleTest.lists(...${JSON.stringify([ids, ids[9], ids[7], lists])})`,
     );
-    await expect(page.locator('[data-crumb="session-7"] input')).toHaveValue(
+    await expect(page.locator(`${editing} input`)).toHaveValue(
       "session-7",
     );
-    const original = await page.locator('[data-crumb="session-9"]')
-      .elementHandle();
-    const otherOriginal = await page.locator('[data-crumb="session-1"]')
-      .elementHandle();
+    const original = await page.locator(selected).elementHandle();
+    const otherOriginal = await page.locator(other).elementHandle();
     await page.setViewportSize({ width: 600, height: 800 });
-    await expect(page.locator(".otk-subagents > button")).toBeVisible();
+    const inventory = subagents(page);
+    await expect(inventory).toBeVisible();
     const visible = () =>
       page.locator("[data-crumb]").evaluateAll((els) =>
         els.filter((el) => !el.closest("[hidden]")).map((el) =>
@@ -348,45 +440,53 @@ test(
         )
       );
     const shown = await visible();
-    expect(shown).toContain("session-9");
-    expect(shown).toContain("session-7");
+    expect(shown).toContain(ids[9]);
+    expect(shown).toContain(ids[7]);
     expect(shown).toEqual(ids);
     expect(shown).toEqual(ids.filter((id) => shown.includes(id)));
     expect(
-      await page.locator('[data-crumb="session-9"]').evaluate(
+      await page.locator(selected).evaluate(
         (el, old) => el === old,
         original,
       ),
     ).toBe(true);
     expect(
-      await page.locator('[data-crumb="session-1"]').evaluate(
+      await page.locator(other).evaluate(
         (el, old) => el === old,
         otherOriginal,
       ),
     ).toBe(true);
     // D67 moved the helper menu out of this row. The row's existing Session
     // control still proves that ending an editor cannot move its press target.
-    const sessionBefore = await bounds(page, ".otk-new-session");
-    await page.locator(".otk-new-session").click();
+    const sessionAction = newSessionInTask(page);
+    const sessionBounds = () =>
+      sessionAction.evaluate((el) => {
+        const { x, y, width, height } = el.getBoundingClientRect();
+        return [x, y, width, height];
+      });
+    const sessionBefore = await sessionBounds();
+    await sessionAction.click();
     await expect.poll(() => page.evaluate("styleTest.createdSessions()"))
-      .toBe(1);
+      .toEqual([{
+        kind: "task",
+        sidecarId: "local",
+        directory: lists.inbox.tasks[0].directory,
+        taskID: lists.inbox.tasks[0].id,
+      }]);
     expect(
-      (await bounds(page, ".otk-new-session")).every((value, index) =>
+      (await sessionBounds()).every((value, index) =>
         Math.abs(value - sessionBefore[index]) <= 1
       ),
     ).toBe(true);
-    const before = await bounds(page, ".otk-subagents > button");
-    await page.locator(".otk-subagents > button").click();
-    await expect(page.locator(".otk-subagents [role=menuitem]").first())
-      .toBeVisible();
-    expect(
-      (await bounds(page, ".otk-subagents > button")).every((v, i) =>
-        Math.abs(v - before[i]) <= 1
-      ),
-    ).toBe(true);
-    const omitted = await page.locator(
-      ".otk-subagents [data-subagent]",
-    ).evaluateAll((els) => els.map((el) => el.getAttribute("data-subagent")));
+    const before = await inventory.boundingBox();
+    await inventory.click();
+    const rows = subagentRows(page);
+    await expect(rows.first()).toBeVisible();
+    const after = await inventory.boundingBox();
+    expect(after).toEqual(before);
+    const omitted = await rows.evaluateAll((els) =>
+      els.map((el) => el.getAttribute("data-subagent"))
+    );
     // D67 keeps every ancestor; the composer inventory is independent.
     const currentShown = await visible();
     expect(omitted).toEqual(ids.slice(1));
@@ -407,7 +507,7 @@ test(
     await page.evaluate("styleTest.lists([])");
     await expect(page.locator("[data-crumb]")).toHaveCount(0);
     await page.evaluate(
-      `styleTest.lists(${JSON.stringify(ids.slice().reverse())},'session-4')`,
+      `styleTest.lists(...${JSON.stringify([ids.slice().reverse(), ids[4]])})`,
     );
     await page.getByRole("button", { name: "Reactive list menu", exact: true })
       .click();
@@ -418,10 +518,51 @@ test(
       "data-context-command",
       "list.delete",
     );
-    await expect(page.locator(":popover-open [role=group] [role=separator]"))
-      .toHaveCount(1);
+    // 2.189 #12: separators divide groups, never lead or trail a menu.
+    await expect(page.locator(":popover-open [role=separator]"))
+      .toHaveCount(0);
     await page.evaluate("styleTest.menuItems(['one','two','delete'])");
     await expect(page.locator(":popover-open [role=menuitem]")).toHaveCount(3);
+    await expect(page.locator(":popover-open [role=separator]"))
+      .toHaveCount(1);
+  },
+);
+test(
+  "visual.virtual-list-focus-retains-the-same-keyed-action",
+  tags,
+  async ({ isolatedState: state, page }) => {
+    await scene(page, state.url, "virtual-list-focus");
+    const action = page.getByRole("button", {
+      name: "Move Gamma",
+      exact: true,
+    });
+    await action.focus();
+    await expect(action).toBeFocused();
+    const original = await action.elementHandle();
+    await page.keyboard.press("Enter");
+    const first = page.getByRole("list", { name: "Focus retention" })
+      .getByRole("listitem").first();
+    await expect(first.getByRole("button", { name: "Move Gamma", exact: true }))
+      .toBeFocused();
+    expect(await action.evaluate((el, old) => el === old, original)).toBe(true);
+  },
+);
+test(
+  "visual.virtual-list-focus-respects-explicit-blur-before-reorder",
+  tags,
+  async ({ isolatedState: state, page }) => {
+    await scene(page, state.url, "virtual-list-focus");
+    const action = page.getByRole("button", { name: "Blur and move Gamma" });
+    await action.focus();
+    await expect(action).toBeFocused();
+    await page.keyboard.press("Enter");
+    const first = page.getByRole("list", { name: "Focus retention" })
+      .getByRole("listitem").first();
+    await expect(first.getByRole("button", { name: "Blur and move Gamma" }))
+      .toBeVisible();
+    expect(await page.evaluate(() => document.activeElement?.tagName)).toBe(
+      "BODY",
+    );
   },
 );
 test(
@@ -429,28 +570,41 @@ test(
   tags,
   async ({ isolatedState: state, page }) => {
     await scene(page, state.url, "lists");
-    const root = "root" + "w".repeat(100);
     await page.setViewportSize({ width: 600, height: 800 });
+    const tail = "w".repeat(100);
     await page.evaluate(
-      `styleTest.lists(${JSON.stringify([root, "leaf"])},'leaf')`,
+      `styleTest.lists(${JSON.stringify([`root ${tail}`, "leaf"])},'leaf')`,
     );
-    const trail = page.locator(".otk-task-crumbs");
+    const trail = taskAncestry(
+      page,
+      page.getByRole("link", { name: "leaf", exact: true }),
+    );
     await expect(trail.locator("[data-fit-mode]")).toHaveAttribute(
       "data-fit-mode",
       "compact",
     );
     await expect(trail.locator("[data-crumb]")).toHaveCount(2);
+    const first = trail.locator("[data-crumb] .otk-trail-first");
+    await expect(first).toHaveText("root");
     await expect.poll(() =>
-      trail.locator(".otk-trail-first:visible").evaluateAll((nodes) =>
-        nodes.every((node) => {
-          const word = node.getBoundingClientRect(),
-            frame = node.closest("[data-overflow-key]")!
-              .getBoundingClientRect();
-          return word.width > 0 && word.left >= frame.left &&
-            word.right <= frame.right;
-        })
-      )
+      first.evaluate((node) => {
+        const word = node.getBoundingClientRect(),
+          frame = node.closest(".otk-trail-title")!.getBoundingClientRect();
+        return word.width > 0 && word.left >= frame.left &&
+          word.right <= frame.right;
+      })
     ).toBe(true);
+
+    // An indivisible first word forces paging, rather than folding ancestors.
+    const root = `root${tail}`;
+    await page.evaluate(
+      `styleTest.lists(${JSON.stringify([root, "leaf"])},'leaf')`,
+    );
+    await expect(trail.locator("[data-fit-mode]")).toHaveAttribute(
+      "data-fit-mode",
+      "scroll",
+    );
+    await expect(trail.locator("[data-crumb]")).toHaveCount(2);
     await expect.poll(() =>
       trail.locator(".otk-overflow-items").evaluate((lane) =>
         lane.scrollWidth > lane.clientWidth
@@ -458,6 +612,12 @@ test(
     ).toBe(true);
     await expect(trail.getByRole("scrollbar", { name: "Horizontal scroll" }))
       .toBeAttached();
+    const ancestor = trail.getByRole("link", { name: root, exact: true });
+    await ancestor.scrollIntoViewIfNeeded();
+    await expect(ancestor).toBeInViewport();
+    const title = ancestor.locator(".otk-trail-title");
+    await expect(title).toHaveText(root);
+    await expect(title).toHaveCSS("text-overflow", "ellipsis");
   },
 );
 test(
@@ -521,7 +681,9 @@ test(
   async ({ isolatedState: state, page }) => {
     await scene(page, state.url, "journal");
     for (
-      const toggle of await page.locator(".otk-permission-scope").all()
+      const toggle of await page.getByRole("button", {
+        name: /^Requested scope/,
+      }).all()
     ) await toggle.click();
     const values = await page.evaluate(() =>
       ["summary", "activity"].map((id) =>
@@ -549,11 +711,11 @@ test(
   tags,
   async ({ isolatedState: state, page }) => {
     await scene(page, state.url, "siblings");
-    await expect(page.locator(".otk-work-fold")).toHaveAttribute(
-      "aria-expanded",
-      "false",
-    );
-    await page.locator(".otk-work-fold").click();
+    const strip = page.getByRole("button", {
+      name: "Work log: 1 action. Check output",
+    });
+    await expect(strip).toBeVisible();
+    await expect(strip.locator("[data-run]")).toHaveCount(1);
     const disclosure = page.locator(
       ".otk-revert-group .otk-record-group-toggle",
     );
@@ -591,10 +753,10 @@ test(
       });
     }
     expect(
-      await page.locator(".otk-work-fold").evaluate((el) =>
+      await page.locator(".otk-work-strip").evaluate((el) =>
         getComputedStyle(el).display
       ),
-    ).toBe("flex");
+    ).toBe("inline-grid");
     expect(
       await page.locator(".otk-view-header").evaluate((el) =>
         getComputedStyle(el).display
@@ -605,10 +767,10 @@ test(
         getComputedStyle(el).padding
       ),
     ).toBe("12px");
-    await page.locator(".otk-work-fold").click();
-    await expect(page.locator(".otk-work-body")).toHaveCount(0);
-    await page.locator(".otk-work-fold").click();
-    await expect(page.locator(".otk-work-body")).toBeVisible();
+    await expect(strip.locator("[data-run]")).toHaveAttribute(
+      "title",
+      /Check output/,
+    );
     await disclosure.click();
     await expect(disclosure).toHaveAttribute("aria-expanded", "false");
     await expect(file).toHaveCount(0);
@@ -619,19 +781,18 @@ test(
   tags,
   async ({ isolatedState: state, page }) => {
     await scene(page, state.url, "chrome");
-    const padding = () =>
-      page.locator(".otk-task-strip").evaluate((el) =>
-        getComputedStyle(el).paddingRight
-      );
+    const width = async () =>
+      (await page.locator(".otk-task-list").boundingBox())!.width;
     await page.evaluate("styleTest.reserve(false);styleTest.collapse(false)");
-    const normal = await padding();
+    const normal = await width();
     await page.evaluate(
       "document.body.className='otk-app';document.body.dataset.rightCollapsed='true'",
     );
-    expect(await padding()).toBe(normal);
+    expect(await width()).toBe(normal);
     await page.evaluate("document.body.className='';styleTest.reserve(true)");
-    await expect.poll(padding).not.toBe("12px");
-    expect(await padding()).not.toBe(normal);
+    await expect(page.getByRole("button", { name: "Trailing action" }))
+      .toBeVisible();
+    await expect.poll(width).toBeLessThan(normal);
     await page.evaluate("styleTest.collapse(true)");
     await expect(page.locator(".otk-project-inbox")).toHaveAttribute(
       "data-collapsed",

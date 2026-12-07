@@ -7,6 +7,7 @@ import { waitFor } from "./opencode.ts";
 import { announcedEndpoint } from "./bound-endpoint.ts";
 import { nativeListeningURL } from "./native-announcement.ts";
 import { ownedProcess } from "./process.ts";
+import { startModelCatalogNative } from "./model-catalog-native.ts";
 import { resources, withResources } from "./resources.ts";
 import {
   seedProviderPackages,
@@ -112,6 +113,14 @@ export class SessionScale {
   manifest!: ScaleManifest;
   #env: Record<string, string>;
   #process?: ReturnType<typeof ownedProcess>;
+  #catalog?: ReturnType<typeof startModelCatalogNative>;
+  modelCatalog() {
+    return this.#catalog ??= startModelCatalogNative(
+      this.directory,
+      this.#env,
+      this.root,
+    );
+  }
   log = "";
   private constructor(readonly root: string, fake: FakeLlm) {
     this.directory = join(root, "project");
@@ -515,7 +524,7 @@ export class SessionScale {
           const id = `msg_scale${String(globalMessage++).padStart(9, "0")}`;
           const time = clock + m * 10;
           let data: Record<string, unknown>;
-          if (scaleRole(i, m, options.messages) === "user") {
+          if (scaleRole(i, m, options) === "user") {
             turn = id;
             data = {
               role: "user",

@@ -19,7 +19,7 @@
   flex: 0 1 auto;
   min-width: 0;
 }
-/* Only the panels scroll; the strip above and the actions below stay put. */
+/* Panel content scrolls independently of the strip. */
 .otk-tabs-panels {
   display: grid;
   min-height: 0;
@@ -31,6 +31,7 @@
   flex-direction: column;
   gap: var(--space-3);
   min-width: 0;
+  min-height: 0;
 }
 .otk-tabs-panel[data-active=false] {
   visibility: hidden;
@@ -39,40 +40,74 @@
   margin: 0;
 }
 .otk-tabs-header,
-.otk-tabs-item,
-.otk-tabs-actions {
+.otk-tabs-item {
   display: flex;
   align-items: center;
   min-width: 0;
 }
-.otk-tabs-actions {
-  gap: var(--space-1);
-}
 .otk-tabs-header {
-  gap: var(--space-1);
+  flex: 1 1 0;
+}
+.otk-tabs > .otk-tabs-header {
   flex: none;
 }
 .otk-tabs-item {
   flex: none;
 }
-.otk-tabs-actions {
-  margin-inline-start: auto;
-  flex: none;
-}
-.otk-tabs.is-compact .otk-tabs-strip {
+.otk-tabs-header.is-compact .otk-tabs-strip {
   flex-wrap: nowrap;
 }
 .otk-tabs-strip-frame {
   flex: 1;
   min-inline-size: 0;
 }
-.otk-tabs.is-compact .otk-tabs-panel {
-  min-height: 0;
-}
-.otk-tabs.is-compact .otk-tabs-item {
+.otk-tabs-header.is-compact .otk-tabs-item {
   max-width: 100%;
 }
-.otk-tabs.is-compact .otk-tabs-item > [role=tab] {
+.otk-tabs-header.is-compact .otk-tabs-item > [role=tab] {
   flex: 1 1 auto;
   min-width: 0;
+}
+.otk-tabs-borrowed {
+  flex: none;
+}
+.otk-tabs-borrowed > .otk-tabs-panel[hidden] {
+  display: none;
+}
+.otk-tabs-header.otk-tabs-steps {
+  flex: 0 1 auto;
+}
+.otk-tabs-steps .otk-tabs-strip {
+  gap: calc(2 * var(--otk-unit));
+}
+.otk-tabs-steps :where([role=tab]) {
+  --selection-padding: 0 var(--space-2);
+  --selection-underline-inset: 0px;
+  --selection-underline-color: var(--takeover-signal, var(--otk-fg));
+  block-size: var(--line-prose);
+  border-radius: calc(6 * var(--otk-unit));
+  color: var(--otk-fg-2);
+}
+.otk-step-content {
+  gap: calc(6 * var(--otk-unit));
+}
+.otk-step-dot {
+  display: inline-block;
+  block-size: calc(6 * var(--otk-unit));
+  aspect-ratio: 1;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  box-sizing: border-box;
+  flex: none;
+}
+.is-past .otk-step-dot {
+  background: currentColor;
+}
+@container takeover (inline-size < 34em) {
+  .otk-tabs-steps [role=tab]:not(.is-selected) {
+    --selection-padding: 0 calc(6 * var(--otk-unit));
+  }
+  .otk-tabs-steps [role=tab]:not(.is-selected) .otk-step-label {
+    display: none;
+  }
 }

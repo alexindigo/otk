@@ -15,10 +15,66 @@ import {
 } from "@otk/store";
 import { InboxFeature } from "../../../core/features/inbox.ts";
 import { IndexStore } from "../../../core/index/store.ts";
+import { IndexView } from "../../../core/index/view.ts";
 import type { IndexMetadata, ServerFrame, ViewLease } from "@otk/protocol";
-import { createInbox, createTabs, Rpc } from "@otk/client";
+import {
+  createInbox,
+  createIndex,
+  createTabs,
+  Rpc,
+  sessionTree,
+} from "@otk/client";
 import { entityKey, type EntityState } from "@otk/protocol";
 import type { TerminalChange } from "../../../core/terminals/tracking.ts";
+
+Deno.test("committed project projection survives failed order admission and publishes after retry", async () => {
+  const path = await Deno.makeTempDir();
+  const db = new OtkDb(path, [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+  ], { busyms: 0 });
+  const stores = {
+    projects: new Projects(db),
+    tasks: new Tasks(db),
+    seen: new Seen(db),
+    finishes: new Finishes(db),
+    templates: new ProjectTemplates(db),
+  };
+  const inbox = new InboxFeature(
+    stores,
+    new IndexStore(),
+    "local",
+    () => Promise.resolve([]),
+  );
+  const frames: string[] = [];
+  const unlisten = inbox.listen((frame) => {
+    if (
+      frame.t === "inbox.patch" &&
+      frame.ops.some((op) => op.op === "project.upsert")
+    ) frames.push("row");
+  });
+  const unordered = inbox.projectOrder.listen(() => frames.push("order"));
+  try {
+    db.connection.exec(
+      "CREATE TRIGGER reject_rank BEFORE INSERT ON project_order BEGIN SELECT RAISE(ABORT, 'test rank failure'); END",
+    );
+    const added = stores.projects.add("local", "/committed");
+    assertEquals(inbox.get().projects, [added]);
+    assertEquals(frames, []);
+    db.connection.exec("DROP TRIGGER reject_rank");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assertEquals(frames, ["order", "row"]);
+  } finally {
+    unordered();
+    unlisten();
+    inbox.close();
+    db.close();
+    await Deno.remove(path, { recursive: true });
+  }
+});
 
 Deno.test("terminal dependency facts reach the scoped entity owner without changing Inactive policy", async () => {
   const path = await Deno.makeTempDir();
@@ -64,11 +120,14 @@ Deno.test("terminal dependency facts reach the scoped entity owner without chang
   let listener: (change: TerminalChange) => void = () => {};
   const source = {
     counts: {
+      ownedSessions: new Map<string, number>(),
       sessions: new Map<string, number>(),
       checkouts: new Map<string, number>(),
     },
     owners: (directory: string) =>
       directory === "/p" ? [...source.counts.sessions.keys()] : [],
+    runningIDs: (id: string) =>
+      Array.from({ length: source.counts.sessions.get(id) ?? 0 }, (_, i) => i),
     listen(changed: typeof listener) {
       listener = changed;
       return () => {
@@ -82,26 +141,47 @@ Deno.test("terminal dependency facts reach the scoped entity owner without chang
   const projection = feature.open(() => view, "dependency-view", () => leased);
   const frames: ServerFrame[] = [];
   projection.listen((frame) => frames.push(frame));
-  const publish = async (running: number) => {
+  const publish = async (running: number, count = running) => {
+    const changedCheckouts =
+      (source.counts.checkouts.get("/p") ?? 0) === running ? [] : ["/p"];
     source.counts = {
+      ownedSessions: new Map(count ? [[id, count]] : []),
       sessions: new Map(running ? [[id, running]] : []),
       checkouts: new Map(running ? [["/p", running]] : []),
     };
     listener({
       ...source.counts,
       changedSessions: [id],
-      changedCheckouts: ["/p"],
+      changedCheckouts,
     });
     await new Promise((resolve) => setTimeout(resolve, 0));
   };
   try {
     await projection.snapshot!();
+    await publish(0, 1);
+    const ownTerminals = () =>
+      feature.states.get(entityKey("session", id))?.terminals;
+    assertEquals(ownTerminals(), { count: 1, running: 0 });
+    assertEquals(index.hierarchy.node(id)?.mandatory, false);
+    assertEquals(feature.summaries.values.get("/p")?.status, "none");
+    await publish(0);
+    assertEquals(ownTerminals(), { count: 0, running: 0 });
+    assertEquals(
+      frames.flatMap((frame) => frame.t === "inbox.patch" ? frame.ops : [])
+        .flatMap((op) =>
+          op.op === "entity.upsert" && op.value.id === id
+            ? [op.value.terminals]
+            : []
+        ).slice(-2),
+      [{ count: 1, running: 0 }, { count: 0, running: 0 }],
+    );
     await publish(2);
     assertEquals(feature.keys(view), [id]);
     assertEquals(feature.keys({ ...view, directory: "/away" }), []);
     assertEquals(index.hierarchy.node(id)?.mandatory, true);
     const session = feature.states.get(entityKey("session", id));
     assertEquals([session?.state, session?.dependencies], ["none", 2]);
+    assertEquals(ownTerminals(), { count: 2, running: 2 });
     assertEquals(feature.summaries.values.get("/p")?.status, "dependencies");
     assertEquals(
       feature.states.get(entityKey("project", "/p"))?.dependencies,
@@ -491,59 +571,114 @@ for (const changedID of ["tstv1-child", "tstv1-bridge"]) {
       "local",
       () => Promise.resolve([]),
     );
-    const view: ViewLease = {
+    let view: ViewLease = {
       epoch: 1,
       directory: child.directory,
       rows: [child.id],
       crumbs: [],
-      tasksFollowParent: true,
     };
-    const projection = feature.open(
-      () => view,
-      "connection",
-      () => new Set([child.id]),
-    );
     const rpc = new Rpc(() => {}), consumer = createInbox(rpc);
     const tabs = createTabs(() => Promise.reject(new Error("No promotion")));
+    const replica = createIndex();
     const frames: ServerFrame[] = [];
-    const reduce = (frame: ServerFrame) => {
-      frames.push(frame);
-      consumer.receive(frame);
+    const refreshTabs = () => {
+      const entries = replica.partition("local");
       tabs.update({
-        directory: child.directory,
-        entries: [index.getMetadata(child.id)!],
-        context: [root, bridge, child].map((entry) =>
-          index.getMetadata(entry.id)!
-        ),
-        followParent: view.tasksFollowParent,
+        directory: root.directory,
+        entries: entries.filter((row) => row.directory === root.directory),
+        context: entries,
         inbox: consumer.state.inbox,
       });
     };
-    const stop = projection.listen(reduce),
-      tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const lease = new IndexView(
+      index,
+      () => view,
+      (scope) => feature.keys(scope),
+      (frame, rows) => {
+        if (frame.t !== "index.snapshot" && frame.t !== "index.patch") return;
+        frames.push(frame);
+        assertEquals(replica.receive("local", frame), true);
+        projection.entriesChanged?.(rows);
+        refreshTabs();
+        lease.applied(view.epoch, frame.rev);
+      },
+      (entry, scope) => feature.project(entry, scope),
+    );
+    const projection = feature.open(
+      () => view,
+      "connection",
+      () => lease.ids(),
+    );
+    const reduce = (frame: ServerFrame) => {
+      frames.push(frame);
+      consumer.receive(frame);
+      refreshTabs();
+    };
+    const stop = projection.listen((frame) => {
+      lease.refresh();
+      reduce(frame);
+    });
+    const stopIndex = index.listen((frame) => lease.refresh(frame));
+    const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const membership = () =>
+      replica.get("local", child.id)?.hierarchy?.membership;
+    const replaceView = async (directory: string, rows: string[]) => {
+      view = { ...view, epoch: view.epoch + 1, directory, rows };
+      projection.viewChanged?.();
+      lease.refresh();
+      await tick();
+    };
     try {
+      lease.snapshot();
       reduce(await projection.snapshot!());
       assertEquals(consumer.state.inbox.tasks, []);
-      const ready = tabs.taskReady(task.id);
+      assertEquals(membership()?.kind, "unassigned");
+      const lifetime = new AbortController();
+      const ready = tabs.taskReady(task.id, lifetime.signal);
       index.upsertMetadata({
         ...index.getMetadata(changedID)!,
         parentID: root.id,
       });
       await tick();
+      lifetime.abort(); // If publication never reaches the view, fail rather than hang.
       assertEquals(
         consumer.state.inbox.tasks.map((task) => task.id),
         [task.id],
         "existing task must arrive without a later task mutation",
       );
       assertEquals(await ready, true);
+      assertEquals(membership(), {
+        kind: "assigned",
+        taskID: task.id,
+        taskDirectory: root.directory,
+        rootID: root.id,
+      });
+      assertEquals(tabs.taskFor(child.id)?.id, task.id);
+      tabs.observeSelection(child.id, true);
+      assertEquals(tabs.state.sessionID, child.id);
+      assertEquals(
+        sessionTree(
+          replica.partition("local"),
+          consumer.state.inbox.tasks,
+          child.directory,
+        )
+          .find((group) => group.id === task.id)?.rows.map((row) =>
+            row.session.id
+          ),
+        [child.id],
+      );
       stores.tasks.rename(task.id, "Renamed foreign task");
       await tick();
+      assertEquals(membership()?.kind, "assigned");
+      assertEquals(tabs.taskFor(child.id)?.id, task.id);
       assertEquals(consumer.state.inbox.tasks[0].name, "Renamed foreign task");
       index.upsertMetadata({
         ...index.getMetadata(changedID)!,
         parentID: undefined,
       });
       await tick();
+      assertEquals(membership()?.kind, "unassigned");
+      assertEquals(tabs.taskFor(child.id), undefined);
       assertEquals(
         consumer.state.inbox.tasks,
         [],
@@ -554,38 +689,38 @@ for (const changedID of ["tstv1-child", "tstv1-bridge"]) {
         parentID: root.id,
       });
       await tick();
-      view.tasksFollowParent = false;
-      projection.viewChanged?.();
-      await tick();
+      const inherited = membership();
+      await replaceView(root.directory, [child.id]);
       assertEquals(
         consumer.state.inbox.tasks.map((task) => task.id),
         [task.id],
-        "a checkout still lists its task without following the parent",
+        "ownership does not depend on the presenting checkout",
       );
-      view.directory = "/empty";
-      view.rows = [];
-      projection.viewChanged?.();
-      await tick();
+      assertEquals(membership(), inherited);
+      await replaceView("/empty", []);
+      assertEquals([...lease.ids()], []);
+      assertEquals(replica.get("local", child.id), undefined);
       assertEquals(
         consumer.state.inbox.tasks,
         [],
         "changed views retire their old task projection",
       );
-      view.directory = child.directory;
-      view.rows = [child.id];
-      view.tasksFollowParent = true;
-      projection.viewChanged?.();
-      await tick();
+      await replaceView(child.directory, [child.id]);
+      assertEquals(membership(), inherited);
       assertEquals(consumer.state.inbox.tasks.map((task) => task.id), [
         task.id,
       ]);
       for (const frame of frames) {
         if (frame.t === "inbox.patch") {
           assertEquals(frame.revision, frame.from + frame.ops.length);
+        } else if (frame.t === "index.patch") {
+          assertEquals(frame.rev, frame.from! + frame.ops.length);
         }
       }
     } finally {
+      stopIndex();
       stop();
+      lease.close();
       tabs.stop();
       consumer.stop();
       rpc.close();

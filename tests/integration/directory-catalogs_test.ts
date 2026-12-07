@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../support/transcript-publication.ts";
 import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import {
@@ -57,6 +58,8 @@ test("independent directory catalog consumer shares complete native values, watc
   const settings = cfg();
   settings.harness.url = oc.url;
   settings.harness.db = oc.db;
+  const catalog = await oc.modelCatalog();
+  settings.harness.modelcatalogurl = catalog.url;
   settings.digest.cpu = 1;
   const calls: URL[] = [];
   const eventController = new AbortController();
@@ -117,6 +120,25 @@ test("independent directory catalog consumer shares complete native values, watc
     );
     assert(!JSON.stringify(agents).includes("PRIVATE CATALOG PROMPT"));
     assert(models.providers.some((provider) => provider.id === "fake"));
+    const native = await oc.request<{
+      providers: {
+        id: string;
+        name: string;
+        models: Record<string, { name: string }>;
+      }[];
+    }>("/config/providers");
+    const provider = native.providers.find(({ id }) => id === "fake")!;
+    const published = models.providers.find(({ id }) => id === "fake")!;
+    assertEquals(published.name, provider.name);
+    assertEquals(
+      Object.fromEntries(published.models.map(({ id, name }) => [id, name])),
+      Object.fromEntries(
+        Object.entries(provider.models).map(([id, model]) => [id, model.name]),
+      ),
+    );
+    const { model } = await oc.request<{ model: string }>("/config");
+    const [providerID, modelID] = model.split("/");
+    assertEquals(models.default, { provider: providerID, model: modelID });
     assert(
       Array.isArray(commands) && Array.isArray(skills) &&
         Array.isArray(resources),
@@ -141,6 +163,13 @@ test("independent directory catalog consumer shares complete native values, watc
       calls.filter((url) => url.pathname === "/config/providers").length,
       1,
     );
+    assertEquals(
+      calls.filter((url) =>
+        url.pathname === "/config/providers" || url.pathname === "/config"
+      )
+        .map((url) => [url.origin, url.searchParams.get("directory")]),
+      [[catalog.url, oc.directory], [catalog.url, oc.directory]],
+    );
     assertEquals(calls.filter((url) => url.pathname === "/skill").length, 1);
     assertEquals(
       calls.filter((url) =>
@@ -154,6 +183,7 @@ test("independent directory catalog consumer shares complete native values, watc
     await Deno.writeTextFile(
       join(oc.directory, "opencode.json"),
       JSON.stringify({
+        model: "fake/gpt-scripted",
         agent: {
           reloaded: {
             mode: "primary",
@@ -178,6 +208,7 @@ test("independent directory catalog consumer shares complete native values, watc
     assert(
       !(await lease.get("agents")).some((agent) => agent.name === "reloaded"),
     );
+    assertEquals((await lease.get("models")).default, models.default);
     await adapter.core.start({
       connection(state) {
         if (state === "connected") connections++;
@@ -202,6 +233,10 @@ test("independent directory catalog consumer shares complete native values, watc
       () => lease.get("agents"),
       (items) => items.some((item) => item.name === "reloaded"),
     );
+    assertEquals((await lease.get("models")).default, {
+      provider: "fake",
+      model: "gpt-scripted",
+    });
     assert(lease.snapshot().generation !== generation);
     assertEquals(
       calls.filter((url) =>
@@ -232,6 +267,7 @@ test("selected worker catalog contributions publish complete values through boun
   const settings = cfg();
   settings.harness.url = oc.url;
   settings.harness.db = oc.db;
+  settings.harness.modelcatalogurl = (await oc.modelCatalog()).url;
   settings.digest.cpu = 1;
   settings.digest.publishrows = 1;
   const bridge = new DigestBridge({
@@ -242,7 +278,12 @@ test("selected worker catalog contributions publish complete values through boun
     reads: opencodeV1ReadCodecs,
     publish() {},
   });
-  const adapter = new OpencodeV1Adapter(settings, undefined, fetch, bridge);
+  const adapter = new OpencodeV1Adapter(
+    settings,
+    testPublication(settings.messages),
+    fetch,
+    bridge,
+  );
   bridge.scope("viewer", { sessions: [] });
   const lease = adapter.catalogs.acquire(oc.directory);
   try {

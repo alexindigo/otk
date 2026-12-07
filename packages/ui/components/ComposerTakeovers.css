@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: LGPL-3.0-only */
 .otk-composer-dock {
-  --composer-content-inset: var(--space-4);
+  --composer-content-inset: var(--composer-compact-inset, var(--space-4));
   --composer-frame-stroke: 1px;
   --composer-bottom-inset: calc(20 * var(--otk-unit));
   position: relative;
@@ -12,87 +12,99 @@
   max-height: 100%;
   box-sizing: border-box;
 }
-.otk-composer-dock .otk-composer {
-  position: relative;
-  --prompt-input-outline: none;
-}
-.otk-composer-dock .otk-composer,
-.otk-composer-surface {
-  width: 100%;
-  max-width: var(--lane-width);
+/* The dock supplies the gutters and constrains each row to one shared lane. */
+.otk-composer-dock > * {
+  inline-size: min(100%, var(--lane-width));
   margin-inline: auto;
   box-sizing: border-box;
 }
-.otk-composer-surface {
-  height: calc(100dvh * 2 / 3);
-  flex: 0 1 calc(100dvh * 2 / 3);
-  min-height: 0;
-  display: flex;
-  margin-bottom: var(--space-2);
+/* Reserve the transcript's share against the whole in-flow dock, including
+   activity, notice slots and padding. The Surface body absorbs the remainder. */
+.otk-composer-dock[data-composer-layout="takeover"] {
+  max-block-size: var(--takeover-max-share);
 }
-.otk-composer-surface[hidden] {
-  display: none;
+/* Concurrent requests each need a response body; dividing a single panel's
+   budget between them can leave pinned headers and actions with no scrollport. */
+.otk-composer-dock[data-composer-stacked="true"] {
+  --takeover-block-limit: var(--takeover-max-share);
+  max-block-size: 100%;
 }
-.otk-composer-dock .otk-composer {
-  --prompt-input-outline: none;
-  flex: 0 0 auto;
-  min-height: 0;
-  background: var(--otk-bg-elevated);
-  border: var(--composer-frame-stroke) solid var(--otk-border);
-  border-radius: var(--radius-composer);
-  box-shadow: var(--otk-composer-shadow);
-}
-.otk-composer[hidden] {
-  display: none;
-}
-.otk-composer:focus-within {
-  border-color: var(--otk-action-focus);
+@container session-view (inline-size < 16em) {
+  .otk-composer-dock[data-composer-layout="takeover"] {
+    --lane-gutter: var(--space-1);
+    --composer-compact-inset: var(--space-2);
+    /* Keep adjacent actions together before wrapping the primary group. */
+    --surface-action-pill-inset: var(--pill-block-inset);
+  }
 }
 .otk-composer-activity {
-  inline-size: 100%;
-  max-inline-size: var(--lane-width);
-  margin-inline: auto;
-  box-sizing: border-box;
   border-inline: var(--composer-frame-stroke) solid transparent;
   padding-inline: var(--composer-content-inset);
   padding-block-end: var(--space-2);
   flex: none;
 }
 .otk-composer-activity-line {
-  display: flex;
+  --composer-route-limit: 60%;
+  display: grid;
+  grid-template-columns: [route] fit-content(var(--composer-route-limit))
+    [live] minmax(0, 1fr);
+  grid-template-rows: auto;
   align-items: center;
-  justify-content: space-between;
   gap: var(--space-3);
   inline-size: 100%;
   min-block-size: calc(var(--control-size) + var(--space-2));
 }
+.otk-composer-route {
+  grid-column: route;
+  grid-row: 1;
+  display: flex;
+  align-items: center;
+  min-inline-size: 0;
+}
 .otk-composer-target {
   flex: 0 1 auto;
-  min-inline-size: min(8ch, 100%);
-  display: flex;
+  min-inline-size: 0;
+  display: grid;
+  grid-template-columns: minmax(0, max-content);
   align-items: center;
   gap: var(--space-1);
 }
+.otk-composer-target:has(.otk-composer-task) {
+  grid-template-columns: minmax(0, max-content) max-content minmax(0,
+    max-content);
+}
 .otk-composer-live-slot {
-  flex: none;
+  grid-column: live;
+  grid-row: 1;
   display: flex;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: flex-end;
-  margin-inline-start: auto;
+  min-block-size: var(--control-size);
+  min-inline-size: 0;
+}
+.otk-composer-activity-rail {
+  display: flex;
+  flex: 1 1 0;
+  min-inline-size: 0;
+  overflow: clip;
+}
+.otk-composer-live-controls {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  min-inline-size: 0;
   gap: var(--space-4);
 }
-.otk-composer-task {
-  flex: 0 1 auto;
-  min-inline-size: min(8ch, 100%);
+.otk-composer-live-controls:not(:empty) {
+  margin-inline-start: var(--space-3);
 }
+.otk-composer-task,
 .otk-composer-destination {
-  flex: none;
-  max-inline-size: 100%;
-}
-.otk-composer-chevron {
-  flex: none;
-  inline-size: var(--icon-compact);
-  block-size: var(--icon-compact);
+  /* A short title keeps its own width. Under pressure, the intrinsic
+     tracks share the remaining space and the label never exceeds its track. */
+  min-inline-size: calc-size(min-content, min(size, var(--row-title-min),
+    100%));
 }
 .otk-composer-activity-slot {
   display: grid;
@@ -102,78 +114,74 @@
   container: composer-activity / inline-size;
   flex: none;
 }
-/* These are container widths in metadata ems: keep vocabulary at ordinary
-   widths, compact numbers before retiring decoration, then let flex decide
-   whether the information needs a second line. */
+/* Give supervision more of the same row as the lane narrows. */
 @container composer-activity (inline-size < 33em) {
-  .otk-composer-activity {
-    --live-count-full: none;
-    --live-count-compact: flex;
-  }
-  .otk-composer-destination {
-    flex: 0 1 auto;
-  }
-  .otk-composer-task {
-    flex: 1 1 0;
-  }
-}
-@container composer-activity (inline-size < 16em) {
-  .otk-composer-activity {
-    --live-link-display: none;
-  }
   .otk-composer-activity-line {
-    flex-wrap: wrap;
-    row-gap: var(--space-1);
-  }
-  .otk-composer-live-slot {
-    max-inline-size: 100%;
-    flex-wrap: wrap;
-    row-gap: var(--space-1);
-  }
-  /* A wrapped flex line uses the minimum, not the full title, to decide
-     whether the pills can stay on the line. */
-  .otk-composer-target {
-    flex: 1 1 0;
-  }
-  .otk-composer-target:has(.otk-composer-task) {
-    min-inline-size: min(calc(8ch + var(--icon-compact) + 2 * var(--space-1)),
-      100%);
+    --composer-route-limit: 45%;
   }
 }
-.otk-composer-takeover-layer {
-  position: absolute;
-  inset-inline: var(--lane-gutter);
-  inset-block-end: var(--composer-bottom-inset);
-  max-block-size: calc(100cqh - var(--composer-bottom-inset));
+/* The caption and live controls stay; the decorative connector yields first. */
+@container composer-activity (inline-size < 16em) {
+  .otk-composer-activity-rail {
+    display: none;
+  }
+  .otk-composer-live-controls {
+    gap: var(--space-2);
+    margin-inline-start: 0;
+  }
+}
+.otk-composer-slot {
   display: flex;
   flex-direction: column;
-  z-index: var(--layer-content);
-  pointer-events: none;
-}
-.otk-composer-takeover-layer > * {
-  pointer-events: auto;
-}
-.otk-composer.is-suspended {
-  visibility: hidden;
-}
-.otk-composer-dock .otk-composer-feedback {
-  box-sizing: border-box;
-  border-inline: var(--composer-frame-stroke) solid transparent;
-  position: relative;
-  max-inline-size: var(--lane-width);
-  margin-inline: auto;
-  inline-size: 100%;
   min-block-size: 0;
   flex: 0 1 auto;
 }
+.otk-composer-dock .otk-composer-feedback {
+  border-inline: var(--composer-frame-stroke) solid transparent;
+  position: relative;
+  min-block-size: 0;
+  flex: 0 1 auto;
+}
+.otk-composer-reopen:not(:empty) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  padding-inline: var(--composer-content-inset);
+  padding-block-end: var(--space-2);
+}
 .otk-composer-frame {
   position: relative;
-  inline-size: 100%;
-  max-inline-size: var(--lane-width);
-  margin-inline: auto;
+  --composer-stroke: var(--composer-frame-stroke, 1px);
 }
-.otk-composer-dock[data-read-only="true"] {
-  --composer-bottom-inset: 0px;
-  flex: none;
-  padding-block: 0;
+.otk-composer-frame .otk-composer {
+  position: relative;
+  --prompt-input-outline: none;
+  flex: 0 0 auto;
+  min-height: 0;
+  background: var(--otk-bg-elevated);
+  border: var(--composer-stroke) solid var(--otk-border);
+  border-radius: var(--radius-composer);
+  box-shadow: var(--otk-composer-shadow);
+}
+.otk-composer[hidden] {
+  display: none;
+}
+.otk-composer:has([contenteditable="plaintext-only"]:focus) {
+  border-color: var(--otk-action-focus);
+}
+.otk-composer-frame.is-joined {
+  --composer-notice-bg: var(--otk-bg-side);
+  --composer-notice-inset: var(--space-2);
+  min-inline-size: 0;
+  border: var(--composer-stroke) solid var(--otk-border);
+  border-radius: var(--radius-composer);
+  box-shadow: var(--otk-composer-shadow);
+}
+.otk-composer-frame.is-joined .otk-composer {
+  border-width: var(--composer-stroke) 0 0;
+  border-radius: 0 0 var(--radius-composer) var(--radius-composer);
+  box-shadow: none;
+}
+.otk-composer-frame.is-joined:has(.otk-composer [contenteditable="plaintext-only"]:focus) {
+  border-color: var(--otk-action-focus);
 }

@@ -8,7 +8,151 @@ import {
 import { V2Client } from "../client.ts";
 import { preparePrompt, V2Prompt } from "../prompt.ts";
 import { selectAction, sessionActions } from "../session-actions.ts";
+import {
+  appliedSelection,
+  deliberateSelection,
+  nativeApplied,
+  selectionChanges,
+} from "../selection.ts";
 import type { NativeSession } from "../messages.ts";
+
+const sessionID = "opcv2-ses_root", messageID = "msg_target";
+function missingMessage(id = messageID) {
+  return Response.json({
+    _tag: "MessageNotFoundError",
+    sessionID: "ses_root",
+    messageID: id,
+    message: `Message not found: ${id}`,
+  }, { status: 404 });
+}
+
+for (
+  const [sample, expected, history] of [
+    ["inbox hit", "present", false],
+    ["history hit", "present", true],
+    ["exact miss", "absent", true],
+    ["unsupported inbox", "unsupported", true],
+    ["failed inbox", "unavailable", true],
+    ["failed history", "unavailable", true],
+    ["generic history 404", "unavailable", true],
+    ["wrong missing identity", "unavailable", true],
+    ["different successful identity", "unavailable", true],
+  ] as const
+) {
+  Deno.test(`2.240 V2 ordered exact evidence: ${sample}`, async () => {
+    const reads: string[] = [];
+    const signal = new AbortController().signal;
+    const client = new V2Client(
+      { endpoint: { url: "http://localhost:4000" }, pid: 1, version: "2.2.6" },
+      1000,
+      signal,
+      (input, init) => {
+        assertEquals(init?.method, "GET");
+        const path = new URL(String(input)).pathname;
+        if (path.endsWith("/inbox")) {
+          reads.push("inbox");
+          if (sample === "unsupported inbox" || sample === "failed inbox") {
+            return Promise.resolve(
+              new Response(null, {
+                status: sample === "unsupported inbox" ? 405 : 503,
+              }),
+            );
+          }
+          return Promise.resolve(Response.json({
+            data: sample === "inbox hit"
+              ? [{ id: messageID, type: "user" }]
+              : [],
+          }));
+        }
+        assertEquals(path, `/api/session/ses_root/message/${messageID}`);
+        reads.push("history");
+        if (
+          sample === "history hit" || sample === "different successful identity"
+        ) {
+          return Promise.resolve(Response.json({
+            data: {
+              id: sample === "history hit" ? messageID : "msg_other",
+              type: "user",
+            },
+          }));
+        }
+        if (sample === "failed history" || sample === "generic history 404") {
+          return Promise.resolve(
+            new Response(null, {
+              status: sample === "failed history" ? 503 : 404,
+            }),
+          );
+        }
+        return Promise.resolve(missingMessage(
+          sample === "wrong missing identity" ? "msg_other" : messageID,
+        ));
+      },
+    );
+    const result = await new V2Prompt(() => client).checkSubmission(
+      sessionID,
+      messageID,
+      signal,
+    );
+    assertEquals(result.state, expected);
+    if (result.state === "present") {
+      assertEquals(result.receipt, {
+        messageID,
+        state: history ? "started" : "queued",
+      });
+    }
+    assertEquals(reads, history ? ["inbox", "history"] : ["inbox"]);
+  });
+}
+
+Deno.test("2.240 V2 exact observation waits for the prior mutation but does not hold the next", async () => {
+  const order: string[] = [];
+  const prior = Promise.withResolvers<void>(),
+    reads = Promise.withResolvers<void>();
+  const releaseRead = Promise.withResolvers<void>();
+  const signal = new AbortController().signal;
+  const client = new V2Client(
+    { endpoint: { url: "http://localhost:4000" }, pid: 1, version: "2.2.6" },
+    1000,
+    signal,
+    async (input) => {
+      if (String(input).endsWith("/inbox")) {
+        order.push("inbox");
+        reads.resolve();
+        await releaseRead.promise;
+        return Response.json({ data: [] });
+      }
+      order.push("history");
+      return missingMessage();
+    },
+  );
+  const handoff = client.sequence("ses_root", async () => {
+    await prior.promise;
+    order.push("prior handoff settled");
+  });
+  const observation = new V2Prompt(() => client).checkSubmission(
+    sessionID,
+    messageID,
+    signal,
+  );
+  prior.resolve();
+  await handoff;
+  await reads.promise;
+  try {
+    await client.sequence("ses_root", () => {
+      order.push("independent handoff");
+      return Promise.resolve();
+    });
+  } finally {
+    releaseRead.resolve();
+  }
+  assertEquals(await observation, { state: "absent" });
+  assertEquals(order, [
+    "prior handoff settled",
+    "inbox",
+    "independent handoff",
+    "history",
+  ]);
+});
 
 for (const race of [false, true]) {
   Deno.test(`V2 withdraw confirms inbox cancellation${race ? " versus promotion race" : ""}`, async () => {
@@ -40,9 +184,7 @@ for (const race of [false, true]) {
           return Promise.resolve(
             delivered
               ? Response.json({ data: { id: messageID, type: "user" } })
-              : Response.json({ _tag: "MessageNotFoundError" }, {
-                status: 404,
-              }),
+              : missingMessage(),
           );
         }
         throw new Error(`Unexpected fixture request ${path}`);
@@ -68,7 +210,7 @@ for (const race of [false, true]) {
     assertEquals(order, ["dispatch", "inbox", "cancel", "inbox", "message"]);
   });
 }
-function fixture(variant = "default") {
+function fixture(variant = "default", staleBusy = false) {
   const calls: {
       path: string;
       body: Record<string, unknown> | undefined;
@@ -78,7 +220,10 @@ function fixture(variant = "default") {
   let fence = 0,
     agent = "build",
     model = { providerID: "fake", id: "scripted", variant },
-    fail = "";
+    fail = "",
+    busy = false,
+    queued = false,
+    race = false;
   const submissions: { sessionID: string; messageID: string }[] = [];
   const operation: OperationContext = {
     signal: new AbortController().signal,
@@ -110,6 +255,16 @@ function fixture(variant = "default") {
         return Promise.reject(new TypeError("transport lost"));
       }
       if (init?.method === "GET") {
+        if (path === "/api/session/active") {
+          return Promise.resolve(Response.json({
+            data: busy || race ? { ses_root: { type: "running" } } : {},
+          }));
+        }
+        if (path.endsWith("/inbox")) {
+          return Promise.resolve(
+            Response.json({ data: queued ? [{ id: "msg_queued" }] : [] }),
+          );
+        }
         if (/\/message$/.test(path)) {
           return Promise.resolve(Response.json({ data: [], cursor: {} }));
         }
@@ -126,6 +281,7 @@ function fixture(variant = "default") {
             data: {
               id: "ses_root",
               location: { directory: "/repo" },
+              time: staleBusy ? { busy: 2 } : { busy: 1, idle: 2 },
               agent,
               model,
             },
@@ -148,7 +304,9 @@ function fixture(variant = "default") {
       }
       return Promise.resolve(
         path.endsWith("/prompt")
-          ? Response.json({ data: {} })
+          ? Response.json({
+            data: race ? { id: body.id, delivery: body.delivery } : {},
+          })
           : new Response(null, { status: 204 }),
       );
     },
@@ -168,11 +326,72 @@ function fixture(variant = "default") {
     calls,
     receipts,
     operation,
+    busy: () => busy = true,
+    queued: () => queued = true,
+    race: () => race = true,
     fail: (path: string) => {
       fail = path;
     },
   };
 }
+Deno.test("V2 idle handoff reports native queue admission when another client starts first", async () => {
+  const f = fixture();
+  f.race();
+  const messageID = "msg_0123456789abcdefghij";
+  const result = await f.prompt.prompt({
+    sessionID: "opcv2-ses_root",
+    messageID,
+    mode: "normal",
+    delivery: "idle",
+    parts: [{ kind: "text", text: "Do not replay this send" }],
+  }, f.operation);
+  assertEquals(result, { messageID, state: "queued", delivery: "queue" });
+  assertEquals(
+    f.calls.filter(({ path }) => path.endsWith("/prompt")).length,
+    1,
+  );
+});
+Deno.test("V2 idle handoff rejects a selection change before any effect if another client wins", async () => {
+  for (const predecessor of ["busy", "queued"] as const) {
+    const f = fixture();
+    f[predecessor]();
+    // Addendum 4, rule 3 (D136-approved): a proven no-admission outcome is
+    // returned, never thrown as a failure.
+    const result = await f.prompt.prompt({
+      sessionID: "opcv2-ses_root",
+      mode: "normal",
+      delivery: "idle",
+      agent: "plan",
+      parts: [{ kind: "text", text: "Do not change the active turn" }],
+    }, f.operation);
+    assert(result.state === "blocked");
+    assertEquals(result.blocker, "selection-needs-idle");
+    assertMatch(result.messageID, /^msg_/);
+    assertEquals(
+      f.calls.map(({ path }) => path.split("/").at(-1)),
+      predecessor === "busy"
+        ? ["ses_root", "inbox", "active"]
+        : ["ses_root", "inbox"],
+    );
+    assertEquals(f.receipts, []);
+  }
+});
+Deno.test("V2 idle handoff uses the live roster after an interrupted turn leaves a busy timestamp", async () => {
+  const f = fixture("default", true);
+  await f.prompt.prompt({
+    sessionID: "opcv2-ses_root",
+    mode: "normal",
+    delivery: "idle",
+    agent: "plan",
+    parts: [{ kind: "text", text: "Send after the previous turn stopped" }],
+  }, f.operation);
+  const effects = f.calls.filter(({ body }) => body);
+  assertEquals(effects.map(({ path }) => path.split("/").at(-1)), [
+    "agent",
+    "prompt",
+  ]);
+  assertEquals(effects[1].body?.delivery, undefined);
+});
 Deno.test("V2 prepares then separately fences changed agent/model/variant and sends exact prompt without selection fields", async () => {
   const f = fixture();
   const input = {
@@ -409,5 +628,157 @@ Deno.test("V2 compaction never switches the applied model or variant (2.62)", as
       c.path.endsWith("/model") || c.path.endsWith("/agent")
     ),
     [],
+  );
+});
+
+// Addendum 4: one selection resolver and a typed handoff outcome.
+Deno.test("2.275: an omitted effort on the applied model queues into a busy session without a switch", async () => {
+  for (const selectionEdits of [undefined, []]) {
+    const f = fixture("high");
+    f.busy();
+    f.queued();
+    const messageID = "msg_22752275227522752275";
+    const result = await f.prompt.prompt({
+      sessionID: "opcv2-ses_root",
+      messageID,
+      mode: "normal",
+      delivery: "queue",
+      agent: "build",
+      model: { provider: "fake", model: "scripted" },
+      ...(selectionEdits ? { selectionEdits } : {}),
+      parts: [{ kind: "text", text: "Queue behind the reply" }],
+    }, f.operation);
+    assertEquals(result, { messageID, state: "queued" });
+    assertEquals(f.calls.map(({ path }) => path.split("/").at(-1)), [
+      "ses_root",
+      "prompt",
+    ]);
+    assertEquals(f.calls.at(-1)?.body?.delivery, "queue");
+    assertEquals(f.receipts, []);
+  }
+});
+
+Deno.test("a real selection change into a busy session is returned as blocked, before any effect", async () => {
+  for (const predecessor of ["busy", "queued"] as const) {
+    const f = fixture();
+    f[predecessor]();
+    const messageID = "msg_blockedblockedblocked";
+    const result = await f.prompt.prompt({
+      sessionID: "opcv2-ses_root",
+      messageID,
+      mode: "normal",
+      delivery: "queue",
+      agent: "plan",
+      selectionEdits: ["agent"],
+      parts: [{ kind: "text", text: "Switch when quiet" }],
+    }, f.operation);
+    assertEquals(result, {
+      state: "blocked",
+      messageID,
+      blocker: "selection-needs-idle",
+    });
+    assertEquals(f.calls.filter(({ body }) => body), []);
+    assertEquals(f.receipts, []);
+    assertEquals(f.submissions, []);
+  }
+});
+
+Deno.test("explicit Default from an applied variant is a real change", async () => {
+  const f = fixture("high");
+  await f.prompt.prompt({
+    sessionID: "opcv2-ses_root",
+    mode: "normal",
+    agent: "build",
+    model: { provider: "fake", model: "scripted" },
+    selectionEdits: ["variant"],
+    parts: [{ kind: "text", text: "Back to Default" }],
+  }, f.operation);
+  assertEquals(f.calls.find(({ path }) => path.endsWith("/model"))?.body, {
+    model: { providerID: "fake", id: "scripted" },
+  });
+});
+
+Deno.test("a deliberate selection without edits keeps its rule: a given model chooses its variant", () => {
+  assertEquals(
+    deliberateSelection({ agent: "a", model: { provider: "p", model: "m" } }),
+    {
+      agent: "a",
+      model: { provider: "p", model: "m" },
+      selectionEdits: ["agent", "model", "variant"],
+    },
+  );
+  assertEquals(deliberateSelection({ variant: "low" }).selectionEdits, [
+    "variant",
+  ]);
+  const edited = { agent: "a", selectionEdits: [] as const };
+  assertEquals(deliberateSelection(edited), edited);
+  assertEquals(
+    appliedSelection({
+      id: "ses_x",
+      agent: "build",
+      model: { providerID: "p", id: "m", variant: "high" },
+      location: { directory: "/" },
+    } as NativeSession),
+    { agent: "build", model: { provider: "p", model: "m" }, variant: "high" },
+  );
+});
+
+Deno.test("a session without a model compares against native's own choice, so naming it is no switch", async () => {
+  const reads: string[] = [];
+  const client = (
+    configured?: { providerID: string; id: string; variant?: string },
+  ) =>
+    ({
+      read: (run: (api: unknown) => unknown) =>
+        Promise.resolve(run({
+          agent: {
+            list: () => {
+              reads.push("agents");
+              return { data: [{ id: "build", model: configured }] };
+            },
+          },
+          model: {
+            default: () => {
+              reads.push("default");
+              return { data: { providerID: "fake", id: "scripted" } };
+            },
+          },
+        })),
+    }) as unknown as V2Client;
+  const session = {
+    id: "ses_x",
+    agent: "build",
+    location: { directory: "/repo" },
+  } as NativeSession;
+  assertEquals(await nativeApplied(client(), session), {
+    agent: "build",
+    model: { provider: "fake", model: "scripted" },
+  });
+  assertEquals(reads, ["agents", "default"]);
+  assertEquals(
+    await selectionChanges(client(), session, {
+      agent: "build",
+      model: { provider: "fake", model: "scripted" },
+    }, undefined),
+    {},
+  );
+  // The agent's configured model wins over native's default.
+  assertEquals(
+    await nativeApplied(
+      client({ providerID: "fake2", id: "scripted", variant: "high" }),
+      session,
+    ),
+    {
+      agent: "build",
+      model: { provider: "fake2", model: "scripted" },
+      variant: "high",
+    },
+  );
+  // Another model is still a switch.
+  assertEquals(
+    (await selectionChanges(client(), session, {
+      model: { provider: "fake", model: "gpt-scripted" },
+    }, undefined)).model,
+    { providerID: "fake", id: "gpt-scripted" },
   );
 });

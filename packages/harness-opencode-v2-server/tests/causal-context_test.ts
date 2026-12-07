@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assert, assertEquals } from "@std/assert";
 import { createTranscriptProjection } from "@otk/client";
 import type { ContentOp, MessagePolicy } from "@otk/protocol";
@@ -14,6 +15,7 @@ const promptID = "msg_1df75333f001iPxLDqjf1F59iI";
 const finalID = "msg_1df75504a001AoEU85efrkGkHO";
 const previousID = "msg_1df754ff7001cKMpXJHkrXytA5";
 const policy: MessagePolicy = {
+  bridgepages: 4,
   prefetchms: 1000,
   prefetchbytes: 100000,
   coolms: 1000,
@@ -80,6 +82,7 @@ function fixture(
     },
   };
   const value = new Transcript({
+    publication: testPublication(),
     client: () => client,
     policy,
     facts: async () => {
@@ -174,7 +177,7 @@ Deno.test("V2 causal context: native parent survives scalar fallback in page, li
     );
     const next = await f.value.page(sessionID);
     const projection = createTranscriptProjection();
-    projection.replace(next.items);
+    projection.reset(next.items);
     for (const { event } of next.catchup) projection.apply(event);
     const mapped = projection.messages().find((m) => m.id === finalID);
     assert(mapped?.role === "assistant");
@@ -188,13 +191,12 @@ Deno.test("V2 Source recovery keeps a longer native checkpoint instead of substi
   try {
     const page = await f.value.page(sessionID),
       message = page.items.find((m) => m.id === finalID)!;
-    f.value.buffers.upsert(sessionID, finalID, {
+    f.value.publication.open(sessionID, finalID, {
       id: `${finalID}:text:0`,
       kind: "text",
-      blocks: [],
       synthetic: false,
     }, "Projection");
-    f.value.buffers.rebind(() => "recovery");
+    f.value.publication.rebind(() => {});
     const source = await f.value.source(
       sessionID,
       message.source!.ref!,
@@ -225,7 +227,7 @@ Deno.test("V2 causal context: captured 102-call final headers cannot split first
     f.gate.resolve();
     const page = await reading;
     const projection = createTranscriptProjection();
-    projection.replace(page.items);
+    projection.reset(page.items);
     for (const { event } of page.catchup) projection.apply(event);
     assertEquals(projection.state.replyIDs, [`reply:${promptID}`]);
     assertEquals(

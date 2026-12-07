@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../support/transcript-publication.ts";
 import {
   assert,
   assertEquals,
@@ -49,6 +50,7 @@ Deno.test({
           harness: settings.harness,
           messages: settings.messages,
         },
+        testPublication(settings.messages),
         undefined,
         () => {},
         async (input, init) => {
@@ -199,6 +201,7 @@ Deno.test({
           harness: settings.harness,
           messages: settings.messages,
         },
+        testPublication(settings.messages),
         undefined,
         () => {},
         (input, init) => {
@@ -380,6 +383,7 @@ Deno.test({
           harness: settings.harness,
           messages: settings.messages,
         },
+        testPublication(settings.messages),
         await discoverV2(native.serviceFile),
         (error) => errors.push(String(error)),
         async (input, init) => {
@@ -484,7 +488,7 @@ Deno.test({
         serviceFile: native.serviceFile,
         harness: settings.harness,
         messages: settings.messages,
-      });
+      }, testPublication(settings.messages));
       resources().defer("V2 API-only adapter", () => apiOnly.core.stop());
       await apiOnly.core.start({
         ...sink,
@@ -527,12 +531,22 @@ Deno.test({
         target = await native.createSession();
       const app = await SidecarTest.start(native), ws = new WsClient(app.url);
       await ws.connect();
-      const inbox = await ws.rpc<InboxBaseline>("inbox.get", {});
+      // D124: HTTP and welcome precede native inventory; this case starts with
+      // the authoritative summary, not the startup preview.
+      const inbox = await waitFor(
+        () => ws.rpc<InboxBaseline>("inbox.get", {}),
+        ({ inbox }) =>
+          inbox.summaries?.[native.directory]?.authority === "current",
+      );
       assertEquals(inbox.inbox.summaries?.[native.directory].sessionCount, 1);
-      const page = await ws.rpc<SessionListPage>("sessions.list", {
-        directory: native.directory,
-        parentID: null,
-      });
+      const page = await waitFor(
+        () =>
+          ws.rpc<SessionListPage>("sessions.list", {
+            directory: native.directory,
+            parentID: null,
+          }),
+        ({ load }) => load.state === "complete",
+      );
       assertEquals(page.load.state, "complete");
       assertEquals(page.items.map((row) => row.id), [target.id]);
       assertEquals(page.older, null);
@@ -589,7 +603,7 @@ Deno.test({
         serviceFile: native.serviceFile,
         harness: settings.harness,
         messages: settings.messages,
-      });
+      }, testPublication(settings.messages));
       resources().defer("V2 ancestry adapter", () => adapter.core.stop());
       await adapter.core.start({
         index,
@@ -731,6 +745,7 @@ Deno.test({
           harness: settings.harness,
           messages: settings.messages,
         },
+        testPublication(settings.messages),
         undefined,
         () => {},
         async (input, init) => {
@@ -853,6 +868,7 @@ Deno.test({
           harness: settings.harness,
           messages: settings.messages,
         },
+        testPublication(settings.messages),
         undefined,
         (error) => {
           if (error instanceof OperationFailure) unavailable++;

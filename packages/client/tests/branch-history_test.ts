@@ -7,6 +7,8 @@ import {
   savedPromptDraft,
 } from "@otk/client";
 import type { ContentSession, Message, MessagePage } from "@otk/protocol";
+import { Rpc } from "../rpc.ts";
+import { createSavedBranchRepository } from "../saved-branch-repository.ts";
 declare module "@otk/protocol" {
   interface PartKinds {
     "branch-fixture": { kind: "branch-fixture"; id: string; opaque: string };
@@ -144,6 +146,16 @@ function fixture() {
     calls: () => calls,
   };
 }
+Deno.test("Send does not depend on a writable saved-branch profile", () => {
+  const f = fixture();
+  const archive = createSavedBranchRepository(null);
+  const owner = createBranchHistory({
+    ...f.options,
+    archive: (t) => archive(t.sidecarId, new Rpc(() => {})),
+  });
+  assertEquals(owner.outboxScope(target), undefined);
+  assertEquals(f.calls(), 0);
+});
 Deno.test("legacy saved branches decode message identity without rewriting stored data", async () => {
   const f = fixture();
   await f.prepare(target, "2");
@@ -356,12 +368,12 @@ Deno.test("saved prompt reuse keeps exact text and attachment bytes and offers b
   assertEquals(prompt.input, "Exact\n  prompt 1");
   assertEquals(prompt.chips[0].start, undefined);
   f.drafts.writer("server/a")({ ...emptyDraft(), input: "New draft" });
-  f.owner.reuse(branch.id, prompt, "saved prompt");
+  await f.owner.reuse(branch.id, prompt, "saved prompt");
   assertEquals(f.drafts.current("server/a").input, "New draft");
   assert(f.owner.state.choice);
   assertEquals(f.owner.state.choice.label, "Saved prompt");
   f.drafts.writer("server/a")({ ...emptyDraft(), input: "Even newer draft" });
-  f.owner.choose(true);
+  await f.owner.choose(true);
   assertEquals(f.drafts.current("server/a"), prompt);
   const reload = createBranchHistory(f.options);
   reload.select(target);
@@ -373,12 +385,12 @@ Deno.test("saved prompt reuse keeps exact text and attachment bytes and offers b
       d.value.input === "Even newer draft"
     ),
   );
-  f.owner.reuse(
+  await f.owner.reuse(
     branch.id,
     { ...emptyDraft(), input: "Another" },
     "saved draft",
   );
-  f.owner.choose(false);
+  await f.owner.choose(false);
   assertEquals(f.drafts.current("server/a"), prompt);
 });
 Deno.test("saved labels have one sentence-case source including existing browser entries", async () => {
@@ -438,7 +450,7 @@ Deno.test("pending Restore retains edited and original drafts and offers the sam
     input: "Edited after revert",
   });
   await f.owner.beforeCommit(target, "Before restore");
-  f.owner.restored(target);
+  await f.owner.restored(target);
   assertEquals(f.drafts.current("server/a").input, "Edited after revert");
   assertEquals(f.owner.state.choice?.draft.input, "Original draft");
   const reload = createBranchHistory(f.options);
@@ -448,7 +460,7 @@ Deno.test("pending Restore retains edited and original drafts and offers the sam
       d.value.input === "Edited after revert"
     ),
   );
-  f.owner.choose(true);
+  await f.owner.choose(true);
   assertEquals(f.drafts.current("server/a").input, "Original draft");
 });
 
@@ -519,12 +531,12 @@ Deno.test("archive dispatch merges reuse drafts saved during its held attachment
     ...emptyDraft(),
     input: "Newer current draft",
   });
-  f.owner.reuse(
+  await f.owner.reuse(
     id,
     { ...emptyDraft(), input: "Explicit saved choice" },
     "Saved draft",
   );
-  f.owner.choose(true);
+  await f.owner.choose(true);
   gate.resolve();
   await work;
   const reload = createBranchHistory(f.options);

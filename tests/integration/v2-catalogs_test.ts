@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../support/transcript-publication.ts";
 import { assert, assertEquals, assertFalse, assertRejects } from "@std/assert";
+import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
 import {
   discoverV2,
@@ -21,10 +23,124 @@ import { FakeLlm } from "../support/fake-llm.ts";
 import { McpFixture } from "../support/mcp.ts";
 import { OpencodeV2Test } from "../support/opencode-v2.ts";
 import { nativeKind } from "../support/native.ts";
-import { resources, withResources } from "../support/resources.ts";
+import { resources, tempDir, withResources } from "../support/resources.ts";
 import { waitFor } from "../support/opencode.ts";
 import { SidecarTest } from "../support/sidecar.ts";
 import { WsClient } from "../support/ws-client.ts";
+
+Deno.test({
+  name:
+    "OC2C4 native integration model catalog survives first-read invalidation",
+  ignore: nativeKind !== "opencode-v2-server",
+  fn: () =>
+    withResources("native Claude integration catalog", async () => {
+      const executable = join(await tempDir("claude-integration-"), "claude");
+      await Deno.writeTextFile(
+        executable,
+        `#!/usr/bin/python3
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    if request.get('request', {}).get('subtype') != 'initialize':
+        continue
+    result = dict(commands=[], agents=[], output_style='default', available_output_styles=['default'],
+                  claude_code_version='2.1.248', account=dict(tokenSource='claude.ai', apiProvider='firstParty'),
+                  models=[dict(value='opus', displayName='Fixture Opus', description='Fake model',
+                               supportedEffortLevels=['high'])])
+    print(json.dumps(dict(type='control_response', response=dict(subtype='success',
+          request_id=request['request_id'], response=result))), flush=True)
+`,
+        { mode: 0o700 },
+      );
+      const native = await OpencodeV2Test.start(new FakeLlm(), {
+        env: { OPENCODE_CLAUDE_PATH: executable },
+      });
+      const location = { directory: native.directory };
+      await native.api.integration.connect.external({
+        integrationID: "claude-agent",
+        methodID: "claude-login",
+        location,
+      });
+      const discovered = await waitFor(
+        () => native.api.model.list({ location }),
+        ({ data }) => data.some((model) => model.providerID === "claude-agent"),
+        10_000,
+      );
+      assert(discovered.data.some((model) =>
+        model.providerID === "claude-agent" && model.id === "opus"
+      ));
+      const entries = await native.api.config.get({ location });
+      assertFalse(entries.some((entry) =>
+        entry.type === "document" && !!entry.info.providers?.["claude-agent"]
+      ));
+      const settings = cfg();
+      const refreshed = Promise.withResolvers<void>();
+      const parked = Promise.withResolvers<void>();
+      let reads = 0;
+      const adapter = new OpencodeV2ServerAdapter(
+        {
+          serviceFile: native.serviceFile,
+          harness: settings.harness,
+          messages: settings.messages,
+          digest: settings.digest,
+          catalogs: settings.catalogs,
+        },
+        testPublication(settings.messages),
+        undefined,
+        () => {},
+        async (input, init) => {
+          const path = new URL(String(input)).pathname;
+          if (path === "/api/config" && reads === 1) {
+            adapter.catalogs!.catalogs.invalidate(native.directory, ["models"]);
+          }
+          if (path === "/api/model" && ++reads === 2) {
+            parked.resolve();
+            await refreshed.promise;
+          }
+          return await fetch(input, init);
+        },
+      );
+      resources().defer("native integration adapter", () =>
+        adapter.core.stop());
+      await adapter.core.start({
+        connection: () => {},
+        indexReset: () => {},
+        indexUpsert: () => {},
+        indexRemove: () => {},
+        content: () => {},
+        bootstrapComplete: () => {},
+        invalidate: () => {},
+      });
+      const catalogs = adapter.catalogs!.catalogs;
+      const saved: string[] = [];
+      catalogs.bindSnapshots({
+        read: () =>
+          undefined,
+        save: (_directory, kind, value) => {
+          if (kind === "models") {
+            saved.push(JSON.stringify(value));
+          }
+        },
+      });
+      const lease = catalogs.acquire(native.directory, true);
+      const acquisition = lease.get("models");
+      try {
+        await Promise.race([parked.promise, acquisition]);
+        assertEquals(saved.length, 1, "persist the first complete native read");
+        const model = catalogs.peek(native.directory, "models")?.providers
+          .find((provider) =>
+            provider.id === "claude-agent"
+          )?.models[0];
+        assertEquals(model?.id, "opus");
+        assertEquals(model?.variants, ["high"]);
+        assertEquals(model?.free, null);
+      } finally {
+        refreshed.resolve();
+        await acquisition;
+        lease.release();
+      }
+    }),
+});
 
 Deno.test({
   name:
@@ -117,7 +233,7 @@ Deno.test({
         messages: settings.messages,
         digest: settings.digest,
         catalogs: settings.catalogs,
-      });
+      }, testPublication(settings.messages));
       resources().defer("catalog adapter", () => adapter.core.stop());
       await adapter.core.start({
         connection: () => {},
@@ -298,8 +414,10 @@ Deno.test({
         new AbortController().signal,
       );
       assertEquals(
-        (await client.read((api) =>
-          api.session.get({ sessionID: target.nativeID })
+        (await client.read(
+          (api) => api.session.get({ sessionID: target.nativeID }),
+          undefined,
+          "interactive",
         )).id,
         target.nativeID,
       );

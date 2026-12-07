@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../support/prompt.ts";
+import { send } from "../pages/primary-action.ts";
 import { expect } from "../fixtures/evidence.ts";
 import { isolatedTest as test } from "../fixtures/isolated.ts";
 import { prompt } from "../pages/composer.ts";
@@ -42,7 +44,7 @@ for (const scenario of ["carriage-return", "backward-selection"] as const) {
       await state.queue([source]);
     }
     await prompt(page).fill("Reply with the source");
-    await page.locator(".otk-prompt button[type=submit]").click();
+    await send(page).click();
     if (scenario === "carriage-return") {
       await page.getByRole("button", { name: "Allow once", exact: true })
         .click();
@@ -131,10 +133,15 @@ for (const kind of ["link", "image"] as const) {
       kind === "link" ? "#address-probe a" : "#address-probe img",
     );
     await pick(page, `Copy ${kind} address`);
-    await expect(page.getByRole("alert")).toContainText(
+    const notice = page.locator(".otk-toast").filter({
+      hasText: `Copy ${kind} address failed`,
+    });
+    await expect(notice).toHaveCount(1);
+    await notice.getByRole("button", { name: "Details", exact: true }).click();
+    await expect(notice).toContainText(
       kind === "link" ? "browser's link menu" : "Open image",
     );
-    await expect(page.getByRole("alert")).not.toContainText(
+    await expect(notice).not.toContainText(
       "Select the source text",
     );
   });
@@ -156,13 +163,13 @@ test("browser.insecure-origin-renders-opens-sends-and-copies", {
     .toHaveAttribute("aria-busy", "false");
   await state.queue(["Plain HTTP reply"]);
   await prompt(page).fill("Plain HTTP prompt");
-  await page.locator(".otk-prompt button[type=submit]").click();
+  await send(page).click();
   await expect(page.locator("[data-role=assistant]")).toContainText(
     "Plain HTTP reply",
   );
   await expect(page.getByRole("button", { name: "Copy reply", exact: true }))
     .toBeVisible();
-  await expect(prompt(page)).toHaveValue("");
+  await expectPrompt(prompt(page), "");
   // Observe the native copy event without replacing execCommand or its result.
   await page.evaluate(() => {
     document.addEventListener("copy", () => {
@@ -194,7 +201,9 @@ test("browser.insecure-origin-renders-opens-sends-and-copies", {
     document.execCommand = () => false;
   });
   await page.getByRole("button", { name: "Copy reply", exact: true }).click();
-  await expect(page.getByRole("alert")).toContainText("Copy");
-  await expect(page.getByRole("alert")).toContainText("clipboard");
-  await expect(page.getByRole("alert")).toContainText("Ctrl+C");
+  const notice = page.locator(".otk-toast").filter({ hasText: "Copy failed" });
+  await expect(notice).toHaveCount(1);
+  await expect(notice).toContainText("clipboard");
+  await notice.getByRole("button", { name: "Details", exact: true }).click();
+  await expect(notice).toContainText("Ctrl+C");
 });

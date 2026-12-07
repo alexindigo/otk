@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { isSessionID } from "@otk/protocol";
+import { ascendingID, isSessionID } from "@otk/protocol";
 import { HarnessError } from "@otk/harness";
 export const opencodeV2SessionID: {
+  reserve(): string;
   is(id: string): boolean;
   encode(native: string): string;
   decode(id: string): string;
 } = {
+  reserve() {
+    return this.encode(ascendingID("ses"));
+  },
   is(id: string): boolean {
     return isSessionID(id) && id.startsWith("opcv2-");
   },

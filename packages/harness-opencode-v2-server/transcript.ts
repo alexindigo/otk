@@ -1,16 +1,22 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { ContentReplay, HarnessError } from "@otk/harness";
-import type { DigestPort } from "@otk/harness";
-import { StreamBuffers } from "@otk/content";
+import { readTranscriptPage } from "@otk/harness";
+import { HarnessError } from "@otk/harness";
+import type {
+  DigestPort,
+  TranscriptIngress,
+  TranscriptObservation,
+} from "@otk/harness";
 import {
   compareMessages,
   isAssistantTerminal,
   isRealPrompt,
   knownDerived,
   MAX_MESSAGE_CURSOR_LENGTH,
+  mergePromptSelection,
   MESSAGE_PAGE_SIZE,
   OperationFailure,
   outcomeTime,
+  randomID,
   sessionErrorMessage,
   sourceAt,
 } from "@otk/protocol";
@@ -40,6 +46,7 @@ import {
   completeTokens,
   deriveInboxMessage,
   inboxMessage,
+  interruptionRecord,
   lifecycleRecord,
   mapMessage,
   mapSession,
@@ -51,6 +58,7 @@ import {
   text,
 } from "./map.ts";
 import { mapTool } from "./tool-interpretation.ts";
+import { HelperEdges } from "./helper-edges.ts";
 import { requestFailureRecord } from "./request-failure.ts";
 import {
   nativeSource,
@@ -91,6 +99,19 @@ interface Baseline {
   presentation?: import("@otk/protocol").ContentSession;
   notices?: import("@otk/protocol").PublicFailure[];
 }
+
+/** A current composer sends against the actual native session, not a historical
+ * switch row. A staged rewind instead keeps the selection at its cutoff. */
+function currentPrompt(
+  raw: NativeSession,
+  prompt?: LatestPrompt,
+): LatestPrompt | undefined {
+  if (!prompt || raw.revert?.messageID || !raw.model) return prompt;
+  return mergePromptSelection(prompt, {
+    model: { provider: raw.model.providerID, model: raw.model.id },
+    variant: raw.model.variant,
+  });
+}
 interface Cursor {
   v: 3;
   session: string;
@@ -108,9 +129,10 @@ interface Cursor {
   reuse?: boolean;
   snapshot?: true;
 }
+type ShellMessage = Extract<NativeMessage, { type: "shell" }>;
 interface LiveShell {
   session: string;
-  raw: Extract<NativeMessage, { type: "shell" }>;
+  raw: ShellMessage;
   context: MessageContext;
   location: { directory: string };
   controller: AbortController;
@@ -221,19 +243,28 @@ function decode(token: string): Cursor {
     return v;
   } catch {
     throw new HarnessError(
-      "cursor-stale",
-      "Message continuation is no longer valid. Refresh messages.",
+      "params",
+      "This message continuation is not valid.",
     );
   }
 }
 /** One demand-owned transcript lifetime for pages, source, recovery and prefetch. */
 export class Transcript {
   readonly colors?: AgentColors;
-  readonly buffers: StreamBuffers = new StreamBuffers();
-  readonly replay: ContentReplay;
+  get replay(): TranscriptIngress["replay"] {
+    return this.options.publication.replay;
+  }
+  get publication(): TranscriptIngress {
+    return this.options.publication;
+  }
   readonly reader: Messages;
   readonly recovery: MessageRecovery;
   #baselines = new Map<string, Baseline>();
+  #boundaryUses = new Map<string, {
+    count: number;
+    retire: boolean;
+    controller: AbortController;
+  }>();
   #opening = new Map<
     string,
     {
@@ -250,6 +281,7 @@ export class Transcript {
       session: string;
       raw: Extract<NativeMessage, { type: "assistant" }>;
       context: MessageContext;
+      endedParts: Set<string>;
     }
   >();
   #cache?: MessagePrefetchCache;
@@ -258,6 +290,11 @@ export class Transcript {
     { session: string; controller: AbortController; task: Promise<void> }
   >();
   #lifetime = new AbortController();
+  #archiveGeneration = randomID();
+  #archiveEpoch(id: string): string {
+    const { generation, revision } = this.replay.version(id);
+    return `${this.#archiveGeneration}:${generation}:${revision}`;
+  }
   #revisions = 0;
   /** Last durable sequence per session aggregate delivered on this connection. */
   #watermarks = new Map<string, number>();
@@ -280,9 +317,9 @@ export class Transcript {
       this.#retireShellLookup(key);
     }
   }
-  #projected = new Map<
+  #shellRecords = new Map<
     string,
-    { shells: Map<string, string> }
+    Map<string, { messageID: string; settled?: ShellMessage }>
   >();
   /** Live lifecycle authority, never replaced by historical mapping. */
   #compactions = new Map<
@@ -334,7 +371,10 @@ export class Transcript {
     return task;
   }
   start(): void {
-    if (this.#lifetime.signal.aborted) this.#lifetime = new AbortController();
+    if (this.#lifetime.signal.aborted) {
+      this.#lifetime = new AbortController();
+      this.#archiveGeneration = randomID();
+    }
     this.#checking = true;
     for (const [id, work] of this.#history) this.#armHistory(id, work);
   }
@@ -498,26 +538,35 @@ export class Transcript {
           ]);
           const anchor = work.anchor;
           const scan = forced || !unchanged;
-          if (scan && anchor && !points.has(anchor)) {
-            // A checkpoint only witnesses that exact head. A new head says
-            // nothing about edits to the previous anchor.
-            if (
-              JSON.stringify(work.checkpoint) === JSON.stringify(head) &&
-              anchor === head.id
-            ) {
-              if (!defer(anchor)) work.deferred.delete(anchor);
-            } else points.add(anchor);
-          }
+          if (scan && anchor) points.add(anchor);
           try {
             // In-place changes may target an older, acquired native identity.
             for (const point of points) {
-              if (!defer(point)) {
-                await publish([
-                  last?.id === point
-                    ? last
-                    : await this.reader.get(id, point, signal),
-                ]);
+              if (defer(point)) continue;
+              const checkpoint = work.checkpoint;
+              if (checkpoint?.id === point) {
+                const current = head.id === point
+                  ? head
+                  : await this.options.digest?.read("opcv2.transcript.head", {
+                    sessionID: id,
+                    cutoff,
+                    messageID: point,
+                  }, { owner: `v2-history:${id}`, priority: "user", signal });
+                if (defer(point)) continue;
+                if (
+                  current?.id === point && current.seq === checkpoint.seq &&
+                  current.updated === checkpoint.updated
+                ) {
+                  work.deferred.delete(point);
+                  work.checkpoint = undefined;
+                  continue;
+                }
               }
+              await publish([
+                last?.id === point
+                  ? last
+                  : await this.reader.get(id, point, signal),
+              ]);
             }
           } catch (error) {
             if (errorTag(error) !== "MessageNotFoundError") throw error;
@@ -597,11 +646,13 @@ export class Transcript {
     return task;
   }
   readonly requests: RequestRetention;
+  readonly helperEdges: HelperEdges;
   #executionFailures = new Map<string, Promise<Message>>();
   constructor(
     readonly options: {
       client(): V2Client;
       policy: MessagePolicy;
+      publication: TranscriptIngress;
       digest?: DigestPort;
       requests?: RequestRetention;
       /** Keyed native sequence probe: latest message, or one message's. */
@@ -623,6 +674,7 @@ export class Transcript {
         clock?: import("@otk/protocol").ContentClock,
       ): void;
       invalidated(value: TranscriptInvalidation): void;
+      heldRepair?(id: string, target: import("@otk/harness").HeldRepair): void;
       diagnostic(error: unknown): void;
       /** Live context recovery enriches an existing observation, never an archive read. */
       recoveredFailure?(
@@ -645,6 +697,7 @@ export class Transcript {
     },
   ) {
     this.requests = options.requests ?? new V2RequestRetention();
+    this.helperEdges = new HelperEdges(options.diagnostic);
     if (options.agents) {
       this.colors = new AgentColors(
         options.agents,
@@ -653,11 +706,7 @@ export class Transcript {
       );
     }
     this.reader = new Messages(() => this.#client ?? options.client());
-    this.replay = new ContentReplay({
-      ...options.policy,
-      nonce: () => crypto.randomUUID(),
-      emit: options.content,
-    });
+    this.publication.bind(options.content, referenced);
     if (
       options.policy.prefetchms !== undefined &&
       options.policy.prefetchbytes !== undefined
@@ -680,11 +729,12 @@ export class Transcript {
         let witness: NativeHead | null = null;
         if (work && this.options.digest) {
           try {
-            // Capture before the body read: a later native edit must advance
-            // this witness and remain visible to history's ordinary repair.
+            // Witness the actual record, not the head (which can already be
+            // an idle boundary). A later edit invalidates this handoff.
             witness = await this.options.digest.read("opcv2.transcript.head", {
               sessionID: id,
               cutoff: this.#baselines.get(id)?.raw.revert?.messageID,
+              messageID: message,
             }, { owner: `v2-recovery:${id}`, priority: "user", signal });
           } catch (error) {
             signal.throwIfAborted();
@@ -770,9 +820,13 @@ export class Transcript {
           const shell = [...this.#shells.values()].find((owner) =>
             owner.session === id && owner.raw.id === value.id
           );
+          const settledShell = this.#shellRecords.get(id)?.values().find(
+            (record) => record.messageID === value.id,
+          )?.settled;
           let raw = live?.session === id
             ? live.raw
-            : shell?.raw ?? await this.reader.get(id, value.id, signal);
+            : settledShell ?? shell?.raw ??
+              await this.reader.get(id, value.id, signal);
           if (raw.type === "assistant") {
             const ordinals = { text: 0, reasoning: 0 };
             const terminal = raw.time.completed != null;
@@ -782,7 +836,7 @@ export class Transcript {
                 if (
                   part.type !== "text" && part.type !== "reasoning" || terminal
                 ) return part;
-                const acquired = this.buffers.source(
+                const acquired = this.publication.source(
                   partID(raw.id, part.type, ordinals[part.type]++),
                   id,
                   raw.id,
@@ -844,7 +898,7 @@ export class Transcript {
     if (nativeParent) this.#context(baseline, messageID, result);
     return result;
   }
-  #causalEvent(id: string, event: ContentOp): ContentOp {
+  #causalEvent<T extends ContentOp>(id: string, event: T): T {
     if (event.op !== "message.upsert" || event.message.role !== "assistant") {
       return event;
     }
@@ -855,11 +909,30 @@ export class Transcript {
     });
     return context.replyTo === message.replyTo ? event : {
       ...event,
-      message: { ...message, replyTo: context.replyTo },
+      message: {
+        ...message,
+        replyTo: context.replyTo,
+        ...(context.replyTo && message.runStatus
+          ? { runStatus: { ...message.runStatus, turnID: context.replyTo } }
+          : {}),
+      },
     };
   }
-  #publish(id: string, event: ContentOp): void {
+  #publish(id: string, event: TranscriptObservation): void {
+    if (!this.#lifetime.signal.aborted) {
+      event = this.#causalEvent(id, event);
+      if (event.op === "message.upsert") {
+        event = {
+          ...event,
+          message: referenced(
+            this.#decorateAgent(event.message, id),
+            event.message.id,
+          ),
+        };
+      }
+    }
     if (!this.#subscriptions.has(id) || this.#lifetime.signal.aborted) {
+      if (!this.#lifetime.signal.aborted) this.publication.retain(id, event);
       this.replay.delivery.record({
         sessionID: id,
         operation: event.op,
@@ -870,24 +943,11 @@ export class Transcript {
       });
       return;
     }
-    if (this.#subscriptions.has(id) && !this.#lifetime.signal.aborted) {
-      event = this.#causalEvent(id, event);
-      if (event.op === "message.upsert") {
-        event = {
-          ...event,
-          message: referenced(
-            this.#decorateAgent(event.message, id),
-            event.message.id,
-          ),
-        };
-      } else if (event.op === "part.upsert") {
-        event = { ...event, part: referenced(event.part, event.messageID) };
-      }
-      this.replay.publish(id, event);
-    }
+    this.publication.publish(id, event);
   }
   /** Diagnostics share the transcript clock and page catchup with body events. */
   error(id: string, state: import("@otk/protocol").SessionErrorState): void {
+    if (sessionErrorMessage(state)) this.publication.sessionEnded(id, "error");
     this.#publish(id, {
       op: "session.error",
       errorState: state,
@@ -960,7 +1020,7 @@ export class Transcript {
     }
     // Scalar native context is authoritative before the page/replay is sealed.
     // A live step can have arrived while this first capture was still reading.
-    baseline.prompt = facts.metadata.prompt;
+    baseline.prompt = currentPrompt(baseline.raw, facts.metadata.prompt);
     for (const [id, context] of Object.entries(facts.contexts)) {
       const live = this.#live.get(id);
       const nativeParent = baseline.contexts.get(id)?.nativeParent ??
@@ -988,7 +1048,7 @@ export class Transcript {
   }
   #next(id: string, baseline: Baseline, before?: string): void {
     if (
-      !before || !this.#cache ||
+      !before || !this.#cache || this.#boundaryUses.get(id)?.retire ||
       (!this.options.prefetch && !this.options.digest)
     ) return;
     const key = this.#key(id, baseline, before);
@@ -1025,26 +1085,59 @@ export class Transcript {
   }
   subscriptions(id: string, count: number): void {
     ids.decode(id);
-    this.buffers.subscriptions(id, count);
+    this.publication.subscriptions(id, count);
     if (count > 0) {
       this.#subscriptions.add(id);
-      this.buffers.epoch(id, this.replay.clock(id).epoch);
+      const boundary = this.#boundaryUses.get(id);
+      if (boundary) boundary.retire = false;
     } else {
       this.#subscriptions.delete(id);
-      this.release(id, true);
+      this.#releaseSubscriberWork(id);
+      const boundary = this.#boundaryUses.get(id);
+      if (boundary) boundary.retire = true;
+      else this.#releaseBoundary(id);
     }
   }
-  release(id?: string, retainLive = false): void {
+
+  /** A page or admitted delivery borrows the baseline, not the live subscription. */
+  async #withBoundary<T>(
+    id: string,
+    signal: AbortSignal | undefined,
+    run: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    const lifetime = this.#lifetime.signal;
+    lifetime.throwIfAborted();
+    signal?.throwIfAborted();
+    let use = this.#boundaryUses.get(id);
+    if (!use) {
+      use = { count: 0, retire: false, controller: new AbortController() };
+      this.#boundaryUses.set(id, use);
+    }
+    use.count++;
+    const owned = AbortSignal.any([
+      lifetime,
+      use.controller.signal,
+      ...(signal ? [signal] : []),
+    ]);
+    try {
+      const result = await run(owned);
+      owned.throwIfAborted();
+      return result;
+    } finally {
+      if (--use.count === 0 && this.#boundaryUses.get(id) === use) {
+        this.#boundaryUses.delete(id);
+        if (use.retire) this.#releaseBoundary(id);
+      }
+    }
+  }
+
+  #releaseSubscriberWork(id?: string): void {
     this.#releaseShellLookups(id);
     this.#releaseHistory(id);
     this.colors?.release(id);
     this.#cancelBackfills(id);
     this.changed(id);
     this.recovery.release(id);
-    if (id === undefined) this.#finished.clear();
-    else this.#finished.delete(id);
-    if (id === undefined) this.#boundaries.clear();
-    else this.#boundaries.delete(id);
     this.#releaseHelpers(id);
     for (const [key, shell] of this.#shells) {
       if (id === undefined || shell.session === id) {
@@ -1052,12 +1145,31 @@ export class Transcript {
         shell.controller.abort();
       }
     }
-    if (id === undefined) this.#projected.clear();
-    else this.#projected.delete(id);
+    if (id) this.options.digest?.release(`v2-prefetch:${id}`);
+  }
+
+  #releaseBoundary(id?: string): void {
+    if (id === undefined) this.#finished.clear();
+    else this.#finished.delete(id);
+    if (id === undefined) this.#boundaries.clear();
+    else this.#boundaries.delete(id);
+    if (id === undefined) this.#shellRecords.clear();
+    else this.#shellRecords.delete(id);
     if (id === undefined) this.#compactions.clear();
     else this.#compactions.delete(id);
     if (id === undefined) this.#queued.clear();
     else this.#queued.delete(id);
+    this.#retireBaseline(id);
+    this.publication.resetClock(id);
+  }
+
+  #retireBaseline(id?: string): void {
+    for (const [key, use] of this.#boundaryUses) {
+      if (id === undefined || key === id) {
+        this.#boundaryUses.delete(key);
+        use.controller.abort();
+      }
+    }
     for (const [key, owner] of this.#opening) {
       if (id === undefined || key === id) {
         this.#opening.delete(key);
@@ -1070,15 +1182,17 @@ export class Transcript {
         baseline.controller.abort();
       }
     }
+  }
+
+  release(id?: string): void {
+    this.#releaseSubscriberWork(id);
+    this.#releaseBoundary(id);
     for (const [key, value] of this.#live) {
-      if (!retainLive && (id === undefined || value.session === id)) {
+      if (id === undefined || value.session === id) {
         this.#live.delete(key);
       }
     }
-    if (id === undefined) this.buffers.reset();
-    else if (!retainLive) this.buffers.removeSession(id);
-    this.replay.reset(id);
-    if (id) this.options.digest?.release(`v2-prefetch:${id}`);
+    this.publication.release(id);
   }
   invalidate(id?: string, retain = false): void {
     this.#releaseShellLookups(id);
@@ -1093,43 +1207,33 @@ export class Transcript {
         shell.controller.abort();
       }
     }
-    if (id === undefined) this.#projected.clear();
-    else this.#projected.delete(id);
+    if (id === undefined) this.#shellRecords.clear();
+    else this.#shellRecords.delete(id);
     if (id === undefined) this.#compactions.clear();
     else this.#compactions.delete(id);
     if (id === undefined) this.#queued.clear();
     else this.#queued.delete(id);
-    for (const [key, owner] of this.#opening) {
-      if (id === undefined || key === id) {
-        this.#opening.delete(key);
-        owner.controller.abort();
-      }
-    }
-    for (const [key, baseline] of this.#baselines) {
-      if (id === undefined || key === id) {
-        this.#baselines.delete(key);
-        baseline.controller.abort();
-      }
-    }
+    this.#retireBaseline(id);
     if (!retain) {
       if (id === undefined) this.#finished.clear();
       else this.#finished.delete(id);
-      if (id) this.buffers.removeSession(id);
-      else this.buffers.reset();
+      this.publication.release(id);
       for (const [key, value] of this.#live) {
         if (id === undefined || value.session === id) this.#live.delete(key);
       }
     }
-    const notice = this.replay.invalidate(id);
+    const notice = this.publication.invalidate(id);
     this.options.invalidated(notice);
     if (retain) {
-      this.buffers.rebind(
-        (key) => this.replay.clock(key).epoch,
+      this.publication.rebind(
         (session, message, part) => this.recovery.touch(session, message, part),
       );
     }
   }
   disconnect(): void {
+    this.publication.disconnect();
+    this.#archiveGeneration = randomID();
+    this.#retireBaseline();
     this.#releaseShellLookups();
     this.#releaseHistory();
     // Undelivered events are missed by contract; watermarks are per connection.
@@ -1139,7 +1243,6 @@ export class Transcript {
     this.colors?.reset();
     this.#cancelBackfills();
     this.#releaseHelpers();
-    this.buffers.suspend();
     this.changed();
     this.recovery.release();
     for (const shell of this.#shells.values()) shell.controller.abort();
@@ -1149,7 +1252,7 @@ export class Transcript {
     for (const [key, live] of this.#live) {
       if (!this.#subscriptions.has(live.session)) {
         this.#live.delete(key);
-        this.buffers.removeMessage(key, live.session);
+        this.publication.replyRemoved(live.session, key);
       }
     }
   }
@@ -1178,6 +1281,13 @@ export class Transcript {
     if (changed || force) this.invalidate(id);
     return changed || force;
   }
+  #readSession(id: string, signal: AbortSignal): Promise<NativeSession> {
+    return this.reader.client().read(
+      (api) => api.session.get({ sessionID: ids.decode(id) }, { signal }),
+      signal,
+      "interactive",
+    );
+  }
   async #baseline(id: string, signal: AbortSignal): Promise<Baseline> {
     ids.decode(id);
     signal.throwIfAborted();
@@ -1195,13 +1305,7 @@ export class Transcript {
       };
       this.#opening.set(id, opening);
       opening.promise = this.#own(
-        this.reader.client().read(
-          (api) =>
-            api.session.get({ sessionID: ids.decode(id) }, {
-              signal: controller.signal,
-            }),
-          controller.signal,
-        ).then((raw) => {
+        this.#readSession(id, controller.signal).then((raw) => {
           controller.signal.throwIfAborted();
           if (epoch !== this.replay.clock(id).epoch) {
             throw new HarnessError(
@@ -1257,6 +1361,7 @@ export class Transcript {
     // The retained execution outcome owns failed-idle presentation on both
     // snapshot and live paths. Do not project a second native activity record.
     if (raw.type === "idle" && raw.outcome === "failed") return;
+    if (raw.type === "shell") raw = this.#acquireShell(id, raw, context);
     if (raw.type === "compaction" && raw.status === "running") {
       const current = this.#compactions.get(id);
       if (current?.id === raw.id) {
@@ -1338,26 +1443,32 @@ export class Transcript {
         text(record(raw.metadata).parentID),
       );
     }
+    const endedParts = this.#live.get(raw.id)?.endedParts ?? new Set<string>();
     let mapped = mapMessage(
       raw,
       id,
       settled ? { ...context, terminal: true } : context,
+      !settled && raw.type === "assistant"
+        ? (part, text, ended) =>
+          this.publication.observePart(
+            id,
+            raw.id,
+            part,
+            () => ({ text }),
+            ended || endedParts.has(part.id),
+          )
+        : undefined,
     );
     if (!mapped) return;
     mapped = this.#decorateAgent(mapped, id);
-    mapped = this.#decorateHelpers(mapped);
-    if (raw.type === "shell") {
-      let known = this.#projected.get(id);
-      if (!known) this.#projected.set(id, known = { shells: new Map() });
-      known.shells.set(raw.shellID, raw.id);
-      if (raw.status === "running") this.#watchShell(id, raw, context);
-    }
+    mapped = this.#decorateHelpers(mapped, !settled);
     if (raw.type !== "assistant") return mapped;
     if (!settled && !this.#finished.get(id)?.has(raw.id)) {
       this.#live.set(raw.id, {
         session: id,
         raw: structuredClone(raw),
         context,
+        endedParts,
       });
     }
     if (settled) {
@@ -1375,46 +1486,43 @@ export class Transcript {
         start: millis(raw.time.created),
         ...(at === undefined ? {} : { at }),
       });
-      this.buffers.removeMessage(raw.id, id);
+      if (!fromRecovery) this.publication.replyEnded(id, raw.id);
       if (!fromRecovery) this.recovery.message(raw.id, id);
       return mapped;
     }
-    mapped = {
-      ...mapped,
-      parts: mapped.parts.map((part) => {
-        if (part.kind !== "text" && part.kind !== "reasoning") return part;
-        const retained = this.buffers.snapshot(part.id, id, raw.id)?.part;
-        if (retained) return retained;
-        const content = raw.content.filter((p) =>
-          p.type === part.kind
-        )[Number(part.id.split(":").at(-1))];
-        return {
-          ...part,
-          stream: this.buffers.replacement(
-            id,
-            content && "text" in content ? content.text.length : 0,
-          ),
-        };
-      }),
-    };
-    return this.buffers.overlay(mapped);
+    return this.publication.overlay(mapped);
   }
   page(
     id: string,
     before?: string,
-    signal: AbortSignal = new AbortController().signal,
+    signal?: AbortSignal,
     publish?: (page: MessagePage) => void,
   ): Promise<MessagePage> {
-    return this.#own(this.#page(id, before, signal, publish));
+    return this.#own(
+      readTranscriptPage(this.replay, id, signal, () =>
+        this.#withBoundary(
+          id,
+          signal,
+          (owned) => this.#page(id, before, owned, publish),
+        )),
+    );
   }
   snapshot(
     id: string,
     before?: string,
-    signal: AbortSignal = new AbortController().signal,
+    signal?: AbortSignal,
     scope?: import("@otk/protocol").MessageSnapshotScope,
   ): Promise<MessagePage> {
-    if (scope) return this.#own(this.#snapshotIDs(id, scope, signal));
-    return this.#own(this.#page(id, before, signal, undefined, true));
+    return this.#own(
+      this.#withBoundary(
+        id,
+        signal,
+        (owned) =>
+          scope
+            ? this.#snapshotIDs(id, scope, owned)
+            : this.#page(id, before, owned, undefined, true),
+      ),
+    );
   }
   async #snapshotIDs(
     id: string,
@@ -1456,7 +1564,7 @@ export class Transcript {
         } else nativeIDs.push(messageID);
       }
       signal.throwIfAborted();
-      const facts = nativeIDs.length
+      const facts = !scope.bodyOnly && nativeIDs.length
         ? await this.#facts({ sessionID: id, messages: nativeIDs }, signal)
         : undefined;
       for (const messageID of scope.messageIDs) {
@@ -1466,26 +1574,35 @@ export class Transcript {
           items.push(outcome);
           continue;
         }
-        const context = facts?.contexts[messageID];
-        if (!facts || !context) {
+        const context = scope.bodyOnly
+          ? owner.contexts.get(messageID)
+          : facts?.contexts[messageID];
+        if (!context) {
+          if (scope.bodyOnly) {
+            throw new HarnessError(
+              "unsupported",
+              "Exact message context unavailable",
+            );
+          }
           throw new HarnessError(
             "capture-stale",
             "Message metadata changed during archive capture",
           );
         }
         const raw = await this.reader.get(id, messageID, signal);
-        const mapped = raw.type === "idle" && raw.outcome === "failed"
-          ? (await this.#executionFailureValue(
-            id,
-            raw.id,
-            raw.error,
-            millis(raw.time.created),
-            context,
-            owner.raw.title,
-            facts.source.startsWith("sql") ? context.order : undefined,
-            signal,
-          )).message
-          : mapMessage(raw, id, context);
+        const mapped =
+          !scope.bodyOnly && raw.type === "idle" && raw.outcome === "failed"
+            ? (await this.#executionFailureValue(
+              id,
+              raw.id,
+              raw.error,
+              millis(raw.time.created),
+              context,
+              owner.raw.title,
+              facts?.source.startsWith("sql") ? context.order : undefined,
+              signal,
+            )).message
+            : mapMessage(raw, id, context);
         if (!mapped) {
           throw new HarnessError(
             "capture-stale",
@@ -1496,7 +1613,7 @@ export class Transcript {
       }
     }
     signal.throwIfAborted();
-    const session = scope.validate
+    const session = scope.validate || scope.bodyOnly
       ? mapSession(owner.raw)
       : owner.presentation ??= await revertSession(
         this.options.client(),
@@ -1509,7 +1626,9 @@ export class Transcript {
         items.map((m) => m.role === "assistant" ? m.replyTo ?? m.id : m.id),
       ),
     ];
-    const summaries = this.options.summaries?.(id, turns) ?? {};
+    const summaries = scope.bodyOnly
+      ? {}
+      : this.options.summaries?.(id, turns) ?? {};
     return {
       sessionID: id,
       session: { ...session, revertCommitted: this.revertCommit.latest(id) },
@@ -1536,22 +1655,29 @@ export class Transcript {
   }
   async #page(
     id: string,
-    before?: string,
-    signal: AbortSignal = new AbortController().signal,
+    before: string | undefined,
+    signal: AbortSignal,
     publish?: (page: MessagePage) => void,
     snapshot = false,
   ): Promise<MessagePage> {
     ids.decode(id);
     signal.throwIfAborted();
     const token = before === undefined ? undefined : decode(before);
+    if (token && (!!token.snapshot !== snapshot || token.session !== id)) {
+      throw new HarnessError(
+        "params",
+        "This continuation belongs to another transcript.",
+      );
+    }
     const revision = this.requests.revision(id);
+    const epoch = snapshot
+      ? this.#archiveEpoch(id)
+      : this.replay.clock(id).epoch;
     let baseline = this.#baselines.get(id);
     if (
       token &&
-      (!baseline || !!token.snapshot !== snapshot || token.session !== id ||
-        token.epoch !== this.replay.clock(id).epoch ||
-        token.cutoff !== (baseline.raw.revert?.messageID ?? null) ||
-        (!snapshot && token.source !== baseline.source) ||
+      (token.epoch !== epoch ||
+        (!snapshot && (!baseline || token.source !== baseline.source)) ||
         token.revision !== revision)
     ) {
       throw new HarnessError(
@@ -1575,7 +1701,14 @@ export class Transcript {
       });
     }
     try {
-      baseline ??= await this.#baseline(id, signal);
+      baseline ??= snapshot
+        ? {
+          raw: await this.#readSession(id, signal),
+          epoch,
+          controller: new AbortController(),
+          contexts: new Map(),
+        }
+        : await this.#baseline(id, signal);
       const owner = baseline;
       signal = AbortSignal.any([
         signal,
@@ -1589,6 +1722,12 @@ export class Transcript {
         native = token
           ? token.native || undefined
           : (cutoff && compatible ? nativeCursor(cutoff) : undefined);
+      if (token && token.cutoff !== (boundary ?? null)) {
+        throw new HarnessError(
+          "cursor-stale",
+          "Messages changed. Refresh messages before continuing.",
+        );
+      }
       const cached = !snapshot && native
         ? this.#cache?.get(this.#key(id, owner, native))
         : undefined;
@@ -1819,7 +1958,7 @@ export class Transcript {
         ? encode({
           v: 3,
           session: id,
-          epoch: owner.epoch,
+          epoch: snapshot ? epoch : owner.epoch,
           cutoff: boundary ?? null,
           native: (reuse ? native : page.next) ?? "",
           source: facts.source,
@@ -1834,8 +1973,7 @@ export class Transcript {
         const session = mapSession(owner.raw);
         signal.throwIfAborted();
         if (
-          owner !== this.#baselines.get(id) ||
-          owner.epoch !== this.replay.clock(id).epoch ||
+          epoch !== this.#archiveEpoch(id) ||
           revision !== this.requests.revision(id)
         ) {
           throw new HarnessError(
@@ -1878,9 +2016,8 @@ export class Transcript {
           }])),
         };
       }
-      this.buffers.epoch(id, owner.epoch);
-      this.buffers.checkpoint(id, (sid, op) => this.#publish(sid, op));
-      items = items.map((m) => this.buffers.overlay(m));
+      this.publication.checkpoint(id);
+      items = items.map((m) => this.publication.overlay(m));
       const covered = new Set(items.map((m) => m.id));
       let notices: import("@otk/protocol").PublicFailure[] | undefined;
       if (!token) {
@@ -1951,37 +2088,20 @@ export class Transcript {
         );
       }
       const sealed = capture.seal(), recovering = this.recovery.snapshot(id);
-      const replacements = new Map<string, number>();
-      sealed.events.forEach(({ event }, index) => {
-        if (event.op === "part.upsert") {
-          replacements.set(`${event.messageID}/${event.part.id}`, index);
-        }
-        if (event.op === "part.remove") {
-          replacements.set(`${event.messageID}/${event.partID}`, index);
-        }
-      });
-      const catchup = sealed.events.filter(({ event }, index) => {
-        if (event.op !== "part.blocks") return true;
-        if (
-          (replacements.get(`${event.messageID}/${event.partID}`) ?? -1) > index
-        ) return false;
-        recovering.push({
-          messageID: event.messageID,
-          partID: event.partID,
-          generation: event.stream.generation,
+      const catchup = this.publication.pageCatchup(sealed.events, recovering)
+        .map((value) => {
+          const event = this.#causalEvent(id, value.event);
+          return event === value.event ? value : { ...value, event };
         });
-        return false;
-      }).map((value) => {
-        const event = this.#causalEvent(id, value.event);
-        return event === value.event ? value : { ...value, event };
-      });
       if (this.recovery.scoped(id)) {
         for (const m of items) {
           if (m.role === "assistant" && !isAssistantTerminal(m)) {
             for (const part of m.parts) {
               if (
                 (part.kind === "text" || part.kind === "reasoning") &&
-                part.stream && !this.buffers.snapshot(part.id, id, m.id)
+                part.stream &&
+                this.publication.part(id, m.id, part.id)?.stream?.mode !==
+                  "appendable"
               ) {
                 recovering.push({
                   messageID: m.id,
@@ -2040,7 +2160,7 @@ export class Transcript {
         },
         items,
         older,
-        prompt: facts.metadata.prompt,
+        prompt: currentPrompt(owner.raw, facts.metadata.prompt),
         catchup,
         helpers: {},
         recovering,
@@ -2086,7 +2206,11 @@ export class Transcript {
             "Message baseline was replaced",
           );
         }
-        result.prompt = coverage.prompt ?? result.prompt;
+        result.prompt = currentPrompt(
+          owner.raw,
+          coverage.prompt ?? result.prompt,
+        );
+        owner.prompt = result.prompt;
         for (const [turnID, turn] of Object.entries(result.turns)) {
           turn.boundary = coverage.boundaries.find((b) =>
             b.turnID === turnID
@@ -2136,6 +2260,7 @@ export class Transcript {
               (api) =>
                 api.session.get({ sessionID: ids.decode(id) }, { signal }),
               signal,
+              "interactive",
             ),
             cutoff = rawSession.revert?.messageID;
           this.#boundaries.set(id, boundaryKey(rawSession.revert));
@@ -2203,10 +2328,7 @@ export class Transcript {
       // Epoch rebinding resets the append baseline. Checkpoint full source
       // before buffered or live suffixes can resume in that new generation.
       for (const id of this.#subscriptions) {
-        this.buffers.checkpoint(
-          id,
-          (session, event) => this.#publish(session, event),
-        );
+        this.publication.checkpoint(id);
       }
     };
   }
@@ -2431,8 +2553,9 @@ export class Transcript {
         );
       const missingParent = known.role === "context" && !known.replyTo &&
         context?.replyTo;
+      const missingStatus = known.role === "context" && !known.runStatus;
       const message = missingOrigin || missingParent ||
-          known.role === "context" && !known.outcomeTime
+          missingStatus || known.role === "context" && !known.outcomeTime
         ? {
           ...known,
           ...(known.role === "context" && !known.outcomeTime
@@ -2456,6 +2579,21 @@ export class Transcript {
             : known.parts,
         }
         : known;
+      if (message.role === "context" && message !== known) {
+        const part = message.parts.find((part) =>
+          part.kind === "external" &&
+          part.failure?.diagnosticID === diagnosticID
+        );
+        if (part?.kind === "external" && part.failure) {
+          message.runStatus = {
+            state: "failed",
+            turnID: message.replyTo ?? message.id,
+            at: message.time.created,
+            cause: part.failure.facts?.reason ?? "Native execution failed",
+            failure: part.failure,
+          };
+        }
+      }
       return {
         key,
         previous,
@@ -2608,26 +2746,25 @@ export class Transcript {
     });
   }
   async deleted(id: string): Promise<void> {
+    this.publication.sessionEnded(id, "deleted");
     this.#revertCommits.delete(id);
     this.#anchors.delete(id);
     this.#watermarks.delete(id);
+    this.helperEdges.retire(id);
     await this.requests.remove(id);
     this.release(id);
+    this.publication.invalidate(id);
   }
   #emitShell(
     id: string,
     nativeID: string,
     event: V2Event,
     context: MessageContext,
-    found?: Extract<NativeMessage, { type: "shell" }>,
+    found?: ShellMessage,
   ): void {
     const shell = record(event.data.shell),
       previous = this.#shells.get(String(shell.id));
     this.#retireShellLookup(`${id}/${shell.id}`);
-    if (event.type.endsWith("ended")) {
-      previous?.controller.abort();
-      this.#shells.delete(String(shell.id));
-    }
     let raw = found ?? {
       id: nativeID,
       type: "shell",
@@ -2648,7 +2785,7 @@ export class Transcript {
       },
       ...(event.data.output ? { output: event.data.output } : {}),
       exit: shell.exit,
-    } as Extract<NativeMessage, { type: "shell" }>;
+    } as ShellMessage;
     if (
       found && event.type.endsWith("ended") &&
       found.time.completed === undefined
@@ -2748,6 +2885,48 @@ export class Transcript {
       sid = text(d.sessionID) ?? text(record(d.form).sessionID);
     if (!sid || sid === "global") return;
     const id = ids.encode(sid);
+    if (event.type === "session.message.content.updated") {
+      const messageID = text(d.messageID);
+      if (messageID) {
+        this.options.heldRepair?.(id, { kind: "message", messageID });
+      }
+    } else if (
+      event.type === "session.revert.staged" ||
+      event.type === "session.revert.committed"
+    ) {
+      this.options.heldRepair?.(id, {
+        kind: "revert",
+        boundaryID: text(record(d.revert).messageID) ?? text(d.messageID),
+      });
+    } else if (
+      !this.#subscriptions.has(id) &&
+      event.type.startsWith("session.compaction.") &&
+      event.type !== "session.compaction.started"
+    ) {
+      this.options.heldRepair?.(id, { kind: "compaction" });
+    }
+    // Capture execution identity before the viewer/coverage fences. A helper
+    // can start or settle while no transcript body is acquired.
+    const assistant = text(d.assistantMessageID), call = text(d.id);
+    if (assistant) {
+      if (event.type === "session.tool.progress" && call) {
+        this.helperEdges.observe(id, assistant, call, d.metadata);
+      } else if (
+        (event.type === "session.tool.success" ||
+          event.type === "session.tool.failed") && call
+      ) this.helperEdges.retire(id, assistant, call);
+      else if (
+        event.type === "session.step.ended" ||
+        event.type === "session.step.failed"
+      ) this.helperEdges.retire(id, assistant);
+    }
+    if (
+      event.type === "session.execution.succeeded" ||
+      event.type === "session.execution.failed" ||
+      event.type === "session.execution.interrupted"
+    ) {
+      this.helperEdges.retire(id);
+    }
     const coveredSeq = this.#history.get(id)?.coveredSeq;
     const covered = coveredSeq !== undefined &&
       event.durable?.aggregateID === sid && event.durable.seq <= coveredSeq &&
@@ -2773,6 +2952,13 @@ export class Transcript {
         this.#confirmRevert(id, event);
       }
       return;
+    }
+    if (event.type === "session.execution.succeeded") {
+      this.publication.sessionEnded(id, "idle");
+    } else if (event.type === "session.execution.interrupted") {
+      this.publication.sessionEnded(id, "aborted");
+    } else if (event.type === "session.execution.failed") {
+      this.publication.sessionEnded(id, "error");
     }
     if (/^(permission\.|form\.)/.test(event.type)) {
       // Already-delivered native facts are retained even without a viewer. This
@@ -2802,14 +2988,26 @@ export class Transcript {
       this.#requestHelper(id, true);
     }
     if (event.type === "session.retry.scheduled" && event.id) {
-      const outcome = lifecycleRecord(event, id);
+      const live = assistant ? this.#live.get(assistant) : undefined;
+      const previous = await this.requests.get(id, `record:${event.id}`);
+      const outcome = lifecycleRecord(
+        event,
+        id,
+        (previous?.outcome?.role === "context"
+          ? previous.outcome.runStatus?.turnID
+          : undefined) ??
+          live?.context.replyTo ??
+          (assistant
+            ? this.#baselines.get(id)?.contexts.get(assistant)?.replyTo
+            : undefined) ??
+          text(record(event.metadata).parentID),
+      );
       await this.#observe(
         id,
         outcome.id,
         outcome,
-        await this.requests.get(id, outcome.id),
+        previous,
       );
-      const live = this.#live.get(text(d.assistantMessageID) ?? "");
       if (live) {
         live.raw.retry = {
           attempt: Number(d.attempt),
@@ -2862,7 +3060,9 @@ export class Transcript {
       return;
     }
     if (event.type === "session.message.content.updated") {
-      this.#repairHistory(id, text(d.messageID));
+      const target = text(d.messageID);
+      if (target) this.publication.replyRemoved(id, target);
+      this.#repairHistory(id, target);
       return;
     }
     // Retain delivered future records even without a viewer; known native-only
@@ -2893,7 +3093,7 @@ export class Transcript {
       if (
         typeof d.assistantMessageID === "string" &&
         /^session\.step\.(ended|failed)$/.test(event.type)
-      ) this.buffers.complete(d.assistantMessageID, () => {});
+      ) this.publication.replyEnded(id, d.assistantMessageID);
       return;
     }
     const sourceID = event.id?.replace(/^evt_/, "msg_");
@@ -2930,13 +3130,13 @@ export class Transcript {
       return;
     }
     if (
-      sourceID &&
-      (event.type === "session.synthetic" ||
-        event.type === "session.instructions.updated" ||
-        event.type === "session.skill.activated")
+      event.type === "session.synthetic" ||
+      event.type === "session.instructions.updated" ||
+      event.type === "session.skill.activated"
     ) {
       const raw = eventMessage(event);
-      if (!raw) {
+      if (raw === null) return;
+      if (raw === undefined) {
         this.#repairHistory(id);
         return;
       }
@@ -2956,7 +3156,7 @@ export class Transcript {
         this.#repairHistory(id);
         return;
       }
-      const nativeID = this.#projected.get(id)?.shells.get(shell.id) ??
+      const nativeID = this.#shellRecords.get(id)?.get(shell.id)?.messageID ??
         (event.type.endsWith("started") ? sourceID : undefined);
       if (!nativeID) {
         this.#findShell(id, shell.id, event);
@@ -3192,13 +3392,25 @@ export class Transcript {
           terminal: undefined,
         };
       this.#context(baseline, messageID, context);
-      this.#live.set(messageID, { session: id, raw, context });
-      this.buffers.beginReply(id, messageID);
+      const endedParts = existing?.endedParts ?? new Set<string>();
+      this.#live.set(messageID, { session: id, raw, context, endedParts });
+      this.publication.replyOpened(id, messageID);
+      const message = mapMessage(
+        raw,
+        id,
+        context,
+        (part, text, ended) =>
+          this.publication.observePart(
+            id,
+            messageID,
+            part,
+            () => ({ text }),
+            ended || endedParts.has(part.id),
+          ),
+      );
       this.#publish(id, {
         op: "message.upsert",
-        message: restart
-          ? { ...mapMessage(raw, id, context)!, parts: [] }
-          : mapMessage(raw, id, context)!,
+        message: restart ? { ...message, parts: [] } : message,
         ...(restart ? { restart: true } : {}),
       });
       this.changed(id);
@@ -3227,7 +3439,7 @@ export class Transcript {
           ordinal = d.ordinal;
         if (!Number.isSafeInteger(ordinal) || Number(ordinal) < 0) return;
         const pid = partID(messageID, kind, Number(ordinal));
-        const previous = this.buffers.snapshot(pid, id, messageID)?.part;
+        const previous = this.publication.part(id, messageID, pid);
         const shell: Extract<
           import("@otk/protocol").Part,
           { kind: "text" | "reasoning" }
@@ -3252,10 +3464,11 @@ export class Transcript {
         if (event.type.endsWith(".delta")) {
           if (
             typeof d.delta === "string" &&
-            !this.buffers.append(
+            !this.publication.append(
+              id,
+              messageID,
               pid,
               d.delta,
-              (session, op) => this.#publish(session, op),
             )
           ) {
             if (acquired) this.recovery.touch(id, messageID, pid);
@@ -3266,7 +3479,7 @@ export class Transcript {
           // A native page can expose the empty block before its start event is
           // dispatched. Only an event-owned append source consumes that start;
           // an HTTP checkpoint is replacement authority, never an append seed.
-          if (previous) return;
+          if (previous?.stream?.mode === "appendable") return;
           if (
             !live?.raw.content.filter((p) => p.type === kind)[Number(ordinal)]
           ) {
@@ -3283,22 +3496,19 @@ export class Transcript {
               },
             );
           }
-          this.buffers.upsert(id, messageID, shell, "");
+          const part = this.publication.open(id, messageID, shell, "");
           if (acquired) {
             this.#publish(id, {
               op: "part.upsert",
               messageID,
-              part: this.buffers.snapshot(pid)!.part,
+              part,
             });
             this.recovery.part(messageID, pid, id);
           }
           return;
         }
         if (event.type.endsWith(".ended") && typeof d.text === "string") {
-          if (!acquired) {
-            this.buffers.remove(pid);
-            return;
-          }
+          if (!acquired && !previous) return;
           const nativePart = live?.raw.content.filter((p) =>
             p.type === kind
           )[Number(ordinal)];
@@ -3329,18 +3539,20 @@ export class Transcript {
               },
             d.text,
           );
-          const finished =
-            this.buffers.finishPart(id, messageID, shell, d.text) ??
-              { ...shell, blocks: importMarkdown(d.text) };
-          if (acquired) {
-            this.#publish(id, {
-              op: "part.upsert",
-              messageID,
-              part: finished,
-              lastOutput: event.created,
-            });
-            this.recovery.part(messageID, pid, id);
-          }
+          const finished = this.publication.partEnded(
+            id,
+            messageID,
+            shell,
+            d.text,
+          );
+          live?.endedParts.add(pid);
+          this.#publish(id, {
+            op: "part.upsert",
+            messageID,
+            part: finished,
+            lastOutput: event.created,
+          });
+          if (acquired) this.recovery.part(messageID, pid, id);
           return;
         }
       }
@@ -3385,16 +3597,13 @@ export class Transcript {
               : { completed: event.created }),
           },
         } as typeof live.raw;
-        this.buffers.complete(
-          messageID,
-          (session, op) => this.#publish(session, op),
-        );
+        this.publication.replyEnded(id, messageID);
         const header = mapMessage(raw, id, live.context)!;
         if (header.role === "assistant" && event.created === undefined) {
           header.terminal = true;
         }
         const boundaries = header.parts.filter((p) =>
-          p.kind === "external" && p.activity?.layout === "boundary"
+          p.kind === "external" && p.name === interruptionRecord
         );
         header.parts = [];
         this.#publish(id, { op: "message.upsert", message: header });
@@ -3453,31 +3662,13 @@ export class Transcript {
         this.#publish(id, { op: "message.remove", messageID: nativeID });
         return;
       }
-      let raw: NativeMessage;
-      try {
-        raw = await this.reader.get(id, nativeID, this.#lifetime.signal);
-      } catch (error) {
-        this.#lifetime.signal.throwIfAborted();
-        // An unobserved queued item: absence proves only that delivery
-        // made no native message. Transport and other failures propagate.
-        if (errorTag(error) !== "MessageNotFoundError") throw error;
-        this.#publish(id, { op: "message.remove", messageID: nativeID });
-        return;
-      }
-      const baseline = await this.#baseline(id, this.#lifetime.signal),
-        facts = await this.#facts({
-          sessionID: id,
-          messages: [raw.id],
-          cutoff: baseline.raw.revert?.messageID,
-        }, baseline.controller.signal),
-        context = facts.contexts[raw.id];
-      if (context) {
-        this.#acceptFacts(baseline, facts);
-        baseline.prompt = facts.metadata.prompt;
-        const message = this.#map(raw, id, context);
-        if (message) this.#publish(id, { op: "message.upsert", message });
-      }
-      return;
+      // Join the native generation as well: its dispatcher drains this event
+      // before it can notify us of a disconnect.
+      return await this.#own(this.#withBoundary(
+        id,
+        this.#client?.signal,
+        (signal) => this.#delivered(id, nativeID, signal),
+      ));
     }
     // Known control-only observations have no chronological message. Any other
     // change that did not map above must consult native history, not disappear.
@@ -3497,6 +3688,36 @@ export class Transcript {
         "session.inbox.delivery.changed",
       ]).has(event.type)
     ) this.#repairHistory(id, text(d.messageID) ?? text(d.assistantMessageID));
+  }
+  async #delivered(
+    id: string,
+    nativeID: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    let raw: NativeMessage;
+    try {
+      raw = await this.reader.get(id, nativeID, signal);
+    } catch (error) {
+      signal.throwIfAborted();
+      // Absence proves only that delivery made no native message.
+      if (errorTag(error) !== "MessageNotFoundError") throw error;
+      this.#publish(id, { op: "message.remove", messageID: nativeID });
+      return;
+    }
+    const baseline = await this.#baseline(id, signal);
+    signal.throwIfAborted();
+    const facts = await this.#facts({
+      sessionID: id,
+      messages: [raw.id],
+      cutoff: baseline.raw.revert?.messageID,
+    }, signal);
+    signal.throwIfAborted();
+    const context = facts.contexts[raw.id];
+    if (context) {
+      this.#acceptFacts(baseline, facts);
+      const message = this.#map(raw, id, context);
+      if (message) this.#publish(id, { op: "message.upsert", message });
+    }
   }
   #clearRetry(session: string, messageID?: string): void {
     for (const live of this.#live.values()) {
@@ -3518,9 +3739,31 @@ export class Transcript {
     if (!known) this.#queued.set(session, known = new Map());
     known.set(inboxID, kind);
   }
+  #acquireShell(
+    id: string,
+    raw: ShellMessage,
+    context: MessageContext,
+  ): ShellMessage {
+    let records = this.#shellRecords.get(id);
+    if (!records) this.#shellRecords.set(id, records = new Map());
+    if (raw.status === "running") {
+      // A read can cross the end event carrying an older native row. Never
+      // publish that row or use it to restart the output watcher.
+      const settled = records.get(raw.shellID)?.settled;
+      if (settled) return settled;
+      records.set(raw.shellID, { messageID: raw.id });
+      this.#watchShell(id, raw, context);
+    } else {
+      records.set(raw.shellID, { messageID: raw.id, settled: raw });
+      const watcher = this.#shells.get(raw.shellID);
+      this.#shells.delete(raw.shellID);
+      watcher?.controller.abort();
+    }
+    return raw;
+  }
   #watchShell(
     id: string,
-    raw: Extract<NativeMessage, { type: "shell" }>,
+    raw: ShellMessage,
     context: MessageContext,
   ): void {
     if (this.#shells.has(raw.shellID) || !this.#subscriptions.has(id)) return;
@@ -3554,6 +3797,7 @@ export class Transcript {
                 limit: Math.min(65536, Math.max(0, 1024 * 1024 - cursor)),
               }, { signal }),
             signal,
+            "interactive",
           );
           signal.throwIfAborted();
           if (this.#shells.get(raw.shellID) !== shell) {
@@ -3721,9 +3965,10 @@ export class Transcript {
     this.changed(live.session);
   }
   async stop(): Promise<void> {
+    this.publication.ownerLost();
     this.#checking = false;
-    await this.colors?.stop();
     this.#lifetime.abort();
+    await this.colors?.stop();
     this.#revertCommits.clear();
     this.#watermarks.clear();
     this.#anchors.clear();
@@ -3734,7 +3979,7 @@ export class Transcript {
     const shells = [...this.#shells.values()].map((w) => w.task);
     this.release();
     this.#subscriptions.clear();
-    this.buffers.stop();
+    this.publication.stop();
     await this.recovery.stop();
     await Promise.all(prefetch);
     await Promise.all(shells);
@@ -3766,14 +4011,14 @@ export class Transcript {
       }
     }
   }
-  #decorateHelpers(message: Message): Message {
+  #decorateHelpers(message: Message, restoreRunning: boolean): Message {
     for (const [key, link] of this.#helperLinks) {
       if (link.parent === message.sessionID && link.message === message.id) {
         this.#helperLinks.delete(key);
       }
     }
     const parts = message.parts.map((part) =>
-      this.#helperPart(message.sessionID, message.id, part)
+      this.#helperPart(message.sessionID, message.id, part, restoreRunning)
     );
     this.#pruneHelpers();
     return { ...message, parts };
@@ -3782,15 +4027,17 @@ export class Transcript {
     parent: string,
     message: string,
     part: import("@otk/protocol").Part,
+    restoreRunning = true,
   ): import("@otk/protocol").Part {
     const key = JSON.stringify([parent, message, part.id]);
     this.#helperLinks.delete(key);
-    if (
-      part.kind !== "tool" || part.call.tool !== "task" ||
-      !part.call.childSessionID
-    ) return part;
-    const child = part.call.childSessionID,
-      progress = this.#helperSummary(child);
+    if (part.kind !== "tool" || part.call.tool !== "task") return part;
+    const child = part.call.childSessionID ??
+      (restoreRunning && part.call.status === "running"
+        ? this.helperEdges.child(parent, message, part.call.callID)
+        : undefined);
+    if (!child) return part;
+    const progress = this.#helperSummary(child);
     if (this.#subscriptions.has(parent)) {
       this.#helperLinks.set(key, {
         parent,
@@ -3805,7 +4052,7 @@ export class Transcript {
       this.#helperHints.add(child);
       this.options.requestHelper(child);
     }
-    return { ...part, call: { ...part.call, progress } };
+    return { ...part, call: { ...part.call, childSessionID: child, progress } };
   }
   #helperSummary(child: string): import("@otk/protocol").HelperSummary {
     return this.#helperProgress.get(child) ?? this.options.helper?.(child) ?? {
@@ -3930,7 +4177,6 @@ export class Transcript {
     }
   }
 }
-import { markdown as importMarkdown } from "@otk/content";
 /** Full operations only. Delta blocks require their seeded event stream. */
 function overlay(items: Message[], op: ContentOp): Message[] {
   if (op.op === "message.remove") {

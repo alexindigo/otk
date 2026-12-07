@@ -16,6 +16,10 @@
   --otk-action-text: var(--otk-accent-text);
   --otk-action-on: var(--otk-accent-on);
   --otk-action-focus: var(--otk-focus);
+  --otk-cta-label-weight: 600;
+  --otk-cta-label-stroke: 1.5px var(--otk-cta-stroke);
+  --otk-cta-hover-opacity: .9;
+  --otk-cta-disabled-opacity: .4;
   --accent: var(--otk-action-text);
   --muted: var(--otk-border);
   --panel: var(--otk-surface);
@@ -33,6 +37,7 @@
   --connection-light-connecting: var(--otk-connection-connecting);
   --connection-light-disconnected: var(--otk-connection-disconnected);
   --connection-light-error: var(--otk-connection-error);
+  --toast-system-width: calc(360 * var(--otk-unit));
   --font-ui: "IBM Plex Sans", sans-serif;
   --font-mono: "IBM Plex Mono", monospace;
   --radius-control: calc(8 * var(--otk-unit));
@@ -61,6 +66,7 @@
   --line-meta: var(--line-ui);
   /* Prototype's 46rem at its 16px root, independent of the 13px UI root. */
   --lane-width: calc(736 * var(--otk-unit));
+  --main-min: calc(420 * var(--otk-unit));
   --item-inset: calc(12 * var(--otk-unit));
   --panel-inset: calc(20 * var(--otk-unit));
   --pill-inset: var(--item-inset);
@@ -72,22 +78,28 @@
   --control-size: calc(28 * var(--otk-unit));
   --form-control-size: calc(32 * var(--otk-unit));
   --send-button-size: calc(32 * var(--otk-unit));
+  --takeover-max-share: 50cqb;
+  --takeover-signal: var(--otk-lamp-blocked);
+  --choice-row-block: calc(6 * var(--otk-unit));
   --control-height: var(--control-size);
   --control-border: 0px;
   --control-inner-size: calc(var(--control-height) - 2 * var(--control-border));
   --form-width: 32rem;
   --text-display: calc(24 * var(--otk-unit));
   --line-display: calc(32 * var(--otk-unit));
+  --text-hero: calc(40 * var(--otk-unit));
+  --line-hero: calc(48 * var(--otk-unit));
   --lane-gutter: calc(24 * var(--otk-unit));
   --overlay-gutter: calc(16 * var(--otk-unit));
   --popover-gutter: calc(8 * var(--otk-unit));
   --icon-compact: calc(13 * var(--otk-unit));
   --row-compact: calc(30 * var(--otk-unit));
   --row-project: calc(32 * var(--otk-unit));
+  --avatar-compact: calc(14 * var(--otk-unit));
+  --row-title-min: 12ch;
   --row-tool: calc(26 * var(--otk-unit));
   --diff-split-min: 1200px;
   --corner: calc(12 * var(--otk-unit));
-  --corner-zone: calc(var(--corner) + var(--control-size) + 8 * var(--otk-unit));
   --chrome-gap: calc(4 * var(--otk-unit));
   --hover-open-delay: 500ms;
   --hover-close-delay: 150ms;
@@ -121,6 +133,12 @@
 body {
   margin: 0;
 }
+/* Expose the resolved, scaled length to the panel geometry owner. */
+@property --main-min {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 0px;
+}
 /* Semantic grouping elements carry no browser layout of their own; the
    component that uses them owns their layout. */
 fieldset,
@@ -153,7 +171,7 @@ button:hover {
   background: var(--otk-hover);
   color: var(--otk-fg);
 }
-button:active:not(:disabled, [data-primary-action][aria-disabled=true]) {
+button:where(:not(.otk-cta-label, .otk-confirm-danger)):active:not(:disabled, [data-primary-action][aria-disabled=true]) {
   transform: scale(.98);
 }
 button:disabled,
@@ -229,11 +247,26 @@ p {
 }
 .otk-primary,
 .otk-primary:hover {
-  --control-focus: var(--otk-action-on);
-  color: var(--otk-action-on);
   background: var(--otk-action);
   border-color: var(--otk-action);
-  font-weight: 600;
+}
+button.otk-cta-label,
+button.otk-cta-label:hover {
+  color: var(--otk-cta-label);
+  -webkit-text-stroke: var(--otk-cta-label-stroke);
+  paint-order: stroke fill;
+}
+button:is(.otk-cta-label, .otk-confirm-danger) {
+  --control-focus: var(--otk-fg);
+  --focus-ring-offset: 2px;
+  font-weight: var(--otk-cta-label-weight);
+}
+button.otk-cta-label:hover:not(:disabled, [aria-disabled="true"]) {
+  opacity: var(--otk-cta-hover-opacity);
+}
+button:is(.otk-cta-label, .otk-confirm-danger):is(:disabled, [aria-disabled="true"]) {
+  opacity: var(--otk-cta-disabled-opacity);
+  cursor: default;
 }
 input[type=radio] {
   accent-color: var(--otk-fg-2);
@@ -259,6 +292,10 @@ small {
   overflow-wrap: normal;
   flex-shrink: 0;
 }
+[data-inline-action] {
+  white-space: inherit;
+  overflow-wrap: inherit;
+}
 .otk-control-row {
   display: flex;
   align-items: center;
@@ -283,6 +320,16 @@ small {
 .otk-control-label.otk-control-grow {
   contain: inline-size;
   flex-basis: 0;
+}
+.otk-action-compact {
+  min-block-size: var(--control-size);
+  padding: 0 var(--space-3);
+  border: 1px solid transparent;
+}
+.otk-action-surfaced {
+  border-color: var(--otk-border);
+  background: var(--otk-surface);
+  color: var(--otk-fg);
 }
 .otk-pill {
   min-block-size: var(--row-compact);
@@ -337,9 +384,9 @@ small {
 [data-otk-selection].is-selected {
   background: var(--otk-selected);
   color: var(--otk-fg);
-  box-shadow: var(--otk-selected-shadow);
+  box-shadow: var(--otk-unsettled-outline, var(--otk-selected-shadow));
 }
-:root [data-otk-selection=vertical].otk-selection-item {
+:root [data-otk-selection=vertical].otk-selection-item:not([data-otk-selection-mark=external]) {
   display: grid;
   grid-template-columns: var(--selection-inset, var(--item-inset)) minmax(0,
     1fr);
@@ -355,18 +402,15 @@ small {
   border-radius: 2px;
   background: transparent;
 }
+:root [data-otk-selection=vertical][data-otk-selection-mark=external].otk-selection-item::before {
+  content: none;
+}
 .otk-selection-content {
   display: flex;
   align-items: center;
   flex: 1;
   min-width: 0;
   gap: calc(8 * var(--otk-unit));
-}
-:root [data-otk-selection=vertical][data-otk-selection-mark=external].otk-selection-item {
-  grid-template-columns: minmax(0, 1fr);
-}
-:root [data-otk-selection=vertical][data-otk-selection-mark=external].otk-selection-item::before {
-  content: none;
 }
 :root [data-otk-selection=horizontal].otk-selection-item {
   display: grid;
@@ -381,7 +425,7 @@ small {
   content: "";
   grid-area: 2 / 1;
   height: 2px;
-  margin-inline: var(--space-2);
+  margin-inline: var(--selection-underline-inset, var(--space-2));
   border-radius: 2px;
   background: transparent;
 }
@@ -400,7 +444,7 @@ small {
 }
 :root [data-otk-selection=vertical].is-selected::before,
 :root [data-otk-selection=horizontal].is-selected::after {
-  background: var(--otk-fg);
+  background: var(--selection-underline-color, var(--otk-fg));
 }
 b,
 strong,

@@ -1,34 +1,95 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { fromFileUrl } from "@std/path";
+import { fromFileUrl, isAbsolute } from "@std/path";
 import {
   config as loadConfig,
   type CoreServer,
   type DiagnosticSink,
+  InstanceRegistry,
   isCancellation,
-  latestTerminal,
   type ServiceConfig,
 } from "./core/mod.ts";
-import { startApplication } from "./application.ts";
+import { readProgramContainer, startApplication } from "./application.ts";
 import {
-  harnessDb,
   OpencodeV1Adapter,
   opencodeV1ReadCodecs,
   opencodeV1SessionID,
 } from "@otk/harness-opencode-v1";
-import { createSessionReferenceUpgrade } from "./core/features/session-ids.ts";
+import { createOpencodeV1Upgrade } from "./core/features/session-ids.ts";
 import { createOpencodeV2Upgrade } from "./core/features/opencode-v2-upgrade.ts";
-import { StreamBuffers } from "@otk/content";
+import { TranscriptPublication } from "./core/transcript-publication.ts";
 import { IndexStore } from "./core/index/store.ts";
-import { DigestBridge } from "./core/digest/bridge.ts";
-import { digestProgressSource } from "./core/features/digest-progress.ts";
+import { InstanceDigest } from "./core/digest/runtime.ts";
 import type { ServingDiagnostics } from "./core/diagnostics.ts";
 import { diagnosticsLog } from "./core/diagnostics-log.ts";
 import {
+  type ClaudeExternalRuntime,
   opencodeV2ReadCodecs,
   OpencodeV2ServerAdapter,
   opencodeV2SessionID,
 } from "@otk/harness-opencode-v2-server";
-import { selectHarness } from "./harness-selection.ts";
+import { hostClaudeStatus } from "./core/features/host-claude-status.ts";
+import {
+  bindLegacyOther,
+  createDockerHarness,
+  createDockerProfile,
+  type DockerProfile,
+  legacyDockerProfile,
+  legacyOtherCustody,
+  loadContainerTemplates,
+  recordedDockerConfig,
+  recordedDockerProfiles,
+  resolveDockerConfig,
+  SHIPPED_TEMPLATE,
+} from "@otk/harness-opencode-docker";
+import {
+  type ExecutionScope,
+  OTHER_CONTAINER_PROGRAM,
+  type SigningScope,
+} from "@otk/protocol";
+import type { SigningBroker } from "./core/features/signing-broker.ts";
+import {
+  installSigning,
+  renderGitSigningWrapper,
+  signingProcessOwner,
+} from "@otk/signing";
+import {
+  describeContainer,
+  describeInstance,
+  type InstanceDescriptor,
+  selectHarness,
+} from "./harness-selection.ts";
+import { ProgramContainerRuntime } from "./core/features/program-container-runtime.ts";
+import { operationDiagnostic } from "./core/requests/failures.ts";
+import {
+  startupDigestIdle,
+  type StartupPhase,
+  startupPhases,
+} from "./core/startup-phases.ts";
+
+export function profileSigningScope(
+  owner: DockerProfile["owner"],
+): SigningScope {
+  return owner.kind === "other"
+    ? { kind: "program", id: OTHER_CONTAINER_PROGRAM }
+    : owner;
+}
+
+async function startHostSigning(
+  broker: SigningBroker,
+  home: string | undefined,
+  uid: number,
+  diagnostic: DiagnosticSink,
+) {
+  if (!home || !isAbsolute(home)) return;
+  try {
+    await broker.open({
+      directory: await installSigning(home, "host", uid),
+      required: true,
+    });
+  } catch (cause) {
+    operationDiagnostic(diagnostic, "signing.host", crypto.randomUUID(), cause);
+  }
+}
 let memo: ServiceConfig | undefined;
 export function config(): ServiceConfig {
   return memo ??= loadConfig({
@@ -37,259 +98,332 @@ export function config(): ServiceConfig {
     env: Deno.env.toObject(),
   });
 }
-/** Turn detail stays in the digest store; a view lease loads it by key. */
-function leaseTurnDetail(
-  index: IndexStore,
-  digest: DigestBridge,
-  diagnostic: DiagnosticSink,
-  signal = new AbortController().signal,
-): void {
-  index.turnLoader = (id) => {
-    void digest.hydrate([id], signal, true).catch((error) => {
-      if (!isCancellation(error)) {
-        diagnostic("warn", "session digest", error);
-      }
-    });
-  };
-}
 export async function start(
   cfg: ServiceConfig,
   diagnostics?: ServingDiagnostics,
   signal?: AbortSignal,
   diagnostic: DiagnosticSink = diagnosticsLog(cfg.log.level),
+  phase?: StartupPhase,
 ): Promise<CoreServer> {
-  const selected = await selectHarness(
-    cfg.harness,
-    Deno.env.toObject(),
-    signal,
-  );
-  if (selected.kind === "opencode-v2-server") {
-    const index = new IndexStore(diagnostics?.section);
-    const digest = new DigestBridge({
-      reads: opencodeV2ReadCodecs,
+  const env = Deno.env.toObject();
+  const templates = await loadContainerTemplates(env);
+  phase?.("templates-loaded");
+  const selected = await selectHarness(cfg.harness, env, signal);
+  phase?.("harness-selected");
+  const instance = describeInstance(cfg, selected, env);
+  const index = new IndexStore(diagnostics?.section);
+  let instances: InstanceRegistry<InstanceDescriptor>;
+  let signing: SigningBroker;
+  let signingUid: number;
+  function bindProfile(profile: DockerProfile) {
+    const descriptor = describeContainer(cfg.state.path, profile, env);
+    const { digest, makeInner, transcript } = v2(descriptor);
+    const lifecycle = createDockerHarness({
+      config: descriptor.docker,
       statePath: cfg.state.path,
-      provider: "opencode-v2-server",
-      native: {
-        serviceFile: selected.file,
-        db: harnessDb(cfg),
-        requestms: cfg.harness.requestms,
-        attachments: cfg.attachments,
-      },
-      policy: cfg.digest,
-      section: diagnostics?.section,
-      pressure: diagnostics?.pressure,
-      admission: diagnostics?.admission,
-      metadata: (entries) => {
-        for (const entry of entries) {
-          const current = index.getMetadata(entry.id);
-          index.upsertMetadata(
-            current && current.timeUpdated > entry.timeUpdated
-              ? {
-                ...current,
-                activity: {
-                  ...current.activity,
-                  delivered: entry.activity?.delivered,
-                },
-              }
-              : current
-              ? {
-                ...entry,
-                status: current.status,
-                retry: current.retry,
-                attention: current.attention,
-                activityAuthority: current.activityAuthority,
-                activity: {
-                  ...entry.activity,
-                  ...current.activity,
-                  ...latestTerminal(entry.activity, current.activity),
-                  delivered: entry.activity?.delivered,
-                },
-              }
-              : entry,
-          );
-        }
-      },
-      publish: ({ sessionID, revision, delta }) => {
-        index.applyDigest({ id: sessionID, revision, ...delta });
-      },
-      unready: (keys) => {
-        for (const id of keys) {
-          const entry = index.get(id);
-          if (entry) {
-            const { turns: _turns, ...summary } = entry.digest;
-            index.applyDigest({
-              id,
-              revision: summary.revision,
-              summary: { ...summary, refreshing: true, stale: true },
-              turns: { upsert: {}, remove: [] },
-              deleted: entry.deleted ?? null,
-            });
-          }
-        }
-      },
-      diagnostic: (error) => diagnostic("warn", "session digest", error),
-    });
-    leaseTurnDetail(index, digest, diagnostic, signal);
-    let dispatchReportAt = 0;
-    const backend = new OpencodeV2ServerAdapter(
-      {
-        serviceFile: selected.file,
-        harness: cfg.harness,
-        messages: cfg.messages,
-        digest: cfg.digest,
-        catalogs: cfg.catalogs,
-        attachments: cfg.attachments,
-      },
-      selected.service,
-      (error) => diagnostic("warn", "opencode V2", error),
-      fetch,
-      digest,
-      (pressure) => {
-        diagnostics?.dispatch?.(pressure);
-        diagnostics?.section(
-          `native:dispatch:${pressure.activeType ?? "idle"}`,
-          pressure.handlerMs,
+      attachOnly: true,
+      makeInner,
+      loadTemplates: () => loadContainerTemplates(env),
+      templateStatus(update) {
+        programContainers.publishTemplateStatus(
+          descriptor.id,
+          !update
+            ? {}
+            : "error" in update
+            ? { templateError: update.error }
+            : { templateChanged: update.changes },
         );
-        if (Date.now() - dispatchReportAt >= 10_000) {
-          dispatchReportAt = Date.now();
-          diagnostic("info", "native dispatch", pressure);
-        }
       },
-    );
-    return await startApplication(
-      cfg,
-      backend,
-      fromFileUrl(new URL("./web/dist/", import.meta.url)),
-      {
-        diagnostic,
-        signal,
-        index,
-        interactive: (owner, active) => digest.interactive(owner, active),
-        requested: () => digest.requested(),
-        attention: (id) => digest.attention(id),
-        discoveryProject: (directory, active) =>
-          digest.discoveryProject(directory, active),
-        sources: [digestProgressSource(digest)],
-        upgrade: async (store) => {
-          try {
-            await createOpencodeV2Upgrade(digest, {
-              source: (value) => {
-                try {
-                  return opencodeV1SessionID.decode(value);
-                } catch {
-                  return undefined;
-                }
-              },
-              target: opencodeV2SessionID.encode,
-            }, signal)(store);
-          } catch (error) {
-            await digest.stop();
-            throw error;
-          }
+      signing: {
+        wrapper: renderGitSigningWrapper("container"),
+        hasKey() {
+          return signing.hasKey(profileSigningScope(profile.owner));
+        },
+        async open({ home, ...placement }) {
+          return signing.open({
+            ...placement,
+            directory: await installSigning(home, "container", signingUid),
+          });
         },
       },
-    );
+      log: (level, message) => diagnostic(level, message),
+      status: (status, cause) =>
+        programContainers.publishStatus(descriptor.id, status, cause),
+    });
+    const scope: ExecutionScope = profile.owner.kind === "other"
+      ? { kind: "other", id: OTHER_CONTAINER_PROGRAM }
+      : profile.owner;
+    return programContainers.add({
+      instance: instances.add(descriptor, lifecycle, digest, transcript),
+      lifecycle,
+      scope,
+      generation: profile.generation,
+      template: profile.templateSnapshot.name,
+      templateLabel: profile.templateSnapshot.label,
+    });
   }
-  const index = new IndexStore(diagnostics?.section);
-  const digest = new DigestBridge({
-    reads: opencodeV1ReadCodecs,
-    statePath: cfg.state.path,
-    provider: "opencode-v1",
-    native: {
-      harness: {
-        url: cfg.harness.url,
-        username: cfg.harness.username,
-        password: cfg.harness.password,
-        db: harnessDb(cfg),
-        heartbeattimeout: cfg.harness.heartbeattimeout,
-        reconnectmax: cfg.harness.reconnectmax,
-        requestms: cfg.harness.requestms,
-      },
-      index: cfg.index,
-      attachments: cfg.attachments,
-    },
-    policy: cfg.digest,
-    section: diagnostics?.section,
-    pressure: diagnostics?.pressure,
-    admission: diagnostics?.admission,
-    metadata: (entries) => {
-      for (const entry of entries) {
-        const current = index.get(entry.id);
-        index.upsertMetadata(
-          current
-            ? {
-              ...entry,
-              status: current.status,
-              retry: current.retry,
-              attention: current.attention,
-              activityAuthority: current.activityAuthority,
-              activity: {
-                ...entry.activity,
-                ...current.activity,
-                ...latestTerminal(entry.activity, current.activity),
-                delivered: entry.activity?.delivered,
-              },
-            }
-            : entry,
+  const programContainers: ProgramContainerRuntime =
+    new ProgramContainerRuntime(
+      SHIPPED_TEMPLATE.name,
+      templates.map((entry) => {
+        if ("error" in entry) return entry;
+        const { name, label, opencode, claude, network, mounts } =
+          entry.template;
+        return {
+          name,
+          label,
+          opencode: opencode.version,
+          claude: claude?.version,
+          network,
+          mounts,
+        };
+      }),
+      undefined,
+      async ({ scope, template }, generation, signal) => {
+        const choice = templates.find((entry) => entry.name === template);
+        if (!choice || "error" in choice) {
+          throw new Error(
+            choice
+              ? `Container template ${template}: ${choice.error}`
+              : `Container template ${template} not found`,
+          );
+        }
+        const profile = await createDockerProfile(
+          choice.template,
+          scope,
+          generation,
+          cfg.state.path,
+          env,
         );
-      }
-    },
-    publish: ({ sessionID, revision, delta }) => {
-      const wasDeleted = !!index.get(sessionID)?.deleted;
-      if (index.applyDigest({ id: sessionID, revision, ...delta })) {
-        if (delta.deleted) backend.retireSession(sessionID);
-        else if (wasDeleted) backend.restoreSession(sessionID);
-      }
-    },
-    unready: (ids) => {
-      for (const id of ids) {
-        const entry = index.get(id);
-        if (entry) {
-          const { turns: _turns, ...summary } = entry.digest;
-          index.applyDigest({
-            id,
-            revision: entry.digest.revision,
-            summary: { ...summary, refreshing: true, stale: true },
-            turns: { upsert: {}, remove: [] },
-            deleted: entry.deleted ?? null,
-          });
+        signal.throwIfAborted();
+        return bindProfile(profile);
+      },
+      diagnostic,
+    );
+  function v2(instance: Exclude<InstanceDescriptor, { kind: "opencode-v1" }>) {
+    const { native } = instance;
+    const digest = new InstanceDigest(
+      instance,
+      {
+        reads: opencodeV2ReadCodecs,
+        provider: "opencode-v2-server",
+        native: {
+          serviceFile: native.serviceFile,
+          db: native.db,
+          requestms: cfg.harness.requestms,
+          attachments: cfg.attachments,
+        },
+        policy: cfg.digest,
+        keepNewerMetadata: true,
+      },
+      diagnostic,
+      diagnostics,
+    );
+    if (instance.id === "host" && phase) {
+      const stopProgress = digest.bridge.observeProgress(
+        function progress(values) {
+          if (!startupDigestIdle(values)) return;
+          phase?.("digest-first-idle-sample");
+          stopProgress();
+        },
+      );
+    }
+    let dispatchReportAt = 0;
+    const transcript = new TranscriptPublication(cfg.messages);
+    const makeInner = (_paths?: unknown, claude?: ClaudeExternalRuntime) =>
+      new OpencodeV2ServerAdapter(
+        {
+          serviceFile: native.serviceFile,
+          harness: cfg.harness,
+          messages: cfg.messages,
+          digest: cfg.digest,
+          catalogs: cfg.catalogs,
+          attachments: cfg.attachments,
+          claude: claude ?? { status: hostClaudeStatus },
+        },
+        transcript,
+        "initialService" in native ? native.initialService : undefined,
+        (error) => diagnostic("warn", `opencode V2 (${instance.id})`, error),
+        fetch,
+        digest.bridge,
+        (pressure) => {
+          diagnostics?.dispatch?.(pressure, instance.id);
+          diagnostics?.section(
+            `native:dispatch:${pressure.activeType ?? "idle"}`,
+            pressure.handlerMs,
+          );
+          if (Date.now() - dispatchReportAt >= 10_000) {
+            dispatchReportAt = Date.now();
+            diagnostic("info", `native dispatch (${instance.id})`, pressure);
+          }
+        },
+        descriptorPhase(instance.id),
+      );
+    return { digest, makeInner, transcript };
+  }
+  function descriptorPhase(id: string): StartupPhase | undefined {
+    return id === "host" ? phase : undefined;
+  }
+  const upgrades = instance.kind === "opencode-v1"
+    ? (() => {
+      const digest = new InstanceDigest(
+        instance,
+        {
+          reads: opencodeV1ReadCodecs,
+          provider: "opencode-v1",
+          native: {
+            harness: instance.native,
+            index: cfg.index,
+            attachments: cfg.attachments,
+          },
+          policy: cfg.digest,
+          deletionChanged: (id, deleted) => {
+            if (deleted) backend.retireSession(id);
+            else backend.restoreSession(id);
+          },
+        },
+        diagnostic,
+        diagnostics,
+      );
+      const transcript = new TranscriptPublication(cfg.messages);
+      const backend = new OpencodeV1Adapter(
+        { ...cfg, harness: instance.native },
+        transcript,
+        fetch,
+        digest.bridge,
+        diagnostic,
+      );
+      instances = new InstanceRegistry<InstanceDescriptor>(
+        instance,
+        backend,
+        digest,
+        true,
+        transcript,
+      );
+      return [createOpencodeV1Upgrade(opencodeV1SessionID.legacy)];
+    })()
+    : (() => {
+      const { digest, makeInner, transcript } = v2(instance);
+      instances = new InstanceRegistry<InstanceDescriptor>(
+        instance,
+        makeInner(),
+        digest,
+        true,
+        transcript,
+      );
+      return [createOpencodeV2Upgrade(digest.bridge, {
+        source: (value) => {
+          try {
+            return opencodeV1SessionID.decode(value);
+          } catch {
+            return undefined;
+          }
+        },
+        target: opencodeV2SessionID.encode,
+      }, signal)];
+    })();
+  const invalid = (id: string, cause: unknown) =>
+    operationDiagnostic(
+      diagnostic,
+      `instance.discover (${id})`,
+      crypto.randomUUID(),
+      cause,
+    );
+  const recorded: DockerProfile[] = await recordedDockerProfiles(
+    cfg.state.path,
+    env,
+    invalid,
+  ).catch((error) => {
+    invalid("profiles", error);
+    return [];
+  });
+  try {
+    const custody = await legacyOtherCustody(cfg.state.path, env);
+    if (custody === "owned") {
+      const legacy = await recordedDockerConfig(OTHER_CONTAINER_PROGRAM, env);
+      if (legacy) recorded.push(legacyDockerProfile(legacy));
+      else {
+        const setting = readProgramContainer(cfg, OTHER_CONTAINER_PROGRAM);
+        const choice = templates.find(({ name }) =>
+          name === (setting?.template ?? SHIPPED_TEMPLATE.name)
+        );
+        if (choice && "template" in choice) {
+          recorded.push(
+            legacyDockerProfile(
+              resolveDockerConfig(
+                choice.template,
+                OTHER_CONTAINER_PROGRAM,
+                env,
+              ),
+            ),
+          );
+        } else {
+          programContainers.legacyNeedsRecovery(
+            new Error(
+              "No verified legacy Other launch snapshot or usable template",
+            ),
+          );
         }
       }
-    },
-    diagnostic: (error) => diagnostic("warn", "session digest", error),
-  });
-  leaseTurnDetail(index, digest, diagnostic, signal);
-  const backend = new OpencodeV1Adapter(
-    cfg,
-    new StreamBuffers(),
-    fetch,
-    digest,
-    diagnostic,
-  );
+    } else if (custody === "unbound") {
+      programContainers.legacyNeedsRecovery(
+        new Error("Legacy Other does not have a verified OTK state binding"),
+      );
+    }
+  } catch (error) {
+    programContainers.legacyNeedsRecovery(error);
+  }
+  for (const profile of recorded) {
+    try {
+      bindProfile(profile);
+    } catch (error) {
+      invalid(profile.key, error);
+    }
+  }
+  programContainers.projectLegacyFailure(instances!);
+  phase?.("instances-discovered");
   return await startApplication(
     cfg,
-    backend,
+    instances!,
     fromFileUrl(new URL("./web/dist/", import.meta.url)),
     {
-      upgrade: createSessionReferenceUpgrade(opencodeV1SessionID.legacy),
+      programContainers,
+      upgrades,
       index,
-      interactive: (owner, active) => digest.interactive(owner, active),
-      requested: () => digest.requested(),
-      attention: (sessionID) => digest.attention(sessionID),
-      discoveryProject: (directory, active) =>
-        digest.discoveryProject(directory, active),
       diagnostics: diagnostics?.section,
       diagnostic,
       signal,
-      sources: [digestProgressSource(digest)],
+      phase,
+      async signingBroker(broker) {
+        signing = broker;
+        signingUid = await signingProcessOwner(cfg.state.path);
+        await startHostSigning(broker, env.HOME, signingUid, diagnostic);
+      },
     },
   );
 }
-if (import.meta.main) {
+if (import.meta.main && Deno.args[0] === "bind-legacy-other") {
+  try {
+    if (Deno.args.length !== 2) {
+      throw new Error("Usage: otk bind-legacy-other <absolute-state-dir>");
+    }
+    await bindLegacyOther(Deno.args[1], Deno.env.toObject());
+    console.info("Legacy Other is bound to the requested OTK state directory.");
+  } catch (cause) {
+    operationDiagnostic(
+      diagnosticsLog("info"),
+      "instance.bind-legacy-other",
+      crypto.randomUUID(),
+      cause,
+    );
+    Deno.exitCode = 1;
+  }
+} else if (import.meta.main) {
   const lifetime = new AbortController();
   let app: CoreServer | undefined;
   let stopping: Promise<void> | undefined;
   let diagnostic = diagnosticsLog("info");
+  const phase = startupPhases((...args) => diagnostic(...args));
   const fail = (error: unknown) => {
     diagnostic("warn", "OTK", error);
     Deno.exitCode = 1;
@@ -306,7 +440,15 @@ if (import.meta.main) {
   try {
     const cfg = config();
     diagnostic = diagnosticsLog(cfg.log.level);
-    app = await start(cfg, undefined, lifetime.signal, diagnostic);
+    phase("config-loaded");
+    app = await start(cfg, undefined, lifetime.signal, diagnostic, phase);
+    const roots = cfg.images.roots;
+    diagnostic(
+      "info",
+      roots.length
+        ? `inline images: allowed roots ${JSON.stringify(roots)}`
+        : "inline images: no allowed roots",
+    );
     if (lifetime.signal.aborted) stop();
     await app.server.finished;
     await stopping;

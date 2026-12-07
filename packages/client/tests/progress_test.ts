@@ -2,6 +2,7 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { createProgress, ProgressEstimate } from "../progress.ts";
 import type { ProgressFacts } from "@otk/protocol";
+import { ManualClock } from "../../../tests/support/manual-clock.ts";
 const facts = (completed = 0, activeMs = 0): ProgressFacts => ({
   generation: "one",
   phase: "summaries",
@@ -22,6 +23,19 @@ Deno.test("ready progress clears pending copy for every resource label", () => {
   ) {
     assertEquals(estimate.display(label, 1000), { busy: false, text: "" });
   }
+});
+Deno.test("stalled indexing distinguishes queue admission from native response", () => {
+  const estimate = new ProgressEstimate();
+  estimate.update({ ...facts(), wait: "waiting for a native read slot" });
+  assertEquals(
+    estimate.display("Indexing sessions", 61000).text,
+    "Indexing sessions: 0 of 100. No progress for 1m, waiting for a native read slot",
+  );
+  estimate.update({ ...facts(), wait: "waiting for native data" });
+  assertStringIncludes(
+    estimate.display("Indexing sessions", 61000).text,
+    "opencode isn't responding",
+  );
 });
 Deno.test("progress estimates steady work from active time, never from waiting", () => {
   const owner = new ProgressEstimate();
@@ -100,20 +114,23 @@ Deno.test("progress gives bursty rates a range and resets on generation replacem
     "Indexing sessions: 22 found",
   );
 });
-Deno.test("progress coalesces burst publication and retires its clock when work is ready", async () => {
+Deno.test("progress coalesces burst publication and retires its clock when work is ready", () => {
+  const clock = new ManualClock();
+  using _timers = clock.install();
   const owner = createProgress();
   let publications = 0;
   const release = owner.subscribe(() => publications++);
   try {
     for (let i = 0; i < 20; i++) owner.receive("scope", facts(i, i * 100));
     assertEquals(publications, 0);
-    await new Promise((resolve) => setTimeout(resolve, 1100));
+    clock.runNext();
     assertEquals(publications, 1);
     owner.reset("scope");
     owner.receive("scope", { ...facts(20, 2000), phase: "ready" });
-    await new Promise((resolve) => setTimeout(resolve, 1100));
+    clock.runNext();
     assertEquals(publications, 2);
     assertEquals(owner.display("scope", "Summaries").rate, undefined);
+    assertEquals(clock.pending, 0);
   } finally {
     release();
     owner.stop();

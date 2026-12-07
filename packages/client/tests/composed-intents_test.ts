@@ -28,6 +28,7 @@ Deno.test("repeated delete joins its captured interrupt and deletion before asyn
           counts: { ...counts, working: 1 },
           evidence: {
             work: true,
+            nativeRun: true,
             permissions: 0,
             questions: 0,
             descendants: counts,
@@ -59,7 +60,7 @@ Deno.test("repeated delete joins its captured interrupt and deletion before asyn
   f.resources.stop();
 });
 
-Deno.test("submission allocates distinct promotion send and visit keys before asynchronous work", async () => {
+Deno.test("submission allocates distinct send and visit keys before asynchronous work", async () => {
   const f = shellFixture();
   f.entries("local", [shellEntry("selected")]);
   const rpc = f.resources.sidecars.connection("local").rpc;
@@ -67,20 +68,28 @@ Deno.test("submission allocates distinct promotion send and visit keys before as
   const bookkeeping = Promise.withResolvers<void>();
   rpc.call = (method, params, input) => {
     if (input && !(input instanceof AbortSignal)) options.push(input);
-    if (options.length === 3) bookkeeping.resolve();
+    if (options.length === 2) bookkeeping.resolve();
     return call(method, params, input);
   };
+  f.reply((_id, method, params) =>
+    Promise.resolve(
+      method === "session.outbox.enqueue"
+        ? {
+          messageID: (params as { messageID: string }).messageID,
+          state: { phase: "admitted" },
+        }
+        : null,
+    )
+  );
   const actions = createSessionActions(f);
-  await actions.submission({ sidecarId: "local", sessionID: "selected" })(
-    (input, dispatch) => {
-      dispatch();
-      return rpc.call("session.abort", { sessionID: "selected" }, input);
-    },
+  await actions.send(
+    { sidecarId: "local", sessionID: "selected" },
+    { kind: "shell", command: "ls" },
   );
   await bookkeeping.promise;
-  assertEquals(options.length, 3);
+  assertEquals(options.length, 2);
   assert(options.every((o) => o.intent?.key && o.owner === "selected"));
-  assertEquals(new Set(options.map((o) => o.intent?.key)).size, 3);
+  assertEquals(new Set(options.map((o) => o.intent?.key)).size, 2);
   assertEquals(new Set(options.map((o) => o.intent?.clientID)).size, 1);
   f.resources.stop();
 });

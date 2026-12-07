@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { outcomeTime } from "@otk/protocol";
+import { fileImagePartID, outcomeTime, promptTextBlocks } from "@otk/protocol";
 import { markdown } from "@otk/content";
 import type {
   Activity,
@@ -8,6 +8,7 @@ import type {
   Message,
   Part,
   ReportedTokens,
+  RunStatus,
 } from "@otk/protocol";
 import type { NativeMessage, NativeSession } from "./messages.ts";
 import { session } from "./metadata.ts";
@@ -126,6 +127,32 @@ export function assistantSettled(
     typeof raw.finish === "string" && !!raw.finish &&
       !["tool-calls", "unknown"].includes(raw.finish);
 }
+
+/** A step's terminal error is attempt evidence, never a terminal execution. */
+export function nativeRunStatus(
+  raw: NativeMessage,
+  context: MessageContext,
+): RunStatus | undefined {
+  if (raw.type === "idle" && context.replyTo) {
+    const turn = { turnID: context.replyTo, at: millis(raw.time.created) };
+    return raw.outcome === "failed"
+      ? { ...turn, state: "failed", cause: errorText(raw.error) }
+      : { ...turn, state: "done" };
+  }
+  if (raw.type !== "assistant") return;
+  const turnID = text(record(raw.metadata).parentID) ?? context.nativeParent ??
+    context.replyTo ?? raw.id;
+  if (raw.retry) {
+    return {
+      turnID,
+      at: millis(raw.time.completed ?? raw.time.created),
+      state: "retrying",
+      attempt: raw.retry.attempt,
+      cause: errorText(raw.retry.error),
+    };
+  }
+  return { turnID, at: millis(raw.time.created), state: "running" };
+}
 /** Outcome instants do not depend on having measured model working intervals. */
 function nativeOutcomeTime(raw: NativeMessage) {
   const message = record(raw), time = record(message.time);
@@ -157,12 +184,23 @@ function nativeOutcomeTime(raw: NativeMessage) {
   });
 }
 /** Total native-record classifier. Snapshot, live, inbox and recovery use it. */
+export const interruptionRecord = "opencode-v2/interrupted";
+
 export function mapMessage(
   raw: NativeMessage,
   sessionID: string,
   context: MessageContext,
+  textPart?: (
+    shell: import("@otk/harness").TextPartIdentity,
+    text: string,
+    ended: boolean,
+  ) => Part,
 ): Message {
-  const message = deriveMessage(raw, sessionID, context);
+  const message = deriveMessage(raw, sessionID, context, textPart);
+  if (message.role === "assistant" || message.role === "context") {
+    const status = nativeRunStatus(raw, context);
+    if (status) message.runStatus = status;
+  }
   if (message.role === "assistant") {
     if (
       context.terminal === true ||
@@ -184,6 +222,7 @@ function deriveMessage(
   raw: NativeMessage,
   sessionID: string,
   context: MessageContext,
+  textPart?: Parameters<typeof mapMessage>[3],
 ): Message {
   const common = {
     id: raw.id,
@@ -192,13 +231,6 @@ function deriveMessage(
     time: { created: millis(raw.time.created) },
     source: nativeSource(raw.type, raw, "text" in raw ? raw.text : undefined),
   };
-  const prose = (value: string, synthetic = false): Part => ({
-    kind: "text",
-    id: partID(raw.id, "text", 0),
-    blocks: markdown(value),
-    synthetic,
-    source: nativeSource("text", { text: value }, value),
-  });
   if (raw.type === "assistant") {
     const ordinals = { text: 0, reasoning: 0 };
     const parts: Part[] = [
@@ -213,7 +245,7 @@ function deriveMessage(
           return {
             kind: "tool",
             id: partID(raw.id, "tool", p.id),
-            call: mapTool(p),
+            call: mapTool(p, raw.id),
             source: nativeSource("tool", p),
           };
         }
@@ -227,24 +259,29 @@ function deriveMessage(
           };
         }
         const id = partID(raw.id, p.type, ordinals[p.type]++);
-        return p.type === "text"
+        const shell = p.type === "text"
           ? {
-            kind: "text",
+            kind: "text" as const,
             id,
             synthetic: false,
-            blocks: markdown(p.text),
             source: nativeSource(p.type, p, p.text),
           }
           : {
-            kind: "reasoning",
+            kind: "reasoning" as const,
             id,
-            blocks: markdown(p.text),
             source: nativeSource(p.type, p, p.text),
             time: {
               start: millis(p.time?.created ?? raw.time.created),
               ...(p.time?.completed ? { end: millis(p.time.completed) } : {}),
             },
           };
+        return textPart
+          ? textPart(
+            shell,
+            p.text,
+            shell.kind === "reasoning" && shell.time.end !== undefined,
+          )
+          : { ...shell, blocks: markdown(p.text) };
       }),
     ];
     if (raw.time.completed != null) {
@@ -264,6 +301,7 @@ function deriveMessage(
         kind: "external",
         id: `${raw.id}:retry`,
         name: "opencode-v2/active-retry",
+        runAttempt: retryAttempt(raw.retry),
         source: nativeSource("active-retry", raw.retry),
         activity: retryActivity(raw.retry, true),
       });
@@ -275,7 +313,7 @@ function deriveMessage(
       parts.push({
         kind: "external",
         id: `${raw.id}:interrupted`,
-        name: "opencode-v2/interrupted",
+        name: interruptionRecord,
         source: nativeSource("interrupted", raw.error),
         activity: {
           kindLabel: "Interruption",
@@ -349,7 +387,13 @@ function deriveMessage(
         : undefined,
       variant: context.model?.variant,
       parts: [
-        prose(raw.text),
+        {
+          kind: "text",
+          id: partID(raw.id, "text", 0),
+          blocks: promptTextBlocks(raw.text),
+          synthetic: false,
+          source: nativeSource("text", { text: raw.text }, raw.text),
+        },
         ...(raw.files ?? []).map((f, i): Part => ({
           kind: "file",
           id: `${raw.id}:file:${i}`,
@@ -359,6 +403,9 @@ function deriveMessage(
           url: f.mime.startsWith("image/")
             ? `data:${f.mime};base64,${f.data}`
             : undefined,
+          ...(f.mime.startsWith("image/") && {
+            picture: { messageID: raw.id, partID: fileImagePartID(i) },
+          }),
           path: f.source.type === "uri" ? f.source.uri : undefined,
         })),
         ...(raw.agents ?? []).map((a, i): Part => ({
@@ -410,36 +457,33 @@ function deriveMessage(
         : "completed",
       summary = failed ? errorText(raw.error) : raw.summary,
       title = running
-        ? "Session compaction started"
+        ? "Compacting context"
         : outcome === "cancelled"
-        ? "Session compaction cancelled"
+        ? "Compaction cancelled"
         : outcome === "interrupted"
-        ? "Session compaction interrupted"
+        ? "Compaction interrupted"
         : failed
-        ? "Session compaction failed"
+        ? "Compaction failed"
         : record(Reflect.get(raw, "native")).messages
-        ? "Session compacted by provider"
-        : "Session compacted",
+        ? "Context compacted by provider"
+        : "Context compacted",
       t = !running ? record(Reflect.get(raw, "tokens")) : {},
       cache = record(t.cache),
       input = Number(t.input ?? 0) + Number(cache.read ?? 0) +
         Number(cache.write ?? 0),
-      output = Number(t.output ?? 0) + Number(t.reasoning ?? 0),
-      count = new Intl.NumberFormat("en-US", {
-        notation: "compact",
-        maximumFractionDigits: 1,
-      });
+      output = Number(t.output ?? 0) + Number(t.reasoning ?? 0);
     const part = activityPart(raw, {
       kindLabel: "Compaction",
       layout: "boundary",
       category: "compaction",
-      title: input + output > 0
-        ? `${title} - ${count.format(input)} in - ${count.format(output)} out`
-        : title,
+      title,
       tone: outcome === "failed" ? "error" : "normal",
       // A failure's cause stays on the row; cancellation and interruption
       // have no error card natively.
-      ...(outcome === "failed" && summary ? { detail: summary } : {}),
+      detail: outcome === "failed" ? summary : undefined,
+      tokenRange: outcome !== "failed" && input + output > 0
+        ? { from: input, to: output }
+        : undefined,
       state: {
         key: outcome,
         label: outcome,
@@ -474,6 +518,8 @@ function deriveMessage(
       previous = raw.type === "model-switched" ? raw.previous : undefined,
       variantOnly = model && previous?.providerID === model.providerID &&
         previous?.id === model.id;
+    const label = (ref: NonNullable<typeof model>) =>
+      `${ref.providerID}/${ref.id}${ref.variant ? ` - ${ref.variant}` : ""}`;
     return {
       ...common,
       role: "context",
@@ -487,10 +533,14 @@ function deriveMessage(
           : raw.type === "location-switched"
           ? `Moved to ${raw.location.directory}`
           : variantOnly
-          ? `Switched variant to ${model?.variant || "Default"}`
-          : `Switched to ${model?.id}${
-            model?.variant ? ` - ${model.variant}` : ""
-          }`,
+          ? `Switched variant to ${
+            model.variant || "Default"
+          } (${model.providerID}/${model.id})`
+          : model
+          ? previous
+            ? `Switched from ${label(previous)} to ${label(model)}`
+            : `Switched to ${label(model)}`
+          : "Model selection changed",
         parameters: parameters({
           previous: raw.previous,
           ...(raw.type === "model-switched"
@@ -574,7 +624,7 @@ function deriveMessage(
       const agent = text(meta.agent),
         childID = text(meta.childID),
         sessionID = optionalSessionID(childID),
-        child = sessionID ? { sessionID, label: "Open task" } : undefined;
+        child = sessionID ? { sessionID, label: "Open helper" } : undefined;
       const outcome = state === "error"
         ? "failed"
         : state === "cancelled"
@@ -744,6 +794,12 @@ export function deriveInboxMessage(
     time: { created },
   } as NativeMessage;
   const message = mapMessage(raw, sessionID, context);
+  if (
+    message.role === "user" &&
+    (item.delivery === "queue" || item.delivery === "steer")
+  ) {
+    message.inbox = { delivery: item.delivery };
+  }
   message.source = nativeSource(
     "inbox",
     { ...item, id, sessionID: ids.decode(sessionID), time: { created } },
@@ -791,6 +847,14 @@ function parameters(value: Record<string, unknown>): ActivityParameter[] {
     }]
   );
 }
+function retryAttempt(retry: Record<string, unknown>) {
+  return typeof retry.attempt === "number" &&
+      Number.isSafeInteger(retry.attempt) &&
+      retry.attempt > 1
+    ? { number: retry.attempt - 1, cause: errorText(retry.error) }
+    : true as const;
+}
+
 function retryActivity(
   retry: Record<string, unknown>,
   active: boolean,
@@ -818,7 +882,11 @@ function retryActivity(
   };
 }
 /** Events native does not retain as messages are owned and stored by this plugin. */
-export function lifecycleRecord(event: V2Event, sessionID: string): Message {
+export function lifecycleRecord(
+  event: V2Event,
+  sessionID: string,
+  turnID?: string,
+): Message {
   const id = `record:${event.id}`,
     retry = event.type === "session.retry.scheduled",
     source = nativeSource(event.type, event);
@@ -827,11 +895,23 @@ export function lifecycleRecord(event: V2Event, sessionID: string): Message {
     sessionID,
     role: "context",
     time: { created: event.created ?? Date.now() },
+    ...(retry && turnID && Number.isSafeInteger(event.data.attempt)
+      ? {
+        runStatus: {
+          turnID,
+          at: event.created ?? Date.now(),
+          state: "retrying",
+          attempt: Number(event.data.attempt),
+          cause: errorText(event.data.error),
+        },
+      }
+      : {}),
     source,
     parts: [{
       kind: "external",
       id: `${id}:record`,
       name: retry ? "opencode-v2/retry" : `opencode-v2/${event.type}`,
+      ...(retry ? { runAttempt: retryAttempt(event.data) } : {}),
       source,
       activity: retry ? retryActivity(event.data, false) : {
         kindLabel: event.type,

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import { type Element, Show } from "solid-js";
 import { selection } from "./selection.ts";
 import SelectionContent from "./SelectionContent.tsx";
-import TaskMarker from "./TaskMarker.tsx";
+import { RadioMarkIcon, TaskStatusIcon } from "./ChromeIcons.tsx";
 import "./ChoiceFrame.css" with { type: "text" };
 
 /** Owns the same label/detail, selection and accessory frame for every choice. */
@@ -23,33 +24,27 @@ export function ChoiceFrame(props: {
   });
   const marker = () =>
     props.multiple
-      ? (
-        <span aria-hidden="true">
-          <TaskMarker done={props.selected} />
-        </span>
-      )
-      : undefined;
+      ? <TaskStatusIcon checked={props.selected} class="otk-choice-mark" />
+      : <RadioMarkIcon checked={props.selected} class="otk-choice-mark" />;
+  const help = () =>
+    props.editor
+      ? "Custom answer - select this choice and put the cursor in its text field."
+      : `Answer ${props.label} - select it, or add or remove it when more than one answer is allowed.`;
   const content = () => (
-    <span class="otk-choice-body">
-      <span class="otk-control-label otk-choice-label" title={props.label}>
-        {props.label}
-      </span>
-      <Show
-        when={props.editor}
-        fallback={
+    <>
+      <span class="otk-choice-mark-slot" aria-hidden="true">{marker()}</span>
+      <span class="otk-choice-body">
+        <Show when={!props.editor} fallback={props.editor?.()}>
+          <span class="otk-choice-label">{props.label}</span>
           <Show when={props.description}>
-            <span
-              class="otk-muted otk-control-label otk-choice-detail"
-              title={props.description}
-            >
+            <span class="otk-choice-detail">
+              {" "}
               {props.description}
             </span>
           </Show>
-        }
-      >
-        <span class="otk-choice-detail">{props.editor?.()}</span>
-      </Show>
-    </span>
+        </Show>
+      </span>
+    </>
   );
   return (
     <div class="otk-choice-row">
@@ -60,11 +55,13 @@ export function ChoiceFrame(props: {
             type="button"
             data-question-row
             data-otk-selection="vertical"
+            data-otk-selection-mark="external"
             ref={(element) => props.row?.(element)}
             {...selection(state())}
+            {...tooltip(help())}
             onClick={props.onPick}
           >
-            <SelectionContent class="otk-choice-content" leading={marker()}>
+            <SelectionContent class="otk-choice-content">
               {content()}
             </SelectionContent>
           </button>
@@ -73,13 +70,16 @@ export function ChoiceFrame(props: {
         <div
           data-question-row
           data-otk-selection="vertical"
+          data-otk-selection-mark="external"
           role="button"
+          aria-label={props.label}
+          {...tooltip(help())}
           tabindex="-1"
           ref={(element) => props.row?.(element)}
           {...selection(state())}
           onClick={props.onPick}
         >
-          <SelectionContent class="otk-choice-content" leading={marker()}>
+          <SelectionContent class="otk-choice-content">
             {content()}
           </SelectionContent>
         </div>

@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { Harness } from "@otk/harness";
+import { RequestHandles } from "./core/features/request-handles.ts";
+import { registerTaskImages } from "./core/features/task-images.ts";
 import {
+  CatalogSnapshots,
+  catalogSnapshotsMigrations,
   Checkouts,
   checkoutsMigrations,
   Finishes,
   finishesMigrations,
   Frecency,
   frecencyMigrations,
+  HeldTranscripts,
+  heldTranscriptsMigrations,
   OtkDb,
   permissionMigrations,
   PermissionStore,
@@ -14,14 +19,25 @@ import {
   PluginStore,
   Prefs,
   prefsMigrations,
+  programsMigrations,
+  ProgramStore,
   Projects,
   projectsMigrations,
   ProjectTemplates,
   projectTemplatesMigrations,
+  promptLedgerMigrations,
+  readRetiredPreference,
+  Requests,
   requestsMigrations,
+  SavedBranches,
+  savedBranchesMigrations,
   Seen,
   seenMigrations,
+  SessionOwners,
+  sessionOwnersMigrations,
   sessionReferenceMigrations,
+  signingMigrations,
+  SigningStore,
   Tasks,
   tasksMigrations,
 } from "@otk/store";
@@ -32,7 +48,11 @@ import {
   type FrameSource,
   frecencyOptions,
   IndexStore,
+  type InstanceRegistry,
+  LocalFiles,
   prefsOptions,
+  PromptLedger,
+  protectedConfigPaths,
   registerAgents,
   registerCommands,
   registerFiles,
@@ -40,6 +60,7 @@ import {
   registerFrecency,
   registerHistory,
   registerLayout,
+  registerLocalFiles,
   registerModels,
   registerPermissions,
   registerPrefs,
@@ -51,102 +72,311 @@ import {
   registerSessions,
   registerShell,
   registerSource,
+  registerStorageReconciliation,
   registerUsage,
   RpcRegistry,
   type ServiceConfig,
   startCore,
 } from "./core/mod.ts";
 import { InboxFeature } from "./core/features/inbox.ts";
+import {
+  defaultSigningSources,
+  SigningHolder,
+} from "./core/features/signing-holder.ts";
 import { PermissionFeature } from "./core/features/approvals.ts";
 import { RequestAttention } from "./core/features/request-attention.ts";
+import { HeldTranscriptWindow } from "./core/features/held-transcripts.ts";
 import { registerDigests } from "./core/features/digests.ts";
 import { NavigationDefault } from "./core/features/navigation-default.ts";
 import { registerProjectEdit } from "./core/features/project-edit.ts";
+import { registerProviders } from "./core/features/providers.ts";
+import { registerSavedBranches } from "./core/features/saved-branches.ts";
 import {
   createCatalogCodecs,
   registerCatalogs,
 } from "./core/features/catalogs.ts";
 import type { SectionObserver } from "./core/diagnostics.ts";
 import { diagnosticsLog } from "./core/diagnostics-log.ts";
+import type { ProgramContainerRuntime } from "./core/features/program-container-runtime.ts";
+import { SigningBroker } from "./core/features/signing-broker.ts";
+import { SigningPeers } from "./core/peers/pool.ts";
+import { WebSocketPeerTransport } from "./core/peers/websocket.ts";
 import { TerminalHost } from "./core/terminals/host.ts";
 import { TerminalMux } from "./core/terminals/mux.ts";
+import { InlineImages } from "./core/files/inline-images.ts";
+import { ImageRoots } from "./core/files/image-roots.ts";
 import { terminalDataDirectory } from "./core/terminals/env.ts";
-import { registerTerminals } from "./core/features/terminals.ts";
+import {
+  registerTerminals,
+  terminalScope,
+  terminalTransportFailure,
+} from "./core/features/terminals.ts";
+import { operationDiagnostic } from "./core/requests/failures.ts";
+import type { SessionReferenceUpgrade } from "./core/features/session-ids.ts";
+import { OwnershipMap } from "./core/index/ownership.ts";
+import { bindInstanceDigests } from "./core/digest/runtime.ts";
+import { digestProgressSource } from "./core/features/digest-progress.ts";
+import { PlacementResolver } from "./core/placement.ts";
+import { unavailableContainer } from "./core/features/program-container-runtime.ts";
+import type { StartupPhase } from "./core/startup-phases.ts";
+
+/** Read startup policy before selecting a backend; release before serving opens storage. */
+export function readProgramContainer(cfg: ServiceConfig, program: string) {
+  const store = new OtkDb(cfg.state.path, [programsMigrations], cfg.storage);
+  try {
+    return new ProgramStore(store).container(program);
+  } finally {
+    store.close();
+  }
+}
 
 /** Shipped application features, independent of the selected native backend. */
 export async function startApplication(
   cfg: ServiceConfig,
-  backend: Harness,
+  instances: InstanceRegistry,
   staticRoot: string,
   options: {
-    upgrade?: (store: OtkDb) => void | Promise<void>;
+    upgrades?: readonly SessionReferenceUpgrade[];
     index?: IndexStore;
-    interactive?: (owner: string, active: boolean) => void;
-    requested?: () => void;
-    attention?: (sessionID: string) => void;
-    discoveryProject?: (directory: string, active: boolean) => void;
     diagnostics?: SectionObserver;
     diagnostic?: DiagnosticSink;
     signal?: AbortSignal;
     sources?: readonly FrameSource[];
     environment?: Readonly<Record<string, string>>;
+    programContainers?: ProgramContainerRuntime;
+    phase?: StartupPhase;
+    signingBroker?: (broker: SigningBroker) => Promise<void>;
   } = {},
 ): Promise<CoreServer> {
   const diagnostic = options.diagnostic ?? diagnosticsLog(cfg.log.level);
   const environment = Object.freeze({
     ...options.environment ?? Deno.env.toObject(),
   });
-  const store = new OtkDb(cfg.state.path, [
-    prefsMigrations,
-    frecencyMigrations,
-    projectsMigrations,
-    checkoutsMigrations,
-    tasksMigrations,
-    seenMigrations,
-    finishesMigrations,
-    projectTemplatesMigrations,
-    permissionMigrations,
-    sessionReferenceMigrations,
-    requestsMigrations,
-    pluginStorageMigrations,
-  ], { ...cfg.storage, diagnostic: (message) => diagnostic("info", message) });
+  const instance = instances.default;
   const sources: FrameSource[] = [...options.sources ?? []];
+  let preparedStore: OtkDb | undefined;
   let terminals: TerminalHost | undefined;
   let terminalSockets: TerminalMux | undefined;
-  let coreOwnsResources = false;
+  let core: CoreServer | undefined;
+  type Attempt = (release: () => unknown) => Promise<void>;
+  // Owned by composition until passed to startCore, which joins its own rollback.
+  let rollbackPrepared: ((attempt: Attempt) => Promise<void>) | undefined =
+    async (attempt) => {
+      for (const source of sources.reverse()) {
+        await attempt(() => source.close?.());
+      }
+      for (const owner of instances.values()) await attempt(() => owner.stop());
+      await attempt(() => preparedStore?.close());
+    };
   try {
+    const store = preparedStore = new OtkDb(cfg.state.path, [
+      prefsMigrations,
+      frecencyMigrations,
+      projectsMigrations,
+      programsMigrations,
+      checkoutsMigrations,
+      signingMigrations,
+      tasksMigrations,
+      seenMigrations,
+      finishesMigrations,
+      projectTemplatesMigrations,
+      permissionMigrations,
+      sessionReferenceMigrations,
+      sessionOwnersMigrations,
+      requestsMigrations,
+      promptLedgerMigrations,
+      pluginStorageMigrations,
+      savedBranchesMigrations,
+      catalogSnapshotsMigrations,
+      heldTranscriptsMigrations,
+    ], {
+      ...cfg.storage,
+      diagnostic: (message) => diagnostic("info", message),
+    });
+    options.phase?.("otk-store-open-migrated");
+    const index = options.index ?? new IndexStore();
+    const ownership = new OwnershipMap(new SessionOwners(store), diagnostic);
+    const heldTranscripts = new HeldTranscriptWindow(
+      new HeldTranscripts(store),
+    );
+    const stopPlacement = ownership.observePlacement((id) =>
+      index.refreshPlacement(id)
+    );
+    sources.push({ listen: () => () => {}, close: stopPlacement });
+    index.bindProjectOwners(ownership, instance.descriptor.id);
+    const digests = bindInstanceDigests(
+      instances,
+      index,
+      ownership,
+      diagnostic,
+      options.signal,
+    );
+    if (digests.bridges.size) sources.push(digestProgressSource(digests));
+    sources.push({ listen: () => () => {}, close: digests.close });
+    const backend = instance.harness;
+    const requestHandles = new RequestHandles(instances);
+    index.requestID = (session, kind, id) =>
+      requestHandles.observedID(index.sessionInstance(session), kind, id);
     options.signal?.throwIfAborted();
-    await options.upgrade?.(store);
-    options.signal?.throwIfAborted();
-    backend.storage?.(new PluginStore(store).scope(backend.core.kind));
+    for (const upgrade of options.upgrades ?? []) {
+      const owner = instances.get(upgrade.owner);
+      if (
+        owner?.descriptor.upgradeOwner !== upgrade.owner ||
+        owner.descriptor.kind !== upgrade.kind
+      ) continue;
+      await upgrade.run(store, owner);
+      options.signal?.throwIfAborted();
+    }
+    options.phase?.("reference-upgrades-complete");
+    const pluginStorage = new PluginStore(store);
+    const catalogSnapshots = new CatalogSnapshots(store);
+    const installStorage = (owner: typeof instance) => {
+      owner.harness.storage?.(pluginStorage.scopeInstance(owner.descriptor));
+      const id = owner.descriptor.id;
+      owner.harness.catalogSnapshots?.({
+        read(directory, kind) {
+          const saved = catalogSnapshots.read(id, directory, kind);
+          return saved === undefined ? undefined : JSON.parse(saved);
+        },
+        save(directory, kind, value) {
+          catalogSnapshots.save(id, directory, kind, JSON.stringify(value));
+        },
+      });
+    };
+    for (const owner of instances.values()) installStorage(owner);
+    const stopStorage = instances.onAdd(installStorage);
+    sources.push({ listen: () => () => {}, close: stopStorage });
     options.signal?.throwIfAborted();
     const prefs = new Prefs(store, prefsOptions);
-    const index = options.index ?? new IndexStore();
     const rpc = new RpcRegistry(
-      backend,
+      () => instances.default.harness,
       store,
-      options.interactive,
+      digests.interactive,
       (id) => index.getMetadata(id),
     );
+    const principal = () => cfg.auth.username.toLowerCase() || "local";
+    const tasks = new Tasks(store);
+    const seen = new Seen(store);
+    seen.upgradeOpened(
+      principal(),
+      () => tasks.list().flatMap((task) => task.sessions),
+    );
+    const signing = new SigningStore(store);
+    const holder = new SigningHolder(
+      signing,
+      function suggestedSigningSources() {
+        return defaultSigningSources(environment);
+      },
+    );
+    const peerTransport = new WebSocketPeerTransport();
+    const signingPeers = new SigningPeers(signing, peerTransport, {
+      id: holder.id,
+      label: `OTK ${cfg.server.host}:${cfg.server.port}`,
+      offers() {
+        return holder.view().pool.map(
+          function offer({ fingerprint, publicKey, label, online }) {
+            return { fingerprint, publicKey, label, online };
+          },
+        );
+      },
+      refresh: () => holder.refresh(),
+      sign: (key, data, flags) => holder.sign(key, data, flags),
+    });
     const inbox = new InboxFeature(
       {
         projects: new Projects(store),
-        tasks: new Tasks(store),
-        seen: new Seen(store),
+        programs: new ProgramStore(store, signing),
+        signing: holder,
+        signingPeers,
+        tasks,
+        seen,
         finishes: new Finishes(store),
         templates: new ProjectTemplates(store),
         checkouts: new Checkouts(store),
       },
       index,
-      () => cfg.auth.username.toLowerCase() || "local",
+      principal,
       undefined,
-      options.attention,
+      digests.attention,
       cfg.digest.publishrows,
       cfg.digest.maxpending,
-      backend.core.hydrate,
-      options.discoveryProject,
+      digests.hydrate,
+      digests.discoveryProject,
+      undefined,
+      options.programContainers,
+      new Requests(store),
+    );
+    const containers = options.programContainers;
+    const desiredFor = (scope: import("./core/placement.ts").PlacementScope) =>
+      inbox.programs?.desiredExecution(principal(), scope);
+    rpc.bindSessions(
+      instances,
+      ownership,
+      new PlacementResolver(
+        instance.descriptor.id,
+        (scope) => {
+          const desired = desiredFor(scope);
+          if (desired?.mode === "host") return "host";
+          if (desired) {
+            return containers?.instanceFor(desired) ??
+              (containers?.configured() ? "unavailable-placement" : undefined);
+          }
+        },
+        (id) => containers?.configured() || !!instances.get(id),
+      ),
+      containers?.configured()
+        ? {
+          owner: (scope) => inbox.programs?.placementOwner(principal(), scope),
+          place: async (scope, execution) => {
+            const pinned = execution?.instanceID;
+            if (
+              pinned && pinned !== instance.descriptor.id
+            ) return await containers.start(pinned);
+            const desired = pinned ? undefined : desiredFor(scope);
+            const expected = scope.waitFor;
+            if (
+              !pinned && expected &&
+              (desired?.mode !== "container" ||
+                expected.template !== desired.template ||
+                expected.scope.kind !== desired.scope.kind ||
+                expected.scope.id !== desired.scope.id)
+            ) {
+              throw unavailableContainer(
+                new Error(
+                  "The execution setting changed. Start a new session to use the new setting.",
+                ),
+              );
+            }
+            if (desired?.mode === "container") {
+              return await containers.start(
+                desired,
+                (id) => execution?.pinInstance?.(id),
+              );
+            }
+            if (!pinned) execution?.pinInstance?.(instance.descriptor.id);
+            return instance.descriptor.id;
+          },
+          resume: async (id) => {
+            if (id !== instance.descriptor.id) await containers.start(id);
+          },
+        }
+        : undefined,
     );
     sources.push(inbox);
+    if (inbox.programs) sources.push(inbox.programs.executionNotices);
+    if (inbox.signing) {
+      sources.push(inbox.signing);
+      sources.push({
+        listen: () => () => {},
+        close: () => signingPeers.close(),
+      });
+      signingPeers.start();
+      if (options.signingBroker) {
+        const broker = new SigningBroker(inbox.signing);
+        sources.push({ listen: () => () => {}, close: () => broker.close() });
+        await options.signingBroker(broker);
+      }
+    }
     inbox.register(rpc);
     registerPrefs(rpc, backend, prefs);
     registerLayout(
@@ -165,6 +395,29 @@ export async function startApplication(
         },
         entries: (directory) => index.catalog(directory),
         status: (id) => inbox.navigationStatus(id),
+        open: (id) => inbox.sessionIsOpen(id),
+        openMark: (id) => inbox.sessionOpenMark(id),
+        owner(id) {
+          const owner = ownership.get(id);
+          if (!owner) return instances.size === 1 ? "ready" : "pending";
+          const runtime = instances.get(owner);
+          if (!runtime?.publication().active()) return "unavailable";
+          if (runtime.serving) return "ready";
+          const status = runtime.container?.status;
+          return status === "stopped" || status === "error" ||
+              status === "needs-recovery"
+            ? "unavailable"
+            : "pending";
+        },
+        deleted(id) {
+          const instanceID = ownership.get(id);
+          return !!index.getMetadata(id)?.deleted || !!instanceID &&
+              heldTranscripts.directory.generation({
+                  instanceID,
+                  sessionID: id,
+                }) ===
+                undefined;
+        },
       }),
     );
     sources.push(
@@ -176,61 +429,107 @@ export async function startApplication(
       (directory, tx) => inbox.activate(directory, tx),
       cfg.digest.publishrows,
       index.hierarchy,
+      (roots) =>
+        index.upsertCatalog(roots.filter(({ id }) => !index.getMetadata(id))),
+      heldTranscripts,
     );
     registerSessionActions(
       rpc,
-      backend,
-      (directory, tx) => inbox.activate(directory, tx),
+      undefined,
+      undefined,
+      inbox.taskCreation.prepareFork,
+      (target, sessionID) => {
+        const scope = target.sessionAdmission;
+        if (scope?.active() && scope.owns(sessionID)) {
+          heldTranscripts.store.purge({
+            instanceID: scope.instanceID,
+            sessionID,
+          });
+        }
+      },
     );
-    registerPrompt(rpc, backend);
+    const preservePromptBranch = registerSavedBranches(
+      rpc,
+      backend,
+      new SavedBranches(store),
+    );
+    const promptLedger = new PromptLedger(
+      rpc,
+      index,
+      (cause) =>
+        operationDiagnostic(
+          diagnostic,
+          "prompt.ledger",
+          crypto.randomUUID(),
+          cause,
+        ),
+      preservePromptBranch,
+    );
+    registerPrompt(rpc, undefined, (id) => promptLedger.stopPending(id));
+    registerStorageReconciliation(rpc, promptLedger.storageEvidence);
+    sources.push(promptLedger);
     registerProjectEdit(rpc, backend);
-    registerShell(rpc, backend);
-    registerCommands(rpc, backend);
-    registerHistory(rpc, backend);
-    registerFiles(rpc, backend);
-    registerAgents(rpc, backend);
-    registerModels(rpc, backend);
-    registerUsage(rpc, backend);
-    registerSource(rpc, backend);
+    registerShell(rpc);
+    registerCommands(rpc);
+    registerHistory(rpc);
+    registerTaskImages(rpc);
+    registerFiles(rpc);
+    registerAgents(rpc);
+    registerModels(rpc);
+    registerUsage(rpc);
+    registerSource(rpc);
     registerDigests(rpc, backend);
-    registerCatalogs(
+    const catalogs = registerCatalogs(
       rpc,
       backend,
       createCatalogCodecs(),
       cfg.digest.publishrows,
+      index,
     );
-    registerResources(rpc, backend);
-    const approvals = backend.capabilities.permissions
+    if (catalogs) sources.push(catalogs);
+    registerResources(rpc);
+    const runtimes = [...instances.values()];
+    const approvals = instances.expandable || runtimes.some((owner) =>
+        owner.harness.capabilities.permissions
+      )
       ? new PermissionFeature(
         new PermissionStore(store),
         index,
         backend.capabilities.permissions,
+        instances,
       )
       : undefined;
     if (approvals) sources.push(approvals);
-    sources.push(new RequestAttention(index, (id) => !!approvals?.owner(id)));
+    sources.push(
+      new RequestAttention(index, (id) => !!approvals?.automatic(id)),
+    );
     if (approvals) {
-      inbox.approvalAttention((id) => {
-        const entry = index.getMetadata(id);
-        if (!entry || approvals.owner(id)) return 0;
-        return entry.attention.permissions;
-      }, (changed) =>
-        approvals.listen((frame) => {
-          if (frame.t === "approvals") changed();
-        }));
+      inbox.approvalAttention(
+        (id, keys) => approvals.automatic(id) ? [] : keys,
+        (changed) =>
+          approvals.listen((frame) => {
+            if (frame.t === "approvals") changed();
+          }),
+        () => approvals.pendingSessions(),
+      );
     }
     approvals?.register(rpc);
     registerPermissions(
       rpc,
       backend,
       approvals && ((input, operation) => approvals.reply(input, operation)),
+      requestHandles,
     );
-    registerQuestions(rpc, backend);
-    registerForms(rpc, backend);
-    if (backend.capabilities.forms) {
+    registerQuestions(rpc, backend, requestHandles);
+    registerForms(rpc, backend, requestHandles);
+    if (
+      instances.expandable ||
+      runtimes.some((owner) => owner.harness.capabilities.forms)
+    ) {
       const forms = new FormsFeature(
         backend.capabilities.forms,
         options.diagnostic ?? console.error,
+        requestHandles,
       );
       sources.push(forms);
       inbox.locationAttention(
@@ -238,7 +537,8 @@ export async function startApplication(
         (changed) => forms.listen(() => changed()),
       );
     }
-    registerRevert(rpc, backend);
+    registerRevert(rpc);
+    options.phase?.("features-configured");
     terminals = await TerminalHost.start({
       statePath: cfg.state.path,
       dataDir: () => terminalDataDirectory(environment),
@@ -246,42 +546,107 @@ export async function startApplication(
       signal: options.signal ?? new AbortController().signal,
       publishRows: cfg.digest.publishrows,
     });
+    options.phase?.("pty-handoff-complete");
     registerTerminals(rpc, terminals);
+    registerProviders(rpc, backend, terminals);
+    const home = environment.HOME ?? "";
+    const files = new LocalFiles({
+      home,
+      roots: new ImageRoots({
+        templates: cfg.images.roots,
+        home,
+        identity: inbox.summaries.identity,
+      }),
+      deny: [
+        cfg.state.path,
+        ...protectedConfigPaths(cfg, environment),
+      ]
+        .filter((path): path is string => !!path),
+      protectedPaths: () =>
+        [...instances.values()].flatMap((owner) =>
+          owner.descriptor.protectedLocalPaths ?? []
+        ),
+    });
+    const inlineImages = new InlineImages({
+      files,
+      limits: cfg.images,
+      concurrency: cfg.images.concurrency,
+      directory: async (id, signal) =>
+        (await rpc.context.sessionDirectories([id], signal))[id],
+      attachment: (input, signal) => {
+        const target = rpc.context.sessionTarget(input.sessionID);
+        if (target.available === false) {
+          throw new Error("Image owner is unavailable");
+        }
+        return target.harness.capabilities.images?.attachment(input, signal) ??
+          Promise.resolve(null);
+      },
+    });
+    registerLocalFiles(rpc, files, inlineImages);
     inbox.terminalDependencies(terminals.tracking);
     terminalSockets = new TerminalMux(
       terminals,
-      async (id, signal) =>
-        (await rpc.context.sessionDirectories([id], signal))[id],
+      (id, signal) => terminalScope(rpc.context, id, signal),
+      (cause) =>
+        terminalTransportFailure(
+          cause,
+          (id, error) =>
+            operationDiagnostic(diagnostic, "terminal.attach", id, error),
+        ),
     );
-    // startCore assumes ownership of sources/storage, including failed startup.
-    coreOwnsResources = true;
-    const core = await startCore({
+    const legacyTextSize = readRetiredPreference(store.connection, "textSize");
+    const starting = startCore({
       cfg,
-      backend,
+      instances,
       store,
       prefs,
       rpc,
       staticRoot,
+      // Retired preference: only a page bootstrap seed, never a registered key.
+      pageSeed:
+        typeof legacyTextSize === "string" && /^\d{2,3}$/.test(legacyTextSize)
+          ? { legacyTextSize }
+          : undefined,
       index,
+      ownership,
       sources,
+      requestHandles,
+      heldTranscripts,
+      bindRequestEffects: (coordinator, principal) =>
+        promptLedger.start(coordinator, principal),
+      wakeRequestEffects: (harnessID, generation) =>
+        promptLedger.wake(harnessID, generation),
+      requestStorageRecovered: () => promptLedger.storageRecovered(),
+      projectOrder: inbox.projectOrder,
+      programs: inbox.programs,
       diagnostics: options.diagnostics,
+      phase: options.phase,
       diagnostic: options.diagnostic,
       signal: options.signal,
-      requested: options.requested,
+      requested: digests.requested,
       terminals: terminalSockets,
+      inlineImages,
+      peerTransport,
+      bindInstanceLifecycle: containers?.configured()
+        ? (lifecycle) => containers.bind(lifecycle)
+        : undefined,
+      stopInstanceAdmission: containers?.configured()
+        ? () => containers.closeAdmission()
+        : undefined,
     });
-    const principal = () => cfg.auth.username.toLowerCase() || "local";
+    rollbackPrepared = undefined;
+    const serving = core = await starting;
     inbox.operationAttention(
-      (target) => core.requests.operation(principal(), target),
-      () => core.requests.operationTargets(principal()),
+      (target) => serving.requests.operation(principal(), target),
+      () => serving.requests.operationTargets(principal()),
       (changed) =>
-        core.requests.listenOperations((owner, target) => {
+        serving.requests.listenOperations((owner, target) => {
           if (owner === principal()) changed(target);
         }),
     );
     let stopping: Promise<void> | undefined;
     return {
-      ...core,
+      ...serving,
       stop: () =>
         stopping ??= (async () => {
           const failures: unknown[] = [];
@@ -290,7 +655,7 @@ export async function startApplication(
               () => terminalSockets!.stop(),
               () => terminals!.tracking.stop(),
               () => inbox.stopDependencies(),
-              () => core.stop(),
+              () => serving.stop(),
               () => terminals!.stop(),
             ]
           ) {
@@ -307,29 +672,17 @@ export async function startApplication(
     };
   } catch (error) {
     const failures: unknown[] = [error];
-    for (
-      const release of [() => terminalSockets?.stop(), () => terminals?.stop()]
-    ) {
+    const attempt: Attempt = async (release) => {
       try {
         await release();
       } catch (failure) {
         failures.push(failure);
       }
-    }
-    if (!coreOwnsResources) {
-      for (const source of sources.reverse()) {
-        try {
-          source.close?.();
-        } catch (failure) {
-          failures.push(failure);
-        }
-      }
-      try {
-        store.close();
-      } catch (failure) {
-        failures.push(failure);
-      }
-    }
+    };
+    await attempt(() => terminalSockets?.stop());
+    await attempt(() => terminals?.stop());
+    await rollbackPrepared?.(attempt);
+    await attempt(() => core?.stop());
     if (failures.length > 1) {
       throw new AggregateError(failures, "Application composition failed", {
         cause: error,

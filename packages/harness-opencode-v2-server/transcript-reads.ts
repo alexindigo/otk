@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { DatabaseSync } from "node:sqlite";
+import type { DigestImageFact } from "@otk/harness";
+import { nativeImageFacts, sqlImageFacts } from "./task-images.ts";
 import type {
   ProviderReadCodec,
   ProviderReadCodecs,
@@ -34,6 +36,7 @@ import { opencodeV2SessionID as ids } from "./ids.ts";
 import { timingEvidence } from "./turn-timing.ts";
 
 export interface ScalarMessage {
+  images?: DigestImageFact[];
   id: string;
   type: NativeMessage["type"];
   seq: number;
@@ -125,6 +128,7 @@ export function scalarMessage(
 ): ScalarMessage {
   const model = "model" in raw && raw.model ? raw.model : undefined;
   const result: ScalarMessage = {
+    images: nativeImageFacts(raw),
     id: raw.id,
     type: raw.type,
     seq,
@@ -414,9 +418,11 @@ export class TranscriptReads {
           : JSON.stringify(only),
         Math.min(SCAN_ROWS, limit),
       );
+    const images = sqlImageFacts(sql, sessionID, rows.map((r) => String(r.id)));
     return rows.map((r) => {
       const model = r.model ? record(JSON.parse(String(r.model))) : {};
       const row: ScalarMessage = {
+        images: images.get(String(r.id)),
         id: String(r.id),
         type: r.type as NativeMessage["type"],
         seq: Number(r.seq),
@@ -547,11 +553,23 @@ export class TranscriptReads {
         ).get(sid);
     return row ? { seq: Number(row.seq) } : {};
   }
-  head(sessionID: string, cutoff?: string): NativeHead | null {
+  head(
+    sessionID: string,
+    cutoff?: string,
+    messageID?: string,
+  ): NativeHead | null {
     const sql = this.native();
     if (!sql) return null;
     const sid = ids.decode(sessionID);
-    const row = cutoff
+    const row = messageID !== undefined
+      ? cutoff
+        ? sql.prepare(
+          "SELECT id,seq,time_updated FROM session_message WHERE session_id=? AND id=? AND seq<(SELECT seq FROM session_message WHERE session_id=? AND id=?)",
+        ).get(sid, messageID, sid, cutoff)
+        : sql.prepare(
+          "SELECT id,seq,time_updated FROM session_message WHERE session_id=? AND id=?",
+        ).get(sid, messageID)
+      : cutoff
       ? sql.prepare(
         "SELECT id,seq,time_updated FROM session_message WHERE session_id=? AND seq<(SELECT seq FROM session_message WHERE session_id=? AND id=?) ORDER BY seq DESC LIMIT 1",
       ).get(sid, sid, cutoff)

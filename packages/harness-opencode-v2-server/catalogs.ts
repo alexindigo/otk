@@ -21,7 +21,11 @@ import type {
 } from "@otk/protocol";
 import type { V2Client } from "./client.ts";
 import type { V2Event } from "./stream.ts";
-import { catalogReaders, mergeCommands } from "./catalog-readers.ts";
+import {
+  catalogReaders,
+  mergeCommands,
+  modelCatalogLane,
+} from "./catalog-readers.ts";
 
 /** Standalone API readers use the existing scheduler. The application injects its worker port. */
 export class CatalogExecutor implements ProviderReadPort {
@@ -52,10 +56,7 @@ export class CatalogExecutor implements ProviderReadPort {
         }),
       wake: () => this.#kick(),
     });
-    this.admission = new ReadAdmission(
-      () => this.scheduler.interruptIO(),
-      concurrency,
-    );
+    this.admission = new ReadAdmission(undefined, concurrency);
   }
   #kick(): void {
     this.#wake = true;
@@ -87,7 +88,12 @@ export class CatalogExecutor implements ProviderReadPort {
       return await this.scheduler.execute(
         async (signal, turn) => {
           const release = await turn.wait(
-            this.admission.acquire(signal, options.priority === "user"),
+            this.admission.acquire(
+              signal,
+              options.priority === "user",
+              () => this.scheduler.interruptIO(signal),
+              kind === "catalog.models" ? modelCatalogLane : "interactive",
+            ),
             "io",
           );
           let work: Promise<ProviderReadKinds[K]["result"]> | undefined;
@@ -153,7 +159,7 @@ export class V2Catalogs {
     client: () => V2Client,
     readonly directory: (id: string, signal?: AbortSignal) => Promise<string>,
     policy: DigestPolicy,
-    options: { pending: number; concurrency: number },
+    options: { pending: number; concurrency: number; requestms: number },
     diagnostic: (error: unknown) => void,
     reads?: ProviderReadPort,
   ) {
@@ -167,6 +173,7 @@ export class V2Catalogs {
     const source = reads;
     this.catalogs = new DirectoryCatalogs(source, {
       pending: options.pending,
+      requestms: options.requestms,
       watchFiles: true,
       diagnostic,
       contributions: {
@@ -240,7 +247,11 @@ export class V2Catalogs {
     directory: string,
     listener: (value: DirectoryCatalog) => void,
     signal: AbortSignal,
+    files?: true,
   ): Promise<DirectoryCatalog> {
+    if (files) {
+      return Promise.resolve(this.catalogs.retainFiles(directory, signal));
+    }
     signal.throwIfAborted();
     const lease = this.catalogs.acquire(directory, true);
     const release = () => {
@@ -270,7 +281,7 @@ export class V2Catalogs {
     kinds?: readonly (keyof DirectoryCatalogKinds)[],
   ): Promise<void> {
     signal?.throwIfAborted();
-    const lease = this.catalogs.acquire(directory);
+    const lease = this.catalogs.acquire(directory, false, "read");
     try {
       await lease.refresh(signal, kinds);
       signal?.throwIfAborted();
@@ -285,7 +296,13 @@ export class V2Catalogs {
     }
     const kinds = invalidations[event.type];
     if (!kinds) return;
-    if (event.location?.directory) {
+    if (event.type === "project.updated") {
+      const id = event.data.id;
+      this.catalogs.invalidateProject(
+        typeof id === "string" ? id : undefined,
+        event.location?.directory,
+      );
+    } else if (event.location?.directory) {
       this.catalogs.invalidate(event.location.directory, kinds);
     } else this.catalogs.invalidateAll(kinds);
   }

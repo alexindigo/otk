@@ -19,6 +19,7 @@ const config = {
 requestFailureCases("v1", {
   submit: (fetcher) =>
     new Client(config, fetcher).request("/session/ses_one/prompt_async", {
+      lane: "interactive",
       method: "POST",
     }),
   credentialFacts: (raw) =>

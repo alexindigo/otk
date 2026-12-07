@@ -1,80 +1,77 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
-  commandFailureFacts,
-  errorFeedback,
-  type FailureValue,
-  failureValue,
-} from "@otk/client";
-import {
   createEffect,
   createMemo,
   createSignal,
-  createUniqueId,
   type Element,
   For,
   onSettled,
   Show,
 } from "solid-js";
 import {
+  type ActionControl,
+  type ActionOutcome,
   type ContextAction,
   contextGroups,
   type ContextTarget,
+  errorFeedback,
+  failureValue,
 } from "@otk/client";
 import { useCommandPorts } from "../keyboard/context.tsx";
+import { optionHeld } from "../keyboard/keys.ts";
 import Menu from "./surface/Menu.tsx";
+import MenuItem, { type MenuItemFocus } from "./surface/MenuItem.tsx";
 import type { PopoverControl } from "./surface/Popover.tsx";
 import { commandRows } from "./list-presentation.ts";
-import FeedbackStatus from "./FeedbackStatus.tsx";
-import ActionSlot from "./ActionSlot.tsx";
 import "./CommandMenu.css" with { type: "text" };
 
 /** Shared hub projection, invocation and feedback for every command-menu entry. */
 export default function CommandMenu(props: {
   label: string;
   class?: string;
+  size?: "content" | "fit";
   trigger?: Element;
+  tooltip?: string;
   triggerClass?: string;
   targets(): readonly ContextTarget[];
+  optionHeld?(): boolean;
+  onKeyUp?(event: KeyboardEvent): void;
+  onFocusExit?(): void;
   control?(control: PopoverControl): void;
   beforeRun?(): void;
   onClose?(): void;
-  onError?(value: FailureValue): void;
-  /** Description owned by an injected error sink instead of the menu's track. */
-  feedbackID?: string;
 }): Element {
   const ports = useCommandPorts(), { commands } = ports;
   const [captured, setCaptured] = createSignal<readonly ContextTarget[]>();
   const [revision, setRevision] = createSignal(0);
   const [groups, setGroups] = createSignal<ContextAction[][]>([]);
-  const rows = createMemo(() => groups().map(commandRows));
-  const [error, setError] = createSignal<
-    { key: string; value: FailureValue }
-  >();
+  const rows = createMemo(() => commandRows(groups()));
+  const invocation = (option = props.optionHeld?.()) => ({
+    ...commands.context(),
+    optionHeld: option,
+  });
   const [armed, setArmed] = createSignal<{
     key: string;
     title: string;
     action: ContextAction;
   }>();
   const [pending, setPending] = createSignal<string>();
-  const errorId = `context-error-${createUniqueId()}`;
   let menu!: PopoverControl, generation = 0;
   const clear = () => {
     generation++;
     setCaptured(undefined);
     setGroups([]);
-    setError(undefined);
     setArmed(undefined);
     setPending(undefined);
     props.onClose?.();
   };
   const capture = () => {
     generation++;
-    setError(undefined);
     setArmed(undefined);
     setPending(undefined);
     const targets = props.targets();
     setCaptured(targets);
-    const next = contextGroups(commands, targets);
+    const next = contextGroups(commands, targets, invocation());
     setGroups(next);
     return next.length > 0;
   };
@@ -88,7 +85,7 @@ export default function CommandMenu(props: {
   createEffect(() => {
     revision();
     const targets = captured();
-    return targets && contextGroups(commands, targets);
+    return targets && contextGroups(commands, targets, invocation());
   }, (next) => {
     if (!next) return;
     setGroups(next);
@@ -104,18 +101,23 @@ export default function CommandMenu(props: {
   });
   const run = async (
     action: ContextAction,
-    focusPending: () => void,
-    focusAction: () => void,
-  ) => {
-    if (pending()) return;
+    focus: MenuItemFocus | undefined,
+    withOption: boolean,
+  ): Promise<ActionOutcome> => {
+    const facts = { actionLabel: action.title };
+    const refuse = (reason: string): ActionOutcome => ({
+      kind: "refused",
+      feedback: errorFeedback(reason, facts)!,
+    });
+    if (pending()) return refuse("A menu action is already in progress.");
     const current = generation;
-    setError(undefined);
-    const next = contextGroups(commands, captured() ?? []);
+    const context = invocation(withOption);
+    const next = contextGroups(commands, captured() ?? [], context);
     setGroups(next);
     const item = next.flat().find((item) => item.key === action.key);
-    if (!item) {
+    if (!item || item.unavailable) {
       if (!next.length) menu.close();
-      return;
+      return refuse("This action is no longer available.");
     }
     if (
       item.confirm &&
@@ -123,11 +125,10 @@ export default function CommandMenu(props: {
         !commands.sameContextOwner(armed()!.action, item))
     ) {
       setArmed({ key: item.key, title: item.confirm, action: item });
-      return;
+      return { kind: "shown" };
     }
     setArmed(undefined);
     setPending(item.key);
-    const facts = commandFailureFacts(action);
     props.beforeRun?.();
     menu.activateOrigin?.();
     const origin = document.activeElement;
@@ -138,32 +139,33 @@ export default function CommandMenu(props: {
         current === generation && pending() &&
         (document.activeElement === origin ||
           document.activeElement === document.body)
-      ) focusPending();
+      ) focus?.pending();
     });
     try {
-      await commands.runContext(action);
-      if (current === generation) menu.close(() => {});
+      await commands.runContext(action, context);
+      if (current === generation) menu.close(false);
+      return { kind: "shown" };
     } catch (cause) {
-      if (current !== generation) return;
-      if (ports.failureOwned?.(cause)) {
-        menu.close();
-        return;
-      }
-      const value = failureValue(cause, facts);
-      setError({ key: action.key, value });
-      props.onError?.(value);
+      // The command owner retains the occurrence even if its menu has closed.
+      return {
+        kind: "failed",
+        feedback: failureValue(cause, facts) ||
+          errorFeedback("The menu action did not complete.", facts)!,
+      };
     } finally {
       if (current === generation) {
         setPending(undefined);
         onSettled(() => {
-          if (current === generation) focusAction();
+          if (current === generation) focus?.action();
         });
       }
     }
   };
   return (
     <Menu
+      size={props.size}
       label={props.label}
+      tooltip={props.tooltip}
       class={props.class}
       trigger={props.trigger}
       triggerClass={props.triggerClass}
@@ -171,12 +173,13 @@ export default function CommandMenu(props: {
       control={(control) => {
         menu = control;
         props.control?.({
+          expanded: control.expanded,
           open: (anchor, reason) => {
             if (capture()) control.open(anchor, reason);
             else clear();
           },
-          close: (focus) => {
-            control.close(focus);
+          close: (restore, reason) => {
+            control.close(restore, reason);
             clear();
           },
           contains: control.contains,
@@ -188,88 +191,82 @@ export default function CommandMenu(props: {
       }}
       onClose={clear}
       onItemChange={() => setArmed(undefined)}
-      status={
-        <Show when={error() && !props.onError}>
-          <FeedbackStatus
-            class="otk-command-menu-feedback"
-            id={errorId}
-            compact
-            feedback={errorFeedback(error()!.value)}
-          />
-        </Show>
-      }
+      optionActivation={(button) => button.hasAttribute("data-context-option")}
+      onKeyUp={props.onKeyUp}
+      onFocusExit={props.onFocusExit}
     >
       <For each={rows()} keyed={false}>
-        {(group, index) => (
-          <>
-            <Show when={index > 0}>
-              <hr role="separator" />
-            </Show>
-            <div role="group">
-              <For each={group()} keyed={(row) => row.action.key}>
-                {(row) => {
-                  const action = () => row().action;
-                  let status: { focus(): void } | undefined,
-                    button!: HTMLButtonElement;
-                  return (
-                    <>
-                      <Show
-                        when={row().separator}
-                      >
-                        <hr role="separator" />
-                      </Show>
-                      <ActionSlot
-                        class="otk-command-menu-row"
-                        pending={!!pending()}
-                        feedback={pending() === action().key
-                          ? { kind: "pending", text: "Working..." }
-                          : undefined}
-                        control={(control) => status = control}
-                        focusAction={() => button.focus()}
-                      >
-                        <button
-                          ref={(element) => button = element}
-                          type="button"
-                          role="menuitem"
-                          data-context-command={action().id}
-                          data-context-command-name={commands.metadata(
-                            action().id,
-                          )
-                            ?.name}
-                          aria-describedby={error()?.key === action().key
-                            ? props.feedbackID ??
-                              (props.onError ? undefined : errorId)
-                            : undefined}
-                          aria-busy={pending() === action().key
-                            ? "true"
-                            : undefined}
-                          class={[
-                            "otk-command-menu-button",
-                            action().destructive ? "is-destructive" : "",
-                            armed()?.key === action().key ? "is-armed" : "",
-                          ].filter(Boolean).join(" ")}
-                          onClick={() =>
-                            void run(action(), () => status?.focus(), () =>
-                              button.focus())}
+        {(group) => (
+          <div role="group">
+            <For each={group()} keyed={(row) => row.action.key}>
+              {(row) => {
+                const action = () => row().action;
+                let focus: MenuItemFocus | undefined;
+                const control = {
+                  get command() {
+                    return action().id;
+                  },
+                  availability() {
+                    const reason = action().unavailable;
+                    return reason
+                      ? { available: false, reason }
+                      : { available: true };
+                  },
+                  // The reactive projection above already tracks registry changes.
+                  subscribe: () => () => {},
+                  run() {
+                    return run(action(), focus, false);
+                  },
+                } satisfies ActionControl;
+                const optionControl: ActionControl = {
+                  ...control,
+                  run: () => run(action(), focus, true),
+                };
+                return (
+                  <>
+                    <Show
+                      when={row().separator}
+                    >
+                      <hr role="separator" />
+                    </Show>
+                    <MenuItem
+                      kind="command"
+                      label={armed()?.key === action().key
+                        ? action().confirm ?? action().title
+                        : action().title}
+                      action={control}
+                      hitAction={(event) =>
+                        action().optionActivation && optionHeld(event)
+                          ? optionControl
+                          : control}
+                      optionActivation={action().optionActivation}
+                      tooltip={action().unavailable}
+                      labelSuffix={
+                        <Show
+                          when={action().optionActivation &&
+                            action().unavailable}
                         >
-                          <span
-                            class="otk-control-label"
-                            title={armed()?.key === action().key
-                              ? action().confirm
-                              : action().title}
-                          >
-                            {armed()?.key === action().key
-                              ? action().confirm
-                              : action().title}
-                          </span>
-                        </button>
-                      </ActionSlot>
-                    </>
-                  );
-                }}
-              </For>
-            </div>
-          </>
+                          {(reason) => (
+                            <span aria-hidden="true">{` - ${reason()}`}</span>
+                          )}
+                        </Show>
+                      }
+                      commandName={commands.metadata(action().id)?.name}
+                      destructive={action().destructive}
+                      armed={armed()?.key === action().key}
+                      pending={!!pending()}
+                      showStatus={pending() === action().key}
+                      focusVisible={() =>
+                        ports.keyboard?.focusOwner.modality() === "pointer"
+                          ? false
+                          : undefined}
+                      focusPort={(port) => focus = port}
+                    />
+                  </>
+                );
+              }}
+            </For>
+          </div>
         )}
       </For>
     </Menu>

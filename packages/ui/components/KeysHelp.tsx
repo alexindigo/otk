@@ -1,23 +1,30 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { errorFeedback, failureValue, type Feedback } from "@otk/client";
+import { tooltip } from "./tooltip.ts";
 import "./KeysHelp.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
 import { createSignal, For, onSettled, Show } from "solid-js";
 import { comboFromEvent, type Keymap } from "../keyboard/keys.ts";
-import { ownedCommand, useCommandPorts } from "../keyboard/context.tsx";
+import {
+  ownedCommand,
+  useCommandPorts,
+  useOperationReporter,
+} from "../keyboard/context.tsx";
 import FieldFeedback from "./FieldFeedback.tsx";
 import ActionSlot from "./ActionSlot.tsx";
+import type { DialogGuard } from "../registries/shell.ts";
 export default function KeysHelp(props: {
   keymap: Keymap;
   ready: boolean;
+  pending: boolean;
   onSave(value: Record<string, string>): Promise<void>;
   onClose(): void;
+  guard?(policy: DialogGuard): void;
 }): import("solid-js").Element {
   const [revision, setRevision] = createSignal(0),
     [editing, setEditing] = createSignal(""),
-    [error, setError] = createSignal<string | Feedback>(""),
-    [pending, setPending] = createSignal(false);
+    [error, setError] = createSignal("");
   let active = true;
+  props.guard?.({ dirty: () => !!editing() });
   let status: { focus(): void } | undefined, resetButton!: HTMLButtonElement;
   onSettled(() => {
     const release = props.keymap.subscribe(() => setRevision((n) => n + 1));
@@ -31,22 +38,16 @@ export default function KeysHelp(props: {
     return props.keymap.list();
   };
   const ports = useCommandPorts();
+  const report = useOperationReporter();
   const save = async (value: Record<string, string>) => {
-    if (pending() || !props.ready) return;
-    setPending(true);
+    if (!props.ready) return;
     onSettled(() => status?.focus());
     setError("");
     try {
       await props.onSave(value);
       if (active) setEditing("");
     } catch (error) {
-      if (active) {
-        setError(
-          failureValue(error, { actionLabel: "Saving keyboard shortcuts" }),
-        );
-      }
-    } finally {
-      if (active) setPending(false);
+      report(error, { actionLabel: "Saving keyboard shortcuts" });
     }
   };
   const rebind = ownedCommand(ports, {
@@ -107,7 +108,11 @@ export default function KeysHelp(props: {
     run: () => setEditing(""),
   });
   onSettled(() =>
-    ports.keyboard?.layer("keymap.capture.cancel", () => !!editing(), 35)
+    ports.keyboard?.layer(
+      "keymap.capture.cancel",
+      () => !props.guard && !!editing(),
+      35,
+    )
   );
   return (
     <>
@@ -122,7 +127,7 @@ export default function KeysHelp(props: {
         item's menu. Arrow keys, Home, End and typing navigate app menu actions.
       </p>
       <ScrollRegion
-        class={["otk-keys-list", { "is-pending": pending() }]}
+        class={["otk-keys-list", { "is-pending": props.pending }]}
       >
         <For each={rows()} keyed={(row) => row.id}>
           {(row) => (
@@ -133,8 +138,11 @@ export default function KeysHelp(props: {
                   {row().inPrompt ? "Also in prompt" : "Outside text fields"}
                 </small>
               </span>
-              <kbd>{row().key || "Unbound"}</kbd>
+              <kbd>{props.keymap.formatShortcut(row().key) || "Unbound"}</kbd>
               <button
+                {...tooltip(
+                  `Shortcut for ${row().desc} - press a new binding to replace the current one.`,
+                )}
                 type="button"
                 hidden={!props.ready}
                 onClick={() => void capture(row().id)}
@@ -142,6 +150,9 @@ export default function KeysHelp(props: {
                 Rebind
               </button>
               <button
+                {...tooltip(
+                  `Shortcut for ${row().desc} - restore its default binding.`,
+                )}
                 type="button"
                 hidden={!props.ready || !row().overridden}
                 onClick={() => void reset(row().id)}
@@ -158,7 +169,8 @@ export default function KeysHelp(props: {
                     event.preventDefault();
                     event.stopPropagation();
                     if (event.key === "Escape") {
-                      void cancelCapture();
+                      if (props.guard) props.onClose();
+                      else void cancelCapture();
                       return;
                     }
                     if (
@@ -175,16 +187,15 @@ export default function KeysHelp(props: {
       </ScrollRegion>
       <ActionSlot
         class="otk-key-actions"
-        pending={pending()}
-        feedback={pending()
-          ? { kind: "pending", text: "Saving shortcuts..." }
-          : undefined}
+        pending={props.pending}
+        pendingLabel="Saving shortcuts..."
         control={(control) => status = control}
         focusAction={() => {
           if (resetButton.isConnected) resetButton.focus();
         }}
       >
         <button
+          {...tooltip("Keyboard shortcuts - restore all default bindings.")}
           ref={(element) => resetButton = element}
           type="button"
           hidden={!props.ready}
@@ -195,9 +206,7 @@ export default function KeysHelp(props: {
       </ActionSlot>
       <FieldFeedback
         action
-        feedback={errorFeedback(error(), {
-          actionLabel: "Saving keyboard shortcuts",
-        })}
+        validation={error()}
       />
     </>
   );

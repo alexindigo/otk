@@ -46,7 +46,7 @@ export function decodeEvent(value: unknown): V2Event | undefined {
 export interface StreamPorts {
   admission?(
     signal: AbortSignal,
-    lane?: import("@otk/harness").NativeReadLane,
+    lane: import("@otk/harness").NativeReadLane,
   ): Promise<() => void>;
   discover(signal: AbortSignal): Promise<DiscoveredService>;
   /** Acquire snapshot without publishing. The returned commit is abort-fenced. */
@@ -73,6 +73,7 @@ export class V2Stream {
   #stopping?: Promise<void>;
   #ready?: PromiseWithResolvers<void>;
   #client?: V2Client;
+  #readClient?: V2Client;
   #generation = 0;
   #connection?: AbortController;
   #pressure?: () => EventDispatchPressure;
@@ -95,7 +96,7 @@ export class V2Stream {
     readonly fetcher: typeof fetch = fetch,
     readonly admission?: (
       signal: AbortSignal,
-      lane?: import("@otk/harness").NativeReadLane,
+      lane: import("@otk/harness").NativeReadLane,
     ) => Promise<() => void>,
   ) {}
   get client(): V2Client {
@@ -107,6 +108,11 @@ export class V2Stream {
       );
     }
     return this.#client;
+  }
+  /** Finite reads can use the witnessed stream before inventory/replay commits.
+   * Effects continue to use client, which denotes the reconciled generation. */
+  get readClient(): V2Client {
+    return this.#readClient ?? this.client;
   }
   start(): Promise<void> {
     if (this.#lifetime || this.#stopping) {
@@ -121,6 +127,7 @@ export class V2Stream {
     if (this.#stopping) return this.#stopping;
     this.#lifetime?.abort();
     this.#client = undefined;
+    this.#readClient = undefined;
     return this.#stopping = (async () => {
       await this.#task;
       this.#lifetime = undefined;
@@ -170,6 +177,7 @@ export class V2Stream {
         owner.abort();
         if (this.#connection === owner) this.#connection = undefined;
         this.#client = undefined;
+        this.#readClient = undefined;
         this.ports.disconnected(generation);
         await client?.join();
       }
@@ -354,6 +362,7 @@ export class V2Stream {
       }
       if (event.type === "server.connected") {
         if (bootstrap) return;
+        this.#readClient = client;
         // The actual stream is iterated before any snapshot read or effect.
         bootstrap = (async () => {
           const commit = await this.ports.resync(client, signal, generation);

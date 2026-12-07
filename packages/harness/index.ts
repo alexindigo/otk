@@ -3,9 +3,15 @@ export type { PluginStorage } from "./plugin-storage.ts";
 import {
   type DigestIndexDelta,
   type IndexEntry,
+  type IndexMetadata,
   sessionAncestors,
   type SessionMetadata,
 } from "@otk/protocol";
+
+type CatalogMerge = (
+  entry: SessionMetadata,
+  current: IndexMetadata | undefined,
+) => SessionMetadata;
 
 /** Freeze newly owned branches once; unchanged digest/turn branches are shared. */
 function immutable<T extends object>(value: T): T {
@@ -18,8 +24,14 @@ function immutable<T extends object>(value: T): T {
   return value;
 }
 
-/** One authoritative metadata index, shared by the harness and its consumer. */
+/** The adapter's index port excludes aggregate turn-loader and lease ownership. */
+export type SessionIndexView = Omit<SessionIndex, "turnLoader" | "retainTurns">;
+
+/** Authoritative metadata storage; the application may lend a scoped view. */
 export class SessionIndex {
+  publicationPacket(apply: () => void): void {
+    apply();
+  }
   #topologyListeners = new Set<(id: string, parentID?: string) => void>();
   observeTopology(
     listener: (id: string, parentID?: string) => void,
@@ -129,7 +141,10 @@ export class SessionIndex {
   reset(entries: SessionMetadata[]): void {
     const previous = new Map(this.#entries);
     this.#entries = new Map(
-      entries.map((entry) => [entry.id, this.#materialize(entry)]),
+      entries.map((entry) => [
+        entry.id,
+        this.#materialize(entry, previous.get(entry.id)),
+      ]),
     );
     this.#children.clear();
     for (const entry of this.#entries.values()) {
@@ -154,9 +169,9 @@ export class SessionIndex {
     _previous?: IndexEntry,
     _delta?: DigestIndexDelta,
   ): void {}
+  protected admitCatalog(_entries: readonly IndexEntry[]): void {}
   protected removed(_id: string): void {}
-  #materialize(entry: SessionMetadata): IndexEntry {
-    const previous = this.#entries.get(entry.id);
+  #materialize(entry: SessionMetadata, previous?: IndexEntry): IndexEntry {
     const metadata = structuredClone(entry);
     Reflect.deleteProperty(metadata, "digest");
     Reflect.deleteProperty(metadata, "deleted");
@@ -172,21 +187,71 @@ export class SessionIndex {
     });
   }
   /** Catalog reconciliation retains absent identities; absence is not authority. */
-  resetMetadata(entries: SessionMetadata[]): void {
-    for (const entry of entries) this.upsertMetadata(entry);
+  resetMetadata(entries: readonly SessionMetadata[]): void {
+    this.upsertCatalog(entries);
+  }
+  /** Admit a packet before publishing it, without exposing future rows or edges. */
+  upsertCatalog(
+    entries: readonly SessionMetadata[],
+    merge?: CatalogMerge,
+  ): void {
+    this.publishCatalog(entries, merge);
+  }
+  protected publishCatalog(
+    entries: readonly SessionMetadata[],
+    merge?: CatalogMerge,
+    admit?: (entry: SessionMetadata) => boolean,
+  ): void {
+    if (!entries.length) return;
+    const prepare = (entry: SessionMetadata, previous?: IndexEntry) => {
+      if (!merge) return this.#materialize(entry, previous);
+      if (!previous) return this.#materialize(merge(entry, undefined));
+      const { digest: _digest, ...current } = previous;
+      return this.#materialize(merge(entry, current), previous);
+    };
+    const staged = new Map<string, IndexEntry>();
+    const changes = entries.flatMap((entry) => {
+      if (admit && !admit(entry)) return [];
+      const previous = staged.get(entry.id) ?? this.#entries.get(entry.id);
+      const next = prepare(entry, previous);
+      if (next.id !== entry.id || (admit && !admit(next))) return [];
+      staged.set(entry.id, next);
+      return [{ entry, previous, next }];
+    });
+    if (!changes.length) return;
+    this.admitCatalog(changes.map(({ next }) => next));
+    packet: for (const change of changes) {
+      const { entry } = change;
+      let { previous, next } = change;
+      // A synchronous observer can write before the next row. Rebase on that
+      // write rather than restoring a stale digest, tombstone or live overlay.
+      let current = this.#entries.get(entry.id);
+      while (current !== previous) {
+        previous = current;
+        next = prepare(entry, previous);
+        if (next.id !== entry.id || (admit && !admit(next))) continue packet;
+        // Only a reentrant change can make additional evidence eligible here.
+        this.admitCatalog([next]);
+        current = this.#entries.get(entry.id);
+      }
+      // Row observers are synchronous and may retire the publishing instance.
+      if (!admit || admit(next)) this.#publishUpsert(next, previous);
+    }
   }
   upsertMetadata(entry: SessionMetadata): void {
     this.upsert(entry);
   }
   upsert(entry: SessionMetadata): void {
     const previous = this.#entries.get(entry.id);
-    const copy = this.#materialize(entry);
-    this.#edge(entry.id, this.#entries.get(entry.id)?.parentID, true);
-    this.#entries.set(entry.id, copy);
+    this.#publishUpsert(this.#materialize(entry, previous), previous);
+  }
+  #publishUpsert(entry: IndexEntry, previous?: IndexEntry): void {
+    this.#edge(entry.id, previous?.parentID, true);
+    this.#entries.set(entry.id, entry);
     this.#edge(entry.id, entry.parentID);
-    this.published(copy, previous);
-    if (!previous || previous.parentID !== copy.parentID) {
-      this.#topology(entry.id, copy.parentID);
+    this.published(entry, previous);
+    if (!previous || previous.parentID !== entry.parentID) {
+      this.#topology(entry.id, entry.parentID);
     }
   }
   applyDigest(delta: DigestIndexDelta): boolean {

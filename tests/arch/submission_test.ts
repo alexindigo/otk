@@ -16,7 +16,14 @@ const feature = (body: string) => `
 const errors = (body: string) => shellPolicyErrors(path, feature(body));
 
 Deno.test("submission policy rejects direct native admissions in every browser layer", () => {
-  for (const method of ["session.prompt", "session.shell", "session.command"]) {
+  for (
+    const method of [
+      "session.prompt",
+      "session.outbox.enqueue",
+      "session.shell",
+      "session.command",
+    ]
+  ) {
     for (
       const file of [
         "packages/client/new-feature.ts",
@@ -161,28 +168,21 @@ Deno.test("submission policy follows the real client factory rather than a submi
   ) assert(shellPolicyErrors(file, text).length > 0, text);
 });
 
-Deno.test("submission policy covers recursive production sources including all three shipped paths", async () => {
+Deno.test("submission policy covers recursive production sources including the one shipped path", async () => {
   const sources = await productionSources();
   for (const [file, text] of sources) {
     if (!file.endsWith(".css")) {
       assertEquals(shellPolicyErrors(file, text), [], file);
     }
   }
-  for (
-    const file of [
-      "packages/client/session-actions.ts",
-      "packages/ui/features/prompt/shell.ts",
-      "packages/ui/features/prompt/slash.ts",
-    ]
-  ) {
-    const text = sources.get(file)!;
-    const bypass = file.includes("session-actions")
-      ? text.replace(
-        "submission(target, captured, permit)",
-        "counterfeit(target, captured, permit)",
-      )
-      : text.replace(/ctx\.submit\(/g, "counterfeit(");
-    assert(bypass !== text, file);
-    assert(shellPolicyErrors(file, bypass).length > 0, file);
-  }
+  // Every composer send is a ledger record (addendum 1): the enqueue in
+  // session actions is the only browser admission.
+  const file = "packages/client/session-actions.ts";
+  const text = sources.get(file)!;
+  const bypass = text.replace(
+    /submission\(target, group, input\.kind\)/,
+    "counterfeit(target, group, input.kind)",
+  );
+  assert(bypass !== text, file);
+  assert(shellPolicyErrors(file, bypass).length > 0, file);
 });

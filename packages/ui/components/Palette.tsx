@@ -1,24 +1,29 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  commandFailureFacts,
-  errorFeedback,
-  type FailureValue,
-  failureValue,
-} from "@otk/client";
-import FeedbackStatus from "./FeedbackStatus.tsx";
+import { commandHints } from "../keyboard/context.tsx";
+import { tooltip } from "./tooltip.ts";
 import "./Palette.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
+import PaneState from "./PaneState.tsx";
+import FeedbackStatus from "./FeedbackStatus.tsx";
+import { type CatalogOwner, catalogReadFeedback } from "@otk/client";
+import SearchField from "./SearchField.tsx";
 import { selection } from "./selection.ts";
 import SelectionContent from "./SelectionContent.tsx";
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { useCommandPorts } from "../keyboard/context.tsx";
 export default function Palette(
-  props: { onClose(): void },
+  props: {
+    onClose(): void;
+    catalog?(): CatalogOwner<unknown> | undefined;
+    report?(cause: unknown): void;
+    initialFocus?(control: HTMLElement): void;
+  },
 ): import("solid-js").Element {
-  const ports = useCommandPorts(), { commands } = ports;
+  const ports = useCommandPorts();
+  const { commands } = ports;
+  const hints = commandHints(ports);
   const [query, setQuery] = createSignal(""),
-    [revision, setRevision] = createSignal(0),
-    [error, setError] = createSignal<FailureValue>("");
+    [revision, setRevision] = createSignal(0);
   let active = true;
   onSettled(() => {
     const release = commands.subscribe(() => setRevision((n) => n + 1));
@@ -27,91 +32,85 @@ export default function Palette(
       release();
     };
   });
-  // Every row borrows the same discovery snapshot, including while a command
-  // is pending and live context changes invalidate availability.
-  const rows = createMemo(() => {
+  const available = createMemo(() => {
     revision();
-    return commands.list().filter((row) => row.enabled).filter((row) =>
-      `${row.cmd.title} ${row.cmd.category} ${row.cmd.name} ${
-        row.cmd.aliases?.join(" ") ?? ""
-      }`
-        .toLowerCase().includes(query().toLowerCase())
+    return commands.availableCommands();
+  });
+  const status = () =>
+    catalogReadFeedback(props.catalog?.(), "commands", props.report);
+  // Search existing rows; changing the query does not recheck availability.
+  const rows = createMemo(() => {
+    const term = query().toLowerCase();
+    return available().filter((row) =>
+      `${row.title} ${row.category} ${row.name} ${row.aliases?.join(" ") ?? ""}`
+        .toLowerCase().includes(term)
     );
   });
   const invoke = async (id: string) => {
-    const facts = commandFailureFacts({
-      id,
-      title: commands.metadata(id)?.title,
-    });
     try {
       await commands.run(id, undefined, {
         ...commands.context(),
         origin: "palette",
       });
       if (active) props.onClose();
-    } catch (error) {
-      if (ports.failureOwned?.(error)) {
-        if (active) props.onClose();
-        return;
-      }
-      if (active) {
-        setError(
-          failureValue(error, facts),
-        );
-      }
+    } catch {
+      // The command owner reports against its captured invocation.
     }
   };
   return (
     <>
-      <input
+      <SearchField
+        textInput
         name="command-search"
-        aria-label="Find a command"
+        label="Find a command"
         placeholder="Find a command..."
         autofocus
+        inputRef={(control) => props.initialFocus?.(control)}
         value={query()}
-        onInput={(event) => setQuery(event.currentTarget.value)}
+        onQuery={setQuery}
         onKeyDown={(event) => {
           if (event.key === "Enter") {
             event.preventDefault();
             const row = rows()[0];
-            if (row) void invoke(row.cmd.id);
+            if (row) void invoke(row.id);
           }
         }}
       />
       <ScrollRegion as="ul" class="otk-palette-list">
-        <For each={rows()} keyed={(row) => row.cmd.id}>
+        <For each={rows()} keyed={(row) => row.id}>
           {(row) => (
             <li>
               <button
                 type="button"
-                data-command={row().cmd.id}
-                data-command-name={row().cmd.name}
+                {...tooltip(hints.tooltip(row().id))}
+                data-command={row().id}
+                data-command-name={row().name}
                 data-otk-selection="vertical"
                 {...selection({
                   kind: "candidate",
-                  selected: rows()[0]?.cmd.id === row().cmd.id,
+                  selected: rows()[0]?.id === row().id,
                 })}
-                onClick={() => void invoke(row().cmd.id)}
+                onClick={() => void invoke(row().id)}
               >
                 <SelectionContent class="otk-palette-content">
                   <span class="otk-control-grow">
-                    <span class="otk-control-label" title={row().cmd.title}>
-                      {row().cmd.title}
+                    <span class="otk-control-label">
+                      {row().title}
                     </span>
-                    <small>{row().cmd.category}</small>
+                    <small>{row().category}</small>
                   </span>
-                  <kbd>{row().keys.join(" or ")}</kbd>
+                  <kbd>{hints.keys(row().id)}</kbd>
                 </SelectionContent>
               </button>
             </li>
           )}
         </For>
       </ScrollRegion>
-      <Show when={!rows().length}>
-        <p class="otk-muted">No matching commands.</p>
+      <Show when={status()}>
+        {(value) => <FeedbackStatus feedback={value()} compact />}
       </Show>
-      <Show when={error()}>
-        <FeedbackStatus feedback={errorFeedback(error())} />
+      <Show when={!rows().length && !status()}>
+        <PaneState message="No matching commands." />
       </Show>
     </>
   );

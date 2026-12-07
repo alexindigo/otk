@@ -23,7 +23,7 @@ function fixture() {
   const held = Promise.withResolvers<void>(),
     entered = Promise.withResolvers<void>();
   const signals: AbortSignal[] = [];
-  let staged = false, quota = false;
+  let staged = false, quota = false, enqueued = 0;
   const drafts = createDrafts();
   drafts.writer("local/selected")({
     ...emptyDraft(),
@@ -119,7 +119,6 @@ function fixture() {
         parts: [],
       }],
     },
-    siblings: [],
     loading: false,
     paging: false,
     exhausted: true,
@@ -145,7 +144,14 @@ function fixture() {
         parts: [],
       }];
     });
-  f.reply((_server, method) => {
+  f.reply((_server, method, params) => {
+    if (method === "session.outbox.enqueue") {
+      enqueued++;
+      return Promise.resolve({
+        messageID: (params as { messageID: string }).messageID,
+        state: { phase: "admitted" },
+      });
+    }
     if (method === "session.revert") {
       staged = true;
       publish();
@@ -183,10 +189,14 @@ function fixture() {
     quota: (value = true) => {
       quota = value;
     },
+    /** A committing Send: a shell command keeps the browser's branch
+     * preparation (addendum 1). */
+    send: () => actions.send(target, { kind: "shell", command: "ls" }),
+    sent: () => enqueued > 0,
   };
 }
 
-Deno.test("background archive: group and notice Retry share retained capture and publish the same outcome", async () => {
+Deno.test("background archive: copy Retry preserves the captured draft separately from native Retry", async () => {
   const f = fixture();
   f.quota();
   f.held.resolve();
@@ -204,6 +214,8 @@ Deno.test("background archive: group and notice Retry share retained capture and
     errorFeedback(f.history.state.error)?.diagnosticID,
   );
   await f.revertOwner.retry();
+  assertEquals(retries, 0, "Archive failure is not a native mutation failure");
+  await f.history.retryCopy().catch((cause) => f.history.fail(cause));
   assertEquals(retries, 1);
   assertEquals(f.revertOwner.state.phase, "failed");
   assertEquals(
@@ -225,7 +237,7 @@ Deno.test("background archive: group and notice Retry share retained capture and
 
 Deno.test("background archive: held save cannot delay reversible Revert, but committing Send joins it", async () => {
   const f = fixture();
-  let reverted = false, sent = false;
+  let reverted = false;
   const reverting = f.revert().then(() => {
     reverted = true;
   });
@@ -235,18 +247,16 @@ Deno.test("background archive: held save cannot delay reversible Revert, but com
     await turns();
     assert(reverted, "Revert must finish without waiting for the archive save");
     assertEquals(f.values.size, 0);
-    sending = f.actions.submission(target)(() => {
-      sent = true;
-      return Promise.resolve({
-        state: "unconfirmed",
-        reason: "Fixture native receipt has no transcript.",
-      });
-    });
+    sending = f.send();
     await turns();
-    assertEquals(sent, false, "A committing Send must wait for preservation");
+    assertEquals(
+      f.sent(),
+      false,
+      "A committing Send must wait for preservation",
+    );
     f.held.resolve();
     await sending;
-    assert(sent);
+    assert(f.sent());
     assertEquals(
       f.history.state.branches[0].messages[0].source?.preview,
       "Exact source",
@@ -278,7 +288,7 @@ function waitForPermanence(
 }
 Deno.test("background archive: quota failure is FP1-visible before a committing Send can discard history", async () => {
   const f = fixture();
-  let reverted = false, sent = false;
+  let reverted = false;
   const reverting = f.revert().then(() => {
     reverted = true;
   });
@@ -290,18 +300,12 @@ Deno.test("background archive: quota failure is FP1-visible before a committing 
       "Quota cannot turn reversible Revert into a save-before-dispatch operation",
     );
     f.quota();
-    const sending = f.actions.submission(target)(() => {
-      sent = true;
-      return Promise.resolve({
-        state: "unconfirmed",
-        reason: "Fixture native receipt has no transcript.",
-      });
-    });
+    const sending = f.send();
     const canceled = sending.then((outcome) =>
-      assertEquals(outcome.kind, "refused")
+      assertEquals(outcome, { kind: "canceled" })
     );
     await turns();
-    assertEquals(sent, false);
+    assertEquals(f.sent(), false);
     f.held.resolve();
     await waitForPermanence(f.history);
     const feedback = f.history.state.error;
@@ -326,7 +330,11 @@ Deno.test("background archive: quota failure is FP1-visible before a committing 
       f.options.feedback(target).current()?.diagnosticID,
       failure.value.diagnosticID,
     );
-    assertEquals(sent, false, "No silent native commit after archive failure");
+    assertEquals(
+      f.sent(),
+      false,
+      "No silent native commit after archive failure",
+    );
     assertEquals(
       f.drafts.current("local/selected").input,
       "Original unsent draft",
@@ -430,19 +438,12 @@ Deno.test("background archive: background failure follows its target across sele
     assertEquals(f.history.state.error, undefined);
     f.history.select(target);
     assert(f.history.state.error);
-    let sent = false;
-    const sending = f.actions.submission(target)(() => {
-      sent = true;
-      return Promise.resolve({
-        state: "unconfirmed",
-        reason: "Fixture native receipt has no transcript.",
-      });
-    });
+    const sending = f.send();
     const canceled = sending.then((outcome) =>
-      assertEquals(outcome.kind, "refused")
+      assertEquals(outcome, { kind: "canceled" })
     );
     await waitForPermanence(f.history);
-    assertEquals(sent, false);
+    assertEquals(f.sent(), false);
     assert(f.history.state.error);
     f.history.cancelSend(target);
     await canceled;

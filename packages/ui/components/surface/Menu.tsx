@@ -1,19 +1,26 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./Menu.css" with { type: "text" };
-import { type Element, onSettled } from "solid-js";
+import { createMemo, type Element, onSettled } from "solid-js";
 import Popover, {
   type PopoverControl,
   type PopoverOpenReason,
 } from "./Popover.tsx";
+import { focusControl, hasLayoutBox } from "../../keyboard/focus.ts";
+import { menuKeyAllowed } from "../../keyboard/keys.ts";
+import type { UnsettledPaint } from "../Unsettled.tsx";
 
 export default function Menu(props: {
   label: string;
   triggerLabel?: string;
+  tooltip?: string;
   title?: string;
+  titleAction?: (bind: (button: HTMLElement) => void) => Element;
   size?: "content" | "fit";
   place?: "bounds-end";
   trigger?: Element;
   triggerClass?: string;
+  triggerOn?: boolean;
+  triggerUnsettled?: UnsettledPaint;
   class?: string;
   control?(control: PopoverControl): void;
   dismissOnAction?: boolean;
@@ -21,10 +28,19 @@ export default function Menu(props: {
   onOpen?(reason: PopoverOpenReason): void;
   /** An actual pointer/focus transition between rows, never repeated motion. */
   onItemChange?(): void;
+  optionActivation?(button: HTMLButtonElement): boolean;
+  onKeyUp?(event: KeyboardEvent): void;
+  onFocusExit?(): void;
   status?: Element;
   children: Element;
 }): Element {
   let root!: HTMLDivElement, popover!: PopoverControl;
+  let titleButton: HTMLElement | undefined;
+  const titleControl = () =>
+    titleButton instanceof HTMLButtonElement && !titleButton.disabled &&
+      hasLayoutBox(titleButton)
+      ? titleButton
+      : undefined;
   let query = "", typedAt = 0;
   let tracked: HTMLButtonElement | undefined;
   const track = (target: EventTarget | null) => {
@@ -40,22 +56,56 @@ export default function Menu(props: {
     [...root.querySelectorAll<HTMLButtonElement>("button")]
       .filter((button) =>
         !button.disabled && button.closest('[role="menu"]') === root &&
-        !!button.getClientRects().length
+        hasLayoutBox(button)
       );
   const rove = (button: HTMLButtonElement | undefined) => {
     for (const item of items()) {
       item.setAttribute("role", "menuitem");
       item.tabIndex = item === button ? 0 : -1;
     }
-    button?.focus();
+    focusControl(button, { focusVisible: true });
   };
+  const titleAction = createMemo(() => props.titleAction);
+  const titleContent = createMemo(() => {
+    const render = titleAction();
+    return render
+      ? (
+        <div
+          onKeyDown={(event) => {
+            if (event.key !== "Tab" || event.target !== titleControl()) {
+              return;
+            }
+            event.preventDefault();
+            event.stopPropagation();
+            if (event.shiftKey) {
+              const rows = items();
+              const item = rows.find((row) => row.tabIndex === 0) ?? rows[0];
+              if (item) {
+                rove(item);
+                return;
+              }
+            }
+            popover.close(undefined, "keyboard");
+          }}
+        >
+          {render((button) => {
+            titleButton = button;
+          })}
+        </div>
+      )
+      : undefined;
+  });
   return (
     <Popover
       label={props.label}
       triggerLabel={props.triggerLabel}
+      tooltip={props.tooltip}
       title={props.title}
+      titleAction={titleContent()}
       trigger={props.trigger}
       triggerClass={props.triggerClass}
+      triggerOn={props.triggerOn}
+      triggerUnsettled={props.triggerUnsettled}
       size={props.size ?? "content"}
       place={props.place}
       density="menu"
@@ -71,9 +121,10 @@ export default function Menu(props: {
         typedAt = 0;
         tracked = undefined;
         onSettled(() => {
+          const title = reason === "keyboard" ? titleControl() : undefined;
           const first = reason === "keyboard" ? items()[0] : undefined;
           rove(first);
-          if (!first) root.focus();
+          if (!first) focusControl(title ?? root, { focusVisible: !!title });
         });
       }}
       onClose={props.onClose}
@@ -97,12 +148,20 @@ export default function Menu(props: {
         }}
         onPointerMove={(event) => track(event.target)}
         onPointerDown={(event) => track(event.target)}
+        onKeyUp={props.onKeyUp}
+        onFocusOut={(event) => {
+          if (!root.contains(event.relatedTarget as Node | null)) {
+            props
+              .onFocusExit?.();
+          }
+        }}
         onKeyDown={(event) => {
-          if (
-            event.isComposing || event.ctrlKey || event.metaKey || event.altKey
-          ) return;
           const rows = items(),
             at = rows.indexOf(document.activeElement as HTMLButtonElement);
+          const active = rows[at];
+          if (
+            !menuKeyAllowed(event, !!active && props.optionActivation?.(active))
+          ) return;
           if (["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) {
             event.preventDefault();
             event.stopPropagation();
@@ -118,11 +177,22 @@ export default function Menu(props: {
           } else if (event.key === "Enter" || event.key === " ") {
             event.preventDefault();
             event.stopPropagation();
-            if (!event.repeat) rows[at]?.click();
+            if (event.repeat) return;
+            if (event.altKey) {
+              active?.dispatchEvent(
+                new MouseEvent("click", {
+                  altKey: true,
+                  bubbles: true,
+                  cancelable: true,
+                }),
+              );
+            } else active?.click();
           } else if (event.key === "Tab") {
             event.preventDefault();
             event.stopPropagation();
-            popover.close();
+            const title = event.shiftKey ? undefined : titleControl();
+            if (title) focusControl(title, { focusVisible: true });
+            else popover.close(undefined, "keyboard");
           } else if (event.key.length === 1 && event.key !== " ") {
             event.preventDefault();
             event.stopPropagation();

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../support/transcript-publication.ts";
 import { assert, assertEquals } from "@std/assert";
+import { DatabaseSync } from "node:sqlite";
 import { createTranscriptProjection } from "@otk/client";
 import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
 import type { PluginStorage } from "@otk/harness";
@@ -13,6 +15,52 @@ import { waitFor } from "../support/opencode.ts";
 import { resources, withResources } from "../support/resources.ts";
 import { SidecarTest } from "../support/sidecar.ts";
 import { WsClient } from "../support/ws-client.ts";
+
+Deno.test({
+  name:
+    "NT3 current composer selection is not restored from a stale provider switch",
+  ignore: nativeKind !== "opencode-v2-server",
+  fn: () =>
+    withResources("current model pair", async () => {
+      const fake = new FakeLlm();
+      fake.queue({ chunks: ["A completed reply"] });
+      const native = await OpencodeV2Test.start(fake);
+      const target = await native.createSession();
+      const current = { providerID: "fake", id: "scripted" };
+      await native.api.session.switchModel({
+        sessionID: target.nativeID,
+        model: { ...current, variant: "high" },
+      });
+      await native.api.session.switchModel({
+        sessionID: target.nativeID,
+        model: current,
+      });
+      await native.prompt(target.id, "Keep the current provider");
+      await native.api.experimental.session.wait({
+        sessionID: target.nativeID,
+      });
+      // Reproduce migrated/incomplete switch history without changing the
+      // authoritative session or the actual provider used for the turn.
+      using db = new DatabaseSync(native.db);
+      assert(
+        db.prepare(
+          "UPDATE session_message SET data=json_set(data,'$.model.providerID','other-provider') WHERE session_id=? AND type='model-switched'",
+        ).run(target.nativeID).changes > 0,
+      );
+      const applied = await native.api.session.get({
+        sessionID: target.nativeID,
+      });
+      assertEquals(applied.model?.providerID, current.providerID);
+      const sidecar = await SidecarTest.start(native);
+      const ws = new WsClient(sidecar.url);
+      await ws.connect(native.directory, target.id);
+      const page = await ws.rpc<MessagePage>("session.messages", {
+        sessionID: target.id,
+      });
+      assertEquals(page.prompt?.model, { provider: "fake", model: "scripted" });
+      assertEquals(page.prompt?.variant, applied.model?.variant);
+    }),
+});
 
 Deno.test({
   name: "FX25 one native selection failure follows its queued causal prompt",
@@ -47,7 +95,7 @@ Deno.test({
         prompt.id,
       );
       const projection = createTranscriptProjection();
-      projection.replace(snapshot.items);
+      projection.reset(snapshot.items);
       assert(
         projection.state.replyIDs.indexOf(prompt.id) <
           projection.state.replyIDs.indexOf(`reply:${prompt.id}`),
@@ -89,6 +137,7 @@ async function observe(
       harness: config.harness,
       messages: config.messages,
     },
+    testPublication(config.messages),
     undefined,
     (error) => errors.push(error),
   );
@@ -104,7 +153,7 @@ async function observe(
     content: (_id, op) => projection.apply(op),
   });
   adapter.core.subscriptions(sid, 1);
-  projection.replace((await adapter.core.listMessages(sid, {})).items);
+  projection.reset((await adapter.core.listMessages(sid, {})).items);
   return { adapter, projection, connections, errors };
 }
 /** The application route: pages come from the app/worker SQL sequence
@@ -141,7 +190,7 @@ async function application(native: OpencodeV2Test, sid: string) {
   const first = await page(), from = ws.frames.length;
   const projection = () => {
     const live = createTranscriptProjection();
-    live.replace(first.items);
+    live.reset(first.items);
     for (const frame of ws.frames.slice(from)) {
       if (frame.t === "content" && frame.sessionID === sid) {
         live.apply(frame.event);
@@ -247,8 +296,8 @@ Deno.test({
       const titles = observed.projection().map((m) => part(m)).flatMap(
         (p) => p?.kind === "external" ? [p.activity?.title] : [],
       );
-      assert(titles.includes("Switched variant to high"));
-      assert(titles.includes("Switched variant to Default"));
+      assert(titles.includes("Switched variant to high (fake/scripted)"));
+      assert(titles.includes("Switched variant to Default (fake/scripted)"));
       assert(titles.includes(`Moved to ${native.directory}/destination`));
     }),
 });

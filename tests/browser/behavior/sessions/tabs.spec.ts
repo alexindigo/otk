@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { newSessionInTask } from "../../pages/crumbs.ts";
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import { prompt } from "../../pages/transcript.ts";
-import { activity, collapsed, visibleOnScreen } from "../../pages/sessions.ts";
+import {
+  activity,
+  collapsed,
+  sessionContext,
+  visibleOnScreen,
+} from "../../pages/sessions.ts";
 
 test.describe("task tabs", () => {
   test.use({ profile: "contract-sessions-tabs" });
@@ -18,7 +25,7 @@ test.describe("task tabs", () => {
       await openSession(state, page, root);
       const assertTask = async () => {
         await expect(page.locator(`[data-tab="${helper}"]`)).toHaveCount(0);
-        await expect(page.locator(`[data-tab="${root}"]`)).toHaveAttribute(
+        await expect(page.locator('[data-tab="discovered"]')).toHaveAttribute(
           "aria-selected",
           "true",
         );
@@ -39,7 +46,7 @@ test.describe("task tabs", () => {
       const project = page.locator(
         `.otk-project-row[data-project=${JSON.stringify(state.directory)}]`,
       );
-      await project.locator(".otk-project-attention").click();
+      await project.locator(".otk-sidebar-lamp-action").click();
       await expect(page).toHaveURL(new RegExp(`${helper}$`));
       await assertTask();
       await openSession(state, page, "tstv1-atmosphera");
@@ -59,7 +66,7 @@ test.describe("task tabs", () => {
         await page.locator(".otk-task-new").click();
         await page.locator("input[name=taskName]").fill(name);
         await page.locator("dialog button[type=submit]").click();
-        await expect(page.locator("dialog")).toHaveCount(0);
+        await expect(page.locator("dialog[open]")).toHaveCount(0);
       }
       const tasks = await state.product("tasks.list", {
           directory: state.directory,
@@ -68,11 +75,13 @@ test.describe("task tabs", () => {
         exec = tasks.find((t) => t.name === "Execution")!;
       await state.product("tasks.sessions", {
         id: exec.id,
-        sessions: ["tstv1-otk", "tstv1-second"],
+        sessions: ["tstv1-otk", "tstv1-second", ...exec.sessions],
       });
       await activity(state, "tstv1-helper", "hold");
       await activity(state, "tstv1-nested", "hold");
-      await page.locator(`[data-tab="${exec.id}"]`).click();
+      // The new task's first session is its remembered member (D86).
+      // Open the separately assigned original root to exercise its transcript.
+      await openSession(state, page, "tstv1-otk");
       await expect(page.locator("[data-crumb=tstv1-otk]")).toHaveAttribute(
         "aria-current",
         "page",
@@ -89,7 +98,13 @@ test.describe("task tabs", () => {
         "0.125",
       );
       await expect(page.locator(".otk-context-meter")).not.toContainText("%");
-      await expect(page.locator(".otk-context-bar")).toHaveCount(0);
+      await expect(page.locator(".otk-context-meter")).toHaveAttribute(
+        "data-limit-phase",
+        "unknown",
+      );
+      await expect(page.locator(".otk-context-bar")).toBeVisible();
+      await expect(page.locator(".otk-context-bar"))
+        .not.toHaveAttribute("aria-valuenow", /.+/);
       await page.locator('[data-session="tstv1-helper"]').click();
       await expect(page).toHaveURL(/tstv1-otk\/tstv1-helper$/);
       await expect(page.locator("[data-crumb=tstv1-nested]")).toHaveCount(0);
@@ -119,14 +134,12 @@ test.describe("task tabs", () => {
         "aria-current",
         "page",
       );
-      await page.locator("textarea[name=prompt]").fill("Keep the task draft");
+      await promptBox(page).fill("Keep the task draft");
       await page.locator(`[data-tab="${plan.id}"]`).click();
       await expect(page).not.toHaveURL(/tstv1-second$/);
       await page.locator(`[data-tab="${exec.id}"]`).click();
-      await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-        "Keep the task draft",
-      );
-      await page.locator("textarea[name=prompt]").fill("");
+      await expectPrompt(promptBox(page), "Keep the task draft");
+      await promptBox(page).fill("");
       await state.product("tasks.rename", { id: exec.id, name: "Build" });
       await expect(page.locator(`[data-tab="${exec.id}"]`)).toContainText(
         "Build",
@@ -158,53 +171,72 @@ test.describe("task tabs", () => {
       await openSession(state, page, "tstv1-otk");
       await activity(state, "tstv1-helper", "release");
       await activity(state, "tstv1-nested", "release");
-      // D66/D58: human seen does not replace a parent delivery receipt.
+      // D76: acknowledging a finish retires attention, not an explicit open.
+      const helper = "tstv1-helper", nested = "tstv1-nested";
       const helpers = page.locator(
-        "[data-session=tstv1-helper], [data-session=tstv1-nested]",
+        `[data-session=${helper}], [data-session=${nested}]`,
       );
       await expect(helpers.locator(".otk-status-light[data-state=finished]"))
         .toHaveCount(2);
-      await expect(page.locator(
-        "[data-crumb=tstv1-helper], [data-crumb=tstv1-nested]",
-      )).toHaveCount(0);
-      await page.getByRole("button", { name: /^Subagents:/ })
-        .click();
-      await expect(page.locator("[data-subagent]")).toHaveCount(2);
+      // D67: the active ancestry is root-only, inside the D104 row of
+      // Open sessions plus the current crumb. D101 retains Open helpers there.
+      const path = page.locator('[data-crumb][data-crumb-path="true"]');
+      await expect.poll(() =>
+        path.evaluateAll((items) =>
+          items.map((item) => item.getAttribute("data-crumb"))
+        )
+      ).toEqual(["tstv1-otk"]);
+      // D101: both were explicitly opened above, so each is retained once
+      // in the task row, independently of the selected ancestry path.
+      const retained = page.locator(
+        `[data-crumb=${helper}], [data-crumb=${nested}]`,
+      );
+      await expect(retained).toHaveCount(2);
+      const pill = page.getByRole("button", { name: /^Subagents:/ });
+      await expect(pill).toHaveAccessibleName("Subagents: 2 finished");
+      await pill.click();
+      const menu = page.getByRole("menu", { name: "Subagents" });
+      const agent = (id: string) => menu.locator(`[data-subagent=${id}]`);
+      await expect(agent(helper)).toBeVisible();
+      await expect(agent(nested)).toBeVisible();
       const finishes = await state.product("sessions.finishes", {});
-      for (const sessionID of ["tstv1-helper", "tstv1-nested"]) {
-        await state.product("sessions.seen", {
-          sessionID,
-          terminal: finishes[sessionID],
-        });
-      }
+      await state.product("sessions.seen", {
+        sessionID: helper,
+        terminal: finishes[helper],
+      });
+      await expect(pill).toHaveAccessibleName(
+        "Subagents: 1 finished, 1 opened",
+      );
+      await expect(agent(helper)).toBeVisible();
+      await expect(agent(nested)).toBeVisible();
+      await state.controller.call("scenario", {
+        lease: state.lease.lease,
+        action: "release",
+        target: "trail-delivery",
+        sessionID: nested,
+      });
       await expect(helpers.locator(".otk-status-light[data-state=finished]"))
         .toHaveCount(0);
-      await expect(page.locator(
-        "[data-subagent=tstv1-helper], [data-subagent=tstv1-nested]",
-      )).toHaveCount(2);
-      for (const sessionID of ["tstv1-helper", "tstv1-nested"]) {
-        await state.controller.call("scenario", {
-          lease: state.lease.lease,
-          action: "release",
-          target: "trail-delivery",
-          sessionID,
-        });
-      }
-      await expect(
-        page.locator(
-          "[data-subagent=tstv1-helper], [data-subagent=tstv1-nested]",
-        ),
-      ).toHaveCount(0);
+      await expect(pill).toHaveAccessibleName("Subagents: 2 opened");
+      await expect(agent(nested)).toBeVisible();
+      await expect(retained).toHaveCount(2);
+      // D91: neither parent delivery nor Clear closes an explicitly opened helper.
+      await expect(page.getByRole("button", { name: "Clear finished" }))
+        .toHaveCount(0);
+      await expect(menu.locator("[data-subagent]")).toHaveCount(2);
+      await page.keyboard.press("Escape");
       await expect(
         page.locator("[data-tab=tstv1-helper], [data-tab=tstv1-nested]"),
       )
         .toHaveCount(0);
-      await page.locator(".otk-new-session").click();
-      await expect(page.locator("[data-crumb]")).toHaveCount(1);
+      await newSessionInTask(page).click();
+      await expect(path).toHaveCount(1);
+      await expect(path).toHaveAttribute("aria-current", "page");
+      await expect(retained).toHaveCount(2);
       await expect.poll(async () =>
         (await state.product("tasks.list", { directory: state.directory }))
           .find((t) => t.id === exec.id)!.sessions
-      ).toHaveLength(3);
+      ).toHaveLength(4);
       await page.reload();
       await expect(page.locator(".otk-tab-open").first()).toHaveAttribute(
         "data-tab",
@@ -232,27 +264,40 @@ test.describe("task tabs", () => {
     const task = await state.product("tasks.create", {
       directory: state.directory,
       name: "Long chain",
-      sessions: ids,
+      sessions: [ids[0]],
     });
+    // D104: "If its child parent is opened - it is expected."
+    for (const sessionID of ids.slice(0, -1)) {
+      await state.product("sessions.opened", { sessionID, opened: true });
+    }
     for (const id of ids.slice(1)) await activity(state, id, "hold");
     await page.setViewportSize({ width: 900, height: 1000 });
     await page.goto(`${state.url}/#/local/tstv1-otk/tstv1-chain-8`);
     const chip = page.getByRole("button", {
       name: /^Subagents:/,
     });
+    const trail = page.locator(".otk-trail");
+    const current = trail.locator('[data-crumb][aria-current="page"]');
     await expect(chip).toBeVisible();
-    await expect(page.locator("[data-crumb]:visible")).toHaveCount(10);
-    await expect(page.locator("[data-fit-mode]").first()).toHaveAttribute(
+    // WP9 keeps every D67 ancestor navigable when compact titles cannot fit.
+    await expect(trail.locator("a[data-crumb]")).toHaveCount(ids.length);
+    await expect(trail.locator("[data-fit-mode]")).toHaveAttribute(
       "data-fit-mode",
-      "compact",
+      "scroll",
     );
+    await expect(current).toHaveAttribute("data-crumb", "tstv1-chain-8");
+    await expect(current).toBeInViewport({ ratio: 0.99 });
+    await current.focus();
+    await page.keyboard.press("Shift+Tab");
+    await expect(trail.locator("[data-crumb=tstv1-chain-7]")).toBeFocused();
     await chip.click();
-    const choice = page.locator(".otk-subagents [data-subagent]")
-      .nth(1);
-    const id = await choice.getAttribute("data-subagent");
-    expect(ids).toContain(id);
+    const id = "tstv1-chain-6";
+    const choice = page.getByRole("menu", { name: "Subagents" }).locator(
+      `[data-subagent="${id}"]`,
+    );
     await choice.locator(".otk-subagent-name").click();
     await expect(page).toHaveURL(new RegExp(`${id}$`));
+    await expect(current).toHaveAttribute("data-crumb", id);
     await expect(page.locator(`[data-tab="${task.id}"]`)).toHaveAttribute(
       "aria-selected",
       "true",
@@ -263,12 +308,12 @@ test.describe("task tabs", () => {
       "",
     );
     await chip.click();
-    await expect(page.locator(`[data-subagent="${id}"] .otk-lamp-shape`))
+    await expect(choice.locator(".otk-lamp-shape"))
       .toHaveCSS("display", "block");
   });
 });
 
-test.describe("phantom ownership", () => {
+test.describe("Discovered ownership", () => {
   test.use({ profile: "contract-sessions-phantom" });
   test(
     "sessions.axiom-three-mandatory-phantoms-inactive-rail-collapsed-reload",
@@ -293,18 +338,11 @@ test.describe("phantom ownership", () => {
       for (let reload = 0; reload < 2; reload++) {
         if (reload) await page.reload();
         await collapsed(page);
-        for (
-          const [id, status] of [["tstv1-otk", "working"], [
-            "tstv1-blocked",
-            "blocked",
-          ], ["tstv1-finished", "finished"]]
-        ) {
-          await visibleOnScreen(
-            page.locator(
-              `[data-tab=${id}] .otk-status-light[data-state=${status}]`,
-            ),
-          );
-        }
+        await visibleOnScreen(
+          page.locator(
+            '[data-tab="discovered"] .otk-status-light[data-state=blocked]',
+          ),
+        );
         const light = page.locator(
           `[data-project=${
             JSON.stringify(state.directory)
@@ -329,53 +367,35 @@ test.describe("phantom ownership", () => {
       await activity(state, "tstv1-otk", "hold");
       await openSession(state, page, "tstv1-preview-a");
       await expect(
-        page.locator(".otk-tab[data-preview=true] [data-tab=tstv1-preview-a]"),
+        page.locator('[data-tab="discovered"][aria-selected=true]'),
       ).toBeVisible();
       await openSession(state, page, "tstv1-preview-b");
       await expect(page.locator("[data-tab=tstv1-preview-a]")).toHaveCount(0);
-      await visibleOnScreen(page.locator("[data-tab=tstv1-otk]"));
-      await expect(page.locator("[data-tab=tstv1-preview-b]")).toHaveCSS(
+      await visibleOnScreen(page.locator('[data-tab="discovered"]'));
+      await expect(page.locator('[data-tab="discovered"]')).toHaveCSS(
         "font-style",
         "normal",
       );
-      await expect(page.locator("[data-tab=tstv1-preview-b]")).toHaveAttribute(
+      await expect(page.locator('[data-tab="discovered"]')).toHaveAttribute(
         "aria-selected",
         "true",
       );
-      await expect(page.locator("[data-tab=tstv1-otk]")).toHaveAttribute(
-        "aria-selected",
-        "false",
-      );
-      await expect(page.locator("[data-tab=tstv1-otk]")).toHaveCSS(
-        "font-style",
-        "italic",
-      );
-      await state.controller.call("scenario", {
-        lease: state.lease.lease,
-        action: "hold",
-        sessionID: "tstv1-preview-b",
-        target: "tabs-pin",
-      });
-      await expect(
-        page.locator(".otk-tab[data-kind=task]").filter({
-          hasText: "preview-b",
-        }),
-      ).toBeVisible();
+      await expect(page.locator('[data-tab="discovered"] .otk-status-light'))
+        .toHaveAttribute("data-state", "working");
+      await expect(page.locator(".otk-tab[data-kind=task]")).toHaveCount(0);
       await openSession(state, page, "tstv1-double");
-      await page.locator("[data-tab=tstv1-double]").dblclick();
-      await expect(
-        page.locator(".otk-tab[data-kind=task]").filter({ hasText: "double" }),
-      ).toBeVisible();
+      await page.locator('[data-tab="discovered"]').dblclick();
+      await expect(page.locator(".otk-tab[data-kind=task]")).toHaveCount(0);
       await openSession(state, page, "tstv1-send");
-      await prompt(page, "Promote by sending");
-      await expect(
-        page.locator(".otk-tab[data-kind=task]").filter({ hasText: "send" }),
-      ).toBeVisible();
-      await expect(page.locator("textarea[name=prompt]")).toHaveValue("");
+      await prompt(page, "Send without a task");
+      await expectPrompt(promptBox(page), "");
+      await expect(page.locator(".otk-tab[data-kind=task]")).toHaveCount(0);
       await openSession(state, page, "tstv1-pin");
-      const task =
-        (await state.product("tasks.list", { directory: state.directory }))
-          .find((t) => t.name === "send")!;
+      const task = await state.product("tasks.create", {
+        directory: state.directory,
+        name: "Send",
+        sessions: ["tstv1-send"],
+      });
       await state.product("tasks.addSession", {
         id: task.id,
         sessionID: "tstv1-pin",
@@ -386,9 +406,9 @@ test.describe("phantom ownership", () => {
           .find((t) => t.id === task.id)!
           .sessions,
       ).toContain("tstv1-pin");
-      await page.locator("[data-tab=tstv1-otk]").click();
+      await openSession(state, page, "tstv1-otk");
       await activity(state, "tstv1-otk", "release");
-      await expect(page.locator("[data-tab=tstv1-otk]")).toHaveAttribute(
+      await expect(page.locator('[data-tab="discovered"]')).toHaveAttribute(
         "aria-selected",
         "true",
       );
@@ -398,7 +418,11 @@ test.describe("phantom ownership", () => {
           0,
       });
       await page.locator(`[data-tab="${task.id}"]`).click();
-      await expect(page.locator("[data-tab=tstv1-otk]")).toHaveCount(0);
+      // D92: quiet sessions remain in Discovered independent of viewing.
+      await visibleOnScreen(page.locator('[data-tab="discovered"]'));
+      await openSession(state, page, "tstv1-otk");
+      await sessionContext(page, "[data-crumb=tstv1-otk]", "session.close");
+      await expect(page.locator('[data-tab="discovered"]')).toBeVisible();
       expect(await state.product("session.get", { sessionID: "tstv1-otk" }))
         .toBeTruthy();
     },

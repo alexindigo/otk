@@ -2,24 +2,30 @@
 import { onCleanup, onSettled, Show } from "solid-js";
 import {
   attachmentFailure,
-  CommandHub,
+  createDisclosures,
+  emptyDraft,
   errorFeedback,
-  failureNote,
+  insertChip,
+  operationFailure,
   presentFailure,
   type SidecarState,
 } from "@otk/client";
+import { solidState } from "../../state/binding.ts";
 import { DEFAULT_PREFS, type PublicFailure } from "@otk/protocol";
 import ProjectInbox from "../../components/ProjectInbox.tsx";
 import ComposerNotice from "../../components/ComposerNotice.tsx";
 import OperationFeedback from "../../components/OperationFeedback.tsx";
 import FeedbackStatus from "../../components/FeedbackStatus.tsx";
 import SessionError from "../../components/SessionError.tsx";
+import { sessionFailurePlacement } from "@otk/client";
 import PaneState from "../../components/PaneState.tsx";
 import FieldFeedback from "../../components/FieldFeedback.tsx";
 import Settings from "../../components/Settings.tsx";
 import ProjectChip from "../../components/ProjectChip.tsx";
 import ToolFrame from "../../components/tools/ToolFrame.tsx";
 import { ToolIcon } from "../../components/ChromeIcons.tsx";
+import PromptPill from "../../components/prompt/PromptPill.tsx";
+import PromptText from "../../components/prompt/PromptText.tsx";
 import Chips from "../../components/prompt/Chips.tsx";
 import Message from "../../components/Message.tsx";
 import { useUiRegistries } from "../../registries/context.tsx";
@@ -27,6 +33,8 @@ import { registerUnknownPart } from "../../components/parts/UnknownPart.tsx";
 import { UnknownPart } from "../../components/parts/UnknownPart.tsx";
 import Toasts from "../../components/Toasts.tsx";
 import { applicationNotifications } from "../../shell/notifications.ts";
+import { CommandProvider } from "../../keyboard/context.tsx";
+import { noticeSessionCommands } from "./notice-session.ts";
 import "./error-surfaces.css" with { type: "text" };
 
 const reason =
@@ -55,12 +63,13 @@ const server: SidecarState = {
   error: connection.text,
   ...{ feedback: connection },
 };
+const target = { sidecarId: "local", sessionID: "opcv2-ses_review" };
 const send = errorFeedback(
   "The model provider refused the request because the account has no remaining credit",
   {
     actionLabel: "Sending prompt",
     target: {
-      sessionID: "opcv2-ses_review",
+      ...target,
       label: "Error presentation review",
     },
     recovery: "Add credit to the provider account before sending again",
@@ -73,9 +82,48 @@ const save = errorFeedback(
     target: { label: "/home/tester/projects/error-presentation-review" },
   },
 )!;
+const unreadable = "unreadable-attachment.txt";
+const attachment = attachmentFailure(
+  "The attachment could not be read",
+  unreadable,
+);
+const attached = ["readable-notes.txt", unreadable].reduce(
+  (current, name) =>
+    insertChip(current, current.input.length, current.input.length, name, {
+      kind: "file",
+      source: "path",
+      path: `/workspace/${name}`,
+    }),
+  { ...emptyDraft(), input: "Keep this draft while the failure is shown. " },
+);
+const oversize = "oversize-attachment.txt";
+const withUpload = insertChip(
+  attached,
+  attached.input.length,
+  attached.input.length,
+  oversize,
+  {
+    kind: "file",
+    source: "upload",
+    name: oversize,
+    mime: "text/plain",
+    dataBase64: "",
+  },
+);
+const draft = {
+  ...withUpload,
+  chips: withUpload.chips.map((chip) =>
+    chip.label === unreadable
+      ? { ...chip, error: attachment }
+      : chip.label === oversize
+      ? { ...chip, validation: "upload-size" as const }
+      : chip
+  ),
+};
 
 /** Production components with controlled failure facts; no duplicate error markup. */
 export default function ErrorSurfaces() {
+  const tree = createDisclosures({ factory: solidState });
   const surface = new URL(location.href).searchParams.get("surface") ?? "main";
   const failureTime = Date.parse("2026-11-20T01:23:00-08:00");
   const clockKnown =
@@ -146,8 +194,9 @@ export default function ErrorSurfaces() {
       </section>
     );
   }
+  const commands = noticeSessionCommands(target);
   const notifications = applicationNotifications({
-    commands: new CommandHub(),
+    commands,
     prefs: () => ({
       ...DEFAULT_PREFS,
       "notify.os": false,
@@ -156,6 +205,13 @@ export default function ErrorSurfaces() {
     selection: () => undefined,
     viewing: () => false,
     entry: () => undefined,
+    locate: ({ session }) =>
+      session
+        ? {
+          project: { name: "Review project", directory: "/workspace" },
+          session: "Error presentation review",
+        }
+        : undefined,
     observeEntries: () => () => {},
     connection: () => {
       throw new Error("No connection acquired");
@@ -170,15 +226,19 @@ export default function ErrorSurfaces() {
     notifications.hub.publish({
       id: "ordinary-review",
       kind: "info",
+      lifetime: "sticky",
       title: "Project saved",
       body: "The selected project name was saved",
       actions: [],
     });
-    notifications.hub.publish({
-      ...failureNote(send)!,
-      id: "error-review",
-      actions: [],
-    });
+    notifications.report(
+      operationFailure(send, { occurrence: "error-review" }),
+    );
+    if (attachment) {
+      notifications.report(
+        operationFailure(attachment, { occurrence: "attachment-review" }),
+      );
+    }
   });
   return (
     <Show
@@ -212,6 +272,7 @@ export default function ErrorSurfaces() {
     >
       <div class="error-review-layout">
         <ProjectInbox
+          disclosure={tree}
           projects={[]}
           duplicateName={() => false}
           servers={[server]}
@@ -226,7 +287,8 @@ export default function ErrorSurfaces() {
             <h2>Error presentation review</h2>
             <ProjectChip
               directory="/home/tester/projects/error-review"
-              feedback={save}
+              name="error-review"
+              pending
             />
           </header>
           <section data-review-region="record">
@@ -268,11 +330,27 @@ export default function ErrorSurfaces() {
               body={() => <p>Command output remains available.</p>}
             />
             <SessionError
-              error="The model provider did not accept this request"
-              target={{
-                sessionID: "opcv2-ses_review",
-                label: "Error presentation review",
-              }}
+              record={sessionFailurePlacement({
+                target: { ...target, label: "Error presentation review" },
+                transcript: { messageIDs: [] },
+                diagnostics: {
+                  revision: 1,
+                  observations: [{
+                    id: "sample-execution",
+                    source: "event",
+                    message: "The model provider did not accept this request",
+                    failure: {
+                      diagnosticID: "sample-execution",
+                      code: "native.execution",
+                      retry: "none",
+                      facts: {
+                        reason:
+                          "The model provider did not accept this request",
+                      },
+                    },
+                  }],
+                },
+              }).sessionRecord}
             />
           </section>
           <section data-review-region="composer">
@@ -285,34 +363,28 @@ export default function ErrorSurfaces() {
                 }}
               />
             </ComposerNotice>
-            <Chips
-              chips={[{
-                id: "readable-attachment",
-                label: "readable-notes.txt",
-                part: {
-                  kind: "file",
-                  source: "path",
-                  path: "/workspace/readable-notes.txt",
-                },
-              }, {
-                id: "attachment",
-                label: "unreadable-attachment.txt",
-                part: {
-                  kind: "file",
-                  source: "path",
-                  path: "/workspace/unreadable-attachment.txt",
-                },
-                error: attachmentFailure(
-                  "The attachment could not be read",
-                  "unreadable-attachment.txt",
-                ),
-              }]}
-              onOpen={() => {}}
-              onRemove={() => {}}
+            <Chips chips={draft.chips} onOpen={() => {}} onRemove={() => {}} />
+            <span id="review-prompt-label">Prompt</span>
+            <PromptText
+              onRepaint={() => {}}
+              editable
+              value={draft}
+              labelID="review-prompt-label"
+              placeholder="Write a prompt"
+              control={() => {}}
+              edit={(_edit, before) => before}
+              caret={() => {}}
+              pill={(chip) => (
+                <PromptPill
+                  chip={chip()}
+                  onOpen={() => {}}
+                  onRemove={() => {}}
+                />
+              )}
+              onPaste={() => {}}
+              onKeyDown={() => {}}
+              onBlur={() => {}}
             />
-            <label>
-              Prompt<textarea value="Keep this draft while the failure is shown." />
-            </label>
             <button type="button">Send</button>
           </section>
         </div>
@@ -335,7 +407,9 @@ export default function ErrorSurfaces() {
           </div>
         </aside>
       </div>
-      <Toasts model={notifications.toast} onMore={() => {}} />
+      <CommandProvider commands={commands}>
+        <Toasts model={notifications.toast} onMore={() => {}} />
+      </CommandProvider>
     </Show>
   );
 }

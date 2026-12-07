@@ -15,11 +15,16 @@ Deno.test("toggle consumers cannot acquire selection marks; shared checkboxes an
   const read = (path: string) =>
     Deno.readTextFile(new URL(`../${path}`, import.meta.url));
   const auto = await read("features/prompt/approvals.tsx");
-  assert(auto.includes("...toggle({"));
-  assert(!/selection\(|SelectionContent|data-otk-selection/.test(auto));
+  const trigger = auto.match(/<Menu\b[\s\S]*?tooltip=/)?.[0];
+  assert(trigger);
+  assert(trigger.includes("triggerOn={on()}"));
+  assert(!/selection\(|SelectionContent|data-otk-selection/.test(trigger));
+  const disclosure = await read("components/Disclosure.tsx");
+  assert(/\.\.\.toggle\(\{\s*on: props\.popup\?\.on/.test(disclosure));
+  assertEquals(toggle({ class: "disclosure" }), { class: "disclosure" });
   const controls = await read("components/PreferenceControls.tsx");
   const binary = controls.match(
-    /<label class="otk-preference-toggle">[\s\S]*?<\/label>/,
+    /<label\s+class=\{\["otk-preference-toggle",[^\]]+\]\}[\s\S]*?<\/label>/,
   )?.[0];
   assert(binary);
   assert(binary.includes("<Checkbox"));
@@ -28,7 +33,12 @@ Deno.test("toggle consumers cannot acquire selection marks; shared checkboxes an
   assert(!/selection\(|data-otk-selection/.test(checkbox));
   assert(!/selection\(|data-otk-selection/.test(binary));
   assert(controls.includes('control().kind === "segmented"'));
-  assert(controls.includes('data-otk-selection="horizontal"'));
+  assert(controls.includes("<ExclusiveSegment"));
+  assert(
+    controls.includes(
+      'data-otk-selection={props.vertical ? "vertical" : "horizontal"}',
+    ),
+  );
   const shell = await read("shell/Shell.tsx");
   for (const match of shell.matchAll(/<button\b[\s\S]*?<\/button>/g)) {
     if (!match[0].includes("aria-expanded=")) continue;

@@ -1,11 +1,31 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { expectPrimaryBlocked } from "../../pages/primary-action.ts";
+import { expectPrompt } from "../../support/prompt.ts";
+import { send, stop } from "../../pages/primary-action.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { isolatedTest } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { messages, prompt, reply, sendPrompt } from "../../pages/composer.ts";
+import { newSessionInTask, seedSessionTask } from "../../pages/crumbs.ts";
+import type { TestState } from "../../fixtures/test-state.ts";
+import {
+  lastProviderUserContent,
+  nativeAssistantReplies,
+  type ProviderRequest,
+} from "../../support/keymap-observation.ts";
 const palette = "dialog[aria-label=Commands][open]";
 const keys = 'dialog[aria-label="Keyboard shortcuts"][open]';
+const enteredPlanReply = "Plan mode reminder acknowledged.";
+const leftPlanReply = "Plan mode exit reminder acknowledged.";
+
+async function expectKeymapRequests(state: TestState, expected: unknown[]) {
+  const { requests, pending, unexpected } = await state.observe<{
+    requests: ProviderRequest[];
+    pending: number;
+    unexpected: number;
+  }>();
+  expect(requests.map(lastProviderUserContent)).toEqual(expected);
+  expect({ pending, unexpected }).toEqual({ pending: 0, unexpected: 0 });
+}
 
 test("menus.palette-project-and-slash-share-native-create-command", {
   tag: ["@menus"],
@@ -13,6 +33,7 @@ test("menus.palette-project-and-slash-share-native-create-command", {
   const seed = await state.native<{ id: string }>("/session", "POST", {
     title: "Command invokers",
   });
+  await seedSessionTask(state, seed.id, "Command invokers task");
   const frames = await wire(page);
   await openSession(state, page, seed.id);
   // Style7 moved shipped navigation into ProjectInbox; its action name is stable.
@@ -26,20 +47,22 @@ test("menus.palette-project-and-slash-share-native-create-command", {
   await expect(page.locator(palette)).toHaveCount(0);
   await expect(prompt(page)).toBeVisible();
   const first = page.url();
-  await page.locator(".otk-project-tabs .otk-new-session").click();
+  await newSessionInTask(page).click();
   await expect(page).not.toHaveURL(first);
   const second = page.url();
   await prompt(page).fill("/new");
   await expect(page.locator(".otk-autocomplete")).toContainText("/new");
   await page.keyboard.press("Enter");
   await expect(page).not.toHaveURL(second);
-  await expect(prompt(page)).toHaveValue("");
+  await expectPrompt(prompt(page), "");
   expect(
     (await state.native<{ directory: string }[]>("/session")).filter((row) =>
       row.directory === state.directory
     ),
   ).toHaveLength(4);
-  expect(frames.sent.filter(({ frame }) => frame.method === "session.create"))
+  expect(
+    frames.sent.filter(({ frame }) => frame.method === "tasks.createSession"),
+  )
     .toHaveLength(3);
 });
 
@@ -76,7 +99,7 @@ test("menus.escape-layer-priority-then-double-escape-native-interrupt", {
     .toHaveLength(0);
   await page.locator(".otk-permission-actions button").first().click();
   await reply(state, page, seed.id, "After permission.");
-  const held = await state.queue(["stream "], "held");
+  const held = await state.queue(["stream\n"], "held");
   await prompt(page).fill("Interrupt this long turn");
   await sendPrompt(page);
   await expect(page.locator(`[data-session="${seed.id}"]`)).toHaveAttribute(
@@ -89,14 +112,13 @@ test("menus.escape-layer-priority-then-double-escape-native-interrupt", {
     }),
   ).toContainText("stream");
   await page.keyboard.press("Escape");
-  await expect(page.locator("[data-interrupt-confirmation]")).toHaveText(
-    "Esc again to interrupt",
-  );
-  // Triage decision 5: an empty draft keeps Send visible, disabled with reason.
-  await expectPrimaryBlocked(
-    page.locator(".otk-prompt button[type=submit]"),
-    "Write a message",
-  );
+  await expect(page.locator("[data-interrupt-confirmation]"))
+    .toHaveAccessibleDescription(
+      /Esc again to interrupt/,
+    );
+  // The empty running composer presents Stop; Escape uses the same owner.
+  await expect(send(page)).toHaveAccessibleName("Stop");
+  await expect(stop(page)).toBeEnabled();
   await page.keyboard.press("Escape");
   await expect(page.locator(`[data-session="${seed.id}"]`)).toHaveAttribute(
     "data-status",
@@ -134,11 +156,14 @@ test("menus.rebind-conflict-save-native-key-reload-and-reset", {
     .toHaveLength(0);
   await page.keyboard.press("Control+j");
   await expect(page.locator('[data-binding="palette.open"] kbd')).toHaveText(
-    "Ctrl+j",
+    "Ctrl+J",
   );
   await expect(page.locator('[data-binding="palette.open"] input')).toHaveCount(
     0,
   );
+  expect((await state.product("prefs.get", {})).keymap).toEqual({
+    "palette.open": "Ctrl+j",
+  });
   await page.keyboard.press("Escape");
   await prompt(page).click();
   await page.keyboard.press("Control+j");
@@ -148,7 +173,7 @@ test("menus.rebind-conflict-save-native-key-reload-and-reset", {
   await expect(prompt(page)).toBeVisible();
   await page.locator(".otk-keys-entry").click();
   await expect(page.locator('[data-binding="palette.open"] kbd')).toHaveText(
-    "Ctrl+j",
+    "Ctrl+J",
   );
   await page.keyboard.press("Escape");
   await prompt(page).click();
@@ -158,13 +183,71 @@ test("menus.rebind-conflict-save-native-key-reload-and-reset", {
   await page.locator(".otk-keys-entry").click();
   await page.locator('[data-binding="palette.open"] button').last().click();
   await expect(page.locator('[data-binding="palette.open"] kbd')).toHaveText(
-    "Mod+k",
+    "Ctrl+K",
   );
+  await expect.poll(async () => (await state.product("prefs.get", {})).keymap)
+    .toEqual({});
   await page.keyboard.press("Escape");
   await prompt(page).click();
   await page.keyboard.press("Control+k");
   await expect(page.locator(palette)).toBeVisible();
   await page.keyboard.press("Escape");
+});
+
+test("settings.composer-tab-modes-and-agent-picker", {
+  tag: ["@menus", "@composer"],
+}, async ({ state, page }) => {
+  const session = await state.native<{ id: string }>("/session", "POST", {
+    title: "Composer Tab setting",
+  });
+  await openSession(state, page, session.id);
+  const text = prompt(page);
+  const agent = (name: string) =>
+    page.getByRole("button", { name: new RegExp(`^Agent: ${name}\\b`) });
+  const settings = page.getByRole("region", { name: "Settings", exact: true });
+  const choice = (name: string) =>
+    settings.getByRole("button", {
+      name: `Tab in the text box: ${name}`,
+      exact: true,
+    });
+  const open = () => page.locator(".otk-settings-entry").click();
+  const close = () =>
+    settings.getByRole("button", { name: "Close settings" }).click();
+  await expect(agent("Build")).toBeVisible();
+  await text.click();
+  await page.keyboard.press("Tab");
+  await expect(agent("Plan")).toBeVisible();
+  await expect(text).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(agent("Build")).toBeVisible();
+  await expect(text).toBeFocused();
+
+  await open();
+  const switching = choice("Switch agent");
+  await expect(switching).toHaveAccessibleDescription(/agent picker/);
+  await switching.click();
+  await page.getByRole("option", { name: "Move focus", exact: true }).click();
+  await expect(choice("Move focus")).toBeVisible();
+  await close();
+  await page.reload();
+  await expect(agent("Build")).toBeVisible();
+  await open();
+  await expect(choice("Move focus")).toBeVisible();
+  await close();
+
+  await expect(agent("Build")).toBeVisible();
+  await text.click();
+  await page.keyboard.press("Tab");
+  await expect(text).not.toBeFocused();
+  await expect(agent("Build")).toBeVisible();
+  await page.keyboard.press("Shift+Tab");
+  await expect(text).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(text).not.toBeFocused();
+  await expect(agent("Build")).toBeVisible();
+  await agent("Build").click();
+  await page.getByRole("option", { name: /^Plan\b/ }).click();
+  await expect(agent("Plan")).toBeVisible();
 });
 
 test("menus.essential-agent-forward-reverse-newline-and-native-selection", {
@@ -175,7 +258,9 @@ test("menus.essential-agent-forward-reverse-newline-and-native-selection", {
   });
   const frames = await wire(page);
   await openSession(state, page, seed.id);
-  await expect(page.locator(".otk-composer-agent")).toHaveText("Build");
+  await expect(page.locator(".otk-composer-agent:not([inert] *)")).toHaveText(
+    "Build",
+  );
   await prompt(page).click();
   for (
     const [key, agent] of [["Tab", "Plan"], ["Shift+Tab", "Build"], [
@@ -184,33 +269,50 @@ test("menus.essential-agent-forward-reverse-newline-and-native-selection", {
     ]]
   ) {
     await page.keyboard.press(key);
-    await expect(page.locator(".otk-composer-agent")).toHaveText(agent);
+    await expect(page.locator(".otk-composer-agent:not([inert] *)")).toHaveText(
+      agent,
+    );
   }
-  await state.queue(["Selected plan replied."]);
-  await prompt(page).pressSequentially("Use the selected agent");
+  const v2 = state.controller.info!.version.startsWith("2.");
+  const selectedPrompt = "Use the selected agent";
+  const selectedReply = "Selected plan replied.";
+  // V2 sends the separate reminder first, when the prompt is submitted.
+  if (v2) await state.queue([enteredPlanReply]);
+  await state.queue([selectedReply]);
+  await prompt(page).pressSequentially(selectedPrompt);
   await page.keyboard.press("Shift+Enter");
-  await expect(prompt(page)).toHaveValue("Use the selected agent\n");
+  await expectPrompt(prompt(page), `${selectedPrompt}\n`);
   expect((await state.observe<{ requests: unknown[] }>()).requests)
     .toHaveLength(0);
   await sendPrompt(page);
-  await reply(state, page, seed.id, "Selected plan replied.");
+  await reply(state, page, seed.id, selectedReply);
   expect(
-    frames.sent.find(({ frame }) => frame.method === "session.prompt")!.frame
-      .params!.agent,
+    frames.sent.find(({ frame }) => frame.method === "session.outbox.enqueue")!
+      .frame.params!.agent,
   ).toBe("plan");
-  expect(
-    (await messages(state, seed.id)).some((row) =>
-      row.info.role ===
-        (state.controller.info!.version.startsWith("2.")
-          ? "assistant"
-          : "user") &&
-      row.info.agent === "plan"
-    ),
-  ).toBe(true);
+  const native = await messages(state, seed.id);
+  if (v2) {
+    expect(nativeAssistantReplies(native)).toEqual([
+      { text: enteredPlanReply, agent: "plan" },
+      { text: selectedReply, agent: "plan" },
+    ]);
+  } else {
+    expect(
+      native.some((row) =>
+        row.info.role === "user" && row.info.agent === "plan"
+      ),
+    ).toBe(true);
+  }
   await prompt(page).click();
   await page.keyboard.press("Shift+?");
-  await expect(prompt(page)).toHaveValue("?");
+  await expectPrompt(prompt(page), "?");
   await expect(page.locator(keys)).toHaveCount(0);
+  if (v2) {
+    await expectKeymapRequests(state, [
+      expect.stringContaining("You are in Plan mode."),
+      `${selectedPrompt}\n`,
+    ]);
+  }
 });
 
 isolatedTest.describe("configured primary order", () => {
@@ -233,14 +335,20 @@ isolatedTest.describe("configured primary order", () => {
       ]);
       const frames = await wire(page);
       await openSession(state, page, seed.id);
-      await expect(page.locator(".otk-composer-agent")).toHaveText("Plan");
-      await state.queue(["Default plan replied."]);
-      await prompt(page).fill("Keep the backend default");
+      await expect(page.locator(".otk-composer-agent:not([inert] *)"))
+        .toHaveText("Plan");
+      const v2 = state.controller.info!.version.startsWith("2.");
+      const defaultPrompt = "Keep the backend default";
+      const defaultReply = "Default plan replied.";
+      if (v2) await state.queue([enteredPlanReply]);
+      await state.queue([defaultReply]);
+      await prompt(page).fill(defaultPrompt);
       await sendPrompt(page);
-      await reply(state, page, seed.id, "Default plan replied.");
+      await reply(state, page, seed.id, defaultReply);
       expect(
-        frames.sent.find(({ frame }) => frame.method === "session.prompt")!
-          .frame.params!.agent,
+        frames.sent.find(({ frame }) =>
+          frame.method === "session.outbox.enqueue"
+        )!.frame.params!.agent,
       ).toBe("plan");
       await prompt(page).click();
       for (
@@ -250,20 +358,34 @@ isolatedTest.describe("configured primary order", () => {
         ]]
       ) {
         await page.keyboard.press(key);
-        await expect(page.locator(".otk-composer-agent")).toHaveText(agent);
+        await expect(page.locator(".otk-composer-agent:not([inert] *)"))
+          .toHaveText(agent);
       }
-      await state.queue(["Cycled build replied."]);
-      await prompt(page).pressSequentially("Send the cycled agent");
+      const cycledPrompt = "Send the cycled agent";
+      const cycledReply = "Cycled build replied.";
+      if (v2) await state.queue([leftPlanReply]);
+      await state.queue([cycledReply]);
+      await prompt(page).pressSequentially(cycledPrompt);
       await sendPrompt(page);
-      await reply(state, page, seed.id, "Cycled build replied.");
-      expect(
-        (await messages(state, seed.id)).filter((row) =>
-          row.info.role ===
-            (state.controller.info!.version.startsWith("2.")
-              ? "assistant"
-              : "user")
-        ).map((row) => row.info.agent),
-      ).toEqual(["plan", "build"]);
+      await reply(state, page, seed.id, cycledReply);
+      const native = await messages(state, seed.id);
+      if (v2) {
+        await expectKeymapRequests(state, [
+          expect.stringContaining("You are in Plan mode."),
+          defaultPrompt,
+          expect.stringContaining("You are NO LONGER in Plan mode."),
+          cycledPrompt,
+        ]);
+        expect(nativeAssistantReplies(native)).toEqual([
+          { text: enteredPlanReply, agent: "plan" },
+          { text: defaultReply, agent: "plan" },
+          { text: leftPlanReply, agent: "build" },
+          { text: cycledReply, agent: "build" },
+        ]);
+      } else {
+        const users = native.filter((row) => row.info.role === "user");
+        expect(users.map((row) => row.info.agent)).toEqual(["plan", "build"]);
+      }
     },
   );
 });

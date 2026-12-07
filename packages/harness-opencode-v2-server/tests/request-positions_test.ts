@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assertEquals } from "@std/assert";
 import type { MessagePolicy } from "@otk/protocol";
 import { Transcript } from "../transcript.ts";
@@ -34,6 +35,7 @@ Deno.test("V2 unanchored failure is one retained record after existing native hi
 
 const native = "ses_positions", sid = ids.encode(native);
 const policy: MessagePolicy = {
+  bridgepages: 4,
   prefetchms: 10000,
   prefetchbytes: 100000,
   coolms: 1000,
@@ -51,6 +53,7 @@ function fixture(latest: () => number | undefined) {
   const cutoffs = new Map<string, number>();
   const content: unknown[] = [];
   const transcript = new Transcript({
+    publication: testPublication(),
     requests,
     client: () => {
       throw new Error("No native body read expected for an unviewed session");

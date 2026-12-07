@@ -22,6 +22,7 @@ export interface NativeFixture {
   readonly url: string;
   readonly db: string;
   readonly discoveryEnv: Record<string, string>;
+  modelCatalog?(): Promise<{ url: string; pid: number; stop(): Promise<void> }>;
   createSession(title?: string): Promise<{ id: string; nativeID: string }>;
   listSessions(limit?: number): Promise<{ id: string; nativeID: string }[]>;
   readSession(id: string): Promise<unknown>;

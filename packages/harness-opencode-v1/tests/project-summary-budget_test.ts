@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assertEquals } from "@std/assert";
 import { SessionIndex } from "@otk/harness";
 import { cfg, fixture } from "../../../tests/support/config.ts";
@@ -41,7 +42,7 @@ test("@load @transport project activity reconciliation reads stay constant with 
     let ready = false, reads = 0;
     const adapter = new OpencodeV1Adapter(
       settings,
-      undefined,
+      testPublication(settings.messages),
       (input, options) => {
         const url = new URL(String(input));
         if (url.pathname === "/global/health") {

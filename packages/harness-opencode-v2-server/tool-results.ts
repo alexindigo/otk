@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { Block, ToolResult } from "@otk/protocol";
+import { type Block, toolImagePartID, type ToolResult } from "@otk/protocol";
 import { markdown } from "@otk/content";
-import { fileLanguage } from "./language.ts";
+import { fileLanguage } from "@otk/content";
 import { join } from "@std/path";
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value)
@@ -32,6 +32,7 @@ export function toolContent(
   content: readonly unknown[] | undefined,
   input: Record<string, unknown>,
   metadata: Record<string, unknown>,
+  owner?: { messageID: string; toolID: string },
 ): ToolResult | undefined {
   if (!content?.length) return;
   if (content.length === 1 && record(content[0]).type === "text") {
@@ -43,7 +44,7 @@ export function toolContent(
       metadata,
     );
   }
-  const blocks = content.flatMap((item): Block[] => {
+  const blocks = content.flatMap((item, ordinal): Block[] => {
     const value = record(item);
     if (value.type === "text" && typeof value.text === "string") {
       const result = toolResult(
@@ -71,7 +72,18 @@ export function toolContent(
         ...(mime.startsWith("image/")
           ? [{
             b: "paragraph" as const,
-            inline: [{ i: "image" as const, src: value.uri, alt: name }],
+            inline: [{
+              i: "image" as const,
+              src: value.uri,
+              alt: name,
+              ...(owner &&
+                /^(?:data:image\/|media:[a-f0-9]{64}$)/i.test(value.uri) && {
+                picture: {
+                  messageID: owner.messageID,
+                  partID: toolImagePartID(owner.toolID, ordinal),
+                },
+              }),
+            }],
           }]
           : []),
       ];

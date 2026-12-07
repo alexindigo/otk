@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../support/transcript-publication.ts";
+import { markdown } from "@otk/content";
 import { derivedValue } from "@otk/protocol";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import {
@@ -31,12 +33,14 @@ function adapter(
   content: (id: string, op: ContentOp) => void = () => {},
 ) {
   const config = cfg(), errors: unknown[] = [];
+  let connections = 0;
   const value = new OpencodeV2ServerAdapter(
     {
       serviceFile: native.serviceFile,
       harness: config.harness,
       messages: config.messages,
     },
+    testPublication(config.messages),
     undefined,
     (error) => errors.push(error),
   );
@@ -44,9 +48,12 @@ function adapter(
   return {
     value,
     errors,
+    connections: () => connections,
     start: () =>
       value.core.start({
-        connection: () => {},
+        connection: (state) => {
+          if (state === "connected") connections++;
+        },
         indexReset: () => {},
         indexUpsert: () => {},
         indexRemove: () => {},
@@ -71,10 +78,9 @@ Deno.test({
   fn: () =>
     withResources("V2 live transcript", async () => {
       const fake = new FakeLlm();
-      fake.queue({
-        chunks: ["start ", "one ", "two ", "three ", "four ", "five ", "done"],
-        delay: 350,
-      });
+      // D131: publish a complete line before the deliberate mid-reply cut.
+      const line = "start one two three four five\n", tail = "done";
+      const reply = fake.queueStepped({ chunks: [line, tail] });
       const native = await OpencodeV2Test.start(fake),
         target = await native.createSession(),
         projection = createTranscriptProjection();
@@ -82,20 +88,26 @@ Deno.test({
       await a.start();
       a.value.core.subscriptions(target.id, 1);
       const page = await a.value.core.listMessages(target.id, {});
-      projection.replace(page.items);
+      projection.reset(page.items);
       await native.prompt(target.id, "live transcript fixture");
+      reply.next();
       await waitFor(() => body(projection.messages()), (text) =>
-        text.includes("one"), 30000);
+        text.includes(line.trimEnd()), 30000);
+      const before = a.connections();
       native.proxy.disconnect();
+      reply.next();
       await completed(native, target.id);
+      await waitFor(a.connections, (generation) =>
+        generation > before, 30000);
+      const blocks = JSON.stringify(markdown(line + tail));
       await waitFor(() =>
         body(projection.messages()), (value) =>
-        value.includes("start one two three four five done"), 30000);
+        value.includes(blocks), 30000);
       const final = await a.value.core.listMessages(target.id, {});
-      projection.replace(final.items);
+      projection.reset(final.items);
       assert(
         body(projection.messages()).includes(
-          "start one two three four five done",
+          blocks,
         ),
       );
       assertEquals(timelinePrompts(projection.messages()).length, 1);
@@ -142,7 +154,7 @@ Deno.test({
       await a.start();
       a.value.core.subscriptions(target.id, 1);
       const initial = await a.value.core.listMessages(target.id, {});
-      projection.replace(initial.items);
+      projection.reset(initial.items);
       await native.prompt(target.id, "read note.txt");
       await completed(native, target.id);
       await waitFor(
@@ -243,7 +255,7 @@ Deno.test({
       assertEquals(timelinePrompts(all).length, 7);
       assertEquals(new Set(all.map((m) => m.id)).size, all.length);
       const projection = createTranscriptProjection();
-      projection.replace([...all].reverse());
+      projection.reset([...all].reverse());
       assertEquals(projection.state.messageIDs, all.map((m) => m.id));
       const boundary = all.find((m) =>
         m.role === "user" && body([m]).includes("prompt-4")

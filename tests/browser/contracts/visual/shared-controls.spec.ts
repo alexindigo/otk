@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectBrowserOperationDiagnostic } from "../../pages/otk-notice.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 test.use({ profile: "contract-messages-public-ui" });
@@ -121,8 +122,13 @@ test(
     await page.locator("[data-ready]").click();
     const calls = await page.locator("[data-calls]").textContent();
     await field.click();
-    await expect(page.locator(".otk-visual-settings [role=alert]")).toHaveText(
-      /OTK has no further details/,
+    await expectBrowserOperationDiagnostic(
+      page,
+      /Saving .*failed/,
+      "Preferences are not ready yet",
+    );
+    await expect(page.locator(".otk-visual-settings [role=alert]")).toHaveCount(
+      0,
     );
     await expect(field).toBeChecked();
     await expect(page.locator("[data-calls]")).toHaveText(calls!);
@@ -184,6 +190,7 @@ test(
     });
     await expect(input).toBeVisible();
     const original = await input.elementHandle();
+    const feedback = page.locator(".otk-crumb-feedback");
     await input.click();
     await page.keyboard.press("Control+a");
     const text = "abcdefghijklmnopqrstuvwxyz1234";
@@ -204,34 +211,42 @@ test(
       );
       await expect(page.locator('[data-crumb="tstv1-independent-6"]'))
         .toBeVisible();
-      const g = await input.evaluate((el) => {
+      // 2.185 keeps the edit's description target mounted, but reserves
+      // no layout space and publishes no reason for a valid draft.
+      await expect(feedback).toHaveCount(1);
+      await expect(feedback).toHaveText("");
+      await expect(feedback).toHaveCSS("display", "none");
+      const inside = await input.evaluate((el) => {
         const row = document.querySelector(".otk-breadcrumb-row")!,
           r = row.getBoundingClientRect(),
-          i = el.getBoundingClientRect(),
-          feedback = document.getElementById(
-            el.getAttribute("aria-describedby")!,
-          )!,
-          f = feedback.getBoundingClientRect();
-        return {
-          inside: i.top >= r.top - 1 && i.bottom <= r.bottom + 1,
-          feedbackVisible: f.top >= r.bottom - 1 && f.height >= 20,
-        };
+          i = el.getBoundingClientRect();
+        return i.top >= r.top - 1 && i.bottom <= r.bottom + 1;
       });
-      expect(g.inside && g.feedbackVisible).toBe(true);
+      expect(inside).toBe(true);
     }
+    const crumb = page.locator('[data-crumb="tstv1-independent-4"]');
     await page.keyboard.press("Enter");
-    await expect(input).toHaveAttribute("readonly", "");
+    // Issue 2.122: the same slot switches to the submitted pending title,
+    // then restores the confirmed title with a separate failure notice.
+    await expect(input).toHaveCount(0);
+    await expect(crumb.locator(".otk-rename-pending")).toHaveText(text);
     await page.locator("[data-reject-chip]").evaluate((el) =>
       (el as HTMLElement).click()
     );
-    await expect(page.getByRole("alert")).toBeVisible();
-    await expect(input).toHaveValue(text);
-    expect(
-      await page.getByRole("alert").evaluate((el) => {
-        const r = el.getBoundingClientRect();
-        return document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)
-          ?.closest("[role=alert]") === el;
-      }),
-    ).toBe(true);
+    const notice = await expectBrowserOperationDiagnostic(
+      page,
+      "Renaming session failed",
+      "Refused rename",
+    );
+    await expect(crumb.locator(".otk-rename-pending")).toHaveCount(0);
+    // The rejected edit retains its target but not an editor or inline error.
+    await expect(input).toHaveCount(0);
+    await expect(feedback).toHaveCount(1);
+    await expect(feedback).toHaveText("");
+    await expect(feedback).toHaveCSS("display", "none");
+    await expect(crumb).toHaveAccessibleName(
+      "Independent session 4 with a long title",
+    );
+    await notice.close.click({ trial: true });
   },
 );

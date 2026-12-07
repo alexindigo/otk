@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createSignal, onCleanup } from "solid-js";
 import { CommandHub, RequestLifetimes } from "@otk/client";
+import { useDisclosures } from "../../components/Disclosure.tsx";
 import {
   DEFAULT_PREFS,
   type FormRequest,
@@ -14,19 +15,25 @@ import {
 } from "../../registries/session.tsx";
 import { registerQuestionTakeover } from "../../components/QuestionDock.tsx";
 import { registerPermissionTakeover } from "../../components/PermissionDock.tsx";
-import { registerFormTakeover } from "../../components/FormDock.tsx";
+import { registerFormTakeover } from "../../features/forms.tsx";
 import ComposerTakeovers from "../../components/ComposerTakeovers.tsx";
 import "./request-lifetime.css" with { type: "text" };
 import { CommandProvider } from "../../keyboard/context.tsx";
 import { registerAttentionCommands } from "../../shell/commands/attention.ts";
 export default function RequestLifetimeScene() {
-  const kind = new URL(location.href).searchParams.get("kind") ?? "question";
+  const params = new URL(location.href).searchParams;
+  const kind = params.get("kind") ?? "question";
   const [dirty, setDirty] = createSignal(false);
   const [revision, setRevision] = createSignal(0),
     [connected, setConnected] = createSignal(true),
     [sent, setSent] = createSignal(0),
     [inventoryFailed, failInventory] = createSignal(false);
-  const owner = new RequestLifetimes();
+  const disclosures = useDisclosures();
+  const owner = new RequestLifetimes(
+    undefined,
+    (scope) => disclosures?.retire({ scope }),
+    "fixture",
+  );
   onCleanup(owner.subscribe(() => setRevision((value) => value + 1)));
   const q: QuestionRequest = {
     id: "input",
@@ -45,7 +52,11 @@ export default function RequestLifetimeScene() {
     kind: "bash",
     title: "Probe",
     detail: { kind: "bash", command: "echo probe" },
-    patterns: ["echo probe"],
+    patterns: params.get("patterns") === "0"
+      ? []
+      : params.get("patterns") === "2"
+      ? ["echo probe", "pwd"]
+      : ["echo probe"],
     alwaysPatterns: [],
     time: 1,
   };
@@ -98,10 +109,7 @@ export default function RequestLifetimeScene() {
     rpc: send as SessionPorts["rpc"],
     directory: () => Promise.resolve("/repo"),
     act: (action) => action(),
-    submit: async (action) => {
-      await action(undefined, () => {}, "msg_fixture");
-      return { kind: "committed", messageID: "msg_fixture" };
-    },
+    send: () => Promise.resolve({ kind: "accepted", messageID: "msg_fixture" }),
     history: () => Promise.resolve([]),
     attachments: (parts) => Promise.resolve(parts),
   };

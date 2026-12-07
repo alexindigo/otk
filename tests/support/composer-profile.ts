@@ -16,6 +16,7 @@ export function composerProfile(profile: Profile) {
   if (
     [
       "composer-pickers",
+      "delayed-native-read",
       "composer-applied",
       "composer-selection",
       "composer-plan",
@@ -45,18 +46,29 @@ export function composerProfile(profile: Profile) {
               },
             },
             plain: { name: "Plain model", release_date: "2026-10-16" },
+            ...(profile === "composer-pickers"
+              ? {
+                panoramic: {
+                  name:
+                    "Panoramic reasoning model with a deliberately long catalog label for the independent composer toolbar",
+                  release_date: "2026-10-15",
+                },
+              }
+              : {}),
           },
       },
     };
-    options.config = {
-      agent: {
-        reviewer: {
-          mode: "primary",
-          description: "Review changes",
-          color: "#12abEF",
+    if (profile !== "delayed-native-read") {
+      options.config = {
+        agent: {
+          reviewer: {
+            mode: "primary",
+            description: "Review changes",
+            color: "#12abEF",
+          },
         },
-      },
-    };
+      };
+    }
     if (profile === "composer-applied") {
       options.config = {
         default_agent: "reviewer",
@@ -123,7 +135,7 @@ export function composerProfile(profile: Profile) {
       ? "---\ndescription: Attachment probe\n---\nReview every attachment: $ARGUMENTS"
       : profile === "composer-long-command"
       ? "---\ndescription: Long fixture command\n---\nLONG-COMMAND $ARGUMENTS"
-      : "---\ndescription: Fixture project command\n---\nCOMMAND-FIXTURE $ARGUMENTS";
+      : "---\ndescription: Export fixture data\n---\nCOMMAND-FIXTURE $ARGUMENTS";
   }
   if (profile === "composer-commands") {
     files[".opencode/skills/canary/SKILL.md"] =

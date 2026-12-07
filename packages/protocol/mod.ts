@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+export { instanceLabel } from "./instance-label.ts";
+export * from "./peers.ts";
 export * from "./catalogs.ts";
 export * from "./catalogs/codecs.ts";
 export * from "./catalogs/models.ts";
@@ -23,12 +25,19 @@ export * from "./inbox.ts";
 export * from "./entity-state.ts";
 export * from "./project-placement.ts";
 export * from "./supervision.ts";
+export * from "./entity-transitions.ts";
 export * from "./messages.ts";
+export * from "./transcript-paint.ts";
 export * from "./models.ts";
 export * from "./usage.ts";
 export * from "./prefs.ts";
 export * from "./preferences.ts";
 export * from "./rpc.ts";
+export * from "./prompt-outbox.ts";
+export * from "./prompt-ledger.ts";
+export * from "./selection-plan.ts";
+export * from "./handoff-deferral.ts";
+export * from "./storage-reconciliation.ts";
 export * from "./session-tree.ts";
 export * from "./session-hierarchy.ts";
 export * from "./tab-groups.ts";
@@ -37,6 +46,8 @@ export * from "./view.ts";
 export * from "./session-id.ts";
 export * from "./version.ts";
 export * from "./transcript.ts";
+export { reduceMessage } from "./reduce-message.ts";
+export { retainStreamMessage } from "./stream-last-good.ts";
 export * from "./requests.ts";
 export * from "./request-metadata.ts";
 export * from "./request-features.ts";
@@ -47,4 +58,60 @@ export * from "./forms.ts";
 export * from "./identity.ts";
 export * from "./hash.ts";
 export * from "./project-edit.ts";
+export * from "./providers.ts";
+export * from "./callbacks.ts";
 export * from "./terminals.ts";
+export * from "./local-files.ts";
+export * from "./image-signatures.ts";
+export * from "./task-images.ts";
+export type {
+  ProjectMove,
+  ProjectMoveTarget,
+  ProjectOrderEntry,
+  ProjectOrderFrame,
+} from "./project-order.ts";
+export {
+  type ContainerTemplateStatus,
+  type DesiredExecution,
+  type ExecutionConflict,
+  type ExecutionOwner,
+  type ExecutionOwnerKind,
+  type ExecutionProfile,
+  type ExecutionProfileStatus,
+  type ExecutionScope,
+  type ExecutionSet,
+  type ExecutionSetting,
+  type ExecutionState,
+  OTHER_CONTAINER_PROGRAM,
+  OTHER_PROGRAM_ID,
+  type Program,
+  type ProgramAssign,
+  type ProgramContainer,
+  type ProgramContainerSettings,
+  type ProgramContainerStatus,
+  type ProgramCreate,
+  type ProgramMembership,
+  type ProgramMove,
+  type ProgramsFrame,
+  type ProgramTemplate,
+} from "./programs.ts";
+export type {
+  DesiredSigning,
+  SigningConflict,
+  SigningFrame,
+  SigningKey,
+  SigningKeyRef,
+  SigningPeer,
+  SigningPolicyEntry,
+  SigningPoolEntry,
+  SigningScope,
+  SigningSet,
+  SigningSource,
+  SigningVolunteer,
+} from "./signing.ts";
+export type {
+  CollectionProjectionReceipt,
+  ProgramContainerAction,
+} from "./programs.ts";
+export * from "./saved-branches.ts";
+export * from "./branch-archive-codec.ts";

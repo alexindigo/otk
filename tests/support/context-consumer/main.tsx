@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createSignal, For, onCleanup, Show } from "solid-js";
 import { render } from "@solidjs/web";
+import { consumerNotices } from "../../reuse/ui-consumer/notices.tsx";
 import {
-  age,
   type CommandDefinition,
   CommandHub,
+  createDisclosures,
   SidecarConnection,
 } from "@otk/client";
 import { DEFAULT_PREFS } from "@otk/protocol";
@@ -16,12 +17,14 @@ import {
   contextTarget,
   createUiRegistries,
   DialogHost,
+  DisclosuresProvider,
   DisplayMenu,
   Message,
   ownedCommand,
   ProjectInbox,
   registerOtkThemes,
   registerTextPart,
+  solidState,
   ThemeEngine,
   ThemeRegistry,
   TranscriptContext,
@@ -31,6 +34,7 @@ import "@fontsource/ibm-plex-sans/400.css";
 import "@fontsource/ibm-plex-sans/500.css";
 import "@fontsource/ibm-plex-sans/600.css";
 const themes = new ThemeRegistry();
+const disclosures = createDisclosures({ factory: solidState });
 registerOtkThemes(themes);
 const theme = new ThemeEngine(themes, browserThemeEnvironment(), "otk-dark");
 theme.start();
@@ -140,6 +144,7 @@ function ProjectProbe() {
         Disconnect project
       </button>
       <ProjectInbox
+        disclosure={disclosures}
         projects={[{
           directory: "/probe",
           sidecarId: "probe-sidecar",
@@ -150,7 +155,6 @@ function ProjectProbe() {
           lastVisit: 0,
           status: "none",
           unread: false,
-          visit: age(0, 0),
           ageing: 0,
           sessionIDs: "",
           sessionCount: 0,
@@ -175,7 +179,6 @@ ui.dialogs.register({
       <DisplayMenu
         prefs={DEFAULT_PREFS}
         ready
-        error=""
         onSet={() => Promise.resolve()}
       />
     </>
@@ -395,10 +398,16 @@ function Consumer() {
     </main>
   );
 }
-render(() => (
-  <UiProvider registries={ui}>
-    <CommandProvider commands={commands}>
-      <Consumer />
-    </CommandProvider>
-  </UiProvider>
-), document.getElementById("app")!);
+render(() => {
+  const notices = consumerNotices(commands);
+  return (
+    <UiProvider registries={ui}>
+      <CommandProvider commands={commands} reportOperation={notices.report}>
+        <DisclosuresProvider owner={disclosures}>
+          <Consumer />
+          <notices.Host />
+        </DisclosuresProvider>
+      </CommandProvider>
+    </UiProvider>
+  );
+}, document.getElementById("app")!);

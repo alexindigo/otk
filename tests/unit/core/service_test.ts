@@ -7,8 +7,15 @@ import { join } from "@std/path";
 // @deno-types="npm:@types/ws@8.18.1"
 import WebSocket from "ws";
 import type { Harness } from "@otk/harness";
-import { OtkDb, Prefs, prefsMigrations, requestsMigrations } from "@otk/store";
 import {
+  OtkDb,
+  Prefs,
+  prefsMigrations,
+  requestsMigrations,
+  sessionOwnersMigrations,
+} from "@otk/store";
+import {
+  InstanceRegistry,
   prefsOptions,
   registerPrefs,
   registerSessions,
@@ -39,14 +46,17 @@ test("core service with a composed backend/assets discovers HTTP routes and adve
     archived: false,
   };
   let report: (value: { code: string; message: string }) => void = () => {};
+  const startup = Promise.withResolvers<void>();
+  const adapterEntered = Promise.withResolvers<void>();
   const harness: Harness = {
     core: {
       kind: "external",
       version: "1",
-      start: (sink) => {
+      start: async (sink) => {
         report = (value) => sink.error?.(value);
+        adapterEntered.resolve();
+        await startup.promise;
         sink.connection("connected");
-        return Promise.resolve();
       },
       stop: async () => {},
       subscriptions() {},
@@ -66,27 +76,46 @@ test("core service with a composed backend/assets discovers HTTP routes and adve
   const db = new OtkDb(settings.state.path, [
       prefsMigrations,
       requestsMigrations,
+      sessionOwnersMigrations,
     ], { busyms: 5000 }),
     prefs = new Prefs(db, prefsOptions),
     rpc = new RpcRegistry(harness, db);
   registerSessions(rpc, harness);
   registerPrefs(rpc, harness, prefs);
   const nativeStates: string[] = [];
-  const app = await startCore({
+  let listening: URL | undefined;
+  const starting = startCore({
     cfg: settings,
-    backend: harness,
+    instances: InstanceRegistry.standalone(harness),
     store: db,
     prefs,
     rpc,
     staticRoot: root,
+    diagnostic: (_level, message) => {
+      if (message.startsWith("Listening on ")) {
+        listening = new URL(message.slice("Listening on ".length));
+      }
+    },
     sources: [{
       connection: (state) => nativeStates.push(state),
       listen: () => () => {},
     }],
   });
+  let early: string | undefined;
+  try {
+    await Promise.race([adapterEntered.promise, starting]);
+    if (listening) early = await (await fetch(listening)).text();
+  } finally {
+    startup.resolve();
+  }
+  const app = await starting;
   const base = `http://127.0.0.1:${app.server.addr.port}`;
   let ws: WebSocket | undefined;
   try {
+    assert(
+      early?.includes("Caller assets"),
+      "routes answer before the adapter commits startup",
+    );
     assertEquals(nativeStates, ["connecting", "connected"]);
     const staticPage = await fetch(base + "/");
     assert((await staticPage.text()).includes("Caller assets"));
@@ -101,7 +130,10 @@ test("core service with a composed backend/assets discovers HTTP routes and adve
     assertEquals(
       await spa.text(),
       '<head><base href="../"><script type="application/json" id="otk-bootstrap">' +
-        JSON.stringify({ policy: clientRequestPolicy(settings) }) +
+        JSON.stringify({
+          policy: clientRequestPolicy(settings),
+          build: "df3a787fb7808bfb",
+        }) +
         "</script></head><p>Caller assets</p>",
     );
     const missingApi = await fetch(base + "/api/missing");
@@ -166,7 +198,7 @@ test("core service with a composed backend/assets discovers HTTP routes and adve
     // Q5 adds boundary coverage beside the unchanged coordinated session fields.
     const { load, ...value } = result.outcome
       .result as import("@otk/protocol").RpcResult<"session.get">;
-    assertEquals(value, session);
+    assertEquals(value, { ...session, owner: "standalone" });
     assertEquals(load.id, owned.key);
     assertEquals(load.state, "complete");
     assertEquals(load.scope, {

@@ -9,11 +9,17 @@ import {
   fixturePage,
 } from "../../../tests/support/message-pages.ts";
 import { assert, assertEquals } from "@std/assert";
+import {
+  notificationFailure,
+  operationFailureNote,
+  type OperationReport,
+} from "../failure-features.ts";
 import type {
   ClientFrame,
   ContentOp,
   ContentSession,
   Message,
+  PublicFailure,
   ServerFrame,
 } from "@otk/protocol";
 import { createSession, SidecarConnection } from "../mod.ts";
@@ -47,8 +53,27 @@ function fixture() {
   connection.supports = (capability) =>
     capability === "permissions" || capability === "questions";
   connection.subscribe = () => {};
-  const owner = createSession(() => connection, () => undefined);
-  const reply = (method: string, result: unknown, error?: string) => {
+  const reports: OperationReport[] = [];
+  const owner = createSession(
+    () => connection,
+    () => undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    (report) => {
+      reports.push(report);
+    },
+  );
+  const reply = (
+    method: string,
+    result: unknown,
+    error?: string | PublicFailure,
+  ) => {
     const at = frames.findIndex((frame) => frame.method === method);
     assert(at >= 0, `missing request: ${method}`);
     const frame = frames.splice(at, 1)[0];
@@ -56,7 +81,7 @@ function fixture() {
       connection.rpc,
       frame,
       result,
-      error ? fixtureFailure("fixture") : undefined,
+      typeof error === "string" ? fixtureFailure("fixture") : error,
     );
   };
   let sequence = 0;
@@ -87,6 +112,7 @@ function fixture() {
   owner.open({ sidecarId: "server", sessionID: "s" });
   return {
     owner,
+    reports,
     frames,
     reply,
     event,
@@ -306,7 +332,7 @@ Deno.test("bootstrap resync coalesces with the initial authoritative page instea
   }
 });
 
-Deno.test("a resync-covered initial failure retries the new epoch immediately without concurrent baselines", async () => {
+Deno.test("a superseded initial read requests the new epoch once without a failure", async () => {
   const f = fixture();
   try {
     f.owner.receive("server", {
@@ -317,7 +343,13 @@ Deno.test("a resync-covered initial failure retries the new epoch immediately wi
       f.frames.filter((frame) => frame.method === "session.messages").length,
       1,
     );
-    f.reply("session.messages", undefined, "retired provider epoch");
+    // D139, approved under D136: this is a newer snapshot, not an RPC failure.
+    f.reply("session.messages", {
+      kind: "superseded",
+      owner: { sessionID: "s" },
+      version: { generation: 0, revision: 0 },
+      clock: { epoch: "current", seq: 0 },
+    });
     for (let i = 0; i < 15; i++) await Promise.resolve();
     assertEquals(
       f.frames.filter((frame) => frame.method === "session.messages").length,
@@ -338,12 +370,129 @@ Deno.test("a resync-covered initial failure retries the new epoch immediately wi
     assertEquals(f.owner.state.content.messages.map((message) => message.id), [
       "m",
     ]);
+    assertEquals(f.reports, []);
+    assertEquals(f.owner.state.error, undefined);
   } finally {
     f.owner.stop();
   }
 });
 
-Deno.test("essential transcript publishes independently of failed or held attention and sibling resources", async () => {
+Deno.test("a genuine terminal transcript failure publishes one plain notice", async () => {
+  const f = fixture();
+  try {
+    f.reply("session.messages", undefined, {
+      ...fixtureFailure("session.missing"),
+      retry: "none",
+      facts: { reason: "This conversation is no longer available." },
+    });
+    await f.until(() => !f.owner.state.loading);
+    assertEquals(f.reports.length, 1);
+    const note = operationFailureNote(f.reports[0]);
+    assert(note);
+    assertEquals(
+      notificationFailure(note)?.reason,
+      "This conversation is no longer available.",
+    );
+    assertEquals(
+      f.frames.filter((frame) => frame.method === "session.messages").length,
+      0,
+    );
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("a newest read does not loop on the same superseding authority", async () => {
+  const f = fixture();
+  try {
+    const outcome = {
+      kind: "superseded",
+      owner: { sessionID: "s" },
+      version: { generation: 1, revision: 1 },
+      clock: { epoch: "replacement", seq: 0 },
+    };
+    const flush = async () => {
+      for (let i = 0; i < 30; i++) await Promise.resolve();
+    };
+    f.reply("session.messages", outcome);
+    await flush();
+    assertEquals(
+      f.frames.filter((frame) => frame.method === "session.messages").length,
+      1,
+    );
+    f.reply("session.messages", outcome);
+    await flush();
+    assertEquals(
+      f.frames.filter((frame) => frame.method === "session.messages").length,
+      0,
+    );
+    assertEquals(f.reports, []);
+    assertEquals(f.owner.state.error, undefined);
+    f.owner.receive("server", {
+      t: "transcript.invalidated",
+      sessionID: "s",
+      version: { generation: 1, revision: 2 },
+    });
+    await flush();
+    assertEquals(
+      f.frames.filter((frame) => frame.method === "session.messages").length,
+      1,
+    );
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("retired older cursor reacquires the head without clearing its visible message", async () => {
+  const f = fixture();
+  const version = { generation: 1, revision: 0 };
+  const clock = { epoch: "current", seq: 0 };
+  const observed: boolean[] = [];
+  try {
+    f.reply("session.messages", {
+      ...fixturePage("s", [message], undefined, info),
+      older: "old-cursor",
+    });
+    await f.until(() => f.owner.state.content.messages[0]?.id === message.id);
+    const release = f.owner.subscribe(() =>
+      observed.push(
+        f.owner.state.content.messages.some(({ id }) => id === message.id),
+      )
+    );
+    const pending = f.owner.older();
+    assertEquals(
+      f.frames.find((frame) => frame.method === "session.messages")?.params,
+      {
+        sessionID: "s",
+        before: "old-cursor",
+      },
+    );
+    f.reply("session.messages", {
+      kind: "superseded",
+      owner: { sessionID: "s" },
+      version,
+      clock,
+    });
+    await pending;
+    const newest = f.frames.find((frame) =>
+      frame.method === "session.messages"
+    );
+    assert(newest);
+    assertEquals(newest.params, { sessionID: "s" });
+    f.reply("session.messages", {
+      ...fixturePage("s", [message], undefined, info, clock),
+      version,
+    });
+    await f.until(() => f.owner.transcript?.state.version?.generation === 1);
+    release();
+    assert(observed.length > 0 && observed.every(Boolean));
+    assertEquals(f.reports, []);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("essential transcript publishes independently of failed or held attention reads", async () => {
   const f = fixture();
   try {
     f.reply("session.messages", fixturePage("s", [message], undefined, info));
@@ -356,13 +505,12 @@ Deno.test("essential transcript publishes independently of failed or held attent
       op: "question.upsert",
       request: { id: "live", sessionID: "s", questions: [] },
     });
-    f.reply("question.list", []);
-    f.reply("session.children", undefined, "siblings offline");
     await f.until(() =>
       !!f.owner.state.error &&
       f.owner.state.error.failure?.reason ===
         "OTK has no further details"
     );
+    f.reply("question.list", []);
     assertEquals(
       f.owner.state.content.questions.map((question) => question.id),
       ["live"],

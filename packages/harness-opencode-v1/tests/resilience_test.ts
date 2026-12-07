@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { opencodeV1SessionID as ids } from "../ids.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { requireCapability, SessionIndex } from "@otk/harness";
 import type { ContentOp } from "@otk/protocol";
-import { StreamBuffers } from "@otk/content";
 import { emptyContent, reduce } from "@otk/client";
 import { IndexStore } from "../../../core/index/store.ts";
 import { cfg, fixture } from "../../../tests/support/config.ts";
@@ -69,7 +69,7 @@ async function recording(
   const connections: string[] = [],
     ops: { id: string; op: ContentOp }[] = [],
     resyncs: string[] = [];
-  const index = new IndexStore(), buffers = new StreamBuffers();
+  const index = new IndexStore(), buffers = testPublication(settings.messages);
   let resets = 0, streams = 0;
   const fetcher: typeof fetch = (input, options) => {
     const url = new URL(String(input));
@@ -693,7 +693,8 @@ test("reconnect takes one replacement checkpoint despite more deltas and authori
   let reads = 0, collections = 0, inFlight = 0, maximum = 0;
   let release!: () => void;
   const held = new Promise<void>((resolve) => release = resolve);
-  let text = "Before reconnect";
+  const checkpoint = "Before reconnect\nHeld tail";
+  let text = checkpoint;
   const record = await recording((url, options) => {
     if (/\/message$/.test(url.pathname)) {
       collections++;
@@ -753,9 +754,9 @@ test("reconnect takes one replacement checkpoint despite more deltas and authori
     assertEquals(maximum, 1);
     assertEquals(collections, 0);
     assertEquals(
-      record.buffers.size,
-      0,
-      "HTTP snapshot invented an appendable seed",
+      record.buffers.source("part", "opcv1-root", "msg_live"),
+      checkpoint,
+      "The replacement checkpoint retains all acquired text",
     );
     const rendered = () =>
       record.ops.filter(({ id }) => id === "opcv1-root").reduce(
@@ -788,6 +789,13 @@ test("reconnect takes one replacement checkpoint despite more deltas and authori
     });
     await record.drain();
     for (let i = 0; i < 50; i++) delta();
+    record.send("message.part.delta", {
+      sessionID: "root",
+      messageID: "msg_live",
+      partID: "part",
+      field: "text",
+      delta: "\n",
+    });
     await record.drain();
     await new Promise((resolve) => setTimeout(resolve, 120));
     assertEquals(reads, 1);

@@ -1,6 +1,25 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { OtkDb } from "@otk/store";
 import { isSessionID } from "@otk/protocol";
+import type { InstanceRuntime } from "../instances.ts";
+
+/** Boot-time transition, not a permission to infer ownership from a codec. */
+export type SessionReferenceUpgrade = Readonly<{
+  owner: string;
+  kind: string;
+  run(store: OtkDb, owner: InstanceRuntime): void | Promise<void>;
+}>;
+
+/** The historic unscoped reference tables describe the legacy host transition. */
+export function createOpencodeV1Upgrade(
+  legacy: (value: string) => string,
+): SessionReferenceUpgrade {
+  return {
+    owner: "host",
+    kind: "opencode-v1",
+    run: createSessionReferenceUpgrade(legacy),
+  };
+}
 
 interface UpgradeOptions {
   /** Provider transitions cannot infer browser-side server ownership from native IDs. */
@@ -102,10 +121,12 @@ export function createSessionReferenceUpgrade(
       options.checkpoint?.("task_sessions");
 
       db.exec(
-        "CREATE TABLE session_ref_seen (user TEXT NOT NULL, session TEXT NOT NULL, time INTEGER NOT NULL, terminal INTEGER NOT NULL, PRIMARY KEY(user,session))",
+        "CREATE TABLE session_ref_seen (user TEXT NOT NULL, session TEXT NOT NULL, time INTEGER NOT NULL, terminal INTEGER NOT NULL, opened INTEGER NOT NULL, open_generation INTEGER NOT NULL, opened_at INTEGER, PRIMARY KEY(user,session))",
       );
       const seen = db.prepare(
-        "INSERT INTO session_ref_seen VALUES(?,?,?,?) ON CONFLICT(user,session) DO UPDATE SET time=MAX(time,excluded.time),terminal=MAX(terminal,excluded.terminal)",
+        `INSERT INTO session_ref_seen VALUES(?,?,?,?,?,?,?) ON CONFLICT(user,session) DO UPDATE SET
+         time=MAX(time,excluded.time),terminal=MAX(terminal,excluded.terminal),opened=MAX(opened,excluded.opened),open_generation=MAX(open_generation,excluded.open_generation),
+         opened_at=COALESCE(MAX(opened_at,excluded.opened_at),opened_at,excluded.opened_at)`,
       );
       for (const row of db.prepare("SELECT * FROM session_seen").all()) {
         seen.run(
@@ -113,10 +134,13 @@ export function createSessionReferenceUpgrade(
           convert(String(row.session), "session_seen.session"),
           row.time,
           row.terminal,
+          row.opened,
+          row.open_generation,
+          row.opened_at,
         );
       }
       db.exec(
-        "DELETE FROM session_seen; INSERT INTO session_seen SELECT * FROM session_ref_seen; DROP TABLE session_ref_seen",
+        "DELETE FROM session_seen; INSERT INTO session_seen(user,session,time,terminal,opened,open_generation,opened_at) SELECT user,session,time,terminal,opened,open_generation,opened_at FROM session_ref_seen; DROP TABLE session_ref_seen",
       );
       options.checkpoint?.("session_seen");
 

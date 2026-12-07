@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assertEquals } from "@std/assert";
-import { SessionIndex } from "@otk/harness";
+import { type DigestPort, SessionIndex } from "@otk/harness";
 import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
+import type { SessionMetadata } from "@otk/protocol";
 import type { V2Event } from "../stream.ts";
+import { metadata, type SessionFacts } from "../metadata.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { bounded, tempDir, test } from "../../../tests/support/resources.ts";
 
-async function fixture() {
+async function fixture(options?: {
+  digest: DigestPort;
+  retainedSessions: string[];
+  publish(entry: SessionMetadata): void;
+}) {
   const root = await tempDir("dispatch-lag-"), settings = cfg();
   const index = new SessionIndex(), calls: string[] = [], events: string[] = [];
   const permissionPublications: { id: string; ancestors: string[] }[] = [];
@@ -83,8 +90,11 @@ async function fixture() {
   const diagnostics: unknown[] = [];
   const adapter = new OpencodeV2ServerAdapter(
     { serviceFile, harness: settings.harness, messages: settings.messages },
+    testPublication(settings.messages),
     undefined,
     (error) => diagnostics.push(error),
+    undefined,
+    options?.digest,
   );
   const original = adapter.transcript.event.bind(adapter.transcript);
   adapter.transcript.event = async (event) => {
@@ -93,6 +103,7 @@ async function fixture() {
   };
   await adapter.core.start({
     index,
+    retainedSessions: options?.retainedSessions,
     connection() {},
     indexReset() {},
     indexRemove: (id) => index.remove(id),
@@ -109,6 +120,7 @@ async function fixture() {
     indexUpsert: (entry) => {
       publications++;
       index.upsertMetadata(entry);
+      options?.publish(entry);
     },
   });
   index.upsertMetadata({
@@ -159,6 +171,80 @@ async function fixture() {
     },
   };
 }
+
+test("V2 resync never publishes older legacy proof over newer explicit ambiguity", async () => {
+  const parent: SessionFacts = {
+    id: "ses_parent",
+    projectID: "project",
+    location: { directory: "/repo" },
+    time: { created: 1, updated: 2 },
+  };
+  const child: SessionFacts = {
+    ...parent,
+    id: "ses_child",
+    parentID: parent.id,
+    time: { ...parent.time, idle: 10 },
+    runID: "msg_idle",
+    outcome: "succeeded",
+    legacyAcknowledgement: { terminal: 10, runID: "msg_idle" },
+  };
+  const control = { ...child, id: "ses_history_only" };
+  const reads: string[] = [];
+  const receipts: unknown[] = [];
+  const digest = {
+    start: () => Promise.resolve(),
+    stop: () => Promise.resolve(),
+    release() {},
+    read(kind: string, input: { after?: string; ids?: string[] }) {
+      reads.push(kind);
+      if (kind === "supervision.terminals") {
+        return Promise.resolve(
+          input.after ? [] : [metadata(child), metadata(control)],
+        );
+      }
+      if (kind === "opcv2.sessions") {
+        return Promise.resolve([
+          parent,
+          { ...child, legacyAcknowledgement: null },
+        ].filter((row) => input.ids!.includes(`opcv2-${row.id}`)));
+      }
+      if (kind === "supervision.deliveries") {
+        return Promise.resolve({ updates: [] });
+      }
+      if (kind === "supervision.delivered") return Promise.resolve([]);
+      throw new Error(`Unexpected digest read: ${kind}`);
+    },
+  } as unknown as DigestPort;
+  const f = await fixture({
+    digest,
+    retainedSessions: [`opcv2-${child.id}`],
+    publish(entry) {
+      if (entry.id === `opcv2-${child.id}`) {
+        receipts.push(entry.activity?.legacyAcknowledgement);
+      }
+    },
+  });
+  try {
+    assertEquals(reads.slice(0, 3), [
+      "supervision.terminals",
+      "supervision.terminals",
+      "opcv2.sessions",
+    ]);
+    assertEquals(
+      f.index.getMetadata(`opcv2-${control.id}`)?.activity
+        ?.legacyAcknowledgement,
+      control.legacyAcknowledgement,
+    );
+    assertEquals(
+      f.index.getMetadata(`opcv2-${child.id}`)?.activity?.legacyAcknowledgement,
+      null,
+    );
+    assertEquals(receipts, [null]);
+  } finally {
+    await f.close();
+  }
+});
+
 async function until(check: () => boolean) {
   const end = performance.now() + 5000;
   while (!check()) {

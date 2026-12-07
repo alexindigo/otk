@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertThrows } from "@std/assert";
-import { createTabs } from "./supervision-fixture.ts";
+import { createTabs, fixtureEntries } from "./supervision-fixture.ts";
 import { createSessionTree, sessionTree } from "../session-tree.ts";
 import type {
   InboxSnapshot,
@@ -71,7 +71,14 @@ Deno.test("state changes and recency ticks never reorder strip or right-bar grou
     assertEquals(f.ids(), ["a", "b"]);
     assertEquals(f.tabs.tasks().map((t) => t.id), ["a", "b"]);
     assertEquals(
-      sessionTree(f.entries, f.inbox.tasks, "/p", "", ["/p"], f.ids()).filter(
+      sessionTree(
+        fixtureEntries(f.entries, f.inbox.tasks),
+        f.inbox.tasks,
+        "/p",
+        "",
+        ["/p"],
+        f.ids(),
+      ).filter(
         (g) => g.id,
       ).map((g) => g.id),
       ["a", "b"],
@@ -113,13 +120,13 @@ Deno.test("explicit saved task moves reorder both borrowers, arrivals append and
     assertEquals(f.ids(), ["b", "a", "c"]);
     f.inbox.tasks = f.inbox.tasks.filter((t) => t.id !== "a");
     f.update();
-    assertEquals(f.ids(), ["b", "c"]);
+    assertEquals(f.ids(), ["b", "c", "discovered"]);
   } finally {
     f.tabs.stop();
   }
 });
 
-Deno.test("phantom tabs seed immutable creation order, never newest activity", () => {
+Deno.test("Discovered stays last and retains all its roots when activity changes", () => {
   const f = fixture();
   try {
     f.tabs.stop();
@@ -134,10 +141,12 @@ Deno.test("phantom tabs seed immutable creation order, never newest activity", (
       entries: f.entries.toReversed(),
       inbox: f.inbox,
     });
-    assertEquals(tabs.tabs().map((t) => t.id), ["a", "b"]);
+    assertEquals(tabs.tabs().map((t) => t.id), ["discovered"]);
+    assertEquals(tabs.discovered()?.count, 2);
     f.entries[1].timeUpdated = 999999;
     tabs.update({ directory: "/p", entries: f.entries, inbox: f.inbox });
-    assertEquals(tabs.tabs().map((t) => t.id), ["a", "b"]);
+    assertEquals(tabs.tabs().map((t) => t.id), ["discovered"]);
+    assertEquals(tabs.discovered()?.status, "blocked");
     tabs.stop();
   } finally {
     f.tabs.stop();
@@ -148,7 +157,9 @@ Deno.test("native page refreshes keep sibling creation order while explicit memb
   const f = fixture(), tree = createSessionTree();
   try {
     const rows = () =>
-      tree.rows(f.entries, [], "/p").filter((row) => row.kind === "session")
+      tree.rows(fixtureEntries(f.entries, []), [], "/p").filter((row) =>
+        row.kind === "session"
+      )
         .map((row) => row.id);
     assertEquals(rows(), ["a", "b"]);
     f.entries.reverse();
@@ -162,9 +173,8 @@ Deno.test("native page refreshes keep sibling creation order while explicit memb
       order: 0,
     }];
     assertEquals(
-      tree.rows(f.entries, f.inbox.tasks, "/p").filter((row) =>
-        row.kind === "session"
-      ).map((row) => row.id),
+      tree.rows(fixtureEntries(f.entries, f.inbox.tasks), f.inbox.tasks, "/p")
+        .filter((row) => row.kind === "session").map((row) => row.id),
       ["b", "a"],
     );
   } finally {

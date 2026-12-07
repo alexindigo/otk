@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { DigestPort } from "@otk/harness";
 import type { OtkDb } from "@otk/store";
-import { createSessionReferenceUpgrade } from "./session-ids.ts";
+import type { InstanceRuntime } from "../instances.ts";
+import {
+  createSessionReferenceUpgrade,
+  type SessionReferenceUpgrade,
+} from "./session-ids.ts";
 
 const object = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
@@ -60,14 +64,20 @@ function receipt(
   }
 }
 export function createOpencodeV2Upgrade(
-  digest: DigestPort,
+  digest: Pick<DigestPort, "start" | "read" | "stop">,
   codec: {
     source(value: string): string | undefined;
     target(native: string): string;
   },
   signal = new AbortController().signal,
-): (store: OtkDb) => Promise<void> {
-  return async (store) => {
+): SessionReferenceUpgrade {
+  // This is a takeover of the legacy host, not a V2-provider-wide upgrade.
+  return { owner: "host", kind: "opencode-v2-server", run };
+
+  async function run(
+    store: OtkDb,
+    owner: InstanceRuntime,
+  ) {
     const db = store.connection;
     if (
       db.prepare(
@@ -110,7 +120,7 @@ export function createOpencodeV2Upgrade(
       }
     }
     if (!candidates.size) return;
-    await digest.start();
+    await owner.startBeforeCore("digest", digest);
     const proof = await digest.read("opcv2.upgrade", {
       ids: [...candidates].map((id) => codec.source(id)!),
     }, { owner: "upgrade:opencode-v2", priority: "user", signal });
@@ -153,5 +163,5 @@ export function createOpencodeV2Upgrade(
         }
       },
     })(store);
-  };
+  }
 }

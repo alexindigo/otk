@@ -28,6 +28,7 @@ export function registerTranscriptPreferences(
     default: true,
     validate: booleanPreference,
     label: "Expand file changes by default",
+    description: "Open file-change details automatically in the transcript.",
     display: {
       order: 5,
       control: { kind: "toggle", onValue: false, offValue: true },
@@ -43,6 +44,7 @@ export function registerTranscriptPreferences(
     default: true,
     validate: booleanPreference,
     label: "Show cost",
+    description: "Include cost in the conversation's usage summaries.",
     display: { order: 7, control: { kind: "toggle" } },
   });
   registry.register({
@@ -57,6 +59,7 @@ export function registerTranscriptPreferences(
     default: true,
     validate: booleanPreference,
     label: "Show successful tool rows",
+    description: "Include successful tool calls in the transcript.",
     display: { order: 2, control: { kind: "toggle" } },
     settings: {
       group: "transcript-visibility",
@@ -69,6 +72,7 @@ export function registerTranscriptPreferences(
     default: true,
     validate: booleanPreference,
     label: "Conceal markup",
+    description: "Hide markup delimiters in rendered conversation text.",
     display: { order: 3, control: { kind: "toggle" } },
   });
   registry.register({
@@ -76,6 +80,7 @@ export function registerTranscriptPreferences(
     default: true,
     validate: booleanPreference,
     label: "Show results for unrecognized tools",
+    description: "Include raw results for tools without a dedicated display.",
     display: { order: 4, control: { kind: "toggle" } },
     settings: {
       group: "transcript-visibility",
@@ -88,6 +93,7 @@ export function registerTranscriptPreferences(
     default: true,
     validate: booleanPreference,
     label: "Scrollbar",
+    description: "Show the transcript scrollbar.",
     display: { order: 6, control: { kind: "toggle" } },
   });
   registry.register({
@@ -96,6 +102,7 @@ export function registerTranscriptPreferences(
     validate: (value): value is "show" | "hide" =>
       value === "show" || value === "hide",
     label: "Expand thinking by default",
+    description: "Open recorded reasoning automatically in the transcript.",
     settings: {
       group: "transcript",
       order: 4,
@@ -106,18 +113,54 @@ export function registerTranscriptPreferences(
       control: { kind: "toggle", onValue: "show", offValue: "hide" },
     },
   });
+  // Retained for stored/API compatibility; D74 removed the transcript Work log.
+  registry.register({
+    key: "expandWork",
+    default: false,
+    validate: booleanPreference,
+    label: "Expand work logs by default",
+  });
   for (
-    const [key, label, order] of [
-      ["expandWork", "Expand work logs by default", 1],
-      ["expandToolOutput", "Expand tool output by default", 2],
-      ["expandSystem", "Expand System rows by default", 5],
-      ["expandDelegation", "Expand subagent results by default", 6],
-      ["expandOutgoing", "Expand outgoing messages by default", 7],
-      ["expandRecords", "Expand other native records by default", 8],
-      ["expandSource", "Expand native source by default", 9],
-      ["expandCompaction", "Always keep session compaction expanded", 10],
-      ["expandStepMarkers", "Expand step markers by default", 11],
-      ["expandSnapshots", "Expand snapshots by default", 12],
+    const [key, label, order, subject] of [
+      ["expandToolOutput", "Expand tool output by default", 2, "tool output"],
+      ["expandSystem", "Expand System rows by default", 5, "system rows"],
+      [
+        "expandDelegation",
+        "Expand subagent results by default",
+        6,
+        "subagent results",
+      ],
+      [
+        "expandOutgoing",
+        "Expand outgoing messages by default",
+        7,
+        "outgoing messages",
+      ],
+      [
+        "expandRecords",
+        "Expand other native records by default",
+        8,
+        "other native records",
+      ],
+      [
+        "expandSource",
+        "Expand native source by default",
+        9,
+        "original agent data",
+      ],
+      [
+        "expandCompaction",
+        "Always keep session compaction expanded",
+        10,
+        "session compaction details",
+      ],
+      [
+        "expandStepMarkers",
+        "Expand step markers by default",
+        11,
+        "step markers",
+      ],
+      ["expandSnapshots", "Expand snapshots by default", 12, "snapshots"],
     ] as const
   ) {
     registry.register({
@@ -125,6 +168,7 @@ export function registerTranscriptPreferences(
       default: false,
       validate: booleanPreference,
       label,
+      description: `Open ${subject} automatically in the transcript.`,
       settings: { group: "transcript", order, control: { kind: "toggle" } },
     });
   }

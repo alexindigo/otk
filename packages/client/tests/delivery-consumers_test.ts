@@ -60,9 +60,9 @@ Deno.test("delivered helper shares unseen across rollup, name, family, navigatio
   assertEquals(summaries.values.get("/p")?.unseenCount, 0);
   const tabs = createTabs(() => Promise.reject(new Error("No promotion")));
   tabs.update({ directory: "/p", entries: [root, helper], inbox });
-  tabs.preview("root");
+  tabs.observeSelection("root");
   assertEquals(tabs.crumbs().map((c) => c.id), ["root"]);
-  tabs.preview("helper");
+  tabs.observeSelection("helper");
   assertEquals(tabs.path().map((c) => c.id), ["root", "helper"]);
   helper.activity.work = { keys: ["resumed"], fresh: true };
   helper.activity.terminal = 200;
@@ -108,9 +108,11 @@ Deno.test("equal-terminal acknowledgement retracts helper notification without a
     terminal: 100,
     outcome: "succeeded",
     terminalOrigin: "live",
+    completion: { pending: [], confirmed: 100 },
   };
-  let revision = 0;
-  const publish = () =>
+  let revision = 0, settlementRevision = 0;
+  const publish = () => {
+    const supervision = owner.session(helper, 0);
     f.resources.receive("local", {
       t: "inbox.patch",
       generation: "delivery",
@@ -120,7 +122,7 @@ Deno.test("equal-terminal acknowledgement retracts helper notification without a
         op: "entity.upsert",
         value: {
           ...entitySnapshot({
-            supervision: { helper: owner.session(helper, 0) },
+            supervision: { helper: supervision },
           }, [helper])["session:helper"],
           terminal: 100,
           outcome: "succeeded",
@@ -128,6 +130,13 @@ Deno.test("equal-terminal acknowledgement retracts helper notification without a
         },
       }, { op: "finish", sessionID: "helper", time: 100 }],
     });
+    f.resources.receive("local", {
+      t: "inbox.settlement",
+      generation: "delivery",
+      revision: ++settlementRevision,
+      values: [{ sessionID: "helper", value: supervision.settlement ?? null }],
+    });
+  };
   publish();
   assertEquals(notes, ["done"]);
   helper.activity!.delivered = {

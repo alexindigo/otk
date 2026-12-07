@@ -31,7 +31,6 @@ function fixture(ensure?: (id: string) => Promise<void>) {
   const session = createState<SessionState>({
     selection: { sidecarId: "local", sessionID: "a" },
     content: { ...emptyContent(), messages: [prompt("p"), prompt("reply")] },
-    siblings: [],
     loading: false,
     paging: false,
     exhausted: true,
@@ -171,6 +170,29 @@ Deno.test("failed staging never replaces the prior draft", async () => {
   assertEquals(owner.state.phase, "failed");
   assertEquals(f.drafts.current("local/a").input, "Prior unsent draft");
   owner.dispose();
+});
+
+Deno.test("archive completion cannot hide a newer revert confirmation", async () => {
+  const f = fixture(), owner = f.create();
+  try {
+    f.publish(record());
+    f.session.update((s) => {
+      s.content.messages = [prompt("earlier")];
+    });
+    await owner.revertTo("earlier");
+    assertEquals(owner.state.phase, "confirming");
+    f.saved.resolve();
+    await settle();
+    assertEquals(owner.state.confirmation?.messageID, "earlier");
+    assertEquals(owner.state.phase, "confirming");
+    assertEquals(owner.state.messages?.map((m) => m.id), ["earlier"]);
+    owner.cancel();
+    assertEquals(owner.state.phase, "saved");
+    assertEquals(owner.state.messages?.map((m) => m.id), ["p", "reply"]);
+    assertEquals(f.events, ["capture"]);
+  } finally {
+    owner.dispose();
+  }
 });
 
 Deno.test("a changed identity preview needs confirmation again and Cancel sends nothing", async () => {
@@ -321,4 +343,29 @@ Deno.test("external reverts share persistent dismissal; a new boundary shows nor
   assertEquals(f.events.includes("stage"), false);
   assertEquals(f.events.includes("restore"), false);
   reloaded.dispose();
+});
+
+Deno.test("a failed post-Restore capture does not block another client's same-boundary stage", async () => {
+  const f = fixture(), owner = f.create();
+  try {
+    f.saved.resolve();
+    f.publish(record());
+    await settle();
+    const restoring = owner.restore();
+    f.publish();
+    await restoring;
+    assertEquals(owner.state.record, undefined);
+
+    // The optional capture after Restore lost its unstaged transcript when
+    // another client staged the same boundary before the next head arrived.
+    f.copies.branches = [];
+    f.copies.recovery = { boundaryID: "p", restored: true };
+    f.publish(record());
+    await settle();
+    assertEquals(owner.state.record?.boundaryID, "p");
+    assertEquals(f.events, ["capture", "restore", "capture"]);
+    assertEquals(owner.state.phase, "saved");
+  } finally {
+    owner.dispose();
+  }
 });

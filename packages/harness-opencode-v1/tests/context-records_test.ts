@@ -1,17 +1,25 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertThrows } from "@std/assert";
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  assert,
+  assertEquals,
+  assertObjectMatch,
+  assertThrows,
+} from "@std/assert";
 import { isRealPrompt, sourceAt } from "@otk/protocol";
 import { deriveMessage, derivePart, mapMessage, mapPart } from "../map.ts";
 import { reachable } from "./source-support.ts";
 import type { Info, RawPart } from "../types.ts";
-import { ContentReplay } from "@otk/harness";
-import { StreamBuffers } from "@otk/content";
 import { Transcript } from "../transcript.ts";
 import { Client } from "../client.ts";
 import { Messages, type NativeMessage } from "../messages.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { V1RecordRetention } from "../record-retention.ts";
-import { eventRecord, parseSourceRef } from "../records.ts";
+import {
+  eventRecord,
+  helperResultDescription,
+  parseSourceRef,
+} from "../records.ts";
 import { RecordProjection } from "../records.ts";
 const info: Info = {
   id: "m",
@@ -75,7 +83,7 @@ Deno.test("V1 helper results supply neutral interval nouns and retain their chil
   });
   assertEquals(part.activity?.child, {
     sessionID: "opcv1-child",
-    label: "Open task",
+    label: "Open helper",
   });
 });
 Deno.test("V1 maps every native bookkeeping, delegation, retry and unknown identity visibly with source", () => {
@@ -132,6 +140,12 @@ Deno.test("V1 summary and interruption remain source-linked context boundaries",
     agent: "compaction",
     parentID: "marker",
     summary: true,
+    tokens: {
+      input: 400000,
+      output: 2800,
+      reasoning: 100,
+      cache: { read: 39000, write: 700 },
+    },
     time: { created: 2, completed: 3 },
   };
   const summary = mapMessage(assistant, [text(false)]);
@@ -139,7 +153,8 @@ Deno.test("V1 summary and interruption remain source-linked context boundaries",
   const boundary = summary.parts.find((part) => part.kind === "external");
   assert(boundary?.kind === "external");
   assertEquals(boundary.activity?.layout, "boundary");
-  assertEquals(boundary.activity?.title, "Session compacted");
+  assertEquals(boundary.activity?.title, "Context compacted");
+  assertEquals(boundary.activity?.tokenRange, { from: 439700, to: 2900 });
   assert(boundary.activity?.body?.length);
   assert(boundary.activity?.parameters?.some((p) => p.value === "marker"));
   // A finished summary is terminal; a running one is active work.
@@ -151,8 +166,17 @@ Deno.test("V1 summary and interruption remain source-linked context boundaries",
     text(false),
   ]).parts.find((part) => part.kind === "external");
   assert(running?.kind === "external");
+  assertEquals(running.activity?.title, "Compacting context");
+  assertEquals(running.activity?.detail, undefined);
   assertEquals(running.activity?.state?.key, "running");
   assertEquals(running.activity?.state?.facts.active, true);
+  const failed = mapMessage({
+    ...assistant,
+    error: { name: "ProviderError", data: { message: "Usage limit reached" } },
+  }, [text(false)]).parts.find((part) => part.kind === "external");
+  assert(failed?.kind === "external");
+  assertEquals(failed.activity?.title, "Compaction failed");
+  assertEquals(failed.activity?.detail, "Usage limit reached");
   const aborted = mapMessage({
     ...assistant,
     summary: false,
@@ -166,6 +190,29 @@ Deno.test("V1 summary and interruption remain source-linked context boundaries",
       part.kind === "external" && part.activity?.title === "Interrupted"
     ),
   );
+});
+
+Deno.test("V1 compaction marker and summary declare the same boundary key", () => {
+  const marker = mapPart({ ...text(false), type: "compaction" });
+  assert(marker.kind === "external");
+  assertEquals(marker.activity?.title, "Compacting context");
+  const summaryInfo: Info = {
+    ...info,
+    id: "summary",
+    role: "assistant",
+    parentID: info.id,
+    agent: "compaction",
+    summary: true,
+  };
+  const summary = mapMessage(summaryInfo).parts[0];
+  const unlinked = mapMessage({ ...summaryInfo, parentID: undefined }).parts[0];
+  assert(marker.kind === "external" && summary.kind === "external");
+  assert(unlinked.kind === "external");
+  assertObjectMatch({ ...marker.activity }, { boundary: { key: info.id } });
+  assertObjectMatch({ ...summary.activity }, { boundary: { key: info.id } });
+  assertObjectMatch({ ...unlinked.activity }, {
+    boundary: { key: summaryInfo.id },
+  });
 });
 
 Deno.test("V1 request outcomes summarize native or inventory request facts, never internal identities", () => {
@@ -215,6 +262,22 @@ Deno.test("V1 request outcomes summarize native or inventory request facts, neve
   assertEquals(detail("permission.replied"), "Permission request");
   assertEquals(detail("question.rejected"), "Question");
 });
+Deno.test("V1 helper results strip envelope boilerplate without editing entered descriptions", () => {
+  for (
+    const [summary, description] of [
+      [undefined, undefined],
+      ["Background task started", undefined],
+      ["Background task updated", undefined],
+      ["Background task failed: investigate", "investigate"],
+      [
+        "Background task completed: Background task example",
+        "Background task example",
+      ],
+      ["Keep the user's own title", "Keep the user's own title"],
+    ]
+  ) assertEquals(helperResultDescription(summary), description);
+});
+
 Deno.test("V1 failed task result and independent assistant failure retain both error texts", () => {
   const error = "The usage limit has been reached";
   const envelope =
@@ -235,6 +298,7 @@ Deno.test("V1 failed task result and independent assistant failure retain both e
   // Declared content keeps its exact text for Copy.
   assertEquals(row.source?.payload, envelope);
   assertEquals(row.activity?.tone, "error");
+  assertEquals(row.activity?.detail, "investigate");
   assertEquals(row.activity?.child?.sessionID, "opcv1-child");
   assert(JSON.stringify(row.activity?.body).includes(error));
   const failure = mapMessage({
@@ -374,12 +438,7 @@ Deno.test("V1 retained outcomes compose with native history in ten-row pages wit
     );
   };
   const transcript = new Transcript({
-    replay: new ContentReplay({
-      ...settings.messages,
-      nonce: () => "epoch",
-      emit() {},
-    }),
-    buffers: new StreamBuffers(),
+    publication: testPublication(settings.messages),
     reader,
     raw: () =>
       Promise.resolve({

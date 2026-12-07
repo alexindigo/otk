@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import type { DigestPort } from "@otk/harness";
 import type { MessagePolicy } from "@otk/protocol";
@@ -10,6 +11,7 @@ import { opencodeV2SessionID as ids } from "../ids.ts";
 import { requestFailureFacts } from "../request-failure.ts";
 const id = ids.encode("ses_prefetch");
 const policy: MessagePolicy = {
+  bridgepages: 4,
   prefetchms: 10000,
   prefetchbytes: 100000,
   coolms: 1000,
@@ -118,6 +120,7 @@ function fixture(
   } as unknown as DigestPort;
   const recoveries: import("@otk/protocol").PublicFailure[] = [];
   const value = new Transcript({
+    publication: testPublication(),
     client: () => client,
     policy,
     digest,
@@ -918,7 +921,10 @@ Deno.test("V2 Q6 prefetch is optional, one successor only, and a hit skips both 
     assertEquals(f.speculative[0].optional, true);
     assertEquals(f.speculative[0].priority, "background");
     const before = f.counts();
-    f.value.replay.publish(id, { op: "session.error", error: "scalar notice" });
+    f.value.publication.publish(id, {
+      op: "session.error",
+      error: "scalar notice",
+    });
     const second = await f.value.page(id, first.older);
     assertEquals(f.counts(), before);
     assertEquals(second.items.map((r) => r.id), ["msg_8", "msg_9"]);

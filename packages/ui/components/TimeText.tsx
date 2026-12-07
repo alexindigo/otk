@@ -3,15 +3,50 @@ import { type Element, For, Show } from "solid-js";
 import type { TimeText as Value } from "@otk/client";
 import "./TimeText.css" with { type: "text" };
 
-/** The only renderer of time text: structured parts, natural accessible name. */
-export default function TimeText(
-  props: { time: Value; class?: string; title?: string; suffix?: string },
-): Element {
+/** The semantic element is shared; callers keep their own clock and scope. */
+export function TimeFace(props: {
+  datetime?: string;
+  class?: string | (string | undefined)[];
+  title?: string;
+  tone?: "default" | "muted";
+  label?: string;
+  role?: "timer";
+  recordTime?: string;
+  children: Element;
+}): Element {
   return (
     <time
+      class={props.class}
+      datetime={props.datetime}
+      data-tone={props.tone}
+      aria-label={props.label}
+      role={props.role}
+      title={props.title}
+      data-record-time={props.recordTime}
+    >
+      {props.children}
+    </time>
+  );
+}
+
+/** Structured elapsed or remaining text, with its natural accessible name. */
+export default function TimeText(
+  props: {
+    time: Value;
+    class?: string;
+    title?: string;
+    suffix?: string;
+    role?: "timer";
+    tone?: "default" | "muted";
+  },
+): Element {
+  return (
+    <TimeFace
       class={["otk-time", props.class]}
       datetime={props.time.iso}
-      aria-label={props.time.spoken}
+      tone={props.tone}
+      label={props.time.spoken}
+      role={props.role}
       title={props.title}
     >
       <Show
@@ -40,6 +75,6 @@ export default function TimeText(
       <Show when={props.suffix}>
         {(suffix) => <span aria-hidden="true">{` ${suffix()}`}</span>}
       </Show>
-    </time>
+    </TimeFace>
   );
 }

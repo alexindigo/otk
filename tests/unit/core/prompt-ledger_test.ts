@@ -1,0 +1,909 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { assert, assertEquals, assertThrows } from "@std/assert";
+import {
+  OtkDb,
+  promptLedgerMigrations,
+  PromptLedgerStore,
+  SessionOwners,
+  sessionOwnersMigrations,
+} from "@otk/store";
+import { IndexStore, RpcRegistry } from "../../../core/mod.ts";
+import { InstanceRegistry } from "../../../core/instances.ts";
+import { OwnershipMap } from "../../../core/index/ownership.ts";
+import {
+  type ContentOp,
+  ledgerLabel,
+  type LedgerState,
+  OperationFailure,
+  type OutboxStatus,
+  type PromptDeliveryCapability,
+  type PromptEvidence,
+  type PromptInput,
+  type PromptReceipt,
+} from "@otk/protocol";
+import {
+  blockedReason,
+  contentFact,
+  failureFact,
+  inboxCleared,
+  jsonValue,
+  ledgerInput,
+  PromptLedger,
+  receiptFact,
+  remembersBlocker,
+  retainedOutboxRejection,
+} from "../../../core/features/prompt-ledger/ledger.ts";
+import type { RequestCoordinator } from "../../../core/requests/coordinator.ts";
+import { stub } from "./rpc_test.ts";
+import { nativeBubble } from "../../../core/features/prompt-ledger/projection.ts";
+import type { Harness } from "@otk/harness";
+import { fixture } from "./support.ts";
+import { test } from "../../support/resources.ts";
+
+const v1: PromptDeliveryCapability = {
+  queue: "after-idle",
+  steer: false,
+  recall: "before-handoff",
+  interruptScope: "session-and-task-jobs",
+  commandIdentity: true,
+  shellPrompt: true,
+};
+const v2: PromptDeliveryCapability = {
+  queue: "native",
+  steer: true,
+  recall: "native-pending",
+  interruptScope: "session-and-attached-work",
+  commandIdentity: false,
+  shellPrompt: false,
+};
+
+test("D87 borrows only the reason and identity of a retained rejection", () => {
+  const record = { messageID: "failure-record" };
+  const facts = { reason: "Invalid model", record, details: "Owned by ERR5" };
+  assertEquals(
+    retainedOutboxRejection(
+      new OperationFailure(
+        "rejected",
+        "native.rejected",
+        Error("private"),
+        facts,
+        "diagnostic",
+      ),
+    ),
+    {
+      code: "native.rejected",
+      diagnosticID: "diagnostic",
+      retry: "none",
+      facts: {
+        action: "session.prompt",
+        reason: "Invalid model",
+        record,
+        outcome: "rejected",
+      },
+    },
+  );
+  assertEquals(
+    retainedOutboxRejection(
+      new OperationFailure(
+        "unknown",
+        "native.unknown",
+        Error("private"),
+        facts,
+      ),
+    ),
+    undefined,
+  );
+  assertEquals(
+    retainedOutboxRejection(
+      new OperationFailure(
+        "rejected",
+        "attachment.missing",
+        Error("private"),
+        { reason: "Missing" },
+      ),
+    ),
+    undefined,
+  );
+});
+
+test("native content is a fact about exact ledger records", () => {
+  const user = (inbox?: boolean, origin?: "synthetic") =>
+    ({
+      op: "message.upsert",
+      message: {
+        id: "msg_a",
+        sessionID: "s",
+        role: "user",
+        time: { created: 1 },
+        parts: [],
+        ...(inbox ? { inbox: { delivery: "queue" } } : {}),
+        ...(origin ? { origin } : {}),
+      },
+    }) as ContentOp;
+  assertEquals(contentFact(user(true), v2), {
+    messageID: "msg_a",
+    fact: { type: "admitted", evidence: "native-inbox" },
+  });
+  // V2 promotion turns the pending input into history: the Recall cutoff.
+  assertEquals(contentFact(user(false), v2), {
+    messageID: "msg_a",
+    fact: { type: "started", evidence: "native-promotion" },
+  });
+  // V1 records the prompt in history; its reply starts it.
+  assertEquals(contentFact(user(false), v1), {
+    messageID: "msg_a",
+    fact: { type: "admitted", evidence: "native-history" },
+  });
+  assertEquals(contentFact(user(false, "synthetic"), v2), undefined);
+  assertEquals(
+    contentFact(
+      {
+        op: "message.upsert",
+        message: { id: "reply", role: "assistant", replyTo: "msg_a" },
+      } as unknown as ContentOp,
+      v1,
+    ),
+    {
+      messageID: "msg_a",
+      fact: { type: "started", evidence: "native-reply" },
+    },
+  );
+  assertEquals(
+    contentFact({ op: "message.remove", messageID: "msg_a" }, v2),
+    undefined,
+  );
+});
+
+test("an adapter's receipt and failure become ledger facts", () => {
+  const receipt = (state: PromptReceipt["state"], extra = {}) =>
+    ({ messageID: "msg_a", state, ...extra }) as PromptReceipt;
+  assertEquals(
+    receiptFact("msg_a", receipt("queued", { ahead: ["notification"] })),
+    {
+      type: "admitted",
+      evidence: "native-inbox",
+      ahead: ["notification"],
+    },
+  );
+  assertEquals(receiptFact("msg_a", receipt("accepted")), { type: "ack" });
+  assertEquals(receiptFact("msg_a", receipt("started")), {
+    type: "started",
+    evidence: "native-promotion",
+  });
+  assertEquals(receiptFact("msg_a", undefined), {
+    type: "lost",
+    evidence: "no-receipt",
+  });
+  assertEquals(
+    receiptFact("msg_a", { messageID: "other", state: "queued" }),
+    { type: "lost", evidence: "no-receipt" },
+  );
+  // D119: the adapter ran it but native named no message (an opencode 2.x
+  // command). It started; nothing offers it again.
+  assertEquals(
+    receiptFact("msg_a", { state: "unconfirmed", reason: "No message ID" }),
+    { type: "started", evidence: "adapter-completed" },
+  );
+  const busy = new OperationFailure("rejected", "session.busy", Error("busy"));
+  assertEquals(failureFact(busy, false, v2), {
+    type: "deferred",
+    reason: "selection-change",
+  });
+  assertEquals(failureFact(busy, false, v1), {
+    type: "deferred",
+    reason: "current-reply",
+  });
+  assertEquals(
+    failureFact(
+      new OperationFailure("rejected", "native.rejected", Error("x"), {
+        reason: "Invalid model",
+      }),
+      true,
+      v2,
+    ),
+    { type: "refused", reason: "Invalid model" },
+  );
+  assertEquals(
+    failureFact(
+      new OperationFailure("unavailable", "native.down", Error("x")),
+      false,
+      v2,
+    ),
+    { type: "deferred", reason: "session-unavailable" },
+  );
+  assertEquals(
+    failureFact(
+      new OperationFailure("unavailable", "native.down", Error("x")),
+      true,
+      v2,
+    ),
+    { type: "lost", evidence: "no-receipt" },
+  );
+  assertEquals(failureFact(new Error("socket"), true, v2), {
+    type: "lost",
+    evidence: "no-receipt",
+  });
+});
+
+test("the enqueue receipt owns the input before the native send and Recall retires that same identity", async () => {
+  const db = new OtkDb(await fixture(), [promptLedgerMigrations], {
+    busyms: 5000,
+  });
+  const native = stub({
+    prompt: {
+      prompt: () => {
+        throw new Error("session is not ready");
+      },
+      abort: () => Promise.resolve(),
+    },
+  });
+  const rpc = new RpcRegistry(native, db);
+  const ledger = new PromptLedger(rpc, new IndexStore());
+  const sessionID = "tstv1-queued";
+  const messageID = "msg_12345678901234567890";
+  const parts = [{ kind: "text" as const, text: "not-yet-sent" }, {
+    kind: "file" as const,
+    source: "upload" as const,
+    name: "proof.txt",
+    mime: "text/plain",
+    dataBase64: btoa("Private queued bytes"),
+  }];
+  try {
+    const payload = { sessionID, messageID, mode: "normal", parts };
+    const enqueue = rpc.prepare("session.outbox.enqueue", payload);
+    assertEquals(await enqueue.run(), {
+      messageID,
+      state: { phase: "admitted" },
+    });
+    const [item] = ledger.frame(sessionID).items;
+    const status = () =>
+      rpc.prepare("session.outbox.status", { sessionID, messageID }).run();
+    assertEquals(await status(), { state: { phase: "admitted" }, item });
+    assertEquals(item.recallable, true);
+    assertEquals(item.parts, [parts[0], {
+      kind: "file",
+      source: "queued-upload",
+      name: "proof.txt",
+      mime: "text/plain",
+    }]);
+    assertEquals(
+      await rpc.prepare("session.outbox.recall", { sessionID, messageID })
+        .run(),
+      { recalled: true },
+    );
+    assertEquals(ledger.frame(sessionID).items, []);
+    assertEquals((await status() as OutboxStatus)?.item, undefined);
+    assertEquals(await enqueue.run(), {
+      messageID,
+      state: { phase: "withdrawn", by: "recall" },
+    });
+    // A replayed Recall finds its own completed withdrawal.
+    assertEquals(
+      await rpc.prepare("session.outbox.recall", { sessionID, messageID })
+        .run(),
+      { recalled: true },
+    );
+  } finally {
+    ledger.close();
+    db.close();
+  }
+});
+
+test("Stop returns only the shared unstarted queue, leaving handed, unknown and failed input alone", async () => {
+  const db = new OtkDb(await fixture(), [promptLedgerMigrations], {
+    busyms: 5000,
+  });
+  const native = stub({
+    prompt: {
+      prompt: () => {
+        throw new Error("not dispatched");
+      },
+      abort: () => Promise.resolve(),
+    },
+  });
+  const rpc = new RpcRegistry(native, db);
+  const ledger = new PromptLedger(rpc, new IndexStore());
+  const store = new PromptLedgerStore<LedgerState>(db);
+  const sessionID = "tstv1-shared";
+  const states: (LedgerState | undefined)[] = [
+    undefined,
+    { phase: "handed", evidence: "in-flight" },
+    { phase: "unknown", evidence: "no-receipt" },
+    { phase: "settled", result: "failed", reason: "prior outcome" },
+    { phase: "waiting", reason: "consent" },
+    undefined,
+  ];
+  const ids = states.map((_, i) => `msg_1234567890123456789${i}`);
+  try {
+    for (const [i, state] of states.entries()) {
+      const messageID = ids[i];
+      await rpc.prepare("session.outbox.enqueue", {
+        sessionID,
+        messageID,
+        mode: "normal",
+        parts: [{ kind: "text", text: state?.phase ?? "admitted" }],
+      }).run();
+      if (state) {
+        store.apply(store.get(sessionID, messageID)!, state, {
+          release: false,
+          ...(state.phase === "waiting" ? { bind: "boundary" } : {}),
+        });
+      }
+    }
+    await ledger.stopPending(sessionID);
+    const stopped = () =>
+      rpc.prepare("session.outbox.stopped", { sessionID }).run();
+    assertEquals(await stopped(), [ids[0], ids[4], ids[5]]);
+    const recalled = await rpc.prepare("session.outbox.recall", {
+      sessionID,
+      messageID: ids[0],
+      additional: [ids[4], ids[5]],
+    }).run();
+    assertEquals(recalled, { recalled: true });
+    assertEquals(await stopped(), []);
+    assertEquals(
+      ledger.frame(sessionID).items.map((
+        { messageID, state },
+      ) => [messageID, state]),
+      [[ids[1], states[1]], [ids[2], states[2]], [ids[3], states[3]]],
+    );
+  } finally {
+    ledger.close();
+    db.close();
+  }
+});
+
+test("2.240 Check send retains verified absence for Recall, never offers a resend", async () => {
+  const db = new OtkDb(await fixture(), [promptLedgerMigrations], {
+    busyms: 5000,
+  });
+  const sessionID = "tstv1-queued", messageID = "msg_12345678901234567890";
+  const target = { sessionID, messageID };
+  const parts = [{ kind: "text" as const, text: "the retained prompt" }];
+  const reads: string[][] = [];
+  let evidence: PromptEvidence = { state: "unavailable" }, mutations = 0;
+  const native = stub({
+    prompt: {
+      prompt: () => {
+        mutations++;
+        throw new Error("Checking cannot send input");
+      },
+      abort: () => Promise.resolve(),
+      checkSubmission: (sessionID, messageID) => {
+        reads.push([sessionID, messageID]);
+        return Promise.resolve(evidence);
+      },
+    },
+  });
+  const rpc = new RpcRegistry(native, db);
+  const store = new PromptLedgerStore<LedgerState>(db);
+  const ledger = new PromptLedger(rpc, new IndexStore());
+  const check = () => rpc.prepare("session.outbox.check", target).run();
+  try {
+    await rpc.prepare("session.outbox.enqueue", {
+      ...target,
+      mode: "normal",
+      parts,
+    }).run();
+    store.apply(store.get(sessionID, messageID)!, {
+      phase: "unknown",
+      evidence: "no-receipt",
+    }, { release: false });
+    assertEquals(ledger.frame(sessionID).items[0].checkable, true);
+    assertEquals(await check(), { state: "unavailable" });
+    const unknown: LedgerState = { phase: "unknown", evidence: "no-receipt" };
+    assertEquals(ledger.frame(sessionID).items[0].state, unknown);
+    evidence = { state: "unsupported" };
+    assertEquals(await check(), evidence);
+    assertEquals(ledger.frame(sessionID).items[0].state, unknown);
+    evidence = { state: "absent" };
+    assertEquals(await check(), evidence);
+    const [row] = ledger.frame(sessionID).items;
+    assertEquals([row.state, row.recallable, row.resendable], [
+      {
+        phase: "settled",
+        result: "failed",
+        reason: "The prompt was not found in the native session.",
+      },
+      true,
+      undefined,
+    ]);
+    assertEquals(row.parts, parts);
+    assertEquals(await check(), evidence);
+    assertEquals(reads, [[sessionID, messageID], [sessionID, messageID], [
+      sessionID,
+      messageID,
+    ]]);
+    assertEquals(await rpc.prepare("session.outbox.retry", target).run(), {
+      queued: false,
+    });
+    assertEquals(await rpc.prepare("session.outbox.recall", target).run(), {
+      recalled: true,
+    });
+    assertEquals(store.get(sessionID, messageID)?.state, {
+      phase: "withdrawn",
+      by: "recall",
+    });
+    assertEquals(mutations, 0);
+  } finally {
+    ledger.close();
+    db.close();
+  }
+});
+
+/** A connected single-instance composition with a scripted native port. */
+async function composed(
+  delivery: PromptDeliveryCapability,
+  port: (input: PromptInput) => Promise<PromptReceipt>,
+  extra: Partial<Harness["capabilities"]> = {},
+) {
+  const db = new OtkDb(await fixture(), [
+    sessionOwnersMigrations,
+    promptLedgerMigrations,
+  ], {
+    busyms: 5000,
+  });
+  const native = stub({
+    prompt: {
+      delivery,
+      prompt: (input) => port(input),
+      abort: () => Promise.resolve(),
+    },
+    ...extra,
+  });
+  const instances = new InstanceRegistry({ id: "host", kind: "stub" }, native);
+  instances.default.connectionState = "connected";
+  const ownership = new OwnershipMap(new SessionOwners(db), () => {});
+  const rpc = new RpcRegistry(native, db);
+  const index = new IndexStore();
+  index.bindProjectOwners(ownership, "host");
+  const ledger = new PromptLedger(rpc, index);
+  rpc.bindSessions(instances, ownership);
+  const lane = {
+    sessionEffectPending: () => false,
+    sessionEffect: (
+      _principal: string,
+      _id: string,
+      _signal: AbortSignal,
+      run: (wait: <R>(ready: Promise<R>) => Promise<R>) => Promise<unknown>,
+    ) => run((ready) => ready),
+  } as unknown as RequestCoordinator;
+  return {
+    db,
+    rpc,
+    index,
+    ledger,
+    store: new PromptLedgerStore<LedgerState>(db),
+    start: () => ledger.start(lane, "local"),
+    [Symbol.dispose]() {
+      ledger.close();
+      db.close();
+    },
+  };
+}
+
+function metadata(id: string, status: "idle" | "busy", pending: string[] = []) {
+  return {
+    id,
+    directory: "/authoritative",
+    projectID: "project",
+    title: "T",
+    timeCreated: 1,
+    timeUpdated: Date.now(),
+    archived: false,
+    status,
+    activityAuthority: "current" as const,
+    activity: { completion: { pending } },
+    attention: {
+      permissions: 0,
+      questions: 0,
+      childPermissions: 0,
+      childQuestions: 0,
+    },
+  };
+}
+
+async function until<T>(read: () => T, done: (value: T) => boolean) {
+  for (let i = 0; i < 200; i++) {
+    const value = read();
+    if (done(value)) return value;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  return read();
+}
+
+test("2.249 V2: Queue prompts reach native admission in order while helpers keep the session busy", async () => {
+  const posts: string[] = [];
+  using app = await composed(v2, (input) => {
+    posts.push(`${input.messageID}:${input.delivery}`);
+    return Promise.resolve({
+      messageID: input.messageID!,
+      state: "queued",
+      ahead: ["notification"],
+    });
+  });
+  const sessionID = "tstv1-busy";
+  app.index.upsertMetadata(metadata(sessionID, "busy", ["helper"]));
+  const ids = ["msg_aaaaaaaaaaaaaaaaaaaaaa", "msg_bbbbbbbbbbbbbbbbbbbbbb"];
+  for (const messageID of ids) {
+    await app.rpc.prepare("session.outbox.enqueue", {
+      sessionID,
+      messageID,
+      mode: "normal",
+      delivery: "idle",
+      parts: [{ kind: "text", text: messageID }],
+    }).run();
+  }
+  app.start();
+  const states = await until(
+    () => ids.map((id) => app.store.get(sessionID, id)?.state.phase),
+    (phases) => phases.every((phase) => phase === "accepted"),
+  );
+  assertEquals(states, ["accepted", "accepted"]);
+  assertEquals(posts, ids.map((id) => `${id}:queue`));
+  assertEquals(app.store.get(sessionID, ids[0])?.state, {
+    phase: "accepted",
+    evidence: "native-inbox",
+    ahead: ["notification"],
+  });
+  // Native admission is not start: the input stays for Copy and Recall.
+  assert(app.store.get(sessionID, ids[0])?.payloadRef);
+  app.ledger.content(sessionID, {
+    op: "message.upsert",
+    message: {
+      id: ids[0],
+      sessionID,
+      role: "user",
+      time: { created: 1 },
+      parts: [],
+    },
+  });
+  assertEquals(app.store.get(sessionID, ids[0])?.state, {
+    phase: "started",
+    evidence: "native-promotion",
+  });
+  assertEquals(app.store.get(sessionID, ids[0])?.payloadRef, null);
+  assertEquals(posts.length, 2);
+});
+
+test("V1 holds a Queue prompt with its named limit, then hands it once at a qualified idle", async () => {
+  const posts: string[] = [];
+  using app = await composed(v1, (input) => {
+    posts.push(`${input.messageID}:${input.delivery}`);
+    return Promise.resolve({ messageID: input.messageID!, state: "accepted" });
+  });
+  const sessionID = "tstv1-held", messageID = "msg_cccccccccccccccccccccc";
+  app.index.upsertMetadata(metadata(sessionID, "busy", ["helper"]));
+  await app.rpc.prepare("session.outbox.enqueue", {
+    sessionID,
+    messageID,
+    mode: "normal",
+    parts: [{ kind: "text", text: "after the reply" }],
+  }).run();
+  app.start();
+  const held = await until(
+    () => app.store.get(sessionID, messageID)?.state,
+    (state) => state?.phase === "waiting",
+  );
+  assertEquals(held, { phase: "waiting", reason: "current-reply" });
+  assertEquals(
+    ledgerLabel(app.ledger.frame(sessionID).items[0].state),
+    "Sends when the current reply finishes (opencode 1.x can't queue). Recall works until then.",
+  );
+  assertEquals(posts, []);
+  app.index.upsertMetadata(metadata(sessionID, "idle"));
+  const acknowledged = await until(
+    () => app.store.get(sessionID, messageID)?.state,
+    (state) => state?.phase === "handed" && state.evidence === "acknowledged",
+  );
+  assertEquals(acknowledged, { phase: "handed", evidence: "acknowledged" });
+  assertEquals(posts, [`${messageID}:idle`]);
+  app.ledger.content(sessionID, {
+    op: "message.upsert",
+    message: {
+      id: messageID,
+      sessionID,
+      role: "user",
+      time: { created: 1 },
+      parts: [],
+    },
+  });
+  assertEquals(app.store.get(sessionID, messageID)?.state, {
+    phase: "accepted",
+    evidence: "native-history",
+  });
+  app.index.upsertMetadata(metadata(sessionID, "busy"));
+  await until(() => posts.length, () => false);
+  assertEquals(posts.length, 1);
+});
+
+test("a command and a shell record go to their own ports at once, while a reply runs", async () => {
+  const posts: string[] = [];
+  using app = await composed(v1, (input) => {
+    posts.push(`prompt:${input.messageID}`);
+    return Promise.resolve({ messageID: input.messageID!, state: "accepted" });
+  }, {
+    commands: {
+      command: (input) => {
+        posts.push(`command:${input.command}:${input.arguments}`);
+        return Promise.resolve({
+          messageID: input.messageID!,
+          state: "started",
+        });
+      },
+      listCommands: () => Promise.resolve([]),
+    },
+    shell: {
+      shell: (input) => {
+        posts.push(`shell:${input.command}`);
+        return Promise.resolve({
+          messageID: input.messageID!,
+          state: "started",
+        });
+      },
+    },
+  });
+  const sessionID = "tstv1-busy";
+  // A reply runs: V1 would hold a Queue prompt, but not these.
+  app.index.upsertMetadata(metadata(sessionID, "busy"));
+  const command = "msg_cmdcmdcmdcmdcmdcmdcmdcm";
+  const shell = "msg_shshshshshshshshshshsh";
+  await app.rpc.prepare("session.outbox.enqueue", {
+    sessionID,
+    messageID: command,
+    kind: "command",
+    command: "review",
+    arguments: "the diff",
+  }).run();
+  await app.rpc.prepare("session.outbox.enqueue", {
+    sessionID,
+    messageID: shell,
+    kind: "shell",
+    command: "ls -la",
+  }).run();
+  app.start();
+  const phases = await until(
+    () =>
+      [command, shell].map((id) => app.store.get(sessionID, id)?.state.phase),
+    (value) => value.every((phase) => phase === "started"),
+  );
+  assertEquals(phases, ["started", "started"]);
+  assertEquals(posts, ["command:review:the diff", "shell:ls -la"]);
+  assertEquals(app.store.get(sessionID, command)?.kind, "command");
+  // Started input is released; nothing is sent twice.
+  assertEquals(app.store.get(sessionID, command)?.payloadRef, null);
+  await until(() => posts.length, () => false);
+  assertEquals(posts.length, 2);
+});
+
+test("ledger input parsing shares the command and shell parsers", () => {
+  const id = "msg_12345678901234567890";
+  assertEquals(
+    ledgerInput({
+      sessionID: "tstv1-s",
+      messageID: id,
+      kind: "command",
+      command: "review",
+      skill: { name: "reviewer" },
+      arguments: "now",
+    }),
+    {
+      sessionID: "tstv1-s",
+      messageID: id,
+      kind: "command",
+      command: "review",
+      skill: { name: "reviewer" },
+      arguments: "now",
+      parts: [],
+    },
+  );
+  assertEquals(
+    ledgerInput({
+      sessionID: "tstv1-s",
+      messageID: id,
+      kind: "shell",
+      command: "ls",
+    }),
+    {
+      sessionID: "tstv1-s",
+      messageID: id,
+      kind: "shell",
+      command: "ls",
+    },
+  );
+  assertEquals<unknown>(
+    jsonValue({ a: 1, b: undefined, c: { d: undefined } }),
+    {
+      a: 1,
+      c: {},
+    },
+  );
+  assertThrows(() =>
+    ledgerInput({ sessionID: "tstv1-s", messageID: id, kind: "other" })
+  );
+  assertThrows(() =>
+    ledgerInput({
+      sessionID: "tstv1-s",
+      messageID: "bad",
+      kind: "shell",
+      command: "ls",
+    })
+  );
+});
+
+test("D119: native's record is the bubble of a handed command or shell command it does not keep as a prompt", () => {
+  const command = (state: LedgerState) => ({ kind: "command" as const, state });
+  const handed: LedgerState = { phase: "handed", evidence: "in-flight" };
+  const started: LedgerState = {
+    phase: "started",
+    evidence: "adapter-completed",
+  };
+  assertEquals(nativeBubble(command(handed), v2), true);
+  assertEquals(nativeBubble(command(started), v2), true);
+  // The record's own bubble: before handoff, after a failure, when unknown,
+  // on an adapter that keeps the ID, and for every prompt or shell command.
+  assertEquals(nativeBubble(command({ phase: "admitted" }), v2), false);
+  assertEquals(
+    nativeBubble(
+      command({ phase: "settled", result: "failed", reason: "refused" }),
+      v2,
+    ),
+    false,
+  );
+  assertEquals(
+    nativeBubble(command({ phase: "unknown", evidence: "no-receipt" }), v2),
+    false,
+  );
+  assertEquals(nativeBubble(command(started), v1), false);
+  // A shell command native records as its own activity (2.x) yields too.
+  assertEquals(nativeBubble({ kind: "shell", state: handed }, v2), true);
+  assertEquals(nativeBubble({ kind: "shell", state: handed }, v1), false);
+  assertEquals(nativeBubble({ kind: "prompt", state: started }, v2), false);
+});
+
+// Addendum 4, rule 3: a returned no-admission blocker is a deferral, never a
+// failure, and only a native blocker is remembered apart from the shown reason.
+test("a blocked handoff is a deferral with its named wait", () => {
+  assertEquals(
+    receiptFact("msg_a", {
+      state: "blocked",
+      messageID: "msg_a",
+      blocker: "selection-needs-idle",
+    }),
+    { type: "deferred", reason: "selection-change" },
+  );
+  assertEquals(
+    receiptFact("msg_a", {
+      state: "blocked",
+      messageID: "msg_a",
+      blocker: "native-busy",
+    }),
+    { type: "deferred", reason: "current-reply" },
+  );
+  assertEquals(blockedReason("native-busy"), "current-reply");
+  assertEquals(
+    remembersBlocker({ type: "deferred", reason: "selection-change" }),
+    true,
+  );
+  assertEquals(
+    remembersBlocker({ type: "deferred", reason: "branch-check" }),
+    false,
+  );
+  assertEquals(remembersBlocker({ type: "ack" }), false);
+});
+
+test("only an inbox item leaving or a promotion can clear an inbox blocker", () => {
+  const user = (inbox?: boolean): ContentOp => ({
+    op: "message.upsert",
+    message: {
+      id: "msg_x",
+      sessionID: "s",
+      role: "user",
+      time: { created: 1 },
+      parts: [],
+      ...(inbox ? { inbox: { delivery: "queue" as const } } : {}),
+    },
+  });
+  assertEquals(inboxCleared({ op: "message.remove", messageID: "x" }), true);
+  assertEquals(inboxCleared(user()), true);
+  assertEquals(inboxCleared(user(true)), false);
+  assertEquals(inboxCleared({ op: "todo.set", items: [] }), false);
+});
+
+/** A V2 port that refuses a selection change until native is quiet. */
+function selectionPort(world: { busy: boolean; posts: string[] }) {
+  return (input: PromptInput) => {
+    if (world.busy) {
+      return Promise.resolve({
+        state: "blocked" as const,
+        messageID: input.messageID!,
+        blocker: "selection-needs-idle" as const,
+      });
+    }
+    world.posts.push(input.messageID!);
+    return Promise.resolve({
+      messageID: input.messageID!,
+      state: "queued" as const,
+    });
+  };
+}
+
+test("2.275: a held selection change is not re-handed when a permission is asked and settles", async () => {
+  const world = { busy: true, posts: [] as string[] };
+  let handoffs = 0;
+  const port = selectionPort(world);
+  using app = await composed(v2, (input) => {
+    handoffs++;
+    return port(input) as Promise<PromptReceipt>;
+  });
+  const sessionID = "tstv1-2275", messageID = "msg_22752275227522752275";
+  app.index.upsertMetadata(metadata(sessionID, "busy"));
+  await app.rpc.prepare("session.outbox.enqueue", {
+    sessionID,
+    messageID,
+    mode: "normal",
+    variant: "low",
+    selectionEdits: ["variant"],
+    parts: [{ kind: "text", text: "after the reply" }],
+  }).run();
+  app.start();
+  const held = await until(
+    () => app.store.get(sessionID, messageID)?.state,
+    (state) => state?.phase === "waiting",
+  );
+  assertEquals(held, { phase: "waiting", reason: "selection-change" });
+  assertEquals(handoffs, 1);
+  // A permission is asked and settled three times while the reply runs.
+  for (let round = 0; round < 3; round++) {
+    app.index.upsertMetadata({
+      ...metadata(sessionID, "busy"),
+      attention: {
+        permissions: 1,
+        questions: 0,
+        childPermissions: 0,
+        childQuestions: 0,
+      },
+    });
+    await until(() => handoffs, () => false);
+    app.index.upsertMetadata(metadata(sessionID, "busy"));
+    await until(() => handoffs, () => false);
+  }
+  assertEquals(handoffs, 1);
+  assertEquals(world.posts, []);
+  assertEquals(app.store.get(sessionID, messageID)?.state.phase, "waiting");
+  // The reply ends: exactly one handoff, which native admits.
+  world.busy = false;
+  app.index.upsertMetadata(metadata(sessionID, "idle"));
+  const accepted = await until(
+    () => app.store.get(sessionID, messageID)?.state,
+    (state) => state?.phase === "accepted",
+  );
+  assertEquals(accepted?.phase, "accepted");
+  assertEquals(handoffs, 2);
+  assertEquals(world.posts, [messageID]);
+});
+
+test("a restarted ledger hands a restored selection wait once when the session is already idle", async () => {
+  const world = { busy: false, posts: [] as string[] };
+  using app = await composed(
+    v2,
+    selectionPort(world) as (input: PromptInput) => Promise<PromptReceipt>,
+  );
+  const sessionID = "tstv1-restart", messageID = "msg_restartrestartrestart";
+  app.index.upsertMetadata(metadata(sessionID, "idle"));
+  await app.rpc.prepare("session.outbox.enqueue", {
+    sessionID,
+    messageID,
+    mode: "normal",
+    parts: [{ kind: "text", text: "held before the restart" }],
+  }).run();
+  // As stored by the process before the restart.
+  app.store.apply(app.store.get(sessionID, messageID)!, {
+    phase: "waiting",
+    reason: "selection-change",
+  }, { release: false });
+  app.start();
+  await until(() => world.posts.length, (n) => n > 0);
+  await until(() => world.posts.length, () => false);
+  assertEquals(world.posts, [messageID]);
+});

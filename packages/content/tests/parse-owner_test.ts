@@ -59,7 +59,7 @@ Deno.test("all chunk boundaries retain GFM, reference and CRLF semantics", () =>
   }
 });
 
-Deno.test("buffer snapshot, overlay, replay and completion share parsed blocks", () => {
+Deno.test("raw and line-batched projections each reuse parsed blocks", () => {
   const buffers = new StreamBuffers();
   buffers.subscriptions("session", 1);
   buffers.upsert("session", "message", {
@@ -69,6 +69,8 @@ Deno.test("buffer snapshot, overlay, replay and completion share parsed blocks",
     synthetic: false,
   }, "# Stable\n\nTail");
   const first = buffers.snapshot("part")!.part.blocks;
+  const line =
+    buffers.snapshot("part", "session", "message", true)!.part.blocks;
   const original = Lexer.prototype.lex;
   let calls = 0;
   Lexer.prototype.lex = function (text) {
@@ -98,7 +100,11 @@ Deno.test("buffer snapshot, overlay, replay and completion share parsed blocks",
       const part = message.parts[0];
       assert(part.kind === "text");
       assertStrictEquals(part.blocks, first);
-      buffers.replay("session", () => {});
+      buffers.replay("session", (_, event) => {
+        if (event.op === "part.upsert" && event.part.kind === "text") {
+          assertStrictEquals(event.part.blocks, line);
+        }
+      });
     }
     buffers.complete("message", (_session, event) => {
       if (event.op === "part.upsert" && event.part.kind === "text") {

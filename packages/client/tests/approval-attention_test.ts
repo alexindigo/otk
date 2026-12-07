@@ -16,7 +16,11 @@ Deno.test("approval attention stays waiting until authoritative policy and expli
   ], [true, false, false]);
   model.receive({
     t: "approvals",
-    approvals: { enabled: ["root"], revision: 0 },
+    approvals: {
+      enabled: ["root"],
+      revision: 0,
+      decisions: { helper: { scope: "session", id: "root", enabled: true } },
+    },
   });
   assertEquals(model.owner("helper"), "root");
   model.stop();

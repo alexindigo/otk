@@ -12,7 +12,12 @@ import {
 } from "@otk/store";
 import type { Harness } from "@otk/harness";
 import type { RequestEvent, ServerFrame } from "@otk/protocol";
-import { NotificationHub, storageFailureNote } from "@otk/client";
+import {
+  type Note,
+  notificationFailure,
+  NotificationHub,
+  storageFailureNote,
+} from "@otk/client";
 import { publicFailure } from "../../../core/requests/failures.ts";
 import {
   readExecution,
@@ -338,7 +343,7 @@ test("the existing failure owner retains one replaceable storage notice and expo
       ),
       () => {},
     );
-    const deliveries = new Map<string, string>();
+    const deliveries = new Map<string, Note>();
     const hub = new NotificationHub(
       () => ({ channels: ["test"] }),
       () => Promise.resolve(),
@@ -348,7 +353,7 @@ test("the existing failure owner retains one replaceable storage notice and expo
       id: "test",
       available: () => true,
       deliver: (note) => {
-        deliveries.set(note.id, note.title);
+        deliveries.set(note.id, note);
       },
       retract: (id) => {
         deliveries.delete(id);
@@ -360,14 +365,23 @@ test("the existing failure owner retains one replaceable storage notice and expo
       );
     }
     assertEquals(deliveries.size, 1);
-    assert(
-      [...deliveries.values()][0].includes(
-        "Storage is full: OTK can't save changes. Free disk space; OTK resumes automatically.",
-      ),
+    const degraded = deliveries.get("storage/local")!;
+    assertEquals(degraded.kind, "error");
+    assertEquals(degraded.lifetime, "sticky");
+    assertEquals(
+      notificationFailure(degraded)?.reason,
+      "Storage is full: OTK can't save changes. Free disk space; OTK resumes automatically.",
     );
     hub.publish(storageFailureNote("local", { degraded: false, gap: 1 })!);
     assertEquals(deliveries.size, 1);
-    assert([...deliveries.values()][0].includes("Observation was interrupted"));
+    const recovered = deliveries.get("storage/local")!;
+    assertEquals(recovered.kind, "info");
+    assertEquals(recovered.lifetime, "timed");
+    assertEquals(recovered.title, "Storage is available again");
+    assertEquals(
+      notificationFailure(recovered)?.reason,
+      "Observation was interrupted; current state is being refreshed.",
+    );
     hub.stop();
   } finally {
     db.close();

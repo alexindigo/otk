@@ -9,7 +9,7 @@ import {
 function* terminals(
   path: string,
   kind: "opencode-v1" | "opencode-v2-server",
-): Generator<{ id: unknown; terminal: unknown }> {
+): Generator<{ id: string; terminal?: number; runID?: string }> {
   // Native readers own terminal qualification and historical retention. This
   // fixture only paginates their inventory and maps exact manifest identities.
   const native = kind === "opencode-v1"
@@ -29,6 +29,7 @@ function* terminals(
         yield {
           id: sessionIDs.decode(row.id),
           terminal: row.activity?.terminal,
+          runID: row.activity?.runID,
         };
       }
       after = rows.at(-1)!.id;
@@ -55,8 +56,10 @@ export function seedScaleSeen(
     seen = new Seen(store);
   store.write((tx) => {
     for (const row of rows) {
-      const id = ids.get(String(row.id)), terminal = Number(row.terminal);
-      if (id && terminal > 0) seen.acknowledge("local", id, terminal, tx);
+      const id = ids.get(row.id), terminal = row.terminal;
+      if (id && terminal !== undefined && terminal > 0) {
+        seen.acknowledge("local", id, terminal, tx, row.runID);
+      }
     }
   });
 }

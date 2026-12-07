@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { CatalogProject, CatalogRepository } from "@otk/protocol";
 import type { Client } from "./client.ts";
-import { HarnessError } from "@otk/harness";
+import { HarnessError, projectMetadata } from "@otk/harness";
 
 export const projectColors: Readonly<Record<string, string>> = {
   orange: "#ee7330",
@@ -23,6 +23,15 @@ export interface NativeProject {
   vcs?: string;
   icon?: { override?: string; url?: string; color?: string };
   commands?: { start?: string };
+}
+export function nativeProjectMetadata(project: Record<string, unknown>) {
+  return projectMetadata(project, "worktree", (value) => {
+    const { id, name, color } = projectPresentation({
+      ...value,
+      worktree: "/",
+    });
+    return { id, name, color };
+  });
 }
 export function projectPresentation(project: NativeProject): CatalogProject {
   const color = project.icon?.color;
@@ -56,10 +65,14 @@ export async function readNativeProject(
   signal?: AbortSignal,
 ): Promise<NativeProject> {
   const current = await client.json<{ id: string }>("/project/current", {
+    lane: "interactive",
     query: { directory },
     signal,
   });
-  const projects = await client.json<NativeProject[]>("/project", { signal });
+  const projects = await client.json<NativeProject[]>("/project", {
+    lane: "interactive",
+    signal,
+  });
   const project = projects.find((project) => project.id === current.id);
   if (!project) {
     throw new HarnessError(
@@ -75,11 +88,13 @@ export async function readRepository(
   signal: AbortSignal,
 ): Promise<CatalogRepository[]> {
   const info = await client.json<{ branch?: string }>("/vcs", {
+    lane: "interactive",
     query: { directory },
     signal,
   });
   if (!info.branch) return [];
   const status = await client.json<unknown[]>("/file/status", {
+    lane: "interactive",
     query: { directory },
     signal,
   });

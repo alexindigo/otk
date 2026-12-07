@@ -11,6 +11,7 @@ import {
   entityKey,
   type InboxSnapshot,
   type IndexEntry,
+  projectSessionHierarchy,
   taskEntityID,
 } from "@otk/protocol";
 
@@ -37,7 +38,12 @@ Deno.test("request activity keeps the phantom visible, leaves projects to receiv
     },
     digest: { state: "digesting", revision: 0, turns: {} },
   };
-  index.receive("local", { t: "index.snapshot", rev: 0, entries: [entry] });
+  const hierarchy = projectSessionHierarchy([entry], []).get(entry.id)!;
+  index.receive("local", {
+    t: "index.snapshot",
+    rev: 0,
+    entries: [{ ...entry, hierarchy }],
+  });
   const state = createState<{ list: SidecarState[] }>({
     list: [{
       id: "local",
@@ -62,7 +68,6 @@ Deno.test("request activity keeps the phantom visible, leaves projects to receiv
   const inbox: InboxSnapshot = {
     projects: [{
       directory: "/one",
-      order: 0,
       lastVisit: 1,
       inactive: true,
       added: true,
@@ -72,6 +77,18 @@ Deno.test("request activity keeps the phantom visible, leaves projects to receiv
     finishes: {},
     pathTemplates: [],
   };
+  resources.receive("local", {
+    t: "projects.order",
+    revision: 1,
+    projects: [{ id: "one", directories: ["/one"] }],
+  });
+  resources.receive("local", {
+    t: "programs",
+    revision: 1,
+    auto: false,
+    programs: [],
+    members: {},
+  });
   resources.receive("local", {
     t: "inbox.snapshot",
     generation: "fixture",
@@ -107,7 +124,7 @@ Deno.test("request activity keeps the phantom visible, leaves projects to receiv
     retentionUntil: 2,
     replayed: false,
   });
-  const taskID = taskEntityID("session", entry.id);
+  const taskID = taskEntityID("discovered", entry.directory);
   resources.receive("local", {
     t: "inbox.patch",
     generation: "fixture",
@@ -120,12 +137,13 @@ Deno.test("request activity keeps the phantom visible, leaves projects to receiv
         id: taskID,
         state: "working",
         previous: "none",
+        discovered: { roots: 1, members: 1, roster: [entry] },
         counts: { working: 1, blocked: 0, finished: 0, unseen: 0 },
       },
     }],
   });
   assertEquals(tabs.tabs().map((tab) => [tab.id, tab.status]), [[
-    entry.id,
+    "discovered",
     "working",
   ]]);
   connection.rpc.requests.disconnect();
@@ -185,13 +203,24 @@ Deno.test("a project-owned creation before any task or session ID exists leaves 
   };
   const resources = createServerResources({ index, sidecars: () => sidecars });
   resources.receive("local", {
+    t: "projects.order",
+    revision: 1,
+    projects: [{ id: "empty", directories: ["/empty"] }],
+  });
+  resources.receive("local", {
+    t: "programs",
+    revision: 1,
+    auto: false,
+    programs: [],
+    members: {},
+  });
+  resources.receive("local", {
     t: "inbox.snapshot",
     generation: "fixture",
     revision: 0,
     inbox: {
       projects: [{
         directory: "/empty",
-        order: 0,
         lastVisit: 1,
         inactive: true,
         added: true,

@@ -6,7 +6,10 @@ import {
 } from "../../../tests/support/request-wire.ts";
 import { assert, assertEquals } from "@std/assert";
 import { createIndex, createTranscripts, SidecarConnection } from "@otk/client";
-import { fixtureMessagePolicy } from "../../../tests/support/message-pages.ts";
+import {
+  fixtureMessagePolicy,
+  fixturePage,
+} from "../../../tests/support/message-pages.ts";
 import { shellEntry } from "./shell-fixture.ts";
 
 Deno.test("streamed bodies paint without releasing admission before their metadata coverage settles", async () => {
@@ -110,6 +113,84 @@ Deno.test("streamed bodies paint without releasing admission before their metada
   } finally {
     owner.stop();
     connection.rpc.close();
+  }
+});
+
+Deno.test("an explicit earlier read does not discard a painted newest page's metadata", async () => {
+  const frames: FixtureRequest[] = [];
+  const connection = new SidecarConnection("http://fixture.invalid", {
+    status() {},
+    frame() {},
+  }, { messages: fixtureMessagePolicy });
+  connection.send = (frame) => {
+    if (frame.t === "request" && frame.method === "session.messages") {
+      frames.push(frame);
+    }
+  };
+  connection.subscribe = () => {};
+  connectRequests(connection.rpc);
+  const owner = createTranscripts({
+    connection: () => connection,
+    entry: () => undefined,
+  });
+  const selected = { sidecarId: "server", sessionID: "a" };
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+  let earlier: Promise<void> | undefined;
+  try {
+    owner.setDemand({
+      scope: { sidecarId: "server", directory: "/p" },
+      sessions: [selected],
+      selected,
+    });
+    const [request] = frames;
+    const page = fixturePage("a", [{
+      id: "newer",
+      role: "user",
+      sessionID: "a",
+      time: { created: 2 },
+      parts: [],
+    }]);
+    page.older = "fixture:1";
+    const load = {
+      id: request.ref.key,
+      scope: { kind: "session-messages", sessionID: "a" },
+      boundary: { kind: "page", limit: 10 },
+      generation: "source",
+      revision: 1,
+      state: "loading",
+    } as const;
+    owner.receive("server", {
+      t: "load.chunk",
+      request: request.ref,
+      epoch: 0,
+      load,
+      data: { kind: "message-page", page },
+    }, true);
+    await settle();
+    const transcript = owner.get(selected)!;
+    assertEquals(transcript.state.messageIDs, ["newer"]);
+    earlier = transcript.older();
+    await settle();
+    replyRequest(connection.rpc, request, {
+      ...page,
+      session: { ...page.session, title: "Covered title" },
+      load: { ...load, revision: 2, state: "complete" },
+    });
+    await settle();
+    assertEquals(transcript.state.info?.title, "Covered title");
+    assertEquals(frames.length, 2);
+    const older = { ...page.items[0], id: "older", time: { created: 1 } };
+    replyRequest(
+      connection.rpc,
+      frames[1],
+      fixturePage("a", [older], "fixture:1"),
+    );
+    await earlier;
+    assertEquals(transcript.state.messageIDs, ["older", "newer"]);
+  } finally {
+    owner.stop();
+    connection.rpc.close();
+    await earlier;
   }
 });
 

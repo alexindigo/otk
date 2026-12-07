@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  createFailurePresenter,
-  createFormIntent,
-  type Feedback,
-} from "@otk/client";
+import { tooltip } from "./tooltip.ts";
+import { createFailurePresenter, createFormIntent } from "@otk/client";
 import "./Form.css" with { type: "text" };
 import {
   createContext,
@@ -16,13 +13,26 @@ import {
 } from "solid-js";
 import type { ComponentProps } from "@solidjs/web";
 import { nativeAttributes } from "./native-attributes.ts";
-import { ownedAction } from "../keyboard/context.tsx";
+import { ownedAction, useOperationReporter } from "../keyboard/context.tsx";
+import { afterFocusChange } from "../keyboard/focus.ts";
 import FieldFeedback from "./FieldFeedback.tsx";
 import ActionSlot from "./ActionSlot.tsx";
+import ButtonFace from "./ButtonFace.tsx";
 import Select, { type SelectProps } from "./Select.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
+import { pendingFormFieldValue } from "./form-submission.ts";
+
+export interface FormControl {
+  /** Read one captured text entry while this form's local submit is pending. */
+  readonly pendingFieldValue: (name: string) => string | undefined;
+}
+
 const FormContext = createContext<
-  | { pending(): boolean; feedback(): Feedback | undefined; feedbackID: string }
+  | {
+    pending(): boolean;
+    invalid(): { name: string; text?: string } | undefined;
+    feedbackID: string;
+  }
   | null
 >(null);
 export default function Form(
@@ -30,13 +40,20 @@ export default function Form(
     title: string;
     spacious?: boolean;
     submitLabel: string;
+    tooltip?: string;
+    cancelTooltip?: string;
     pendingLabel?: string;
     /** Borrow an operation whose lifetime is longer than this mounted form. */
     pending?: boolean;
     /** Read-only probes capture a value but do not lock the user's next edit. */
     editableWhilePending?: boolean;
-    feedback?: Feedback | null;
+    feedback?: import("@otk/client").Feedback | null;
+    /** The submitted operation publishes its own rejection. */
+    submitFailure?: "feature-owned";
+    submitDisabled?: boolean;
+    submitAlign?: "start" | "end";
     onCancel?(): Promise<void>;
+    control?(control: FormControl): void;
     children: Element;
     onSubmit(form: FormData): Promise<void>;
   },
@@ -50,23 +67,25 @@ export default function Form(
     presenter: createFailurePresenter(),
     diagnostic: (id, cause) => console.error("Form diagnostic", id, cause),
   });
+  const report = useOperationReporter();
+  const [invalid, setInvalid] = createSignal<{ name: string; text?: string }>();
   const [revision, setRevision] = createSignal(0);
   onCleanup(intent.subscribe(() => setRevision(revision() + 1)));
   const state = () => {
     revision();
     return intent.state;
   };
+  props.control?.({
+    pendingFieldValue: (name) => pendingFormFieldValue(state(), name),
+  });
   const pending = () => props.pending ?? state().pending;
-  const feedback = () =>
-    props.feedback === undefined
-      ? state().feedback
-      : props.feedback ?? undefined;
   const context = {
     pending: () => pending() && !props.editableWhilePending,
-    feedback,
+    invalid,
     feedbackID: createUniqueId(),
   };
   let status: { focus(): void } | undefined, button!: HTMLButtonElement;
+  let editRevision = 0;
   const send = ownedAction(
     "form.submit",
     (data: FormData) => props.onSubmit(data),
@@ -77,14 +96,47 @@ export default function Form(
   });
   const submit = async (event: SubmitEvent) => {
     event.preventDefault();
-    if (pending()) return;
-    const data = new FormData(event.currentTarget as HTMLFormElement);
+    if (pending() || props.submitDisabled) return;
+    const form = event.currentTarget as HTMLFormElement;
+    for (const field of form.elements) {
+      if (
+        !(field instanceof HTMLInputElement ||
+          field instanceof HTMLTextAreaElement ||
+          field instanceof HTMLSelectElement) ||
+        !field.willValidate || field.validity.valid
+      ) continue;
+      const reason = field.validity.valueMissing
+        ? "Fill in this field."
+        : field.validity.typeMismatch && field instanceof HTMLInputElement &&
+            field.type === "url"
+        ? "Enter a complete URL, including http:// or https://."
+        : field.validationMessage;
+      setInvalid({ name: field.name, text: reason });
+      field.focus();
+      return;
+    }
+    setInvalid(undefined);
+    const submittedRevision = editRevision;
+    const data = new FormData(form);
     const focus = event.submitter === document.activeElement;
     try {
       const work = intent.submit(data, send);
-      if (focus) queueMicrotask(() => status?.focus());
+      if (focus) afterFocusChange(document, () => status?.focus());
       await work;
-    } catch { /* The client intent owns classified feedback. */ }
+    } catch (cause) {
+      // Retain the rejected field's accessibility state without a second
+      // copy of the operation error. An edit releases that association.
+      const feedback = state().feedback;
+      if (
+        submittedRevision === editRevision && feedback?.kind === "error" &&
+        feedback.field
+      ) {
+        setInvalid({ name: feedback.field });
+      }
+      if (props.submitFailure !== "feature-owned") {
+        report(cause, { actionLabel: props.submitLabel });
+      }
+    }
   };
   return (
     <FormContext value={context}>
@@ -94,6 +146,11 @@ export default function Form(
           "is-spacious": props.spacious,
         }]}
         onSubmit={submit}
+        novalidate
+        onInput={() => {
+          editRevision++;
+          setInvalid(undefined);
+        }}
         aria-busy={pending() ? "true" : undefined}
       >
         <fieldset aria-label={props.title}>
@@ -101,30 +158,39 @@ export default function Form(
         </fieldset>
         <ActionSlot
           class="otk-form-action"
-          align="end"
+          align={props.submitAlign === "start" ? undefined : "end"}
           pending={pending()}
+          pendingLabel={props.pendingLabel ?? "Working..."}
           control={(control) => status = control}
           focusAction={() => {
             if (button.isConnected) button.focus();
           }}
-          feedback={pending()
-            ? { kind: "pending", text: props.pendingLabel ?? "Working..." }
-            : undefined}
         >
-          <button
-            class="otk-primary"
+          <ButtonFace
+            appearance="primary"
             ref={(element) => button = element}
             type="submit"
+            disabled={props.submitDisabled}
+            help={props.tooltip ?? `${props.submitLabel} - submit this form.`}
           >
             {props.submitLabel}
-          </button>
+          </ButtonFace>
         </ActionSlot>
         <Show when={pending() && props.onCancel}>
-          <button type="button" onClick={() => void cancel()}>
+          <button
+            type="button"
+            {...tooltip(
+              props.cancelTooltip ??
+                "Form submission - cancel the current attempt.",
+            )}
+            onClick={() =>
+              void cancel().catch((cause) =>
+                report(cause, { actionLabel: "Cancelling operation" })
+              )}
+          >
             Cancel
           </button>
         </Show>
-        <FieldFeedback id={context.feedbackID} action feedback={feedback()} />
       </form>
     </FormContext>
   );
@@ -135,22 +201,23 @@ function formField(
   described: () => unknown,
 ) {
   const form = useContext(FormContext),
-    id = form?.feedbackID ?? createUniqueId();
-  const feedback = () =>
-    typeof name() === "string" && form?.feedback()?.field === name()
-      ? form?.feedback()
-      : undefined;
+    id = createUniqueId();
+  const invalid = () => {
+    const current = form?.invalid();
+    return current && current.name === name() ? current : undefined;
+  };
+  const validation = () => invalid()?.text;
   return {
     form,
     id,
-    feedback,
+    validation,
     get description() {
       const description = described();
       return [typeof description === "string" ? description : undefined, id]
         .filter(Boolean).join(" ");
     },
     get invalid(): "true" | undefined {
-      return feedback()?.kind === "error" ? "true" : undefined;
+      return invalid() ? "true" : undefined;
     },
   };
 }
@@ -166,8 +233,8 @@ export function FormInput(props: ComponentProps<"input">): Element {
         aria-describedby={field.description}
         aria-invalid={field.invalid}
       />
-      <Show when={!field.form}>
-        <FieldFeedback id={field.id} feedback={field.feedback()} />
+      <Show when={field.validation()}>
+        <FieldFeedback id={field.id} validation={field.validation()} />
       </Show>
     </>
   );
@@ -186,8 +253,8 @@ export function FormTextarea(props: ComponentProps<"textarea">): Element {
         aria-describedby={field.description}
         aria-invalid={field.invalid}
       />
-      <Show when={!field.form}>
-        <FieldFeedback id={field.id} feedback={field.feedback()} />
+      <Show when={field.validation()}>
+        <FieldFeedback id={field.id} validation={field.validation()} />
       </Show>
     </>
   );
@@ -204,8 +271,8 @@ export function FormSelect(
         aria-describedby={field.description}
         aria-invalid={field.invalid}
       />
-      <Show when={!field.form}>
-        <FieldFeedback id={field.id} feedback={field.feedback()} />
+      <Show when={field.validation()}>
+        <FieldFeedback id={field.id} validation={field.validation()} />
       </Show>
     </>
   );

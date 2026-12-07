@@ -4,8 +4,10 @@ import {
   createEntityStateStore,
   type EntityStateStore,
 } from "./entity-state.ts";
-import { entityKey } from "@otk/protocol";
+import { entityKey, FailureCause } from "@otk/protocol";
 import type {
+  AcknowledgedSessions,
+  AcknowledgeScope,
   InboxBaseline,
   InboxOp,
   InboxSnapshot,
@@ -23,13 +25,57 @@ import type {
 import { createState, type StateFactory } from "./state.ts";
 import type { TabSession } from "./tabs.ts";
 import { reportDiagnostic } from "./diagnostics.ts";
-import { projectName } from "./project-navigation.ts";
-import { age, type TimeText } from "./format.ts";
+import { checkoutLabel, folderName, worktreeLabel } from "./project-names.ts";
+import { sidebarTimer, type SidebarTiming } from "./sidebar-timer.ts";
 import {
+  placeProjectRow,
+  projectBranchPlacement,
   type ProjectPlacement,
-  projectPlacement,
 } from "./project-placement.ts";
-import type { IntentGroups, RequestOptions } from "./requests.ts";
+import type { ClientIntent, IntentGroups, RequestOptions } from "./requests.ts";
+
+/** Wait for the consumer's authoritative replica, not merely the write receipt. */
+export function awaitAcknowledged(
+  store: EntityStateStore,
+  { sessions, closed }: AcknowledgedSessions,
+  signal: AbortSignal,
+): Promise<void> {
+  if (!sessions.length && !closed?.length) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const finish = () => {
+      if (signal.aborted || store.isStale) {
+        cleanup();
+        const reason =
+          "The lamps did not update. Reload to see the current state.";
+        reject(new FailureCause(reason, { reason }));
+      } else if (
+        (closed ?? []).every((id) =>
+          !store.get(entityKey("session", id))?.opened
+        ) &&
+        sessions.every(({ sessionID, terminal, runID }) => {
+          const value = store.get(entityKey("session", sessionID));
+          // A receipt spans the whole subtree, not the socket's leased rows.
+          // An unleased entity has no local lamp to wait for.
+          return !value || (value.terminal ?? 0) > terminal ||
+            (!!runID && !!value.runID && value.runID !== runID) ||
+            (value.counts.unseen === 0 &&
+              value.evidence?.helper !== "finished");
+        })
+      ) {
+        cleanup();
+        resolve();
+      }
+    };
+    const release = store.observeChanges(finish);
+    const cleanup = () => {
+      release();
+      signal.removeEventListener("abort", finish);
+    };
+    signal.addEventListener("abort", finish, { once: true });
+    finish();
+  });
+}
+
 export type InboxStatus = ProjectStatus;
 export interface OperationAttention {
   operationStatus?: InboxStatus;
@@ -52,8 +98,9 @@ export interface InboxProject extends ProjectRecord, Partial<ProjectPlacement> {
   level?: "project" | "worktree";
   artwork?: "avatar" | "none";
   displayName?: string;
+  worktreeTitle?: { text: string; tooltip: string };
   parentLabel?: string;
-  /** A repo can be shown as context while its own independent policy is Inactive. */
+  /** The persisted intent when it differs from the row's placement. */
   inactivePolicy?: boolean;
   group?: "active" | "discovered" | "inactive" | "archived";
   /** Older injected projections without a source are tracked projects. */
@@ -61,7 +108,7 @@ export interface InboxProject extends ProjectRecord, Partial<ProjectPlacement> {
   status: InboxStatus;
   unread: boolean;
   unseenCount?: number | null;
-  visit?: TimeText;
+  timer?: SidebarTiming;
   /** Unused: names are not tinted by visit age (S4). Optional only so
    * standalone fixtures that still name it keep type-checking. */
   ageing?: number;
@@ -115,69 +162,61 @@ export function projectHierarchy<
   const walk = (
     node: ReturnType<typeof projectTree<T>>[number],
     depth = 0,
-    parent?: T,
+    parentLabel?: string,
+    siblingNames: readonly string[] = [],
   ) => {
     const row = node.project;
-    const worktree = !!row.topology &&
-      row.topology.canonicalRoot !== row.directory;
+    const main = row.topology?.canonicalRoot;
+    const worktree = !!main && main !== row.directory;
+    const displayName = checkoutLabel(row.directory, {
+      presentation: row.summary?.presentation,
+      topology: row.topology,
+    });
     const presentation = {
       level: worktree ? "worktree" as const : "project" as const,
       artwork: worktree ? "none" as const : "avatar" as const,
-      displayName: (!worktree && row.summary?.presentation?.name) ||
-        projectName(row.directory),
+      displayName,
+      worktreeTitle: worktree
+        ? {
+          text: worktreeLabel(displayName, folderName(main), siblingNames),
+          tooltip: `${displayName}\n${row.directory}`,
+        }
+        : undefined,
     };
-    const lifted = row.inactive &&
-      node.children.some((child) =>
-        ["active", "archived"].includes(projectGroup(child.project))
-      );
-    const parentLabel = parent
-      ? projectName(parent.directory)
-      : row.parentLabel;
+    const placement = projectBranchPlacement(
+      row,
+      node.children.map((child) => child.project),
+    );
+    const label = parentLabel ?? row.parentLabel;
     const key = JSON.stringify([
       presentation,
-      lifted,
-      parent ? depth : row.depth,
-      parentLabel,
+      placement,
+      parentLabel ? depth : row.depth,
+      label,
     ]);
     let cached = hierarchyRows.get(row);
     if (!cached || cached.key !== key) {
       const value = {
-        ...(lifted
-          ? {
-            ...row,
-            group: "active" as const,
-            section: "live" as const,
-            inactive: false,
-            inactivePolicy: true,
-          }
-          : parent &&
-              (row.depth !== depth ||
-                row.parentLabel !== projectName(parent.directory))
-          ? { ...row, depth, parentLabel: projectName(parent.directory) }
-          : row),
+        ...row,
+        ...placement,
+        ...(parentLabel && { depth, parentLabel: label }),
         ...presentation,
       };
       cached = { key, row: value };
       hierarchyRows.set(row, cached);
     }
     result.push(cached.row as HierarchyRow<T>);
-    for (const child of node.children) walk(child, depth + 1, row);
+    const childrenNames = node.children.map((child) =>
+      folderName(child.project.directory)
+    );
+    for (const child of node.children) {
+      walk(child, depth + 1, displayName, childrenNames);
+    }
   };
   for (const root of projectTree(rows)) walk(root);
   return result;
 }
-/** Source provenance never decides presentation groups. */
-export function projectGroup(
-  project: Pick<InboxProject, "group" | "source" | "inactive" | "section">,
-): "active" | "discovered" | "inactive" | "archived" {
-  return (project.section === "live" ? "active" : project.section) ??
-    project.group ??
-    (project.inactive
-      ? "inactive"
-      : project.source === "template"
-      ? "discovered"
-      : "active");
-}
+export { projectGroup } from "./project-placement.ts";
 /** One projection shared by the column, collapsed rail and tab badges. */
 export function inboxProjects(
   entries: readonly (IndexMetadata & OperationAttention)[],
@@ -211,26 +250,20 @@ export function inboxProjects(
       project.directory,
       entries.filter((entry) => entry.directory === project.directory),
     )
-  ).sort((a, b) => a.order - b.order).map(
+  ).map(
     (project) => {
-      const sessions = entries.filter((entry) =>
-        entry.directory === project.directory
-      );
       const status = statusFor(project.directory);
-      const inactive = project.inactive && status === "none";
-      const clock = inactive ? project.inactiveAt ?? project.lastVisit : now;
       return {
         ...project,
         source: "tracked" as const,
-        group: inactive
-          ? "inactive" as const
-          : hasSessions(project.directory, sessions) || status !== "none"
-          ? "active" as const
-          : "discovered" as const,
-        inactive,
         status,
         unread: (stateFor(project.directory)?.counts.unseen ?? 0) > 0,
-        visit: age(project.lastVisit, clock, inactive ? "inactive" : "now"),
+        timer: sidebarTimer(
+          status,
+          stateFor(project.directory)?.runStartedAt,
+          now,
+          project,
+        ),
       };
     },
   );
@@ -257,12 +290,15 @@ export function inboxProjects(
     return {
       directory,
       source: "index",
-      group: "active",
-      order: 0,
       added: false,
       inactive: false,
       lastVisit: 0,
       status: statusFor(directory),
+      timer: sidebarTimer(
+        statusFor(directory),
+        stateFor(directory)?.runStartedAt,
+        now,
+      ),
       unread: (stateFor(directory)?.counts.unseen ?? 0) > 0,
     };
   });
@@ -272,8 +308,6 @@ export function inboxProjects(
     .map((directory): InboxProject => ({
       directory,
       source: "template",
-      group: "discovered",
-      order: 0,
       added: false,
       inactive: false,
       lastVisit: 0,
@@ -284,21 +318,23 @@ export function inboxProjects(
     [...tracked, ...discovered, ...templates].map((row) => {
       const summary = inbox.summaries?.[row.directory];
       const archived = summary?.archived === true;
-      const placement = projectPlacement({
+      const entity = stateFor(row.directory);
+      const placement = placeProjectRow({
         lifecycle: summary,
         status: row.status,
-        dependencies: stateFor(row.directory)?.dependencies,
+        dependencies: entity?.dependencies,
+        liveWork: entity?.liveWork,
         inactive: row.inactive,
-        hasSessions: row.group !== "discovered",
+        hasSessions: indexed.has(row.directory) || hasSessions(
+          row.directory,
+          entries.filter((entry) => entry.directory === row.directory),
+        ),
       });
       return {
         ...row,
         ...placement,
-        dependencies: stateFor(row.directory)?.dependencies,
-        group: placement.section === "live"
-          ? "active" as const
-          : placement.section,
-        unseenCount: stateFor(row.directory)?.counts.unseen ?? null,
+        dependencies: entity?.dependencies,
+        unseenCount: entity?.counts.unseen ?? null,
         archived,
         topology: summary?.topology,
         availability: summary?.availability,
@@ -313,6 +349,7 @@ export interface InboxRpc {
     signal?: AbortSignal | RequestOptions,
   ): Promise<RpcResult<M>>;
   readonly intents?: IntentGroups;
+  intent?(): ClientIntent;
 }
 export interface InboxState {
   /** The initial snapshot is unknown until its first accepted metadata frame. */
@@ -320,6 +357,8 @@ export interface InboxState {
   inbox: InboxSnapshot;
 }
 export interface InboxChanges {
+  settlements?: readonly import("@otk/protocol").SettlementChange[];
+  openedEchoes?: readonly import("@otk/protocol").OpenedEcho[];
   baseline: boolean;
   /** Changed single-state keys; no client re-aggregation. */
   entities?: readonly string[];
@@ -333,11 +372,23 @@ export interface InboxChanges {
 export interface InboxModel {
   stop(): void;
   state: InboxState;
+  /** Last accepted task answer for this project in the current connection. */
+  projectTasks(directory: string): TaskRecord[] | undefined;
+  taskProjection(
+    facts: import("@otk/protocol").TaskProjectionReceipt["inbox"],
+  ): boolean;
+  invalidateProjectTasks(): void;
   /** Presentation view of the entity replica: receipt times and transitions. */
   readonly entities: EntityStateStore;
   subscribe(listener: (state: InboxState) => void): () => void;
   observeChanges(listener: (changes: InboxChanges) => void): () => void;
   receive(frame: ServerFrame): void;
+  openedMarks(): ReadonlyMap<string, OpenedMark>;
+  setOpened(
+    sessionID: string,
+    opened: boolean,
+    title?: string,
+  ): Promise<boolean>;
   promote(session: TabSession, options?: RequestOptions): Promise<TaskRecord>;
   openProject(directory: string): Promise<void>;
   openSession(
@@ -345,12 +396,21 @@ export interface InboxModel {
     directory: string,
     terminal?: number,
   ): Promise<void>;
+  acknowledge(
+    scope: AcknowledgeScope,
+    options?: RequestOptions,
+  ): Promise<AcknowledgedSessions>;
+  clearAttention(scope: AcknowledgeScope, signal?: AbortSignal): Promise<void>;
   visit(directory: string, options?: RequestOptions): Promise<unknown>;
   act<T>(
     directory: string,
     action: () => Promise<T>,
     options?: RequestOptions,
   ): Promise<T>;
+}
+export interface OpenedMark {
+  openedAt?: number;
+  pendingOrder?: number;
 }
 /** Connection-local model; the caller owns routing, clock scheduling and errors. */
 export function createInbox(
@@ -361,6 +421,7 @@ export function createInbox(
   currentEpoch?: () => number,
   /** The connection's reactive state, for stale entity presentation (D6). */
   connected?: () => boolean,
+  currentScope?: () => string | undefined,
 ): InboxModel {
   // Accepted metadata is invocation-current, like ClientIndex. Framework state
   // publishes a dependency clock; deferred binding cannot govern reduced facts.
@@ -375,11 +436,101 @@ export function createInbox(
     },
   };
   const clock = factory({ revision: 0 });
+  const taskAnswers = new Map<string, TaskRecord[]>();
+  const projectTasks = new Map<string, TaskRecord[]>();
+  let taskScope: string | undefined;
+  const resolveTasks = () => {
+    projectTasks.clear();
+    const summaries = current.inbox.summaries ?? {};
+    for (const [scope, tasks] of taskAnswers) {
+      projectTasks.set(projectDirectory(scope, summaries), tasks);
+    }
+  };
+  const answerTasks = (scope: string) => {
+    taskAnswers.delete(scope);
+    taskAnswers.set(scope, current.inbox.tasks);
+    resolveTasks();
+  };
+  const advance = () => {
+    reconcileOpenedChoices();
+    clock.update((draft) => draft.revision++);
+  };
+  const invalidateProjectTasks = () => {
+    taskScope = undefined;
+    if (!projectTasks.size) return;
+    taskAnswers.clear();
+    projectTasks.clear();
+    advance();
+  };
   const entityStates = createEntityStateStore({
     read: () => current.inbox.entities,
     factory,
     connected,
   });
+  type Choice = {
+    intent: ClientIntent;
+    opened: boolean;
+    order: number;
+    /** The accepted server row before this provisional change. */
+    base: NonNullable<InboxSnapshot["entities"]>[string] | undefined;
+    saved?: true;
+  };
+  const choices = new Map<string, Choice[]>();
+  let openOrder = 0;
+  let openQueue: Promise<unknown> = Promise.resolve();
+  const openedEntity = (id: string) =>
+    current.inbox.entities?.[entityKey("session", id)];
+  function projectOpenedChoice(
+    marks: Map<string, OpenedMark>,
+    id: string,
+    choice: Choice,
+  ) {
+    if (choice.opened) {
+      if (!marks.has(id)) marks.set(id, { pendingOrder: choice.order });
+    } else if (openedEntity(id) === choice.base) marks.delete(id);
+  }
+  const openedMarks = (): ReadonlyMap<string, OpenedMark> => {
+    void clock.state.revision;
+    const marks = new Map<string, OpenedMark>();
+    for (const entity of entityStates.values()) {
+      if (entity.kind === "session" && entity.opened) {
+        marks.set(entity.id, { openedAt: entity.openedAt });
+      }
+    }
+    for (const [id, changes] of choices) {
+      for (const choice of changes) projectOpenedChoice(marks, id, choice);
+    }
+    return marks;
+  };
+  const settle = (id: string, tag: Pick<ClientIntent, "clientID" | "key">) => {
+    const changes = choices.get(id);
+    if (!changes) return false;
+    const at = changes.findIndex(({ intent }) =>
+      intent.clientID === tag.clientID && intent.key === tag.key
+    );
+    if (at < 0) return false;
+    // Serialized writes make any earlier overlay obsolete when this one ends.
+    changes.splice(0, at + 1);
+    if (!changes.length) choices.delete(id);
+    return true;
+  };
+  function reconcileOpenedChoices(): void {
+    for (const [id, changes] of choices) {
+      const accepted = openedEntity(id);
+      for (const choice of [...changes]) {
+        // A receipt can precede the replica. Keep the provisional projection
+        // only until the replica agrees or replaces the original row.
+        if (
+          choice.saved &&
+          (!!accepted?.opened === choice.opened || accepted !== choice.base)
+        ) {
+          settle(id, choice.intent);
+        }
+      }
+    }
+  }
+  const acknowledge = (scope: AcknowledgeScope, options?: RequestOptions) =>
+    rpc.call("sessions.acknowledge", scope, options);
   const state: InboxState = {
     get ready() {
       void clock.state.revision;
@@ -391,7 +542,29 @@ export function createInbox(
     },
   };
   let generation: string | undefined, revision = -1, epoch = 0, alive = true;
+  let taskRevision = -1;
+  const taskReceipts = new Map<
+    string,
+    { revision: number; task: TaskRecord }
+  >();
+  const entityReceipts = new Map<
+    string,
+    {
+      revision: number;
+      value: NonNullable<InboxSnapshot["entities"]>[string] | null;
+    }
+  >();
+  const entityVersions = new Map<string, number>();
+  let baselineEntityVersion = -1;
+  function paintEntity(
+    key: string,
+    value: NonNullable<InboxSnapshot["entities"]>[string] | null,
+  ) {
+    if (value) (current.inbox.entities ??= {})[key] = value;
+    else delete current.inbox.entities?.[key];
+  }
   let summaryRevision = 0;
+  let settlementRevision = 0;
   let observedSummary: { generation: string; revision: number } | undefined;
   let recoveryController: AbortController | undefined;
   let recovering: Promise<void> | undefined;
@@ -407,8 +580,12 @@ export function createInbox(
       value.generation === generation && (value.revision < revision ||
         (value.summaryRevision ?? 0) < summaryRevision)
     ) return;
+    if (generation !== value.generation) settlementRevision = 0;
     generation = value.generation;
     revision = value.revision;
+    taskRevision = value.taskRevision ?? -1;
+    baselineEntityVersion = value.entityRevision ?? -1;
+    entityVersions.clear();
     summaryRevision = value.summaryRevision ?? 0;
     current.inbox = {
       ...value.inbox,
@@ -416,6 +593,9 @@ export function createInbox(
       tasks: [...value.inbox.tasks],
       seen: { ...value.inbox.seen },
       finishes: { ...value.inbox.finishes },
+      ...(value.inbox.summaries
+        ? { summaries: { ...value.inbox.summaries } }
+        : {}),
       ...(value.inbox.supervision
         ? { supervision: { ...value.inbox.supervision } }
         : {}),
@@ -423,10 +603,21 @@ export function createInbox(
         ? { entities: { ...value.inbox.entities } }
         : {}),
     };
+    for (const [id, receipt] of taskReceipts) {
+      if (receipt.revision <= taskRevision) taskReceipts.delete(id);
+      else paintTask(receipt.task);
+    }
+    for (const [key, receipt] of entityReceipts) {
+      if (receipt.revision <= baselineEntityVersion) entityReceipts.delete(key);
+      else paintEntity(key, receipt.value);
+    }
+    if (value.epoch !== undefined && value.epoch === currentEpoch?.()) {
+      taskScope = currentScope?.();
+      if (taskScope) answerTasks(taskScope);
+      else resolveTasks();
+    } else resolveTasks();
     current.ready = true;
-    clock.update((draft) => {
-      draft.revision++;
-    });
+    advance();
     entityStates.observe("all", "historical");
     publish({
       baseline: true,
@@ -496,9 +687,7 @@ export function createInbox(
         );
         if (at < 0) draft.projects.push(op.project);
         else draft.projects[at] = op.project;
-        draft.projects.sort((a, b) =>
-          a.order - b.order || a.directory.localeCompare(b.directory)
-        );
+        draft.projects.sort((a, b) => a.directory.localeCompare(b.directory));
         break;
       }
       case "project.remove":
@@ -538,7 +727,68 @@ export function createInbox(
         break;
     }
   };
+  const paintTask = (task: TaskRecord): boolean => {
+    const scope = currentScope?.() ?? taskScope;
+    if (
+      !current.inbox.tasks.some(({ id }) => id === task.id) && (
+        !scope ||
+        projectDirectory(task.directory, current.inbox.summaries ?? {}) !==
+          projectDirectory(scope, current.inbox.summaries ?? {})
+      )
+    ) return false;
+    // Task answers may borrow the previous array, so don't mutate that identity.
+    current.inbox.tasks = [...current.inbox.tasks];
+    apply(current.inbox, { op: "task.upsert", task });
+    return true;
+  };
   return {
+    taskProjection(facts) {
+      if (facts.generation !== generation) return false;
+      let changed = false;
+      const entities: string[] = [];
+      for (const { key, value } of facts.entities) {
+        if (
+          facts.entityRevision <=
+            Math.max(
+              baselineEntityVersion,
+              entityVersions.get(key) ?? -1,
+              entityReceipts.get(key)?.revision ?? -1,
+            )
+        ) continue;
+        paintEntity(key, value);
+        entityReceipts.set(key, { revision: facts.entityRevision, value });
+        entities.push(key);
+      }
+      for (const task of facts.tasks) {
+        if (
+          facts.revision <= taskRevision ||
+          facts.revision <= (taskReceipts.get(task.id)?.revision ?? -1)
+        ) continue;
+        if (!paintTask(task)) continue;
+        taskReceipts.set(task.id, { revision: facts.revision, task });
+        changed = true;
+      }
+      if (changed || entities.length) {
+        const scope = currentScope?.() ?? taskScope;
+        if (changed && scope) answerTasks(scope);
+        advance();
+        if (entities.length) entityStates.observe(entities, "historical");
+        publish({
+          baseline: false,
+          projects: [],
+          sessions: [],
+          tasks: changed,
+          entities,
+          discovery: false,
+        });
+      }
+      return true;
+    },
+    projectTasks(directory) {
+      void clock.state.revision;
+      return projectTasks.get(directory);
+    },
+    invalidateProjectTasks,
     stop() {
       alive = false;
       listeners.clear();
@@ -550,6 +800,41 @@ export function createInbox(
     },
     state,
     entities: entityStates,
+    openedMarks,
+    setOpened(sessionID, opened, title) {
+      const intent = rpc.intent?.();
+      const params = { sessionID, opened };
+      if (!intent) return rpc.call("sessions.opened", params);
+      const choice: Choice = {
+        intent,
+        opened,
+        order: ++openOrder,
+        base: openedEntity(sessionID),
+      };
+      const saved = openQueue.then(async () => {
+        try {
+          const result = await rpc.call("sessions.opened", params, {
+            intent,
+            facts: {
+              actionLabel: opened ? "Opening session" : "Closing session",
+              target: { sessionID, ...(title ? { label: title } : {}) },
+            },
+          });
+          // Recovered receipts take the same path as live results.
+          choice.saved = true;
+          advance();
+          return result;
+        } catch (error) {
+          if (settle(sessionID, intent)) advance();
+          throw error;
+        }
+      });
+      openQueue = saved.then(() => {}, () => {});
+      const existing = choices.get(sessionID) ?? [];
+      choices.set(sessionID, [...existing, choice]);
+      advance();
+      return saved;
+    },
     subscribe: (listener) => clock.subscribe(() => listener(state)),
     observeChanges(listener) {
       listeners.add(listener);
@@ -559,21 +844,29 @@ export function createInbox(
     },
     /** Atomic server-side promotion, suitable as createTabs' injected port. */
     promote(session: TabSession, options?: RequestOptions) {
-      return rpc.call("tasks.create", {
-        directory: session.directory,
+      return rpc.call("tasks.promote", {
+        sessionID: session.id,
         name: session.title || "Session",
-        sessions: [session.id],
       }, options);
     },
     receive(frame: ServerFrame): void {
       if (!alive) return;
       if (frame.t === "welcome") {
         epoch++;
+        current.ready = false;
+        invalidateProjectTasks();
+        advance();
         recoveryController?.abort();
         recoveryController = undefined;
         generation = undefined;
         revision = -1;
+        taskRevision = -1;
+        taskReceipts.clear();
+        entityReceipts.clear();
+        entityVersions.clear();
+        baselineEntityVersion = -1;
         summaryRevision = 0;
+        settlementRevision = 0;
         recovering = undefined;
         observed = undefined;
         observedSummary = undefined;
@@ -586,6 +879,35 @@ export function createInbox(
           observed = undefined;
           recoveryController?.abort();
         }
+      } else if (frame.t === "inbox.opened") {
+        if (frame.generation !== generation) return;
+        let changed = false;
+        for (const { sessionID, request } of frame.echoes) {
+          changed = settle(sessionID, request) || changed;
+        }
+        if (changed) advance();
+        publish({
+          baseline: false,
+          openedEchoes: frame.echoes,
+          projects: [],
+          sessions: [],
+          tasks: false,
+          discovery: false,
+        });
+      } else if (frame.t === "inbox.settlement") {
+        if (
+          frame.generation !== generation ||
+          frame.revision <= settlementRevision
+        ) return;
+        settlementRevision = frame.revision;
+        publish({
+          baseline: false,
+          settlements: frame.values,
+          projects: [],
+          sessions: [],
+          tasks: false,
+          discovery: false,
+        });
       } else if (frame.t === "inbox.summaries") {
         if (
           frame.generation === generation && frame.revision <= summaryRevision
@@ -609,6 +931,7 @@ export function createInbox(
         for (const directory of frame.remove ?? []) {
           delete current.inbox.summaries?.[directory];
         }
+        resolveTasks();
         clock.update((draft) => {
           draft.revision++;
         });
@@ -635,10 +958,35 @@ export function createInbox(
           return;
         }
         revision = frame.revision;
-        for (const op of frame.ops) apply(current.inbox, op);
-        clock.update((draft) => {
-          draft.revision++;
-        });
+        for (const op of frame.ops) {
+          if (op.op === "entity.upsert" || op.op === "entity.remove") {
+            const key = op.op === "entity.upsert"
+              ? entityKey(op.value.kind, op.value.id)
+              : op.key;
+            const stamp = frame.entityRevision ?? -1;
+            if ((entityReceipts.get(key)?.revision ?? -1) > stamp) continue;
+            entityReceipts.delete(key);
+            entityVersions.set(key, stamp);
+          }
+          if (op.op === "task.upsert" || op.op === "task.remove") {
+            const id = op.op === "task.upsert" ? op.task.id : op.id;
+            const stamp = frame.taskRevision ?? -1;
+            const receipt = taskReceipts.get(id);
+            if (receipt && receipt.revision > stamp) continue;
+            taskReceipts.delete(id);
+            taskRevision = Math.max(taskRevision, stamp);
+          }
+          apply(current.inbox, op);
+        }
+        if (
+          taskScope && taskScope === currentScope?.() &&
+          frame.ops.some((op) =>
+            op.op === "task.upsert" || op.op === "task.remove"
+          )
+        ) {
+          answerTasks(taskScope);
+        }
+        advance();
         const projects = new Set<string>(),
           sessions = new Set<string>(),
           entities = new Set<string>();
@@ -707,8 +1055,25 @@ export function createInbox(
         current.inbox.entities?.[entityKey("session", sessionID)]?.terminal ??
           0,
     ): Promise<void> {
+      const value = entityStates.get(entityKey("session", sessionID));
+      const runID = value?.terminal === terminal ? value.runID : undefined;
       await rpc.call("projects.visit", { directory });
-      await rpc.call("sessions.seen", { sessionID, terminal });
+      await rpc.call("sessions.seen", {
+        sessionID,
+        terminal,
+        ...(runID ? { runID } : {}),
+      });
+    },
+    acknowledge,
+    async clearAttention(scope: AcknowledgeScope, signal?: AbortSignal) {
+      const acknowledged = await acknowledge(scope, {
+        signal,
+      });
+      await awaitAcknowledged(
+        entityStates,
+        acknowledged,
+        signal ?? AbortSignal.timeout(75_000),
+      );
     },
     visit(directory: string, options?: RequestOptions) {
       return rpc.call("projects.visit", { directory, active: true }, options);

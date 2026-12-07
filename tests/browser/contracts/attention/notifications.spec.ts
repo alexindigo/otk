@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { notificationTest as test } from "../../fixtures/notifications.ts";
 import { openSession } from "../../fixtures/wire.ts";
+import {
+  expectNoticeGeometry,
+  noticeGeometry,
+} from "../../pages/notice-geometry.ts";
 import {
   closeSettings,
   reply,
@@ -20,6 +25,7 @@ import {
   tones,
 } from "../../pages/notifications.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
+import { settledNativeReply } from "../../pages/transcript.ts";
 
 async function finish(
   state: TestState,
@@ -27,11 +33,30 @@ async function finish(
   text = "Background completed",
 ) {
   await state.queue([text]);
-  await state.product("session.prompt", {
-    sessionID: id,
-    mode: "normal",
-    parts: [{ kind: "text", text: "Run notification completion" }],
+  // Prompt admission is a bounded native call, not a whole model turn. Join
+  // the exact completed reply separately while the target stays in background.
+  await state.native(`/session/${id}/prompt_async`, "POST", {
+    agent: "build",
+    model: { providerID: "fake", modelID: "scripted" },
+    parts: [{ type: "text", text: "Run notification completion" }],
   });
+  const replyID = await settledNativeReply(state, id, text);
+  const history = await state.native<{
+    info: { id: string; error?: unknown };
+    parts: { type: string; text?: string }[];
+  }[]>(`/session/${id}/message`);
+  const completion = history.find(({ info }) => info.id === replyID)!;
+  expect(completion).toMatchObject({
+    info: {
+      role: "assistant",
+      finish: "stop",
+      time: { completed: expect.any(Number) },
+    },
+  });
+  expect(completion.info.error).toBeUndefined();
+  const texts = completion.parts.filter((part) => part.type === "text")
+    .map((part) => part.text);
+  expect(texts).toEqual([text]);
 }
 test.use({ profile: "contract-attention-native" });
 test(
@@ -41,21 +66,34 @@ test(
     const a = await seed(state, "Open A"),
       b = await seed(state, "Background B"),
       c = await seed(state, "Background C");
+    await state.product("tasks.create", {
+      directory: state.directory,
+      name: "User-facing notifications",
+      sessions: [b.id],
+    });
     await instrumentNotifications(page);
     await page.context().grantPermissions(["notifications"], {
       origin: state.url,
     });
     await openSession(state, page, a.id);
     await focusNotifications(page);
+    const projectName = await page.locator(
+      `[data-project=${
+        JSON.stringify(state.directory)
+      }] .otk-sidebar-title-text`,
+    ).textContent();
     await settings(page);
     await page.locator('input[name="notify.os"]').click();
     await expect(page.locator('input[name="notify.os"]')).toBeChecked();
     await expect.poll(() => notes(page, "permissionRequests")).toBe(1);
     await closeSettings(page);
-    await page.locator("textarea[name=prompt]").fill("Keep OS draft");
+    await promptBox(page).fill("Keep OS draft");
     const restore = await hideNotifications(page);
     await finish(state, b.id);
     await expect.poll(() => notes(page, "notes.length")).toBe(1);
+    expect(await notes(page, "notes[0].options.body")).toBe(
+      `${projectName} · User-facing notifications · Background B`,
+    );
     await badge(page, 1);
     await finish(state, b.id, "Replacement completed");
     await expect.poll(() => notes(page, "notes.length===2&&notes[0].closed"))
@@ -78,9 +116,7 @@ test(
     await expect(page).toHaveURL(new RegExp(`${b.id}$`));
     await badge(page, 1);
     await openSession(state, page, a.id);
-    await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-      "Keep OS draft",
-    );
+    await expectPrompt(promptBox(page), "Keep OS draft");
     await openSession(state, page, b.id);
     await reply(page, b.id, "Replacement completed");
     await expect.poll(() => notes(page, "notes.every(n=>n.closed)")).toBe(true);
@@ -108,19 +144,29 @@ test(
       .toBe(false);
     await focusNotifications(page);
     await settings(page);
-    await page.locator('input[name="notify.os"]').click();
+    const browserControl = page.locator('input[name="notify.os"]');
+    await browserControl.scrollIntoViewIfNeeded();
+    const neighbours = await noticeGeometry(page, [
+      ".otk-notification-settings",
+      'input[name="notify.os"]',
+      'input[name="notify.sound"]',
+    ]);
+    await browserControl.click();
     await expect.poll(() => notes(page, "permissionRequests")).toBe(1);
     await expect(page.locator('input[name="notify.os"]')).toBeChecked();
-    await expect(page.locator(".otk-notification-browser")).toContainText(
-      "Blocked by browser",
-    );
+    await expect(page.locator('input[name="notify.os"]'))
+      .toHaveAccessibleDescription(
+        /Blocked by browser/,
+      );
+    await expectNoticeGeometry(page, neighbours);
     await page.reload();
     await focusNotifications(page);
     await settings(page);
     await expect(page.locator('input[name="notify.os"]')).toBeChecked();
-    await expect(page.locator(".otk-notification-browser")).toContainText(
-      "Blocked by browser",
-    );
+    await expect(page.locator('input[name="notify.os"]'))
+      .toHaveAccessibleDescription(
+        /Blocked by browser/,
+      );
     await closeSettings(page);
     const restore = await hideNotifications(page);
     await finish(state, b.id);
@@ -132,7 +178,10 @@ test(
     });
     expect(await notes(page, "notes.length")).toBe(0);
     await restore();
-    await note.getByRole("button", { name: "Dismiss", exact: true }).click();
+    await note.getByRole("button", {
+      name: "Dismiss notification",
+      exact: true,
+    }).click();
     await expect(note).toHaveCount(0);
     await badge(page, 1);
     await openSession(state, page, b.id);
@@ -159,9 +208,10 @@ test("attention.notification-unavailable-real-constructor-falls-back-in-page", {
   await expect(page.locator(toast(b.id))).toBeVisible();
   await restore();
   await settings(page);
-  await expect(page.locator(".otk-notification-browser")).toContainText(
-    "unavailable",
-  );
+  await expect(page.locator('input[name="notify.os"]'))
+    .toHaveAccessibleDescription(
+      /unavailable/,
+    );
 });
 test(
   "attention.notification-real-web-audio-gesture-graphs-frequencies-analyser-and-reload",

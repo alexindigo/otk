@@ -3,6 +3,7 @@ import type { SessionErrorState } from "./errors.ts";
 import type { PublicFailure } from "./requests.ts";
 import type { HistoryEntry } from "./history.ts";
 import type { StreamStamp } from "./transcript.ts";
+import type { TaskImageRef } from "./task-images.ts";
 /** A concrete hex colour or a semantic role, resolved by the consumer's theme. */
 export type AgentColor = `#${string}` | "accent" | "secondary";
 export interface ModelRef {
@@ -36,7 +37,7 @@ export type Inline =
   | { i: "strong" | "em" | "del"; inline: Inline[] }
   | { i: "code"; text: string }
   | { i: "link"; href: string; inline: Inline[] }
-  | { i: "image"; src: string; alt: string }
+  | { i: "image"; src: string; alt: string; picture?: TaskImageRef }
   | { i: "break" };
 export type Block =
   | { b: "paragraph"; inline: Inline[] }
@@ -56,6 +57,12 @@ export type Block =
     rows: Inline[][][];
   }
   | { b: "rule" };
+
+/** Prompt text is literal in every transcript; never reparse it as Markdown. */
+export function promptTextBlocks(text: string): Block[] {
+  return text ? [{ b: "paragraph", inline: [{ i: "text", text }] }] : [];
+}
+
 export interface Hunk {
   oldStart: number;
   oldLines: number;
@@ -232,6 +239,12 @@ export interface TaskCall extends ToolBase {
   progress?: import("./transcript.ts").HelperSummary;
   duration?: number;
 }
+/** Raw display tail at an absolute block slot, not a semantic block. */
+export interface PendingMarkdown {
+  from: number;
+  text: string;
+}
+
 /** Features can contribute typed parts without changing a central union. */
 export interface PartKinds {
   meta: { kind: "meta"; id: string; source?: NativeSource };
@@ -240,6 +253,7 @@ export interface PartKinds {
     id: string;
     source?: NativeSource;
     blocks: Block[];
+    pending?: PendingMarkdown;
     synthetic: boolean;
     stream?: StreamStamp;
   };
@@ -249,6 +263,7 @@ export interface PartKinds {
     source?: NativeSource;
     title?: string;
     blocks: Block[];
+    pending?: PendingMarkdown;
     stream?: StreamStamp;
     time: { start: number; end?: number };
   };
@@ -261,6 +276,8 @@ export interface PartKinds {
     mime: string;
     /** Original display source, when supplied by the backend. */
     url?: string;
+    /** The attachment the originating session's image reader can resolve. */
+    picture?: TaskImageRef;
     path?: string;
     range?: { start: number; end: number };
   };
@@ -350,6 +367,9 @@ export interface Activity {
   /** Neutral live-work identity supplied by the harness, never inferred from wording. */
   work?: { kind: "shell" };
   layout: "row" | "boundary";
+  /** Records sharing a key form one session boundary (e.g. a marker and its
+   * summary). If unset, use the part ID; never infer the key from wording. */
+  boundary?: { key: string };
   direction?: "outgoing";
   category: DisclosureCategory;
   state?: ActivityState;
@@ -358,6 +378,8 @@ export interface Activity {
   /** Independent agent control; title contains only the remaining heading. */
   entity?: { label: string; sessionID?: string };
   detail?: string;
+  /** Reported before/after context counts, not a prose fragment. */
+  tokenRange?: { from: number; to: number };
   parameters?: ActivityParameter[];
   body?: Block[];
   child?: ChildRef;
@@ -370,6 +392,12 @@ export interface ExternalPart {
   name: string;
   data?: string;
   activity?: Activity;
+  /** Run retry evidence is inspected in Work log, not a transcript record. */
+  runAttempt?: true | {
+    /** The failed attempt that caused the retry, not the next attempt. */
+    number: number;
+    cause: string;
+  };
   /** Producer-selected failure facts, rendered by the shared failure owner. */
   failure?: PublicFailure;
   source?: NativeSource;
@@ -383,6 +411,8 @@ export interface UserMessage {
   sessionID: string;
   role: "user";
   source?: NativeSource;
+  /** An inbox item is durable input, not yet a committed transcript prompt. */
+  inbox?: { delivery: import("./rpc.ts").PromptDelivery };
   /** Provider chronology; IDs and copied timestamps need not be ordered. */
   sourceOrder?: number;
   /** Context is visible, but never a user prompt or composer-selection anchor. */
@@ -400,6 +430,18 @@ export interface UserMessage {
   variant?: string;
   parts: Part[];
 }
+/** A verdict from the harness, attached to a causal turn, not a tool verdict. */
+export type RunStatus =
+  & {
+    turnID: string;
+    at: number;
+  }
+  & (
+    | { state: "running" | "done" }
+    | { state: "retrying"; attempt: number; cause: string }
+    | { state: "failed"; cause: string; failure?: PublicFailure }
+  );
+
 export interface AssistantMessage {
   /** Native settlement is a fact even when its exact clock was lost. */
   terminal?: boolean;
@@ -409,6 +451,7 @@ export interface AssistantMessage {
   role: "assistant";
   source?: NativeSource;
   sourceOrder?: number;
+  runStatus?: RunStatus;
   time: { created: number; completed?: number; lastOutput?: number };
   agent: string;
   agentColor?: AgentColor;
@@ -432,6 +475,7 @@ export interface ContextMessage {
   /** Native turn association, without making a context record a prompt anchor. */
   replyTo?: string;
   sourceOrder?: number;
+  runStatus?: RunStatus;
   source?: NativeSource;
   time: { created: number };
   parts: Part[];
@@ -454,6 +498,9 @@ export function compareMessages(a: Message, b: Message): number {
 export interface ContentSession {
   hierarchy?: import("./session-hierarchy.ts").SessionHierarchyNode;
   id: string;
+  owner?: string;
+  ownerKind?: import("./programs.ts").ExecutionOwnerKind;
+  ownerSource?: string;
   directory: string;
   title: string;
   parentID?: string;
@@ -552,6 +599,7 @@ export type ContentOp =
     partID: string;
     from: number;
     blocks: Block[];
+    pending?: PendingMarkdown;
     stream: StreamStamp;
     baseVersion: number;
     lastOutput?: number;
@@ -594,5 +642,6 @@ export interface QuestionRequest {
 }
 export function isAttentionOp(op: ContentOp): boolean {
   return isPermissionOp(op) || op.op === "question.upsert" ||
-    op.op === "question.remove";
+    op.op === "question.remove" || op.op === "form.upsert" ||
+    op.op === "form.remove";
 }

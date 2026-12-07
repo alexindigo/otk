@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { referenced } from "../native-source.ts";
 import { assert, assertEquals } from "@std/assert";
 import {
@@ -31,6 +32,7 @@ Deno.test("successful idle supplies neutral footer completion without hiding fai
   }
 });
 const policy: MessagePolicy = {
+  bridgepages: 4,
   prefetchms: 1000,
   prefetchbytes: 100000,
   coolms: 1000,
@@ -294,6 +296,7 @@ for (
   Deno.test(`V2 ${type} snapshot and live have identical items and IDs`, async () => {
     const updates: ContentOp[] = [];
     const transcript = new Transcript({
+      publication: testPublication(),
       client: () => {
         throw new Error("No native read expected");
       },
@@ -335,6 +338,7 @@ for (
 Deno.test("V2 textless instructions remain metadata-only, matching native persistence", async () => {
   const updates: ContentOp[] = [];
   const transcript = new Transcript({
+    publication: testPublication(),
     client: () => {
       throw new Error("No native read expected");
     },
@@ -361,6 +365,7 @@ Deno.test("V2 textless instructions remain metadata-only, matching native persis
 Deno.test("V2 every inbox payload uses the same classification for queued snapshot and live admission", async () => {
   const updates: ContentOp[] = [],
     transcript = new Transcript({
+      publication: testPublication(),
       client: () => {
         throw new Error("No native read expected");
       },
@@ -563,6 +568,7 @@ Deno.test("V2 settled and cancelled requests retain one distinct row through the
   const { V2RequestRetention } = await import("../request-retention.ts");
   const requests = new V2RequestRetention(), updates: ContentOp[] = [];
   const transcript = new Transcript({
+    publication: testPublication(),
     requests,
     client: () => {
       throw new Error("No native read expected");

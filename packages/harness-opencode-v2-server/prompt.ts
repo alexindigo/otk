@@ -3,11 +3,16 @@ import { fromFileUrl, relative, resolve, toFileUrl } from "@std/path";
 import { decodeBase64, encodeBase64 } from "@std/encoding/base64";
 import { HarnessError } from "@otk/harness";
 import {
+  type AheadKind,
   type AttachmentPolicy,
   MAX_UPLOAD_BYTES,
+  nativeAhead,
   type OperationContext,
   OperationFailure,
+  type PromptBlocked,
   type PromptCapability,
+  type PromptDeliveryCapability,
+  type PromptEvidence,
   type PromptInput,
   type PromptPart,
   type PromptReceipt,
@@ -19,6 +24,7 @@ import { opencodeV2SessionID as ids } from "./ids.ts";
 import { interrupt } from "./interrupt.ts";
 import { Messages } from "./messages.ts";
 import { applySelection } from "./selection.ts";
+import { promptPost } from "@otk/protocol";
 import { submissionID } from "./submission-id.ts";
 type NativeInput = Parameters<OpenCodeClient["session"]["prompt"]>[0];
 type Prepared = Pick<NativeInput, "text" | "files" | "agents">;
@@ -241,8 +247,108 @@ export async function preparePrompt(
     );
   }
 }
+/** Native 2.x: a durable inbox admits Queue and Steer at any time, and an
+ * exact pending item can be cancelled until it is promoted. It reserves no
+ * turn: native promotes steers, including notifications, before Queue. */
+export const v2PromptDelivery: PromptDeliveryCapability = {
+  queue: "native",
+  steer: true,
+  recall: "native-pending",
+  interruptScope: "session-and-attached-work",
+  // opencode 2.x commands and bare skill activations take no message ID.
+  commandIdentity: false,
+  // opencode 2.x records a shell command as its own activity, not a prompt.
+  shellPrompt: false,
+};
+
+/** The kind of native inbox entry, as the bubble names what runs ahead. */
+export function inboxKind(type: string): AheadKind {
+  return type === "synthetic"
+    ? "notification"
+    : type === "user"
+    ? "prompt"
+    : "control";
+}
+
+/** The pre-switch check found native work or an inbox item ahead. */
+class SelectionBlocked {}
+
+/** A switch native itself refused as busy, before any prompt was posted. */
+export function selectionRefusedBusy(cause: unknown): boolean {
+  return cause instanceof SelectionBlocked ||
+    cause instanceof OperationFailure && cause.outcome === "rejected" &&
+      cause.code === "session.busy";
+}
+
 /** Direct callers and core callers share one same-session selection/prompt sequence. */
 export class V2Prompt implements PromptCapability {
+  readonly delivery = v2PromptDelivery;
+  async findSubmission(
+    sessionID: string,
+    messageID: string,
+    signal: AbortSignal,
+  ): Promise<PromptReceipt | undefined> {
+    const evidence = await this.checkSubmission(sessionID, messageID, signal);
+    if (evidence.state === "present") return evidence.receipt;
+  }
+  async checkSubmission(
+    sessionID: string,
+    messageID: string,
+    signal: AbortSignal,
+  ): Promise<PromptEvidence> {
+    try {
+      return await this.client().observeAfterEffects(
+        ids.decode(sessionID),
+        signal,
+        (current) => this.#readSubmission(sessionID, messageID, current),
+      );
+    } catch {
+      signal.throwIfAborted();
+      return { state: "unavailable" };
+    }
+  }
+  async #readSubmission(
+    sessionID: string,
+    messageID: string,
+    signal: AbortSignal,
+  ): Promise<PromptEvidence> {
+    // An inbox item can become a history row, so read the inbox first.
+    const inbox = await this.reader.inbox(sessionID, signal).catch(() => {
+      signal.throwIfAborted();
+      return { state: "unavailable" as const };
+    });
+    if (
+      inbox.state === "available" &&
+      inbox.items.some((row) => row.id === messageID && row.type === "user")
+    ) {
+      const ahead = nativeAhead(
+        inbox.items.map((row) => ({
+          id: row.id,
+          kind: inboxKind(row.type),
+          ...(row.delivery === "queue" || row.delivery === "steer"
+            ? { delivery: row.delivery }
+            : {}),
+        })),
+        messageID,
+      );
+      return {
+        state: "present",
+        receipt: {
+          messageID,
+          state: "queued",
+          ...(ahead?.length ? { ahead } : {}),
+        },
+      };
+    }
+    const history = await this.reader.exact(sessionID, messageID, signal);
+    if (history.state === "available") {
+      const row = history.message;
+      return row.type === "user" && row.id === messageID
+        ? { state: "present", receipt: { messageID, state: "started" } }
+        : { state: "unavailable" };
+    }
+    return { state: inbox.state === "available" ? "absent" : inbox.state };
+  }
   #tails = new Map<string, Promise<void>>();
   constructor(
     readonly client: () => V2Client,
@@ -261,7 +367,7 @@ export class V2Prompt implements PromptCapability {
   async prompt(
     input: PromptInput,
     operation?: OperationContext,
-  ): Promise<PromptReceipt> {
+  ): Promise<PromptReceipt | PromptBlocked> {
     const native = ids.decode(input.sessionID),
       client = this.client();
     const work = client.sequence(native, async () => {
@@ -278,47 +384,59 @@ export class V2Prompt implements PromptCapability {
         this.policy,
         operation?.signal,
       );
-      await applySelection(
-        client,
-        session,
-        input,
-        operation,
-        async (raw, change) => {
-          await operation?.checkpoint("prompt-selection", {
-            kind: "prompt-selection",
-            value: change === "agent"
-              ? { sessionID: input.sessionID, agent: input.agent }
-              : {
-                sessionID: input.sessionID,
-                model: {
-                  provider: raw.model!.providerID,
-                  model: raw.model!.id,
-                },
-                ...(raw.model!.variant === undefined
-                  ? {}
-                  : { variant: raw.model!.variant }),
-                ...(input.agent === undefined ? {} : { agent: input.agent }),
-              },
-          });
-        },
-      );
-      const origin = operation?.key.origin;
+      // An interrupted V2 turn can retain its busy timestamp indefinitely.
+      // Only the live roster can fence a selection change or choose delivery.
+      const busy = async () =>
+        Object.hasOwn(
+          await client.read(
+            (api) => api.session.active({ signal: operation?.signal }),
+            operation?.signal,
+            "control",
+          ),
+          native,
+        );
+      // A drain is an immediate handoff when idle, not a second FIFO. A native
+      // run racing it may accept a same-selection prompt in its own inbox.
+      const effective = input.delivery === "idle" ? undefined : input.delivery;
       const id = input.messageID ?? submissionID();
+      try {
+        await this.#select(input, session, operation, busy);
+      } catch (cause) {
+        // A real selection change waits for a quiet session. Nothing was
+        // posted: this is a proven no-admission outcome, returned so that no
+        // wrapper can record it as a failure (addendum 4).
+        if (!selectionRefusedBusy(cause)) throw cause;
+        return {
+          state: "blocked",
+          messageID: id,
+          blocker: "selection-needs-idle",
+        } satisfies PromptBlocked;
+      }
+      const origin = operation?.key.origin;
       if (this.submitted && origin) {
         await this.submitted(input.sessionID, id, origin);
       }
-      await client.effect(
+      const delivery = input.delivery === "idle" && await busy()
+        ? "queue"
+        : effective;
+      const response = await client.effect(
         (api) =>
           api.session.prompt({
             sessionID: native,
             id,
             ...prepared,
+            ...(delivery ? { delivery } : {}),
           }),
-        operation,
+        promptPost(operation),
       );
       // The native prompt endpoint durably enqueues this identity. Delivery into
       // its conversation is a later event, not an RPC completion fact.
-      return { messageID: id, state: "queued" as const };
+      const admitted = response;
+      return {
+        messageID: admitted?.id ?? id,
+        state: "queued" as const,
+        ...(admitted?.delivery ? { delivery: admitted.delivery } : {}),
+      };
     }, operation);
     const tail = work.then(() => {}, () => {});
     this.#tails.set(native, tail);
@@ -327,6 +445,53 @@ export class V2Prompt implements PromptCapability {
     } finally {
       if (this.#tails.get(native) === tail) this.#tails.delete(native);
     }
+  }
+  /** Apply the prompt's planned selection. A Queue or idle handoff changes
+   * it only into a quiet session with no inbox item ahead. */
+  async #select(
+    input: PromptInput,
+    session: Parameters<typeof applySelection>[1],
+    operation: OperationContext | undefined,
+    busy: () => Promise<boolean>,
+  ): Promise<void> {
+    const client = this.client();
+    await applySelection(
+      client,
+      session,
+      input,
+      operation,
+      async (raw, change) => {
+        await operation?.checkpoint("prompt-selection", {
+          kind: "prompt-selection",
+          value: change === "agent"
+            ? { sessionID: input.sessionID, agent: input.agent }
+            : {
+              sessionID: input.sessionID,
+              model: {
+                provider: raw.model!.providerID,
+                model: raw.model!.id,
+              },
+              ...(raw.model!.variant === undefined
+                ? {}
+                : { variant: raw.model!.variant }),
+              ...(input.agent === undefined ? {} : { agent: input.agent }),
+            },
+        });
+      },
+      input.delivery === "idle" || input.delivery === "queue"
+        ? async () => {
+          const inbox = await this.reader.inbox(
+            input.sessionID,
+            operation?.signal ?? client.signal,
+          );
+          if (
+            inbox.state !== "available" ||
+            inbox.items.some((item) => item.type !== "synthetic") ||
+            await busy()
+          ) throw new SelectionBlocked();
+        }
+        : undefined,
+    );
   }
   abort(id: string, operation?: OperationContext): Promise<void> {
     if (this.interruptSession) return this.interruptSession(id, operation);
@@ -357,15 +522,16 @@ export class V2Prompt implements PromptCapability {
           return { state: "unconfirmed" };
         }
       }
-      try {
-        await this.reader.get(id, messageID, signal);
-        return { state: "started" };
-      } catch (error) {
-        if (
-          !(error instanceof OperationFailure) || error.facts?.status !== 404
-        ) throw error;
+      const history = await this.reader.exact(id, messageID, signal);
+      if (history.state === "absent") {
         return { state: held ? "withdrawn" : "absent" };
       }
+      return {
+        state:
+          history.message.type === "user" && history.message.id === messageID
+            ? "started"
+            : "unconfirmed",
+      };
     }, operation);
   }
   async stop(): Promise<void> {

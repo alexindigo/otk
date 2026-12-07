@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { OperationContext } from "@otk/protocol";
+import { type OperationContext, OperationFailure } from "@otk/protocol";
 import type { OpenCodeClient, V2Client } from "./client.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { interrupt } from "./interrupt.ts";
@@ -9,6 +9,27 @@ type Location = { directory: string; workspaceID?: string };
 type Info = Awaited<
   ReturnType<OpenCodeClient["shell"]["list"]>
 >["data"][number];
+
+/** V2 parks user-shell results (including launch failures) with resume:false.
+ * A model shell's background result has a job ID and wakes the runner. */
+export function parkedShellResult(item: unknown): boolean {
+  if (
+    !item || typeof item !== "object" ||
+    Reflect.get(item, "type") !== "synthetic"
+  ) {
+    return false;
+  }
+  const payload: unknown = Reflect.get(item, "payload");
+  const meta: unknown = payload && typeof payload === "object"
+    ? Reflect.get(payload, "metadata")
+    : undefined;
+  return !!meta && typeof meta === "object" &&
+    Reflect.get(meta, "source") === "shell" &&
+    Reflect.get(meta, "jobID") === undefined &&
+    (typeof Reflect.get(meta, "shellID") === "string" ||
+      Reflect.get(meta, "state") === "error");
+}
+
 export interface RunningShell {
   id: string;
   sessionID: string;
@@ -16,10 +37,28 @@ export interface RunningShell {
   started: number;
   title?: string;
 }
+
+function missingShell(): OperationFailure {
+  return new OperationFailure(
+    "rejected",
+    "shell-not-running",
+    undefined,
+    { reason: "That shell is not running in this session." },
+  );
+}
 /** Scalar activity, independent of transcript demand and session executions. */
 export class V2Shells {
   #running = new Map<string, RunningShell>();
   #bySession = new Map<string, Map<string, RunningShell>>();
+  #ended = new Map<string, Set<string>>();
+  #observeEnd(sessionID: string, id: string): void {
+    const ended = this.#ended.get(sessionID) ?? new Set<string>();
+    ended.add(id);
+    this.#ended.set(sessionID, ended);
+  }
+  terminals(sessionID: string): string[] {
+    return [...this.#ended.get(sessionID) ?? []];
+  }
   #add(shell: RunningShell): void {
     this.#running.set(shell.id, shell);
     let rows = this.#bySession.get(shell.sessionID);
@@ -56,9 +95,11 @@ export class V2Shells {
   clear(): void {
     this.#running.clear();
     this.#bySession.clear();
+    this.#ended.clear();
   }
   retire(sessionID: string): void {
     for (const id of this.keys(sessionID)) this.#remove(id);
+    this.#ended.delete(sessionID);
   }
   async snapshot(
     client: V2Client,
@@ -70,6 +111,7 @@ export class V2Shells {
       const result = await client.read(
         (api) => api.shell.list({ location }, { signal }),
         signal,
+        "background",
       );
       for (const info of result.data) {
         const shell = this.#map(info, location);
@@ -81,6 +123,34 @@ export class V2Shells {
   replace(rows: readonly RunningShell[]): void {
     this.clear();
     for (const shell of rows) this.#add(shell);
+  }
+  /** Review previously observed shells without waking historical locations. */
+  async reconcile(
+    client: V2Client,
+    signal: AbortSignal,
+    current: () => boolean,
+  ): Promise<Set<string>> {
+    const captured = [...this.#running.values()];
+    const locations = new Map(captured.map((shell) => [
+      JSON.stringify([shell.location.directory, shell.location.workspaceID]),
+      shell.location,
+    ]));
+    const present = new Set(
+      (await this.snapshot(client, [...locations.values()], signal)).map((
+        { id },
+      ) => id),
+    );
+    const dirty = new Set<string>();
+    if (!current()) return dirty;
+    for (const shell of captured) {
+      if (present.has(shell.id) || this.#running.get(shell.id) !== shell) {
+        continue;
+      }
+      this.#observeEnd(shell.sessionID, shell.id);
+      this.#remove(shell.id);
+      dirty.add(shell.sessionID);
+    }
+    return dirty;
   }
   #map(info: Info, location: Location): RunningShell | undefined {
     const sessionID = info.metadata.sessionID;
@@ -133,8 +203,36 @@ export class V2Shells {
     // A session-scoped terminal is positive evidence in its own right. A lost
     // start (including bootstrap/reconnect) must not discard that endpoint.
     if (!sessionID || sessionID === "global") return;
+    this.#observeEnd(sessionID, id);
     this.#remove(id);
     return { sessionID, ended: event.created };
+  }
+  /** Only a shell in the captured session's native roster can be terminated. */
+  async terminate(
+    client: V2Client,
+    id: string,
+    shellID: string,
+    operation?: OperationContext,
+  ): Promise<void> {
+    const shell = this.#bySession.get(ids.decode(id))?.get(shellID);
+    if (!shell || !await this.#terminate(client, shell, operation)) {
+      throw missingShell();
+    }
+    // Exit/deletion events own the roster, not the caller or its HTTP receipt.
+  }
+  async #terminate(
+    client: V2Client,
+    shell: RunningShell,
+    operation?: OperationContext,
+  ): Promise<boolean> {
+    return (await client.effect(
+      async (api) => {
+        await api.shell.remove({ id: shell.id, location: shell.location });
+        return true;
+      },
+      operation,
+      ["ShellNotFoundError"],
+    )) === true;
   }
   /** Discover every asking session's shell before mutating; never stop another session's work. */
   async interrupt(
@@ -146,6 +244,7 @@ export class V2Shells {
     const session = await client.read(
       (api) => api.session.get({ sessionID }),
       operation?.signal,
+      "interactive",
     );
     const locations = new Map<string, Location>([[
       session.location.directory,
@@ -164,11 +263,7 @@ export class V2Shells {
     await interrupt(client, id, operation);
     for (const shell of rows) {
       if (shell.sessionID !== sessionID) continue;
-      await client.effect(
-        (api) => api.shell.remove({ id: shell.id, location: shell.location }),
-        operation,
-        ["ShellNotFoundError"],
-      );
+      await this.#terminate(client, shell, operation);
     }
   }
 }

@@ -81,11 +81,11 @@ Deno.test("selection has one shared pointer/underline owner for selected, curren
   );
   assertMatch(
     css,
-    /\[data-otk-selection=horizontal\]\.otk-selection-item::after\s*\{[^}]*content: "";[^}]*height: 2px;[^}]*margin-inline: var\(--space-2\);/,
+    /\[data-otk-selection=horizontal\]\.otk-selection-item::after\s*\{[^}]*content: "";[^}]*height: 2px;[^}]*margin-inline: var\(--selection-underline-inset, var\(--space-2\)\);/,
   );
   assertMatch(
     css,
-    /\[data-otk-selection\]\.is-selected\s*\{[^}]*background: var\(--otk-selected\);[^}]*box-shadow: var\(--otk-selected-shadow\);/,
+    /\[data-otk-selection\]\.is-selected\s*\{[^}]*background: var\(--otk-selected\);[^}]*box-shadow: var\(--otk-unsettled-outline, var\(--otk-selected-shadow\)\);/,
   );
   assert(
     !/\[data-otk-reduced-colors\][^{]*\[data-otk-selection/.test(css),

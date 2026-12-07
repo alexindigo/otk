@@ -27,6 +27,7 @@ export const SERVICE_SCHEMA: Schema = {
   harness: {
     type: "string",
     url: "string",
+    modelcatalogurl: "string",
     username: "string",
     password: "string",
     db: "string",
@@ -56,7 +57,14 @@ export const SERVICE_SCHEMA: Schema = {
   index: { days: "int" },
   catalogs: { concurrency: "int", statconcurrency: "int", pending: "int" },
   attachments: { concurrency: "int", maxrefs: "int", maxbytes: "int" },
+  images: {
+    roots: "list",
+    maxbytes: "int",
+    maxpixels: "int",
+    concurrency: "int",
+  },
   messages: {
+    bridgepages: "int",
     prefetchms: "int",
     prefetchbytes: "int",
     coolms: "int",
@@ -100,6 +108,7 @@ export interface ServiceConfig {
   harness: {
     type: string;
     url: string;
+    modelcatalogurl: string;
     username: string;
     password: string;
     db: string;
@@ -119,6 +128,12 @@ export interface ServiceConfig {
   index: { days: number };
   catalogs: { concurrency: number; statconcurrency: number; pending: number };
   attachments: AttachmentPolicy;
+  images: {
+    roots: string[];
+    maxbytes: number;
+    maxpixels: number;
+    concurrency: number;
+  };
   digest: DigestPolicy;
   messages: MessagePolicy;
 }

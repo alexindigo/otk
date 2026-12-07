@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { OperationFailure } from "@otk/protocol";
 import type { EventDispatchPressure } from "@otk/harness";
 import {
@@ -174,6 +174,8 @@ Deno.test("V2 bootstrap byte admission remains backpressured with transport read
   const starting = x.stream.start();
   try {
     await entered.promise;
+    assertEquals(x.stream.readClient.service.version, "2.2.6");
+    assertThrows(() => x.stream.client, OperationFailure);
     for (let i = 0; i < 3; i++) {
       x.send({
         id: String(i),
@@ -186,6 +188,7 @@ Deno.test("V2 bootstrap byte admission remains backpressured with transport read
     assertEquals(x.order.includes("ready"), false);
     release.resolve();
     await starting;
+    assertEquals(x.stream.readClient, x.stream.client);
     await until(() => x.applied.length === 3);
     assertEquals(x.applied.map((event) => event.data.order), [0, 1, 2]);
   } finally {
@@ -314,11 +317,15 @@ Deno.test("V2 body-read failure retires concurrent reads as unavailable, not a r
   const x = setup();
   try {
     await x.stream.start();
-    const reading = x.stream.client.read(async () => {
-      entered.resolve();
-      await release.promise;
-      return "late native result";
-    });
+    const reading = x.stream.client.read(
+      async () => {
+        entered.resolve();
+        await release.promise;
+        return "late native result";
+      },
+      undefined,
+      "interactive",
+    );
     const rejected = assertRejects(() => reading, OperationFailure);
     await entered.promise;
     x.controllers[0].enqueue(new TextEncoder().encode('data: {"type":'));

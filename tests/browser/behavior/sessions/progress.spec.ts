@@ -13,9 +13,9 @@ test("progress.count-rate-eta-and-stalled-wait", {
     rightView: "sessions",
   });
   await page.goto(`${state.url}/#/local/${session.id}`);
-  // Transcript acquisition has priority in the one shared shell slot. Close
-  // its view explicitly to inspect indexing; the next case proves page waits.
-  await expect(page.locator(".otk-shell-progress")).toHaveText(
+  // Initial transcript acquisition owns the pane while it is open. Close it
+  // explicitly to inspect indexing; the next case proves page waits.
+  await expect(page.locator(".otk-pane-hero").getByRole("status")).toHaveText(
     "Loading messages...",
   );
   await page.keyboard.press("Control+k");
@@ -165,15 +165,34 @@ test(
       rightView: "sessions",
     });
     await page.goto(`${state.url}/#/local/${session.id}`);
-    await expect(page.locator(".otk-shell-progress")).toHaveText(
-      "Loading messages...",
-    );
-    await expect(
-      page.getByRole("region", { name: "Transcript", exact: true })
-        .getByRole("status"),
-    ).toHaveCount(0);
+    const pane = page.locator(".otk-session-view");
+    const hero = pane.locator(".otk-pane-hero");
+    const initial = hero.getByRole("status");
+    await expect(hero).toHaveAttribute("data-signal", "loading");
+    await expect(initial).toHaveText("Loading messages...");
+    await expect(page.locator(".otk-shell-progress")).toHaveText("");
+    await expect(pane.locator(".otk-message-flow").getByRole("status"))
+      .toHaveCount(0);
+    const dock = pane.locator(".otk-composer-dock");
+    const bottom = () =>
+      dock.evaluate((el) => el.getBoundingClientRect().bottom);
+    const docked = await bottom();
+    const left = (selector: string) =>
+      pane.locator(selector).evaluate((el) => el.getBoundingClientRect().left);
+    expect(Math.abs(
+      await left(".otk-pane-hero-context") - await left(".otk-composer-target"),
+    )).toBeLessThanOrEqual(1);
+    const fresh = await page.evaluateHandle(() => {
+      let empty = false;
+      const sample = () => {
+        empty ||= !!document.querySelector(".otk-session-view.is-empty");
+        return requestAnimationFrame(sample);
+      };
+      requestAnimationFrame(sample);
+      return () => empty;
+    });
     await page.clock.runFor(18000);
-    await expect(page.locator(".otk-shell-progress"))
+    await expect(initial)
       .toHaveText(/Loading messages\.\.\. \d+(?:\.\d+)?s/);
     await state.controller.call("scenario", {
       lease: state.lease.lease,
@@ -181,6 +200,9 @@ test(
     });
     await expect(page.getByText("Core transcript", { exact: true }))
       .toBeVisible();
+    await expect(hero).toHaveCount(0);
+    expect(await fresh.evaluate((seen) => seen())).toBe(false);
+    expect(Math.abs(await bottom() - docked)).toBeLessThanOrEqual(1);
     await info.attach("q5-boundary-wire", {
       body: JSON.stringify(wire),
       contentType: "application/json",

@@ -2,6 +2,7 @@
 import { fixtureMessagePolicy } from "../../../tests/support/message-pages.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { SidecarConnection } from "../connection.ts";
+import type { ServerContinuity } from "../server-continuity.ts";
 import { createSidecars } from "../sidecars.ts";
 import { FeedbackFailure } from "../failures.ts";
 import { PROTOCOL_VERSION } from "@otk/protocol";
@@ -40,6 +41,8 @@ class Socket {
         requests,
         sidecar: {
           version: "test",
+          instance: "instance",
+          build: "build",
           harness: {
             kind: "test",
             version: "1",
@@ -51,6 +54,34 @@ class Socket {
     });
   }
 }
+Deno.test("view changes preserve the ordered inbox patch stream but fence old snapshots", async () => {
+  const socket = new Socket();
+  const frames: string[] = [];
+  const connection = new SidecarConnection("http://example.test", {
+    status() {},
+    frame(frame) {
+      frames.push(frame.t);
+    },
+  }, {
+    fetcher: bootstrapFetch(),
+    socket: () => socket as unknown as WebSocket,
+  });
+  try {
+    await connection.connect();
+    socket.open();
+    socket.welcome();
+    const previous = connection.viewEpoch;
+    connection.view({ directory: "/project", crumbs: [], rows: [] });
+    for (const t of ["index.snapshot", "inbox.snapshot", "inbox.patch"]) {
+      socket.onmessage!({
+        data: JSON.stringify({ t, epoch: previous }),
+      });
+    }
+    assertEquals(frames, ["welcome", "inbox.patch"]);
+  } finally {
+    connection.stop();
+  }
+});
 Deno.test("incompatible hello and welcome publish OTK was updated with an owner-supplied Reload", async () => {
   for (
     const frame of [
@@ -63,18 +94,22 @@ Deno.test("incompatible hello and welcome publish OTK was updated with an owner-
       },
       { t: "error", code: "protocol" },
       { t: "welcome", protocol: 999 },
+      { t: "welcome", protocol: PROTOCOL_VERSION },
     ]
   ) {
     const socket = new Socket();
+    let continuity: ServerContinuity | undefined;
     let latest: {
       state: string;
       error?: string;
-      feedback?: import("../failures.ts").Feedback;
     } | undefined;
     let reloads = 0;
     const connection = new SidecarConnection("http://example.test", {
-      status(state, error, _auth, feedback) {
-        latest = { state, error, feedback };
+      status(state, error) {
+        latest = { state, error };
+      },
+      continuity(value) {
+        continuity = value;
       },
       frame() {},
     }, {
@@ -96,9 +131,15 @@ Deno.test("incompatible hello and welcome publish OTK was updated with an owner-
       assertEquals(pending.state.connection, "client-outdated");
       assertEquals(latest?.state, "client outdated");
       assertEquals(latest?.error, undefined);
-      assertEquals(latest?.feedback?.text, "OTK was updated");
-      assertEquals(latest?.feedback?.action?.label, "Reload");
-      latest?.feedback?.action?.run();
+      assertEquals(continuity, {
+        kind: "updated",
+        reason: frame.t === "welcome" && frame.protocol === PROTOCOL_VERSION
+          ? "welcome"
+          : "protocol",
+        protocol: "protocol" in frame ? frame.protocol : undefined,
+        build: "build" in frame ? frame.build : undefined,
+      });
+      await connection.reload();
       assertEquals(reloads, 1);
       assertEquals(socket.closed, 1);
     } finally {

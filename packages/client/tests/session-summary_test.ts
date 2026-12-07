@@ -90,17 +90,35 @@ Deno.test("the meter uses the latest reported context and model, with no invente
       }],
     }],
   };
-  assertEquals(summaryMeter(entry, catalog), {
+  const ready = { tag: "ready" as const, value: catalog };
+  assertEquals(summaryMeter(entry, ready), {
     tokens: 30,
+    phase: "known",
     limit: 100,
     fraction: .3,
   });
   entry.digest.state = "digesting";
-  assertEquals(summaryMeter(entry, catalog), {
+  assertEquals(summaryMeter(entry, ready), {
     tokens: 30,
+    phase: "known",
     limit: 100,
     fraction: .3,
   });
+  assertEquals(summaryMeter(entry, { tag: "first-loading" }), {
+    tokens: 30,
+    phase: "pending",
+  });
+  assertEquals(summaryMeter(entry, { tag: "unsupported" }), {
+    tokens: 30,
+    phase: "unknown",
+  });
+  assertEquals(
+    summaryMeter(entry, {
+      tag: "ready",
+      value: { ...catalog, providers: [] },
+    }),
+    { tokens: 30, phase: "unknown" },
+  );
 });
 
 Deno.test("deleted facts share display money and exact accessibility, and cost off removes both", () => {

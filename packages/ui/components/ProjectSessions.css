@@ -1,17 +1,28 @@
 /* SPDX-License-Identifier: LGPL-3.0-only */
 .otk-project-sessions {
-  flex: 1;
   min-height: 0;
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
+  display: grid;
+  grid-template-columns: [full-start content-start] minmax(0, 1fr) [content-end
+    full-end];
+  grid-template-rows: [error] auto [heading] auto [disclosure] auto [body]
+    minmax(0, 1fr) [status] auto;
   padding-block-end: var(--space-2);
 }
+.otk-project-sessions > * {
+  grid-column: content;
+}
 .otk-project-session-heading {
+  grid-row: heading;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
+}
+.otk-project-session-error {
+  grid-row: error;
+}
+.otk-project-session-disclosure {
+  grid-row: disclosure;
 }
 .otk-session-search {
   --control-height: var(--row-compact);
@@ -30,19 +41,17 @@
   width: var(--icon-compact);
   height: var(--icon-compact);
 }
-.otk-project-session-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-}
 .otk-project-sessions input[type="search"] {
   width: 100%;
   min-width: 0;
   height: var(--row-compact);
-  padding: 0;
+  padding: 0 var(--space-2) 0 0;
   border: 0;
   background: transparent;
   color: var(--otk-fg-3);
+}
+.otk-project-sessions input[type="search"]:placeholder-shown:not(:focus) {
+  text-overflow: ellipsis;
 }
 .otk-project-sessions input::placeholder {
   color: inherit;
@@ -51,33 +60,10 @@
   flex: 1;
   min-height: 0;
 }
-.otk-session-group-heading {
-  height: var(--row-project);
+.otk-session-group {
   margin: 0;
-  padding: 0 var(--project-inset);
-}
-.otk-session-group > p {
-  margin: var(--space-2);
-}
-.otk-session-leading {
-  display: flex;
-  align-items: center;
-  flex: none;
-}
-.otk-session-cost {
-  flex: none;
-}
-.otk-session-title {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.otk-session-row.is-deleted:not(.is-editing) .otk-session-title {
-  color: var(--deleted-fg);
-  text-decoration: line-through;
 }
 .otk-session-digest-state {
-  inline-size: 15ch;
   text-align: end;
 }
 .otk-session-summary-status {
@@ -88,14 +74,49 @@
   clip-path: inset(50%);
 }
 .otk-project-session-content {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
+  grid-column: full;
+  grid-row: body;
+  padding-block-start: var(--space-1);
+  display: grid;
+  grid-template-columns: subgrid;
+  grid-template-rows: [notice] auto [list] minmax(0, 1fr);
   min-height: 0;
 }
+.otk-project-session-content > * {
+  grid-column: full;
+  grid-row: list;
+}
+.otk-project-session-empty {
+  grid-column: content;
+  grid-row: notice;
+}
 .otk-session-loading-slot {
+  grid-row: status;
   flex: none;
   block-size: var(--row-compact);
   display: flex;
   align-items: center;
+  margin-block-start: var(--space-1);
+}
+.otk-discovered-help {
+  grid-row: error;
+  margin-block: var(--space-4) var(--space-3);
+  color: var(--otk-fg-2);
+  max-inline-size: 76ch;
+}
+.otk-discovered-add {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding-inline: var(--space-2);
+  min-block-size: var(--row-compact);
+  border-radius: var(--radius-row);
+  opacity: 0;
+}
+.otk-session-row:is(:hover, :focus-within) .otk-discovered-add {
+  opacity: 1;
+}
+.otk-discovered-add svg {
+  inline-size: var(--icon-compact);
+  block-size: var(--icon-compact);
 }

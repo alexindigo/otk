@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
+import { send } from "../../pages/primary-action.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, throughDuration, wire } from "../../fixtures/wire.ts";
-import { openWorkLogs } from "../../pages/transcript.ts";
+import { openLatestWork } from "../../pages/transcript.ts";
 
 test.describe("bootstrap", () => {
   test.use({ profile: "transport-bootstrap" });
@@ -22,18 +24,11 @@ test.describe("bootstrap", () => {
     const project = page.locator(`[data-project="${bootstrap.directory}"]`);
     await project.locator(".otk-project-open").click();
     const inspect = async () => {
-      for (
-        const [session, status] of [[bootstrap.busy, "working"], [
-          bootstrap.blocked,
-          "blocked",
-        ]] as const
-      ) {
-        const lamp = page.locator(
-          `.otk-tab[data-kind=phantom] [data-tab="${session.id}"] .otk-status-light[data-state=${status}]`,
-        );
-        await expect(lamp).toBeVisible();
-        await expect(lamp).toBeInViewport({ ratio: 1 });
-      }
+      const lamp = page.locator(
+        '[data-tab="discovered"] .otk-status-light[data-state=blocked]',
+      );
+      await expect(lamp).toBeVisible();
+      await expect(lamp).toBeInViewport({ ratio: 1 });
       await expect(project).toHaveAttribute("data-rollup", "blocked");
     };
     await inspect();
@@ -92,11 +87,11 @@ test("transport.initial-native-permission", {
     await expect(page.locator(".otk-app")).toBeVisible();
     await expect.poll(() => frames.held.length).toBeGreaterThan(0);
     await expect(
-      page.locator(".otk-prompt button[type=submit],.otk-permission-dock"),
+      send(page).or(page.locator(".otk-permission-dock")),
     ).toHaveCount(0);
     frames.release();
-    await openWorkLogs(page);
-    await expect(page.locator(".otk-messages")).toContainText(
+    const work = await openLatestWork(page);
+    await expect(work).toContainText(
       "git status --short",
     );
     await expect(page.locator(".otk-permission-dock")).toBeVisible();
@@ -148,13 +143,13 @@ test.describe("independent enrichment", () => {
     });
     const v2 = info.project.name === "oc-2.2.6";
     await state.queue(["A terminal source stays complete."]);
-    await page.locator("textarea[name=prompt]").fill(
+    await promptBox(page).fill(
       "Complete A before its optional clock",
     );
-    await page.locator("textarea[name=prompt]").press("Enter");
+    await promptBox(page).press("Enter");
     if (v2) {
-      // V2 carries the persisted output clock on step.streamed: no optional
-      // point-message enrichment should be acquired at all.
+      // V2 carries the persisted output clock on step.streamed, independently
+      // of any point read.
       await expect(page.locator("[data-role=assistant] .otk-text")).toHaveText(
         "A terminal source stays complete.",
       );
@@ -177,7 +172,7 @@ test.describe("independent enrichment", () => {
     });
     await state.queue(["B finished."]);
     const sentAt = performance.now();
-    await second.locator("textarea[name=prompt]").fill(
+    await promptBox(second).fill(
       "Show B and ask for its permission",
     );
     await second.getByRole("button", { name: "Send", exact: true }).click();
@@ -185,12 +180,14 @@ test.describe("independent enrichment", () => {
       "data-status",
       "busy",
     );
+    // Native can publish either a generic summary or structured shell detail.
+    // Both must show the exact command in B's pending-permission surface.
+    const command = second.getByRole("region", { name: "Pending permission" })
+      .getByText("echo independent-b", { exact: true });
     await expect(second.locator(".otk-messages")).toContainText(
       "B source is visible while A waits.",
     );
-    await expect(second.locator(".otk-permission-command")).toHaveText(
-      "echo independent-b",
-    );
+    await expect(command).toBeVisible();
     await expect(page.locator("[data-role=assistant] .otk-text")).toHaveText(
       "A terminal source stays complete.",
     );
@@ -209,9 +206,7 @@ test.describe("independent enrichment", () => {
     await throughDuration(
       Math.max(0, 40_000 - (performance.now() - heldAt)),
       async () => {
-        await expect(second.locator(".otk-permission-command")).toHaveText(
-          "echo independent-b",
-        );
+        await expect(command).toBeVisible();
         expect(
           (await state.observe<{ transport: { holding: boolean } }>()).transport
             .holding,
@@ -226,26 +221,33 @@ test.describe("independent enrichment", () => {
           reads: number;
           clockAborts: number;
           stripped: number;
+          assistantMessages: string[];
+          returnedAssistantPoints: number;
           permissionAcceptedAt?: number;
         };
       }
     >();
     if (v2) {
-      expect(transport.entered).toBe(false);
       expect(transport.stripped).toBe(0);
-      expect(transport.clockAborts).toBe(0);
-      expect(transport.reads).toBe(0);
+      // V2 history reconcile may read an acquired assistant point when head
+      // changes (Transcript.check). Keep withholding those bodies. Neither
+      // the live clock nor B's permission may depend on their return.
+      expect(transport.holding).toBe(true);
+      expect(transport.returnedAssistantPoints).toBe(0);
       const native = await state.native<
-        { info: { role: string; time: { streamed?: number } } }[]
+        { info: { id: string; role: string; time: { streamed?: number } } }[]
       >(`/session/${a.id}/message`);
-      const clock = native.find((row) =>
-        row.info.role === "assistant"
-      )!.info.time.streamed;
+      const assistant = native.find((row) => row.info.role === "assistant")!
+        .info;
+      expect(transport.assistantMessages).toContain(assistant.id);
+      const clock = assistant.time.streamed;
       expect(clock).toBeGreaterThan(0);
-      expect(frames.received.some((frame) =>
-        frame.t === "content" && frame.sessionID === a.id &&
-        JSON.stringify(frame.event).includes(`"lastOutput":${clock}`)
-      )).toBe(true);
+      expect(
+        frames.received.some((frame) =>
+          frame.t === "content" && frame.sessionID === a.id &&
+          JSON.stringify(frame.event).includes(`"lastOutput":${clock}`)
+        ),
+      ).toBe(true);
     } else {
       expect(transport.entered).toBe(true);
       expect(transport.stripped).toBeGreaterThan(0);

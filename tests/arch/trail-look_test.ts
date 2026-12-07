@@ -3,18 +3,20 @@ import { assertEquals } from "@std/assert";
 import { Source, uiSources } from "./analysis.ts";
 import { rules, selectorAlternatives, words } from "./styles.ts";
 
-const owner = "packages/ui/components/TaskTrail";
+const template = "packages/ui/components/Crumb.tsx";
+const presentation = "packages/ui/components/crumb-presentation.ts";
+const owner = "packages/ui/components/CrumbRow.css";
 const selectionMark = /otk-tab|otk-selection|is-selected/;
 const crumb = /\.otk-(?:session-crumb\b|crumb-title\b|trail[-\b])|\[data-crumb/;
 
-function markupErrors(source: string): string[] {
+function markupErrors(source: string, binding = "location"): string[] {
   const parsed = new Source(source);
   const errors = new Set<string>();
   let usesLocation = false;
   for (const node of parsed.all) {
     if (node.type === "CallExpression") {
       const name = parsed.name(node.callee);
-      if (name === "location") usesLocation = true;
+      if (name === binding) usesLocation = true;
       if (name === "selection") errors.add("selection binding");
     }
     if (
@@ -36,8 +38,8 @@ function markupErrors(source: string): string[] {
 function paintErrors(path: string, css: string): string[] {
   const errors = new Set<string>();
   for (const { selector, declarations } of rules(css)) {
-    if (path !== `${owner}.css`) {
-      if (crumb.test(selector)) errors.add("trail paint outside TaskTrail");
+    if (path !== owner) {
+      if (crumb.test(selector)) errors.add("crumb paint outside CrumbRow");
       continue;
     }
     if (selectionMark.test(selector)) errors.add("selection selector");
@@ -77,6 +79,10 @@ Deno.test("breadcrumb markup and paint are separate from collection selection", 
   }
   assertEquals(markupErrors("<span />"), ["missing location binding"]);
   assertEquals(markupErrors("<span {...location({ current })} />"), []);
+  assertEquals(
+    markupErrors("crumbPresentation(item);", "crumbPresentation"),
+    [],
+  );
   for (
     const [css, error] of [
       [".otk-session-crumb { background: red }", "crumb decoration"],
@@ -98,14 +104,14 @@ Deno.test("breadcrumb markup and paint are separate from collection selection", 
         "underline at rest",
       ],
     ]
-  ) assertEquals(paintErrors(`${owner}.css`, css), [error]);
+  ) assertEquals(paintErrors(owner, css), [error]);
   assertEquals(
     paintErrors("ProjectTabs.css", "[data-crumb] { color: red }"),
-    ["trail paint outside TaskTrail"],
+    ["crumb paint outside CrumbRow"],
   );
   assertEquals(
     paintErrors(
-      `${owner}.css`,
+      owner,
       ".otk-session-crumb:focus-visible .otk-trail-title { text-decoration: underline }",
     ),
     [],
@@ -113,7 +119,9 @@ Deno.test("breadcrumb markup and paint are separate from collection selection", 
 
   const errors: string[] = [];
   for (const [path, source] of await uiSources()) {
-    const found = path === `${owner}.tsx`
+    const found = path === template
+      ? markupErrors(source, "crumbPresentation")
+      : path === presentation
       ? markupErrors(source)
       : path.endsWith(".css")
       ? paintErrors(path, source)

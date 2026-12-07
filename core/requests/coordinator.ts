@@ -2,6 +2,7 @@
 import {
   canonicalRequest,
   createRequestMetadata,
+  isCancellation,
   OperationFailure,
   requestFingerprint,
   requestRef,
@@ -25,6 +26,10 @@ import type {
   RpcExecutionPolicy,
 } from "./types.ts";
 import { ExecutionFailure, publicFailure } from "./failures.ts";
+import {
+  NativeReadinessPending,
+  RoutedHarnessFailure,
+} from "./harness-failure.ts";
 import { storageProblem } from "@otk/store";
 
 export type RequestRepository = Pick<
@@ -50,20 +55,27 @@ interface Entry {
   controller: AbortController;
   recipients: Map<RequestRecipient, RequestRef>;
   bytes: number;
-  result?: { value: unknown; bytes: number };
+  result?: {
+    outcome: Extract<
+      Extract<RequestEvent, { t: "request.result" }>["outcome"],
+      { ok: true }
+    >;
+    bytes: number;
+  };
   work?: Promise<void>;
   timer?: ReturnType<typeof setTimeout>;
   turn?: { ready: Promise<void>; release(): void };
   target?: string;
   waiting: number;
   view?: ViewLease;
+  parked?: { harnessID: string; after: number; native: boolean };
 }
 export interface CoordinatorOptions {
   registry: RpcRegistry;
   receipts: RequestRepository;
   policy: RequestPolicy;
   clock?: () => number;
-  diagnostic?: (id: string, cause: unknown) => void;
+  diagnostic?: (id: string, cause: unknown, operation?: string) => void;
   bootstrap?: boolean;
   fingerprint?: (canonical: string) => Promise<string>;
 }
@@ -96,6 +108,9 @@ export class RequestCoordinator {
     >
   >();
   #queues = new Map<string, Promise<void>>();
+  #parked = new Map<string, Set<Entry>>();
+  #ready = new Map<string, { generation: string; edge: number }>();
+  #edge = 0;
   // Preserve each sender's input order before asynchronous fingerprints finish.
   // This orders admission only; execution/readiness remains independently scoped.
   #admissions = new Map<string, Promise<void>>();
@@ -116,6 +131,75 @@ export class RequestCoordinator {
   >();
   #metadata = createRequestMetadata();
   constructor(readonly options: CoordinatorOptions) {}
+  /** Readiness is an edge from a particular harness, not a socket event. */
+  wake(harnessID: string, generation: string): void {
+    if (
+      this.#stopped || this.#ready.get(harnessID)?.generation === generation
+    ) {
+      return;
+    }
+    this.#ready.set(harnessID, { generation, edge: ++this.#edge });
+    for (const entry of this.#parked.get(harnessID) ?? []) {
+      this.#resumeParked(entry);
+    }
+  }
+  #park(entry: Entry, harnessID: string, after: number, native = false): void {
+    const entries = this.#parked.get(harnessID) ?? new Set<Entry>();
+    this.#parked.set(harnessID, entries);
+    entries.add(entry);
+    entry.parked = { harnessID, after, native };
+    this.#progress(entry, { phase: "waiting", code: "backend-unavailable" });
+  }
+  #waitUnavailable(
+    entry: Entry,
+    cause: OperationFailure,
+    started: number,
+  ): void {
+    if (cause instanceof RoutedHarnessFailure) {
+      this.#park(entry, cause.harnessID, started);
+    } else {
+      // Without a harness readiness edge to wait for, leave the read resumable.
+      this.#progress(entry, { phase: "waiting", code: "working" });
+    }
+  }
+  #unpark(entry: Entry): void {
+    if (!entry.parked) return;
+    const { harnessID } = entry.parked;
+    const entries = this.#parked.get(harnessID)!;
+    entries.delete(entry);
+    if (!entries.size) this.#parked.delete(harnessID);
+    entry.parked = undefined;
+  }
+  #resumeParked(entry: Entry): void {
+    if (terminal(entry.record)) return;
+    const parked = entry.parked;
+    if (!parked) return;
+    if (parked.native) {
+      const failure = this.options.registry.nativeUnavailable(parked.harnessID);
+      if (failure) {
+        this.#fail(entry, failure);
+        entry.bytes = 0;
+        entry.prepared = undefined;
+        this.#retire(entry);
+        return;
+      }
+    }
+    const ready = this.#ready.get(parked.harnessID);
+    if ((ready?.edge ?? 0) > parked.after) this.#resume(entry, true);
+  }
+  /** Publish a definite no-dispatch result before the failed owner is retired. */
+  settleNativeUnavailable(harnessID: string): void {
+    for (const entry of this.#parked.get(harnessID) ?? []) {
+      if (entry.parked?.native) this.#resumeParked(entry);
+    }
+  }
+  #resume(entry: Entry, afterWake = false): void {
+    this.#schedule(
+      entry,
+      entry.record.dispatched_at !== null || terminal(entry.record),
+      afterWake,
+    );
+  }
   /** Operations this server received for a target (a session, or a project
    * directory for operations without one): input or authentication waits
    * block it, queued, running and reconciling work count as work. */
@@ -190,11 +274,15 @@ export class RequestCoordinator {
     scope?: { sessionID?: string; directory?: string },
     origin?: import("@otk/protocol").RequestOrigin,
   ): PublicFailure {
-    return publicFailure(cause, this.options.diagnostic ?? (() => {}), {
-      ...(method ? { action: method } : {}),
-      ...(origin ? { origin } : {}),
-      ...(scope ? { target: scope } : {}),
-    });
+    return publicFailure(
+      cause,
+      (id, error) => this.options.diagnostic?.(id, error, method),
+      {
+        ...(method ? { action: method } : {}),
+        ...(origin ? { origin } : {}),
+        ...(scope ? { target: scope } : {}),
+      },
+    );
   }
   window(): RequestWindow {
     const value = this.options.receipts.window(
@@ -203,6 +291,9 @@ export class RequestCoordinator {
     );
     return { id: value.id, expiresAt: value.expires_at };
   }
+  #hasLiveWindow = (id: string): boolean =>
+    (this.options.receipts.windowInfo(id)?.expires_at ?? 0) > this.#now();
+
   async start(): Promise<void> {
     if (this.#started || this.#stopped) return;
     let after: ReceiptKey | undefined;
@@ -223,7 +314,9 @@ export class RequestCoordinator {
         const entry = this.#entry(record, ref, policy);
         if (record.execution === "lease") {
           this.#transition(entry, { state: "released" });
-        } else if (record.dispatched_at !== null) this.#schedule(entry, true);
+        } else if (
+          record.dispatched_at !== null || policy.recoverOnStart?.(record)
+        ) this.#schedule(entry, true);
         else {
           this.#transition(entry, {
             owner_run: null,
@@ -294,6 +387,14 @@ export class RequestCoordinator {
     );
     this.#observe(entry);
   }
+  /** Metadata-only writes advance the durable sequence too. Advance the
+   * recipient cursor without requiring a replay of the original request. */
+  #checkpoint(entry: Entry, patch: Partial<RequestRecord>): void {
+    this.#transition(entry, patch);
+    for (const [recipient, ref] of entry.recipients) {
+      this.#snapshot(entry, recipient, ref, true);
+    }
+  }
   #refresh(
     entry: Entry,
     current = this.options.receipts.get(entry.record),
@@ -316,6 +417,14 @@ export class RequestCoordinator {
     }
   }
   #progress(entry: Entry, progress: RequestProgress): void {
+    // Keep the exact prompt POST witness in resumable metadata when the
+    // generic coordinator later yields or reacquires its working turn.
+    if (
+      progress.code === "working" &&
+      entry.record.progress_code === "prompt-attempted"
+    ) {
+      progress = { ...progress, code: "prompt-attempted" };
+    }
     if (terminal(entry.record)) {
       if (entry.record.state === "succeeded" && entry.policy.kind === "read") {
         this.#emit(entry, {
@@ -368,6 +477,7 @@ export class RequestCoordinator {
               code: record.error_code!,
               retry: record.error_retry!,
               diagnosticID: record.diagnostic_id!,
+              diagnosticSource: "server",
               ...(record.error_field ? { field: record.error_field } : {}),
               facts: record.error_facts ? JSON.parse(record.error_facts) : {
                 action: record.method,
@@ -384,7 +494,7 @@ export class RequestCoordinator {
           t: "request.result",
           ref,
           seq: record.seq,
-          outcome: { ok: true, result: entry.result.value },
+          outcome: entry.result.outcome,
         });
       } else if (!terminal(record)) {
         recipient.send({
@@ -454,9 +564,7 @@ export class RequestCoordinator {
         ) lease.close();
         if (!record || record.window_id !== ref.window) {
           if (control.t !== "request.resume") continue;
-          const live = !record && control.t === "request.resume" &&
-            (this.options.receipts.windowInfo(ref.window)?.expires_at ?? 0) >
-              this.#now();
+          const live = !record && this.#hasLiveWindow(ref.window);
           recipient.send({
             t: "request.rejected",
             ref,
@@ -497,10 +605,7 @@ export class RequestCoordinator {
                 entry.recipients.has(recipient))
           ) {
             entry.view = view;
-            this.#schedule(
-              entry,
-              entry.record.dispatched_at !== null || terminal(entry.record),
-            );
+            this.#resume(entry);
           }
         }
       }
@@ -595,7 +700,9 @@ export class RequestCoordinator {
         error_facts: null,
       });
       const entry = this.#entry(admitted.record, ref, prepared.execution);
-      if (
+      if (entry.policy.kind === "native" && !terminal(entry.record)) {
+        if (entry.record.dispatched_at === null) entry.prepared ??= prepared;
+      } else if (
         entry.record.dispatched_at === null || entry.policy.kind === "read" ||
         terminal(entry.record)
       ) entry.prepared = prepared;
@@ -642,7 +749,7 @@ export class RequestCoordinator {
       },
     };
   }
-  async #acquire(entry: Entry, queue?: string): Promise<void> {
+  async #acquire(entry: Pick<Entry, "turn">, queue?: string): Promise<void> {
     if (queue && !entry.turn) {
       const predecessor = this.#queues.get(queue);
       const released = Promise.withResolvers<void>();
@@ -659,12 +766,72 @@ export class RequestCoordinator {
     }
     await entry.turn?.ready;
   }
-  #yield(entry: Entry): void {
+  #yield(entry: Pick<Entry, "turn">): void {
     entry.turn?.release();
     entry.turn = undefined;
   }
+  /** Another native effect holds this session's ordering permission now. */
+  sessionEffectPending(principal: string, sessionID: string): boolean {
+    return this.#nativeEffects.has(JSON.stringify([principal, sessionID]));
+  }
+  /** A durable feature can own its own receipt. It still takes the same
+   * native ordering permission and yields the same executing turn on I/O. */
+  sessionEffect<T>(
+    principal: string,
+    sessionID: string,
+    signal: AbortSignal,
+    run: (wait: <R>(ready: Promise<R>) => Promise<R>) => Promise<T>,
+  ): Promise<T> {
+    const key = JSON.stringify([principal, sessionID]);
+    const predecessor = this.#nativeEffects.get(key);
+    const entry: Pick<Entry, "turn"> = {};
+    const result = Promise.resolve(predecessor).then(async () => {
+      signal.throwIfAborted();
+      await this.#acquire(entry, key);
+      try {
+        signal.throwIfAborted();
+        return await run(async <R>(ready: Promise<R>) => {
+          this.#yield(entry);
+          try {
+            return await ready;
+          } finally {
+            if (!signal.aborted) await this.#acquire(entry, key);
+          }
+        });
+      } finally {
+        this.#yield(entry);
+      }
+    });
+    const work = result.then(() => {}, () => {});
+    this.#nativeEffects.set(key, work);
+    this.#jobs.add(work);
+    void work.then(() => {
+      this.#jobs.delete(work);
+      if (this.#nativeEffects.get(key) === work) {
+        this.#nativeEffects.delete(key);
+      }
+    });
+    return result;
+  }
   #execution(entry: Entry, queue?: string): RequestExecution {
     return {
+      principal: entry.record.principal,
+      hasLiveWindow: this.#hasLiveWindow,
+      get instanceID() {
+        return entry.record.scope_instance ?? undefined;
+      },
+      get resourceID() {
+        return entry.record.scope_resource ?? undefined;
+      },
+      pinInstance: (instanceID) => {
+        entry.controller.signal.throwIfAborted();
+        if (entry.record.scope_instance === instanceID) return;
+        if (
+          entry.policy.kind !== "native" || entry.record.scope_instance ||
+          entry.record.dispatched_at !== null
+        ) throw new Error("Cannot change a native receipt's instance");
+        this.#checkpoint(entry, { scope_instance: instanceID });
+      },
       key: {
         clientID: entry.ref.clientID,
         key: entry.ref.key,
@@ -704,7 +871,7 @@ export class RequestCoordinator {
       beforeEffect: () => {
         entry.controller.signal.throwIfAborted();
         if (entry.record.dispatched_at === null) {
-          this.#transition(entry, {
+          this.#checkpoint(entry, {
             dispatched_at: this.#now(),
             owner_run: this.#run,
           });
@@ -719,7 +886,7 @@ export class RequestCoordinator {
         if (kind !== encoded.kind) {
           throw new TypeError("Checkpoint kind mismatch");
         }
-        this.#transition(
+        this.#checkpoint(
           entry,
           this.#receipt(entry.policy.checkpoint(receipt)),
         );
@@ -744,7 +911,7 @@ export class RequestCoordinator {
               canonicalRequest(
                 entry.policy.completion
                   ? entry.policy.completion(receipt)
-                  : entry.policy.receipt(value),
+                  : entry.policy.receipt(value, entry.record),
               )
           ) throw new Error("Receipt encoder mismatch");
           next = this.options.receipts.transition(
@@ -775,11 +942,18 @@ export class RequestCoordinator {
       receipt_json: canonicalRequest(encoded.value),
     };
   }
-  #schedule(entry: Entry, recover: boolean): void {
+  #schedule(entry: Entry, recover: boolean, afterWake = false): void {
     if (entry.work || this.#stopped || this.#storagePending.has(entry)) return;
+    if (entry.parked?.native && !afterWake) return;
     if (entry.target && !terminal(entry.record)) {
-      if (!entry.prepared || this.#targetHead(entry.target) !== entry) return;
+      if (
+        (!entry.prepared && !recover) ||
+        this.#targetHead(entry.target) !== entry
+      ) {
+        return;
+      }
     }
+    this.#unpark(entry);
     const scope = entry.record.scope_session;
     // Read/lease lifetimes never acquire an effect turn. A readiness wait yields
     // that turn, while native effects retain their independent I/O ordering.
@@ -805,6 +979,7 @@ export class RequestCoordinator {
           once: true,
         });}
     }
+    let reconcile = false;
     const work = new Promise<void>((resolve) => setTimeout(resolve, 0)).then(
       async () => {
         await predecessor;
@@ -819,6 +994,7 @@ export class RequestCoordinator {
           return;
         }
         const execution = this.#execution(entry, queue);
+        const started = this.#edge;
         entry.timer = setTimeout(() => {
           try {
             if (this.#refresh(entry)) return;
@@ -828,7 +1004,7 @@ export class RequestCoordinator {
                   ? "waiting"
                   : "reconciling",
                 code: entry.record.dispatched_at === null
-                  ? "backend-unavailable"
+                  ? "working"
                   : "checking-outcome",
               });
             }
@@ -845,6 +1021,20 @@ export class RequestCoordinator {
               execution,
             ));
             if (recovered.state === "pending") {
+              if (
+                afterWake && entry.policy.kind === "native" &&
+                recovered.progress.code === "checking-outcome"
+              ) {
+                throw new ExecutionFailure({
+                  code: "native.unknown",
+                  retry: "none",
+                  facts: {
+                    outcome: "unknown",
+                    reason:
+                      "Could not confirm the operation's outcome. It was not repeated.",
+                  },
+                });
+              }
               this.#progress(entry, recovered.progress);
               return;
             }
@@ -887,61 +1077,70 @@ export class RequestCoordinator {
           this.#complete(entry, result);
         } catch (cause) {
           if (this.#stopped || entry.record.state === "released") return;
+          const failure = () => this.#executionFailure(entry, cause);
           if (storageProblem(cause)) {
             // The durable state is authoritative. A failed commit is not a
             // terminal result, and trying to persist that failure can fail too.
             this.#storagePending.add(entry);
-            this.options.diagnostic?.(crypto.randomUUID(), cause);
+            failure();
             return;
           }
           // A losing CAS is ownership evidence, never a failed user action.
           if (this.#refresh(entry)) return;
           if (entry.record.state === "succeeded") {
+            if (!isCancellation(cause)) failure();
             this.#progress(entry, { phase: "waiting", code: "publishing" });
             return;
           }
           if (
-            cause instanceof OperationFailure && cause.outcome === "unavailable"
+            cause instanceof NativeReadinessPending &&
+            !recover && entry.policy.kind === "native" &&
+            entry.record.dispatched_at === null
           ) {
-            this.#progress(entry, {
-              phase: "waiting",
-              code: "backend-unavailable",
-            });
+            const unavailable = this.options.registry.nativeUnavailable(
+              cause.harnessID,
+            );
+            if (unavailable) this.#fail(entry, unavailable);
+            else this.#park(entry, cause.harnessID, started, true);
+          } else if (
+            cause instanceof OperationFailure &&
+            cause.outcome === "unavailable" &&
+            (cause instanceof RoutedHarnessFailure ||
+              entry.policy.kind === "read")
+          ) {
+            failure();
+            this.#waitUnavailable(entry, cause, started);
+          } else if (
+            entry.record.dispatched_at !== null && !recover &&
+            entry.policy.reconcileUnknown &&
+            cause instanceof OperationFailure &&
+            cause.outcome === "unknown"
+          ) {
+            failure();
+            if (
+              cause instanceof RoutedHarnessFailure &&
+              !this.options.registry.harnessConnected(cause.harnessID)
+            ) {
+              this.#park(entry, cause.harnessID, started);
+            } else {
+              this.#progress(entry, {
+                phase: "reconciling",
+                code: "checking-outcome",
+              });
+              reconcile = true;
+            }
           } else if (
             entry.record.dispatched_at !== null &&
             !(cause instanceof ExecutionFailure) &&
             !(cause instanceof OperationFailure && cause.outcome === "rejected")
           ) {
+            if (!isCancellation(cause)) failure();
             this.#progress(entry, {
               phase: "reconciling",
               code: "checking-outcome",
             });
           } else {
-            const failure = this.#failure(
-              cause,
-              entry.record.method,
-              {
-                sessionID: entry.record.scope_session ?? undefined,
-                directory: entry.record.scope_directory ?? undefined,
-              },
-              entry.record.origin as
-                | import("@otk/protocol").RequestOrigin
-                | undefined,
-            );
-            this.#transition(entry, {
-              state: "failed",
-              error_code: failure.code,
-              error_retry: failure.retry,
-              error_field: failure.field ?? null,
-              diagnostic_id: failure.diagnosticID,
-              error_facts: JSON.stringify(failure.facts),
-            });
-            this.#emit(entry, {
-              t: "request.result",
-              ref: entry.ref,
-              seq: entry.record.seq,
-              outcome: { ok: false, error: failure },
-            });
+            this.#fail(entry, cause);
           }
         } finally {
           this.#yield(entry);
@@ -973,8 +1172,35 @@ export class RequestCoordinator {
       }
       this.#releaseTarget(entry);
       this.#retire(entry);
+      if (!terminal(entry.record)) {
+        if (reconcile) this.#resume(entry);
+        else this.#resumeParked(entry);
+      }
     };
     void work.then(finish, finish);
+  }
+  #executionFailure(entry: Entry, cause: unknown): PublicFailure {
+    return this.#failure(cause, entry.record.method, {
+      sessionID: entry.record.scope_session ?? undefined,
+      directory: entry.record.scope_directory ?? undefined,
+    }, entry.ref.origin);
+  }
+  #fail(entry: Entry, cause: unknown): void {
+    const published = this.#executionFailure(entry, cause);
+    this.#transition(entry, {
+      state: "failed",
+      error_code: published.code,
+      error_retry: published.retry,
+      error_field: published.field ?? null,
+      diagnostic_id: published.diagnosticID,
+      error_facts: JSON.stringify(published.facts),
+    });
+    this.#emit(entry, {
+      t: "request.result",
+      ref: entry.ref,
+      seq: entry.record.seq,
+      outcome: { ok: false, error: published },
+    });
   }
   #targetHead(target: string): Entry | undefined {
     return this.#targets.get(target)?.values().next().value;
@@ -992,13 +1218,19 @@ export class RequestCoordinator {
   }
   #complete(entry: Entry, result: unknown): void {
     if (!terminal(entry.record)) {
-      const receipt = entry.policy.receipt(result);
+      const receipt = entry.policy.receipt(result, entry.record);
       this.#transition(entry, {
         state: "succeeded",
         ...(receipt ? this.#receipt(receipt) : {}),
       });
     }
-    const size = bytes(result);
+    const taskProjection = entry.policy.taskProjection?.(entry.record);
+    const outcome = {
+      ok: true as const,
+      result,
+      ...(taskProjection && { taskProjection }),
+    };
+    const size = bytes(result) + (taskProjection ? bytes(taskProjection) : 0);
     this.#dropResult(entry);
     if (size <= this.options.policy.resultbytes) {
       for (const other of this.#entries.values()) {
@@ -1006,17 +1238,18 @@ export class RequestCoordinator {
         this.#dropResult(other);
         this.#retire(other);
       }
-      entry.result = { value: result, bytes: size };
+      entry.result = { outcome, bytes: size };
       this.#resultBytes += size;
     }
     this.#emit(entry, {
       t: "request.result",
       ref: entry.ref,
       seq: entry.record.seq,
-      outcome: { ok: true, result },
+      outcome,
     });
   }
   #retire(entry: Entry): void {
+    if (terminal(entry.record)) this.#unpark(entry);
     if (
       terminal(entry.record) && !entry.result && !entry.recipients.size &&
       !entry.work
@@ -1055,6 +1288,7 @@ export class RequestCoordinator {
       owners.delete(recipient);
       if (!owners.size) this.#leases.delete(key);
     };
+    const view = entry.view;
     const lifetime: RequestLifetime = {
       id: JSON.stringify([
         recipient.lease.id,
@@ -1063,7 +1297,7 @@ export class RequestCoordinator {
       ]),
       signal: controller.signal,
       publish: recipient.lease.publish,
-      view: recipient.lease.view,
+      view: view ? () => view : undefined,
       entries: recipient.lease.entries,
       defer(release) {
         if (controller.signal.aborted) release();
@@ -1174,6 +1408,8 @@ export class RequestCoordinator {
     await this.idle();
     this.#entries.clear();
     this.#targets.clear();
+    this.#parked.clear();
+    this.#ready.clear();
     this.#operations.clear();
     this.#storagePending.clear();
     this.#resultBytes = 0;

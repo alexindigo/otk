@@ -16,6 +16,8 @@ import {
   readExecution,
 } from "../requests/policies.ts";
 import { projectPath } from "./project-scan.ts";
+import { receiptTarget } from "./placed-target.ts";
+import { capability } from "./session-capability.ts";
 
 const fields: readonly ProjectEditField[] = [
   "name",
@@ -44,17 +46,24 @@ const intent = metadataReceipt("project-edit-intent", (value) => {
     hashes: hashes as Partial<Record<ProjectEditField, string>>,
   };
 });
-export function registerProjectEdit(rpc: RpcRegistry, harness: Harness): void {
-  const capability = harness.capabilities.projectEdit;
-  if (!capability) return;
+export function registerProjectEdit(
+  rpc: RpcRegistry,
+  _harness?: Harness,
+): void {
   rpc.register("project.settings", {
+    legacyCapability: "projectEdit",
     execution: readExecution((p: { directory: string }) => ({
       directory: p.directory,
     })),
     params: (p) => ({ directory: projectPath(text(p, "directory")!) }),
-    handler: (ctx, p) => capability.read(p.directory, ctx.execution?.signal),
+    handler: (ctx, p) =>
+      capability(ctx.placedTarget(p), "projectEdit").read(
+        p.directory,
+        ctx.execution?.signal,
+      ),
   });
   rpc.register("project.update", {
+    legacyCapability: "projectEdit",
     execution: {
       ...nativeExecution(
         (p: ProjectEditTarget) => ({
@@ -81,7 +90,10 @@ export function registerProjectEdit(rpc: RpcRegistry, harness: Harness): void {
           }
           assertUncontestedRecovery(ctx, record);
           const expected = intent.restore(record);
-          const current = await capability.read(
+          const current = await capability(
+            receiptTarget(ctx, record),
+            "projectEdit",
+          ).read(
             expected.directory,
             execution.signal,
           );
@@ -112,24 +124,33 @@ export function registerProjectEdit(rpc: RpcRegistry, harness: Harness): void {
           fields.includes(key as ProjectEditField) && typeof value === "string"
         )
       ) throw new HarnessError("params", "Expected writable project fields");
-      return { ...target(p), patch: patch as ProjectPatch };
-    },
-    async handler(ctx, p) {
-      const snapshot = await capability.read(
-        p.directory,
-        ctx.execution?.signal,
-      );
+      const expected = p.expected === undefined
+        ? undefined
+        : object(p.expected);
       if (
-        snapshot.projectID !== p.projectID ||
-        Object.keys(p.patch).some((key) =>
-          !snapshot.fields.includes(key as ProjectEditField)
+        expected && (
+          Object.keys(expected).length !== Object.keys(patch).length ||
+          !Object.keys(patch).every((field) =>
+            Object.hasOwn(expected, field) &&
+            typeof expected[field] === "string"
+          )
         )
       ) {
         throw new HarnessError(
-          "project.target",
-          "The project or its writable fields changed. Reopen project settings.",
+          "params",
+          "Expected base values for each written project field",
         );
       }
+      return {
+        ...target(p),
+        patch: patch as ProjectPatch,
+        expected: expected as ProjectPatch | undefined,
+      };
+    },
+    async handler(ctx, p) {
+      // projectID is the native write witness, not the OTK policy key.
+      const owner = ctx.placedTarget({ directory: p.directory }, ctx.execution);
+      const port = capability(owner, "projectEdit");
       await ctx.execution?.checkpoint(
         intent.kind,
         intent.encode({
@@ -143,8 +164,16 @@ export function registerProjectEdit(rpc: RpcRegistry, harness: Harness): void {
           ),
         }),
       );
+      ctx.execution?.requireNativeReady?.(owner);
+      const ready = port.prepare(
+        p,
+        p.patch,
+        ctx.execution?.signal,
+        p.expected,
+      );
+      const update = await (ctx.execution?.wait?.(ready) ?? ready);
       await nativeEffect(ctx, async (operation) => {
-        const result = await capability.update(p, p.patch, operation);
+        const result = await update(operation);
         if (
           result.projectID !== p.projectID ||
           Object.entries(p.patch).some(([key, value]) =>

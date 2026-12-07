@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
+import { send } from "../../pages/primary-action.ts";
+import { deliveryNoticeAction } from "../../pages/delivery-notice.ts";
 
 test.use({
   profile: "contract-menus-session-actions-no-history",
@@ -55,24 +58,32 @@ for (
         "Keep session actions reversible",
       );
       await revert();
-      const input = page.locator("textarea[name=prompt]");
+      const input = promptBox(page);
       await input.fill("Continue without a saved earlier branch");
       await page.screenshot({
         path: info.outputPath(`rv2-no-history-${name}.png`),
         fullPage: true,
       });
-      await expect(page.locator(".otk-send-button")).toBeEnabled();
+      await expect(send(page)).toBeEnabled();
       await input.press("Enter");
-      await expect(page.locator(".otk-permanence-choice")).toContainText(
-        "Sending makes the revert permanent",
-      );
-      await page.getByRole("button", { name: "Send anyway", exact: true })
-        .click();
-      await expect.poll(async () =>
-        (await state.observe<{ calls: unknown[] }>()).calls
-      )
-        .toContainEqual(["prompt", "tstv1-core"]);
+      // Addendum 8 moves the choice from the preflight toast to the outbox.
+      const card = page.locator('[data-role="user"]').filter({
+        hasText: "Continue without a saved earlier branch",
+      });
+      await expect(card).toHaveCount(1);
+      await expect(card).toContainText("Earlier conversation not saved");
+      await expectPrompt(input, "");
+      await expect(page.locator(".otk-permanence-choice")).toHaveCount(0);
+      const sends = async () =>
+        (await state.observe<{ calls: unknown[] }>()).calls.filter((call) =>
+          Array.isArray(call) && call[0] === "prompt" &&
+          call[1] === "tstv1-core"
+        );
+      expect(await sends()).toEqual([]);
+      await (await deliveryNoticeAction(card, "Send anyway")).click();
+      await expect.poll(sends).toEqual([["prompt", "tstv1-core"]]);
       await expect(strip).toHaveCount(0);
+      await expect(card).not.toContainText("Earlier conversation not saved");
       await expect(page.getByRole("alert")).toHaveCount(0);
       await expect(page.getByRole("button", { name: /Saved earlier branches/ }))
         .toHaveCount(

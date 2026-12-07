@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { Client, HttpFailure, NativeRequestFailure } from "../client.ts";
+import { isSessionNotFound } from "@otk/harness";
+import {
+  Client,
+  HttpFailure,
+  missingResource,
+  NativeRequestFailure,
+} from "../client.ts";
 
 Deno.test("native HTTP errors preserve both reason envelopes and use a plain fallback instead of JSON", async () => {
   for (
@@ -63,7 +69,7 @@ Deno.test("native HTTP errors preserve both reason envelopes and use a plain fal
       requestms: 60000,
     }, () => Promise.resolve(Response.json(body, { status })));
     const classified = await assertRejects(
-      () => client.json("/session/test/revert"),
+      () => client.json("/session/test/revert", { lane: "interactive" }),
       NativeRequestFailure,
     );
     const failure = classified.original;
@@ -106,7 +112,7 @@ async function failure(body: unknown, status = 500) {
     requestms: 60000,
   }, () => Promise.resolve(Response.json(body, { status })));
   const classified = await assertRejects(
-    () => client.json("/session/test/revert"),
+    () => client.json("/session/test/revert", { lane: "interactive" }),
     NativeRequestFailure,
   );
   assert(classified.original instanceof HttpFailure);
@@ -140,6 +146,10 @@ for (const [kind, status, message] of mapped) {
           message,
           kind,
           ref: "diagnostic-reference",
+          // Only native's session verdict is carried as a missing session.
+          ...(kind === "SessionNotFoundError"
+            ? { missing: "session" as const }
+            : {}),
         });
       }
     });
@@ -240,4 +250,65 @@ Deno.test("unmapped native reasons remain diagnostic causes and never become dis
       String(readable.cause).includes("The upstream service is unavailable."),
     );
   }
+});
+
+Deno.test("missingResource names the resource a not-found is about, message paths first", () => {
+  assertEquals(missingResource("SessionNotFoundError", ""), "session");
+  assertEquals(missingResource("MessageNotFoundError", ""), "message");
+  assertEquals(missingResource("PtyNotFoundError", ""), "other");
+  assertEquals(missingResource("SessionBusyError", ""), undefined);
+  assertEquals(missingResource(undefined, "Session not found: x"), undefined);
+  for (
+    const [reason, resource] of [
+      ["Session not found: ses_x", "session"],
+      ["Resource not found: /state/session/project/ses_x.json", "session"],
+      ["Resource not found: /state/message/ses_x/msg_y.json", "message"],
+      ["Resource not found: /state/part/msg_y/prt_z.json", "part"],
+      ["Resource not found: opaque", "other"],
+    ] as const
+  ) assertEquals(missingResource("NotFoundError", reason), resource);
+});
+
+Deno.test("only native's missing-session verdict is marked as a missing session", async () => {
+  const classify = async (body: unknown, status: number) => {
+    const client = new Client({
+      url: "http://fixture",
+      username: "",
+      password: "",
+      db: "",
+      heartbeattimeout: 25,
+      reconnectmax: 30,
+      requestms: 60000,
+    }, () => Promise.resolve(Response.json(body, { status })));
+    return await assertRejects(
+      () => client.json("/session/ses_x/message", { lane: "interactive" }),
+      NativeRequestFailure,
+    );
+  };
+  assertEquals(
+    isSessionNotFound(
+      await classify({
+        name: "NotFoundError",
+        data: { message: "Session not found: ses_x" },
+      }, 404),
+    ),
+    true,
+  );
+  assertEquals(
+    isSessionNotFound(await classify({ _tag: "SessionNotFoundError" }, 404)),
+    true,
+  );
+  assertEquals(
+    isSessionNotFound(
+      await classify({
+        name: "NotFoundError",
+        data: { message: "Message not found: msg_y" },
+      }, 404),
+    ),
+    false,
+  );
+  assertEquals(
+    isSessionNotFound(await classify({ _tag: "SessionBusyError" }, 409)),
+    false,
+  );
 });

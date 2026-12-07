@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { RequestLifetimes } from "../request-lifetime.ts";
+import {
+  requestDisclosureIdentity,
+  RequestLifetimes,
+} from "../request-lifetime.ts";
+import {
+  createDisclosures,
+  permissionActivityDisclosureScope,
+} from "../disclosure.ts";
 import { createQuestionForm } from "../question-form.ts";
 import { createForm } from "../forms.ts";
 import { createState, type StateFactory } from "../state.ts";
@@ -9,6 +16,434 @@ import type {
   PermissionRequest,
   QuestionRequest,
 } from "@otk/protocol";
+
+Deno.test("a restored question holds its draft without blocking until native confirms it", () => {
+  const before = new RequestLifetimes();
+  before.receive({ op: "question.upsert", request: question });
+  before.draft("question", question.id, "Unsubmitted answer");
+  const after = new RequestLifetimes();
+  after.restore(before.snapshot());
+  assertEquals(after.questions(), []);
+  assertEquals(after.get("question", question.id)?.draft, "Unsubmitted answer");
+  after.receive({ op: "question.upsert", request: question });
+  assertEquals(after.questions(), [question]);
+  assertEquals(after.get("question", question.id)?.draft, "Unsubmitted answer");
+});
+
+Deno.test("only explicit compatibility handles alias a form and question", () => {
+  const owner = new RequestLifetimes();
+  const a = { ...question, id: "question-a", sessionID: "a" };
+  const b = { ...question, id: "question-b", sessionID: "b" };
+  owner.receive({ op: "question.upsert", request: a });
+  owner.receive({ op: "question.upsert", request: b });
+  owner.draft("question", a.id, "first draft");
+  owner.draft("question", b.id, "other owner draft");
+  const compatible: FormRequest = {
+    id: "form-a",
+    questionID: a.id,
+    presentation: "question",
+    owner: { kind: "session", sessionID: a.sessionID },
+    directory: "/shared",
+    title: "Question projection",
+    fields: [],
+  };
+  owner.replace("form", [compatible]);
+  owner.replace("question", [a, b]);
+  assertEquals(owner.get("form", compatible.id), owner.get("question", a.id));
+  assertEquals(owner.get("question", a.id)?.question?.id, a.id);
+  assertEquals(owner.draft("form", compatible.id), "first draft");
+  owner.replace("form", []);
+  assertEquals(owner.get("question", a.id)?.state, "retired");
+  assertEquals(owner.get("question", b.id)?.state, "pending");
+  assertEquals(owner.draft("question", b.id), "other owner draft");
+});
+
+Deno.test("only the retired request loses its retained fold choices", async () => {
+  const folds = createDisclosures({});
+  const owner = (server: string) =>
+    new RequestLifetimes(undefined, (scope) => folds.retire({ scope }), server);
+  const a = owner("left"), b = owner("right");
+  const form: FormRequest = {
+    id: "location-request",
+    owner: { kind: "location", directory: "/project" },
+    directory: "/project",
+    title: "Form",
+    fields: [],
+  };
+  for (const server of [a, b]) {
+    server.receive({ op: "question.upsert", request: question });
+    server.receive({ op: "permission.upsert", request: permission });
+    server.receive({ op: "form.upsert", request: form });
+  }
+  const left = requestDisclosureIdentity(a.server, "question", question);
+  const right = requestDisclosureIdentity(b.server, "question", question);
+  const moved = requestDisclosureIdentity(a.server, "question", {
+    ...question,
+    sessionID: "other",
+  });
+  const location = requestDisclosureIdentity(a.server, "form", form);
+  const live = requestDisclosureIdentity(a.server, "permission", permission);
+  const history = {
+    scope: permissionActivityDisclosureScope(a.server),
+    id: "1",
+  };
+  await folds.bind("takeover", left).set(false);
+  await folds.bind("takeover", right).set(false);
+  await folds.bind("takeover", location).set(false);
+  await folds.bind("formDecline", location).set(true);
+  await folds.bind("permissionScope", live).set(true);
+  await folds.bind("permissionActivityScope", history).set(true);
+  a.dismiss("question", question.id);
+  a.show("question", question.id);
+  a.receive({ op: "question.upsert", request: { ...question } });
+  assertEquals(folds.bind("takeover", left).open(), false);
+  a.receive({
+    op: "question.upsert",
+    request: { ...question, sessionID: "other" },
+  });
+  assertEquals(folds.bind("takeover", moved).open(), true);
+  assertEquals(folds.bind("takeover", left).open(), true);
+  assertEquals(folds.bind("takeover", right).open(), false);
+  a.settlement("form", form.id)();
+  assertEquals(folds.bind("takeover", location).open(), true);
+  assertEquals(folds.bind("formDecline", location).open(), false);
+  a.retireSessions((id) => id === permission.sessionID);
+  assertEquals(folds.bind("permissionScope", live).open(), false);
+  assertEquals(folds.bind("permissionActivityScope", history).open(), true);
+});
+
+Deno.test("notification and dock acquire the same scoped permission inventory", async () => {
+  const owner = new RequestLifetimes();
+  const entry = () => undefined;
+  const budget = { replayops: 8, replaybytes: 8192 };
+  let reads = 0;
+  const load = () => {
+    reads++;
+    return Promise.resolve([permission]);
+  };
+  const scope = permission.sessionID;
+  const background = owner.readPermissions(scope, entry, load, budget);
+  const dock = owner.readPermissions(scope, entry, load, budget);
+  assertEquals(await background, [permission]);
+  assertEquals(await dock, [permission]);
+  assertEquals(await owner.readPermissions(scope, entry, load, budget), [
+    permission,
+  ]);
+  assertEquals(reads, 1);
+  owner.resetPermissionScopes();
+  assertEquals(await owner.readPermissions(scope, entry, load, budget), [
+    permission,
+  ]);
+  assertEquals(reads, 2);
+});
+
+Deno.test("unrelated permission events do not exhaust a scope read", async () => {
+  const owner = new RequestLifetimes();
+  const held = Promise.withResolvers<PermissionRequest[]>();
+  const scope = permission.sessionID;
+  let readSignal!: AbortSignal;
+  const read = owner.readPermissions(scope, () => ({}), (signal) => {
+    readSignal = signal;
+    return held.promise;
+  }, { replayops: 2, replaybytes: 1024 });
+  for (let i = 0; i < 3; i++) {
+    const id = `unrelated-${i}`;
+    owner.receive({
+      op: "permission.upsert",
+      request: { ...permission, id, sessionID: "unrelated" },
+    });
+    owner.receive({
+      op: "permission.remove",
+      requestID: id,
+      sessionID: "unrelated",
+    });
+  }
+  assertEquals(readSignal.aborted, false);
+  held.resolve([permission]);
+  assertEquals(await read, [permission]);
+  assertEquals(owner.permissions(scope), [permission]);
+});
+
+Deno.test("a permission replay overflow immediately re-reads the same scope", async () => {
+  const owner = new RequestLifetimes();
+  const first = Promise.withResolvers<PermissionRequest[]>();
+  const recovery = Promise.withResolvers<PermissionRequest[]>();
+  const signals: AbortSignal[] = [];
+  const scope = permission.sessionID;
+  const read = owner.readPermissions(scope, () => undefined, (signal) => {
+    signals.push(signal);
+    return signals.length === 1 ? first.promise : recovery.promise;
+  }, { replayops: 1, replaybytes: 8192 });
+  owner.receive({
+    op: "permission.upsert",
+    request: { ...permission, id: "changes-during-read" },
+  });
+  owner.receive({
+    op: "permission.remove",
+    requestID: "changes-during-read",
+    sessionID: scope,
+  });
+  assertEquals(signals.length, 2);
+  assertEquals(signals.map((signal) => signal.aborted), [true, false]);
+  assertEquals(owner.permissionRecovery(scope)?.kind, "pending");
+  first.resolve([]);
+  recovery.resolve([permission]);
+  assertEquals(await read, [permission]);
+  assertEquals(owner.permissions(scope), [permission]);
+  assertEquals(owner.permissionRecovery(scope), undefined);
+});
+
+Deno.test("a second permission overflow stays visible and Retry gets a fresh read", async () => {
+  const owner = new RequestLifetimes();
+  const scope = permission.sessionID;
+  const held = Promise.withResolvers<PermissionRequest[]>();
+  const fresh = Promise.withResolvers<PermissionRequest[]>();
+  const ready = Promise.withResolvers<void>();
+  owner.subscribe(() => {
+    if (!owner.permissionRecovery(scope) && owner.permissions(scope).length) {
+      ready.resolve();
+    }
+  });
+  let reads = 0;
+  const interrupted = owner.readPermissions(scope, () => undefined, () => {
+    return ++reads < 3 ? held.promise : fresh.promise;
+  }, { replayops: 1, replaybytes: 8192 });
+  const result = interrupted.catch((error) => error);
+  for (let i = 0; i < 4; i++) {
+    owner.receive({
+      op: "permission.upsert",
+      request: { ...permission, id: "changing" },
+    });
+  }
+  assertEquals(reads, 2);
+  assertEquals((await result).name, "AbortError");
+  const feedback = owner.permissionRecovery(scope);
+  assertEquals(feedback?.action?.label, "Retry");
+  feedback?.action?.run();
+  assertEquals(reads, 3);
+  assertEquals(owner.permissionRecovery(scope)?.kind, "pending");
+  held.resolve([]);
+  fresh.resolve([permission]);
+  await ready.promise;
+  assertEquals(owner.permissions(scope), [permission]);
+});
+
+for (const duringRead of [false, true]) {
+  const scenario = duringRead ? "in flight" : "covered";
+  Deno.test(`routing into a permission scope re-reads it (${scenario})`, async () => {
+    const owner = new RequestLifetimes();
+    const scope = permission.sessionID;
+    const moved = {
+      ...permission,
+      id: "helper-permission",
+      sessionID: "helper",
+      time: 2,
+    };
+    let helper = permissionEntry(moved.sessionID);
+    const entry = (id: string) => id === moved.sessionID ? helper : undefined;
+    const first = Promise.withResolvers<PermissionRequest[]>();
+    const recovery = Promise.withResolvers<PermissionRequest[]>();
+    let calls = 0;
+    const read = owner.readPermissions(scope, entry, () => {
+      return ++calls === 1 ? first.promise : recovery.promise;
+    }, { replayops: 8, replaybytes: 8192 });
+    if (!duringRead) {
+      first.resolve([permission]);
+      await read;
+    }
+    owner.receive({ op: "permission.upsert", request: moved });
+    assertEquals(
+      owner.permissions(scope, entry),
+      duringRead ? [] : [permission],
+    );
+    const before = helper;
+    helper = { ...helper, parentID: scope };
+    owner.observePermissionScopes({
+      generation: "index",
+      revision: 2,
+      baseline: false,
+      changes: [{ id: moved.sessionID, before, after: helper }],
+    }, entry);
+    assertEquals(calls, 2);
+    first.resolve([permission]);
+    recovery.resolve([permission, moved]);
+    const inventory = await owner.readPermissions(scope, entry, () => {
+      throw new Error("demand must join recovery, not start another read");
+    }, { replayops: 8, replaybytes: 8192 });
+    if (duringRead) assertEquals(await read, inventory);
+    assertEquals(inventory, [permission, moved]);
+    assertEquals(owner.permissions(scope, entry), [permission, moved]);
+  });
+}
+
+Deno.test("a permission with newly known ancestry survives the older inventory", async () => {
+  const owner = new RequestLifetimes();
+  const scope = permission.sessionID;
+  const child = { ...permission, id: "unrouted", sessionID: "helper" };
+  owner.receive({ op: "permission.upsert", request: child });
+  const entries = new Map<string, ReturnType<typeof permissionEntry>>();
+  const entry = (id: string) => entries.get(id);
+  assertEquals(owner.permissions(scope, entry), []);
+
+  const held = Promise.withResolvers<PermissionRequest[]>();
+  const fresh = Promise.withResolvers<PermissionRequest[]>();
+  const signals: AbortSignal[] = [];
+  const read = owner.readPermissions(scope, entry, (signal) => {
+    signals.push(signal);
+    return signals.length === 1 ? held.promise : fresh.promise;
+  }, { replayops: 8, replaybytes: 8192 });
+  const helper = { ...permissionEntry(child.sessionID), parentID: scope };
+  entries.set(child.sessionID, helper);
+  owner.observePermissionScopes({
+    generation: "index",
+    revision: 2,
+    baseline: false,
+    changes: [{ id: child.sessionID, before: undefined, after: helper }],
+  }, entry);
+
+  // Even if the original load ignores abort, its omission cannot retire child.
+  held.resolve([]);
+  await Promise.resolve();
+  assertEquals(owner.permissions(scope, entry), [child]);
+  assertEquals(signals.map((signal) => signal.aborted), [true, false]);
+  fresh.resolve([child]);
+  assertEquals(await read, [child]);
+});
+
+Deno.test("moving a permission re-derives both covering scopes", async () => {
+  const owner = new RequestLifetimes();
+  const before = permission.sessionID;
+  const after = "new-session";
+  const entry = () => ({});
+  const budget = { replayops: 8, replaybytes: 8192 };
+  const existing = { ...permission, id: "other-permission", sessionID: after };
+  const updated = { ...permission, title: "Edited in place" };
+  assertEquals(
+    await owner.readPermissions(
+      before,
+      entry,
+      () => Promise.resolve([permission]),
+      budget,
+    ),
+    [permission],
+  );
+  assertEquals(
+    await owner.readPermissions(
+      after,
+      entry,
+      () => Promise.resolve([existing]),
+      budget,
+    ),
+    [existing],
+  );
+  const unexpected = () => Promise.reject(new Error("coverage was discarded"));
+  owner.receive({ op: "permission.upsert", request: updated });
+  assertEquals(await owner.readPermissions(before, entry, unexpected, budget), [
+    updated,
+  ]);
+
+  const moved = { ...updated, sessionID: after };
+  owner.receive({ op: "permission.upsert", request: moved });
+  assertEquals(owner.permissions(before, entry), []);
+  assertEquals(owner.permissions(after, entry), [moved, existing]);
+  let oldReads = 0;
+  assertEquals(
+    await owner.readPermissions(before, entry, () => {
+      oldReads++;
+      return Promise.resolve([]);
+    }, budget),
+    [],
+  );
+  assertEquals(oldReads, 1);
+  let newReads = 0;
+  assertEquals(
+    await owner.readPermissions(after, entry, () => {
+      newReads++;
+      return Promise.resolve([moved, existing]);
+    }, budget),
+    [moved, existing],
+  );
+  assertEquals(newReads, 1);
+});
+
+Deno.test("a stale scope read cannot move a live permission back to its old session", async () => {
+  const owner = new RequestLifetimes();
+  const scope = permission.sessionID;
+  const entry = () => ({});
+  const moved = { ...permission, sessionID: "new-session" };
+  owner.receive({ op: "permission.upsert", request: permission });
+  const held = Promise.withResolvers<PermissionRequest[]>();
+  const fresh = Promise.withResolvers<PermissionRequest[]>();
+  const signals: AbortSignal[] = [];
+  const read = owner.readPermissions(scope, entry, (signal) => {
+    signals.push(signal);
+    return signals.length === 1 ? held.promise : fresh.promise;
+  }, { replayops: 8, replaybytes: 8192 });
+  owner.receive({ op: "permission.upsert", request: moved });
+  held.resolve([permission]);
+  await Promise.resolve();
+  assertEquals(owner.permissions(scope, entry), []);
+  assertEquals(owner.permissions(moved.sessionID, entry), [moved]);
+  assertEquals(signals.map((signal) => signal.aborted), [true, false]);
+  assertEquals(owner.permissionRecovery(scope)?.kind, "pending");
+  fresh.resolve([]);
+  assertEquals(await read, []);
+  assertEquals(owner.permissions(moved.sessionID, entry), [moved]);
+});
+
+Deno.test("a permission first observed outside a scope wins over its older inventory row", async () => {
+  const owner = new RequestLifetimes();
+  const scope = permission.sessionID;
+  const entry = () => ({});
+  const destination = { ...permission, sessionID: "new-session" };
+  const fresh = { ...permission, id: "inventory-only" };
+  const held = Promise.withResolvers<PermissionRequest[]>();
+  const signals: AbortSignal[] = [];
+  const budget = { replayops: 1, replaybytes: 8192 };
+  const read = owner.readPermissions(scope, entry, (signal) => {
+    signals.push(signal);
+    return held.promise;
+  }, budget);
+
+  owner.receive({ op: "permission.upsert", request: destination });
+  owner.receive({
+    op: "permission.upsert",
+    request: { ...destination, id: "unrelated" },
+  });
+  assertEquals(owner.get("permission", permission.id)?.permission, destination);
+  assertEquals(signals.map((signal) => signal.aborted), [false]);
+  held.resolve([permission, fresh]);
+
+  assertEquals(await read, [fresh]);
+  assertEquals(owner.permissions(scope, entry), [fresh]);
+  assertEquals(owner.get("permission", permission.id)?.permission, destination);
+  assertEquals(
+    await owner.readPermissions(scope, entry, () => {
+      throw new Error("the unrelated inventory row remains cacheable");
+    }, budget),
+    [fresh],
+  );
+});
+
+function permissionEntry(id: string): import("@otk/protocol").IndexEntry {
+  return {
+    id,
+    directory: "/repo",
+    projectID: "project",
+    title: id,
+    archived: false,
+    status: "idle",
+    timeCreated: 1,
+    timeUpdated: 1,
+    attention: {
+      permissions: 0,
+      questions: 0,
+      childPermissions: 0,
+      childQuestions: 0,
+    },
+    digest: { state: "digesting", revision: 0, turns: {} },
+  };
+}
 const question: QuestionRequest = {
   id: "q",
   sessionID: "child",
@@ -128,6 +563,47 @@ Deno.test("draft retention waits for a deferred framework commit", () => {
     createForm(form, undefined, owner).derive().answer.q0,
     "committed text",
   );
+});
+
+Deno.test("deleted request transfer keeps separate exact values and fences empty rows, late writes and settlement", () => {
+  const owner = new RequestLifetimes();
+  const lookup = (id: string) => ({
+    parentID: ["child", "live"].includes(id) ? "parent" : undefined,
+    deleted: ["parent", "child", "foreign"].includes(id),
+  });
+  const rows = [
+    ["exact", "parent", "  same\nvalue\n"],
+    ["descendant", "child", "  same\nvalue\n"],
+    ["empty", "parent", ""],
+    ["live", "live", "Leave the live helper alone"],
+    ["foreign", "foreign", "Leave unrelated deletion alone"],
+  ];
+  for (const [id, sessionID, value] of rows) {
+    owner.receive({
+      op: "permission.upsert",
+      request: { ...permission, id, sessionID },
+    });
+    owner.draft("permission", id, value);
+  }
+  owner.retireSessions((id) => lookup(id).deleted);
+  const settle = owner.settlement("permission", "exact");
+  owner.transferDeleted("parent", lookup, (values, release) => {
+    assertEquals(values, [rows[0][2], rows[1][2]]);
+    assertEquals(owner.draft("permission", "exact"), rows[0][2]);
+    release();
+  });
+  settle();
+  for (const id of ["exact", "descendant", "empty"]) {
+    owner.draft("permission", id, "Stale view save");
+    assertEquals(owner.draft("permission", id), undefined);
+  }
+  assertEquals(owner.get("permission", "exact")?.state, "retired");
+  assertEquals(owner.draft("permission", "live"), rows[3][2]);
+  assertEquals(owner.draft("permission", "foreign"), rows[4][2]);
+  owner.transferDeleted("parent", lookup, (values, release) => {
+    assertEquals(values, []);
+    release();
+  });
 });
 
 Deno.test("captured local settlement consumes submitted input across native delivery order without consuming newer input", () => {

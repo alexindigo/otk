@@ -1,12 +1,24 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertMatch } from "@std/assert";
 import { FailurePresenter } from "../../packages/client/failures.ts";
 import { productionSources, Source, sourceInventory } from "./analysis.ts";
 import { nodes, property, type t } from "./syntax.ts";
-import { outOfFlow, rules, selectorAlternatives } from "./styles.ts";
+import {
+  cssTree,
+  outOfFlow,
+  rules,
+  selectorAlternatives,
+  variables,
+} from "./styles.ts";
 import { composerInTranscriptErrors } from "./composer-placement.ts";
 import { composerHeaderErrors } from "./composer-header.ts";
+import { textLayoutErrors } from "./text-layout.ts";
+import { containerChromeErrors } from "./container-chrome.ts";
 import { messageHeaderClockErrors } from "./message-clocks.ts";
+import { terminalRunErrors } from "./terminal-run.ts";
+import { boundaryConventionErrors } from "./boundaries.ts";
+import { workLogErrors } from "./work-log.ts";
+import { menuItemTemplateErrors } from "./menu-item-template.ts";
 import { foldRecords } from "../../packages/client/record-folds.ts";
 import { PreferenceRegistry } from "../../packages/protocol/prefs.ts";
 import { registerTranscriptPreferences } from "../../packages/protocol/preferences/transcript.ts";
@@ -15,7 +27,480 @@ import {
   styleBoundaryErrors,
 } from "./style-boundaries.ts";
 
+Deno.test("UI convention: transcript boundaries and dot rails have one owner", async () => {
+  const client = "packages/client/boundaries.ts";
+  const other = "packages/ui/components/Other.tsx";
+  const boundary = "packages/ui/components/Boundary.css";
+  const rail = "packages/ui/components/DotRail.css";
+  const otherCSS = "packages/ui/components/Other.css";
+  const mask =
+    ".rail{mask:radial-gradient(circle,#000,transparent) 0 50% / 8px 8px space no-repeat}";
+  for (
+    const [rule, reject, accept] of [
+      ["B1", [other, 'input?.["layout"] === "boundary"'], [
+        client,
+        'input.layout === "boundary"',
+      ]],
+      ["B2", [
+        other,
+        'import Render from "./Boundary.tsx"; input.activity.state.key === "completed"',
+      ], [other, 'import Render from "./Boundary.tsx"; view.phase === "done"']],
+      ["B3", [boundary, ".otk-boundary{margin:4px}"], [
+        boundary,
+        ".otk-boundary{display:grid}",
+      ]],
+      ["B4", [otherCSS, mask], [rail, mask]],
+    ] as const
+  ) {
+    assertEquals(boundaryConventionErrors(new Map([reject])), [
+      `${rule}: ${reject[0]}`,
+    ]);
+    assertEquals(boundaryConventionErrors(new Map([accept])), []);
+  }
+  assertEquals(boundaryConventionErrors(await productionSources()), []);
+});
+
 const popoverCSS = "packages/ui/components/surface/Popover.css";
+
+Deno.test("T10: only the menu item template renders action rows", async () => {
+  const ui = "packages/ui/components/";
+  const other = `${ui}Other.tsx`;
+  const task = `${ui}TaskPicker.tsx`;
+  const owner = `${ui}surface/MenuItem.tsx`;
+  const rejected = new Map([
+    [other, '<button role={"menuitem"}>Copy</button>;'],
+    [task, "<ActionButton action={create}>New task...</ActionButton>;"],
+  ]);
+  assertEquals(menuItemTemplateErrors(rejected), [
+    `${other}:1: use MenuItem (T10)`,
+    `${task}:1: use MenuItem (T10)`,
+  ]);
+  assertEquals(
+    menuItemTemplateErrors(
+      new Map([
+        [owner, '<button role="menuitem">{props.label}</button>;'],
+        [other, '<MenuItem kind="plain" label="Copy" onActivate={copy} />;'],
+        [
+          task,
+          '<MenuItem kind="action" label="New task..." action={create} />;',
+        ],
+      ]),
+    ),
+    [],
+  );
+  assertEquals(menuItemTemplateErrors(await productionSources()), []);
+});
+
+Deno.test("UI convention: one Work owner per fact and intent", async () => {
+  const pane = "packages/ui/components/WorkPanelView.tsx";
+  const strip = "packages/ui/components/WorkStrip.tsx";
+  const tool = "packages/ui/components/tools/ToolFrame.tsx";
+  const css = "packages/ui/components/WorkPanelView.css";
+  const rejected = workLogErrors(
+    new Map([
+      [
+        pane,
+        'import * as client from "@otk/client"; const P = client.WorkPanel; new P();',
+      ],
+      [
+        strip,
+        'import { workRuns as chart } from "./work-log.ts"; chart(input);',
+      ],
+      [
+        tool,
+        'import { contextTarget as menu } from "../context-target.ts"; menu(() => ({ kind: "tool", data: { ...identity() } }));',
+      ],
+      [css, ".otk-work-axis { block-size: 20px; }"],
+    ]),
+  );
+  assertEquals(rejected.map((error) => error.slice(0, 2)).sort(), [
+    "W1",
+    "W2",
+    "W3",
+    "W4",
+  ]);
+  assertEquals(
+    workLogErrors(
+      new Map([
+        [
+          "packages/ui/state/shell.ts",
+          'import { WorkPanel as Panel } from "@otk/client"; new Panel();',
+        ],
+        [
+          strip,
+          "const shape = runs.rowTime(id); <TimeValue value={shape.duration} />;",
+        ],
+        [
+          tool,
+          'import { contextTarget as menu } from "../context-target.ts"; import { useRecordPlacement as locate } from "./context.ts"; const place = locate(); menu(() => ({ kind: "tool", data: { placement: place } }));',
+        ],
+        [css, ".otk-work-axis { inline-size: calc(56 * var(--otk-unit)); }"],
+      ]),
+    ),
+    [],
+  );
+  assertEquals(workLogErrors(await productionSources()), []);
+});
+
+Deno.test("UI convention: only disclosure groups reserve a tree continuation gap", async () => {
+  const css = await Deno.readTextFile(
+    "packages/ui/components/ActivityGroup.css",
+  );
+  assertEquals(
+    rules(css).filter(({ declarations }) => declarations.has("--tree-row-gap"))
+      .map(({ selector }) => selector),
+    [".otk-activity-group.has-disclosure"],
+  );
+});
+
+Deno.test("UI convention: Sessions empty text borrows the panel content track", async () => {
+  const css = await Deno.readTextFile(
+    "packages/ui/components/ProjectSessions.css",
+  );
+  const style = new Map(
+    rules(css).map(({ selector, declarations }) => [
+      selector,
+      declarations,
+    ]),
+  );
+  assertEquals(
+    style.get(".otk-project-session-content")?.get("grid-template-columns"),
+    "subgrid",
+  );
+  assertEquals(
+    style.get(".otk-project-session-empty")?.get("grid-column"),
+    "content",
+  );
+});
+
+function stopGlyphErrors(files: ReadonlyMap<string, string>): string[] {
+  return [...files].flatMap(([path, text]) => {
+    if (
+      !path.startsWith("packages/ui/") ||
+      path === "packages/ui/components/prompt/footer/SubmitControl.tsx" ||
+      path === "packages/ui/components/ChromeIcons.tsx" ||
+      !text.includes("StopIcon")
+    ) return [];
+    const source = new Source(text, path);
+    return source.all.some((node) =>
+        node.type === "ImportSpecifier" &&
+          property(node.imported) === "StopIcon" ||
+        (node.type === "MemberExpression" ||
+            node.type === "OptionalMemberExpression" ||
+            node.type === "JSXMemberExpression") &&
+          property(node.property) === "StopIcon"
+      )
+      ? [
+        `${path}: the stop square belongs to the composer; use TerminateButton for individual work`,
+      ]
+      : [];
+  });
+}
+
+Deno.test("UI convention: only the composer uses the stop square", async () => {
+  const square = 'import { StopIcon as Square } from "./ChromeIcons.tsx";';
+  assertEquals(
+    stopGlyphErrors(
+      new Map([
+        ["packages/ui/components/prompt/footer/SubmitControl.tsx", square],
+        ["packages/ui/components/RunningCommand.tsx", square],
+        [
+          "packages/ui/components/LiveWork.tsx",
+          'import * as Icons from "./ChromeIcons.tsx"; <Icons.StopIcon />;',
+        ],
+        [
+          "packages/ui/components/TerminateButton.tsx",
+          'import { CloseIcon } from "./ChromeIcons.tsx"; <CloseIcon />;',
+        ],
+        [
+          "packages/ui/components/Subagents.tsx",
+          'import TerminateButton from "./TerminateButton.tsx"; <TerminateButton />;',
+        ],
+      ]),
+    ).map((error) => error.split(":")[0]),
+    [
+      "packages/ui/components/RunningCommand.tsx",
+      "packages/ui/components/LiveWork.tsx",
+    ],
+  );
+  assertEquals(stopGlyphErrors(await productionSources()), []);
+});
+
+Deno.test("UI convention: one terminal run path", async () => {
+  const surface = "packages/ui/terminal/ghostty/surface.ts";
+  assertEquals(
+    terminalRunErrors(
+      new Map([
+        [
+          surface,
+          'this.core.encodePaste(text) + "\\r"; function pasteAndSubmit() {}',
+        ],
+        [
+          "packages/ui/features/terminal/Terminal.tsx",
+          "pane.renderer!.submit(); new TerminalRuns();",
+        ],
+        [
+          "packages/ui/features/code-blocks.tsx",
+          'box.runs.request("x", "submit");',
+        ],
+      ]),
+    ).length,
+    5,
+  );
+  assertEquals(
+    terminalRunErrors(
+      new Map([
+        [
+          surface,
+          'this.sendInput(() => this.core.encodePaste(text)); this.sendInput(() => "\\r");',
+        ],
+        [
+          "packages/ui/features/terminal/model.ts",
+          "function runTarget() { return { paste: (text) => pane.renderer!.paste(text) }; }",
+        ],
+        ["packages/ui/features/prompt/shell.ts", "ctx.submit(action);"],
+      ]),
+    ),
+    [],
+  );
+  assertEquals(terminalRunErrors(await productionSources()), []);
+});
+
+Deno.test("UI convention: container chrome stays off item collections", async () => {
+  const tabs = "packages/ui/components/Tabs.tsx";
+  const view = "packages/ui/Fixture.tsx";
+  const rejected = new Map([
+    [tabs, 'interface TabStripProps { "titleAction"?: () => unknown }'],
+    [
+      view,
+      `<Show when={list.length}><Tabs label="T" tabs={t()} selected={0} onSelect={f} actions={() => <B/>} /></Show>;
+      <TabStrip leading={<B/>} trailing={<B/>} header={<B/>} titleAction={<B/>} />;`,
+    ],
+  ]);
+  assertEquals(containerChromeErrors(rejected).length, 6);
+  const accepted = new Map([
+    [tabs, "interface TabStripProps { closeAction?: (id: string) => unknown }"],
+    [
+      view,
+      `<Surface title={<h2>T</h2>} titleAction={<B/>}>
+      <TabStrip tabs={t()} selected={0} onSelect={f} closeAction={close} />
+      <TabPanels tabs={t()} selected={0} />
+    </Surface>;`,
+    ],
+  ]);
+  assertEquals(containerChromeErrors(accepted), []);
+  assertEquals(containerChromeErrors(await productionSources()), []);
+});
+
+Deno.test("UI convention: container chrome is not gated on item counts", async () => {
+  const view = "packages/ui/Fixture.tsx";
+  const shell = "packages/ui/components/LiveWork.tsx";
+  const rejected = new Map([
+    [
+      shell,
+      `export default function LiveWork() {
+      return <Show when={presence.mounted}><Popover /></Show>;
+    }`,
+    ],
+    [
+      view,
+      `<Show when={helpers()?.ids.length ? helpers() : undefined}>
+      {(p) => <Menu label="S">x</Menu>}
+    </Show>;
+    <Show when={shells()?.count}><LiveWork shells={s()} /></Show>;
+    (ready && list.size > 0) && <div><Popover /></div>;
+    list?.length ? <Dialog /> : <Takeover />;`,
+    ],
+  ]);
+  assertEquals(
+    containerChromeErrors(rejected).map((error) => error.split(": ").at(-1)),
+    ["Menu", "LiveWork", "Popover", "Dialog", "Takeover"].map((name) =>
+      `${name} must not be count-gated`
+    ),
+  );
+  const accepted = new Map([[
+    view,
+    `<Surface title={<h2>T</h2>} titleAction={<A/>}>
+    <Show when={list().length} fallback={<Empty/>}>{rows}</Show>
+    <For each={rows()}>{(r) => <TerminateButton name={r().title} action={stop(r())} />}</For>
+    {list.length && <Rows />}
+  </Surface>;
+  <Show when={presence.mounted}><Menu label="S">x</Menu></Show>;`,
+  ]]);
+  assertEquals(containerChromeErrors(accepted), []);
+  assertEquals(containerChromeErrors(await productionSources()), []);
+});
+
+// Offsets may use the containing edge and spacing tokens, not other boxes'
+// dimensions. Follow custom property aliases so naming a calculation doesn't
+// make a positional relationship structural.
+function arithmeticOffsetErrors(files: ReadonlyMap<string, string>): string[] {
+  const styles = [...files].flatMap(([path, css]) =>
+    rules(css).map((rule) => ({ path, ...rule }))
+  );
+  const definitions = new Map<string, string[]>();
+  for (const { declarations } of styles) {
+    for (const [prop, value] of declarations) {
+      if (!prop.startsWith("--")) continue;
+      const values = definitions.get(prop) ?? [];
+      values.push(value);
+      definitions.set(prop, values);
+    }
+  }
+  const spacing =
+    /^(?:--otk-(?:unit|scale)|--space-\d+|--(?:overlay|popover|lane)-gutter)$/;
+  const calculated = (value: string, visited: ReadonlySet<string>): boolean => {
+    let offset = false;
+    cssTree.walk(
+      cssTree.parse(value.replace(/\s*!important$/, ""), { context: "value" }),
+      (node) => {
+        if (node.type !== "Function" || node.name.toLowerCase() !== "calc") {
+          return;
+        }
+        const expression = cssTree.generate(node);
+        let lengths = 0;
+        cssTree.walk(node, (part) => {
+          if (part.type === "Dimension") lengths++;
+          if (
+            part.type === "Percentage" || part.type === "Function" &&
+              /^anchor(?:-size)?$/.test(part.name)
+          ) offset = true;
+        });
+        if (
+          lengths > 1 ||
+          variables(expression).some(({ name }) => !spacing.test(name))
+        ) {
+          offset = true;
+        }
+      },
+    );
+    if (offset) return true;
+    return variables(value).some(({ name }) =>
+      !spacing.test(name) && !visited.has(name) &&
+      definitions.get(name)?.some((next) =>
+        calculated(next, new Set([...visited, name]))
+      )
+    );
+  };
+  return styles.flatMap(({ path, selector, declarations }) =>
+    [...declarations].filter(([prop, value]) =>
+      /^(?:top|bottom|left|right|inset(?:-(?:block|inline)(?:-(?:start|end))?)?)$/
+        .test(prop) &&
+      calculated(value, new Set())
+    ).map(([prop, value]) => `${path}: ${selector}: ${prop}: ${value}`)
+  );
+}
+
+Deno.test("UI convention: text sizes are intrinsic and scripts do not own CSS widths", async () => {
+  const css = "packages/ui/Example.css", tsx = "packages/ui/Example.tsx";
+  assertEquals(
+    textLayoutErrors(
+      new Map([
+        [
+          css,
+          ":root{--crumb-min:12ch}.some-title{min-width:min(100%,var(--crumb-min))}.some-name{width:80px}.copy{width:var(--copy)}",
+        ],
+        [
+          tsx,
+          `const style = el.style;
+      style.setProperty("--copy", el.scrollWidth + "px");
+      el.style.inlineSize = el.clientWidth + "px";
+      el.style.cssText = "color: red; min-width: 3px";
+      <span style={{ width: measured + "px" }} />;`,
+        ],
+      ]),
+    ).length,
+    6,
+  );
+  assertEquals(
+    textLayoutErrors(
+      new Map([
+        [
+          css,
+          ".some-title{min-width:0;min-inline-size:calc-size(min-content,min(size,12ch));max-width:60ch}.some-icon{width:32px}",
+        ],
+        [
+          tsx,
+          `el.style.setProperty("--accent", color); canvas.width = pixels;
+      <span style={{ color }} />;`,
+        ],
+      ]),
+    ),
+    [],
+  );
+  assertEquals(textLayoutErrors(await productionSources()), []);
+});
+
+Deno.test("UI convention: scaled pixel widths cannot hide in layout or aliases", () => {
+  const css = "packages/ui/Example.css";
+  assertEquals(
+    textLayoutErrors(
+      new Map([[
+        css,
+        `
+      :root { --otk-unit: calc(1px * var(--otk-scale)); }
+      .stack { --extent: calc(480 * var(--otk-unit)); inline-size: var(--extent); }
+      .panel { --alias: var(--extent); max-width: min(100%, var(--alias)); }
+      .extra { width: calc(var(--otk-unit) * 32.5); }
+      .row { --unit-alias: var(--otk-unit); flex-basis: calc(2 * var(--unit-alias)); }
+      .drawer { min-inline-size: calc(80 * var(--otk-unit)); }
+      .some-title { inline-size: fit-content; padding: calc(4 * var(--otk-unit)); }
+    `,
+      ]]),
+    ),
+    [
+      `${css}: .stack: inline-size: var(--extent)`,
+      `${css}: .panel: max-width: min(100%,var(--alias))`,
+      `${css}: .extra: width: calc(var(--otk-unit)*32.5)`,
+      `${css}: .row: flex-basis: calc(2*var(--unit-alias))`,
+      `${css}: .drawer: min-inline-size: calc(80*var(--otk-unit))`,
+    ],
+  );
+});
+
+Deno.test("UI convention: positional offsets do not reconstruct other boxes", async () => {
+  const productionCSS = new Map(
+    [...await productionSources()].filter(([path]) =>
+      /^(?:packages\/ui|web\/src)\/.*\.css$/.test(path)
+    ),
+  );
+  assertEquals(arithmeticOffsetErrors(productionCSS), []);
+  for (
+    const value of [
+      "calc(100% + 12px)",
+      "calc(42px - 18px / 2)",
+      "max(0px, calc(var(--dock-height) + var(--space-2)))",
+      "var(--position)",
+    ]
+  ) {
+    assertEquals(
+      arithmeticOffsetErrors(
+        new Map([
+          [
+            "tokens.css",
+            ":root{--position:var(--clearance);--clearance:calc(var(--dock-size) - 4px)}",
+          ],
+          ["stack.css", `.stack { inset-block-end: ${value} }`],
+        ]),
+      ).length,
+      1,
+      value,
+    );
+  }
+  assertEquals(
+    arithmeticOffsetErrors(
+      new Map([[
+        "example.css",
+        ".lane{display:flex;align-items:center;gap:var(--space-2)}" +
+        ".overlay{inset:0;bottom:var(--overlay-gutter);max-block-size:calc(100vh - var(--space-2))}" +
+        ".popover{top:100%;margin-top:var(--space-2)}" +
+        ".icon{inset-block-end:calc(4 * var(--otk-unit))}",
+      ]]),
+    ),
+    [],
+  );
+});
+
 function popoverPlacementErrors(path: string, text: string): string[] {
   if (!path.startsWith("packages/ui/") || !path.endsWith(".css")) return [];
   return rules(text).flatMap(({ selector, declarations }) => {
@@ -54,13 +539,13 @@ const headerFixture = () =>
   new Map([
     [
       "ComposerTakeovers.css",
-      ".otk-composer-live-slot{display:flex;gap:var(--space-4)}",
+      ".otk-composer-live-controls{display:flex;gap:var(--space-4)}",
     ],
     ["LiveCount.css", ".otk-live-count{gap:var(--space-2)}"],
     ["LiveWork.css", ".otk-live-work-trigger{display:flex}"],
     [
-      "LiveLink.css",
-      ".otk-live-link{flex:1 1 0;min-inline-size:var(--space-6)}",
+      "DotRail.css",
+      ".otk-dot-rail{flex:1 1 0;min-inline-size:var(--space-6)}",
     ],
     ["Subagents.css", ".otk-subagent-row{grid-template-columns:subgrid}"],
   ]);
@@ -86,9 +571,9 @@ Deno.test("UI convention: composer header rejects duplicated spacing and positio
   const files = headerFixture();
   files.set("LiveWork.css", ".otk-live-work-trigger{gap:var(--space-2)}");
   files.set(
-    "LiveLink.css",
-    files.get("LiveLink.css") +
-      ".otk-live-link-light{position:absolute}@keyframes otk-live-link-travel{to{left:0}}",
+    "DotRail.css",
+    files.get("DotRail.css") +
+      ".otk-dot-rail-light{position:absolute}@keyframes otk-live-link-travel{to{left:0}}",
   );
   files.set(
     "Subagents.css",
@@ -97,7 +582,7 @@ Deno.test("UI convention: composer header rejects duplicated spacing and positio
   );
   assertEquals(composerHeaderErrors(files), [
     ".otk-live-work-trigger: trigger must not own lamp spacing",
-    ".otk-live-link-light: link must stay in flow",
+    ".otk-dot-rail-light: link must stay in flow",
     "otk-live-link-travel: unexpected left",
     ".otk-subagent-row>.otk-subagent-time: row layout must not use margin-inline-start",
   ]);
@@ -109,7 +594,7 @@ Deno.test("UI convention: composer header accepts in-flow owner styles", () => {
 
 Deno.test("UI convention: breadcrumb trails use one compact overflow row", async () => {
   const component = await Deno.readTextFile(
-    "packages/ui/components/TaskTrail.tsx",
+    "packages/ui/components/CrumbRow.tsx",
   );
   const overflow = await Deno.readTextFile(
     "packages/ui/components/OverflowRow.css",
@@ -134,13 +619,20 @@ Deno.test("UI convention: breadcrumb trails use one compact overflow row", async
     (await Deno.readTextFile("packages/ui/components/OverflowRow.tsx"))
       .includes("<ScrollRegion"),
   );
-  assert(/\.otk-breadcrumb-row\s*\{[^}]*flex-wrap:\s*nowrap/.test(chrome));
+  const header =
+    rules(chrome).find((rule) => rule.selector === ".otk-breadcrumb-row")!
+      .declarations;
+  assertEquals(header.get("display"), "grid");
+  assertEquals(
+    header.get("grid-template-columns"),
+    "auto minmax(0,max-content) minmax(0,1fr)",
+  );
   assert(!component.includes("props.model.helpers"));
   const subagents = await Deno.readTextFile(
     "packages/ui/components/Subagents.tsx",
   );
   assert(subagents.includes("props.helpers"));
-  assert(subagents.includes("helperDisposition("));
+  assert(subagents.includes("helperRoster(helpers())"));
   assert(subagents.includes("<TimeText"));
   assert(subagents.includes("<Menu"));
 });
@@ -170,7 +662,7 @@ Deno.test("UI convention: framed composer rows borrow their owner's inline inset
         "--composer-content-inset",
       ],
       ["Prompt", ["otk-prompt"], "--composer-content-inset"],
-      ["ComposerNotice", ["otk-composer-notice"], "--composer-content-inset"],
+      ["NoticeFrame", ["otk-composer-notice"], "--composer-content-inset"],
       ["TakeoverHeader", ["otk-takeover-header"], "--surface-slot-inset"],
       ["ActivityGroup", ["otk-record-group-heading"], "--tree-content-inset"],
       [
@@ -202,7 +694,15 @@ Deno.test("UI convention: framed composer rows borrow their owner's inline inset
     dock.find((r) => r.selector === ".otk-composer-dock")?.declarations.get(
       "--composer-content-inset",
     ),
-    "var(--space-4)",
+    "var(--composer-compact-inset,var(--space-4))",
+  );
+  assertEquals(
+    dock.filter((rule) => rule.declarations.has("--composer-compact-inset"))
+      .map((rule) => [
+        rule.selector,
+        rule.declarations.get("--composer-compact-inset"),
+      ]),
+    [['.otk-composer-dock[data-composer-layout="takeover"]', "var(--space-2)"]],
   );
   assertEquals(
     dock.find((r) => r.selector === ".otk-composer-activity")?.declarations.get(
@@ -237,11 +737,28 @@ Deno.test("UI convention: framed composer rows borrow their owner's inline inset
   }
 });
 
-Deno.test("UI convention: informational connection actions keep the shared feedback row", async () => {
+Deno.test("D89 / 2.184: server status stays in the badge, with a labelled icon for the owner action", async () => {
   const source = await Deno.readTextFile(
-    "packages/ui/components/ConnectionStatus.tsx",
+    "packages/ui/components/ConnectionBadge.tsx",
   );
-  assert(source.includes("subgrid={props.subgrid && !!feedback().failure}"));
+  assert(source.includes("<ConnectionLight"));
+  assert(source.includes("serverReload(props.sidecar)"));
+  assert(
+    source.includes(
+      'import ServerReloadAction from "./ServerReloadAction.tsx"',
+    ),
+  );
+  assert(source.includes("<ServerReloadAction"));
+  assert(source.includes('face="icon"'));
+  assert(source.includes("label={offer().label}"));
+  assert(source.includes("action={reload()}"));
+  assert(source.includes("tooltip={offer().tooltip}"));
+  assert(!/ConnectionStatus|FeedbackStatus|\.failure/.test(source));
+  const control = await Deno.readTextFile(
+    "packages/ui/components/ServerReloadAction.tsx",
+  );
+  assert(control.includes("<ReloadIcon"));
+  assert(control.includes("label={props.label}"));
 });
 
 Deno.test("UI convention: transcript rhythm supplies the tail gap without a second inset", async () => {
@@ -345,8 +862,11 @@ Deno.test("UI convention: folded record counts are neutral metadata, not per-kin
   const source = await Deno.readTextFile(
     "packages/ui/components/RecordKinds.tsx",
   );
-  assert(source.includes("<ChromeMeta>{fold.label}</ChromeMeta>"));
-  assert(source.includes("<DisclosureToggle"));
+  assert(source.includes('variant="meta"'));
+  // D65/D83: the count and membership projection consume the same binding.
+  assert(source.includes('from "./Disclosure.tsx"'));
+  assert(source.includes("<BoundDisclosure"));
+  assert(source.includes("binding={binding(fold().category)}"));
   assert(!/step-start|step-finish|opencode-v1|display:\s*none/.test(source));
   const values = foldRecords([1, 2], () => ({
     kindLabel: "fixture",
@@ -408,6 +928,12 @@ Deno.test("UI convention: composer-owned content never mounts in the transcript 
   );
   assertEquals(
     composerInTranscriptErrors(
+      fixture('<div class="otk-message-flow"><SavedBranchNotice /></div>'),
+    ),
+    ["View.tsx: SavedBranchNotice belongs to the composer, not the transcript"],
+  );
+  assertEquals(
+    composerInTranscriptErrors(
       fixture('<div class="otk-composer-dock"><CopyNotice /></div>'),
     ),
     [],
@@ -415,6 +941,24 @@ Deno.test("UI convention: composer-owned content never mounts in the transcript 
   assertEquals(
     composerInTranscriptErrors(
       fixture('<div class="otk-message-flow"><ActivityGroup /></div>'),
+    ),
+    [],
+  );
+  assertEquals(
+    composerInTranscriptErrors(
+      new Map([
+        [
+          "ComposerNotice.tsx",
+          `import NoticeFrame, {NoticeRow} from "./NoticeFrame.tsx";
+export function ComposerNotice(){return <NoticeFrame><NoticeRow>Draft</NoticeRow></NoticeFrame>}`,
+        ],
+        [
+          "View.tsx",
+          `import {ComposerNotice} from "./ComposerNotice.tsx";
+import NoticeFrame, {NoticeRow} from "./NoticeFrame.tsx";
+const view=<><div class="otk-composer-dock"><ComposerNotice /></div><div class="otk-message-flow"><NoticeFrame><NoticeRow>Delivery</NoticeRow></NoticeFrame></div></>;`,
+        ],
+      ]),
     ),
     [],
   );
@@ -585,7 +1129,7 @@ const owners: Record<Rule, string> = {
   "list-order":
     "Decision 60: list order uses saved positions or creation, never activity, recency or state",
   "sidebar-row":
-    "SidebarRow owns fixed lamp/artwork tracks and shrinkable labels; Tree owns depth; no local offsets or overlapping selection",
+    "SidebarRow owns artwork and shrinkable labels; Tree owns lamp lanes and depth; no local offsets or overlapping selection",
   "message-footer":
     "D21: MessageFooter owns persistent time/actions; message metadata is never hover-only",
 };
@@ -600,6 +1144,22 @@ const containsStringType = (node: t.Node): boolean => {
 };
 const elementName = (node: t.JSXOpeningElement) =>
   node.name.type === "JSXIdentifier" ? node.name.name : "";
+
+Deno.test("UI convention: task tabs render their lamp in the shared leading slot", async () => {
+  const path = "packages/ui/components/ProjectTabs.tsx";
+  const source = new Source(await Deno.readTextFile(path), path);
+  const selection = source.all.find((node): node is t.JSXOpeningElement =>
+    node.type === "JSXOpeningElement" &&
+    elementName(node) === "SelectionContent"
+  );
+  assert(selection);
+  const leading = selection.attributes.find((attr): attr is t.JSXAttribute =>
+    attr.type === "JSXAttribute" && property(attr.name) === "leading"
+  )?.value;
+  assert(leading?.type === "JSXExpressionContainer");
+  assert(leading.expression.type === "JSXElement");
+  assertEquals(elementName(leading.expression.openingElement), "StatusLight");
+});
 
 Deno.test("UI convention: unowned compact controls retain native geometry", async () => {
   const geometry = (css: string) =>
@@ -664,32 +1224,70 @@ Deno.test("UI convention: one composer destination row uses muted nonwrapping me
     css.find((rule) =>
       rule.selector === ".otk-composer-activity-line" && !rule.condition
     )!.declarations;
-  assertEquals(row.get("display"), "flex");
+  assertEquals(row.get("display"), "grid");
   assertEquals(row.get("align-items"), "center");
-  assertEquals(row.get("justify-content"), "space-between");
+  const route =
+    css.find((rule) =>
+      rule.selector === ".otk-composer-route" && !rule.condition
+    )!.declarations;
+  assertEquals(route.get("display"), "flex");
+  assertEquals(route.get("align-items"), "center");
   const label =
     css.find((rule) => rule.selector === ".otk-composer-target")!.declarations;
-  assertEquals(label.get("min-inline-size"), "min(8ch,100%)");
+  assertEquals(label.get("min-inline-size"), "0");
+  assertEquals(label.get("display"), "grid");
   assertEquals(label.get("flex"), "0 1 auto");
   assert(
-    css.some((rule) =>
-      rule.condition.includes("@container composer-activity") &&
-      rule.declarations.get("--live-count-compact") === "flex"
+    !css.some((rule) =>
+      [...rule.declarations.keys()].some((key) =>
+        key.startsWith("--live-count-")
+      )
     ),
   );
   assert(
-    css.some((rule) =>
-      rule.condition.includes("@container composer-activity") &&
-      rule.declarations.get("--live-link-display") === "none"
-    ),
+    !css.some((rule) => rule.declarations.has("--live-link-display")),
   );
   assert(
     css.some((rule) =>
       rule.condition.includes("@container composer-activity") &&
       rule.selector === ".otk-composer-activity-line" &&
-      rule.declarations.get("flex-wrap") === "wrap"
+      rule.declarations.has("--composer-route-limit")
     ),
   );
+});
+
+Deno.test("UI convention: server update copy and actions share the title track", async () => {
+  const css = rules(
+    await Deno.readTextFile(
+      new URL("../../packages/ui/components/ServerCheck.css", import.meta.url),
+    ),
+  );
+  const declaration = (selector: string, key: string) =>
+    css.find((rule) => rule.selector === selector && !rule.condition)
+      ?.declarations.get(key);
+  for (
+    const selector of [".otk-server-check", ".otk-server-check.has-leading"]
+  ) {
+    assertMatch(
+      declaration(selector, "grid-template-columns") ?? "",
+      /\[title\]/,
+    );
+  }
+  assertEquals(
+    declaration(".otk-server-check-head", "grid-template-columns"),
+    "subgrid",
+  );
+  for (
+    const selector of [
+      ".otk-server-check-meaning",
+      ".otk-server-check-foot.otk-server-check-update-foot",
+    ]
+  ) {
+    assertEquals(
+      declaration(selector, "grid-column")?.replaceAll(" ", ""),
+      "title/-1",
+    );
+  }
 });
 
 Deno.test("UI convention: overflow More keeps the first control track when required items reflow", async () => {
@@ -798,6 +1396,9 @@ export function conventionErrors(
       if (
         rule === "masks" &&
         /tree-(?:toggle|junction|icon-art)|disclosure/.test(selector) &&
+        // A whole interactive target may tint on hover; the glyph and its
+        // slot still cannot cover a line with paint.
+        selector !== ".otk-disclosure-button:hover" &&
         ["fill", "background", "background-color"].some((key) =>
           d.has(key) && !["none", "transparent"].includes(d.get(key)!)
         )
@@ -831,7 +1432,7 @@ export function conventionErrors(
       ) fail(selector);
       if (
         rule === "disclosure" &&
-        path !== "packages/ui/components/DisclosureToggle.css" &&
+        !/^packages\/ui\/components\/Disclosure(?:Toggle)?\.css$/.test(path) &&
         /\.otk-disclosure-[\w-]+/.test(selector)
       ) fail(selector);
       if (
@@ -906,8 +1507,10 @@ export function conventionErrors(
       ) fail("handwritten message action control");
       if (
         modulePath(imported?.module ?? "").endsWith("/MessageActions.tsx") &&
-        path !== "packages/ui/components/MessageFooter.tsx"
-      ) fail("message actions outside MessageFooter");
+        !(path === "packages/ui/components/MessageFooter.tsx" ||
+          path === "packages/ui/components/CodeBlock.tsx" &&
+            source.string(source.attr(node, "kind")) === "code")
+      ) fail("content actions outside MessageFooter or CodeBlock");
       if (
         source.string(source.attr(node, "class"))?.includes(
           "otk-message-footer",
@@ -1884,7 +2487,7 @@ Deno.test("UI convention: unknown outcomes have neutral tone derived by FailureP
   }
 });
 
-export function attachmentFixtureErrors(path: string, text: string): string[] {
+function attachmentFailureErrors(path: string, text: string): string[] {
   const source = new Source(text, path);
   const errors = source.all.filter((node): node is t.ObjectProperty => {
     if (
@@ -1906,64 +2509,45 @@ export function attachmentFixtureErrors(path: string, text: string): string[] {
       imported?.module !== "@otk/client" ||
       imported.name !== "attachmentFailure"
     ) return false;
-    if (path.includes("features/prompt/")) {
-      const object = source.parent.get(node),
-        patch = object && source.parent.get(object);
-      return patch?.type === "CallExpression" &&
-        source.name(patch.callee) === "patch" &&
-        source.name(call.arguments[0]) === "error" &&
-        source.name(call.arguments[1]) === "file.name";
-    }
-    const parent = source.parent.get(node);
-    const label = parent?.type === "ObjectExpression"
-      ? parent.properties.find((p) =>
-        p.type === "ObjectProperty" && property(p.key) === "label"
-      )
-      : undefined;
-    let consumer: t.Node | undefined = node;
-    while (consumer && consumer.type !== "JSXAttribute") {
-      consumer = source.parent.get(consumer);
-    }
-    const opening = consumer && source.parent.get(consumer);
-    return consumer?.type === "JSXAttribute" &&
-      property(consumer.name) === "chips" &&
-      opening?.type === "JSXOpeningElement" &&
-      source.imported(opening.name)?.module.endsWith("/prompt/Chips.tsx") ===
-        true &&
-      label?.type === "ObjectProperty" &&
-      source.string(label.value) !== undefined &&
-      source.string(label.value) === source.string(call.arguments[1]);
+    const object = source.parent.get(node),
+      patch = object && source.parent.get(object);
+    return patch?.type === "CallExpression" &&
+      source.name(patch.callee) === "patch" &&
+      source.name(call.arguments[0]) === "error" &&
+      source.name(call.arguments[1]) === "file.name" &&
+      source.all.some((candidate) =>
+        candidate.type === "CallExpression" && source.live(candidate) &&
+        source.name(candidate.callee) === "ctx.fail" &&
+        source.value(candidate.arguments[0]) === call
+      );
   });
   return valid.length === 1 && errors.length === 1 ? [] : [
-    `${path}: actual chip error must consume attachmentFailure(cause, original filename)`,
+    `${path}: chip patch and operation reporter must share attachmentFailure(cause, original filename)`,
   ];
 }
 
-Deno.test("UI convention: attachment fixtures and the app use the same file-target failure builder", async () => {
+Deno.test("UI convention: the attachment owner patches and reports the same file-target failure", async () => {
+  const path = "packages/ui/features/prompt/attachments.tsx";
+  const text = await Deno.readTextFile(
+    new URL(`../../${path}`, import.meta.url),
+  );
+  assertEquals(attachmentFailureErrors(path, text), []);
   for (
-    const path of [
-      "packages/ui/features/prompt/attachments.tsx",
-      "packages/ui/tests/style-consumer/error-surfaces.tsx",
+    const changed of [
+      text.replace("error: failure", "error: error"),
+      text.replace(
+        "attachmentFailure, RequestFailure",
+        "unrelated as attachmentFailure, RequestFailure",
+      ),
+      text.replace("error, file.name", 'error, "wrong.txt"'),
+      text.replace("ctx.fail(failure)", "ctx.fail(error)"),
     ]
   ) {
-    const text = await Deno.readTextFile(
-      new URL(`../../${path}`, import.meta.url),
+    assert(
+      changed !== text,
+      "attachment failure mutation must exercise the witness",
     );
-    assertEquals(attachmentFixtureErrors(path, text), []);
-    for (
-      const changed of [
-        text.replace("error: attachmentFailure(", "error: unrelated("),
-        text.replace("import { attachmentFailure }", "import { unrelated }"),
-        text.replace("error, file.name", 'error, "wrong.txt"').replace(
-          '"unreadable-attachment.txt",\n                )',
-          '"wrong.txt",\n                )',
-        ),
-      ]
-    ) {
-      if (changed !== text) {
-        assert(attachmentFixtureErrors(path, changed).length > 0);
-      }
-    }
+    assert(attachmentFailureErrors(path, changed).length > 0);
   }
 });
 

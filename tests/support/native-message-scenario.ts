@@ -4,6 +4,7 @@ import { resources } from "./resources.ts";
 import { helperParent } from "./helper-parent.ts";
 import { type BrowserNative, browserScenarioPath } from "./browser-native.ts";
 import type { Profile } from "./fixture-control.ts";
+import { nativeRenderEndingControl } from "./native-render-ending.ts";
 
 /** Observe/hold actual stock HTTP/SSE; never synthesize a successful outcome. */
 export async function nativeMessageScenario(
@@ -13,9 +14,14 @@ export async function nativeMessageScenario(
   const helper = profile === "messages-helper-pages"
     ? await helperParent(oc)
     : undefined;
+  const render = profile === "messages-render-stability"
+    ? nativeRenderEndingControl()
+    : undefined;
   let sessionID: string | undefined,
     holding = !!helper,
     streamCount = 0,
+    cutStreams = 0,
+    refusedStreams = 0,
     lost = 0,
     deltas = 0,
     childReads = 0,
@@ -36,7 +42,22 @@ export async function nativeMessageScenario(
     holding = false;
     held.resolve();
     mutationGate?.resolve();
+    render?.release();
+    cutStreams = refusedStreams = 0;
   };
+  function cutEventStreams(): number {
+    const count = streams.size;
+    for (const stream of streams) stream.terminate();
+    streams.clear();
+    return count;
+  }
+  function refuseEventStream(): Response | undefined {
+    if (!render?.blocksEventStream()) return;
+    refusedStreams++;
+    return new Response("Native render event owner unavailable", {
+      status: 503,
+    });
+  }
   resources().defer("release native message read", release);
   const proxy = serve(
     { hostname: "127.0.0.1", port: 0, onListen() {} },
@@ -78,6 +99,12 @@ export async function nativeMessageScenario(
           new Request(new URL(actual.pathname + actual.search, oc.url), req),
         );
       }
+      // browserScenarioPath normalizes V2 /api/event to the V1 vocabulary.
+      const eventStream = !helper && url.pathname === "/global/event";
+      if (eventStream) {
+        const refused = refuseEventStream();
+        if (refused) return refused;
+      }
       if (
         helper && holding &&
         url.pathname === `/session/${helper.child.nativeID}/message`
@@ -115,9 +142,15 @@ export async function nativeMessageScenario(
           ).join("").trim(),
         );
       }
-      if (
-        helper || url.pathname !== "/global/event" || !response.body
-      ) return response;
+      if (!eventStream) return response;
+      // A request already fetching upstream at the cut must not claim the
+      // replacement stream either.
+      const refused = refuseEventStream();
+      if (refused) {
+        await response.body?.cancel();
+        return refused;
+      }
+      if (!response.body) return response;
       streamCount++;
       let pending = "";
       const headers = new Headers(response.headers);
@@ -144,6 +177,10 @@ export async function nativeMessageScenario(
                     event = envelope.payload ?? envelope,
                     part = event.properties?.part,
                     info = event.properties?.info;
+                  if (render) {
+                    if (!render.drop(event)) c.enqueue(frame + "\n\n");
+                    continue;
+                  }
                   if (oc.kind === "opencode-v2-server") {
                     const detail = event.data;
                     if (events.length < 256) {
@@ -219,9 +256,22 @@ export async function nativeMessageScenario(
       childReads,
       mutations,
       mutationDetails,
+      render: render && { ...render.observe(), cutStreams, refusedStreams },
     }),
     release,
     control(action: "hold" | "release" | "freeze" | "thaw", id?: string) {
+      if (render) {
+        if (action === "hold") render.scope(id);
+        else if (action === "freeze") {
+          if (id === "owner-loss" && !streams.size) {
+            throw new Error("Native render event owner is not connected");
+          }
+          render.arm(id);
+          if (id === "owner-loss") cutStreams = cutEventStreams();
+        } else if (action === "release") release();
+        else throw new Error("Unsupported native render action");
+        return;
+      }
       if (profile === "revert-native") {
         if (action === "hold") {
           if (!["revert", "unrevert"].includes(id ?? "")) {
@@ -238,10 +288,8 @@ export async function nativeMessageScenario(
       }
       if (action === "release") release();
       else if (action === "hold") sessionID = id;
-      else if (action === "freeze") {
-        for (const stream of streams) stream.terminate();
-        streams.clear();
-      } else throw new Error("Unsupported native message action");
+      else if (action === "freeze") cutEventStreams();
+      else throw new Error("Unsupported native message action");
     },
   };
 }

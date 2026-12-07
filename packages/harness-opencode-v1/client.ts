@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { OpencodeV1Config } from "./config.ts";
-import { HarnessError } from "@otk/harness";
+import {
+  boundImageResponse,
+  HarnessError,
+  markSessionNotFound,
+  type NativeReadLane,
+  type WaitForNativeRead,
+} from "@otk/harness";
 import {
   errorMessage,
   type FailureCause,
@@ -16,12 +22,14 @@ import {
 } from "@otk/protocol";
 
 export interface NativeRequestOptions {
+  lane: NativeReadLane;
   method?: string;
   body?: unknown;
   query?: Record<string, string | number | undefined>;
   signal?: AbortSignal;
   classification?: "read" | "effect" | "stream";
   operation?: OperationContext;
+  maxResponseBytes?: number;
 }
 export class NativeRequestFailure extends OperationFailure {
   readonly failure: PublicFailure;
@@ -51,8 +59,8 @@ export class NativeRequestFailure extends OperationFailure {
 function classifyNative(
   cause: unknown,
   classification: NativeRequestOptions["classification"],
-): NativeRequestFailure {
-  if (cause instanceof NativeRequestFailure) return cause;
+): OperationFailure {
+  if (cause instanceof OperationFailure) return cause;
   if (
     cause instanceof HttpFailure &&
     (cause.status >= 400 && cause.status < 500 ||
@@ -68,7 +76,11 @@ function classifyNative(
       : cause.status === 404
       ? "resource.missing"
       : "native.rejected";
-    return new NativeRequestFailure("rejected", cause, code);
+    const failure = new NativeRequestFailure("rejected", cause, code);
+    // Native's own verdict that the session does not exist (not a message).
+    return cause.status === 404 && cause.detail.missing === "session"
+      ? markSessionNotFound(failure)
+      : failure;
   }
   return classification === "effect"
     ? new NativeRequestFailure("unknown", cause, "native.unknown")
@@ -87,6 +99,32 @@ const nativeMessages = new Map<string, string>([
   ["ModelNotFoundError", "That model is no longer available."],
   ["McpServerNotFoundError", "That MCP server is no longer available."],
 ]);
+/** Which native resource a not-found names, from its kind and native text.
+ * The message and part paths are tested first: they also contain a session. */
+export function missingResource(
+  kind: string | undefined,
+  reason: string,
+): "message" | "part" | "session" | "other" | undefined {
+  if (kind === "SessionNotFoundError") return "session";
+  if (kind === "MessageNotFoundError") return "message";
+  if (kind !== "NotFoundError") {
+    return kind?.endsWith("NotFoundError") ? "other" : undefined;
+  }
+  if (
+    /^Message not found\b|^Resource not found: .*[/\\]message[/\\]/i.test(
+      reason,
+    )
+  ) return "message";
+  if (
+    /^Part not found\b|^Resource not found: .*[/\\]part[/\\]/i.test(reason)
+  ) return "part";
+  if (
+    /^Session not found\b|^Resource not found: .*[/\\]session[/\\]/i.test(
+      reason,
+    )
+  ) return "session";
+  return "other";
+}
 function displayMessage(
   kind: string | undefined,
   reason: string,
@@ -96,23 +134,14 @@ function displayMessage(
   const mapped = nativeMessages.get(kind || "");
   if (mapped) return mapped;
   if (kind === "NotFoundError") {
-    if (
-      /^Message not found\b|^Resource not found: .*[/\\]message[/\\]/i.test(
-        reason,
-      )
-    ) {
+    const missing = missingResource(kind, reason);
+    if (missing === "message") {
       return nativeMessages.get("MessageNotFoundError")!;
     }
-    if (
-      /^Part not found\b|^Resource not found: .*[/\\]part[/\\]/i.test(reason)
-    ) {
+    if (missing === "part") {
       return "That message part is no longer in the session.";
     }
-    if (
-      /^Session not found\b|^Resource not found: .*[/\\]session[/\\]/i.test(
-        reason,
-      )
-    ) {
+    if (missing === "session") {
       return nativeMessages.get("SessionNotFoundError")!;
     }
     return "The requested item is no longer available.";
@@ -126,7 +155,13 @@ export class HttpFailure extends HarnessError {
   override readonly facts: FailureCause["facts"];
   constructor(
     readonly status: number,
-    readonly detail: { message: string; kind?: string; ref?: string },
+    readonly detail: {
+      message: string;
+      kind?: string;
+      ref?: string;
+      /** Native named this session as not existing. */
+      missing?: "session";
+    },
     original?: unknown,
     publicReason?: string,
     facts?: FailureCause["facts"],
@@ -157,10 +192,13 @@ export class Client {
   constructor(
     readonly cfg: OpencodeV1Config["harness"],
     readonly fetcher: typeof fetch = fetch,
-    readonly wait: <T>(readiness: Promise<T>, join?: boolean) => Promise<T> = (
+    readonly wait: WaitForNativeRead = (
       readiness,
     ) => readiness,
-    readonly admission?: (signal: AbortSignal) => Promise<() => void>,
+    readonly admission?: (
+      signal: AbortSignal,
+      lane: NativeReadLane,
+    ) => Promise<() => void>,
   ) {
     this.readiness = new NativeReadiness(wait, admission);
   }
@@ -176,7 +214,7 @@ export class Client {
   }
   async request(
     path: string,
-    options: NativeRequestOptions = {},
+    options: NativeRequestOptions,
   ): Promise<Response> {
     const classification = options.classification ??
       (["GET", "HEAD"].includes(options.method ?? "GET") ? "read" : "effect");
@@ -201,7 +239,7 @@ export class Client {
   }
   async #request(
     path: string,
-    options: NativeRequestOptions = {},
+    options: NativeRequestOptions,
   ): Promise<Response> {
     const headers = new Headers();
     if (this.cfg.password) {
@@ -232,7 +270,13 @@ export class Client {
           : JSON.stringify(options.body),
         signal,
       }).then((value) =>
-        options.classification !== "stream" ? finiteResponse(value) : value
+        options.classification !== "stream"
+          ? finiteResponse(
+            options.maxResponseBytes === undefined
+              ? value
+              : boundImageResponse(value, options.maxResponseBytes),
+          )
+          : value
       );
     };
     const exchange = options.classification === "stream"
@@ -240,6 +284,7 @@ export class Client {
       : this.readiness.run(
         options.signal ?? new AbortController().signal,
         read,
+        options.lane,
         options.classification === "read",
       );
     const response =
@@ -305,6 +350,9 @@ export class Client {
         {
           message: displayMessage(kind, message, fallback, identities),
           ...(kind ? { kind } : {}),
+          ...(missingResource(kind, message) === "session"
+            ? { missing: "session" as const }
+            : {}),
           ...(ref ? { ref } : {}),
         },
         text,
@@ -324,7 +372,7 @@ export class Client {
   }
   async json<T>(
     path: string,
-    options: Parameters<Client["request"]>[1] = {},
+    options: Parameters<Client["request"]>[1],
   ): Promise<T> {
     try {
       const response = await this.request(path, options);

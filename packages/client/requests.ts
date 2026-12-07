@@ -2,6 +2,8 @@
 import { randomID } from "@otk/protocol";
 import {
   canonicalRequest,
+  createRequestMetadata,
+  isGuardedLayoutChoice,
   isSessionID,
   REQUEST_WINDOW_EXPIRED_FACTS,
   requestFailureFacts,
@@ -20,6 +22,11 @@ import type {
   RpcParams,
   RpcResult,
 } from "@otk/protocol";
+import type { StorageProbe } from "@otk/protocol";
+import type {
+  PersistedOwner,
+  StorageLookup,
+} from "./storage-reconciliation.ts";
 import {
   failureFeedback,
   type FailurePresenter,
@@ -27,18 +34,36 @@ import {
   RequestFailure,
   RequestReleased,
 } from "./failures.ts";
+const requestMetadata = createRequestMetadata();
 
 /** Preparation reserves identity, not transport authority. Welcome owns windows. */
 export type ClientIntent = Omit<IntentIdentity, "window">;
 
+export interface ChoiceAdmission {
+  window: string;
+  principal?: string;
+}
+
 export interface RequestOptions {
+  /** No fallback notice; background work also skips browser reload custody. */
+  presentation?:
+    | "delivery"
+    | "delivery-result"
+    | "feature-owned"
+    | "background";
   signal?: AbortSignal;
   intent?: ClientIntent;
   owner?: string;
   origin?: import("@otk/protocol").RequestOrigin;
   facts?: import("@otk/protocol").FailureFacts;
+  /** A guarded choice keeps its own exact admission across documents. */
+  choice?: {
+    admission?: ChoiceAdmission;
+    dispatched(admission: ChoiceAdmission): void;
+  };
 }
 export interface OperationState {
+  presentation?: RequestOptions["presentation"];
   ref: RequestRef;
   method: string;
   owner?: string;
@@ -52,6 +77,7 @@ export interface OperationState {
   seq: number;
   progress?: RequestProgress;
   error?: PublicFailure;
+  feedbackDismissed?: true;
 }
 export interface Operation<R> {
   readonly state: Readonly<OperationState>;
@@ -67,12 +93,14 @@ export interface RememberedRequests {
   operations: (
     & Pick<
       OperationState,
-      "ref" | "method" | "owner" | "seq" | "phase"
+      "ref" | "method" | "owner" | "seq" | "phase" | "presentation"
     >
     & { principal?: string }
   )[];
 }
 export interface RequestTrackerOptions {
+  /** Production shell gates restored request authority on its batch evidence. */
+  reconcileStorage?: boolean;
   send(frame: RequestControl): void;
   /** Independent HTTP/bootstrap and socket readiness share the same intent owner. */
   available?(frame: RequestControl): boolean;
@@ -93,6 +121,7 @@ export interface RequestTrackerOptions {
   kind?: (method: string) => "read" | "mutation" | "lease";
 }
 interface Pending {
+  choice?: RequestOptions["choice"];
   principal?: string;
   state: OperationState;
   params?: unknown;
@@ -111,6 +140,30 @@ interface Pending {
 const active = (state: OperationState) =>
   !["succeeded", "failed", "released"].includes(state.phase);
 
+/** Feature-owned write-through choices restore payload and admission together. */
+function hasChoiceCustody(
+  method: string,
+  params: unknown,
+  presentation: RequestOptions["presentation"],
+): boolean {
+  return presentation === "feature-owned" &&
+      (method === "permission.auto" ||
+        requestMetadata.get(method)?.choiceCustody === true) ||
+    isGuardedLayoutChoice(method, params);
+}
+
+function ownsChoiceAdmission(method: string): boolean {
+  return [
+    "prefs.set",
+    "programs.auto",
+    "execution.set",
+    "projects.inactive",
+    "projects.templates",
+    "project.update",
+    "permission.project.set",
+  ].includes(method);
+}
+
 /** One long-lived sidecar owner. It never turns elapsed time into a result. */
 export class RequestTracker {
   #clientID: string;
@@ -118,7 +171,15 @@ export class RequestTracker {
     return this.#clientID;
   }
   #pending = new Map<string, Pending>();
+  #stored = new Set<Pending>();
+  #storageChecks = new Set<{
+    principal: string | undefined;
+    probes: readonly StorageProbe[];
+    apply: (lookup: StorageLookup) => void;
+  }>();
+  #storageChanged?: () => void;
   #listeners = new Set<() => void>();
+  #operationListeners = new Set<(state: Readonly<OperationState>) => void>();
   #window?: RequestWindow;
   #batch = 0;
   #connected = false;
@@ -163,10 +224,18 @@ export class RequestTracker {
             ].includes(item.phase)
           ) continue;
           if (item.phase === "failed" || item.phase === "released") continue;
+          if (
+            !this.#hasReloadCustody(item.method, item.presentation) ||
+            hasChoiceCustody(item.method, undefined, item.presentation)
+          ) continue;
           const restored = this.#create({
             ref,
             method: item.method,
             owner: typeof item.owner === "string" ? item.owner : undefined,
+            presentation: item.presentation === "delivery" ||
+                item.presentation === "delivery-result"
+              ? item.presentation
+              : undefined,
             seq: item.seq,
             phase: "reconciling",
             connection: "reconnecting",
@@ -174,25 +243,44 @@ export class RequestTracker {
           restored.principal = typeof item.principal === "string"
             ? item.principal
             : options.principal;
+          if (options.reconcileStorage) this.#stored.add(restored);
         } catch (cause) {
           options.diagnostic?.(cause);
         }
       }
     }
   }
-  #save(): void {
+  #hasReloadCustody(
+    method: string,
+    presentation: OperationState["presentation"],
+  ): boolean {
+    // Reads belong to their consumer and leases to their connection. Only
+    // durable operations hand off to a new document.
+    return presentation !== "background" && !method.startsWith("bootstrap.") &&
+      requestMetadata.get(method)?.reloadCustody !== "feature" &&
+      (this.options.kind?.(method) ?? "mutation") === "mutation";
+  }
+  #save(changed: Pending): void {
+    if (changed.state.presentation === "background") return;
     try {
       this.options.storage?.save({
         version: 1,
         server: this.options.server ?? "",
         clientID: this.clientID,
         operations: [...this.#pending.values()].filter((item) =>
-          active(item.state)
+          active(item.state) &&
+          this.#hasReloadCustody(item.state.method, item.state.presentation) &&
+          !item.choice && !hasChoiceCustody(
+            item.state.method,
+            item.params,
+            item.state.presentation,
+          )
         ).map(({ state, principal }) => ({
           principal,
           ref: { ...state.ref },
           method: state.method,
           owner: state.owner,
+          presentation: state.presentation,
           seq: state.seq,
           phase: state.phase,
         })),
@@ -208,11 +296,16 @@ export class RequestTracker {
       clientID: this.clientID,
       operations: [...this.#pending.values()].filter((item) =>
         item.state.phase !== "released" &&
-        !item.state.method.startsWith("bootstrap.")
-      ).map(({ state, params, canonical, principal, submitted }) => ({
+        this.#hasReloadCustody(item.state.method, item.state.presentation) &&
+        !item.choice && !hasChoiceCustody(
+          item.state.method,
+          item.params,
+          item.state.presentation,
+        ) &&
+        !requestMetadata.get(item.state.method)?.privatePayload
+      ).map(({ state, params, principal, submitted }) => ({
         state,
         params,
-        canonical,
         principal,
         submitted,
       })),
@@ -224,7 +317,7 @@ export class RequestTracker {
       clientID: string;
       operations: Pick<
         Pending,
-        "state" | "params" | "canonical" | "principal" | "submitted"
+        "state" | "params" | "principal" | "submitted"
       >[];
     };
     if (checkpoint.server !== (this.options.server ?? "")) {
@@ -244,13 +337,38 @@ export class RequestTracker {
       if (saved.state.ref.clientID !== this.clientID) {
         throw new Error("Reload request custody belongs to another tab");
       }
+      if (
+        !this.#hasReloadCustody(saved.state.method, saved.state.presentation)
+      ) {
+        continue;
+      }
+      if (
+        hasChoiceCustody(
+          saved.state.method,
+          saved.params,
+          saved.state.presentation,
+        )
+      ) continue;
       const item = this.#pending.get(saved.state.ref.key) ??
         this.#create({ ...saved.state, connection: "reconnecting" });
       item.state = { ...saved.state, connection: "reconnecting" };
-      item.params = saved.params;
-      item.canonical = saved.canonical;
+      const parts = (saved.params as { parts?: unknown[] } | undefined)?.parts;
+      const incomplete = Array.isArray(parts) && parts.some((part) => {
+        const file = part as {
+          kind?: string;
+          source?: string;
+          dataBase64?: unknown;
+        } | null;
+        return file?.kind === "file" && file.source === "upload" &&
+          typeof file.dataBase64 !== "string";
+      });
+      item.params = incomplete ? undefined : saved.params;
+      item.canonical = item.params === undefined
+        ? undefined
+        : canonicalRequest(item.params);
       item.principal = saved.principal;
       item.submitted = saved.submitted;
+      if (this.options.reconcileStorage) this.#stored.add(item);
       if (saved.state.phase === "failed" && saved.state.error) {
         item.settled = true;
         item.reject(new RequestFailure(saved.state.error));
@@ -258,7 +376,14 @@ export class RequestTracker {
     }
   }
   #publish(item: Pending): void {
-    this.#save();
+    for (const listener of this.#operationListeners) {
+      try {
+        listener(item.state);
+      } catch (cause) {
+        this.options.diagnostic?.(cause);
+      }
+    }
+    this.#save(item);
     for (const listener of new Set([...item.listeners, ...this.#listeners])) {
       try {
         listener();
@@ -294,6 +419,7 @@ export class RequestTracker {
           : this.#window?.id ?? "";
         item.state = { ...item.state, ref: { ...item.state.ref, window } };
         frame = { ...frame, ref: item.state.ref };
+        if (!this.#bindChoiceAdmission(item, window)) return;
         item.submitted = true;
       }
     }
@@ -304,6 +430,36 @@ export class RequestTracker {
       this.disconnect();
       this.#defer(frame);
     }
+  }
+  #bindChoiceAdmission(item: Pending, window: string): boolean {
+    try {
+      item.choice?.dispatched({ window, principal: item.principal });
+      return true;
+    } catch (cause) {
+      // An owner failing to keep the original authority must not dispatch.
+      this.#retireLocally(
+        item,
+        cause instanceof Error ? cause : new Error(String(cause)),
+      );
+      return false;
+    }
+  }
+  #retireLocally(item: Pending, cause = new RequestReleased()): void {
+    item.state = { ...item.state, phase: "released" };
+    if (!item.settled) {
+      item.settled = true;
+      item.reject(cause);
+    }
+    item.cleanup();
+    item.params = undefined;
+    item.canonical = undefined;
+    this.#publish(item);
+  }
+  #rejectChoiceAuthority(item: Pending): void {
+    this.#retireLocally(
+      item,
+      new RequestReleased("Request released: choice belongs to another user"),
+    );
   }
   #defer(frame: RequestControl): void {
     if (frame.t !== "request.release" && frame.t !== "request.received") return;
@@ -329,6 +485,7 @@ export class RequestTracker {
     state: OperationState,
     params?: unknown,
     canonical?: string,
+    track = true,
   ): Pending {
     let resolve!: (value: unknown) => void, reject!: (cause: Error) => void;
     const result = new Promise<unknown>((yes, no) => {
@@ -363,7 +520,7 @@ export class RequestTracker {
         return () => item.listeners.delete(listener);
       },
       retry: () => {
-        if (active(item.state)) {
+        if (active(item.state) && item.principal === this.#principal) {
           this.#send({
             t: "request.resume",
             items: [{ ref: item.state.ref, after: item.state.seq }],
@@ -374,7 +531,7 @@ export class RequestTracker {
         const lease = this.options.kind?.(item.state.method) === "lease" &&
           item.state.phase === "succeeded";
         if (!active(item.state) && !lease) return;
-        if (item.submitted) {
+        if (item.submitted && item.principal === this.#principal) {
           this.#send({ t: "request.release", refs: [item.state.ref] });
         }
         if (
@@ -384,18 +541,10 @@ export class RequestTracker {
           item.cleanup();
           return;
         }
-        item.state = { ...item.state, phase: "released" };
-        if (!item.settled) {
-          item.settled = true;
-          item.reject(new RequestReleased());
-        }
-        item.cleanup();
-        item.params = undefined;
-        item.canonical = undefined;
-        this.#publish(item);
+        this.#retireLocally(item);
       },
     };
-    this.#pending.set(state.ref.key, item);
+    if (track) this.#pending.set(state.ref.key, item);
     return item;
   }
   failureFacts(
@@ -445,13 +594,20 @@ export class RequestTracker {
     options: RequestOptions = {},
   ): Operation<unknown> {
     const intent = options.intent ?? this.intent();
+    const choice = (hasChoiceCustody(method, params, options.presentation) ||
+        options.presentation === "feature-owned" && ownsChoiceAdmission(method))
+      ? options.choice
+      : undefined;
+    const admission = choice?.admission;
+    const foreign = admission !== undefined &&
+      admission.principal !== this.#principal;
     const prior = this.#pending.get(intent.key);
     const ref: RequestRef = {
       clientID: intent.clientID,
       key: intent.key,
       // A submitted operation retains its receipt authority across reconnects.
       // New work receives a window only when it is actually dispatched.
-      window: prior?.state.ref.window ??
+      window: prior?.state.ref.window ?? admission?.window ??
         (method.startsWith("bootstrap.") ? "bootstrap" : ""),
       id: randomID(),
       ...(options.intent?.origin ?? options.origin
@@ -460,11 +616,12 @@ export class RequestTracker {
     };
     const canonical = canonicalRequest(params);
     if (
-      prior && prior.state.ref.clientID === ref.clientID &&
+      !foreign && prior && prior.principal === this.#principal &&
+      prior.state.ref.clientID === ref.clientID &&
       prior.state.ref.window === ref.window && prior.state.method === method &&
       prior.canonical === canonical && prior.state.ref.origin === ref.origin
     ) return prior.operation;
-    if (prior) {
+    if (!foreign && prior) {
       const failure: PublicFailure = {
         code: "request.conflict",
         retry: "none",
@@ -494,6 +651,7 @@ export class RequestTracker {
         ref,
         method,
         owner: options.owner,
+        presentation: options.presentation,
         facts: this.failureFacts(method, params, options),
         phase: "sending",
         connection: this.#connected ? "connected" : "reconnecting",
@@ -501,14 +659,27 @@ export class RequestTracker {
       },
       JSON.parse(canonical),
       canonical,
+      !foreign,
     );
+    if (foreign) {
+      this.#rejectChoiceAuthority(item);
+      return item.operation;
+    }
+    item.choice = choice;
+    if (admission) {
+      item.submitted = true;
+      item.principal = admission.principal;
+    }
     // Reservation precedes publication and transport, including synchronous receivers.
     const release = () => item.operation.release();
     options.signal?.addEventListener("abort", release, { once: true });
     item.cleanup = () => options.signal?.removeEventListener("abort", release);
-    this.#save();
+    this.#save(item);
     if (options.signal?.aborted) item.operation.release();
-    else this.#send({ t: "request", ref, method, params: item.params });
+    else if (admission) {
+      if (this.#connected) item.operation.retry();
+      // While disconnected, connect joins this same tracked operation.
+    } else this.#send({ t: "request", ref, method, params: item.params });
     this.#publish(item);
     return item.operation;
   }
@@ -559,6 +730,7 @@ export class RequestTracker {
     }
     const renewed = new Set<Pending>();
     for (const item of [...this.#pending.values()]) {
+      if (this.#stored.has(item)) continue;
       if (
         active(item.state) && item.principal === principal &&
         this.options.kind?.(item.state.method) === "read" &&
@@ -582,13 +754,19 @@ export class RequestTracker {
       }
     }
     for (const item of this.#pending.values()) {
+      if (this.#stored.has(item)) continue;
       if (active(item.state) && item.principal !== principal) {
-        item.state = { ...item.state, connection: "authentication-required" };
-        this.#publish(item);
+        if (item.choice) this.#rejectChoiceAuthority(item);
+        else {
+          item.state = { ...item.state, connection: "authentication-required" };
+          this.#publish(item);
+        }
       }
     }
     const pending = [...this.#pending.values()].filter((item) =>
-      active(item.state) && item.principal === principal && !renewed.has(item)
+      active(item.state) && item.principal === principal &&
+      !renewed.has(item) &&
+      !this.#stored.has(item)
     );
     for (const item of pending) {
       item.state = {
@@ -764,16 +942,95 @@ export class RequestTracker {
       }
     }
     this.#publish(item);
-    if (item.state.phase === "succeeded") this.#pending.delete(event.ref.key);
+    if (
+      item.state.phase === "succeeded" ||
+      item.state.phase === "failed" && item.state.presentation === "background"
+    ) this.#pending.delete(event.ref.key);
   }
   operations(owner?: string): Operation<unknown>[] {
     return [...this.#pending.values()].filter((item) =>
-      owner === undefined || item.state.owner === owner
+      !this.#stored.has(item) &&
+      (owner === undefined || item.state.owner === owner)
     ).map((item) => item.operation);
+  }
+  /** Late-mounted journals join the same generation-bound pass as requests. */
+  stageStorage(
+    probes: readonly StorageProbe[],
+    apply: (lookup: StorageLookup) => void,
+  ): boolean {
+    if (!this.options.reconcileStorage || !probes.length) return false;
+    this.#storageChecks.add({ principal: this.#principal, probes, apply });
+    this.#storageChanged?.();
+    return true;
+  }
+  storageOwner(sidecar: string, changed?: () => void): PersistedOwner {
+    this.#storageChanged = changed;
+    return {
+      records: () =>
+        [
+          [...this.#stored].filter((item) => item.principal === this.#principal)
+            .map((item) => ({ sidecar, probe: storedRequestProbe(item) })),
+          [...this.#storageChecks].filter(({ principal }) =>
+            principal === this.#principal
+          )
+            .flatMap(({ probes }) =>
+              probes.map((probe) => ({ sidecar, probe }))
+            ),
+        ].flat(),
+      reconcile: (lookup) => {
+        this.#reconcileStored(lookup);
+        if (!this.#connected) return;
+        for (const check of this.#storageChecks) {
+          if (
+            check.principal !== this.#principal ||
+            check.probes.some((probe) => lookup(probe).state === "unavailable")
+          ) continue;
+          this.#storageChecks.delete(check);
+          check.apply(lookup);
+        }
+      },
+    };
+  }
+  #reconcileStored(lookup: StorageLookup): void {
+    if (!this.#connected) return;
+    for (const item of this.#stored) {
+      if (item.principal !== this.#principal) continue;
+      const evidence = lookup(storedRequestProbe(item)).state;
+      if (evidence === "unavailable" || evidence === "unknown") continue;
+      // Metadata with no server receipt or captured input cannot resume an
+      // effect. Keep a parked payload for its actual input owner to recover.
+      if (evidence === "absent" && item.params !== undefined) continue;
+      this.#stored.delete(item);
+      if (evidence === "absent" || evidence === "orphan") {
+        item.operation.release();
+        this.#pending.delete(item.state.ref.key);
+        this.#save(item);
+      } else {
+        item.state = { ...item.state, connection: "connected" };
+        this.#publish(item);
+        item.operation.retry();
+      }
+    }
   }
   subscribe(listener: () => void): () => void {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
+  }
+  observeOperations(
+    listener: (state: Readonly<OperationState>) => void,
+  ): () => void {
+    this.#operationListeners.add(listener);
+    return () => this.#operationListeners.delete(listener);
+  }
+  dismissFeedback(state: Readonly<OperationState>): void {
+    const item = this.#pending.get(state.ref.key);
+    if (
+      state.phase !== "failed" || !state.error ||
+      item?.state.error !== state.error ||
+      item.state.phase !== "failed" || item.state.feedbackDismissed
+    ) return;
+    item.state = { ...item.state, feedbackDismissed: true };
+    this.#publish(item);
   }
   forgetFailures(owner: string, method: string): void {
     for (const [key, item] of this.#pending) {
@@ -824,6 +1081,20 @@ export class RequestTracker {
     this.#stopped = true;
     for (const item of this.#pending.values()) item.cleanup();
   }
+}
+
+function storedRequestProbe(item: Pending): StorageProbe {
+  const { ref, method } = item.state;
+  return {
+    kind: "intent",
+    method,
+    intent: {
+      clientID: ref.clientID,
+      key: ref.key,
+      window: ref.window || undefined,
+      origin: ref.origin,
+    },
+  };
 }
 
 /** Child keys are allocated once and remain bound to their captured group. */
@@ -891,110 +1162,6 @@ export interface FormIntent<T, R> {
   submit(value: T, run: (captured: T) => Promise<R>): Promise<R>;
 }
 
-export interface SubmissionIntent<T> {
-  readonly state: FormIntentState<T>;
-  subscribe(listener: () => void): () => void;
-  /** Recheck readiness inside asynchronous preparation; refusal is visible feedback. */
-  require(): void;
-  submit(
-    prepare: () => Promise<T | undefined>,
-    run: (captured: T) => Promise<void>,
-  ): Promise<void>;
-}
-/** Input preparation can finish while an admitted effect is still settling.
- * A subsequent input command gets its own preparation lifetime; another send
- * cannot replace or repeat the captured effect. */
-export function createSubmissionIntent<T>(options: {
-  capture(value: T): T;
-  presenter: FailurePresenter;
-  diagnostic?(id: string, cause: unknown): void;
-  target?(): import("@otk/protocol").FailureTarget | undefined;
-  unavailable?(): string | undefined;
-  recovery?(reason: string): string;
-  /** A refusal that cites the captured send ends when that send settles. */
-  retire?(diagnosticID: string): void;
-}): SubmissionIntent<T> {
-  const input = createFormIntent<void, { result: Promise<void> } | undefined>({
-    ...options,
-    capture: () => undefined,
-  });
-  const effect = createFormIntent<T, void>(options);
-  const waiting = new Set<string>();
-  effect.subscribe(() => {
-    if (effect.state.pending || !waiting.size) return;
-    const retired = [...waiting];
-    waiting.clear();
-    for (const id of retired) options.retire?.(id);
-  });
-  const refuse = (
-    reason: string,
-    recovery: string,
-    whileSending = false,
-  ): never => {
-    const diagnosticID = randomID();
-    if (whileSending && effect.state.pending) waiting.add(diagnosticID);
-    throw new RequestFailure({
-      code: "prompt.refused",
-      diagnosticID,
-      retry: "new-intent",
-      facts: {
-        actionLabel: "Sending prompt",
-        target: options.target?.(),
-        origin: "composer",
-        reason,
-        recovery,
-      },
-    });
-  };
-  const require = () => {
-    const reason = options.unavailable?.();
-    if (reason) {
-      refuse(
-        reason,
-        options.recovery?.(reason) ??
-          "Resolve the unavailable state, then send the retained draft",
-      );
-    }
-  };
-  return {
-    require,
-    get state() {
-      return {
-        ...effect.state,
-        pending: input.state.pending || effect.state.pending,
-        feedback: input.state.feedback ?? effect.state.feedback,
-      };
-    },
-    subscribe(listener) {
-      const first = input.subscribe(listener),
-        second = effect.subscribe(listener);
-      return () => {
-        first();
-        second();
-      };
-    },
-    submit(prepare, run) {
-      // Preparation may outlive the current send. An activation made while
-      // Sending can run an input command, but cannot acquire send eligibility
-      // merely because that captured effect settles during preparation.
-      const blocked = effect.state.pending;
-      return input.submit(undefined, async () => {
-        const value = await prepare();
-        // Undefined is an explicitly handled input command, never a refused send.
-        if (value === undefined) return;
-        if (blocked || effect.state.pending) {
-          refuse(
-            "Another message is still being sent",
-            "Wait for that send to settle, then send the retained draft",
-            true,
-          );
-        }
-        require();
-        return { result: effect.submit(value, run) };
-      }).then((admitted) => admitted?.result);
-    },
-  };
-}
 /** Form capture and duplicate admission are independent of native fields or view lifetime. */
 export function createFormIntent<T, R>(options: {
   capture(value: T): T;

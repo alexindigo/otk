@@ -4,6 +4,7 @@ import type {
   DigestPolicy,
   DigestSink,
   ProviderReadCodecs,
+  ProviderReadKinds,
 } from "@otk/harness";
 import {
   DigestNativeDb,
@@ -12,6 +13,7 @@ import {
   type OpencodeV1DigestReadiness,
   OpencodeV1DigestSink,
   type OpencodeV1DigestStorage,
+  opencodeV1IsolatedReads,
   opencodeV1ReadCodecs,
 } from "@otk/harness-opencode-v1";
 import {
@@ -47,7 +49,7 @@ export type WorkerDigestSink =
     | "transcriptMetadata"
   >;
 export function selectDigestProvider(
-  provider: string,
+  key: string,
   native: DigestNativeConfig,
 ) {
   const contributions = new Map<
@@ -55,6 +57,7 @@ export function selectDigestProvider(
     {
       migrations: typeof opencodeV1DigestMigrations;
       reads: ProviderReadCodecs;
+      isolatedReads?: ReadonlySet<keyof ProviderReadKinds>;
       create: (
         policy: DigestPolicy,
         storage: OpencodeV1DigestStorage,
@@ -65,6 +68,7 @@ export function selectDigestProvider(
   >([["opencode-v1", {
     migrations: opencodeV1DigestMigrations,
     reads: opencodeV1ReadCodecs as ProviderReadCodecs,
+    isolatedReads: opencodeV1IsolatedReads,
     create: (
       policy: DigestPolicy,
       storage: OpencodeV1DigestStorage,
@@ -91,7 +95,9 @@ export function selectDigestProvider(
         observe,
       ),
   }]]);
-  const selected = contributions.get(provider);
+  const selected = contributions.get(key);
   if (!selected) throw new Error("Unknown digest provider");
-  return selected;
+  // This key identifies the codec in legacy rows; the worker's database path
+  // (not the key) selects its native inventory and derived state.
+  return { ...selected, key };
 }

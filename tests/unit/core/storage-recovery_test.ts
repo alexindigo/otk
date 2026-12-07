@@ -7,11 +7,13 @@ import {
   prefsMigrations,
   Requests,
   requestsMigrations,
+  sessionOwnersMigrations,
   StorageAvailability,
   StorageFailure,
 } from "@otk/store";
 import {
   IndexStore,
+  InstanceRegistry,
   prefsOptions,
   RequestCoordinator,
   RpcRegistry,
@@ -34,7 +36,11 @@ declare module "@otk/protocol" {
 async function setup() {
   const root = await fixture();
   const availability = new StorageAvailability();
-  const db = new OtkDb(root, [requestsMigrations, prefsMigrations], {
+  const db = new OtkDb(root, [
+    requestsMigrations,
+    prefsMigrations,
+    sessionOwnersMigrations,
+  ], {
     busyms: 0,
     availability,
   });
@@ -233,7 +239,7 @@ test("index replay failure cannot veto request storage recovery in the service",
   settings.auth.type = "none";
   const service = await startCore({
     cfg: settings,
-    backend: f.backend,
+    instances: InstanceRegistry.standalone(f.backend),
     store: f.db,
     prefs: new Prefs(f.db, prefsOptions),
     rpc: f.registry,

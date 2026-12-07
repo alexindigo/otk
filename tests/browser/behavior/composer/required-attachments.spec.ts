@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptValue } from "../../support/prompt.ts";
+import { send } from "../../pages/primary-action.ts";
 import { chmod, unlink, writeFile } from "node:fs/promises";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
+import { deliveryNoticeAction } from "../../pages/delivery-notice.ts";
 import {
   chips,
   messages,
@@ -43,7 +46,7 @@ for (const mode of ["prompt", "command"] as const) {
         await expect(chips(page)).toHaveCount(3);
         await expect(pendingChips(page)).toHaveCount(0);
         const readDraft = async () => ({
-          input: await prompt(page).inputValue(),
+          input: await promptValue(prompt(page)),
           chips: await chips(page).allTextContents(),
         });
         const original = await readDraft(),
@@ -51,15 +54,18 @@ for (const mode of ["prompt", "command"] as const) {
         if (fault === "missing") await unlink(path);
         else await chmod(path, 0);
         try {
-          await page.locator(".otk-prompt button[type=submit]").click();
+          await send(page).click();
+          const notice = page.locator(".otk-toast");
+          await expect(notice).toHaveCount(1);
+          await expect(
+            notice.getByRole("button", { name: "Dismiss notification" }),
+          )
+            .toBeVisible();
           await expect(page.locator(".otk-composer-notice [role=alert]"))
-            .toHaveCount(1);
-          await expect(page.locator(".otk-composer-notice [role=alert]"))
-            .toHaveText(
-              mode === "prompt"
-                ? "Not sent - see the error above"
-                : "See the error above",
-            );
+            .toHaveCount(0);
+          await expect(notice.locator(".otk-toast-title")).toContainText(
+            "failed",
+          );
           const failure = page.getByRole("region", {
             name: "Transcript",
             exact: true,
@@ -71,12 +77,20 @@ for (const mode of ["prompt", "command"] as const) {
           await expect(failure)
             .not.toContainText("Required attachments");
           await expect(failure.locator(".otk-failure-target")).toHaveCount(0);
-          expect(await readDraft()).toEqual(original);
+          const rejected = page.locator(
+            '[data-role="user"][data-send-state="failed"]',
+          ).filter({ hasText: mode === "command" ? "/probe" : "Review" });
+          // D116/addendum 2: the rejected input moves back only on Edit. A
+          // command is the same record (prompt-ledger plan, addendum 1).
+          await expect(rejected).toContainText("Not sent");
+          await expectPrompt(prompt(page), "");
           expect((await state.observe<{ requests: unknown[] }>()).requests)
             .toHaveLength(0);
           expect(await messages(state, session.id)).toEqual([]);
           const request = frames.sent.filter(({ frame }) =>
-            frame.method === `session.${mode}`
+            frame.method === "session.outbox.enqueue" &&
+            (frame.params as { kind?: string } | undefined)?.kind ===
+              (mode === "prompt" ? undefined : "command")
           ).at(-1)!.frame;
           expect(request).toBeDefined();
           await expect.poll(() =>
@@ -84,32 +98,34 @@ for (const mode of ["prompt", "command"] as const) {
               ["request.result", "request.rejected"].includes(frame.t) &&
               frame.ref?.key === request.ref!.key
             ).at(-1)
-          ).toMatchObject({ t: "request.result", outcome: { ok: false } });
+          ).toMatchObject({
+            t: "request.result",
+            outcome: { ok: true },
+          });
           await openSession(state, page, other.id);
-          await expect(prompt(page)).toHaveValue("");
+          await expectPrompt(prompt(page), "");
           await openSession(state, page, session.id);
-          expect(await readDraft()).toEqual(original);
+          await (await deliveryNoticeAction(rejected, "Edit")).click();
+          await expect(rejected).toHaveCount(0);
+          // The route and transcript can settle before the composer rebinds.
+          await expect.poll(readDraft).toEqual(original);
           if (fault === "missing") {
             await writeFile(path, "selected attachment bytes");
           } else await chmod(path, 0o600);
           await state.queue(["Every attachment received."]);
-          await page.locator(".otk-prompt button[type=submit]").click();
+          await send(page).click();
           await reply(state, page, session.id, "Every attachment received.");
-          if (
-            mode === "command" &&
-            state.controller.info!.version.startsWith("2.")
-          ) {
-            await expect(prompt(page)).toHaveValue("");
-            await expect(chips(page)).toHaveCount(0);
-            await expect(page.locator(".otk-composer-notice")).toContainText(
-              "did not provide a way to confirm its message",
-            );
-            await expect(page.getByRole("button", { name: "Check send" }))
-              .toBeVisible();
-          } else {
-            await expect(prompt(page)).toHaveValue("");
-            await expect(chips(page)).toHaveCount(0);
-          }
+          await expectPrompt(prompt(page), "");
+          await expect(chips(page)).toHaveCount(0);
+          // D119: a command that ran is Started; no false "could not
+          // confirm" notice and nothing to check.
+          await expect(
+            page.locator(".otk-toast").filter({
+              hasText: "did not provide a way to confirm its message",
+            }),
+          ).toHaveCount(0);
+          await expect(page.getByRole("button", { name: "Check send" }))
+            .toHaveCount(0);
           const requests =
             (await state.observe<{ requests: { messages: unknown }[] }>())
               .requests;

@@ -14,6 +14,7 @@ export function revert(
       await client.json(
         `/session/${encodeURIComponent(ids.decode(id))}/revert`,
         {
+          lane: "interactive",
           method: "POST",
           ...(operation
             ? { classification: "effect" as const, operation }
@@ -40,6 +41,7 @@ export function restore(
       await client.json(
         `/session/${encodeURIComponent(ids.decode(id))}/unrevert`,
         {
+          lane: "interactive",
           method: "POST",
           ...(operation
             ? { classification: "effect" as const, operation }

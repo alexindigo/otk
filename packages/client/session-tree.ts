@@ -1,31 +1,113 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  type DiscoveredRoot,
+  discoveredRootID,
   type IndexMetadata,
-  projectSessionHierarchy,
   sessionAncestors,
   type SessionListRow,
   type SessionLookup,
   type SessionStructure,
+  type SessionTreeTarget,
   type TaskRecord,
 } from "@otk/protocol";
-import { projectTabGroups } from "./tab-groups.ts";
+import { publishedTaskGroups } from "./tab-groups.ts";
+import { treePaths } from "./tree-paths.ts";
+import { type CollectionState, collectionState } from "./collection-state.ts";
+import type { InboxStatus } from "./inbox.ts";
+import { compareDiscovery } from "./entity-state.ts";
 export type { SessionListRow } from "@otk/protocol";
+
+/** Readiness of an injected standalone snapshot, not of the live list resource. */
+export function snapshotSessionContents(
+  entries: readonly IndexMetadata[] | undefined,
+  rows: readonly SessionListRow[],
+): CollectionState {
+  return collectionState(entries !== undefined, rows.length);
+}
+
+type SessionTreeBranch = {
+  key: string;
+  row: SessionListRow;
+  depth: number;
+  hasChildren: boolean;
+  target: SessionTreeTarget;
+};
+export type SessionTreeItem = SessionTreeBranch & { path: boolean[] };
+
+/** Keep each native subtree intact when ranking the Discovered page by attention. */
+export function discoveredSessionRows(
+  rows: readonly SessionListRow[],
+  rank: (id: string) => { status: InboxStatus; time: number },
+): SessionListRow[] {
+  type Branch = { rows: SessionListRow[]; status: InboxStatus; time: number };
+  const branches: Branch[] = [];
+  let branch: Branch | undefined;
+  for (const row of rows) {
+    if (row.kind !== "session" || row.group !== "discovered") continue;
+    if (!branch || row.depth === 0) {
+      branch = { rows: [], ...rank(row.id) };
+      branches.push(branch);
+    }
+    branch.rows.push(row);
+  }
+  return branches.sort(compareDiscovery)
+    .flatMap((branch, index) =>
+      branch.rows.map((row, at) =>
+        at === 0 && row.kind === "session"
+          ? { ...row, position: index + 1, size: branches.length }
+          : row
+      )
+    );
+}
+
+/** A view over the existing preorder, not a second hierarchy or task owner. */
+export function sessionTreeView(
+  rows: readonly SessionListRow[],
+  scope: { sidecarId: string; directory: string },
+  open: (item: SessionTreeBranch) => boolean,
+): SessionTreeItem[] {
+  const visible: SessionTreeBranch[] = [];
+  let hiddenBelow: number | undefined;
+  for (let index = 0; index < rows.length; index++) {
+    const row = rows[index];
+    const next = rows[index + 1];
+    const depth = row.kind === "heading" ? 0 : row.depth + 1;
+    const hasChildren = next?.kind === "session" &&
+      (row.kind === "heading"
+        ? next.group === row.group
+        : next.parentID === row.id);
+    const item: SessionTreeBranch = {
+      key: row.key,
+      row,
+      depth,
+      hasChildren,
+      target: {
+        sidecarId: scope.sidecarId,
+        kind: row.kind === "session"
+          ? "session"
+          : row.group && row.group !== "discovered"
+          ? "task"
+          : "ungrouped",
+        id: row.kind === "session"
+          ? row.id
+          : row.group === "discovered"
+          ? scope.directory
+          : row.group || scope.directory,
+      },
+    };
+    const expanded = (row.kind === "heading" || hasChildren)
+      ? open(item)
+      : true;
+    if (hiddenBelow !== undefined && depth > hiddenBelow) continue;
+    hiddenBelow = expanded ? undefined : depth;
+    visible.push(item);
+  }
+  const paths = treePaths(visible, (item) => item.depth);
+  return visible.map((item, index) => ({ ...item, path: paths[index] }));
+}
 
 export function sessionFamily(id: string, lookup: SessionLookup): string[] {
   return [id, ...sessionAncestors(id, lookup)];
-}
-export function familyTask(
-  tasks: readonly TaskRecord[],
-  family: readonly string[],
-  directory?: string,
-): TaskRecord | undefined {
-  for (const id of family) {
-    const task = tasks.find((task) =>
-      (directory === undefined || task.directory === directory) &&
-      task.sessions.includes(id)
-    );
-    if (task) return task;
-  }
 }
 export function familySelection<T extends { sessionID: string }>(
   selection: T,
@@ -55,8 +137,7 @@ export interface SessionTreeGroup<T extends SessionStructure = IndexMetadata> {
   title: string;
   rows: SessionTreeRow<T>[];
 }
-/** Project-local hierarchy. Explicit membership wins; otherwise helpers inherit
- * their nearest grouped ancestor. Missing parents and cycles cannot hide rows.
+/** Project view over published membership, including admitted foreign members.
  * Search keeps the ancestry of matching titles for orientation. */
 export function sessionTree<T extends SessionStructure>(
   entries: readonly T[],
@@ -65,17 +146,24 @@ export function sessionTree<T extends SessionStructure>(
   query = "",
   directories: readonly string[] = [directory],
   taskOrder?: readonly string[],
+  roster?: ReadonlyMap<string, DiscoveredRoot>,
 ): SessionTreeGroup<T>[] {
   const scopes = new Set(directories);
-  const sessions = entries.filter((e) => scopes.has(e.directory)).sort((a, b) =>
-    (a.timeCreated ?? 0) - (b.timeCreated ?? 0)
-  );
+  const all = new Map(entries.map((entry) => [entry.id, entry]));
+  const discovered = (entry: T) => {
+    if (entry.hierarchy?.membership?.kind === "pending") return false;
+    if (roster?.has(entry.id)) return true;
+    const id = discoveredRootID(entry.hierarchy);
+    return !!id && (roster ? roster.has(id) : scopes.has(
+      entry.hierarchy?.rootDirectory ?? all.get(id)?.directory ?? "",
+    ));
+  };
+  const sessions = entries.filter((entry) => {
+    const member = entry.hierarchy?.membership;
+    return scopes.has(entry.directory) || discovered(entry) ||
+      member?.kind === "assigned" && scopes.has(member.taskDirectory);
+  }).sort((a, b) => (a.timeCreated ?? 0) - (b.timeCreated ?? 0));
   const byID = new Map(sessions.map((e) => [e.id, e]));
-  const nodes = entries.every((entry) => entry.hierarchy)
-    ? undefined
-    : projectSessionHierarchy(entries, tasks, {
-      project: (scope) => scopes.has(scope) ? directory : scope,
-    });
   const inherited = new Set(sessions.map((entry) => entry.hierarchy?.taskID));
   const ordered = tasks.filter((t) =>
     scopes.has(t.directory) || inherited.has(t.id)
@@ -85,21 +173,30 @@ export function sessionTree<T extends SessionStructure>(
         ? taskOrder.indexOf(a.id) - taskOrder.indexOf(b.id)
         : a.order - b.order
     );
-  const parents = new Map(sessions.map((e) => [e.id, e.parentID]));
+  const parents = new Map(sessions.map((entry) => {
+    const root = discoveredRootID(entry.hierarchy);
+    // A page may contain a helper before its intermediate parent. A proven
+    // family still belongs under its published root, never as another root.
+    const parent = root && root !== entry.id && roster?.has(root) &&
+        !byID.has(entry.parentID ?? "")
+      ? root
+      : entry.parentID;
+    return [entry.id, parent];
+  }));
   const taskByID = new Map(ordered.map((t) => [t.id, t]));
-  const partition = projectTabGroups(entries, ordered, {
-    directory,
-    directories,
-    hierarchy: nodes ??
-      new Map(entries.map((entry) => [entry.id, entry.hierarchy!])),
-  });
+  const partition = publishedTaskGroups(entries, ordered);
+  const pending = "membership-pending";
   const groupFor = (entry: T): string => {
     const owner = partition.owners.get(entry.id);
     const id = owner?.kind === "task" ? owner.id : undefined;
     // Hierarchy and inbox metadata publish independently. Until the named task
-    // arrives (or after it is removed), retain its sessions in the ungrouped
-    // presentation instead of assigning them to a bucket nobody can render.
-    return id && taskByID.has(id) ? id : "";
+    // arrives (or after it is removed), show its sessions as unavailable,
+    // not unassigned.
+    return id && taskByID.has(id)
+      ? id
+      : discovered(entry)
+      ? "discovered"
+      : pending;
   };
   const buckets = new Map<string, T[]>();
   for (const session of sessions) {
@@ -111,13 +208,16 @@ export function sessionTree<T extends SessionStructure>(
   return [
     ...ordered.filter((task) =>
       partition.groups.some((group) =>
-        group.kind === "task" && group.id === task.id
+        group.kind === "task" && group.id === task.id &&
+        (group.launchable || group.members.length > 0)
       )
     ).map((t) => ({ id: t.id, title: t.name })),
-    {
-      id: "",
-      title: "Not in a task",
-    },
+    ...(buckets.has(pending)
+      ? [{ id: pending, title: "Task unavailable" }]
+      : []),
+    ...(buckets.has("discovered")
+      ? [{ id: "discovered", title: "Discovered" }]
+      : []),
   ].map((group) => {
     const members = buckets.get(group.id) ?? [];
     const ids = new Set(members.map((e) => e.id));
@@ -179,6 +279,7 @@ export function createSessionTree(): {
     query?: string,
     directories?: readonly string[],
     taskOrder?: readonly string[],
+    roster?: ReadonlyMap<string, DiscoveredRoot>,
   ): SessionListRow[];
 } {
   let previousEntries: readonly SessionStructure[] | undefined;
@@ -188,6 +289,7 @@ export function createSessionTree(): {
   let previousDirectory = "", previousQuery = "", result: SessionListRow[] = [];
   let previousScopes = "";
   let previousOrder = "";
+  let previousRoster: string | undefined;
   return {
     rows(
       entries,
@@ -196,10 +298,12 @@ export function createSessionTree(): {
       query = "",
       directories = [directory],
       taskOrder,
+      roster,
     ) {
       const scopes = JSON.stringify(directories);
       const needle = query.trim().toLocaleLowerCase();
       const order = JSON.stringify(taskOrder);
+      const roots = roster && JSON.stringify([...roster.keys()]);
       const sameEntries = entries === previousEntries ||
         (!!previousEntries && entries.length === previousEntries.length &&
           entries.every((entry, i) => {
@@ -234,7 +338,7 @@ export function createSessionTree(): {
         sameEntries && taskKey === previousTasks &&
         directory === previousDirectory &&
         needle === previousQuery && scopes === previousScopes &&
-        order === previousOrder
+        order === previousOrder && roots === previousRoster
       ) return result;
       previousEntries = entries;
       previousTasks = taskKey;
@@ -242,6 +346,7 @@ export function createSessionTree(): {
       previousQuery = needle;
       previousScopes = scopes;
       previousOrder = order;
+      previousRoster = roots;
       const groups = sessionTree(
         entries,
         tasks,
@@ -249,6 +354,7 @@ export function createSessionTree(): {
         query,
         directories,
         taskOrder,
+        roster,
       );
       const size = groups.reduce((sum, group) => sum + group.rows.length, 0);
       let position = 0;
@@ -259,6 +365,13 @@ export function createSessionTree(): {
             kind: "heading" as const,
             group: group.id,
             title: group.title,
+            count: group.id === "discovered"
+              ? group.rows.filter(({ session }) =>
+                roster
+                  ? roster.has(session.id)
+                  : discoveredRootID(session.hierarchy) === session.id
+              ).length
+              : group.rows.length,
           },
           ...group.rows.map((row) => ({
             key: row.session.id,

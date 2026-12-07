@@ -5,11 +5,13 @@ import {
   type ComposerSelection,
   createComposerSelection,
 } from "@otk/client";
-import type { PromptContext } from "../../registries/prompt.ts";
+import type { ComposerBindings } from "../../registries/prompt.ts";
 import { solidState } from "../../state/binding.ts";
 
 /** Thin reactive binding; the client owns resources, readiness and all intents. */
-export function bindComposerSelection(ctx: PromptContext): ComposerSelection {
+export function bindComposerSelection(
+  ctx: ComposerBindings,
+): ComposerSelection {
   const connection = (): ComposerConnection => ({
     key: ctx.connectionKey?.() ?? ctx.rpc,
     connected: ctx.props.connected,
@@ -35,6 +37,7 @@ export function bindComposerSelection(ctx: PromptContext): ComposerSelection {
         ctx.rpc("models.list", { sessionID: ctx.sessionID() }, signal),
     },
     prefs: {
+      publishFirst: true,
       get: ctx.prefs,
       set: (key, value) => ctx.commands.run("prefs.set", { key, value }),
     },

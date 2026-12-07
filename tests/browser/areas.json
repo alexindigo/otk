@@ -32,6 +32,7 @@
     "messages": [
       "bounded_history_test.ts",
       "helper-pages_test.ts",
+      "inline-image-route_test.ts",
       "tool-results_test.ts",
       "session-digest_test.ts",
       "enrichment-order_test.ts",
@@ -53,6 +54,7 @@
       "inbox_test.ts",
       "local-session-effects_test.ts",
       "project-location_test.ts",
+      "remote-grouping-upgrade_test.ts",
       "session_actions_test.ts",
       "task-membership_test.ts",
       "identity-batch_test.ts",
@@ -101,6 +103,7 @@
       "background-viewers_test.ts",
       "view-lease_test.ts",
       "view-epoch_test.ts",
+      "version-skew_test.ts",
       "beta2-upgrade_test.ts",
       "bootstrap-cost_test.ts",
       "catalog-native_test.ts",
@@ -168,6 +171,238 @@
     "transport",
     "harness",
     "terminal"
+  ],
+  "browserOwners": [
+    {
+      "area": "composer",
+      "owners": ["packages/client/prompt-ledger-view.ts"],
+      "specs": [
+        "tests/browser/behavior/composer/native-default.spec.ts",
+        "tests/browser/behavior/composer/send-queue.spec.ts",
+        "tests/browser/behavior/composer/send-stop.spec.ts",
+        "tests/browser/behavior/composer/simultaneous-send-stop.spec.ts"
+      ]
+    },
+    {
+      "area": "composer",
+      "owners": [
+        "core/features/agents.ts",
+        "core/features/catalogs.ts",
+        "core/features/models.ts",
+        "packages/client/catalog-resource.ts",
+        "packages/client/composer-selection.ts",
+        "packages/client/connection.ts",
+        "packages/client/directory-catalogs.ts",
+        "packages/client/harnesses.ts",
+        "packages/client/model-catalog.ts",
+        "packages/client/prompt-selection.ts",
+        "packages/client/server-resources.ts",
+        "packages/harness-opencode-v1/catalog-executor.ts",
+        "packages/harness-opencode-v1/catalog-files.ts",
+        "packages/harness-opencode-v1/catalog-reads.ts",
+        "packages/harness-opencode-v1/catalogs.ts",
+        "packages/harness-opencode-v2-server/catalog-readers.ts",
+        "packages/harness-opencode-v2-server/catalogs.ts",
+        "packages/harness/catalog-file-watch.ts",
+        "packages/harness/catalog-files.ts",
+        "packages/harness/catalog-reads.ts",
+        "packages/harness/directory-catalogs.ts",
+        "packages/protocol/catalogs.ts"
+      ],
+      "specs": [
+        "tests/browser/behavior/composer/model-picker.spec.ts",
+        "tests/browser/behavior/composer/prompt-toolbar.spec.ts",
+        "tests/browser/behavior/composer/send-queue.spec.ts"
+      ]
+    },
+    {
+      "area": "composer",
+      "owners": [
+        "core/features/catalogs.ts",
+        "packages/client/directory-catalogs.ts",
+        "packages/harness-opencode-v1/catalog-files.ts",
+        "packages/harness-opencode-v2-server/catalog-readers.ts",
+        "packages/harness/catalog-file-watch.ts",
+        "packages/harness/catalog-files.ts",
+        "packages/harness/directory-catalogs.ts"
+      ],
+      "specs": [
+        "tests/browser/behavior/composer/catalog.spec.ts",
+        "tests/browser/behavior/composer/mentions.spec.ts"
+      ]
+    },
+    {
+      "area": "composer",
+      "owners": [
+        "packages/client/failure-features.ts",
+        "packages/client/failures.ts",
+        "packages/ui/shell/notifications.ts"
+      ],
+      "specs": ["tests/browser/contracts/composer/public-ui.spec.ts"]
+    },
+    {
+      "area": "harness",
+      "owners": [
+        "packages/client/failure-features.ts",
+        "packages/client/failures.ts",
+        "packages/ui/shell/notifications.ts"
+      ],
+      "specs": ["tests/browser/contracts/harness/public-ui.spec.ts"]
+    },
+    {
+      "area": "attention",
+      "owners": ["packages/ui/components/surface/Popover.css"],
+      "specs": ["tests/browser/behavior/attention/surface-clicks.spec.ts"]
+    },
+    {
+      "area": "composer",
+      "owners": ["packages/ui/components/prompt/focus-visibility.ts"],
+      "specs": ["tests/browser/behavior/composer/navigation-focus.spec.ts"]
+    },
+    {
+      "area": "messages",
+      "owners": [
+        "packages/ui/components/prompt/focus-visibility.ts",
+        "packages/ui/components/parts/FilePart.tsx"
+      ],
+      "specs": ["tests/browser/behavior/messages/inline-images.spec.ts"]
+    },
+    {
+      "area": "menus",
+      "owners": ["packages/ui/components/surface/Popover.css"],
+      "specs": ["tests/browser/contracts/menus/session-actions.spec.ts"]
+    },
+    {
+      "area": "menus",
+      "owners": [
+        "packages/client/failure-features.ts",
+        "packages/client/failures.ts",
+        "packages/ui/shell/notifications.ts"
+      ],
+      "specs": [
+        "tests/browser/contracts/menus/command-failure-labels.spec.ts",
+        "tests/browser/contracts/menus/context-binding.spec.ts",
+        "tests/browser/contracts/menus/dialog-feedback.spec.ts"
+      ]
+    },
+    {
+      "area": "menus",
+      "owners": [
+        "packages/client/task-navigation.ts",
+        "packages/ui/components/OverflowRow.tsx",
+        "packages/ui/components/CrumbRow.css",
+        "packages/ui/components/CrumbRow.tsx"
+      ],
+      "specs": ["tests/browser/contracts/menus/overflow-intrinsic.spec.ts"]
+    },
+    {
+      "area": "visual",
+      "owners": [
+        "packages/client/failure-features.ts",
+        "packages/client/failures.ts",
+        "packages/ui/shell/notifications.ts"
+      ],
+      "specs": ["tests/browser/contracts/visual/shared-controls.spec.ts"]
+    },
+    {
+      "area": "visual",
+      "owners": [
+        "packages/ui/components/ChromeMeta.css",
+        "packages/ui/components/MetaRow.tsx",
+        "packages/ui/components/Subagents.css",
+        "packages/ui/components/Subagents.tsx",
+        "packages/ui/components/TimeValue.tsx"
+      ],
+      "specs": ["tests/browser/contracts/visual/time-units.spec.ts"]
+    },
+    {
+      "area": "visual",
+      "owners": [
+        "packages/ui/components/ActionButton.tsx",
+        "packages/ui/components/Blocks.css",
+        "packages/ui/components/Blocks.tsx",
+        "packages/ui/components/Message.css",
+        "packages/ui/components/PathLink.css",
+        "packages/ui/components/PathLink.tsx",
+        "packages/ui/shell/Shell.css",
+        "packages/ui/theme.css"
+      ],
+      "specs": ["tests/browser/contracts/visual/file-paths.spec.ts"]
+    },
+    {
+      "area": "sessions",
+      "owners": [
+        "packages/client/commands.ts",
+        "packages/client/session-actions.ts",
+        "packages/ui/components/Palette.tsx",
+        "packages/ui/components/ScrollRegion.tsx",
+        "packages/ui/components/viewport.ts",
+        "packages/ui/features/prompt/compact.ts"
+      ],
+      "specs": ["tests/browser/behavior/sessions/compaction-latency.spec.ts"]
+    },
+    {
+      "area": "sessions",
+      "owners": [
+        "packages/ui/components/RightPanel.css",
+        "packages/ui/components/RightPanel.tsx",
+        "packages/ui/features/images.tsx",
+        "web/src/features.ts"
+      ],
+      "specs": ["tests/browser/contracts/sessions/panels.spec.ts"]
+    },
+    {
+      "area": "sessions",
+      "owners": [
+        "core/features/inbox.ts",
+        "core/features/task-create.ts",
+        "packages/client/task-actions.ts",
+        "packages/client/task-navigation.ts"
+      ],
+      "specs": [
+        "tests/browser/behavior/sessions/task-create.spec.ts",
+        "tests/browser/behavior/sessions/task-members.spec.ts"
+      ]
+    },
+    {
+      "area": "sessions",
+      "owners": [
+        "packages/client/draft-revert.ts",
+        "packages/client/drafts.ts",
+        "packages/client/input-guard.ts",
+        "packages/client/shell-navigation.ts",
+        "packages/ui/shell/commands/session-actions.ts"
+      ],
+      "specs": [
+        "tests/browser/behavior/sessions/actions.spec.ts",
+        "tests/browser/behavior/sessions/task-tabs-cleanup.spec.ts"
+      ]
+    },
+    {
+      "area": "transport",
+      "owners": [
+        "packages/client/draft-revert.ts",
+        "packages/client/drafts.ts",
+        "packages/client/input-guard.ts",
+        "packages/client/shell-navigation.ts"
+      ],
+      "specs": ["tests/browser/contracts/transport/capabilities.spec.ts"]
+    },
+    {
+      "area": "transport",
+      "owners": [
+        "core/features/inbox.ts",
+        "core/features/task-create.ts",
+        "packages/client/task-actions.ts",
+        "packages/client/task-navigation.ts"
+      ],
+      "specs": [
+        "tests/browser/behavior/transport/operation-error-toasts.spec.ts",
+        "tests/browser/behavior/transport/ownership.spec.ts",
+        "tests/browser/behavior/transport/readiness.spec.ts",
+        "tests/browser/contracts/transport/feedback.spec.ts"
+      ]
+    }
   ],
   "rules": [
     {
@@ -286,7 +521,7 @@
     },
     {
       "id": 22,
-      "pattern": "^packages/harness(-opencode-v1|-opencode-v2-server)?/",
+      "pattern": "^packages/harness(-opencode-v1|-opencode-v2-server|-opencode-docker)?/",
       "areas": ["harness", "messages", "sessions", "transport"],
       "milestone": true
     },

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { randomID } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
-import {
-  type CapabilityName,
-  type HarnessState,
-  type ServerFrame,
-  welcomeCapabilities,
+import type {
+  CapabilityName,
+  ExecutionProfile,
+  HarnessRoster,
+  HarnessState,
+  ServerFrame,
 } from "@otk/protocol";
 import { apiBase, bootstrapRequestMetadata, normalizeBase } from "./auth.ts";
 import {
@@ -17,13 +18,15 @@ import {
 import { type Feedback, FeedbackFailure } from "./failures.ts";
 import { HttpRequests } from "./http-requests.ts";
 import { reportDiagnostic } from "./diagnostics.ts";
-import { browserStorage } from "./browser-storage.ts";
+import { browserStorage, tryStorageOperation } from "./browser-storage.ts";
 import type { PublicDefaults } from "./public-defaults.ts";
+import type { ServerContinuity } from "./server-continuity.ts";
 import {
   type ConnectionOptions,
   type ConnectionState,
   SidecarConnection,
 } from "./connection.ts";
+import { instance } from "./harnesses.ts";
 
 export interface SidecarSpec {
   id: string;
@@ -32,12 +35,19 @@ export interface SidecarSpec {
 }
 export interface SidecarState extends SidecarSpec {
   status: ConnectionState;
+  /** Transport has welcomed; the current view's baselines are still attaching. */
+  attaching?: true;
   harness: HarnessState;
+  continuity?: ServerContinuity;
   error?: string;
   /** Retain the owner's facts instead of reparsing the compatibility text. */
   feedback?: Feedback;
   authType?: string;
-  capabilities: CapabilityName[];
+  capabilities: readonly CapabilityName[];
+  /** Last roster accepted by the socket owner; transport authority is separate. */
+  roster?: HarnessRoster;
+  /** Reads the principal's Programs owner without storing a second copy. */
+  instanceProfile?(target: string): ExecutionProfile | undefined;
   /** Changes on each welcomed transport connection, including reconnects. */
   connectionVersion?: number;
   defaults?: PublicDefaults;
@@ -86,6 +96,7 @@ export function readSidecars(
 }
 export interface SidecarsOptions {
   sessionTitle?(sidecarId: string, sessionID: string): string | undefined;
+  instanceProfile?(id: string, target: string): ExecutionProfile | undefined;
   storage?: Pick<Storage, "getItem" | "setItem"> | null;
   connection?: ConnectionOptions;
   diagnostic?: (error: unknown) => void;
@@ -116,14 +127,17 @@ export function createSidecars(
     ? browserStorage()
     : options.storage;
   const initial = readSidecars(storage, options.diagnostic);
+  const initialSidecar = (item: SidecarSpec): SidecarState => ({
+    ...item,
+    status: "connecting",
+    harness: "connecting",
+    capabilities: [],
+    instanceProfile: options.instanceProfile &&
+      ((target) => options.instanceProfile!(item.id, target)),
+  });
   const { state, update: setState, subscribe } = factory<SidecarsState>({
     addition: { url: "", label: "" },
-    list: initial.map((item) => ({
-      ...item,
-      status: "connecting",
-      harness: "connecting",
-      capabilities: [],
-    })),
+    list: initial.map(initialSidecar),
   });
   const connections = new Map<string, SidecarConnection>();
   const specs = new Map(initial.map((spec) => [spec.id, spec]));
@@ -153,17 +167,22 @@ export function createSidecars(
     });
     return Promise.reject(failure);
   };
-  const persist = () =>
-    storage?.setItem(
-      "otk.sidecars",
-      JSON.stringify(
-        [...specs.values()].filter((spec) => spec.id !== LOCAL_SIDECAR),
-      ),
+  const persist = () => {
+    const bytes = JSON.stringify(
+      [...specs.values()].filter((spec) => spec.id !== LOCAL_SIDECAR),
     );
+    tryStorageOperation(() => storage?.setItem("otk.sidecars", bytes));
+  };
   const install = (spec: SidecarSpec) => {
     const connection = new SidecarConnection(
       spec.baseUrl,
       {
+        continuity(value) {
+          setState((draft) => {
+            const item = draft.list.find((item) => item.id === spec.id);
+            if (item) item.continuity = value;
+          });
+        },
         defaults(value) {
           setState((draft) => {
             const item = draft.list.find((item) => item.id === spec.id);
@@ -175,6 +194,7 @@ export function createSidecars(
             const item = draft.list.find((item) => item.id === spec.id);
             if (item) {
               item.status = status;
+              delete item.attaching;
               if (status === "connected") {
                 item.connectionVersion = (item.connectionVersion ?? 0) + 1;
               }
@@ -186,19 +206,24 @@ export function createSidecars(
             }
           });
         },
+        harnesses(value) {
+          setState((draft) => {
+            const item = draft.list.find((item) => item.id === spec.id);
+            if (item) {
+              item.roster = value;
+              const primary = instance(value)!;
+              item.capabilities = primary.capabilities;
+              item.harness = primary.status;
+            }
+          });
+        },
         frame(frame) {
           if (frame.t === "welcome") {
             setState((draft) => {
               const item = draft.list.find((item) => item.id === spec.id);
               if (item) {
-                item.capabilities = [...welcomeCapabilities(frame)];
+                if (frame.viewAcknowledgements) item.attaching = true;
               }
-            });
-          }
-          if (frame.t === "harness") {
-            setState((draft) => {
-              const item = draft.list.find((item) => item.id === spec.id);
-              if (item) item.harness = frame.state;
             });
           }
           return onFrame(spec.id, frame);
@@ -218,7 +243,10 @@ export function createSidecars(
           reload: options.connection?.reload,
           afterRender: options.connection?.afterRender,
           policy: options.connection?.policy,
+          retireRequestDisclosures: options.connection
+            ?.retireRequestDisclosures,
           requests: {
+            reconcileStorage: options.connection?.requests?.reconcileStorage,
             sidecarId: spec.id,
             serverLabel: spec.label,
             sessionTitle: (id) => options.sessionTitle?.(spec.id, id),
@@ -314,12 +342,7 @@ export function createSidecars(
         specs.set(spec.id, spec);
         install(spec);
         setState((draft) => {
-          draft.list.push({
-            ...spec,
-            status: "connecting",
-            harness: "connecting",
-            capabilities: [],
-          });
+          draft.list.push(initialSidecar(spec));
         });
         queueMicrotask(persist);
         await connections.get(spec.id)?.connect(result.auth);

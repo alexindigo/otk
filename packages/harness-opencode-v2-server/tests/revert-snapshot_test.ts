@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import { assertEquals, assertRejects } from "@std/assert";
+import { HarnessError } from "@otk/harness";
 import { Transcript } from "../transcript.ts";
 import { factsFrom, scalarMessage } from "../transcript-reads.ts";
 import type { V2Client } from "../client.ts";
@@ -29,7 +31,7 @@ function fixture(revert?: NativeSession["revert"]) {
       message: {
         get: (input: { messageID: string }) => {
           reads.push(input.messageID);
-          t.replay.publish(id, {
+          t.publication.publish(id, {
             op: "message.remove",
             messageID: "unrelated",
           });
@@ -50,6 +52,7 @@ function fixture(revert?: NativeSession["revert"]) {
   } as unknown as V2Client;
   const policy: MessagePolicy = {
     prefetchms: 1000,
+    bridgepages: 4,
     prefetchbytes: 1000,
     coolms: 1000,
     preloadms: 1000,
@@ -61,6 +64,7 @@ function fixture(revert?: NativeSession["revert"]) {
     retryms: 100,
   };
   const t = new Transcript({
+    publication: testPublication(),
     client: () => client,
     policy,
     content() {},
@@ -90,7 +94,11 @@ Deno.test("V2 scoped archive reads only requested bodies and validates without b
     assertEquals(validation.items, []);
     assertEquals(validation.revisions, { p: 0 });
     assertEquals(reads, ["p"]);
-    t.replay.publish(id, { op: "part.remove", messageID: "p", partID: "text" });
+    t.publication.publish(id, {
+      op: "part.remove",
+      messageID: "p",
+      partID: "text",
+    });
     const changed = await t.snapshot(id, undefined, signal, {
       messageIDs: ["p"],
       validate: true,
@@ -140,6 +148,25 @@ Deno.test("a cold V2 witness-only snapshot reads the staged boundary without acq
     assertEquals(validation.session.revert?.boundaryID, "p");
     assertEquals(validation.items, []);
     assertEquals(validation.revisions, { p: 0 });
+  } finally {
+    await t.stop();
+  }
+});
+
+Deno.test("V2 single-body history does not fall back to reconstructing missing context", async () => {
+  const { t, id, reads, scans } = fixture({ messageID: "p" });
+  try {
+    const error = await assertRejects(
+      () =>
+        t.snapshot(id, undefined, undefined, {
+          messageIDs: ["p"],
+          bodyOnly: true,
+        }),
+      HarnessError,
+    );
+    assertEquals(error.code, "unsupported");
+    assertEquals(reads, []);
+    assertEquals(scans(), 0);
   } finally {
     await t.stop();
   }

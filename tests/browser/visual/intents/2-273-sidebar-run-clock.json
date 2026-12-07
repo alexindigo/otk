@@ -1,0 +1,15 @@
+{
+  "issue": "2.273",
+  "frames": {
+    "sidebar-run-clock@1280": {
+      "sidebar": {
+        "expect": "The green project row shows only the muted duration (now), without the Run prefix."
+      }
+    },
+    "sidebar-run-clock@600": {
+      "sidebar": {
+        "expect": "The compact green project row shows only the muted duration (now), without the Run prefix."
+      }
+    }
+  }
+}

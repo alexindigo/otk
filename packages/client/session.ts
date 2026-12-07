@@ -38,6 +38,10 @@ export interface Selection {
   sidecarId: string;
   sessionID: string;
   rootID?: string;
+  /** An authoritative tombstone admits orientation metadata, never bodies. */
+  metadataOnly?: true;
+  /** The accepted route already has task ownership proof, even before the replica. */
+  taskMember?: true;
 }
 export function route(hash: string): Selection | undefined {
   const parts = hash.match(/^#\/([^/]+)\/([^/]+)(?:\/([^/]+))?$/);
@@ -62,23 +66,24 @@ export function hashFor(selection: Selection): string {
     selection.rootID ? encodeURIComponent(selection.rootID) + "/" : ""
   }${encodeURIComponent(selection.sessionID)}`;
 }
-export type SessionState = Pick<
-  TranscriptState,
-  | "view"
-  | "catalogReady"
-  | "deleted"
-  | "selection"
-  | "info"
-  | "clock"
-  | "latestPrompt"
-  | "siblings"
-  | "content"
-  | "loading"
-  | "paging"
-  | "exhausted"
-  | "continuity"
-  | "error"
->;
+export type SessionState =
+  & Pick<
+    TranscriptState,
+    | "view"
+    | "catalogReady"
+    | "deleted"
+    | "selection"
+    | "info"
+    | "clock"
+    | "latestPrompt"
+    | "content"
+    | "loading"
+    | "paging"
+    | "exhausted"
+    | "continuity"
+    | "error"
+  >
+  & { presence?: TranscriptState["presence"] };
 export interface ClientSession {
   state: SessionState;
   readonly models: ModelCatalogOwner | undefined;
@@ -93,6 +98,7 @@ export interface ClientSession {
     listener: (part: ToolPart) => void,
   ): () => void;
   open(selection?: Selection): void;
+  created(sidecarId: string, receipt: ContentSession): void;
   demand(value: TranscriptDemand): void;
   refetch(): Promise<void>;
   receive(sidecarId: string, frame: ServerFrame): void;
@@ -116,10 +122,13 @@ export function createSession(
     | { directory: DirectoryCatalogLease; frecency: FrecencyCatalogLease }
     | undefined,
   entities?: (server: string) => import("./entity-state.ts").EntityStateStore,
+  disclosures?: import("./disclosure.ts").Disclosures,
+  retireTranscriptScope?: (scope: string) => void,
+  reportOperation?: import("./failure-features.ts").OperationReportPort,
 ): ClientSession {
   const store = factory<SessionState>({
     content: emptyContent(),
-    siblings: [],
+    presence: "unknown",
     loading: false,
     paging: false,
     exhausted: false,
@@ -130,6 +139,7 @@ export function createSession(
     connection,
     factory,
     (t) => entry(t.sidecarId, t.sessionID),
+    reportOperation,
   );
   const transcripts = createTranscripts({
     connection,
@@ -137,6 +147,9 @@ export function createSession(
     factory,
     changes: metadataChanges,
     entities,
+    disclosures,
+    retireScope: retireTranscriptScope,
+    reportOperation,
   });
   let selected: Selection | undefined, resource: TranscriptOwner | undefined;
   let release: (() => void) | undefined,
@@ -156,11 +169,12 @@ export function createSession(
     const deleted = data?.deleted;
     store.update((draft) => {
       draft.selection = selected;
-      draft.catalogReady = !selected || !waitForIndex ||
-        indexed.has(selected.sidecarId) || !!data;
+      draft.catalogReady = !selected || (!selected.metadataOnly &&
+        (!waitForIndex || indexed.has(selected.sidecarId) || !!data));
       draft.view = deleted ? "deleted" : "content";
       draft.deleted = deleted ? data : undefined;
       if (deleted) {
+        draft.presence = "unknown";
         draft.info = {
           id: data.id,
           directory: data.directory,
@@ -178,25 +192,24 @@ export function createSession(
         draft.clock = undefined;
         draft.latestPrompt = undefined;
         draft.error = undefined;
-        draft.siblings = [];
       } else if (resource) {
         const value = resource.state;
+        draft.presence = value.presence;
         draft.info = value.info;
         draft.clock = value.clock;
         draft.latestPrompt = value.latestPrompt;
         draft.content = value.content;
-        draft.siblings = value.siblings;
         draft.loading = value.loading;
         draft.paging = value.paging;
         draft.exhausted = value.exhausted;
         draft.continuity = value.continuity;
         draft.error = value.error;
       } else {
+        draft.presence = "unknown";
         draft.info = undefined;
         draft.clock = undefined;
         draft.latestPrompt = undefined;
         draft.content = emptyContent();
-        draft.siblings = [];
         draft.loading = !!selected;
         draft.paging = false;
         draft.exhausted = false;
@@ -211,15 +224,22 @@ export function createSession(
   const bind = () => {
     if (stopped) return;
     const data = selected && entry(selected.sidecarId, selected.sessionID);
-    const ready = selected && !data?.deleted &&
+    const ready = selected && !selected.metadataOnly && !data?.deleted &&
       (!waitForIndex || indexed.has(selected.sidecarId) || data);
-    if (!ready) {
+    // A new index baseline can temporarily hide data for the same selected
+    // session. Keep its borrowed ports alive; their own generation fences
+    // handle the reconnect. Retire them only when this selection actually ends.
+    if (!selected || selected.metadataOnly || data?.deleted) {
       models?.dispose();
       models = undefined;
       releaseCatalog();
     }
     const value = external
-      ? { ...external, selected: ready ? external.selected : undefined }
+      ? {
+        ...external,
+        sessions: selected?.metadataOnly ? [] : external.sessions,
+        selected: ready ? external.selected : undefined,
+      }
       : {
         scope: selected
           ? {
@@ -309,7 +329,14 @@ export function createSession(
       // Route orientation can change after hierarchy acquisition without a new
       // transcript identity. Keep navigation's accepted selection authoritative,
       // but do not release/reacquire the same session's bodies or catalogs.
-      if (value?.rootID !== selected?.rootID) {
+      if (value?.metadataOnly !== selected?.metadataOnly) {
+        selected = value;
+        if (external) external = { ...external, selected: value };
+        bind();
+      } else if (
+        value?.rootID !== selected?.rootID ||
+        value?.taskMember !== selected?.taskMember
+      ) {
         selected = value;
         if (external) external = { ...external, selected: value };
         sync();
@@ -330,6 +357,7 @@ export function createSession(
   };
   return {
     state: store.state,
+    created: transcripts.created,
     usage,
     transcripts,
     get transcript() {

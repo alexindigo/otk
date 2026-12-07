@@ -1,18 +1,72 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { ClientTabs, CommandHub, TaskActions } from "@otk/client";
-import type { TaskRecord } from "@otk/protocol";
+import type { FailureFacts, TaskRecord } from "@otk/protocol";
+
+export function chooseSessionTask(input: {
+  source?: string;
+  sessionID: string;
+  title: string;
+  destination: { kind: "task"; id: string } | { kind: "discovered" } | {
+    kind: "new";
+  };
+  actions: Partial<Pick<TaskActions, "move" | "addToNewTask" | "addToTask">>;
+  signal: AbortSignal;
+  added(task: TaskRecord): void;
+  follow(task: TaskRecord | null): void | Promise<void>;
+}): Promise<void> {
+  const { source, sessionID, destination, actions, title } = input;
+  const result = source
+    ? actions.move?.({
+      id: source,
+      sessionID,
+      destination: destination.kind === "new"
+        ? { ...destination, name: title }
+        : destination,
+    })
+    : destination.kind === "new"
+    ? actions.addToNewTask?.(sessionID, title)
+    : destination.kind === "task"
+    ? actions.addToTask?.(sessionID, destination.id)
+    : undefined;
+  return Promise.resolve(result).then((task) => {
+    if (input.signal.aborted) return;
+    if (!source && task) input.added(task);
+    return input.follow(task ?? null);
+  });
+}
 
 /** Task control handlers outlive any particular menu or button presentation. */
 export function createTaskControls(ports: {
   commands: Pick<CommandHub, "run">;
+  reportOperation?(
+    cause: unknown,
+    facts: FailureFacts,
+    options: { taskID?: string },
+  ): void;
   signal: AbortSignal;
-  actions(): TaskActions;
+  actions(): Pick<
+    TaskActions,
+    "create" | "rename" | "reorder" | "close" | "add"
+  >;
   model(): ClientTabs;
   tasks(): readonly TaskRecord[];
   project?(): { sidecarId: string; directory: string };
   onEmpty(): boolean;
+  onOpen?(sessionID: string): boolean | Promise<boolean> | undefined;
 }) {
   return {
+    run(
+      action: Promise<unknown>,
+      actionLabel: string,
+      taskID?: string,
+      sessionID?: string,
+    ) {
+      const project = ports.project?.();
+      const target = project && { ...project, sessionID };
+      void action.catch((cause) =>
+        ports.reportOperation?.(cause, { actionLabel, target }, { taskID })
+      );
+    },
     pin: (id: string) => ports.model().pin(id),
     rename(task?: TaskRecord) {
       const actions = ports.actions(),
@@ -33,9 +87,13 @@ export function createTaskControls(ports: {
                 !signal.aborted && ports.model() === model &&
                 await model.taskReady(created.id, signal) &&
                 !signal.aborted &&
-                ports.model() === model && ports.onEmpty()
+                ports.model() === model && (created.sessions[0]
+                  ? await ports.onOpen?.(created.sessions[0])
+                  : ports.onEmpty())
               ) {
-                model.select({ kind: "task", id: created.id });
+                if (!created.sessions[0]) {
+                  model.select({ kind: "task", id: created.id });
+                }
               }
             }
           },

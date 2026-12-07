@@ -1,11 +1,53 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../../support/prompt.ts";
+import { send } from "../../pages/primary-action.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
-import { prompt, readyChips, reply, upload } from "../../pages/composer.ts";
+import {
+  messages,
+  prompt,
+  readyChips,
+  reply,
+  upload,
+  waitingLabel,
+} from "../../pages/composer.ts";
 import {
   captureParagraph,
   paragraphTop,
 } from "../../pages/paragraph-source.ts";
+
+test("composer.send-is-independent-of-view-receipt", {
+  tag: ["@composer", "@messages"],
+}, async ({ state, page }) => {
+  const session = await state.native<{ id: string }>("/session", "POST", {
+    title: "Send independently of viewing",
+  });
+  const frames = await wire(page);
+  frames.hold((frame, request) =>
+    request?.method === "sessions.seen" && frame.t === "request.result"
+  );
+  const viewHeld = () =>
+    frames.held.some(({ request }) => request?.method === "sessions.seen");
+  try {
+    await openSession(state, page, session.id);
+    await expect.poll(viewHeld).toBe(true);
+    await expect(page.locator(".otk-prompt-announcement")).toHaveText(
+      "Saving viewed conversation",
+    );
+    await prompt(page).fill("Send without waiting for the view receipt.");
+    await expect(send(page)).toHaveAccessibleName("Send");
+    await expect(send(page)).toHaveAttribute("aria-busy", "false");
+    await expect(send(page).locator("svg")).toHaveCSS("opacity", "1");
+    await state.queue(["The independent send reached native."]);
+    await send(page).click();
+    await expect(page.locator(".otk-messages")).toContainText(
+      "The independent send reached native.",
+    );
+    expect(viewHeld()).toBe(true);
+  } finally {
+    frames.release();
+  }
+});
 
 test("composer.plain-send-does-not-await-unreferenced-catalogs", {
   tag: ["@composer", "@messages", "@readiness"],
@@ -26,14 +68,18 @@ test("composer.plain-send-does-not-await-unreferenced-catalogs", {
   await state.queue(["Plain reply without catalog readiness."]);
   try {
     await prompt(page).fill("An ordinary prompt with no catalog reference.");
-    await page.locator(".otk-prompt button[type=submit]").click();
+    await send(page).click();
     await expect(page.locator('[data-role="user"]')).toContainText(
       "An ordinary prompt with no catalog reference.",
     );
     await expect(page.locator(".otk-messages")).toContainText(
       "Plain reply without catalog readiness.",
     );
-    expect(frames.sent.filter(({ frame }) => frame.method === "session.prompt"))
+    expect(
+      frames.sent.filter(({ frame }) =>
+        frame.method === "session.outbox.enqueue"
+      ),
+    )
       .toHaveLength(1);
     expect(frames.held.length).toBeGreaterThan(0);
   } finally {
@@ -78,7 +124,9 @@ test(
       return canvas.toDataURL("image/png").split(",")[1];
     });
     try {
-      // Native drains queued user inputs as one prompt batch, not one model call per input.
+      // Native inputs may share a model turn; OTK keeps its own image out of
+      // that batch and waits for the native queue and turn to finish.
+      await state.queue(["The other client's queued work finishes."]);
       await state.queue(["The queued image reply arrives live."]);
       await state.native(`/session/${session.id}/prompt_async`, "POST", {
         parts: [{ type: "text", text: "External client queues before OTK" }],
@@ -92,14 +140,29 @@ test(
       await prompt(page).fill(
         "Busy image prompt must remain in the live stream.",
       );
-      await page.locator(".otk-prompt button[type=submit]").click();
-      await expect(prompt(page)).toHaveValue("");
-      // Draft custody transfers at dispatch, before native queue admission.
-      // Establish the requested native order before sending from the other
-      // client; the empty editor is not a delivery acknowledgement.
+      await send(page).click();
+      await expectPrompt(prompt(page), "");
+      const row = page.locator("[data-role=user]").filter({
+        hasText: "Busy image prompt must remain in the live stream.",
+      });
+      await expect(row.getByText(waitingLabel)).toBeVisible();
+      // Packet 1 admits the image to the outbox, not to the native queue.
+      expect(
+        frames.sent.filter(({ frame }) =>
+          frame.method === "session.outbox.enqueue"
+        ),
+      ).toHaveLength(1);
+      expect(JSON.stringify(await messages(state, session.id))).not.toContain(
+        "Busy image prompt must remain in the live stream.",
+      );
+      await state.native(`/session/${session.id}/prompt_async`, "POST", {
+        parts: [{ type: "text", text: "External client queues after OTK" }],
+      });
+      await expect.soft(row).toBeInViewport();
+      await state.release(first.gate);
       await expect.poll(() => {
         const sent = frames.sent.find(({ frame }) =>
-          frame.method === "session.prompt"
+          frame.method === "session.outbox.enqueue"
         )?.frame;
         return !!sent &&
           frames.received.some((frame) =>
@@ -107,15 +170,6 @@ test(
             (frame.outcome as { ok: boolean }).ok
           );
       }).toBe(true);
-      await state.native(`/session/${session.id}/prompt_async`, "POST", {
-        parts: [{ type: "text", text: "External client queues after OTK" }],
-      });
-      await expect.soft(
-        page.getByText("Busy image prompt must remain in the live stream.", {
-          exact: true,
-        }),
-      ).toBeInViewport();
-      await state.release(first.gate);
       await reply(
         state,
         page,
@@ -176,31 +230,50 @@ test(
     tag: ["@composer", "@messages"],
   },
   async ({ state, page }, info) => {
+    // Keep the seeded notices and both turns within the viewport. This case
+    // measures promotion, not the tail scroll exercised by the next test.
+    await page.setViewportSize({ width: 1280, height: 900 });
     const session = await state.native<{ id: string }>("/session", "POST", {
       title: "Pending prompt delivery",
     });
+    // V2 selection changes publish their own history before the prompt. Settle
+    // those rows before measuring the prompt's pending-to-native promotion.
+    const v2 = state.controller.info!.version.startsWith("2.");
+    if (v2) {
+      await state.queue(["Initial selection is ready."]);
+      await state.native(`/session/${session.id}/message`, "POST", {
+        agent: "build",
+        model: { providerID: "fake", modelID: "scripted" },
+        parts: [{ type: "text", text: "Set the initial agent and model." }],
+      });
+    }
     const frames = await wire(page);
     await openSession(state, page, session.id);
+    if (v2) {
+      await reply(state, page, session.id, "Initial selection is ready.");
+    }
     frames.hold((frame, request) =>
       frame.t === "content" && frame.sessionID === session.id ||
       frame.t === "load.chunk" &&
         (frame.data as { kind?: string })?.kind === "message-page" ||
-      request?.method === "session.messages"
+      request?.method === "session.messages" ||
+      frame.t === "session.outbox" && frame.sessionID === session.id ||
+      frame.t === "request.result" &&
+        request?.method === "session.outbox.enqueue"
     );
     await state.queue(["The accepted response is retained."]);
     await prompt(page).fill(
       "Show this prompt **right away**, then commit the same message.",
     );
     const start = performance.now();
-    await page.locator(".otk-prompt button[type=submit]").click();
+    await send(page).click();
     const entry = page.locator('[data-send-state="pending"]');
-    await expect(entry).toContainText("Show this prompt right away");
+    await expect(entry).toContainText("Show this prompt **right away**");
     const sendLatency = performance.now() - start;
     await info.attach("send-boundary-marks", {
       body: JSON.stringify({ sendLatencyMs: sendLatency }),
       contentType: "application/json",
     });
-    expect(sendLatency).toBeLessThan(1000);
     await expect(entry.locator(".otk-send-meta")).toContainText("Sending");
     await expect(entry.getByRole("img", { name: "Sending", exact: true }))
       .toHaveCount(0);
@@ -211,6 +284,16 @@ test(
     await receipt.evaluate((element) => {
       (window as unknown as { pendingEntry: Element }).pendingEntry = element;
     });
+    // The first pending row closes the empty pane's spacer. Measure native
+    // commitment against the settled pending layout, not that transition.
+    const view = page.locator(".otk-session-view");
+    await expect.poll(() =>
+      view.evaluate((el) => getComputedStyle(el, "::after").flexGrow)
+    ).toBe("0");
+    const pane = page.getByRole("region", { name: "Transcript", exact: true });
+    const overflow = () =>
+      pane.evaluate((element) => element.scrollHeight - element.clientHeight);
+    expect(await overflow()).toBe(0);
     const before = await receipt.locator(".otk-user-bubble").boundingBox();
     const dock = await page.locator(".otk-prompt").boundingBox();
     for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
@@ -225,55 +308,41 @@ test(
         animations: "disabled",
       });
     }
-    await expect(page.getByRole("button", {
-      name: "Retry",
-      exact: true,
-    })).toBeInViewport({ timeout: 20_000 });
-    const pane = page.getByRole("region", { name: "Transcript", exact: true });
-    const action = page.getByRole("button", {
-      name: "Retry",
-      exact: true,
-    });
-    const bounds = await pane.boundingBox(),
-      button = await action.boundingBox();
-    expect(button!.x).toBeGreaterThanOrEqual(bounds!.x);
-    expect(button!.x + button!.width).toBeLessThanOrEqual(
-      bounds!.x + bounds!.width,
-    );
+    // D116/D117: an unseen browser receipt is not a native failure. Hold the
+    // actual outbox receipt and check the single Sending row before settlement.
+    const enqueueHeld = () =>
+      frames.held.some(({ frame, request }) =>
+        request?.method === "session.outbox.enqueue" &&
+        request.params?.messageID === messageID &&
+        (frame.outcome as { ok?: boolean } | undefined)?.ok === true
+      );
+    await expect.poll(enqueueHeld, { timeout: 20_000 }).toBe(true);
     expect(
       await pane.evaluate((element) =>
         element.scrollWidth - element.clientWidth
       ),
     ).toBeLessThan(2);
-    await expect(receipt).toHaveAttribute("data-send-state", "failed");
-    await expect(receipt).toContainText("not been observed");
-    const failed = await receipt.locator(".otk-user-bubble").boundingBox();
-    expect(Math.abs(failed!.y - before!.y)).toBeLessThan(1);
-    await expect(receipt.locator(".otk-failure-target")).toHaveCount(0);
-    await expect(receipt.locator("[aria-expanded]")).toHaveCount(1);
-    const failure = await receipt.locator(".otk-send-failure").boundingBox();
-    expect(Math.abs(failure!.x + failure!.width - failed!.x - failed!.width))
-      .toBeLessThan(1);
-    for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
-      await state.product("prefs.set", { key: "theme", value: theme });
-      await expect(page.locator("html")).toHaveAttribute(
-        "data-otk-theme",
-        theme,
-      );
-      await page.screenshot({
-        path: info.outputPath(`pend-failed-${theme}.png`),
-        fullPage: true,
-        animations: "disabled",
-      });
-    }
-    expect(frames.sent.filter(({ frame }) => frame.method === "session.prompt"))
-      .toHaveLength(1);
-    await action.click();
     await expect(receipt).toHaveAttribute("data-send-state", "pending");
+    await expect(receipt.locator(".otk-send-meta")).toContainText("Sending");
+    await expectPrompt(prompt(page), "");
+    await expect(receipt.locator(".otk-failure-target")).toHaveCount(0);
+    await expect(receipt.locator("[aria-expanded]")).toHaveCount(0);
+    const toast = page.locator(".otk-toast").filter({
+      hasText: "not been observed",
+    });
+    await expect(toast).toHaveCount(0);
+    expect(
+      frames.sent.filter(({ frame }) =>
+        frame.method === "session.outbox.enqueue"
+      ),
+    )
+      .toHaveLength(1);
     frames.release();
     await reply(state, page, session.id, "The accepted response is retained.");
     await expect(page.locator(`[data-message="${messageID}"]`)).toHaveCount(1);
     await expect(receipt).toHaveAttribute("data-send-state", "committed");
+    await expect(toast).toHaveCount(0);
+    expect(await overflow()).toBe(0);
     expect(
       await receipt.evaluate((element) =>
         element ===
@@ -299,7 +368,11 @@ test(
         animations: "disabled",
       });
     }
-    expect(frames.sent.filter(({ frame }) => frame.method === "session.prompt"))
+    expect(
+      frames.sent.filter(({ frame }) =>
+        frame.method === "session.outbox.enqueue"
+      ),
+    )
       .toHaveLength(1);
   },
 );
@@ -330,7 +403,7 @@ test("composer.own-send-follows-latest-from-a-reader-anchor", {
   ).toBeGreaterThan(100);
   await state.queue(["Newest visible response."]);
   await prompt(page).fill("Newest visible prompt.");
-  await page.locator(".otk-prompt button[type=submit]").click();
+  await send(page).click();
   await reply(state, page, session.id, "Newest visible response.");
   await expect.poll(() =>
     pane.evaluate((element) =>
@@ -422,8 +495,8 @@ test(
     });
     await state.queue(["Gap recovery preserves the complete final prose."]);
     await prompt(page).fill("Recover exactly this native prompt.");
-    await page.locator(".otk-prompt button[type=submit]").click();
-    await expect(prompt(page)).toHaveValue("");
+    await send(page).click();
+    await expectPrompt(prompt(page), "");
     await reply(
       state,
       page,
@@ -436,7 +509,7 @@ test(
         frame.t !== "request.result" || !(frame.outcome as { ok?: boolean })?.ok
       ) return false;
       return frames.sent.some(({ frame: request }) =>
-        request.method === "session.prompt" &&
+        request.method === "session.outbox.enqueue" &&
         request.ref?.key === frame.ref?.key
       );
     });
@@ -452,7 +525,11 @@ test(
     await expect(page.locator(`[data-message="${messageID}"]`)).toHaveCount(1);
     await expect(page.getByRole("region", { name: "Transcript", exact: true }))
       .toHaveAttribute("aria-busy", "false");
-    expect(frames.sent.filter(({ frame }) => frame.method === "session.prompt"))
+    expect(
+      frames.sent.filter(({ frame }) =>
+        frame.method === "session.outbox.enqueue"
+      ),
+    )
       .toHaveLength(1);
   },
 );

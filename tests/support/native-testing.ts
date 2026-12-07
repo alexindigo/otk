@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 /** Native selection for non-browser consumers; protocol shapes stay at this seam. */
+import { testPublication } from "./transcript-publication.ts";
 import type { Harness } from "@otk/harness";
 import {
   OpencodeV1Adapter,
@@ -116,11 +117,11 @@ export function nativeHarness(native: TestNative): Harness {
       serviceFile: native.serviceFile,
       harness: settings.harness,
       messages: settings.messages,
-    })
+    }, testPublication(settings.messages))
     : new OpencodeV1Adapter({
       ...settings,
       harness: { ...settings.harness, url: native.url, db: native.db },
-    });
+    }, testPublication());
 }
 export async function startHarness(harness: Harness): Promise<void> {
   await harness.core.start({
