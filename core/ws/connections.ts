@@ -30,6 +30,7 @@ import type {
   RequestEvent,
   RequestRef,
   ServerFrame,
+  TranscriptInvalidation,
   ViewLease,
 } from "@otk/protocol";
 import { type Harness, type HarnessCore, HarnessError } from "@otk/harness";
@@ -43,6 +44,7 @@ import type { RequestCoordinator } from "../requests/coordinator.ts";
 import { startupFramePhase, type StartupPhase } from "../startup-phases.ts";
 import { ExecutionFailure, publicFailure } from "../requests/failures.ts";
 import type { InstanceRuntime } from "../instances.ts";
+import type { SessionAdmission } from "../index/ownership.ts";
 import { layoutCommits } from "../features/layout-commits.ts";
 
 interface Connection {
@@ -261,6 +263,23 @@ export class Connections {
   }
   broadcast(frame: ServerFrame): void {
     this.#fanout(frame, (c) => c.welcomed);
+  }
+  transcriptInvalidated(
+    admission: SessionAdmission,
+    value: TranscriptInvalidation,
+  ): void {
+    const demanded = value.sessionID === undefined
+      ? this.#counts.keys()
+      : [value.sessionID];
+    for (const sessionID of demanded) {
+      if (!admission.owns(sessionID)) continue;
+      this.#fanout({
+        t: "transcript.invalidated",
+        instanceID: admission.instanceID,
+        sessionID,
+        version: value.version,
+      }, (c) => c.welcomed && c.sessions.has(sessionID));
+    }
   }
   #fanout(
     frame: ServerFrame,

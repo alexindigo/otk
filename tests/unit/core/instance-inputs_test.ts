@@ -104,6 +104,7 @@ test("equal native input IDs route by their issued owner, and location forms agg
   const ops: unknown[] = [];
   const connections = {
     broadcast() {},
+    transcriptInvalidated() {},
     content(_id: string, event: unknown) {
       ops.push(event);
     },
