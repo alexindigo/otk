@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
+import Link from "./Link.tsx";
 import type { FailurePresentation, Feedback } from "@otk/client";
 import { type Element, Show } from "solid-js";
 import Disclosure from "./Disclosure.tsx";
@@ -248,17 +249,15 @@ export default function FailureContent(
                             </span>
                           }
                         >
-                          <a
+                          <Link
                             class="otk-failure-target otk-control-label"
                             href={props.failure.target.href}
-                            {...tooltip(
-                              `Failure target ${
-                                props.failure.target.label ?? ""
-                              } - open the linked session or resource.`,
-                            )}
+                            description={`Failure target ${
+                              props.failure.target.label ?? ""
+                            } - open the linked session or resource.`}
                           >
                             {props.failure.target.label}
-                          </a>
+                          </Link>
                         </Show>
                       </Show>
                     </>

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { tooltip } from "./tooltip.ts";
 import "./Blocks.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
 import {
@@ -19,6 +18,7 @@ import type { Block, Inline, PendingMarkdown } from "@otk/protocol";
 import { hrefPath, pathSegments, textRuns } from "@otk/client";
 import CodeBlock from "./CodeBlock.tsx";
 import InlineImage from "./InlineImage.tsx";
+import Link from "./Link.tsx";
 import TaskMarker from "./TaskMarker.tsx";
 import { ContentWindow } from "./VirtualList.tsx";
 import PathLink, { PathContext } from "./PathLink.tsx";
@@ -179,15 +179,14 @@ function LinkInline(props: InlineProps<"link">) {
       when={context && !context.inLink &&
         hrefPath(props.item.href, context.style)}
       fallback={
-        <a
-          {...tooltip("Link - open this destination in a new tab.")}
+        <Link
+          description="Link - open this destination in a new tab."
           class="otk-prose-link"
           href={safeHref(props.item.href)}
-          target="_blank"
-          rel="noopener noreferrer"
+          newTab
         >
           {label()}
-        </a>
+        </Link>
       }
     >
       {(mention) => <PathLink mention={mention()}>{label()}</PathLink>}
