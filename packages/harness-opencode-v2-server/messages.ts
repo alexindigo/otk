@@ -215,6 +215,7 @@ export class Messages {
   async inbox(
     id: string,
     signal: AbortSignal,
+    imageBudget?: number,
   ): Promise<InboxRead> {
     ids.decode(id);
     signal.throwIfAborted();
@@ -241,7 +242,7 @@ export class Messages {
       client.signal.throwIfAborted();
       return { state: "unsupported", diagnosticID: unsupported.diagnosticID };
     }
-    const reading = this.#inbox(id, signal, client);
+    const reading = this.#inbox(id, signal, client, imageBudget);
     const probe = reading.then(() => {}, () => {});
     this.#inboxProbe.set(client, probe);
     try {
@@ -256,13 +257,18 @@ export class Messages {
     id: string,
     signal: AbortSignal,
     client: V2Client,
+    imageBudget?: number,
   ): Promise<InboxRead> {
     try {
       const items = await client.read(
         (api) =>
           api.session.inbox.list({ sessionID: ids.decode(id) }, { signal }),
         signal,
-        "interactive",
+        imageBudget === undefined ? "interactive" : "bulk",
+        imageBudget === undefined
+          ? undefined
+          : (response) =>
+            boundImageResponse(response, imageEncodedLimit(imageBudget)),
       );
       return { state: "available", items };
     } catch (cause) {

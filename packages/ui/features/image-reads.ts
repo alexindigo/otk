@@ -15,8 +15,9 @@ export function imageRead(commands: CommandHub, source: ImageReadSource) {
   if (!reads) {
     scopes.set(
       commands,
-      reads = createImageReads(async ({ src }) => {
+      reads = createImageReads(async ({ src, attachment }) => {
         const response = await fetch(src, { credentials: "include" });
+        if (attachment && response.status === 404) return null;
         if (!response.ok) throw new Error("Image unavailable");
         const blob = await response.blob();
         if (!blob.type.startsWith("image/")) {
