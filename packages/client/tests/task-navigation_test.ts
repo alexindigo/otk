@@ -47,6 +47,10 @@ Deno.test("crumb snapshots preserve keys across reorder, shrink and empty rows a
       member: "other",
     });
     const view = navigation.current([trailCrumb("other")]);
+    assertEquals(
+      Object.is(view, navigation.current([trailCrumb("other")])),
+      true,
+    );
     const facts = (rows: typeof view.crumbs) =>
       rows.map((item) => [item.key, item.childOfPrevious, item.current]);
     assertEquals(facts(view.crumbs), [
@@ -55,7 +59,12 @@ Deno.test("crumb snapshots preserve keys across reorder, shrink and empty rows a
       ["helper", false, false],
       ["other", false, true],
     ]);
-    assertEquals(facts(view.visibleCrumbs(["root", "helper", "other"])), [
+    const visible = view.visibleCrumbs(["root", "helper", "other"]);
+    assertEquals(
+      Object.is(visible, view.visibleCrumbs(["root", "helper", "other"])),
+      true,
+    );
+    assertEquals(facts(visible), [
       ["root", false, false],
       ["helper", true, false],
       ["other", false, true],
