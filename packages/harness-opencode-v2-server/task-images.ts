@@ -161,7 +161,7 @@ export function sqlImageFacts(
 }
 
 export async function apiImageAttachment(
-  messages: Pick<Messages, "imageMessage" | "imageMedia">,
+  messages: Pick<Messages, "imageMessage" | "imageMedia" | "inbox">,
   nativeVersion: string,
   input: ImageAttachmentInput,
   budget: number,
@@ -169,25 +169,36 @@ export async function apiImageAttachment(
 ): Promise<HistoryAttachment[]> {
   const key = imageAttachmentKey(input.partID);
   if (!key) return [];
-  const message = await messages.imageMessage(
-    input.sessionID,
-    input.messageID,
-    budget,
-    signal,
-  );
+  const readMessage = () =>
+    messages.imageMessage(
+      input.sessionID,
+      input.messageID,
+      budget,
+      signal,
+    );
+  let message = await readMessage();
   signal.throwIfAborted();
-  if (!message || message.id !== input.messageID) return [];
-  // Prove session, then message item, then its hash and matching bytes.
-  if ("sessionID" in message) {
-    if (message.sessionID !== ids.decode(input.sessionID)) return [];
-  } else if (nativeVersion !== "2.2.6") {
-    // Only the pinned stock GET proves ownership without returning sessionID.
-    return [];
+  let queued: Record<string, unknown> | undefined;
+  if (!message && key.tool === undefined) {
+    const inbox = await messages.inbox(input.sessionID, signal, budget);
+    if (inbox.state === "available") {
+      const row = inbox.items.find((row) =>
+        row.id === input.messageID && row.type === "user" &&
+        row.sessionID === ids.decode(input.sessionID)
+      );
+      if (row) queued = record(row.payload);
+      // Promotion can atomically remove the inbox row after our first GET.
+      else message = await readMessage();
+    }
   }
+  signal.throwIfAborted();
+  if (message && !ownsImageMessage(message, nativeVersion, input)) return [];
   let item: Record<string, unknown>;
-  if (key.tool === undefined && message.type === "user") {
-    item = record(items(message.files)[key.ordinal]);
-  } else if (key.tool !== undefined && message.type === "assistant") {
+  if (key.tool === undefined && (queued || message?.type === "user")) {
+    item = record(
+      items(queued ? queued.files : record(message).files)[key.ordinal],
+    );
+  } else if (key.tool !== undefined && message?.type === "assistant") {
     const matches = items(message.content).map(record).filter((part) =>
       part.type === "tool" && part.id === key.tool
     );
@@ -205,6 +216,33 @@ export async function apiImageAttachment(
     createHash("sha256").update(new Uint8Array(bytes)).digest("hex") !== hash
   ) return [];
   return inlineImageAttachment(input, { ...item, data: encodeBase64(bytes) });
+}
+
+function ownsImageMessage(
+  message: NativeMessage,
+  version: string,
+  input: ImageAttachmentInput,
+): boolean {
+  if (message.id !== input.messageID) return false;
+  // Only the pinned stock GET proves ownership without returning sessionID.
+  return "sessionID" in message
+    ? message.sessionID === ids.decode(input.sessionID)
+    : version === "2.2.6";
+}
+
+function attachmentUserSelection(db: Pick<DatabaseSync, "prepare">): string {
+  const scope =
+    "session_id=(SELECT sid FROM owner) AND id=(SELECT mid FROM owner) AND type='user'";
+  const history = `WITH owner(sid,mid) AS (VALUES(?,?))
+    SELECT data FROM session_message WHERE ${scope}`;
+  const inbox = db.prepare(
+    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_inbox'",
+  ).get();
+  // Select both native states in one snapshot of the promotion transaction.
+  return inbox
+    ? `${history} UNION ALL
+    SELECT payload AS data FROM session_inbox WHERE ${scope}`
+    : history;
 }
 
 export function sqlImageAttachment(
@@ -226,10 +264,12 @@ export function sqlImageAttachment(
     ? db.prepare(
       bounded(
         `SELECT json_extract(f.value,'$.name') AS name,json_extract(f.value,'$.mime') AS mime,
-    json_extract(f.value,'$.uri') AS uri,json_extract(f.value,'$.data') AS data FROM (${selection}) m,
+    json_extract(f.value,'$.uri') AS uri,json_extract(f.value,'$.data') AS data FROM (${
+          attachmentUserSelection(db)
+        }) m,
     json_each(${
           json("m.data")
-        },'$.files') f WHERE m.type='user' AND f.key=? AND f.type='object'`,
+        },'$.files') f WHERE f.key=? AND f.type='object' LIMIT 1`,
       ),
     )
       .get(session, messageID, key.ordinal)

@@ -5,6 +5,8 @@ import { expect } from "../../fixtures/evidence.ts";
 import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
+import { openSession } from "../../fixtures/wire.ts";
+import { prompt } from "../../pages/attention.ts";
 import { revealAcquired, settledNativeReply } from "../../pages/transcript.ts";
 import {
   ending,
@@ -299,3 +301,126 @@ test(
       .toHaveCount(0);
   },
 );
+test("messages.sent-image-uses-stored-bytes-after-reload-and-in-second-tab", {
+  tag: "@messages",
+}, async ({ isolatedState: state, page }) => {
+  const name = "sent-from-downloads.png";
+  // Match the reported size class: the bytes cross a publication fragment.
+  const png = samplePng(600, 344, 1, "x".repeat(68_000));
+  const { home } = await state.controller.call<{ home: string }>(
+    "writeHomeFiles",
+    {
+      lease: state.lease.lease,
+      files: { [`Downloads/${name}`]: png.toString("base64") },
+    },
+  );
+  const { id } = await state.native<{ id: string }>("/session", "POST", {
+    title: "Sent attachment bytes",
+  });
+  await openSession(state, page, id);
+  const text = "Inspect the screenshot from Downloads";
+  await state.queue(["Screenshot received"]);
+  await page.locator('input[type="file"][aria-label="Attachments"]')
+    .setInputFiles(`${home}/Downloads/${name}`);
+  await prompt(page, text);
+  await expect(page.getByText("Screenshot received", { exact: true }))
+    .toBeVisible();
+
+  const messages = await state.product("session.messages", { sessionID: id });
+  if (!("items" in messages)) {
+    throw new Error("Transcript read was superseded");
+  }
+  const { items } = messages;
+  const attached = items.filter((message) => message.role === "user")
+    .flatMap((message) => message.parts).find((part) => part.kind === "file");
+  expect(attached?.picture?.partID).toBe("file:0");
+  expect(attached?.path).toBeUndefined();
+  const endpoint = new URL("/api/inline-image", state.url);
+  endpoint.search = new URLSearchParams({
+    session: id,
+    message: attached!.picture!.messageID,
+    part: "file:0",
+  }).toString();
+  const response = await page.request.get(endpoint.href);
+  const status = response.status();
+  expect(status, status === 200 ? "Image route" : await response.text()).toBe(
+    200,
+  );
+  expect(await response.body()).toEqual(png);
+
+  const expectSent = async (view: Page) => {
+    const bubble = view.getByRole("region", {
+      name: "Transcript",
+      exact: true,
+    });
+    await expect(bubble.getByRole("img", { name, exact: true }))
+      .toHaveJSProperty("naturalWidth", 600);
+    await expect(bubble.getByText("Image unavailable", { exact: true }))
+      .toHaveCount(0);
+  };
+  await expectSent(page);
+  await page.reload();
+  await expectSent(page);
+  const second = await page.context().newPage();
+  try {
+    await second.goto(page.url());
+    await expectSent(second);
+  } finally {
+    await second.close();
+  }
+  if (id.startsWith("opcv2-")) {
+    const { gate } = await state.queue(["Held reply"], "held");
+    try {
+      await state.native(`/session/${id}/prompt_async`, "POST", {
+        parts: [{ type: "text", text: "Keep the provider busy" }],
+      });
+      await expect.poll(async () =>
+        (await state.observe<{ active: number }>()).active
+      )
+        .toBe(1);
+      await state.queue(["Queued image received"]);
+      const queuedName = "queued-screenshot.png";
+      await state.native(`/session/${id}/prompt_async`, "POST", {
+        parts: [{ type: "text", text: "Inspect the queued screenshot" }, {
+          type: "file",
+          filename: queuedName,
+          url: `data:image/png;base64,${png.toString("base64")}`,
+        }],
+      });
+      let queuedID = "";
+      await expect.poll(async () => {
+        const rows = await state.native<{ id: string; type: string }[]>(
+          `/session/${id}/inbox`,
+        );
+        return queuedID = rows.find((row) => row.type === "user")?.id ?? "";
+      }).not.toBe("");
+      endpoint.searchParams.set("message", queuedID);
+      const queued = await page.request.get(endpoint.href);
+      expect(
+        queued.status(),
+        "The exact attachment is readable before native promotion",
+      )
+        .toBe(200);
+      expect(await queued.body()).toEqual(png);
+      const queuedPicture = (view: Page) =>
+        view.getByRole("img", { name: queuedName });
+      await expect(queuedPicture(page)).toHaveJSProperty("naturalWidth", 600);
+      await page.reload();
+      await expect(queuedPicture(page)).toHaveJSProperty("naturalWidth", 600);
+      const queuedTab = await page.context().newPage();
+      try {
+        await queuedTab.goto(page.url());
+        await expect(queuedPicture(queuedTab)).toHaveJSProperty(
+          "naturalWidth",
+          600,
+        );
+      } finally {
+        await queuedTab.close();
+      }
+    } finally {
+      await state.release(gate);
+    }
+    await settledNativeReply(state, id, "Queued image received");
+    expect(await (await page.request.get(endpoint.href)).body()).toEqual(png);
+  }
+});

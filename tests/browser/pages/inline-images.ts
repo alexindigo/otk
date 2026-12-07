@@ -30,6 +30,7 @@ export function samplePng(
   width: number,
   height: number,
   scene: number,
+  comment?: string,
 ): Buffer {
   const header = Buffer.alloc(13);
   header.writeUInt32BE(width);
@@ -63,6 +64,9 @@ export function samplePng(
   return Buffer.concat([
     Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
     chunk("IHDR", header),
+    ...(comment === undefined
+      ? []
+      : [chunk("tEXt", Buffer.from(`Comment\0${comment}`, "latin1"))]),
     chunk("IDAT", deflateSync(pixels)),
     chunk("IEND", Buffer.alloc(0)),
   ]);
