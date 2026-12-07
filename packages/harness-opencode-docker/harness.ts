@@ -20,6 +20,11 @@ export function createDockerHarness(
     attachOnly?: boolean;
     makeInner(
       paths: { serviceFile: string; db: string; statePath: string },
+      claude: {
+        home: string;
+        status: DockerInstance["claudeStatus"];
+        signIn: DockerInstance["claudeSignIn"];
+      },
     ): Harness;
   },
 ): Harness & DockerLifecycle {
@@ -41,7 +46,11 @@ export function createDockerHarness(
   const { activeServiceFile: serviceFile, db } = dockerPaths(config);
   // Capabilities and storage are needed by application composition before
   // start. The stock adapter's constructor performs no discovery or I/O.
-  const inner = makeInner({ serviceFile, db, statePath });
+  const inner = makeInner({ serviceFile, db, statePath }, {
+    home: config.home,
+    status: instance.claudeStatus.bind(instance),
+    signIn: instance.claudeSignIn.bind(instance),
+  });
   let startup: Promise<void> | undefined;
   let stopping: Promise<void> | undefined;
   let boot: AbortController | undefined;

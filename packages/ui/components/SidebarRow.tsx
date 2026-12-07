@@ -14,7 +14,8 @@ type Frame = {
   selected: boolean;
   class: string;
   ref?: (el: HTMLElement) => void;
-  attributes?: Record<string, unknown>;
+  // Pending class, accessibility and style come only from the unsettled port.
+  attributes?: Record<string, unknown> & { "aria-busy"?: never; style?: never };
   unsettled?: UnsettledPaint;
 };
 

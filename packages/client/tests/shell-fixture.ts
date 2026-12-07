@@ -268,7 +268,15 @@ export function shellFixture(
     }
     return receive(id, frame);
   };
-  const session: Pick<client.ClientSession, "state" | "open" | "created"> = {
+  const transcripts = client.createTranscripts({
+    connection: (id) => connections.get(id)!,
+    entry: resources.entry,
+  });
+  const session: Pick<
+    client.ClientSession,
+    "state" | "open" | "created" | "transcripts"
+  > = {
+    transcripts,
     state: {
       selection: { sidecarId: "local", sessionID: ids.selected },
       info: shellInfo(ids.selected),

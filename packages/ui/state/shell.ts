@@ -7,6 +7,7 @@ import {
   browserStorage,
   browserStorageNotice,
   type ClientSession,
+  type ConfirmActionOptions,
   connectBranchHistory,
   connectStorageReconciliation,
   createCurrentClient,
@@ -39,6 +40,7 @@ import {
   operationNotice,
   permissionActivityDisclosureScope,
   permissionTool,
+  preferenceFailure,
   type ProjectSelection,
   RequestFailure,
   route,
@@ -109,7 +111,8 @@ export function createShellState(
     build?: string;
     legacyTextSize?: unknown;
     policy?: import("@otk/protocol").ClientRequestPolicy;
-    confirm(message: string): Promise<boolean>;
+    confirm(message: string, options?: ConfirmActionOptions): Promise<boolean>;
+    forkReplyTime(at: number): string;
     reportOperation: import("@otk/client").OperationReportPort;
     openExecutionSettings?: Parameters<
       typeof createServerResources
@@ -179,14 +182,7 @@ export function createShellState(
         principal,
       ]),
     intent: () => sidecars.connection(LOCAL_SIDECAR).rpc.intent(),
-    failed: (key, cause) =>
-      o.reportOperation(operationFailure(cause, {
-        facts: {
-          action: "prefs.set",
-          actionLabel: "Saving preferences",
-          ...(key && { target: { label: key } }),
-        },
-      })),
+    failed: (key, cause) => o.reportOperation(preferenceFailure(key, cause)),
   });
   const layout = resources.shellLayout;
   const expanded = (collapsed: boolean | undefined) =>
@@ -697,6 +693,7 @@ export function createShellState(
     factory: solidState,
     presence: () => ({ focused: focused(), visible: visible() }),
     confirm: o.confirm,
+    forkReplyTime: o.forkReplyTime,
     reportOperation: o.reportOperation,
   });
   reload.register("helper-composer", navigation.composerReload);

@@ -239,6 +239,8 @@ type OperationReportOptions = {
   /** A retained record owns the full detail; publish only its reason and link. */
   referenceOnly?: boolean;
   readonly facts?: FailureFacts;
+  /** Feature copy used only after public reasons and contributions are exhausted. */
+  readonly fallbackReason?: { failed: string; unconfirmed: string };
   readonly occurrence?: string;
   readonly taskID?: string;
   readonly pendingCreation?: PendingCreationTarget;
@@ -323,6 +325,45 @@ export function operationFailure(
   return { ...input, cause, kind: "failure" } as OperationReport;
 }
 
+/** The shell knows the preference key; this owner supplies its public copy. */
+export function preferenceFailure(
+  key: string | undefined,
+  cause: unknown,
+): OperationReport {
+  const favorite = key === "models.favourite";
+  return operationFailure(cause, {
+    facts: {
+      action: "prefs.set",
+      actionLabel: "Saving preferences",
+      ...(key && { target: { label: favorite ? "Favorite models" : key } }),
+    },
+    ...(favorite && {
+      fallbackReason: {
+        failed: "Couldn't save the favorite.",
+        unconfirmed: "Couldn't confirm whether the favorite was saved.",
+      },
+    }),
+  });
+}
+
+function operationFallbackReason(
+  report: OperationReport,
+  preference: boolean,
+  unconfirmed: boolean,
+): string {
+  if (report.fallbackReason) {
+    return report.fallbackReason[unconfirmed ? "unconfirmed" : "failed"];
+  }
+  if (preference) {
+    return unconfirmed
+      ? "Couldn't confirm whether the preferences were saved."
+      : "Couldn't save the preferences.";
+  }
+  return unconfirmed
+    ? "OTK couldn't confirm whether this action finished."
+    : "OTK couldn't complete this action.";
+}
+
 /** Project a tracked failure without replaying a dismissed legacy send. */
 export function trackedOperationReport(
   state: Readonly<OperationState>,
@@ -383,22 +424,28 @@ export function operationFailureNote(
     !report.occurrence;
   const failureValue = noticeFailure(report.cause, report.facts);
   if (!failureValue) return;
-  const { reason, details: authoredDetails } = failureValue.facts ?? {};
+  const { reason, details: authoredDetails, status } = failureValue.facts ?? {};
   const hasCause = localFailureCause(failureValue) != null ||
     report.cause instanceof RequestFailure && report.cause.cause != null;
+  const preference = report.facts?.action === "prefs.set" ||
+    failureValue.facts?.action === "prefs.set";
+  const source = failureValue.diagnosticSource === "server"
+    ? "server"
+    : "browser";
+  const useFallback = hasCause || preference || !!report.fallbackReason;
   const usable = (text: string | undefined) =>
     text?.trim() && text.trim() !== GENERIC_FAILURE_REASON ? text : undefined;
-  const publicReason = usable(reason);
-  // Diagnostics can be available without permission to display exception prose.
+  // Synthetic diagnostic detail is not the reason a preference could not save.
+  const diagnosticOnly = preference && authoredDetails ===
+      operationFailureDetail({ ...failureValue, facts: undefined }, source);
   const note = presentFailureNote(
-    hasCause
+    useFallback
       ? inheritFailureOccurrence(failureValue, {
         ...failureValue,
         facts: {
           ...failureValue.facts,
-          reason: publicReason,
-          details: usable(authoredDetails) ??
-            (publicReason ? undefined : "A diagnostic ID is available."),
+          reason: usable(reason),
+          details: diagnosticOnly ? undefined : usable(authoredDetails),
         },
       })
       : failureValue,
@@ -412,10 +459,14 @@ export function operationFailureNote(
       ? unconfirmedHeading(failure.action)
       : failure.heading);
   const { occurrence: _occurrence, ...details } = failure;
-  const diagnostic = operationFailureDetail(
-    failure.value,
-    failure.value.diagnosticSource === "server" ? "server" : "browser",
-  );
+  const diagnostic = operationFailureDetail(failure.value, source);
+  const fallback = useFallback && failure.generic
+    ? operationFallbackReason(
+      report,
+      preference,
+      report.kind === "warning" || failure.kind === "pending",
+    ) + (status === undefined ? "" : ` (HTTP ${status})`)
+    : undefined;
   const target = failure.value.facts?.target;
   // Validation is a display sentinel, not a diagnostic identity. Two local
   // refusals can use it without sharing a delivery or dismissal episode.
@@ -432,9 +483,9 @@ export function operationFailureNote(
       value: {
         ...details,
         heading: title,
-        reason: report.title
-          ? report.facts?.reason ?? details.reason
-          : details.reason,
+        reason: (report.title ? report.facts?.reason : undefined) ??
+          fallback ?? details.reason,
+        ...(fallback && { generic: undefined }),
         details: diagnostic,
       },
     },

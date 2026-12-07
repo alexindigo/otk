@@ -10,6 +10,11 @@ import {
   type ProvidersCapability,
 } from "@otk/protocol";
 import type { V2Client } from "./client.ts";
+import {
+  type ClaudeExternalRuntime,
+  claudeExternalSource,
+  isClaudeExternal,
+} from "./claude-external.ts";
 
 type NativeIntegration = Awaited<
   ReturnType<OpenCodeClient["integration"]["get"]>
@@ -41,24 +46,33 @@ function method(
           }
           : structuredClone(field)
       );
-      return value.type === "key"
-        ? { kind: value.type, label: value.label ?? "API key", fields }
-        : { kind: value.type, id: value.id, label: value.label, fields };
+      if (value.type === "key") {
+        return { kind: value.type, label: value.label ?? "API key", fields };
+      }
+      return { kind: value.type, id: value.id, label: value.label, fields };
     }
   }
 }
 
-function summary(
+async function summary(
   value: NativeIntegration,
   mcp: boolean,
   mcpNeedsAuth: boolean,
-): ProviderIntegration {
+  claude: ClaudeExternalRuntime,
+  signal?: AbortSignal,
+): Promise<ProviderIntegration> {
+  const methods = await Promise.all(value.methods.flatMap((row) => {
+    const mapped = method(row);
+    if (!mapped) return [];
+    return [externalMethod(value.id, mapped, claude, signal)];
+  }));
+  const external = methods.filter((row) => row.kind === "external");
   return {
     id: value.id,
     name: value.name,
     ...(mcp ? { mcp } : {}),
     ...(mcpNeedsAuth ? { mcpNeedsAuth } : {}),
-    methods: value.methods.flatMap((row) => method(row) ?? []),
+    methods,
     connections: value.connections.map((row) =>
       row.type === "credential"
         ? {
@@ -66,7 +80,11 @@ function summary(
           id: row.id,
           label: row.label,
           method: row.method,
-          needsAuth: row.status?.status === "needs_auth",
+          needsAuth: row.method === "external"
+            ? external.length === 1
+              ? external[0].source?.state !== "signed-in"
+              : true
+            : row.status?.status === "needs_auth",
         }
         : {
           kind: "environment",
@@ -75,6 +93,23 @@ function summary(
         }
     ),
   };
+}
+
+async function externalMethod(
+  integrationID: string,
+  value: ProviderMethod,
+  claude: ClaudeExternalRuntime,
+  signal?: AbortSignal,
+): Promise<ProviderMethod> {
+  if (value.kind !== "external") return value;
+  const source = isClaudeExternal(integrationID, value.id)
+    ? await claudeExternalSource(claude, signal)
+    : {
+      description: `Uses ${value.label} outside OTK`,
+      state: "unavailable" as const,
+      reason: "This instance cannot check sign-in for this method.",
+    };
+  return { ...value, source };
 }
 
 function safe<T>(run: () => Promise<T>): Promise<T> {
@@ -93,7 +128,14 @@ function safe<T>(run: () => Promise<T>): Promise<T> {
 
 export class V2Providers implements ProvidersCapability {
   #listeners = new Set<() => void>();
-  constructor(readonly client: () => V2Client) {}
+  constructor(
+    readonly client: () => V2Client,
+    readonly claude: ClaudeExternalRuntime = { status: noClaudeStatus },
+  ) {}
+  signIn: NonNullable<ProvidersCapability["signIn"]> = (input) =>
+    isClaudeExternal(input.integrationID, input.methodID)
+      ? this.claude.signIn?.()
+      : undefined;
   observe(listener: () => void): () => void {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
@@ -131,8 +173,16 @@ export class V2Providers implements ProvidersCapability {
           values.set(id, result.data);
         }
       }
-      return [...values.values()].map((value) =>
-        summary(value, mcpIDs.has(value.id), mcpAuth.has(value.id))
+      return await Promise.all(
+        [...values.values()].map((value) =>
+          summary(
+            value,
+            mcpIDs.has(value.id),
+            mcpAuth.has(value.id),
+            this.claude,
+            signal,
+          )
+        ),
       );
     });
   start: ProvidersCapability["start"] = (input, operation) =>
@@ -152,12 +202,18 @@ export class V2Providers implements ProvidersCapability {
         return null;
       }
       if (input.kind === "external") {
-        await client.effect((api) =>
-          api.integration.connect.external({
-            ...target,
-            methodID: input.methodID,
-            answer: input.answer,
-          }), operation);
+        if (
+          !(input.signIn &&
+            await this.hasExternalReference(input, operation?.signal))
+        ) {
+          await client.effect((api) =>
+            api.integration.connect.external({
+              ...target,
+              methodID: input.methodID,
+              answer: input.answer,
+            }), operation);
+        }
+        this.changed();
         return null;
       }
       const args = { ...target, methodID: input.methodID };
@@ -251,6 +307,26 @@ export class V2Providers implements ProvidersCapability {
         cancel,
       };
     });
+  async hasExternalReference(
+    input: Extract<import("@otk/protocol").ProviderStart, { kind: "external" }>,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    if (!isClaudeExternal(input.integrationID, input.methodID)) return false;
+    const { data } = await this.client().read(
+      (api) =>
+        api.integration.get({
+          integrationID: input.integrationID,
+          location: input.directory
+            ? { directory: input.directory }
+            : undefined,
+        }),
+      signal,
+      "interactive",
+    );
+    return data.connections.some((row) =>
+      row.type === "credential" && row.method === "external"
+    );
+  }
   account: ProvidersCapability["account"] = (input, operation) =>
     safe(async () => {
       const client = this.client();
@@ -280,4 +356,8 @@ export class V2Providers implements ProvidersCapability {
         throw new Error("Unknown account action");
       }, operation);
     });
+}
+
+function noClaudeStatus(): ReturnType<ClaudeExternalRuntime["status"]> {
+  return Promise.resolve({ code: 125, stdout: "" });
 }

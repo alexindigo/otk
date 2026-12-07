@@ -40,7 +40,7 @@ Deno.test("code revert and archive contributions require independent capabilitie
     remove: () => Promise.resolve(true),
     working: () => false,
     helpers: () => 0,
-    fork: () => Promise.resolve(),
+    confirmFork: () => Promise.resolve(),
     revert,
     revertAvailable: (_target, capability) =>
       capability === "revert" || available,
@@ -100,7 +100,7 @@ Deno.test("pending Restore has one descriptive registry action for palette, slas
     working: () => false,
     helpers: () => 0,
     remove: () => Promise.resolve(true),
-    fork: () => Promise.resolve(),
+    confirmFork: () => Promise.resolve(),
     rolledBack: () => pending,
     revertAvailable: () => true,
     revert: {
@@ -164,7 +164,7 @@ for (
       helpers: () => helpers,
       remove: () => Promise.resolve(true),
       current: () => undefined,
-      fork: () => Promise.resolve(),
+      confirmFork: () => Promise.resolve(),
     });
     try {
       const actions = commands.contextActions({
@@ -284,7 +284,7 @@ Deno.test("fork commands share availability and capture complete reply boundarie
     remove: () => Promise.resolve(true),
     working: () => false,
     helpers: () => 0,
-    fork: (target, through) => {
+    confirmFork: (target, through) => {
       calls.push([target, through]);
       return Promise.resolve();
     },
@@ -301,7 +301,14 @@ Deno.test("fork commands share availability and capture complete reply boundarie
     await commands.runContext(
       commands.contextActions({ kind: "reply", data })[0],
     );
-    assertEquals(calls, [[{ sidecarId: "one", sessionID: "source" }, "last"]]);
+    assertEquals(calls, [[
+      { sidecarId: "one", sessionID: "source" },
+      { messageID: "first", lastID: "last" },
+    ]]);
+    assertEquals(
+      commands.contextActions({ kind: "reply", data: { ...data, lastID: "" } }),
+      [],
+    );
     await commands.run("session.fork");
     assertEquals(calls.at(-1), [target, undefined]);
     available = false;

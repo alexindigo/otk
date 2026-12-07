@@ -40,6 +40,7 @@ import { resources, tempDir, withResources } from "../support/resources.ts";
 import { WsClient } from "../support/ws-client.ts";
 import type { TerminalInfo } from "@otk/protocol";
 import { verifyProviderRelay } from "./provider-relay.ts";
+import { verifyExternalProvider } from "./external-provider.ts";
 import { SidecarTest } from "../support/sidecar.ts";
 import { OpencodeV2Test } from "../support/opencode-v2.ts";
 
@@ -436,6 +437,9 @@ Deno.test(
 
 Deno.test("Providers sign in over real callbacks in isolated Podman and host mode", () =>
   withResources("provider relay browser", verifyProviderRelay));
+
+Deno.test("Claude Agent signs in through the selected container's own terminal", () =>
+  withResources("external provider browser", verifyExternalProvider));
 
 Deno.test("Saved Other container policy and passive views do not run Podman containers", () =>
   withResources("passive startup with saved Other policy", async () => {

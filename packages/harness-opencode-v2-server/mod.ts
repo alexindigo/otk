@@ -37,3 +37,4 @@ export * from "./transcript-reads.ts";
 export * from "./digest.ts";
 export * from "./digest-migrations.ts";
 export * from "./prefetch.ts";
+export type { ClaudeExternalRuntime } from "./claude-external.ts";

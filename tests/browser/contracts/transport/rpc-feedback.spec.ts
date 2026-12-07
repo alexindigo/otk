@@ -38,8 +38,11 @@ test("transport.rpc-feedback-ownership", {
     kind: "error",
     lifetime: "sticky",
   });
-  await page.getByRole("button", { name: "Display options", exact: true })
-    .click();
+  const display = page.getByRole("button", {
+    name: "Display options",
+    exact: true,
+  });
+  await display.click();
   // D21 removed the clock toggle; D87 moves rejected writes to notifications.
   await expect(page.locator('.otk-display-menu input[name="timestamps"]'))
     .toHaveCount(0);
@@ -57,13 +60,17 @@ test("transport.rpc-feedback-ownership", {
     page.locator(".otk-toast-title").filter({ hasText: "Saving failed" }),
   ).toBeVisible();
   await expectNoticeGeometry(page, before);
+  await expect(page.locator(".otk-display-menu [role=alert]")).toHaveCount(0);
+  // The Display popover is in the top layer and can cover the toast's
+  // Details trigger. Observe in-place feedback before closing it normally.
+  await display.click();
+  await expect(display).toHaveAttribute("aria-expanded", "false");
   const preference = await expectOtkNotice(page, {
     title: "Saving failed",
     kind: "error",
     lifetime: "sticky",
-    reason: /OTK has no further details|invalid/i,
+    reason: "Invalid preference key or value",
   });
-  await expect(page.locator(".otk-display-menu [role=alert]")).toHaveCount(0);
   await expect(
     page.getByText("Display preferences unavailable", { exact: true }),
   ).toHaveCount(0);

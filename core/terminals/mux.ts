@@ -4,6 +4,7 @@ import {
   isSessionID,
   OperationFailure,
   type PublicFailure,
+  type SignInTerminal,
 } from "@otk/protocol";
 import type { TerminalHost } from "./host.ts";
 import {
@@ -33,6 +34,7 @@ type RelayDaemon = Pick<
 export interface TerminalRelayHost {
   daemon(): Promise<RelayDaemon>;
   onGone: TerminalHost["onGone"];
+  signInGroup?: TerminalHost["signInGroup"];
 }
 const CHUNK = 16 * 1024;
 const CHANNEL_BUDGET = 256 * 1024;
@@ -47,10 +49,35 @@ type ResolveScope = (
   signal: AbortSignal,
 ) => Promise<TerminalScope>;
 type AttachFailure = (cause: unknown) => PublicFailure;
+type AttachOwner = { session: string } | { signIn: SignInTerminal };
+
+export function terminalAttachOwner(message: Control): AttachOwner {
+  const { session, terminal, signIn } = message;
+  if (
+    typeof terminal !== "string" || !/^[1-9][0-9]*$/.test(terminal) ||
+    !Number.isSafeInteger(Number(terminal))
+  ) throw new Error("Attach identity");
+  if (signIn && typeof signIn === "object" && session === undefined) {
+    const { instance, token } = signIn as Record<string, unknown>;
+    if (
+      typeof instance === "string" && instance.length > 0 &&
+      instance.length <= 512 &&
+      typeof token === "string" && /^[a-f0-9-]{36}$/.test(token)
+    ) {
+      return { signIn: { instance, token, id: terminal } };
+    }
+  }
+  if (
+    signIn === undefined && typeof session === "string" &&
+    session.length <= 512 && isSessionID(session)
+  ) return { session };
+  throw new Error("Attach identity");
+}
+
 interface Channel {
   ch: number;
   id: number;
-  session: string;
+  owner: AttachOwner;
   attachment: string;
   cols: number;
   rows: number;
@@ -240,12 +267,7 @@ class Relay {
     if (!positive(ch, 0xffffffff)) throw new Error("Channel number");
     if (message.t === "attach") {
       if (this.#used.has(ch)) throw new Error("Channel reused");
-      if (
-        typeof message.session !== "string" || message.session.length > 512 ||
-        !isSessionID(message.session) || typeof message.terminal !== "string" ||
-        !/^[1-9][0-9]*$/.test(message.terminal) ||
-        !Number.isSafeInteger(Number(message.terminal))
-      ) throw new Error("Attach identity");
+      const owner = terminalAttachOwner(message);
       this.#used.add(ch);
       if (this.#channels.size >= 16) {
         this.#send({ t: "error", ch, code: "too-many" });
@@ -256,7 +278,7 @@ class Relay {
       const channel: Channel = {
         ch,
         id: Number(message.terminal),
-        session: message.session,
+        owner,
         attachment: crypto.randomUUID(),
         cols: 80,
         rows: 24,
@@ -396,10 +418,10 @@ class Relay {
     }
   }
   async #attach(channel: Channel): Promise<void> {
-    const scope = await this.scope(
-      channel.session,
-      channel.abort.signal,
-    );
+    const owner = channel.owner;
+    const scope = "session" in owner
+      ? await this.scope(owner.session, channel.abort.signal)
+      : undefined;
     const daemon = await this.host.daemon();
     if (!channel.active || !this.#open) return;
     channel.daemon = daemon;
@@ -409,13 +431,16 @@ class Relay {
     );
     if (
       metadata.type !== "process" ||
-      !terminalInScope(terminalOwner(metadata.process.group_id), scope) ||
+      !("signIn" in owner
+        ? this.host.signInGroup?.(owner.signIn, daemon) ===
+          metadata.process.group_id
+        : terminalInScope(terminalOwner(metadata.process.group_id), scope!)) ||
       !metadata.process.pty
     ) {
       throw new OperationFailure(
         "rejected",
         "not-found",
-        new Error("Terminal is not in the session's terminal scope"),
+        new Error("Terminal is not in the requested terminal scope"),
         { reason: "Terminal not found." },
       );
     }

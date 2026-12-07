@@ -35,6 +35,7 @@ import { SurfaceDisclosure } from "../../components/Disclosure.tsx";
 import ActionButton from "../../components/ActionButton.tsx";
 import { RunIcon } from "../../components/tools/ToolIcons.tsx";
 import PaneState from "../../components/PaneState.tsx";
+import TerminalMount from "../../components/TerminalMount.tsx";
 import ProgressStatus from "../../components/ProgressStatus.tsx";
 import Surface from "../../components/surface/Surface.tsx";
 import { contextTarget } from "../../components/context-target.ts";
@@ -85,17 +86,12 @@ export function registerTerminalDialog(dialogs: DialogRegistry): void {
   });
 }
 function Pane(props: { model: TerminalPanelModel; id: string }) {
-  let mount!: HTMLDivElement;
-  onSettled(() => props.model.mount(props.id, mount));
   return (
     <div class="otk-terminal-pane">
-      <div
-        class="otk-terminal-mount"
-        data-terminal={props.id}
+      <TerminalMount
+        id={props.id}
         inert={props.model.terminals.state.disconnected.includes(props.id)}
-        ref={(element) => {
-          mount = element;
-        }}
+        mount={(element) => props.model.mount(props.id, element)}
       />
     </div>
   );
