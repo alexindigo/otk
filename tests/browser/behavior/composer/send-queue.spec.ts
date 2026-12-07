@@ -954,6 +954,10 @@ test(
     frames.hold((frame, request) =>
       frame.t === "request.result" && request?.method === "storage.reconcile"
     );
+    // D136 (addendum 6): the two follow-ups the older version never
+    // attempted are resumed, so each runs one reply.
+    await state.queue(["The first follow-up ran."]);
+    await state.queue(["The second follow-up ran."]);
     await page.reload();
 
     const absent = [stranded, ...followups].map((text) =>
@@ -969,22 +973,26 @@ test(
     await input(page).fill("");
     expect(await nativeUsers()).toEqual([deliveredID]);
     frames.release();
-    for (const bubble of absent) {
-      await expect(
-        bubble,
-        "an absent older send is recoverable after reload",
-      ).toContainText("Not sent");
-    }
-    await expect(notSent).toHaveCount(absent.length);
+    // D136 (addendum 6; never replay an unknown native side effect): the
+    // forwarded send with an unknown outcome stays Not sent, in plain words,
+    // and is never sent again. The follow-ups the older version never
+    // attempted each reach native once under their own IDs.
+    await expect(
+      absent[0],
+      "an attempted older send is recoverable after reload",
+    ).toContainText(
+      "Not sent: OTK can't tell whether opencode received this earlier message.",
+    );
+    await expect.poll(nativeUsers).toEqual([deliveredID, ids[1], ids[2]]);
+    await expect(notSent).toHaveCount(1);
     await expect(page.getByRole("button", { name: "Check send", exact: true }))
       .toHaveCount(0);
     await expectPrompt(input(page), "");
-    // Nothing was resent: native still has only the delivered prompt.
-    expect(await nativeUsers()).toEqual([deliveredID]);
+    // The stranded send and the delivered prompt were never sent again.
     expect(
       frames.sent.filter(({ frame }) =>
         frame.ref?.key === intents[0].key && frame.t === "request" ||
-        ids.includes(String(frame.params?.messageID)) &&
+        [ids[0], ids[3]].includes(String(frame.params?.messageID)) &&
           ["session.prompt", "session.outbox.enqueue"].includes(
             frame.method ?? "",
           )

@@ -1141,24 +1141,6 @@ export function createShellNavigation(o: {
       store.update((draft) => draft.pendingSelection = remembered);
       previewRemembered(remembered);
     }
-    const reportFallback = (heading?: string, sessionID?: string) => {
-      if (!heading) return;
-      const title = sessionID &&
-        resources.entry(target.sidecarId, sessionID)?.title;
-      o.reportOperation?.(operationNotice(
-        "info",
-        heading,
-        {
-          facts: {
-            reason: title
-              ? `Selected "${title}".`
-              : sessionID
-              ? "Opened another session in this project."
-              : "Choose a session.",
-          },
-        },
-      ));
-    };
     void resources.projectSession(
       target,
       preferred,
@@ -1186,14 +1168,7 @@ export function createShellNavigation(o: {
             const mode = pending && projectHash(pending) === projectHash(target)
               ? "replace"
               : "push";
-            if (
-              navigate(
-                { sidecarId: target.sidecarId, sessionID: id },
-                mode,
-              )
-            ) {
-              if (action.kind === "fallback") reportFallback(action.notice, id);
-            }
+            navigate({ sidecarId: target.sidecarId, sessionID: id }, mode);
           } else {
             if (attempt.remembered) {
               session.open();
@@ -1210,7 +1185,6 @@ export function createShellNavigation(o: {
             });
             if (action.kind === "fallback") {
               remember(target);
-              reportFallback(action.notice);
             }
           }
         }
@@ -1558,16 +1532,22 @@ export function createShellNavigation(o: {
   ): ProjectSelection | Selection | undefined =>
     input ?? session.state.selection ?? store.state.project;
   const releaseFeedback = (
-    title: string,
-    reason: string,
-    target?: Selection | { sidecarId: string },
-    kind: "error" | "info" = "error",
+    ...outcome:
+      | [cancelled: "cancelled"]
+      | [
+        title: string,
+        reason: string,
+        target?: Selection | { sidecarId: string },
+      ]
   ): false => {
+    // A decision already made in the confirmation dialog is not a refusal.
+    if (outcome.length === 1) return false;
+    const [title, reason, target] = outcome;
     if (o.reportOperation) {
-      o.reportOperation(operationNotice(kind, title, {
+      o.reportOperation(operationNotice("error", title, {
         facts: { target, reason },
       }));
-    } else if (kind === "error") {
+    } else {
       store.update((draft) => {
         draft.error = errorFeedback(reason) ?? "";
       });
@@ -1648,9 +1628,6 @@ export function createShellNavigation(o: {
 
     const intent = advanceIntent();
     const created = await actions.fork(target, boundary?.lastID);
-    o.reportOperation?.(operationNotice("info", `Forked from "${title}"`, {
-      facts: { reason: "Files are shared with the original." },
-    }));
     if (intent === revision) {
       navigate({ sidecarId, sessionID: created.id });
     }
@@ -1701,12 +1678,7 @@ export function createShellNavigation(o: {
         `Close "${entry.title}"? Its task will stay visible while it has known activity or an unseen finish. The session remains in Sessions and in the agent service.`,
       )
     ) {
-      return releaseFeedback(
-        blocked,
-        "You cancelled the close.",
-        target,
-        "info",
-      );
+      return releaseFeedback("cancelled");
     }
     const affected = () =>
       disposition === "kept"
@@ -1724,12 +1696,7 @@ export function createShellNavigation(o: {
       })
       : undefined;
     if (discard === false) {
-      return releaseFeedback(
-        blocked,
-        "Your unsent input was kept.",
-        target,
-        "info",
-      );
+      return releaseFeedback("cancelled");
     }
     if (intent !== revision) {
       return releaseFeedback(blocked, changedRelease, target);
@@ -2035,14 +2002,7 @@ export function createShellNavigation(o: {
         keys,
         message: "Discard your unsent input before removing this server?",
       });
-      if (!discard) {
-        return releaseFeedback(
-          blocked,
-          "Your unsent input was kept.",
-          target,
-          "info",
-        );
-      }
+      if (!discard) return releaseFeedback("cancelled");
       if (revisionAtInvocation !== revision) {
         return releaseFeedback(blocked, changedRelease, target);
       }

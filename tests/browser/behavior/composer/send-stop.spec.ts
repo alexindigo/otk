@@ -232,15 +232,12 @@ for (const newer of [false, true]) {
       );
       if (!newer) {
         await expect(readyChips(page)).toHaveCount(1);
-        const notice = page.locator(".otk-toast").filter({
-          hasText:
-            "Stopped before it started. Your message is back in the composer.",
-        });
-        await expect(notice).toBeVisible();
+        await expect(
+          page.locator(".otk-toast").filter({
+            hasText: "Stopped before it started.",
+          }),
+        ).toHaveCount(0);
         await expect(send).toBeFocused();
-        await notice.getByRole("button", { name: "Dismiss notification" })
-          .click();
-        await expect(notice).toHaveCount(0);
         await expectPrompt(input, "Keep this draft after Stop");
         await expect(readyChips(page)).toHaveCount(1);
       }

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertStrictEquals } from "@std/assert";
 import {
+  autoUpgradeKey,
+  claimUpgrade,
   graceElapsed,
   lost,
   outdated,
@@ -76,4 +78,62 @@ Deno.test("only the serving build offers reload; a refusal supersedes an advisor
     reason: "assets",
     build: "b",
   });
+});
+
+Deno.test("only the page's own server upgrades in place, once per target", () => {
+  const assets: ServerContinuity = {
+    kind: "updated",
+    reason: "assets",
+    build: "b2",
+  };
+  const page = { page: { build: "b1" } };
+  assertEquals(autoUpgradeKey(assets, page), "assets:b2");
+  assertEquals(
+    autoUpgradeKey({ kind: "updated", reason: "protocol", protocol: 9 }, page),
+    "protocol:protocol-9",
+  );
+  // A remote server's build never reloads this page's assets.
+  assertEquals(autoUpgradeKey(assets, {}), undefined);
+  assertEquals(autoUpgradeKey({ kind: "live" }, page), undefined);
+  // Not while the server is still being checked; once it is back.
+  const checking = { since: 1, check: { kind: "checking", attempts: 1 } };
+  assertEquals(
+    autoUpgradeKey(
+      { ...assets, outage: checking } as ServerContinuity,
+      page,
+    ),
+    undefined,
+  );
+  assertEquals(
+    autoUpgradeKey(
+      {
+        ...assets,
+        outage: { since: 1, check: { kind: "back", attempts: 2 } },
+      } as ServerContinuity,
+      page,
+    ),
+    "assets:b2",
+  );
+
+  const items = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => items.get(key) ?? null,
+    setItem: (key: string, value: string) => void items.set(key, value),
+  };
+  assertEquals(claimUpgrade(storage, "n", "assets:b2"), true);
+  // Back on the old build after reloading: the notice offers Reload instead.
+  assertEquals(claimUpgrade(storage, "n", "assets:b2"), false);
+  assertEquals(claimUpgrade(storage, "n", "assets:b3"), true);
+  // Without storage, one attempt per page.
+  const claims = new Set<string>();
+  assertEquals(claimUpgrade(null, "n", "k", claims), true);
+  assertEquals(claimUpgrade(null, "n", "k", claims), false);
+  const broken = {
+    getItem: () => {
+      throw new Error("denied");
+    },
+    setItem() {},
+  };
+  assertEquals(claimUpgrade(broken, "n", "j", claims), true);
+  assertEquals(claimUpgrade(broken, "n", "j", claims), false);
 });

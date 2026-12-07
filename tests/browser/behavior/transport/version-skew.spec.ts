@@ -1,11 +1,34 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expectPrompt, promptBox } from "../../support/prompt.ts";
-import type { WebSocketRoute } from "@playwright/test";
+import type { Locator, Page, WebSocketRoute } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { chips } from "../../pages/composer.ts";
 import { expectForwardedPromptHandoff } from "./forwarded-prompt.ts";
+import { reloadOutboxProbeIndex } from "./reload-probe.ts";
+
+/** D136 (addendum 6, rule 4): the first build or protocol change upgrades
+ * the page by itself and keeps the draft. The same change again finds that
+ * upgrade spent: the page shows the notice and never reloads by itself again
+ * (no reload loop). Returns the check that no further load happened. */
+async function upgradesOnce(
+  page: Page,
+  prompt: Locator,
+  draft: string,
+  fault: () => void,
+): Promise<() => void> {
+  let loads = 0;
+  page.on("load", () => loads++);
+  await Promise.all([page.waitForEvent("load"), Promise.resolve(fault())]);
+  await expectPrompt(prompt, draft);
+  await expect(page.locator('[data-connection-state="connected"]').first())
+    .toBeVisible();
+  const upgraded = loads;
+  expect(upgraded).toBe(1);
+  fault();
+  return () => expect(loads, "a spent upgrade never reloads again").toBe(1);
+}
 
 test(
   "transport.reload checkpoint is shared by the badge and stable toast",
@@ -24,13 +47,19 @@ test(
     await openSession(state, page, session.id);
     const prompt = promptBox(page);
     await prompt.fill("Retained while Reload is pending");
-    client!.send(JSON.stringify({
-      t: "error",
-      code: "protocol",
-      reason: "client-outdated",
-      protocol: 999,
-      build: "next-test-build",
-    }));
+    const noReloadLoop = await upgradesOnce(
+      page,
+      prompt,
+      "Retained while Reload is pending",
+      () =>
+        client!.send(JSON.stringify({
+          t: "error",
+          code: "protocol",
+          reason: "client-outdated",
+          protocol: 999,
+          build: "next-test-build",
+        })),
+    );
     const card = page.locator('.otk-toast[data-kind="server"]');
     const toast = card.getByRole("button", { name: "Reload", exact: true });
     const badge = page.locator(".otk-server-connections").getByRole("button", {
@@ -72,6 +101,7 @@ test(
     expect(after.width).toBe(before.width);
     expect(after.x).toBe(before.x);
     await expectPrompt(prompt, "Retained while Reload is pending");
+    noReloadLoop();
   },
 );
 
@@ -91,14 +121,20 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     await openSession(state, page, session.id);
     const prompt = promptBox(page);
     await prompt.fill("This draft must survive the deployment and Reload");
-    client!.send(
-      JSON.stringify({
-        t: "error",
-        code: "protocol",
-        reason: "client-outdated",
-        protocol: 999,
-        build: "next-test-build",
-      }),
+    const noReloadLoop = await upgradesOnce(
+      page,
+      prompt,
+      "This draft must survive the deployment and Reload",
+      () =>
+        client!.send(
+          JSON.stringify({
+            t: "error",
+            code: "protocol",
+            reason: "client-outdated",
+            protocol: 999,
+            build: "next-test-build",
+          }),
+        ),
     );
     const status = page.locator(".otk-server-connections");
     await expect(status).toBeVisible();
@@ -135,6 +171,7 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     await expect(
       card.locator(".otk-server-check-screen, .otk-server-check-count"),
     ).toHaveCount(0);
+    noReloadLoop();
     await reload.click();
     await expectPrompt(
       prompt,
@@ -241,16 +278,50 @@ for (const outcome of ["rejected", "preparing"] as const) {
     await expectPrompt(prompt, "Newer draft stays independent");
     await expect(page.locator('[data-connection-state="connected"]').first())
       .toBeVisible();
-    // D116/D117: a reload does not resume preparation or replay a lost
-    // admission result. The exact absent ID owns one Not sent bubble.
-    await expect(entry).toHaveAttribute("data-send-state", "failed");
-    await expect(entry).toContainText("This prompt did not reach the server");
-    await expect(entry).toHaveCount(1);
-    expect(
+    // D136 (addendum 6, rules 2 and 5): the reload resumes the held Send
+    // under its own ID. While the test still holds its result (rejected) or
+    // its attachment read (preparing) it stays Sending, as one bubble.
+    const enqueued = () =>
       frames.sent.filter(({ frame }) =>
-        frame.method === "session.outbox.enqueue"
-      ),
-    ).toHaveLength(outcome === "rejected" ? 1 : 0);
+        frame.method === "session.outbox.enqueue" &&
+        (frame.params as { messageID?: string } | undefined)?.messageID === id
+      ).length;
+    if (outcome === "rejected") {
+      await expect.poll(enqueued).toBe(2);
+    } else {
+      await expect.poll(() =>
+        frames.held.some(({ request }) =>
+          request?.method === "history.attachments"
+        )
+      ).toBe(true);
+      // Its reply, once it reaches native.
+      await state.queue(["The resumed prompt ran."]);
+    }
+    await expect(entry).toHaveAttribute("data-send-state", "pending");
+    await expect(entry).toHaveCount(1);
+    frames.release();
+    if (outcome === "rejected") {
+      // The server's refusal ends it, in its own words.
+      await expect(entry).toHaveAttribute("data-send-state", "failed");
+      await expect(entry).toContainText("Not sent: ");
+      await expect(entry).not.toContainText("did not reach");
+      expect(enqueued()).toBe(2);
+    } else {
+      // Prepared again, it reaches native once.
+      await expect.poll(async () =>
+        (await state.native<{ info: { id: string; role: string } }[]>(
+          `/session/${session.id}/message`,
+        )).filter(({ info }) => info.id === id).length
+      ).toBe(1);
+      await expect.poll(async () =>
+        JSON.stringify(
+          await state.native(`/session/${session.id}/message`),
+        )
+      ).toContain("The resumed prompt ran.");
+      expect(enqueued()).toBe(1);
+      await expect(entry).not.toHaveAttribute("data-send-state", "failed");
+    }
+    await expect(entry).toHaveCount(1);
     await expectPrompt(prompt, "Newer draft stays independent");
   });
 }
@@ -266,15 +337,16 @@ test(
     });
     const frames = await wire(page);
     await openSession(state, page, session.id);
+    let reloadMessageID: string | undefined = undefined;
     frames.hold((frame, request) =>
       (frame.t === "content" || frame.t === "session.outbox") &&
         frame.sessionID === session.id ||
       frame.t === "load.chunk" &&
         (frame.data as { kind?: string })?.kind === "message-page" ||
       request?.method === "session.messages" ||
-      (request?.method === "session.outbox.enqueue" ||
-          request?.method === "session.outbox.status") &&
-        frame.t === "request.result"
+      request?.method === "session.outbox.enqueue" &&
+        frame.t === "request.result" ||
+      reloadOutboxProbeIndex(frame, request, session.id, reloadMessageID) >= 0
     );
     const text = "Original pending send, preserve its identity and bytes";
     const answer = "One native send survived Reload.";
@@ -296,8 +368,13 @@ test(
         sessionID: session.id,
         messageID: id,
       })
-    ).toMatchObject({ state: "forwarded" });
+    ).toMatchObject({ state: { phase: "started" } });
     await prompt.fill("Newer unsent draft must survive too");
+    frames.held.splice(0);
+    reloadMessageID = id;
+    let loads = 0;
+    page.on("load", () => loads++);
+    const loaded = page.waitForEvent("load");
     frames.fault({
       t: "error",
       code: "protocol",
@@ -305,11 +382,7 @@ test(
       protocol: 999,
       build: "next-build",
     });
-    frames.held.splice(0);
-    await page.locator(".otk-server-connections").getByRole("button", {
-      name: "Reload",
-      exact: true,
-    }).click();
+    await loaded;
     await expectPrompt(prompt, "Newer unsent draft must survive too");
     await expectForwardedPromptHandoff(
       state,
@@ -329,5 +402,6 @@ test(
           .map(({ frame }) => frame.ref!.key),
       ),
     ).toEqual(new Set([key]));
+    expect(loads).toBe(1);
   },
 );
