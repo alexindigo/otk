@@ -949,12 +949,25 @@ export async function visualCanonScenario(
             }
           }
           if (action === "hold" || action === "release") {
+            const run = "fixture-run:canonical";
             f.update(frame.params.sessionID ?? VISUAL_PARENT, {
               status: action === "hold" ? "busy" : "idle",
               activity: {
                 work: {
-                  keys: action === "hold" ? ["fixture-run:canonical"] : [],
+                  keys: action === "hold" ? [run] : [],
                   fresh: true,
+                  ...(action === "hold" &&
+                      frame.params.target === "sidebar-run-clock"
+                    ? {
+                      items: [{
+                        id: run,
+                        kind: "execution",
+                        label: "Execution",
+                        title: "Approve the visual regression workflow",
+                        startedAt: now(),
+                      }],
+                    }
+                    : {}),
                 },
                 permissions: { keys: [], fresh: true },
                 inputs: { keys: [], fresh: true },
