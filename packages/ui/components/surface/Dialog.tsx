@@ -49,6 +49,7 @@ export default function Dialog(props: {
   id: string;
   title: string;
   size?: "form" | "standard" | "editor";
+  focusReturn?: "origin";
   origin?: HTMLElement;
   initialFocus?(): HTMLElement | undefined;
   onClose: Dismiss;
@@ -200,6 +201,7 @@ export default function Dialog(props: {
       class="otk-dialog"
       data-size={props.size ?? "standard"}
       data-dialog={props.id}
+      data-focus-return={props.focusReturn}
       aria-label={props.title}
       ref={(el) => {
         dialog = el;
