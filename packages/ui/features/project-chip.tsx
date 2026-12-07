@@ -57,6 +57,8 @@ export default function ProjectLocation(props: {
           setLoading(true);
           try {
             const execution = shell.projectExecution?.(target);
+            const signing = shell.projectSigning?.(target);
+            void signing?.refresh();
             const supported = shell.servers().find((server) =>
               server.id === target.sidecarId
             )
@@ -87,6 +89,19 @@ export default function ProjectLocation(props: {
                   name: target.label,
                   editor,
                   execution,
+                  signing: signing && {
+                    get picker() {
+                      return signing.picker;
+                    },
+                    pick(value: string) {
+                      void signing.pick(value)?.catch((cause) =>
+                        report(cause, {
+                          actionLabel: "Saving signing key",
+                          target,
+                        })
+                      );
+                    },
+                  },
                   openPrograms: () => void commands.run("settings.open"),
                 },
               });

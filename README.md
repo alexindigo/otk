@@ -654,6 +654,32 @@ an OTK restart does not stop a container. If a new session must wait for a
 container, it opens in place when ready. On failure, Retry or Cancel; work never
 falls back to Host.
 
+## Sign Git commits with OTK
+
+In **Settings > Signing**, OTK shows the keys it finds in its local agents:
+1Password's agent socket when present and the `SSH_AUTH_SOCK` inherited by the
+OTK process when set. Turn on **Volunteer** for each key you want to share. OTK
+only shares public keys. The private key and any 1Password approval prompt stay
+on the computer holding the key. Containers never get the raw agent socket.
+
+To share the pool with another OTK, turn on **Accept peer connections** on the
+reachable computer and add its OTK `host:port` in **Connected OTKs** on the
+other one. The connection works in both directions; you do not need to add it
+twice. Only directly connected OTKs share keys. The key pool shows which OTK
+holds each key and whether it is online.
+
+**Use this only on a trusted LAN or private VPN.** Peer connections have no
+authentication. While peer access is enabled, anyone who can reach the peer
+listener can request Git signatures with your volunteered keys. Do not expose
+the OTK port to the public internet.
+
+Pick a **Default key** for this OTK, or leave it unset. A **Signing key** in
+Programs overrides the default; a **Signing key** in Project settings overrides
+both. **Inherit** removes the override. The effective key is for the next
+signature, not just the next session. An offline holder, withdrawn key or denied
+approval stops the signature instead of falling back to a different key. OTK
+accepts only Git SSH signatures, not SSH logins.
+
 ### Opt in to OTK signing on the host
 
 With a signing key selected for a known project, point that checkout at OTK's
@@ -670,6 +696,20 @@ The wrapper uses `git`, `curl`, and OpenSSH `ssh-keygen`. Git keeps any existing
 `user.signingKey`, but OTK selects the actual key on each signature. To verify,
 configure `gpg.ssh.allowedSignersFile` as you would for any Git SSH signature.
 An unavailable or withdrawn key does not fall back to a different signer.
+
+### Move off a 1Password agent tunnel
+
+Keep the existing tunnel while you set up the pool and select a key. In a test
+checkout, opt in to the OTK wrapper and verify a signed commit with the expected
+public key. Do the same in each container setup that relies on the tunnel. OTK
+can install its wrapper into a running container's private home without a
+restart if the path is free or already owned by OTK; new launch mounts and Git
+settings take effect only when the container is recreated. An existing custom
+wrapper may need to be moved by its owner; OTK will not overwrite it.
+
+Check that taking the holder offline makes signing fail. Once both checks pass,
+switch the remaining checkouts and retire the tunnel yourself. OTK does not stop
+it or fall back to it.
 
 ## Application ownership
 

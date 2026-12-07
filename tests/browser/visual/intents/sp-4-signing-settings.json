@@ -1,0 +1,192 @@
+{
+  "issue": "signing-pool/4",
+  "frames": {
+    "cta-activate-account@1280": {
+      "scrollbar-thumb": {
+        "expect": "Resize and reposition the unchanged thumb paint for the longer Settings page.",
+        "rects": [
+          [
+            1224,
+            204,
+            4,
+            257
+          ]
+        ]
+      }
+    },
+    "cta-add-server@1280": {
+      "primary-cta": {
+        "expect": "Scroll the unchanged Add server button out of its old position."
+      },
+      "settings-scroll-content": {
+        "expect": "Bring the unchanged form and button into view at the new scroll offset, with Signing entering below.",
+        "rects": [
+          [
+            272,
+            61,
+            936,
+            678
+          ],
+          [
+            272,
+            739,
+            851,
+            41
+          ],
+          [
+            272,
+            780,
+            936,
+            20
+          ]
+        ]
+      },
+      "scrollbar-thumb": {
+        "expect": "Reflect the new content extent and scroll position without changing thumb paint.",
+        "rects": [
+          [
+            1224,
+            524,
+            4,
+            265
+          ]
+        ]
+      }
+    },
+    "cta-complete-sign-in@1280": {
+      "scrollbar-thumb": {
+        "expect": "Resize and reposition the unchanged thumb paint for the longer Settings page.",
+        "rects": [
+          [
+            1224,
+            197,
+            4,
+            254
+          ]
+        ]
+      }
+    },
+    "cta-connect-provider@1280": {
+      "scrollbar-thumb": {
+        "expect": "Resize and reposition the unchanged thumb paint for the longer Settings page.",
+        "rects": [
+          [
+            1224,
+            197,
+            4,
+            254
+          ]
+        ]
+      }
+    },
+    "cta-remove-account@1280": {
+      "scrollbar-thumb": {
+        "expect": "Resize and reposition the unchanged thumb paint for the longer Settings page.",
+        "rects": [
+          [
+            1224,
+            197,
+            4,
+            254
+          ]
+        ]
+      }
+    },
+    "cta-rename-account@1280": {
+      "scrollbar-thumb": {
+        "expect": "Resize and reposition the unchanged thumb paint for the longer Settings page.",
+        "rects": [
+          [
+            1224,
+            197,
+            4,
+            254
+          ]
+        ]
+      }
+    },
+    "cta-save-execution@1280": {
+      "settings-dialog": {
+        "expect": "Show the new Signing section below the unchanged enabled Save execution control.",
+        "rects": [
+          [
+            272,
+            377,
+            736,
+            161
+          ]
+        ]
+      }
+    },
+    "cta-save-project@1280": {
+      "scrollbar-thumb": {
+        "expect": "Shorten the unchanged thumb paint for the longer Project settings dialog.",
+        "rects": [
+          [
+            1247,
+            512,
+            4,
+            112
+          ]
+        ]
+      }
+    },
+    "cta-start-sign-in@1280": {
+      "scrollbar-thumb": {
+        "expect": "Resize and reposition the unchanged thumb paint for the longer Settings page.",
+        "rects": [
+          [
+            1224,
+            197,
+            4,
+            254
+          ]
+        ]
+      }
+    },
+    "settings-execution@1280": {
+      "settings-dialog": {
+        "expect": "Show the Signing key field and effective key source below Execution."
+      }
+    },
+    "settings-program-execution-held@1280": {
+      "program-execution": {
+        "expect": "Show Signing key next to the held execution control in Release engineering and in the visible Design tools row.",
+        "rects": [
+          [
+            273,
+            636,
+            934,
+            52
+          ],
+          [
+            703,
+            748,
+            330,
+            32
+          ]
+        ]
+      }
+    },
+    "settings-program-execution-held@600": {
+      "program-execution": {
+        "expect": "Show Signing key beside the held placement control in the narrow Release engineering row."
+      }
+    },
+    "settings-programs@1280": {
+      "settings-body": {
+        "expect": "Show distinct Signing key controls on the visible program rows without growing those rows."
+      }
+    },
+    "settings-project-execution-held@1280": {
+      "settings-dialog": {
+        "expect": "Keep the held Execution state and show the independent Signing field below it."
+      }
+    },
+    "settings-project-execution-held@600": {
+      "settings-dialog": {
+        "expect": "Keep the narrow held Execution state and show the independent Signing field below it."
+      }
+    }
+  }
+}

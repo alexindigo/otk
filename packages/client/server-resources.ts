@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { type ContainerTerminalStatus, instanceLabel } from "@otk/protocol";
+import {
+  bindProjectSigning,
+  createSigning,
+  type ProjectSigning,
+  type Signing,
+} from "./signing.ts";
 import type {
   CapabilityName,
   IndexEntry,
@@ -186,6 +192,10 @@ export interface ServerResources {
   projectExecution(
     target: ProjectSelection & { label: string; projectID?: string },
   ): ExecutionEditor | undefined;
+  signing(id: string): Signing;
+  projectSigning(
+    target: ProjectSelection & { projectID?: string },
+  ): ProjectSigning | undefined;
   executionOwner(
     sidecarId: string,
     entry?: Pick<
@@ -507,6 +517,26 @@ export function createServerResources(o: {
       settingOwners.set(id, owner);
     }
     return owner;
+  }
+  const signingReplicas = new Map<string, Signing>();
+  function signing(id: string): Signing {
+    const existing = signingReplicas.get(id);
+    if (existing) return existing;
+    const rpc = () => sidecars.connection(id).rpc;
+    const replica = createSigning({
+      factory,
+      connected: () => attached(id),
+      programLabel: (program) =>
+        programs(id).programs.find((item) => item.id === program)?.name,
+      read: () => rpc().call("signing.state", {}),
+      save: (input) => rpc().call("signing.set", input),
+      volunteer: (input) => rpc().call("signing.volunteer", input),
+      add: (input) => rpc().call("signing.peers.add", input),
+      remove: (input) => rpc().call("signing.peers.remove", input),
+      accept: (input) => rpc().call("signing.peers.accept", input),
+    });
+    signingReplicas.set(id, replica);
+    return replica;
   }
   function programs(id: string) {
     let replica = programReplicas.get(id);
@@ -1123,6 +1153,9 @@ export function createServerResources(o: {
   );
   const receive = (id: string, frame: ServerFrame): boolean => {
     if (stopped) return false;
+    if (frame.t === "signing" || frame.t === "welcome") {
+      signing(id).receive(frame);
+    }
     if (id === LOCAL_SIDECAR && frame.t === "prefs") shellLayout.receive(frame);
     receiveProviders(id, frame);
     if (
@@ -1250,6 +1283,16 @@ export function createServerResources(o: {
         entry,
         checkout ? projectOrder(sidecarId).slot(checkout)?.id : undefined,
       );
+    },
+    signing,
+    projectSigning({ sidecarId, directory, projectID: expected }) {
+      const order = projectOrder(sidecarId);
+      const liveID = () => order.slot(directory)?.id;
+      const id = liveID();
+      const replica = signing(sidecarId);
+      if (replica.settings && id && (!expected || id === expected)) {
+        return bindProjectSigning(replica, id, liveID);
+      }
     },
     projectExecution({ sidecarId, directory, label, projectID: expected }) {
       const replica = programs(sidecarId);
@@ -1828,6 +1871,8 @@ export function createServerResources(o: {
     },
     add: (url, label) => sidecars.add(url, label),
     remove(id) {
+      signingReplicas.get(id)?.stop();
+      signingReplicas.delete(id);
       programReplicas.get(id)?.stop();
       programReplicas.delete(id);
       orders.get(id)?.stop();
@@ -1984,6 +2029,8 @@ export function createServerResources(o: {
       settingOwners.clear();
       for (const replica of programReplicas.values()) replica.stop();
       programReplicas.clear();
+      for (const replica of signingReplicas.values()) replica.stop();
+      signingReplicas.clear();
       for (const order of orders.values()) order.stop();
       orders.clear();
       for (const release of requestSubscriptions.values()) release();
