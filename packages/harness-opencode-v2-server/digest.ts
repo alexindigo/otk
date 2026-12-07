@@ -136,6 +136,8 @@ export const opencodeV2ReadCodecs: import("@otk/harness").ProviderReadCodecs = {
 
 type PreparedV2 = {
   client: V2Client;
+  db: V2NativeDb | undefined;
+  source: string;
   projects: Awaited<
     ReturnType<import("./client.ts").OpenCodeClient["project"]["list"]>
   >;
@@ -439,14 +441,7 @@ export class OpencodeV2DigestSink implements DigestSink {
   async #prepareFresh(
     signal: AbortSignal,
     refreshProjects = false,
-  ): Promise<
-    {
-      client: V2Client;
-      projects: Awaited<
-        ReturnType<import("./client.ts").OpenCodeClient["project"]["list"]>
-      >;
-    }
-  > {
+  ): Promise<PreparedV2> {
     const connection = this.#connection;
     this.#check(signal);
     // Proof belongs to a service/DB generation, not each bounded SQL chunk.
@@ -460,7 +455,14 @@ export class OpencodeV2DigestSink implements DigestSink {
       !refreshProjects && this.#source && this.#client && this.#native &&
       this.#projects && registration === this.#registration &&
       this.#native.prove(this.#projects)
-    ) return { client: this.#client, projects: this.#projects };
+    ) {
+      return {
+        client: this.#client,
+        db: this.#native,
+        source: this.#source,
+        projects: this.#projects,
+      };
+    }
     const service = await this.#io(
       signal,
       () => discoverV2(this.config.serviceFile, signal),
@@ -511,21 +513,30 @@ export class OpencodeV2DigestSink implements DigestSink {
     this.#check(signal, connection);
     this.#registration = registration;
     this.#projects = projects;
-    return { client, projects };
+    return { client, db: this.#native, source, projects };
   }
   async #yield(signal: AbortSignal): Promise<void> {
     await this.#wait(new Promise<void>((resolve) => setTimeout(resolve, 0)));
     this.#check(signal);
   }
-  async #list(
+  #list(
     input: import("@otk/protocol").SessionListInput,
     signal: AbortSignal,
   ) {
-    const connection = this.#connection,
-      { client } = await this.#prepare(signal);
-    const result = await this.#lists.read(input, client, this.#native, signal);
-    this.#check(signal, connection);
-    return result;
+    return this.#lists.readFrom(input, signal, async () => {
+      const connection = this.#connection;
+      const { client, db, source } = await this.#prepare(signal);
+      return {
+        client,
+        db,
+        check: () => {
+          this.#check(signal, connection);
+          if (source !== this.#source || db !== this.#native) {
+            throw new Error("Session list authority changed");
+          }
+        },
+      };
+    });
   }
   async identities(
     wanted: readonly string[],

@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { HarnessError, type SessionListResult } from "@otk/harness";
+import {
+  HarnessError,
+  type SessionListResult,
+  settleSessionListRead,
+} from "@otk/harness";
 import {
   MAX_SESSION_LIST_SIZE,
   OperationFailure,
@@ -19,6 +23,11 @@ type Cursor = {
   updated: number;
   id: string;
 };
+type ListSource = {
+  client: V2Client;
+  db: V2NativeDb | undefined;
+  check?: () => void;
+};
 export class V2SessionLists {
   #generation = crypto.randomUUID();
   #pages = new Map<string, SessionListResult>();
@@ -31,20 +40,59 @@ export class V2SessionLists {
   invalidate(): void {
     this.#pages.clear();
   }
-  async read(
+  read(
     input: SessionListInput,
     client: V2Client,
     db: V2NativeDb | undefined,
     signal: AbortSignal,
   ): Promise<SessionListResult> {
-    signal.throwIfAborted();
+    return this.readFrom(input, signal, () => ({ client, db }));
+  }
+  readFrom(
+    input: SessionListInput,
+    signal: AbortSignal,
+    prepare: () => ListSource | Promise<ListSource>,
+  ): Promise<SessionListResult> {
+    return settleSessionListRead({
+      signal,
+      generation: () => this.#generation,
+      read: async (_, acceptSource) => {
+        const prepared = prepare();
+        const source = prepared instanceof Promise ? await prepared : prepared;
+        signal.throwIfAborted();
+        source.check?.();
+        const generation = acceptSource();
+        const result = await this.#read(input, source, signal, generation);
+        signal.throwIfAborted();
+        if (generation === this.#generation) source.check?.();
+        return result;
+      },
+      store: (result) => {
+        const key = sessionListKey(input);
+        if (this.#pages.get(key) === result) return;
+        // A bounded speculative cache is not a population catalog.
+        if (this.#pages.size >= 32) {
+          this.#pages.delete(this.#pages.keys().next().value!);
+        }
+        this.#pages.set(key, result);
+      },
+      retiredContinuation: input.before
+        ? () => new Error("Session list authority changed")
+        : undefined,
+    });
+  }
+  async #read(
+    input: SessionListInput,
+    { client, db }: ListSource,
+    signal: AbortSignal,
+    generation: string,
+  ): Promise<SessionListResult> {
     if (db) {
       const version = db.dataVersion();
       if (version !== this.#dataVersion) this.invalidate();
       this.#dataVersion = version;
     }
-    const limit = input.limit ?? SESSION_LIST_SIZE,
-      generation = this.#generation;
+    const limit = input.limit ?? SESSION_LIST_SIZE;
     if (
       !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_SESSION_LIST_SIZE
     ) {
@@ -80,7 +128,7 @@ export class V2SessionLists {
         );
       }
     }
-    const key = sessionListKey(input), cached = this.#pages.get(key);
+    const cached = this.#pages.get(sessionListKey(input));
     if (cached) return cached;
     let items: SessionListResult["items"], next: string | undefined;
     if (db) {
@@ -151,9 +199,9 @@ export class V2SessionLists {
       next = candidates.length > limit ? "api" : undefined;
     }
     signal.throwIfAborted();
-    if (
-      generation !== this.#generation || db && db.fileIdentity() !== db.identity
-    ) throw new Error("Session list authority changed");
+    if (db && db.fileIdentity() !== db.identity) {
+      throw new Error("Session list authority changed");
+    }
     const last = items.at(-1);
     const older = next && last
       ? btoa(
@@ -171,12 +219,6 @@ export class V2SessionLists {
         ).join(""),
       )
       : null;
-    const result = { items, older, generation };
-    // A bounded speculative cache is not a population catalog.
-    if (this.#pages.size >= 32) {
-      this.#pages.delete(this.#pages.keys().next().value!);
-    }
-    this.#pages.set(key, result);
-    return result;
+    return { items, older, generation };
   }
 }
