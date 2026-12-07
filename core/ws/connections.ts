@@ -684,6 +684,7 @@ export class Connections {
             t: "welcome",
             protocol: PROTOCOL_VERSION,
             viewAcknowledgements: true,
+            transcriptReadOutcomes: true,
             ...(c.transcriptResume ? { transcriptResume: true } : {}),
             messages: this.messages,
             ...(registry

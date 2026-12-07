@@ -20,6 +20,7 @@ import { RequestReleased } from "../failures.ts";
 import {
   notificationFailure,
   operationFailureNote,
+  type OperationReport,
   type OperationReportPort,
   sessionFailurePlacement,
 } from "../failure-features.ts";
@@ -299,7 +300,10 @@ for (const [scenario, name] of Object.entries(replayCases)) {
   Deno.test(`out-of-view newest replay ${name}`, async () => {
     const states: Record<string, EntityState> = {};
     const entities = createEntityStateStore({ read: () => states });
-    const f = fixture(policy, undefined, entities);
+    const reports: OperationReport[] = [];
+    const f = fixture(policy, undefined, entities, (report) => {
+      reports.push(report);
+    });
     const session = target("away"), { sidecarId, sessionID } = session;
     const key = entityKey("session", sessionID);
     const verdict = async (state: EntityState["state"]) => {
@@ -409,11 +413,25 @@ for (const [scenario, name] of Object.entries(replayCases)) {
           `${page.version.generation}:${page.version.revision}:${page.clock.epoch}`,
         revision: 1,
       };
+      const assertPendingReread = () => {
+        assertEquals(transcript.state.loading, true);
+        assertEquals(transcript.state.continuity, "loading");
+        assertEquals(transcript.state.pageError, undefined);
+        assertEquals(transcript.state.messageIDs, []);
+        assertEquals(reports, []);
+        return takeRead();
+      };
+      let reread: FixtureRequest | undefined;
       if (scenario !== "resultOnly") {
         chunk(newest, load, page);
         await turns();
-        assertEquals(transcript.state.loading, false);
-        assertEquals(f.requests.length, 0, "coverage is not complete yet");
+        if (scenario === "crossLifetime") {
+          assertEquals(transcript.state.loading, false);
+          assertEquals(f.requests.length, 0, "coverage is not complete yet");
+        } else {
+          // D139, approved under D136: supersession does not wait for coverage.
+          reread = assertPendingReread();
+        }
       }
       replyRequest(f.connection.rpc, newest, {
         ...page,
@@ -422,9 +440,20 @@ for (const [scenario, name] of Object.entries(replayCases)) {
       await turns();
 
       if (scenario !== "crossLifetime") {
-        assertEquals(transcript.state.continuity, "missing");
-        assert(transcript.state.pageError);
-        assertEquals(transcript.state.messageIDs, []);
+        const replacement = reread ?? assertPendingReread();
+        assert(replacement.ref.key !== newest.ref.key);
+        assertEquals(f.requests.length, 0);
+        replyRequest(
+          f.connection.rpc,
+          replacement,
+          fixturePage(sessionID, [fresh], undefined, undefined, liveClock),
+        );
+        await turns();
+        assertEquals(transcript.state.continuity, "ready");
+        assertEquals(transcript.state.pageError, undefined);
+        assertEquals(transcript.state.messageIDs, [fresh.id]);
+        assertEquals(transcript.state.messagesByID[retired.id], undefined);
+        assertEquals(reports, []);
         assertEquals(f.requests.length, 0);
         return;
       }
