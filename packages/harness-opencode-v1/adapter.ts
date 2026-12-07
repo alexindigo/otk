@@ -702,10 +702,18 @@ export class OpencodeV1Adapter implements Harness {
               operation?.key.key,
             );
             try {
-              return await capability.prompt(
+              const receipt = await capability.prompt(
                 { ...input, messageID },
                 operation,
               );
+              // Nothing was posted: release the turn as for a refusal, but
+              // record no failure; core decides what the blocker means.
+              if (receipt?.state === "blocked") {
+                this.#consumePrompt(input.sessionID, messageID, false);
+                this.#completionChanged(input.sessionID);
+                this.#confirmCompletion(input.sessionID);
+              }
+              return receipt;
             } catch (error) {
               if (
                 error instanceof OperationFailure &&

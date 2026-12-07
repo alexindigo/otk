@@ -92,6 +92,9 @@ class BrowserLlm extends FakeLlm {
   override queueHeld(script: Script) {
     return super.queueHeld(browserScript(script));
   }
+  override queueHeldStart(script: Script) {
+    return super.queueHeldStart(browserScript(script));
+  }
   override queueStepped(script: Script) {
     return super.queueStepped(browserScript(script));
   }

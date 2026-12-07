@@ -13,6 +13,8 @@ export type {
   VersionProbe,
 } from "./discovery.ts";
 export { V2Client } from "./client.ts";
+/** The prompt port, for composition with a scripted native API. */
+export { V2Prompt } from "./prompt.ts";
 export { V2NativeDb } from "./native-db.ts";
 export type { OpenCodeClient } from "./client.ts";
 export { opencodeV2SessionID } from "./ids.ts";

@@ -935,8 +935,12 @@ try {
               : { delay: frame.params.delay }),
             ...(frame.params.tool ? { tool: frame.params.tool } : {}),
           };
-          if (frame.params.gate === "held") {
-            const gate = provider.queueHeld(script);
+          if (
+            frame.params.gate === "held" || frame.params.gate === "held-start"
+          ) {
+            const gate = frame.params.gate === "held"
+              ? provider.queueHeld(script)
+              : provider.queueHeldStart(script);
             gates.set(id, () => {
               gate.release();
               gates.delete(id);

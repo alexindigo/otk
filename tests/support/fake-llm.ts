@@ -14,6 +14,8 @@ export interface Script {
 export class FakeLlm {
   readonly requests: Record<string, unknown>[] = [];
   #queue: (Script & {
+    /** Held before the step emits anything, its tool call included. */
+    start?: Promise<void>;
     finish?: Promise<void>;
     beforeChunk?: (index: number) => Promise<void>;
   })[] = [];
@@ -99,6 +101,7 @@ export class FakeLlm {
           this.#unexpected++;
         }
         const script: Script & {
+          start?: Promise<void>;
           finish?: Promise<void>;
           beforeChunk?: (index: number) => Promise<void>;
         } = streamed
@@ -184,6 +187,8 @@ export class FakeLlm {
                 }
               };
               send({ role: "assistant" });
+              await waitForConsumer(script.start);
+              if (cancelled) return;
               for (const chunk of script.reasoning ?? []) {
                 await new Promise((r) => setTimeout(r, script.delay ?? 5));
                 if (cancelled) return;
@@ -255,6 +260,19 @@ export class FakeLlm {
     };
     this.#holds.add(release);
     this.#queue.push({ ...script, finish: gate.promise });
+    return { release };
+  }
+  /** Keep a step from emitting anything, its tool call included, until its
+   * consumer releases it. A held finish alone lets a native runtime act on a
+   * streamed tool call (opencode 1.x asks its permission) before release. */
+  queueHeldStart(script: Script): { release(): void } {
+    const gate = Promise.withResolvers<void>();
+    const release = () => {
+      this.#holds.delete(release);
+      gate.resolve();
+    };
+    this.#holds.add(release);
+    this.#queue.push({ ...script, start: gate.promise });
     return { release };
   }
   /** Consumer-acknowledged chunk delivery; no scheduler-sized observation window. */

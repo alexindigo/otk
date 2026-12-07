@@ -27,7 +27,7 @@ export class Messages {
     id: string,
     limit: number,
     before?: string,
-    directory = this.directory(id),
+    directory: string | undefined = this.directory(id),
     signal?: AbortSignal,
   ): Promise<{
     items: NativeMessage[];
@@ -50,7 +50,7 @@ export class Messages {
   }
   async *scan(
     id: string,
-    directory = this.directory(id),
+    directory: string | undefined = this.directory(id),
     signal?: AbortSignal,
   ): AsyncIterable<NativeMessage> {
     let before: string | undefined;
@@ -72,7 +72,7 @@ export class Messages {
     id: string,
     message: string,
     signal?: AbortSignal,
-    directory = this.directory(id),
+    directory: string | undefined = this.directory(id),
     attachmentBudget?: number,
   ): Promise<NativeMessage> {
     return await this.client.json<NativeMessage>(

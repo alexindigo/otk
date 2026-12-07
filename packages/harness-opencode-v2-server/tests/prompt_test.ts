@@ -355,16 +355,18 @@ Deno.test("V2 idle handoff rejects a selection change before any effect if anoth
   for (const predecessor of ["busy", "queued"] as const) {
     const f = fixture();
     f[predecessor]();
-    const failure = await assertRejects(() =>
-      f.prompt.prompt({
-        sessionID: "opcv2-ses_root",
-        mode: "normal",
-        delivery: "idle",
-        agent: "plan",
-        parts: [{ kind: "text", text: "Do not change the active turn" }],
-      }, f.operation), OperationFailure);
-    assertEquals(failure.outcome, "rejected");
-    assertEquals(failure.code, "session.busy");
+    // Addendum 4, rule 3 (D136-approved): a proven no-admission outcome is
+    // returned, never thrown as a failure.
+    const result = await f.prompt.prompt({
+      sessionID: "opcv2-ses_root",
+      mode: "normal",
+      delivery: "idle",
+      agent: "plan",
+      parts: [{ kind: "text", text: "Do not change the active turn" }],
+    }, f.operation);
+    assert(result.state === "blocked");
+    assertEquals(result.blocker, "selection-needs-idle");
+    assertMatch(result.messageID, /^msg_/);
     assertEquals(
       f.calls.map(({ path }) => path.split("/").at(-1)),
       predecessor === "busy"
@@ -653,6 +655,31 @@ Deno.test("2.275: an omitted effort on the applied model queues into a busy sess
     ]);
     assertEquals(f.calls.at(-1)?.body?.delivery, "queue");
     assertEquals(f.receipts, []);
+  }
+});
+
+Deno.test("a real selection change into a busy session is returned as blocked, before any effect", async () => {
+  for (const predecessor of ["busy", "queued"] as const) {
+    const f = fixture();
+    f[predecessor]();
+    const messageID = "msg_blockedblockedblocked";
+    const result = await f.prompt.prompt({
+      sessionID: "opcv2-ses_root",
+      messageID,
+      mode: "normal",
+      delivery: "queue",
+      agent: "plan",
+      selectionEdits: ["agent"],
+      parts: [{ kind: "text", text: "Switch when quiet" }],
+    }, f.operation);
+    assertEquals(result, {
+      state: "blocked",
+      messageID,
+      blocker: "selection-needs-idle",
+    });
+    assertEquals(f.calls.filter(({ body }) => body), []);
+    assertEquals(f.receipts, []);
+    assertEquals(f.submissions, []);
   }
 });
 
