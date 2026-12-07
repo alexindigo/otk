@@ -7,6 +7,58 @@ import { SessionLists } from "../session-lists.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 
+test("V1 in-flight session list re-reads after owner reset", async () => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const owner = new AbortController();
+  const input = { directory: "/p", limit: 2 };
+  let listCalls = 0;
+  const client = new Client(cfg().harness, async (request) => {
+    const url = new URL(request instanceof Request ? request.url : request);
+    assertEquals(url.pathname, "/experimental/session");
+    assertEquals(url.searchParams.get("directory"), input.directory);
+    const call = ++listCalls;
+    if (call === 1) {
+      entered.resolve();
+      await release.promise;
+    } else {
+      assertEquals(call, 2);
+    }
+    const id = call === 1 ? "ses_stale" : "ses_fresh";
+    return Response.json([{
+      id,
+      title: id,
+      directory: input.directory,
+      projectID: "project",
+      time: { created: 1, updated: 2 },
+    }]);
+  });
+  const lists = new SessionLists(client, () => Promise.resolve(undefined));
+  const pending = lists.read(input, owner.signal);
+  try {
+    await Promise.race([
+      entered.promise,
+      pending.then(() => {
+        throw new Error(
+          "List resolved without reaching the first HTTP request",
+        );
+      }),
+    ]);
+    lists.reset();
+    release.resolve();
+
+    const fresh = await pending;
+    assertEquals(fresh.items.map((row) => row.id), ["opcv1-ses_fresh"]);
+    assertEquals(listCalls, 2);
+    assertEquals(await lists.read(input, owner.signal), fresh);
+    assertEquals(listCalls, 2);
+  } finally {
+    release.resolve();
+    owner.abort();
+    await Promise.allSettled([pending]);
+  }
+});
+
 test("children API fallback filters titles before paging across checkout boundaries", async () => {
   const rows = [
     {

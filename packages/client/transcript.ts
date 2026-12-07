@@ -1,28 +1,45 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { randomID } from "@otk/protocol";
+import { entityKey, randomID, sessionMissingReason } from "@otk/protocol";
+import { type EntityStateStore, sessionRunning } from "./entity-state.ts";
 import {
   type ClockedContent,
+  compareOwnedTranscriptVersion,
   compareTranscriptVersion,
   type ContentClock,
-  type IntentIdentity,
+  ContentDeliveryDiagnostics,
+  type HeldMessageWindow,
+  isTranscriptSuperseded,
   type LatestPrompt,
   type LoadCoverage,
   MESSAGE_PAGE_SIZE,
+  MESSAGE_WINDOW_SIZE,
   type MessageCursor,
   type MessagePage,
   type MessagePolicy,
+  supersededTranscript,
+  type TranscriptDelta,
+  transcriptInvalidationOwner,
+  type TranscriptOwnerKey,
+  type TranscriptPosition,
+  type TranscriptReadOutcome,
+  type TranscriptReadWitness,
+  type TranscriptSuperseded,
   type TranscriptVersion,
 } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
-import { RequestFailure } from "./failures.ts";
+import { RequestFailure, retireFailureOccurrence } from "./failures.ts";
+import { isSessionMissing, type SessionVerdicts } from "./session-verdicts.ts";
+import { createReplyCopySource, exactReplyBody } from "./reply-copy-source.ts";
 import { createProgress, type ProgressDisplay } from "./progress.ts";
 import {
   type FailureValue,
   failureValue,
   feedbackError,
+  operationFailure,
+  operationNotice,
 } from "./failure-features.ts";
 import type { ContentOp, ContentSession, Message, Part } from "@otk/protocol";
-import { isAttentionOp } from "@otk/protocol";
+import { isAttentionOp, isCancellation } from "@otk/protocol";
 import {
   createNativeSources,
   type NativeSourceOwner,
@@ -50,12 +67,16 @@ import type {
   TranscriptRange,
 } from "./transcripts.ts";
 import { MESSAGE_ADMISSION_WATERMARK } from "./message-policy.ts";
+import { type CoverageGap, createAcquiredRange } from "./acquired-range.ts";
 import {
   createTranscriptInteraction,
   type TranscriptInteraction,
 } from "./transcript-interaction.ts";
+import type { Disclosures } from "./disclosure.ts";
+import { sessionKey } from "./index.ts";
 import {
   createTranscriptProjection,
+  type TranscriptInsertion,
   type TranscriptProjection,
   type TranscriptReply,
 } from "./transcript-projection.ts";
@@ -81,7 +102,19 @@ function promptAfter(
   };
 }
 
+export interface TranscriptGapState extends CoverageGap {
+  state: "idle" | "loading" | "failed";
+  failure?: FailureValue;
+  retry?(): Promise<void>;
+}
+
+export type TranscriptPresence = "unknown" | "empty" | "messages";
+
 export interface TranscriptState {
+  presence: TranscriptPresence;
+  /** Last insertion proven by its producing projection publication. */
+  insertion?: TranscriptInsertion;
+  appendRevision?: number;
   temperature: Temperature;
   revision: number;
   messageIDs: string[];
@@ -89,12 +122,15 @@ export interface TranscriptState {
   replyIDs: string[];
   repliesByID: Record<string, TranscriptReply>;
   queuedIDs: Set<string>;
+  records: import("./activity-spans.ts").RecordProjection;
+  gaps: readonly TranscriptGapState[];
   olderCursor: MessageCursor | null;
   pageLoading: boolean;
   load?: LoadCoverage;
   pageError?: FailureValue;
+  retryOlderPage?(): Promise<void>;
   session?: ContentSession;
-  recovering: { messageID: string; partID: string; generation: number }[];
+  recovering: MessagePage["recovering"];
   view?: "content" | "deleted";
   catalogReady?: boolean;
   deleted?: IndexEntry;
@@ -103,7 +139,6 @@ export interface TranscriptState {
   clock?: ContentClock;
   version?: TranscriptVersion;
   latestPrompt?: LatestPrompt;
-  siblings: import("@otk/protocol").SessionStructure[];
   content: ContentState;
   loading: boolean;
   paging: boolean;
@@ -117,17 +152,29 @@ export type ToolCompletionSource = (
   listener: (part: ToolPart) => void,
 ) => () => void;
 export interface TranscriptOwner {
+  created(receipt: ContentSession): void;
+  send?(value: import("./pending-send.ts").PendingSend): void;
+  cancelSend?(messageID: string, withdrawn?: boolean): void;
+  readonly deliveryDiagnostics?: ContentDeliveryDiagnostics;
   progress?(): ProgressDisplay;
   state: TranscriptState;
   readonly projection: TranscriptProjection;
   readonly interaction: TranscriptInteraction;
   /** Detached explicit archive demand, admitted by the canonical body owner.
    * Does not replace the live viewport's paging boundary or projection. */
-  snapshotPage(before?: string, signal?: AbortSignal): Promise<MessagePage>;
-  source(
+  snapshotPage(
+    before?: string,
+    signal?: AbortSignal,
+    scope?: import("@otk/protocol").MessageSnapshotScope,
+  ): Promise<MessagePage>;
+  prepareSource?(
     messageID: string,
     text: (part: Part) => string | undefined,
-  ): Promise<string>;
+  ): Promise<void> | undefined;
+  residentSource?(
+    messageID: string,
+    text: (part: Part) => string | undefined,
+  ): string | undefined;
   /** Exact native source behind a plugin-owned reference, read on demand. */
   /** Borrow one Source resource for this reference's current content lifetime. */
   nativeSource?(
@@ -139,23 +186,58 @@ export interface TranscriptOwner {
     selection: Selection,
     listener: (part: ToolPart) => void,
   ): () => void;
-  temperature(value: Temperature): void;
+  temperature(value: Temperature, retained?: boolean): void;
   selected(value: boolean): void;
   viewport(value: TranscriptRange | undefined): void;
   ensure(messageID: string, signal?: AbortSignal): Promise<void>;
   /** Join current newest-page/live-tail authority, never walk older cursors. */
   latest(signal?: AbortSignal): Promise<void>;
+  /** Coalesced read-only recovery of missing correlated send identities. */
+  reconcile(messageIDs: readonly string[]): Promise<void>;
   pin(keys: readonly string[]): () => void;
   refetch(): Promise<void>;
-  sibling(delta: number): Promise<string | undefined>;
   receive(sidecarId: string, frame: ServerFrame): void;
   older(): Promise<void>;
+  bridge(key?: string): Promise<void>;
   latestPrompt(): LatestPrompt | undefined;
   usesMetadata(ids: ReadonlySet<string>): boolean;
   stop(): void;
 }
 /** Opened Source folds in one transcript lifetime, each a bounded preview. */
 const SOURCE_RESULTS = 64;
+const missingMessage = () =>
+  new RequestFailure({
+    code: "message.missing",
+    retry: "none",
+    diagnosticID: randomID(),
+  });
+/** A read failure's notice cause: what failed, whatever the attempt. The
+ * Session Directory's refusal carries its revision, and a dismissal is stored
+ * on the Directory against it. */
+export function readFailureNotice(
+  cause: unknown,
+  actionLabel: string,
+  acknowledgeMissing: (revision: string) => void,
+): {
+  cause: string;
+  revision?: string;
+  acknowledge?: () => void;
+  reason?: (count: number) => string;
+} {
+  const failure = cause instanceof RequestFailure ? cause.failure : undefined;
+  const notice = {
+    cause: JSON.stringify(["read", failure?.code ?? "local", actionLabel]),
+  };
+  const revision = isSessionMissing(cause)
+    ? failure?.facts?.revision
+    : undefined;
+  return revision === undefined ? notice : {
+    ...notice,
+    revision,
+    acknowledge: () => acknowledgeMissing(revision),
+    reason: sessionMissingReason,
+  };
+}
 export function createTranscript(
   target: BodyTarget,
   connection: (id: string) => SidecarConnection,
@@ -164,9 +246,89 @@ export function createTranscript(
   factory: StateFactory = createState,
   policy: () => MessagePolicy | undefined = () =>
     connection(target.sidecarId).messages,
+  entities?: EntityStateStore,
+  disclosures?: Disclosures,
+  retireScope?: (scope: string) => void,
+  reportOperation?: import("./failure-features.ts").OperationReportPort,
+  verdicts?: SessionVerdicts,
 ): TranscriptOwner {
+  // This transcript owns its read failures (plan decision 3): one notice
+  // cause per failure kind, retired when a read of this session succeeds.
+  let readNotice: (() => void) | undefined;
+  const retireReadNotice = () => {
+    readNotice?.();
+    readNotice = undefined;
+  };
+  type FailedRead = Extract<TranscriptReadOutcome<never>, { kind: "failed" }>;
+  const reportReadFailure = (
+    { reason: cause }: FailedRead,
+    actionLabel: string,
+  ) => {
+    readNotice?.();
+    readNotice = reportOperation?.(
+      operationFailure(cause, {
+        facts: {
+          actionLabel,
+          target: {
+            ...target,
+            label: entry(target.sidecarId, target.sessionID)?.title,
+          },
+        },
+        notice: readFailureNotice(
+          cause,
+          actionLabel,
+          (revision) =>
+            void connection(target.sidecarId).rpc.call(
+              "sessions.acknowledgeMissing",
+              { sessionID: target.sessionID, revision },
+            ).catch(() => {}),
+        ),
+      }),
+    ) || undefined;
+    // The Session Directory closed this session: stop every read of it.
+    if (isSessionMissing(cause)) {
+      verdicts?.refuse(target, cause);
+      stopReading();
+    }
+  };
+  /** No recovery, resubscription or reacquisition after a refusal. */
+  function stopReading(): void {
+    clearTimeout(retry);
+    retry = undefined;
+    recoveryAttempted = true;
+    if (selected && subscribed) {
+      connection(selected.sidecarId).subscribe(selected.sessionID, false);
+    }
+    subscribed = false;
+  }
+  const reportNotices = (info: ContentSession) => {
+    for (const notice of info.notices ?? []) {
+      const options = {
+        facts: {
+          target: { ...target, directory: info.directory, label: info.title },
+        },
+        severity: "quiet" as const,
+      };
+      const cause = new RequestFailure(notice);
+      reportOperation?.(
+        notice.code === "queued-messages.unsupported"
+          ? operationNotice("info", "Queued messages unavailable", {
+            ...options,
+            cause,
+            occurrence: notice.diagnosticID,
+          })
+          : operationFailure(cause, options),
+      );
+    }
+  };
+  const requests = connection(target.sidecarId).attention;
+  const requestEntry = (id: string) => entry(target.sidecarId, id);
   const projection = createTranscriptProjection();
+  const acquired = createAcquiredRange();
+  const deliveryDiagnostics = new ContentDeliveryDiagnostics("browser");
   const sources = createNativeSources({
+    target,
+    reportOperation,
     messages: () => projection.state.messagesByID,
     load: (ref, signal) =>
       connection(target.sidecarId).rpc.call("source.get", {
@@ -179,17 +341,25 @@ export function createTranscript(
   let readFacts: import("@otk/protocol").ProgressFacts | undefined;
   let readLabel = "Loading messages";
   let boundaryRead: {
-    intent: IntentIdentity;
+    intent: import("./requests.ts").ClientIntent;
     epoch: number;
     before?: string;
     revision: number;
     generation?: string;
     streamed?: boolean;
+    replayStart?: number;
     painted?: boolean;
     prompt?: string;
     complete?: MessagePage & { load: LoadCoverage };
     deliver?(page: MessagePage & { load: LoadCoverage }): void;
   } | undefined;
+  let boundarySettlement:
+    | {
+      signal: AbortSignal;
+      done: Promise<void>;
+      waitingForCoverage(): boolean;
+    }
+    | undefined;
   const coverage = (load: LoadCoverage): boolean => {
     const pending = boundaryRead;
     if (
@@ -254,49 +424,100 @@ export function createTranscript(
       }
       draft.info = page.session;
     });
+    reportNotices(page.session);
     if (readFacts) readStage("ready", readFacts.generation, page.items.length);
     queueMicrotask(reserve);
   };
-  const readBoundary = (before: string | undefined, signal: AbortSignal) => {
+  const readBoundary = (
+    before: string | undefined,
+    signal: AbortSignal,
+    retryRecovery = false,
+    reading: () => void = () => {},
+  ) => {
+    const deadline = AbortSignal.timeout(75_000);
+    const requestSignal = AbortSignal.any([signal, deadline]);
     const sidecar = connection(target.sidecarId), rpc = sidecar.rpc;
     const intent = rpc.intent();
-    const early = Promise.withResolvers<MessagePage & { load: LoadCoverage }>();
-    const pending: NonNullable<typeof boundaryRead> = {
-      intent,
-      epoch: sidecar.viewEpoch,
-      before,
-      revision: -1,
-      prompt: state.latestPrompt?.id,
-      deliver: early.resolve,
-    };
-    boundaryRead = pending;
-    void rpc.call("session.messages", { sessionID: target.sessionID, before }, {
-      intent,
-      signal,
-    }).then((page) => {
-      if (signal.aborted || boundaryRead !== pending) {
-        early.reject(
-          signal.reason ??
-            new DOMException("Message boundary was replaced", "AbortError"),
-        );
-        return;
-      }
-      if (!pending.streamed) early.resolve(page);
-      else {
-        pending.complete = page;
-        finishCoverage();
-      }
-    }).catch((error) => {
-      if (!pending.streamed) early.reject(error);
-      else if (!signal.aborted && boundaryRead === pending) {
-        setState((draft) => {
-          draft.pageError = failureValue(error);
+    const early = Promise.withResolvers<
+      TranscriptReadOutcome<MessagePage & { load: LoadCoverage }>
+    >();
+    let pending: NonNullable<typeof boundaryRead> | undefined;
+    // Atomic body delivery may paint early, but the admitted native read owns
+    // its slot through metadata coverage. Otherwise warm bodies admit an
+    // unbounded population of unfinished interactive metadata publications.
+    const admit = () =>
+      acquire(() => {
+        requestSignal.throwIfAborted();
+        reading();
+        const request: NonNullable<typeof boundaryRead> = pending = {
+          intent,
+          epoch: sidecar.viewEpoch,
+          before,
+          revision: -1,
+          prompt: state.latestPrompt?.id,
+          deliver: (value) => early.resolve({ kind: "current", value }),
+        };
+        boundaryRead = request;
+        return rpc.call("session.messages", {
+          sessionID: target.sessionID,
+          before,
+          ...(sidecar.transcriptReadOutcomes ? { readOutcome: true } : {}),
+          ...(retryRecovery ? { retryRecovery: true } : {}),
+        }, { intent, signal: requestSignal }).then((page) => {
+          if (requestSignal.aborted || boundaryRead !== request) {
+            early.resolve({
+              kind: "failed",
+              reason: requestSignal.reason ??
+                new DOMException("Message boundary was replaced", "AbortError"),
+            });
+            return;
+          }
+          if (isTranscriptSuperseded(page)) {
+            if (request.streamed) reconcileSuperseded(page);
+            else early.resolve(page);
+          } else if (!request.streamed) {
+            early.resolve({ kind: "current", value: page });
+          } else {
+            request.complete = page;
+            finishCoverage();
+          }
         });
-      }
-    });
+      }, requestSignal);
+    // Serialize pages in this lifetime through the final coverage, not just
+    // through first paint. Waiting here does not reserve a shared read slot.
+    const previous = boundarySettlement;
+    const done =
+      (previous?.signal === signal && previous.waitingForCoverage()
+        ? previous.done.then(admit)
+        : admit())
+        .catch((error) => {
+          const cause = deadline.aborted && !signal.aborted
+            ? new Error(
+              "History is taking longer than expected. Retry messages.",
+            )
+            : error;
+          const failed: FailedRead = { kind: "failed", reason: cause };
+          if (!pending?.streamed) early.resolve(failed);
+          else if (!signal.aborted && boundaryRead === pending) {
+            reportReadFailure(failed, "Loading messages");
+            if (readFacts) readStage("ready", readFacts.generation);
+            setState((draft) => {
+              draft.load = undefined;
+              draft.pageError = draft.error = failureValue(cause);
+            });
+          }
+        }).finally(() => {
+          if (boundarySettlement?.done === done) boundarySettlement = undefined;
+        });
+    boundarySettlement = {
+      signal,
+      done,
+      waitingForCoverage: () => pending?.streamed === true,
+    };
     return early.promise;
   };
-  const interaction = createTranscriptInteraction();
+  const scope = sessionKey(target.sidecarId, target.sessionID);
+  const interaction = createTranscriptInteraction(disclosures, scope);
   const helper = (
     id: string,
   ): import("@otk/protocol").HelperSummary | undefined => {
@@ -310,6 +531,13 @@ export function createTranscript(
       : known?.digest.helper;
   };
   const attach = (content: Omit<ContentState, "messages">): ContentState => {
+    for (const kind of ["permissions", "questions", "forms"] as const) {
+      Object.defineProperty(content, kind, {
+        configurable: true,
+        enumerable: true,
+        get: () => requests[kind](target.sessionID, requestEntry),
+      });
+    }
     Object.defineProperty(content, "messages", {
       configurable: true,
       enumerable: true,
@@ -318,7 +546,9 @@ export function createTranscript(
     return content as ContentState;
   };
   const firstRetained = () =>
-    projection.state.messagesByID[projection.state.messageIDs[0]];
+    projection.state.messagesByID[
+      projection.state.messageIDs.find((id) => projection.committed(id))!
+    ];
   // Source clocks may trail a page read. Updates can change the acquired range,
   // but only the cursor admits older history, including page-captured events.
   const outsideAcquiredRange = (
@@ -328,26 +558,57 @@ export function createTranscript(
   ) =>
     op.op === "message.upsert" && bounded && first &&
     !projection.state.messagesByID[op.message.id] &&
-    op.message.time.created < first.time.created;
-  const apply = (content: ContentState, op: ContentOp): ContentState => {
+    compareMessages(op.message, first) < 0;
+  const apply = (
+    content: ContentState,
+    op: ContentOp,
+    uninterrupted = false,
+  ): ContentState => {
+    if (isAttentionOp(op)) {
+      requests.receive(op);
+      return attach(contentMetadata(content));
+    }
     if (
       op.op === "message.upsert" && hasBaseline &&
-      outsideAcquiredRange(op, firstRetained(), cursor !== null || tailDirty)
+      outsideAcquiredRange(op, firstRetained(), acquired.next !== null)
     ) return content;
-    if (op.op === "part.remove") interaction.retireIdentity(op.partID);
+    const retirePartFailure = (part: Part) => {
+      retireFailureOccurrence(interaction.disclosures, part);
+      if (part.kind === "external" && part.failure) {
+        retireFailureOccurrence(interaction.disclosures, part.failure);
+      }
+      if (part.kind === "tool") {
+        retireFailureOccurrence(interaction.disclosures, part.call);
+      }
+    };
+    if (op.op === "part.remove") {
+      const part = projection.state.messagesByID[op.messageID]?.parts.find(
+        (part) => part.id === op.partID,
+      );
+      if (part) retirePartFailure(part);
+      interaction.retireIdentity(op.partID);
+    }
+    const removedReply = op.op === "message.remove"
+      ? projection.entry(op.messageID)?.key
+      : undefined;
     if (op.op === "message.remove") {
+      acquired.remove(op.messageID);
       interaction.retireIdentity(op.messageID);
       for (
         const part of projection.state.messagesByID[op.messageID]?.parts ?? []
-      ) interaction.retireIdentity(part.id);
+      ) {
+        retirePartFailure(part);
+        interaction.retireIdentity(part.id);
+      }
     }
     const previous = op.op === "part.upsert"
       ? projection.state.messagesByID[op.messageID]
       : undefined;
     // Native source can change even when its neutral presentation is equal.
     // Structural location, not decoding an opaque ref, identifies this owner.
-    if (op.op === "message.upsert") sources.changed(op.message.id);
-    else if (
+    if (op.op === "message.upsert") {
+      sources.changed(op.message.id, undefined, op.message);
+    } else if (
       "messageID" in op && op.messageID !== undefined &&
       ["part.upsert", "part.remove", "part.blocks", "message.clock"].includes(
         op.op,
@@ -360,9 +621,34 @@ export function createTranscript(
           : "partID" in op
           ? op.partID
           : undefined,
+        op.op === "part.upsert" ? op.part : undefined,
       );
     }
-    return projection.apply(op)
+    const recordBefore = projection.state.records;
+    const projected = projection.apply(op);
+    if (op.op === "message.upsert" && projection.materialized(op.message.id)) {
+      acquired.observe(op.message, uninterrupted);
+    }
+    // A native message may be one step of a reply. Retire the logical key
+    // only when the reply itself is deleted, not when one step is removed.
+    if (
+      op.op === "message.remove" && removedReply !== undefined &&
+      removedReply !== op.messageID &&
+      !projection.state.repliesByID[removedReply]
+    ) interaction.retireIdentity(removedReply);
+    if (recordBefore !== projection.state.records) {
+      const before = new Set(Object.values(recordBefore.parents).flat());
+      const after = new Set(
+        Object.values(projection.state.records.parents).flat(),
+      );
+      for (const key of before) {
+        if (!after.has(key)) {
+          interaction.retire(key);
+          interaction.retireIdentity(key);
+        }
+      }
+    }
+    return projected
       ? attach(
         reduceRecovery(
           contentMetadata(content),
@@ -375,6 +661,7 @@ export function createTranscript(
   };
   // Authority is owner-current, even with a deferred framework StateFactory.
   const currentStore = createState<TranscriptState>({
+    presence: "unknown",
     temperature: "cold",
     revision: 0,
     messageIDs: [],
@@ -382,11 +669,12 @@ export function createTranscript(
     replyIDs: [],
     repliesByID: {},
     queuedIDs: new Set(),
+    records: projection.state.records,
+    gaps: [],
     olderCursor: null,
     pageLoading: false,
     recovering: [],
     content: emptyContent(),
-    siblings: [],
     loading: false,
     paging: false,
     exhausted: false,
@@ -397,27 +685,100 @@ export function createTranscript(
   const state = currentStore.state;
   const subscribe = (listener: (value: TranscriptState) => void) =>
     binding.subscribe(() => listener(state));
+  const recoveryReports = new Map<
+    string,
+    { generation: number; retire?: () => void }
+  >();
+  const syncRecoveryReports = (recovering: TranscriptState["recovering"]) => {
+    if (!reportOperation || (!recovering.length && !recoveryReports.size)) {
+      return;
+    }
+    // The native checkpoint belongs to a message; its state fans out by part.
+    // A newer attempt supersedes stale parts of the prior generation.
+    const episodes = new Map<
+      string,
+      { generation: number; unavailable: boolean }
+    >();
+    for (const part of recovering) {
+      const current = episodes.get(part.messageID);
+      const unavailable = part.state === "unavailable";
+      if (!current || part.generation > current.generation) {
+        episodes.set(part.messageID, {
+          generation: part.generation,
+          unavailable,
+        });
+      } else if (part.generation === current.generation && unavailable) {
+        current.unavailable = true;
+      }
+    }
+    for (const [messageID, report] of recoveryReports) {
+      const current = episodes.get(messageID);
+      if (current?.unavailable && current.generation === report.generation) {
+        continue;
+      }
+      recoveryReports.delete(messageID);
+      report.retire?.();
+    }
+    for (const [messageID, current] of episodes) {
+      if (!current.unavailable || recoveryReports.has(messageID)) continue;
+      const retire = reportOperation(operationFailure(
+        new RequestFailure({
+          code: "messages.recovery-unavailable",
+          retry: "new-intent",
+          diagnosticID: randomID(),
+        }),
+        {
+          severity: "recovery",
+          facts: {
+            actionLabel: "Refreshing response",
+            target,
+            reason: "OTK could not reload the latest response content.",
+          },
+        },
+      ));
+      recoveryReports.set(messageID, {
+        generation: current.generation,
+        retire: retire || undefined,
+      });
+    }
+  };
+  let updating = false;
   const setState = (change: (draft: TranscriptState) => void) => {
-    currentStore.update(change);
-    const descriptor = Object.getOwnPropertyDescriptor(
-      state.content,
-      "messages",
-    );
-    if (descriptor && "value" in descriptor) {
-      projection.replace(descriptor.value);
-      attach(state.content);
-    } else if (!descriptor) attach(state.content);
+    // Applying a page's attention events can synchronously notify this owner.
+    // Only the outer transaction publishes the projection.
+    if (updating) return;
+    updating = true;
+    try {
+      currentStore.update(change);
+    } finally {
+      updating = false;
+    }
     state.messageIDs = projection.state.messageIDs;
     state.messagesByID = projection.state.messagesByID;
     state.replyIDs = projection.state.replyIDs;
     state.repliesByID = projection.state.repliesByID;
     state.queuedIDs = projection.state.queuedIDs;
+    state.records = projection.state.records;
+    state.appendRevision = projection.state.appendRevision;
     sources.sync();
+    const previousRecovery = state.recovering;
     state.recovering = state.content.recovering ?? [];
-    state.olderCursor = cursor;
+    state.presence = state.messageIDs.length || (creation && creationHasMessage)
+      ? "messages"
+      : state.view !== "deleted" && state.continuity !== "missing" &&
+          !state.error && !state.content.error &&
+          !state.info?.notices?.length &&
+          (creation || hasBaseline)
+      ? "empty"
+      : "unknown";
+    state.olderCursor = acquired.next ?? null;
+    state.exhausted = state.view === "deleted" || acquired.next === null;
     state.pageLoading = state.paging || state.loading;
     state.session = state.info;
     state.revision++;
+    if (state.recovering !== previousRecovery) {
+      syncRecoveryReports(state.recovering);
+    }
     binding.update((draft) => {
       draft.revision = state.revision;
     });
@@ -426,33 +787,191 @@ export function createTranscript(
   let view: "content" | "deleted" = "content";
   let subscribed = false;
   let buffer: ClockedContent[] = [], bufferBytes = 0, fetching = false;
-  let clock: ContentClock | undefined, cursor: MessageCursor | null = null;
+  let clock: ContentClock | undefined;
+  // Keep the last accepted clock even when live admission drops its clock.
+  let lastClock: ContentClock | undefined;
+  // Earlier reads can overlap live changes, including removals of bodies yet
+  // to be acquired. Keep only bounded clocked identity evidence, not bodies.
+  const mutations = new Map<
+    string,
+    { seq: number; removed: boolean; bytes: number }
+  >();
+  let mutationEpoch: string | undefined, mutationBytes = 0, mutationFloor = 0;
+  const resetMutations = (epoch?: string) => {
+    mutations.clear();
+    mutationEpoch = epoch;
+    mutationBytes = mutationFloor = 0;
+  };
+  const noteMutation = ({ clock, event }: ClockedContent) => {
+    if (clock.epoch !== mutationEpoch) resetMutations(clock.epoch);
+    const id = event.op === "message.upsert"
+      ? event.message.id
+      : "messageID" in event
+      ? event.messageID
+      : undefined;
+    if (!id) return;
+    const previous = mutations.get(id);
+    if (previous && clock.seq <= previous.seq) return;
+    if (previous) {
+      mutations.delete(id);
+      mutationBytes -= previous.bytes;
+    }
+    const bytes = new TextEncoder().encode(id).byteLength;
+    mutations.set(id, {
+      seq: clock.seq,
+      removed: event.op === "message.remove" ||
+        (event.op !== "message.upsert" && previous?.removed === true),
+      bytes,
+    });
+    mutationBytes += bytes;
+    const settings = policy()!;
+    while (
+      mutations.size > settings.replayops ||
+      mutationBytes > settings.replaybytes
+    ) {
+      const [id, dropped] = mutations.entries().next().value!;
+      mutations.delete(id);
+      mutationBytes -= dropped.bytes;
+      mutationFloor = Math.max(mutationFloor, dropped.seq);
+    }
+  };
+  const newerMutation = (id: string, clock: ContentClock) => {
+    const mutation = mutations.get(id);
+    return mutationEpoch === clock.epoch && mutation && mutation.seq > clock.seq
+      ? mutation
+      : undefined;
+  };
+  let resuming = false;
   let missing = false, retry: ReturnType<typeof setTimeout> | undefined;
+  let recoveryAttempted = false;
   let hasBaseline = false;
-  let initialResync = false;
+  // A raw head restores the boundary; replay can restore content, not proof.
+  let uninterruptedLive = false;
+  // A create receipt proves emptiness until the first authoritative page.
+  // It is not a metadata read, page or content clock.
+  let creation = false;
+  let creationHasMessage = false;
   let authority: TranscriptVersion | undefined,
     minimum: TranscriptVersion | undefined;
+  let minimumOwner: TranscriptOwnerKey | undefined;
+  function readOwner(instanceID?: string): TranscriptOwnerKey {
+    return {
+      sessionID: target.sessionID,
+      instanceID: instanceID ??
+        entry(target.sidecarId, target.sessionID)?.owner,
+    };
+  }
   let nativeConnected = true;
-  let retriedVersion: TranscriptVersion | undefined;
+  let requestedWitness: TranscriptReadWitness | undefined;
+  let scheduledWitness: TranscriptReadWitness | undefined;
+
+  function witnessAdvanced(
+    value: TranscriptReadWitness,
+    previous?: TranscriptReadWitness,
+  ): boolean {
+    if (!previous) return true;
+    const order = compareOwnedTranscriptVersion(
+      value.owner,
+      value.version,
+      previous.owner,
+      previous.version,
+    );
+    return order === undefined || order > 0 || order === 0 && !!value.clock &&
+        !!previous.clock && (value.clock.epoch !== previous.clock.epoch ||
+          value.clock.seq > previous.clock.seq);
+  }
+
+  /** Discard only the replaced acquisition. The accepted projection stays visible. */
+  function reconcileSuperseded(
+    result: TranscriptSuperseded,
+    after?: () => Promise<void>,
+  ): void {
+    const key = transcriptInvalidationOwner({
+      ...result.owner,
+      version: result.version,
+    }, readOwner(state.info?.owner));
+    if (!key) return;
+    const pending = scheduledWitness;
+    const value = minimum && minimumOwner && (compareOwnedTranscriptVersion(
+          key,
+          result.version,
+          minimumOwner,
+          minimum,
+        ) ?? 0) < 0
+      ? { owner: minimumOwner, version: minimum }
+      : { ...result, owner: key };
+    minimum = value.version;
+    minimumOwner = value.owner;
+    if (!witnessAdvanced(value, pending ?? requestedWitness)) return;
+    scheduledWitness = value;
+    if (pending) return;
+    const lifetime = generation;
+    queueMicrotask(() => {
+      if (lifetime !== generation || !selected || !scheduledWitness) return;
+      const latest = scheduledWitness;
+      scheduledWitness = undefined;
+      if (!witnessAdvanced(latest, requestedWitness)) return;
+      void reacquireNewest("resync", false, latest).then(() => {
+        if (
+          lifetime === generation && !fetching && !missing && !scheduledWitness
+        ) return after?.();
+      });
+    });
+  }
   let attentionReads: {
     events: Map<string, ContentOp>;
     bytes: number;
     count: number;
-    pending: Set<"permission" | "question">;
   } | undefined;
   let controller: AbortController | undefined;
   let attentionController: AbortController | undefined;
   let range: TranscriptRange | undefined;
+  let readingRange: TranscriptRange | undefined;
   const visited = new Set<string>(), pins = new Map<string, number>();
-  const pages = new Map<string | undefined, {
-    requestCursor?: string;
-    ids: string[];
-    older: string | null;
-    clock: ContentClock;
-  }>();
+  const pinMessages = (keys: readonly string[]) => {
+    for (const key of keys) pins.set(key, (pins.get(key) ?? 0) + 1);
+    let live = true;
+    return () => {
+      if (!live) return false;
+      live = false;
+      for (const key of keys) {
+        const count = (pins.get(key) ?? 1) - 1;
+        if (count) pins.set(key, count);
+        else pins.delete(key);
+      }
+      return true;
+    };
+  };
   let inFlight: Promise<void> | undefined;
+  let repairingHead: Promise<void> | undefined;
+  let reconciling: Promise<void> | undefined;
   let automatic = false;
-  let tailDirty = false;
+  let bridging: {
+    key: string;
+    failure?: FailureValue;
+    retry?(): Promise<void>;
+  } | undefined;
+  const publishGaps = (draft: TranscriptState) => {
+    const gaps = acquired.gaps();
+    if (
+      gaps.length !== draft.gaps.length ||
+      gaps.some((gap, i) =>
+        gap.key !== draft.gaps[i].key || gap.newer !== draft.gaps[i].newer ||
+        gap.older !== draft.gaps[i].older
+      )
+    ) projection.gaps(gaps);
+    draft.gaps = gaps.map((gap) => {
+      if (gap.key !== bridging?.key) return { ...gap, state: "idle" };
+      return bridging.failure
+        ? {
+          ...gap,
+          state: "failed",
+          failure: bridging.failure,
+          retry: bridging.retry,
+        }
+        : { ...gap, state: "loading" };
+    });
+  };
   let toolGeneration = 0;
   let selectedForTools = false;
   // IDs only: the selected transcript remains the sole owner of part data.
@@ -492,17 +1011,21 @@ export function createTranscript(
   const current = (id: number, request: number) =>
     id === generation && request === load;
   const schedule = () => {
-    if (retry !== undefined || !selected) return;
+    if (retry !== undefined || recoveryAttempted || !selected) return;
     const settings = policy();
     if (!settings) return;
     const id = generation;
     retry = setTimeout(() => {
       retry = undefined;
-      if (selected && id === generation) void refetch();
+      if (selected && id === generation) {
+        void reacquireNewest("recovery");
+      }
     }, settings.retryms);
   };
   const invalidate = () => {
+    uninterruptedLive = false;
     sources.invalidate();
+    creation = false;
     missing = true;
     buffer = [];
     bufferBytes = 0;
@@ -510,11 +1033,15 @@ export function createTranscript(
     controller?.abort();
     boundaryRead = undefined;
     fetching = false;
+    inFlight = undefined;
+    bridging = undefined;
     attentionReads = undefined;
     setState((draft) => {
       draft.loading = false;
       draft.paging = false;
       draft.continuity = "missing";
+      draft.load = undefined;
+      publishGaps(draft);
     });
     schedule();
   };
@@ -525,8 +1052,7 @@ export function createTranscript(
     clock = frame.clock;
     return true;
   };
-  let siblingCursor: string | null = null;
-  const refreshAttention = (siblings = true) => {
+  const refreshAttention = () => {
     if (!selected || state.temperature !== "screen") return;
     attentionController?.abort();
     const abort = attentionController = new AbortController();
@@ -540,41 +1066,32 @@ export function createTranscript(
       events: new Map<string, ContentOp>(),
       bytes: 0,
       count: 0,
-      pending: new Set<"permission" | "question">(["permission", "question"]),
     };
     const optional = async (kind: "permission" | "question") => {
       try {
         if (kind === "permission") {
-          const permissions = sidecar.supports("permissions")
-            ? await sidecar.rpc.call("permission.list", {
-              sessionID: target.sessionID,
-            }, abort.signal)
-            : [];
-          if (!valid()) return;
-          setState((draft) => {
-            let content = attach({
-              ...contentMetadata(draft.content),
-              permissions,
-            });
-            for (const op of attention.events.values()) {
-              if (
-                op.op === "permission.upsert" || op.op === "permission.remove"
-              ) content = apply(content, op);
-            }
-            draft.content = content;
-          });
+          await sidecar.readPermissions(
+            target.sessionID,
+            requestEntry,
+            abort.signal,
+          );
         } else {
-          const questions = sidecar.supports("questions")
-            ? await sidecar.rpc.call("question.list", {
-              sessionID: target.sessionID,
-            }, abort.signal)
-            : [];
+          const questions =
+            sidecar.supports("questions", requestEntry(target.sessionID)?.owner)
+              ? await sidecar.rpc.call("question.list", {
+                sessionID: target.sessionID,
+              }, abort.signal)
+              : [];
           if (!valid()) return;
           setState((draft) => {
-            let content = attach({
-              ...contentMetadata(draft.content),
+            requests.replace(
+              "question",
               questions,
-            });
+              target.sessionID,
+              requestEntry,
+              [...attention.events.values()],
+            );
+            let content = attach(contentMetadata(draft.content));
             for (const op of attention.events.values()) {
               if (op.op === "question.upsert" || op.op === "question.remove") {
                 content = apply(content, op);
@@ -584,40 +1101,132 @@ export function createTranscript(
           });
         }
       } catch (error) {
-        if (valid()) {
+        if (valid() && !isCancellation(error)) {
           setState((draft) => {
             draft.error = failureValue(error);
           });
         }
       } finally {
-        attention.pending.delete(kind);
-        if (!attention.pending.size && attentionReads === attention) {
+        if (kind === "question" && attentionReads === attention) {
           attentionReads = undefined;
         }
       }
     };
     void optional("permission");
     void optional("question");
-    if (siblings && state.info?.parentID) {
-      void sidecar.rpc.call("session.children", {
-        sessionID: state.info.parentID,
-      }, abort.signal).then((page) => {
-        if (valid()) {
-          siblingCursor = page.older;
-          setState((draft) => {
-            draft.siblings = page.items;
-          });
+  };
+  type NewestCause =
+    | "open"
+    | "recovery"
+    | "invalidated"
+    | "resync"
+    | "resume-miss"
+    | "latest"
+    | "send"
+    | "retry"
+    | "head-repair";
+  const reconcileNewest = (
+    page: MessagePage,
+    replay: readonly ClockedContent[],
+    cause: NewestCause,
+  ) => {
+    const { items, session: info } = page;
+    const live = [...buffer, ...page.catchup].flatMap(({ clock, event }) =>
+      clock.epoch === page.clock.epoch &&
+        (lastClock?.epoch !== clock.epoch || clock.seq > lastClock.seq) &&
+        event.op === "message.upsert"
+        ? [event.message.id]
+        : []
+    );
+    const insertion = projection.insertion("live-commit", live);
+    const same = authority !== undefined &&
+      compareTranscriptVersion(page.version, authority) === 0 &&
+      lastClock?.epoch === page.clock.epoch &&
+      // Same epoch/version alone does not prove that an unseen interval
+      // contains no edits to acquired history.
+      page.from.seq <= lastClock.seq;
+    const held = projection.messages().filter((message) =>
+      projection.committed(message.id)
+    );
+    const pageIDs = new Set(items.map((message) => message.id));
+    const recovering = state.recovering.filter((value) =>
+      !pageIDs.has(value.messageID)
+    );
+    clock = lastClock = replay.at(-1)?.clock ?? page.clock;
+    if (clock.epoch !== mutationEpoch) resetMutations(clock.epoch);
+    for (const frame of [...page.catchup, ...replay]) noteMutation(frame);
+    authority = minimum = page.version;
+    minimumOwner = readOwner(page.session.owner);
+    baseline(items);
+    buffer = [];
+    bufferBytes = 0;
+    fetching = false;
+    hasBaseline = true;
+    uninterruptedLive = true;
+    creation = false;
+    setState((draft) => {
+      const { deleted } = acquired.head(page, held, { same });
+      projection.reconcile(items, page);
+      let content: ContentState = attach({
+        ...contentMetadata(draft.content),
+        revert: info.revert || null,
+        revertCommitted: info.revertCommitted ?? draft.content.revertCommitted,
+        error: info.error,
+        errorState: info.errorState,
+        recovering: [...recovering, ...page.recovering],
+        selection: info.selection,
+      });
+      for (const messageID of deleted) {
+        content = apply(content, { op: "message.remove", messageID });
+      }
+      let latestPrompt = page.prompt;
+      for (const { event } of [...page.catchup, ...replay]) {
+        content = apply(content, event);
+        if (event.op === "session.selection" && latestPrompt) {
+          latestPrompt = mergePromptSelection(latestPrompt, event.selection);
         }
-      }).catch((error) => {
-        if (valid()) {
-          setState((draft) => {
-            draft.error = failureValue(error);
-          });
+        if (event.op === "message.upsert") {
+          latestPrompt = promptAfter(
+            latestPrompt,
+            event.message,
+            (id) => projection.state.messagesByID[id],
+          );
+        }
+      }
+      projection.helpers(helper);
+      projection.boundaries(
+        Object.values(page.turns).map((turn) => turn.boundary),
+      );
+      draft.insertion = insertion(draft.revision + 1) ?? draft.insertion;
+      publishGaps(draft);
+      draft.info = info;
+      draft.clock = clock;
+      draft.version = authority;
+      draft.latestPrompt = latestPrompt;
+      draft.content = content;
+      draft.loading = false;
+      draft.continuity = "ready";
+    });
+    if (info) reportNotices(info);
+    // Head repair's caller will run the batch. Otherwise only an on-screen
+    // transcript bridges automatically, after newest waiters can settle.
+    if (
+      cause !== "head-repair" && state.gaps.length &&
+      state.temperature === "screen"
+    ) {
+      const request = load;
+      queueMicrotask(() => {
+        if (request === load && state.temperature === "screen") {
+          void owner.bridge();
         }
       });
     }
   };
-  const refetch = async () => {
+  const reacquireNewest = async (
+    cause: NewestCause,
+    retryRecovery = false,
+    witness?: TranscriptReadWitness,
+  ) => {
     if (!selected) return;
     if (!policy()) return;
     clearTimeout(retry);
@@ -625,13 +1234,29 @@ export function createTranscript(
     if (entry(selected.sidecarId, selected.sessionID)?.deleted) {
       return;
     }
+    const refusal = verdicts?.refused(selected);
+    if (refusal !== undefined) {
+      stopReading();
+      setState((draft) => {
+        draft.loading = false;
+        draft.continuity = "missing";
+        draft.load = undefined;
+        draft.pageError = draft.error = refusal;
+      });
+      return;
+    }
     const recovering = missing;
-    initialResync = false;
+    requestedWitness = witness ??
+      (minimum && minimumOwner
+        ? { owner: minimumOwner, version: minimum, clock: state.clock }
+        : undefined);
     const target = selected, id = generation, request = ++load;
     const progressGeneration = `${id}:${request}`;
     readLabel = "Loading messages";
     readStage("queued", progressGeneration);
     controller?.abort();
+    inFlight = undefined;
+    bridging = undefined;
     const abort = controller = new AbortController();
     fetching = true;
     buffer = [];
@@ -646,37 +1271,49 @@ export function createTranscript(
         ? "ready"
         : "loading";
       draft.error = undefined;
-      draft.exhausted = false;
       draft.pageError = undefined;
+      draft.retryOlderPage = undefined;
+      publishGaps(draft);
     });
     try {
-      const sidecar = connection(target.sidecarId), rpc = sidecar.rpc;
-      const diagnostic = (error: unknown) => {
-        if (current(id, request)) {
-          setState((draft) => {
-            draft.error = failureValue(error);
-          });
-        }
-      };
-      refreshAttention(false);
-      const page = await acquire(() => {
-        readStage("reading", progressGeneration);
-        return readBoundary(undefined, abort.signal);
-      }, abort.signal);
-      const info = page.session, messages = page.items;
+      refreshAttention();
+      const outcome = await readBoundary(
+        undefined,
+        abort.signal,
+        retryRecovery,
+        () => {
+          readStage("reading", progressGeneration);
+        },
+      );
+      if (!current(id, request)) return;
+      if (outcome.kind === "superseded") {
+        fetching = false;
+        reconcileSuperseded(outcome);
+        return;
+      }
+      if (outcome.kind === "failed") throw outcome.reason;
+      const page = outcome.value;
+      const messages = page.items;
       if (boundaryRead) {
         boundaryRead.deliver = undefined;
         boundaryRead.prompt = page.prompt?.id;
       }
-      if (!current(id, request)) return;
       if (page.load && !coverage(page.load)) {
         throw new Error("Invalid message coverage");
       }
-      if (minimum && compareTranscriptVersion(page.version, minimum) < 0) {
-        initialResync = retriedVersion === undefined ||
-          compareTranscriptVersion(retriedVersion, minimum) < 0;
-        retriedVersion = minimum;
-        throw new Error("Message authority was invalidated during baseline");
+      if (
+        minimum && minimumOwner && (compareOwnedTranscriptVersion(
+            readOwner(page.session.owner),
+            page.version,
+            minimumOwner,
+            minimum,
+          ) ?? 0) < 0
+      ) {
+        fetching = false;
+        reconcileSuperseded(
+          supersededTranscript({ owner: minimumOwner, version: minimum }),
+        );
+        return;
       }
       if (
         page.sessionID !== target.sessionID ||
@@ -684,127 +1321,159 @@ export function createTranscript(
       ) throw new Error("Invalid message baseline");
       let nextClock = page.clock;
       const replay: ClockedContent[] = [];
-      for (const frame of buffer) {
+      const replayStart = boundaryRead?.replayStart ?? 0;
+      for (const [at, frame] of buffer.entries()) {
         if (frame.clock.epoch !== page.clock.epoch) {
-          throw new Error("Message epoch changed during baseline");
+          // 2.155/D82 can readmit a session while retired subscription frames
+          // are still in flight. The new read's marker fences those frames;
+          // matching-epoch frames and everything after it still prove continuity.
+          if (at < replayStart) continue;
+          fetching = false;
+          reconcileSuperseded(
+            supersededTranscript({
+              owner: readOwner(page.session.owner),
+              version: page.version,
+              clock: frame.clock,
+            }),
+          );
+          return;
         }
         if (frame.clock.seq <= nextClock.seq) continue;
         if (frame.clock.seq !== nextClock.seq + 1) {
-          throw new Error("Message baseline has a gap");
+          fetching = false;
+          reconcileSuperseded(
+            supersededTranscript({
+              owner: readOwner(page.session.owner),
+              version: page.version,
+              clock: frame.clock,
+            }),
+          );
+          return;
         }
         nextClock = frame.clock;
         replay.push(frame);
       }
-      clock = nextClock;
-      authority = minimum = page.version;
-      cursor = page.older;
-      tailDirty = false;
-      pages.clear();
-      pages.set(undefined, {
-        ids: messages.map((m) => m.id),
-        older: page.older,
-        clock: page.clock,
-      });
-      if (info.parentID && state.temperature === "screen") {
-        void rpc.call(
-          "session.children",
-          { sessionID: info.parentID },
-          abort.signal,
-        ).then((page) => {
-          if (current(id, request)) {
-            siblingCursor = page.older;
-            setState((draft) => {
-              draft.siblings = page.items;
-            });
-          }
-        }).catch(diagnostic);
-      } else {setState((draft) => {
-          draft.siblings = [];
-        });}
-      baseline(messages);
-      buffer = [];
-      bufferBytes = 0;
-      fetching = false;
-      hasBaseline = true;
-      initialResync = false;
-      setState((draft) => {
-        projection.replace(messages);
-        projection.helpers(helper);
-        projection.boundaries(
-          Object.values(page.turns).map((turn) => turn.boundary),
-        );
-        let content: ContentState = attach({
-          ...contentMetadata(draft.content),
-          revert: info.revert || null,
-          error: info.error,
-          errorState: info.errorState,
-          recovering: page.recovering,
-          selection: info.selection,
-        });
-        let latestPrompt = page.prompt;
-        for (const { event } of page.catchup) {
-          content = apply(content, event);
-          if (event.op === "session.selection" && latestPrompt) {
-            latestPrompt = mergePromptSelection(latestPrompt, event.selection);
-          }
-          if (event.op === "message.upsert") {
-            latestPrompt = promptAfter(
-              latestPrompt,
-              event.message,
-              (id) => projection.state.messagesByID[id],
-            );
-          }
-        }
-        for (const { event } of replay) {
-          content = apply(content, event);
-          if (event.op === "session.selection" && latestPrompt) {
-            latestPrompt = mergePromptSelection(latestPrompt, event.selection);
-          }
-          if (event.op === "message.upsert") {
-            latestPrompt = promptAfter(
-              latestPrompt,
-              event.message,
-              (id) => projection.state.messagesByID[id],
-            );
-          }
-        }
-        draft.info = info;
-        draft.clock = clock;
-        draft.version = authority;
-        draft.latestPrompt = latestPrompt;
-        draft.content = content;
-        draft.loading = false;
-        draft.continuity = "ready";
-        draft.exhausted = page.older === null;
-      });
+      reconcileNewest(page, replay, cause);
+      recoveryAttempted = false;
       queueMicrotask(reserve);
+      deliveryDiagnostics.record({
+        ...target,
+        operation: "page",
+        clock,
+        state: "accepted",
+      });
       connection(target.sidecarId).firstPage?.(target.sessionID)();
       if (!page.load || page.load.state === "complete") {
         readStage("ready", progressGeneration, messages.length);
       }
       if (boundaryRead) boundaryRead.painted = true;
       finishCoverage();
+      retireReadNotice();
     } catch (error) {
       if (!current(id, request)) return;
+      reportReadFailure({ kind: "failed", reason: error }, "Loading messages");
+      // A replaced read never reaches this lifetime's failure path.
+      if (cause === "recovery") recoveryAttempted = true;
       buffer = [];
       bufferBytes = 0;
       fetching = false;
       missing = true;
-      const resynced = initialResync;
-      initialResync = false;
       setState((draft) => {
         draft.loading = false;
         draft.continuity = "missing";
+        draft.load = undefined;
         draft.error = failureValue(error);
         draft.pageError = draft.error;
       });
-      if (resynced) {
-        retriedVersion = minimum;
-        queueMicrotask(() => {
-          if (selected && current(id, request) && !fetching) void refetch();
-        });
-      } else schedule();
+      if (isSessionMissing(error)) return;
+      schedule();
     }
+  };
+  const resumePosition = (): TranscriptPosition | undefined =>
+    hasBaseline && !fetching && !missing && lastClock && authority
+      ? { clock: lastClock, version: authority }
+      : undefined;
+  const resumeMiss = () => {
+    sources.invalidate();
+    void reacquireNewest("resume-miss");
+  };
+  const applyLive = (
+    draft: TranscriptState,
+    event: ContentOp,
+    uninterrupted: boolean,
+  ) => {
+    if (
+      draft.temperature === "warm" && event.op === "message.upsert" &&
+      !projection.state.messagesByID[event.message.id] &&
+      (acquired.known(event.message.id) ||
+        (() => {
+          const first = draft.content.messages.at(-MESSAGE_ADMISSION_WATERMARK);
+          return first !== undefined &&
+            compareMessages(event.message, first) < 0;
+        })())
+    ) return; // Old, parked identities do not resurrect their source.
+    draft.content = apply(draft.content, event, uninterrupted);
+    if (event.op === "session.selection") {
+      if (draft.latestPrompt) {
+        draft.latestPrompt = mergePromptSelection(
+          draft.latestPrompt,
+          event.selection,
+        );
+      }
+      if (draft.info) {
+        draft.info = {
+          ...draft.info,
+          selection: mergePromptSelection(
+            draft.info.selection ?? {},
+            event.selection,
+          ),
+        };
+      }
+    }
+    if (event.op === "message.upsert") {
+      draft.latestPrompt = promptAfter(
+        draft.latestPrompt,
+        event.message,
+        (id) => projection.state.messagesByID[id],
+      );
+    }
+  };
+  const resume = (delta: TranscriptDelta | undefined): boolean => {
+    const here = resumePosition();
+    if (!here || !delta) return false;
+    let seq = here.clock.seq;
+    const epoch = here.clock.epoch;
+    if (
+      delta.from.clock.epoch !== epoch || delta.from.clock.seq !== seq ||
+      compareTranscriptVersion(delta.from.version, here.version) !== 0 ||
+      delta.clock.epoch !== epoch ||
+      delta.events.some(({ clock, event }) =>
+        clock.epoch !== epoch || clock.seq !== ++seq ||
+        isAttentionOp(event) || event.op === "stream.reconcile"
+      ) || seq !== delta.clock.seq
+    ) return false;
+    if (delta.events.length) {
+      setState((draft) => {
+        for (const frame of delta.events) {
+          noteMutation(frame);
+          const { event } = frame;
+          if (event.op === "message.upsert") baseline([event.message]);
+          if (event.op === "part.upsert") notePart(event.part, false);
+          applyLive(draft, event, false);
+        }
+        publishGaps(draft);
+        draft.clock = delta.clock;
+      });
+      if (
+        delta.events.some(({ event }) =>
+          event.op === "message.upsert" || event.op === "message.remove"
+        )
+      ) trim();
+    }
+    clock = lastClock = delta.clock;
+    refreshAttention();
+    connection(target.sidecarId).firstPage?.(target.sessionID)();
+    return true;
   };
   const open = (
     selection?: Selection,
@@ -815,6 +1484,7 @@ export function createTranscript(
       selection?.sessionID === selected?.sessionID
     ) { if (!force) return; }
     generation++;
+    recoveryAttempted = false;
     clearTimeout(retry);
     retry = undefined;
     load++;
@@ -829,37 +1499,50 @@ export function createTranscript(
     const deleted = selection &&
       entry(selection.sidecarId, selection.sessionID);
     const nextView = deleted?.deleted ? "deleted" : "content";
-    projection.busy(!!deleted && deleted.status !== "idle");
+    projection.busy(
+      !!entities &&
+        sessionRunning(entities, entityKey("session", target.sessionID)),
+    );
     view = nextView;
     completed.clear();
     liveCompleted.clear();
     buffer = [];
     bufferBytes = 0;
-    clock = undefined;
+    clock = lastClock = undefined;
+    resetMutations();
+    resuming = false;
     authority = minimum = undefined;
-    retriedVersion = undefined;
-    cursor = null;
+    minimumOwner = undefined;
+    requestedWitness = scheduledWitness = undefined;
+    acquired.clear();
+    // Body acquisition can reset without retiring the tab's interaction scope.
+    // Deletion and stop own retirement of disclosure choices and anchors.
+    inFlight = repairingHead = undefined;
+    bridging = undefined;
     missing = false;
     fetching = false;
     hasBaseline = false;
-    initialResync = false;
+    uninterruptedLive = false;
     attentionReads = undefined;
     setState((draft) => {
       draft.selection = selection;
       draft.catalogReady = true;
       draft.view = nextView;
       draft.deleted = deleted?.deleted ? deleted : undefined;
+      if (!selection || force || deleted?.deleted) creation = false;
       draft.info = undefined;
       draft.load = undefined;
       draft.clock = undefined;
       draft.version = undefined;
       draft.latestPrompt = undefined;
-      draft.siblings = [];
-      draft.content = emptyContent();
+      // Window lifetime changes do not turn projected local sends into native
+      // input. Replace only the native window; pending entries survive it.
+      projection.reset([]);
+      publishGaps(draft);
+      draft.content = attach(emptyContent());
       draft.loading = !!selection;
       draft.continuity = selection ? "loading" : "ready";
       draft.paging = false;
-      draft.exhausted = false;
       draft.error = undefined;
       if (deleted?.deleted) {
         draft.info = {
@@ -873,91 +1556,171 @@ export function createTranscript(
         };
         draft.loading = false;
         draft.continuity = "ready";
-        draft.exhausted = true;
       }
     });
     if (selection && !deleted?.deleted) {
-      connection(selection.sidecarId).subscribe(selection.sessionID, true);
+      // A session the Directory refused is shown failed without a read.
+      if (verdicts?.refused(selection) !== undefined) {
+        void reacquireNewest("open");
+        return;
+      }
+      connection(selection.sidecarId).subscribe(
+        selection.sessionID,
+        true,
+        resumePosition,
+      );
       subscribed = true;
-      void refetch();
+      void reacquireNewest("open");
+    }
+  };
+  const seedHeld = (held: HeldMessageWindow) => {
+    if (
+      !fetching || hasBaseline || view === "deleted" || !held.items.length ||
+      held.items.some(({ sessionID }) => sessionID !== target.sessionID)
+    ) return;
+    setState((draft) => {
+      projection.reconcile(held.items);
+      draft.content = attach(contentMetadata(draft.content));
+      draft.loading = false;
+      draft.continuity = "ready";
+    });
+  };
+  let retainedWindow = false;
+  const addRow = (ids: Set<string>, key: string) => {
+    const { records, repliesByID } = projection.state;
+    for (
+      const member of records.boundaries[key] ?? records.groups[key]?.members ??
+        [key]
+    ) {
+      for (const id of repliesByID[member]?.messageIDs ?? []) ids.add(id);
     }
   };
   const trim = () => {
     if (state.temperature !== "warm") return;
+    const ordered = state.messageIDs.filter(projection.committed);
+    const floor = retainedWindow
+      ? MESSAGE_WINDOW_SIZE
+      : MESSAGE_ADMISSION_WATERMARK;
     setState((draft) => {
-      const tail = new Set(
-        draft.content.messages.slice(-MESSAGE_ADMISSION_WATERMARK).map((m) =>
-          m.id
-        ),
-      );
-      const messages = draft.content.messages.filter((m) =>
-        tail.has(m.id) || visited.has(m.id) || pins.has(m.id)
-      );
-      if (messages.length !== draft.content.messages.length) {
-        const retained = new Set(messages.map((message) => message.id));
-        const removed = new Set(
-          draft.content.messages.filter((message) => !retained.has(message.id))
-            .map((message) => message.id),
-        );
-        const covered = new Set(
-          [...pages.values()].flatMap((page) => page.ids),
-        );
-        if (
-          [...removed].some((id) => !covered.has(id)) ||
-          pages.get(undefined)?.ids.some((id) => removed.has(id))
-        ) {
-          // Losing live-tail topology requires a new native tail cursor. Merely
-          // evicting historical reserve does not invalidate that current tail.
-          tailDirty = true;
-        } else if (!tailDirty) {
-          const seen = new Set<string | undefined>();
-          let before: string | undefined;
-          while (!seen.has(before)) {
-            seen.add(before);
-            const page = pages.get(before);
-            if (!page) break;
-            if (page.ids.some((id) => removed.has(id))) {
-              cursor = page.requestCursor!;
-              break;
-            }
-            if (page.older === null) break;
-            before = page.older;
+      const retained = new Set([...ordered.slice(-floor), ...pins.keys()]);
+      if (retainedWindow) {
+        const { records } = projection.state;
+        const rows = new Set<string>();
+        const visible = new Set<string>();
+        const anchor = interaction.anchor();
+        if (anchor) rows.add(anchor.key);
+        if (anchor && readingRange) {
+          const first = ordered.indexOf(readingRange.first);
+          const last = ordered.indexOf(readingRange.last);
+          if (first >= 0 && last >= first) {
+            for (const id of ordered.slice(first, last + 1)) visible.add(id);
           }
         }
-        draft.exhausted = false;
+        if (anchor) addRow(visible, anchor.key);
+        acquired.leaseAnchor(visible);
+        acquired.retainLeases(retained);
+        for (const id of retained) {
+          const reply = projection.entry(id)?.key;
+          if (reply) {
+            rows.add(
+              records.owners[reply] ?? records.parents[reply]?.[0] ?? reply,
+            );
+          }
+        }
+        for (const row of rows) addRow(retained, row);
+      } else {
+        acquired.leaseAnchor([]);
+        acquired.retainLeases(retained);
+        for (const id of visited) retained.add(id);
       }
-      draft.content = {
-        ...contentMetadata(draft.content),
-        messages,
-      };
+      const removed = new Set(ordered.filter((id) => !retained.has(id)));
+      if (removed.size) {
+        if (retainedWindow) acquired.trim(ordered, removed);
+        else projection.park(acquired.evict(ordered, removed));
+      }
+      projection.retain(retained);
+      if (removed.size && retainedWindow) publishGaps(draft);
     });
   };
   const reserve = () => {
     if (
-      !selected || state.loading || state.paging || state.exhausted ||
-      state.pageError || state.continuity !== "ready" ||
+      !selected || repairingHead || state.loading || state.paging ||
+      state.exhausted ||
+      state.pageError || state.gaps.length || state.continuity !== "ready" ||
       state.load?.state === "loading"
     ) return;
-    const ids = state.content.messages.map((m) => m.id);
+    const ids = state.messageIDs;
     const first = range ? ids.indexOf(range.first) : -1;
-    if (
-      ids.length < MESSAGE_ADMISSION_WATERMARK ||
-      (tailDirty && state.temperature === "screen") ||
+    const normal = ids.length < MESSAGE_ADMISSION_WATERMARK ||
+      (acquired.next === undefined && state.temperature === "screen") ||
       (state.temperature === "screen" && first >= 0 &&
-        first <= MESSAGE_ADMISSION_WATERMARK)
-    ) {
+        first <= MESSAGE_ADMISSION_WATERMARK);
+    // Selected newest-page admission has its own path. Do not grow the
+    // resident tail on the first layout before source has intersected it.
+    const fill = retainedWindow && ids.length < MESSAGE_WINDOW_SIZE &&
+      (state.temperature !== "screen" || range !== undefined);
+    if (normal || fill) {
       automatic = true;
-      const work = owner.older();
+      const work = normal
+        ? owner.older()
+        : paginate(undefined, undefined, undefined, 1);
       automatic = false;
-      void work.then(reserve);
+      const length = ids.length;
+      void work.then(() => {
+        if (state.messageIDs.length > length) reserve();
+      });
     }
   };
   const snapshotLifetime = new AbortController();
+  const copyState = factory({ revision: 0 });
+  const copySource = createReplyCopySource(
+    (messageID) =>
+      owner.snapshotPage(undefined, controller?.signal, {
+        messageIDs: [messageID],
+        bodyOnly: true,
+      }),
+    () =>
+      copyState.update((draft) => {
+        draft.revision++;
+      }),
+  );
+  const releaseRequests = requests.subscribe(() =>
+    setState((draft) => {
+      draft.content = attach(contentMetadata(draft.content));
+    })
+  );
   const owner: TranscriptOwner = {
-    progress: () => readProgress.display("page", readLabel),
+    created(receipt) {
+      if (
+        receipt.id !== target.sessionID || hasBaseline || state.info || creation
+      ) return;
+      creation = true;
+      creationHasMessage = false;
+      setState(() => {});
+    },
+    deliveryDiagnostics,
+    progress: () => {
+      const history = state.load?.state === "loading" && !state.loading &&
+        !state.paging && state.continuity === "ready";
+      const progress = readProgress.display(
+        "page",
+        history ? "Loading history" : readLabel,
+      );
+      return history && !progress.stalled
+        ? { ...progress, text: "Loading history" }
+        : progress;
+    },
     projection,
+    send(value) {
+      projection.send(value);
+      setState(() => {});
+    },
+    cancelSend(messageID, withdrawn) {
+      projection.cancelSend(messageID, withdrawn);
+      setState(() => {});
+    },
     interaction,
-    snapshotPage: (before, cancellation) => {
+    snapshotPage: (before, cancellation, scope) => {
       const signal = cancellation
         ? AbortSignal.any([snapshotLifetime.signal, cancellation])
         : snapshotLifetime.signal;
@@ -966,37 +1729,47 @@ export function createTranscript(
           connection(target.sidecarId).rpc.call("history.messages", {
             sessionID: target.sessionID,
             before,
+            ...(scope ? { scope } : {}),
           }, { signal }),
         signal,
       );
     },
     nativeSource: sources.get,
-    async source(messageID, text) {
-      const id = generation;
-      await owner.ensure(messageID);
+    residentSource(messageID, text) {
+      void binding.state.revision;
+      void copyState.state.revision;
       const message = state.messagesByID[messageID];
-      if (!message) throw new Error("Message is no longer available");
-      if (message.role === "assistant") {
-        const turnID = message.replyTo ?? message.id, key = `reply:${turnID}`;
-        // The authoritative first boundary proves completeness; otherwise walk to the prompt/end.
-        while (selected && id === generation) {
-          const reply = state.repliesByID[key];
-          if (!reply) throw new Error("Reply is no longer available");
-          const boundary = projection.boundary(turnID);
-          if (boundary?.firstID && state.messagesByID[boundary.firstID]) break;
-          if (message.replyTo && state.messagesByID[message.replyTo]) break;
-          if (state.exhausted) break;
-          await owner.older();
-          if (state.pageError) throw feedbackError(state.pageError);
-        }
-        if (id !== generation || !selected) {
-          throw new Error("Reply changed while loading source");
-        }
-        return state.repliesByID[key].segments.flatMap((segment) =>
-          segment.parts.map(text)
-        ).filter(Boolean).join("\n\n");
+      if (!message) return;
+      const detached = copySource.text(message);
+      if (!acquired.current(messageID)) return detached;
+      if (message.role !== "assistant") {
+        return message.parts.map(text).filter(Boolean).join("\n\n");
       }
-      return message.parts.map(text).filter(Boolean).join("\n\n");
+      const turnID = message.replyTo ?? message.id;
+      const reply = state.repliesByID[`reply:${turnID}`];
+      const first = projection.boundary(turnID)?.firstID ?? message.replyTo;
+      if (
+        !reply || !state.exhausted &&
+          !(first && projection.materialized(first) &&
+            acquired.current(first)) ||
+        reply.segments.some((segment) => !acquired.current(segment.messageID))
+      ) return detached;
+      return reply.segments.flatMap((segment) => segment.parts.map(text))
+        .filter(Boolean).join("\n\n");
+    },
+    prepareSource(messageID, text) {
+      const message = state.messagesByID[messageID];
+      if (message?.role !== "assistant" || !selected) return;
+      const turnID = message.replyTo ?? messageID;
+      if (
+        !exactReplyBody(messageID, projection.boundary(turnID)) ||
+        owner.residentSource!(messageID, text) !== undefined
+      ) return;
+      const epoch = generation;
+      return copySource.prepare(message, text, () =>
+        selected !== undefined &&
+        generation === epoch && state.messagesByID[messageID] === message &&
+        exactReplyBody(messageID, projection.boundary(turnID)));
     },
     get state() {
       void binding.state.revision;
@@ -1026,22 +1799,29 @@ export function createTranscript(
         toolListeners.delete(observer);
       };
     },
-    temperature(value) {
-      if (value === state.temperature) return;
+    temperature(value, retained = false) {
+      const retentionChanged = retainedWindow !== retained;
+      retainedWindow = retained;
+      if (value === state.temperature) {
+        if (retentionChanged && value !== "cold") {
+          trim();
+          reserve();
+        }
+        return;
+      }
       const previous = state.temperature;
       setState((draft) => {
         draft.temperature = value;
       });
       if (value === "cold") {
         readProgress.stop();
+        projection.releaseCommittedSends();
         open();
-        cursor = null;
         setState((draft) => {
           draft.recovering = [];
         });
         range = undefined;
-        tailDirty = false;
-        pages.clear();
+        readingRange = undefined;
         visited.clear();
         pins.clear();
         toolListeners.clear();
@@ -1069,48 +1849,61 @@ export function createTranscript(
     viewport(value) {
       range = value;
       if (value) {
+        readingRange = value;
         const ids = state.messageIDs;
         const first = ids.indexOf(value.first), last = ids.indexOf(value.last);
         if (first >= 0 && last >= first) {
           const visible = new Set(ids.slice(first, last + 1));
-          for (const page of pages.values()) {
-            if (page.ids.some((id) => visible.has(id))) {
-              for (const id of page.ids) {
-                visited.add(id);
-              }
-            }
-          }
+          acquired.visit(visible, visited);
         }
       }
       reserve();
     },
     async ensure(messageID, signal) {
-      while (
-        selected && !state.content.messages.some((m) => m.id === messageID)
-      ) {
-        signal?.throwIfAborted();
-        if (state.loading) {
-          await new Promise<void>((resolve) => {
-            const release = subscribe(() => {
-              if (!state.loading || !selected) {
-                release();
-                resolve();
-              }
-            });
-          });
-        } else if (state.exhausted) {
-          throw new RequestFailure({
-            code: "message.missing",
-            retry: "none",
-            diagnosticID: randomID(),
-          });
-        } else await owner.older();
-        if (state.pageError) throw feedbackError(state.pageError);
-      }
-      if (!selected) {
-        throw new DOMException("Transcript demand ended", "AbortError");
-      }
+      const lifetime = generation;
       signal?.throwIfAborted();
+      const releasePin = pinMessages([messageID]);
+      const ready = () =>
+        projection.materialized(messageID) && acquired.current(messageID);
+      const ended = () => !selected || lifetime !== generation;
+      const cancelled = Promise.withResolvers<never>();
+      const abort = () => cancelled.reject(signal!.reason);
+      signal?.addEventListener("abort", abort, { once: true });
+      let releaseWait: (() => void) | undefined;
+      let observed = false;
+      try {
+        while (!ended() && (state.loading || missing || !ready())) {
+          let work: Promise<void>;
+          if (state.loading) {
+            work = new Promise((resolve) => {
+              releaseWait = subscribe(() => {
+                if (!state.loading || ended()) resolve();
+              });
+            });
+          } else if (state.exhausted && !missing) {
+            throw missingMessage();
+          } else if (missing) work = owner.latest(signal);
+          else if (!state.gaps.length && acquired.next != null && !inFlight) {
+            work = paginate(undefined, undefined, ready);
+          } else work = owner.older();
+          await Promise.race([work, cancelled.promise]);
+          releaseWait?.();
+          releaseWait = undefined;
+          if (state.pageError) throw feedbackError(state.pageError);
+        }
+        if (ended()) {
+          throw new DOMException("Transcript demand ended", "AbortError");
+        }
+        signal?.throwIfAborted();
+        observed = true;
+      } finally {
+        releaseWait?.();
+        signal?.removeEventListener("abort", abort);
+        releasePin();
+        // The resolving consumer uses the body next. Normal retention can
+        // reclaim it on the next change, not during this handoff.
+        if (!observed && !ended()) trim();
+      }
     },
     latest(signal) {
       if (signal?.aborted) return Promise.reject(signal.reason);
@@ -1131,7 +1924,8 @@ export function createTranscript(
             finish(new DOMException("Transcript demand ended", "AbortError"));
           } else if (
             connection(target.sidecarId).connected && nativeConnected &&
-            hasBaseline && !fetching && !missing && clock && authority &&
+            hasBaseline && !resuming && !fetching && !missing && clock &&
+            authority &&
             state.continuity === "ready"
           ) {
             finish();
@@ -1145,31 +1939,49 @@ export function createTranscript(
         // may need a fresh *older continuation*, not another newest body read.
         // Missing authority uses the same generation-fenced recovery owner as
         // initial selection and reconnect. Cancelling a waiter never cancels it.
-        if (selected && missing && !fetching) void refetch();
+        if (selected && missing && !fetching) void reacquireNewest("latest");
         inspect();
       });
     },
-    pin(keys) {
-      for (const key of keys) pins.set(key, (pins.get(key) ?? 0) + 1);
-      let live = true;
-      return () => {
-        if (!live) return;
-        live = false;
-        for (const key of keys) {
-          const count = (pins.get(key) ?? 1) - 1;
-          if (count) pins.set(key, count);
-          else pins.delete(key);
+    reconcile(messageIDs) {
+      const absent = () => messageIDs.some((id) => !projection.committed(id));
+      if (!absent() && state.continuity === "ready") return Promise.resolve();
+      if (reconciling) return reconciling;
+      const work = (async () => {
+        // Do not cancel a newest-page acquisition with another read of the same
+        // boundary. Its canonical install can already cover this send.
+        if (fetching) {
+          await new Promise<void>((resolve) => {
+            const release = subscribe(() => {
+              if (!fetching || !selected) {
+                release();
+                resolve();
+              }
+            });
+          });
         }
-        trim();
+        if (selected && (absent() || missing)) await reacquireNewest("send");
+      })();
+      const pending = work.finally(() => {
+        if (reconciling === pending) reconciling = undefined;
+      });
+      return reconciling = pending;
+    },
+    pin(keys) {
+      const release = pinMessages(keys);
+      return () => {
+        if (release()) trim();
       };
     },
-    refetch,
+    refetch: () => reacquireNewest("retry", true),
     latestPrompt: () => state.latestPrompt,
     usesMetadata: (ids) =>
       ids.has(target.sessionID) || projection.usesMetadata(ids),
     receive(sidecarId: string, frame: ServerFrame): void {
-      if (sidecarId === target.sidecarId && frame.t === "harness") {
+      if (sidecarId !== target.sidecarId) return;
+      if (frame.t === "harness") {
         const linked = frame.state === "connected";
+        if (!linked) uninterruptedLive = false;
         if (nativeConnected !== linked) {
           nativeConnected = linked;
           // Readiness changes even when last-good bodies and their clocks stay.
@@ -1177,8 +1989,7 @@ export function createTranscript(
         }
       }
       if (
-        sidecarId === target.sidecarId && frame.t === "harness" && readFacts &&
-        readFacts.phase !== "ready"
+        frame.t === "harness" && readFacts && readFacts.phase !== "ready"
       ) {
         readFacts = {
           ...readFacts,
@@ -1188,14 +1999,22 @@ export function createTranscript(
         };
         readProgress.receive("page", readFacts);
       }
+      const indexed = frame.t === "index.snapshot" || frame.t === "index.patch";
+      const known = indexed ? entry(sidecarId, target.sessionID) : undefined;
+      if (known?.deleted) {
+        // The tab's choice survives cooling, but not deletion of a cold body.
+        interaction.clear();
+        retireScope?.(scope);
+      }
       if (!selected || selected.sidecarId !== sidecarId) return;
       if (frame.t === "load.chunk") {
         const pending = boundaryRead;
         if (
           !pending || frame.epoch !== pending.epoch ||
-          frame.request.key !== pending.intent.key ||
-          frame.request.clientID !== pending.intent.clientID ||
-          frame.request.window !== pending.intent.window ||
+          !connection(sidecarId).rpc.requests.matches(
+            pending.intent,
+            frame.request,
+          ) ||
           frame.data.kind !== "message-page"
         ) return;
         if (frame.data.page && !pending.streamed) {
@@ -1213,6 +2032,16 @@ export function createTranscript(
           return;
         }
         if (!coverage(frame.load)) return;
+        if (
+          boundaryRead === pending && fetching && !hasBaseline &&
+          pending.before === undefined && !frame.data.page &&
+          frame.load.state === "loading" &&
+          frame.load.generation === "pending" &&
+          frame.load.revision === 0
+        ) {
+          pending.replayStart = buffer.length;
+          if (frame.data.held) seedHeld(frame.data.held);
+        }
         // Body pages are atomic. Progress cannot install partial source or retire
         // a content clock; only the coordinated page result can do that.
         if (frame.load.state === "complete" && readFacts) {
@@ -1220,17 +2049,17 @@ export function createTranscript(
         }
         return;
       }
-      if (frame.t === "index.snapshot" || frame.t === "index.patch") {
-        const known = entry(sidecarId, selected.sessionID);
+      if (indexed) {
+        requests.retireSessions((id) => !!entry(sidecarId, id)?.deleted);
         const busyChanged = projection.busy(
-          known?.status !== undefined && known.status !== "idle",
+          !!entities &&
+            sessionRunning(entities, entityKey("session", target.sessionID)),
         );
         if (projection.helpers(helper) || busyChanged) {
           setState((draft) => {
             draft.content = attach(contentMetadata(draft.content));
           });
         }
-        if (known?.deleted) interaction.clear();
         if (
           !!known?.deleted !== (view === "deleted") ||
           (!subscribed && view !== "deleted")
@@ -1244,35 +2073,75 @@ export function createTranscript(
       }
       if (view === "deleted") return;
       if (frame.t === "bootstrap.complete") {
-        refreshAttention(false);
+        refreshAttention();
         return;
       }
       if (frame.t === "transcript.invalidated") {
+        const key = transcriptInvalidationOwner(
+          frame,
+          readOwner(state.info?.owner),
+        );
+        if (!key) return;
         if (
-          frame.sessionID !== undefined &&
-          frame.sessionID !== selected.sessionID
-        ) return;
-        if (minimum && compareTranscriptVersion(frame.version, minimum) <= 0) {
+          minimum && minimumOwner && (compareOwnedTranscriptVersion(
+              key,
+              frame.version,
+              minimumOwner,
+              minimum,
+            ) ?? 1) <= 0
+        ) {
           return;
         }
         minimum = frame.version;
-        if (authority && compareTranscriptVersion(authority, minimum) >= 0) {
+        minimumOwner = key;
+        if (
+          authority && (compareOwnedTranscriptVersion(
+              readOwner(state.info?.owner),
+              authority,
+              key,
+              minimum,
+            ) ?? -1) >= 0
+        ) {
           return;
         }
         if (fetching && !hasBaseline) {
-          initialResync = true;
           return;
         }
         clock = undefined;
+        uninterruptedLive = false;
         sources.invalidate();
         missing = true;
-        void refetch();
+        void reacquireNewest("invalidated", false, {
+          owner: key,
+          version: minimum,
+        });
         return;
       }
       if (frame.t === "welcome") {
-        sources.invalidate();
-        authority = minimum = undefined;
-        void refetch();
+        uninterruptedLive = false;
+        minimum = undefined;
+        minimumOwner = undefined;
+        requestedWitness = scheduledWitness = undefined;
+        resuming =
+          connection(sidecarId).resumingTranscript?.(target.sessionID) ?? false;
+        if (!resuming) {
+          resumeMiss();
+        }
+        return;
+      }
+      if (frame.t === "transcript.resume") {
+        if (frame.sessionID !== target.sessionID) return;
+        resuming = false;
+        try {
+          if (resume(frame.delta)) {
+            // An empty suffix still settles waiting Latest commands.
+            if (!frame.delta!.events.length) setState(() => {});
+            return;
+          }
+        } catch (cause) {
+          console.error("Transcript resume diagnostic", target, cause);
+        }
+        resumeMiss();
         return;
       }
       if (frame.t !== "content") return;
@@ -1287,302 +2156,429 @@ export function createTranscript(
           // Scoped index credit can deliver the request before its asking
           // session's ancestry. Reacquire from the pending owner, rather than
           // discard the only event or guess that the request is unrelated.
-          if (!entry(sidecarId, frame.sessionID)) refreshAttention(false);
+          if (!entry(sidecarId, frame.sessionID)) refreshAttention();
           return;
         }
       } else if (frame.sessionID !== selected.sessionID) return;
-      if (frame.event.op === "part.upsert") notePart(frame.event.part, true);
-      if (frame.event.op === "message.upsert") baseline([frame.event.message]);
-      if (isAttentionOp(frame.event) && attentionReads) {
-        const event = frame.event;
-        const key = event.op === "permission.upsert"
-          ? `permission:${event.request.id}`
-          : event.op === "permission.remove"
-          ? `permission:${event.requestID}`
-          : event.op === "question.upsert"
-          ? `question:${event.request.id}`
-          : event.op === "question.remove"
-          ? `question:${event.requestID}`
-          : undefined;
-        if (
-          key &&
-          attentionReads.pending.has(
-            key.startsWith("permission:") ? "permission" : "question",
-          )
-        ) {
-          const settings = policy()!;
-          const bytes =
-            new TextEncoder().encode(JSON.stringify(event)).byteLength;
-          if (
-            ++attentionReads.count > settings.replayops ||
-            attentionReads.bytes + bytes > settings.replaybytes
-          ) invalidate();
-          else {
-            attentionReads.bytes += bytes;
-            attentionReads.events.set(key, event);
+      const previousClock = clock;
+      try {
+        if (frame.event.op === "part.upsert") notePart(frame.event.part, true);
+        if (frame.event.op === "message.upsert") {
+          baseline([frame.event.message]);
+        }
+        if (isAttentionOp(frame.event) && attentionReads) {
+          const event = frame.event;
+          const key = event.op === "question.upsert"
+            ? event.request.id
+            : event.op === "question.remove"
+            ? event.requestID
+            : undefined;
+          if (key) {
+            const settings = policy()!;
+            const bytes =
+              new TextEncoder().encode(JSON.stringify(event)).byteLength;
+            if (
+              ++attentionReads.count > settings.replayops ||
+              attentionReads.bytes + bytes > settings.replaybytes
+            ) invalidate();
+            else {
+              attentionReads.bytes += bytes;
+              attentionReads.events.set(key, event);
+            }
           }
         }
-      }
-      if (isAttentionOp(frame.event)) {
-        setState((draft) => {
-          draft.content = apply(draft.content, frame.event);
-        });
-        return;
-      }
-      if (frame.event.op === "stream.reconcile") {
-        invalidate();
-        return;
-      }
-      if (missing) return;
-      if (!frame.clock) {
-        invalidate();
-        return;
-      }
-      if (fetching) {
-        const settings = policy()!;
-        const value = { clock: frame.clock, event: frame.event };
-        const bytes =
-          new TextEncoder().encode(JSON.stringify(value)).byteLength;
-        if (
-          buffer.length >= settings.replayops ||
-          bufferBytes + bytes > settings.replaybytes
-        ) {
-          invalidate();
-          return;
-        }
-        buffer.push(value);
-        bufferBytes += bytes;
-      } else {
-        const duplicate = clock?.epoch === frame.clock.epoch &&
-          frame.clock.seq <= clock.seq;
-        if (!accept({ clock: frame.clock, event: frame.event })) {
-          invalidate();
-          return;
-        }
-        if (duplicate) return;
-        if (
-          state.temperature === "warm" && frame.event.op === "message.upsert" &&
-          !state.messagesByID[frame.event.message.id] &&
-          ([...pages.values()].some((page) =>
-            page.ids.includes(
-              frame.event.op === "message.upsert" ? frame.event.message.id : "",
-            )
-          ) ||
-            frame.event.message.time.created <
-              (state.content.messages.at(-MESSAGE_ADMISSION_WATERMARK)?.time
-                .created ?? -Infinity))
-        ) {
-          // Only retained pages and the live tail own bodies; old identities do not resurrect their source.
-          setState((draft) => {
-            draft.clock = clock;
-          });
-          return;
-        }
-        try {
+        if (isAttentionOp(frame.event)) {
           setState((draft) => {
             draft.content = apply(draft.content, frame.event);
+          });
+          return;
+        }
+        if (frame.event.op === "stream.reconcile") {
+          invalidate();
+          return;
+        }
+        if (missing) return;
+        if (!frame.clock) {
+          deliveryDiagnostics.record({
+            ...target,
+            operation: frame.event.op,
+            previous: previousClock,
+            state: "gap",
+            reason: "Content publication has no clock",
+          });
+          invalidate();
+          return;
+        }
+        if (fetching) {
+          const settings = policy()!;
+          const value = { clock: frame.clock, event: frame.event };
+          const bytes =
+            new TextEncoder().encode(JSON.stringify(value)).byteLength;
+          if (
+            buffer.length >= settings.replayops ||
+            bufferBytes + bytes > settings.replaybytes
+          ) {
+            invalidate();
+            return;
+          }
+          buffer.push(value);
+          bufferBytes += bytes;
+          if (
+            creation && !creationHasMessage &&
+            frame.event.op === "message.upsert"
+          ) {
+            creationHasMessage = true;
+            setState(() => {});
+          }
+        } else {
+          const duplicate = clock?.epoch === frame.clock.epoch &&
+            frame.clock.seq <= clock.seq;
+          if (!accept({ clock: frame.clock, event: frame.event })) {
+            deliveryDiagnostics.record({
+              ...target,
+              operation: frame.event.op,
+              clock: frame.clock,
+              previous: previousClock,
+              state: "gap",
+            });
+            invalidate();
+            return;
+          }
+          if (duplicate) return;
+          noteMutation({ clock: frame.clock, event: frame.event });
+          const insertion = projection.insertion(
+            "live-commit",
+            frame.event.op === "message.upsert" ? [frame.event.message.id] : [],
+          );
+          setState((draft) => {
+            applyLive(draft, frame.event, uninterruptedLive);
             draft.clock = clock;
-            if (frame.event.op === "session.selection") {
-              if (draft.latestPrompt) {
-                draft.latestPrompt = mergePromptSelection(
-                  draft.latestPrompt,
-                  frame.event.selection,
-                );
-              }
-              if (draft.info) {
-                draft.info = {
-                  ...draft.info,
-                  selection: mergePromptSelection(
-                    draft.info.selection ?? {},
-                    frame.event.selection,
-                  ),
-                };
-              }
-            }
-            if (
-              frame.event.op === "message.upsert"
-            ) {
-              draft.latestPrompt = promptAfter(
-                draft.latestPrompt,
-                frame.event.message,
-                (id) => state.messagesByID[id],
-              );
+            draft.insertion = insertion(draft.revision + 1) ?? draft.insertion;
+            if (frame.event.op === "message.remove" && draft.gaps.length) {
+              publishGaps(draft);
             }
           });
+          lastClock = clock;
           if (
             frame.event.op === "message.upsert" ||
             frame.event.op === "message.remove"
           ) trim();
-        } catch {
-          invalidate();
+          deliveryDiagnostics.record({
+            ...target,
+            operation: frame.event.op,
+            clock,
+            state: "accepted",
+            ...(frame.event.op === "message.upsert"
+              ? { messageID: frame.event.message.id }
+              : {}),
+          });
         }
-      }
-    },
-    async sibling(delta) {
-      if (!selected || !state.info?.parentID) return;
-      const target = selected, id = generation, request = load;
-      const find = () =>
-        state.siblings.findIndex((item) => item.id === target.sessionID);
-      while (
-        siblingCursor &&
-        (find() < 0 || delta > 0 && find() === state.siblings.length - 1 ||
-          delta < 0 && find() === 0)
-      ) {
-        const before = siblingCursor;
-        const page = await connection(target.sidecarId).rpc.call(
-          "session.children",
-          {
-            sessionID: state.info.parentID,
-            before,
-          },
-          controller?.signal,
-        );
-        if (!current(id, request)) return;
-        if (page.older === before) {
-          throw new Error("Sibling cursor did not advance");
-        }
-        siblingCursor = page.older;
-        setState((draft) => {
-          const values = new Map(draft.siblings.map((item) => [item.id, item]));
-          for (const item of page.items) values.set(item.id, item);
-          draft.siblings = [...values.values()];
+      } catch (cause) {
+        deliveryDiagnostics.record({
+          ...target,
+          operation: frame.event.op,
+          clock: frame.clock,
+          previous: previousClock,
+          state: "projection-error",
+          reason: cause instanceof Error ? cause.message : String(cause),
         });
+        console.error("Transcript projection diagnostic", {
+          ...target,
+          clock: frame.clock,
+          operation: frame.event.op,
+        }, cause);
+        invalidate();
       }
-      const at = find(), size = state.siblings.length;
-      return at < 0 || !size
-        ? undefined
-        : state.siblings[(at + delta + size) % size]?.id;
     },
     older(): Promise<void> {
       if (inFlight) return inFlight;
-      if (
-        !selected || state.loading || state.paging ||
-        (!tailDirty && (state.exhausted || cursor === null))
-      ) return Promise.resolve();
-      const target = selected,
-        id = generation,
-        request = load;
-      let before: string | undefined = tailDirty
-        ? undefined
-        : cursor ?? undefined;
-      const retain = !automatic;
-      if (retain) {
-        for (const message of state.content.messages) visited.add(message.id);
+      if (repairingHead) return repairingHead;
+      if (!selected || state.loading || state.paging) return Promise.resolve();
+      if (state.gaps.length && !missing && acquired.frontier != null) {
+        return owner.bridge();
       }
-      setState((draft) => {
-        draft.paging = true;
-        draft.error = undefined;
-        draft.pageError = undefined;
-      });
-      const read = async () => {
-        try {
-          for (;;) {
-            const progressGeneration = `${id}:${request}:older:${
-              before ?? "tail"
-            }`;
-            readLabel = "Loading earlier messages";
-            readStage("queued", progressGeneration);
-            const page = await acquire(
-              () => {
-                readStage("reading", progressGeneration);
-                return readBoundary(before, controller!.signal);
-              },
-              controller!.signal,
-            );
-            if (!current(id, request)) return;
-            if (boundaryRead) boundaryRead.deliver = undefined;
-            if (page.load && !coverage(page.load)) {
-              throw new Error("Invalid message coverage");
-            }
-            if (
-              page.sessionID !== target.sessionID ||
-              page.clock.epoch !== clock?.epoch
-            ) {
-              invalidate();
-              return;
-            }
-            let loaded = { ...emptyContent(), messages: page.items };
-            const retained = firstRetained(), pageFirst = page.items[0];
-            const first = retained &&
-                (!pageFirst || retained.time.created < pageFirst.time.created)
-              ? retained
-              : pageFirst;
-            for (const { event } of page.catchup) {
-              if (outsideAcquiredRange(event, first, page.older !== null)) {
-                continue;
-              }
-              loaded = reduce(loaded, event);
-            }
-            const messages = loaded.messages;
-            if (page.older !== null && page.older === before) {
-              throw new Error("Message cursor did not advance");
-            }
-            if (retain) {
-              for (const message of messages) visited.add(message.id);
-            }
-            cursor = page.older;
-            tailDirty = false;
-            pages.set(before, {
-              requestCursor: before,
-              ids: messages.map((m) => m.id),
-              older: page.older,
-              clock: page.clock,
-            });
-            baseline(messages);
-            const added = messages.filter((m) => !state.messagesByID[m.id]);
-            setState((draft) => {
-              projection.merge(added);
-              projection.helpers(helper);
-              projection.boundaries(
-                Object.values(page.turns).map((turn) => turn.boundary),
-              );
-              let metadata = contentMetadata(draft.content);
-              for (const recovering of page.recovering) {
-                if (
-                  added.some((message) => message.id === recovering.messageID)
-                ) {
-                  metadata = reduceRecovery(metadata, {
-                    op: "stream.recovery",
-                    ...recovering,
-                    state: "recovering",
-                  });
-                }
-              }
-              draft.content = attach(metadata);
-              draft.exhausted = page.older === null;
-              draft.paging = !added.length && page.older !== null;
-            });
-            if (!page.load || page.load.state === "complete") {
-              readStage("ready", progressGeneration, page.items.length);
-            }
-            if (boundaryRead) boundaryRead.painted = true;
-            finishCoverage();
-            if (added.length || page.older === null) return;
-            before = page.older;
-          }
-        } catch (error) {
-          if (current(id, request)) {
-            setState((draft) => {
-              draft.paging = false;
-              draft.error = failureValue(error);
-              draft.pageError = draft.error;
-            });
-          }
+      if (acquired.next !== undefined && !missing) return paginate();
+      const lifetime = generation;
+      const work = reacquireNewest("head-repair").then(() => {
+        if (generation === lifetime && !missing && !state.pageError) {
+          return owner.bridge();
         }
-      };
-      const work = read().finally(() => {
-        if (inFlight === work) inFlight = undefined;
+      }).finally(() => {
+        if (repairingHead === work) repairingHead = undefined;
       });
-      inFlight = work;
-      return work;
+      return repairingHead = work;
+    },
+    bridge(key) {
+      if (inFlight) return inFlight;
+      if (key && !state.gaps.some((gap) => gap.key === key)) {
+        return Promise.resolve();
+      }
+      return paginate(state.gaps[0]?.key, key);
     },
     stop(): void {
+      stopEntities?.();
+      releaseRequests();
       snapshotLifetime.abort();
       readProgress.stop();
       interaction.clear();
+      retireScope?.(scope);
       sources.stop();
       owner.temperature("cold");
     },
   };
+  const paginate = (
+    gapKey?: string,
+    requested = gapKey,
+    until?: () => boolean,
+    pages?: number,
+    failedCursor?: MessageCursor,
+  ): Promise<void> => {
+    if (!selected || state.loading || state.paging || missing) {
+      return Promise.resolve();
+    }
+    let lease = acquired.leasePage();
+    if (!lease) return Promise.resolve();
+    if (failedCursor !== undefined && lease.before !== failedCursor) {
+      lease.release();
+      return Promise.resolve();
+    }
+    const limit = pages ?? policy()?.bridgepages ?? 1;
+    const target = selected,
+      id = generation,
+      request = load;
+    let repair = false;
+    const retain = !automatic && !gapKey;
+    if (retain) {
+      for (const message of state.content.messages) visited.add(message.id);
+    }
+    setState((draft) => {
+      draft.paging = true;
+      draft.error = undefined;
+      draft.pageError = undefined;
+      draft.retryOlderPage = undefined;
+      bridging = gapKey ? { key: gapKey } : undefined;
+      if (gapKey) publishGaps(draft);
+    });
+    const read = async () => {
+      try {
+        for (let i = 0; i < limit && lease;) {
+          const boundary = lease;
+          const { before } = boundary;
+          const progressGeneration = `${id}:${request}:older:${
+            before ?? "tail"
+          }`;
+          readLabel = "Loading earlier messages";
+          readStage("queued", progressGeneration);
+          const outcome = await readBoundary(
+            before,
+            controller!.signal,
+            false,
+            () => {
+              readStage("reading", progressGeneration);
+            },
+          );
+          if (!current(id, request)) return;
+          if (!boundary.current()) {
+            boundary.release();
+            lease = acquired.leasePage();
+            repair = !lease && acquired.frontier === undefined;
+            continue;
+          }
+          if (outcome.kind === "superseded") {
+            reconcileSuperseded(
+              outcome,
+              () => paginate(gapKey, requested, until, limit - i),
+            );
+            return;
+          }
+          if (outcome.kind === "failed") throw outcome.reason;
+          const page = outcome.value;
+          if (boundaryRead) boundaryRead.deliver = undefined;
+          if (page.load && !coverage(page.load)) {
+            throw new Error("Invalid message coverage");
+          }
+          if (
+            page.sessionID !== target.sessionID ||
+            page.from.epoch !== page.clock.epoch ||
+            page.from.seq > page.clock.seq
+          ) {
+            throw new Error("Invalid earlier message page");
+          }
+          if (
+            page.clock.epoch !== clock?.epoch || !authority ||
+            (compareOwnedTranscriptVersion(
+                readOwner(page.session.owner),
+                page.version,
+                readOwner(state.info?.owner),
+                authority,
+              ) ?? -1) !== 0 ||
+            mutationEpoch === page.clock.epoch && page.clock.seq < mutationFloor
+          ) {
+            reconcileSuperseded(
+              supersededTranscript({
+                owner: readOwner(page.session.owner),
+                version: page.version,
+                clock: clock ?? page.clock,
+              }),
+              () => paginate(gapKey, requested, until, limit - i),
+            );
+            return;
+          }
+          const pageIDs = new Set(page.items.map(({ id }) => id));
+          let loaded = { ...emptyContent(), messages: page.items };
+          const tombstones = new Set<string>();
+          const retained = firstRetained(), pageFirst = page.items[0];
+          const first = retained &&
+              (!pageFirst || compareMessages(retained, pageFirst) < 0)
+            ? retained
+            : pageFirst;
+          const newer = (id: string) => newerMutation(id, page.clock);
+          for (const { event } of page.catchup) {
+            if (event.op === "message.remove" && !newer(event.messageID)) {
+              tombstones.add(event.messageID);
+            } else if (event.op === "message.upsert") {
+              tombstones.delete(event.message.id);
+            }
+            if (outsideAcquiredRange(event, first, page.older !== null)) {
+              continue;
+            }
+            loaded = reduce(loaded, event);
+          }
+          // Catchup can carry off-page headers without their bodies. The live
+          // stream owns current off-page rows even when the page clock is ahead.
+          // On-page bodies still must not roll back current rows.
+          const messages = loaded.messages.filter((message) =>
+            !newer(message.id)?.removed && (
+              !projection.materialized(message.id) ||
+              !acquired.current(message.id) ||
+              (pageIDs.has(message.id) && page.clock.seq >= clock!.seq)
+            )
+          );
+          const { deleted } = boundary.extend(page, {
+            // The raw page is a spatial witness, but not evidence against a
+            // newer accepted mutation. Admitted bodies replay after page proof.
+            retain: (id) => newer(id) !== undefined,
+            bodies: messages,
+          })!;
+          i++;
+          if (retain) {
+            for (const message of messages) visited.add(message.id);
+          }
+          baseline(messages);
+          const added = messages.some((m) => !projection.materialized(m.id));
+          const gaps = acquired.gaps();
+          const next = acquired.frontier;
+          let again = i < limit && next != null &&
+            (requested ? gaps.some(({ key }) => key === requested) : !added);
+          const insertion = projection.insertion(
+            "older-page",
+            messages.map(({ id }) => id),
+          );
+          setState((draft) => {
+            projection.reconcile(
+              messages,
+              page.catchup.length ? undefined : page,
+            );
+            let content = draft.content;
+            for (const { id: messageID } of page.items) {
+              if (newer(messageID)?.removed) tombstones.add(messageID);
+            }
+            for (const messageID of new Set([...deleted, ...tombstones])) {
+              content = apply(content, { op: "message.remove", messageID });
+            }
+            projection.helpers(helper);
+            projection.boundaries(
+              Object.values(page.turns).map((turn) => turn.boundary),
+            );
+            draft.insertion = insertion(draft.revision + 1) ?? draft.insertion;
+            const reread = new Set(messages.map(({ id }) => id));
+            draft.content = attach({
+              ...contentMetadata(content),
+              recovering: [
+                ...(content.recovering ?? []).filter(({ messageID }) =>
+                  !reread.has(messageID)
+                ),
+                ...page.recovering.filter(({ messageID }) =>
+                  reread.has(messageID)
+                ),
+              ],
+            });
+            if (until?.()) again = false;
+            bridging = again && requested && gaps[0]
+              ? { key: gaps[0].key }
+              : undefined;
+            publishGaps(draft);
+            draft.paging = again;
+          });
+          if (!page.load || page.load.state === "complete") {
+            readStage("ready", progressGeneration, page.items.length);
+          }
+          if (boundaryRead) boundaryRead.painted = true;
+          finishCoverage();
+          retireReadNotice();
+          if (!again || next == null) return;
+          lease = acquired.leasePage();
+          boundary.release();
+        }
+      } catch (error) {
+        if (current(id, request) && lease?.current()) {
+          const cursor = lease.before;
+          const failedGap = bridging?.key;
+          const retry = () =>
+            current(id, request) && state.retryOlderPage === retry
+              ? paginate(failedGap, requested, undefined, 1, cursor)
+              : Promise.resolve();
+          reportReadFailure(
+            { kind: "failed", reason: error },
+            "Loading earlier messages",
+          );
+          setState((draft) => {
+            draft.paging = false;
+            draft.error = failureValue(error);
+            draft.pageError = draft.error;
+            draft.retryOlderPage = retry;
+            if (failedGap) {
+              bridging = { key: failedGap, failure: draft.error, retry };
+            }
+            publishGaps(draft);
+          });
+        }
+      }
+    };
+    const work = read().finally(() => {
+      lease?.release();
+      if (inFlight === work) inFlight = undefined;
+      if (current(id, request)) {
+        if (state.paging) {
+          setState((draft) => {
+            draft.paging = false;
+            bridging = undefined;
+            publishGaps(draft);
+          });
+        }
+        trim();
+        if (repair) return owner.older();
+      }
+    });
+    inFlight = work;
+    return work;
+  };
+  const refreshWork = () => {
+    if (
+      projection.busy(
+        !!entities &&
+          sessionRunning(entities, entityKey("session", target.sessionID)),
+      )
+    ) {
+      setState((draft) => {
+        draft.content = attach(contentMetadata(draft.content));
+      });
+    }
+  };
+  const stopEntities = entities?.observeChanges(
+    refreshWork,
+    entityKey("session", target.sessionID),
+  );
+  refreshWork();
   return owner;
 }

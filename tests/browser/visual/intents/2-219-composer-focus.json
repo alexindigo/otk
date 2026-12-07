@@ -1,0 +1,109 @@
+{
+  "schema": 2,
+  "issue": "2.219 and composer focus table row 9",
+  "reason": "Show the existing focus border when the focus owner gives focus to the composer or takeover.",
+  "changes": [
+    {
+      "scene": "composer-idle",
+      "width": 1280,
+      "region": "composer-input",
+      "expect": "composer focused on open: focus border shown"
+    },
+    {
+      "scene": "composer-idle",
+      "width": 1280,
+      "region": "composer-toolbar",
+      "expect": "lower edge of the composer focus border shown"
+    },
+    {
+      "scene": "composer-idle",
+      "width": 600,
+      "region": "composer-input",
+      "expect": "composer focused on open: focus border shown"
+    },
+    {
+      "scene": "composer-idle",
+      "width": 600,
+      "region": "composer-toolbar",
+      "expect": "lower edge of the composer focus border shown"
+    },
+    {
+      "scene": "task-crumbs-opened",
+      "width": 1280,
+      "region": "composer-frame",
+      "expect": "composer focused after crumb selection: focus border shown"
+    },
+    {
+      "scene": "task-crumbs-opened",
+      "width": 600,
+      "region": "composer-frame",
+      "expect": "composer focused after crumb selection: focus border shown"
+    },
+    {
+      "scene": "toast-update",
+      "width": 1280,
+      "region": "composer-frame",
+      "expect": "composer focused on open: focus border shown"
+    },
+    {
+      "scene": "toast-update",
+      "width": 1280,
+      "region": "composer-toolbar",
+      "expect": "visible lower edge of the composer focus border shown"
+    },
+    {
+      "scene": "toast-update",
+      "width": 1280,
+      "region": "update-toast",
+      "expect": "composer focus border under the toast shadow (2.219); the toast itself unchanged"
+    },
+    {
+      "scene": "toast-update",
+      "width": 600,
+      "region": "composer-frame",
+      "expect": "composer focused on open: focus border shown"
+    },
+    {
+      "scene": "toast-update",
+      "width": 600,
+      "region": "composer-toolbar",
+      "expect": "visible lower edge of the composer focus border shown"
+    },
+    {
+      "scene": "toast-update",
+      "width": 600,
+      "region": "update-toast",
+      "expect": "composer focus border under the toast shadow (2.219); the toast itself unchanged"
+    },
+    {
+      "scene": "question-dock",
+      "width": 1280,
+      "region": "question-dock",
+      "expect": "focus on the dock's first control (focus table row 9): its focus border shown"
+    },
+    {
+      "scene": "question-dock",
+      "width": 600,
+      "region": "question-dock",
+      "expect": "focus on the dock's first control (focus table row 9): its focus border shown"
+    },
+    {
+      "scene": "transcript-running",
+      "width": 1280,
+      "region": "composer-frame",
+      "expect": "composer focused on reload: focus border shown"
+    },
+    {
+      "scene": "transcript-running",
+      "width": 1280,
+      "region": "composer-toolbar",
+      "expect": "lower edge of the composer focus border on reload"
+    },
+    {
+      "scene": "transcript-error",
+      "width": 1280,
+      "region": "composer-frame",
+      "expect": "composer focused on reload: focus border shown"
+    }
+  ]
+}

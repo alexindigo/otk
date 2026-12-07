@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import {
+  assertPagingStep,
   stripContract,
   stripGeometry,
   stripShot,
   stripThemes,
 } from "../../pages/task-strip.ts";
 import { activity } from "../../pages/sessions.ts";
+import { subagent, subagents } from "../../pages/crumbs.ts";
 
 test.use({ profile: "contract-sessions-tabs" });
 for (const count of [2, 10]) {
@@ -28,8 +31,16 @@ for (const count of [2, 10]) {
       leftCollapsed: true,
       rightCollapsed: true,
     });
+    if (count === 2) {
+      // D103: returning to this tab must restore its Open root so that the
+      // subsequent helper inventory check is on the root's composer.
+      await state.product("sessions.opened", {
+        sessionID: "tstv1-otk",
+        opened: true,
+      });
+    }
     await page.goto(`${state.url}/#/local/tstv1-otk`);
-    await expect(page.locator("textarea[name=prompt]")).toBeVisible();
+    await expect(promptBox(page)).toBeVisible();
     const samples = [];
     for (const width of [600, 800, 1280, 1920]) {
       await page.setViewportSize({ width, height: 800 });
@@ -62,6 +73,10 @@ for (const count of [2, 10]) {
         await stripShot(page, info, `u4-2-tabs-${theme.name}`);
       }
       await activity(state, "tstv1-helper", "hold");
+      await expect(page.locator("[data-crumb=tstv1-helper]")).toHaveCount(0);
+      await subagents(page).click();
+      await expect(subagent(page, "tstv1-helper")).toBeVisible();
+      await page.goto(`${state.url}/#/local/tstv1-otk/tstv1-helper`);
       await expect(
         page.locator(
           "[data-crumb=tstv1-helper][data-helper=true] .otk-status-light",
@@ -91,3 +106,15 @@ for (const count of [2, 10]) {
     });
   });
 }
+
+test("sessions.tab-paging-rejects-an-inert-fixture-button", {
+  tag: ["@sessions", "@contracts"],
+}, async ({ page }) => {
+  await page.setContent(
+    `<div class="otk-task-strip" style="--chrome-header-height:40px"><div class="otk-task-list" style="display:flex;width:110px;overflow:auto"><button data-tab="first" style="flex:0 0 100px">First</button><button data-tab="last" style="flex:0 0 100px">Last</button></div><button data-direction="next" aria-label="Next tasks">Next</button></div>`,
+  );
+  const before = await stripGeometry(page);
+  await page.getByRole("button", { name: "Next tasks" }).click();
+  const after = await stripGeometry(page);
+  expect(() => assertPagingStep(before, after, "next")).toThrow();
+});

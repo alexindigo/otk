@@ -6,11 +6,67 @@ import {
   assertThrows,
 } from "@std/assert";
 import type { Harness } from "@otk/harness";
-import type { OtkDb } from "@otk/store";
+import { OtkDb, SessionOwners, sessionOwnersMigrations } from "@otk/store";
 import { startApplication } from "../../../application.ts";
-import { ConfigError, loadServiceConfig } from "../../../core/mod.ts";
+import {
+  ConfigError,
+  InstanceRegistry,
+  loadServiceConfig,
+} from "../../../core/mod.ts";
 import { defaultsPath, fixture } from "./support.ts";
 import { test } from "../../support/resources.ts";
+
+const kind = "storage-control";
+const descriptor = { id: kind, kind, upgradeOwner: kind };
+const startup = (
+  run: (db: OtkDb) => void | Promise<void>,
+) => [{ owner: kind, kind, run }];
+
+test("startup upgrades the existing sidecar with empty held transcript tables", async () => {
+  const { config } = loadServiceConfig({
+    defaultsPath,
+    env: { OTK_STATE_PATH: await fixture() },
+  });
+  const before = new OtkDb(
+    config.state.path,
+    [sessionOwnersMigrations],
+    config.storage,
+  );
+  try {
+    new SessionOwners(before).claim("host", ["existing"], 123);
+  } finally {
+    before.close();
+  }
+  const inspected = new Error("held transcript upgrade inspected");
+  await assertRejects(
+    () =>
+      startApplication(
+        config,
+        new InstanceRegistry(descriptor, {} as Harness),
+        "unused",
+        {
+          upgrades: startup((db) => {
+            assertEquals(new SessionOwners(db).get("existing"), "host");
+            assertEquals(
+              db.connection.prepare("SELECT * FROM held_transcript_messages")
+                .all(),
+              [],
+            );
+            assertEquals(
+              db.connection.prepare(
+                "SELECT * FROM session_directory_generations",
+              )
+                .all(),
+              [],
+            );
+            throw inspected;
+          }),
+        },
+      ),
+    Error,
+    inspected.message,
+  );
+});
 
 test("storage busy policy layers leaf overrides and reaches the user-data connection", async () => {
   const { config } = loadServiceConfig({
@@ -23,15 +79,20 @@ test("storage busy policy layers leaf overrides and reaches the user-data connec
   // Source-proven provider upgrades are awaited before feature hydration.
   await assertRejects(
     () =>
-      startApplication(config, {} as Harness, "unused", {
-        upgrade(db) {
-          assertEquals(
-            db.connection.prepare("PRAGMA busy_timeout").get()!.timeout,
-            7,
-          );
-          throw inspected;
+      startApplication(
+        config,
+        new InstanceRegistry(descriptor, {} as Harness),
+        "unused",
+        {
+          upgrades: startup((db) => {
+            assertEquals(
+              db.connection.prepare("PRAGMA busy_timeout").get()!.timeout,
+              7,
+            );
+            throw inspected;
+          }),
         },
-      }),
+      ),
     Error,
     inspected.message,
   );
@@ -65,20 +126,25 @@ for (const phase of ["before upgrade", "during upgrade"] as const) {
       release = Promise.withResolvers<void>();
     let database: OtkDb | undefined, acquired = 0;
     const backend = {
-      core: { kind: "storage-control" },
+      core: { kind },
       storage() {
         acquired++;
       },
     } as unknown as Harness;
     if (phase === "before upgrade") controller.abort(canceled);
-    const pending = startApplication(config, backend, "unused", {
-      signal: controller.signal,
-      async upgrade(db) {
-        database = db;
-        entered.resolve();
-        await release.promise;
+    const pending = startApplication(
+      config,
+      new InstanceRegistry(descriptor, backend),
+      "unused",
+      {
+        signal: controller.signal,
+        upgrades: startup(async (db) => {
+          database = db;
+          entered.resolve();
+          await release.promise;
+        }),
       },
-    });
+    );
     const outcome = pending.then(() => undefined, (error: unknown) => error);
     if (phase === "during upgrade") {
       await entered.promise;
@@ -93,11 +159,13 @@ for (const phase of ["before upgrade", "during upgrade"] as const) {
     );
     if (phase === "during upgrade") {
       assertThrows(() => database!.connection.prepare("SELECT 1"));
-    } else {assertEquals(
+    } else {
+      assertEquals(
         database,
         undefined,
         "a pre-aborted startup never enters upgrade",
-      );}
+      );
+    }
   });
 }
 
@@ -111,21 +179,26 @@ test("a completed live upgrade admits storage, while failed upgrade never does",
       inspected = new Error("Storage admitted");
     let upgraded = false, acquired = 0, database: OtkDb | undefined;
     const backend = {
-      core: { kind: "storage-control" },
+      core: { kind },
       storage() {
         assertEquals(upgraded, true);
         acquired++;
         throw inspected;
       },
     } as unknown as Harness;
-    const pending = startApplication(config, backend, "unused", {
-      async upgrade(db) {
-        database = db;
-        await Promise.resolve();
-        if (fails) throw upgradeFailure;
-        upgraded = true;
+    const pending = startApplication(
+      config,
+      new InstanceRegistry(descriptor, backend),
+      "unused",
+      {
+        upgrades: startup(async (db) => {
+          database = db;
+          await Promise.resolve();
+          if (fails) throw upgradeFailure;
+          upgraded = true;
+        }),
       },
-    });
+    );
     assertStrictEquals(
       await pending.then(() => undefined, (error: unknown) => error),
       fails ? upgradeFailure : inspected,
@@ -144,18 +217,23 @@ test("storage callback cancellation still fences feature composition", async () 
     canceled = new DOMException("Canceled from storage", "AbortError");
   let database: OtkDb | undefined, acquired = 0;
   const backend = {
-    core: { kind: "storage-control" },
+    core: { kind },
     storage() {
       acquired++;
       controller.abort(canceled);
     },
   } as unknown as Harness;
-  const pending = startApplication(config, backend, "unused", {
-    signal: controller.signal,
-    upgrade(db) {
-      database = db;
+  const pending = startApplication(
+    config,
+    new InstanceRegistry(descriptor, backend),
+    "unused",
+    {
+      signal: controller.signal,
+      upgrades: startup((db) => {
+        database = db;
+      }),
     },
-  });
+  );
   assertStrictEquals(
     await pending.then(() => undefined, (error: unknown) => error),
     canceled,

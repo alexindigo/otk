@@ -30,9 +30,12 @@ Deno.test("rename owns cancellation, unchanged titles, retry and stale completio
     "OTK has no further details",
   );
   assertEquals(
-    owner.state.error && owner.state.error.failure?.target.label,
+    owner.state.error && owner.state.error.failure?.value.facts?.target?.label,
     "Original",
   );
+  assertEquals(owner.state.error && owner.state.error.failure?.target, {
+    label: "",
+  });
   assertEquals(owner.state.editing?.origin, "chip");
   fail = false;
   const commit = owner.commit(" New ");
@@ -55,11 +58,32 @@ Deno.test("rename keeps editing until the authoritative index title arrives", as
   });
   owner.start({ sidecarId: "a", sessionID: "s", title }, "row");
   await owner.commit("New");
-  assertEquals(owner.state.pending, true);
+  assertEquals(owner.state.pendingTitle, "New");
   assertEquals(owner.state.editing?.title, "Old");
   owner.observe();
   assert(owner.state.editing);
   title = "New";
+  owner.observe();
+  assertEquals(owner.state.editing, undefined);
+});
+
+Deno.test("row rename matches its captured project, not the session's native directory", async () => {
+  let deleted = false;
+  const owner = client.createSessionRename({
+    rename: () => Promise.reject(new Error("Rejected")),
+    deleted: () => deleted,
+  });
+  const row = { sidecarId: "a", sessionID: "s", projectDirectory: "/root" };
+  owner.start({ ...row, directory: "/root/nested", title: "Old" }, "row");
+  const commit = owner.commit("New");
+  assertEquals(owner.state.pendingTitle, "New");
+  assert(owner.matches(row, "row"));
+  assert(!owner.matches({ ...row, projectDirectory: "/root/nested" }, "row"));
+  assert(!owner.matches({ ...row, sidecarId: "b" }, "row"));
+  assert(!owner.matches({ ...row, sessionID: "other" }, "row"));
+  await commit;
+  assert(owner.matches(row, "row"));
+  deleted = true;
   owner.observe();
   assertEquals(owner.state.editing, undefined);
 });

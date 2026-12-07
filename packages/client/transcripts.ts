@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  entityKey,
+  entityRetainsTranscript,
   type IndexEntry,
   isAttentionOp,
   type MessagePolicy,
@@ -10,7 +12,14 @@ import type { SidecarConnection } from "./connection.ts";
 import { sessionKey } from "./index.ts";
 import type { IndexChanges } from "./index.ts";
 import { createTranscript, type TranscriptOwner } from "./transcript.ts";
+import { createSessionVerdicts } from "./session-verdicts.ts";
 import { createState, type StateFactory } from "./state.ts";
+
+export type {
+  TranscriptGapState,
+  TranscriptPresence,
+  TranscriptState,
+} from "./transcript.ts";
 
 export interface BodyTarget {
   sidecarId: string;
@@ -37,6 +46,10 @@ export interface TranscriptClock {
   clear(timer: unknown): void;
 }
 export interface TranscriptsOwner {
+  created(
+    sidecarId: string,
+    receipt: import("@otk/protocol").ContentSession,
+  ): void;
   setDemand(value: TranscriptDemand): void;
   interact(scope: ScopeRef): void;
   preload(
@@ -45,12 +58,16 @@ export interface TranscriptsOwner {
     sessions: readonly BodyTarget[],
   ): void;
   get(target: BodyTarget): TranscriptOwner | undefined;
+  /** Allocate the cold projection for restored local input, without acquiring native body demand. */
+  restoreTarget(target: BodyTarget): TranscriptOwner;
   snapshotPage(
     target: BodyTarget,
     before?: string,
     signal?: AbortSignal,
+    scope?: import("@otk/protocol").MessageSnapshotScope,
   ): Promise<import("@otk/protocol").MessagePage>;
   receive(sidecar: string, frame: ServerFrame, accepted: boolean): void;
+  attachServer(sidecar: string): void;
   removeServer(sidecar: string): void;
   stop(): void;
 }
@@ -83,11 +100,15 @@ interface Job {
 
 /** One body per identity; scope demand, queue admission and cooling are independent of views. */
 export function createTranscripts(o: {
+  disclosures?: import("./disclosure.ts").Disclosures;
+  retireScope?(scope: string): void;
+  reportOperation?: import("./failure-features.ts").OperationReportPort;
   connection(id: string): SidecarConnection;
   entry(sidecar: string, session: string): IndexEntry | undefined;
   factory?: StateFactory;
   clock?: TranscriptClock;
   changes?(server: string): IndexChanges | undefined;
+  entities?(server: string): import("./entity-state.ts").EntityStateStore;
 }): TranscriptsOwner {
   const clock = o.clock ?? systemClock;
   const resources = new Map<
@@ -103,6 +124,17 @@ export function createTranscripts(o: {
     timer: unknown,
     stopped = false,
     serial = 0;
+  const supervision = new Map<string, {
+    retained: Set<string>;
+    release(): void;
+  }>();
+  let scopeWarm = new Map<string, BodyTarget>(), applying = false;
+  // The sidecar's Session Directory refusals: a refused session leaves warm
+  // supervision at once (it stays visible) and is never read again here.
+  const verdicts = createSessionVerdicts(o.entry, (target) => {
+    supervision.get(target.sidecarId)?.retained.delete(target.sessionID);
+    if (!applying) queueMicrotask(() => !stopped && applyTemperature(target));
+  });
   const policy = (server: string) =>
     policies.get(server) ?? o.connection(server).messages;
   const rank = (id: string) => priorities.get(id) ?? Infinity;
@@ -112,7 +144,7 @@ export function createTranscripts(o: {
     else queued.delete(server);
   };
   const pump = () => {
-    if (stopped) return;
+    if (stopped || applying) return;
     // Queue growth cannot admit work while every server is at capacity. In
     // particular, warming a large scope must not repeatedly sort its blocked queue.
     if (
@@ -189,11 +221,98 @@ export function createTranscripts(o: {
           (run, signal) => acquire(target, run, signal),
           o.factory ?? createState,
           () => policy(target.sidecarId),
+          o.entities?.(target.sidecarId),
+          o.disclosures,
+          o.retireScope,
+          o.reportOperation,
+          verdicts,
         ),
       };
       resources.set(key(target), value);
     }
     return value.owner;
+  };
+  const applyTemperature = (target: BodyTarget) => {
+    const id = key(target);
+    const selected = demand.selected && id === key(demand.selected);
+    // Standalone transcript consumers without an entity source keep the legacy
+    // scope contract. The application installs the same entity port for every
+    // sidecar and adds selection to those canonical verdicts.
+    const retained = !!o.entities && (selected ||
+      supervision.get(target.sidecarId)?.retained.has(target.sessionID));
+    if (
+      o.entry(target.sidecarId, target.sessionID)?.deleted ||
+      !selected && verdicts.refused(target) !== undefined
+    ) {
+      resources.get(id)?.owner.temperature("cold", false);
+      return;
+    }
+    if (
+      (selected || retained || scopeWarm.has(id)) && policy(target.sidecarId)
+    ) {
+      resource(target).temperature(selected ? "screen" : "warm", !!retained);
+    } else resources.get(id)?.owner.temperature("cold", false);
+  };
+  const attachServer = (server: string) => {
+    if (stopped || supervision.has(server)) return;
+    const entities = o.entities?.(server);
+    if (!entities) return;
+    const retained = new Set<string>(), pending = new Set<string>();
+    const prefix = entityKey("session", "");
+    let baseline = false, scheduled = false;
+    const update = (keys: readonly string[] | "all") => {
+      if (keys === "all") baseline = true;
+      else {for (const k of keys) {
+          if (k.startsWith(prefix)) pending.add(k.slice(prefix.length));
+        }}
+      if (scheduled || (!baseline && !pending.size)) return;
+      scheduled = true;
+      queueMicrotask(() => {
+        scheduled = false;
+        if (
+          stopped || supervision.get(server)?.retained !== retained ||
+          entities.isStale
+        ) {
+          baseline = false;
+          pending.clear();
+          return;
+        }
+        const next = baseline
+          ? new Set(
+            [...entities.values()].filter(entityRetainsTranscript)
+              .map(({ id }) => id),
+          )
+          : undefined;
+        if (next) {
+          for (const id of retained) pending.add(id);
+          for (const id of next) pending.add(id);
+        }
+        const changed: BodyTarget[] = [];
+        for (const id of pending) {
+          const keep = (next?.has(id) ??
+            entityRetainsTranscript(entities.get(entityKey("session", id)))) &&
+            !o.entry(server, id)?.deleted &&
+            verdicts.refused({ sidecarId: server, sessionID: id }) ===
+              undefined;
+          if (keep === retained.has(id)) continue;
+          if (keep) retained.add(id);
+          else retained.delete(id);
+          changed.push({ sidecarId: server, sessionID: id });
+        }
+        baseline = false;
+        pending.clear();
+        applying = true;
+        try {
+          for (const target of changed) applyTemperature(target);
+        } finally {
+          applying = false;
+        }
+        if (changed.length) pump();
+      });
+    };
+    const release = entities.observeChanges(update);
+    supervision.set(server, { retained, release });
+    update("all");
   };
   const reconcile = () => {
     if (stopped) return;
@@ -231,25 +350,26 @@ export function createTranscripts(o: {
       }
     }
     const selectedID = demand.selected && key(demand.selected);
+    scopeWarm = new Map(warm);
+    for (const [sidecarId, { retained }] of supervision) {
+      for (const sessionID of retained) {
+        const target = { sidecarId, sessionID };
+        warm.set(key(target), target);
+      }
+    }
     if (demand.selected && selectedID) {
       warm.set(selectedID, demand.selected);
       priorities.set(selectedID, -Infinity);
     }
     const ordered = [...warm].sort(([a], [b]) => rank(a) - rank(b));
-    for (const [id, target] of ordered) {
-      if (
-        !policy(target.sidecarId) ||
-        o.entry(target.sidecarId, target.sessionID)?.deleted
-      ) continue;
-      resource(target).temperature(
-        id === selectedID ? "screen" : "warm",
-      );
-    }
-    for (const [id, value] of resources) {
-      if (
-        !warm.has(id) ||
-        o.entry(value.target.sidecarId, value.target.sessionID)?.deleted
-      ) value.owner.temperature("cold");
+    applying = true;
+    try {
+      for (const [, target] of ordered) applyTemperature(target);
+      for (const [id, value] of resources) {
+        if (!warm.has(id)) value.owner.temperature("cold", false);
+      }
+    } finally {
+      applying = false;
     }
     if (Number.isFinite(deadline) && deadline > now) {
       timer = clock.set(reconcile, deadline - now);
@@ -257,6 +377,12 @@ export function createTranscripts(o: {
     pump();
   };
   return {
+    created(sidecarId, receipt) {
+      if (!stopped) {
+        resource({ sidecarId, sessionID: receipt.id }).created(receipt);
+      }
+    },
+    attachServer,
     setDemand(value) {
       if (stopped) return;
       const previous = demand;
@@ -298,11 +424,21 @@ export function createTranscripts(o: {
       reconcile();
     },
     get: (target) => resources.get(key(target))?.owner,
-    snapshotPage: (target, before, signal) =>
-      resource(target).snapshotPage(before, signal),
+    restoreTarget: resource,
+    snapshotPage: (target, before, signal, scope) =>
+      resource(target).snapshotPage(before, signal, scope),
     receive(server, frame, accepted) {
       if (stopped || !accepted) return;
+      if (frame.t === "welcome") attachServer(server);
+      const requests = o.connection(server).attention;
+      if (frame.t === "content" && isAttentionOp(frame.event)) {
+        requests.receive(frame.event);
+      }
+      if (frame.t === "forms.pending") requests.replace("form", frame.requests);
       const indexed = frame.t === "index.snapshot" || frame.t === "index.patch";
+      if (indexed) {
+        requests.retireSessions((id) => !!o.entry(server, id)?.deleted);
+      }
       const reduced = indexed ? o.changes?.(server) : undefined;
       const changes = indexed && reduced?.revision === frame.rev
         ? reduced
@@ -311,8 +447,13 @@ export function createTranscripts(o: {
       if (frame.t === "welcome") {
         policies.set(server, messagePolicy(frame.messages));
       }
-      if (frame.t === "content" && !isAttentionOp(frame.event)) {
-        resources.get(sessionKey(server, frame.sessionID))?.owner.receive(
+      if (
+        frame.t === "transcript.resume" ||
+        (frame.t === "transcript.invalidated" &&
+          frame.sessionID !== undefined) ||
+        (frame.t === "content" && !isAttentionOp(frame.event))
+      ) {
+        resources.get(sessionKey(server, frame.sessionID!))?.owner.receive(
           server,
           frame,
         );
@@ -333,6 +474,8 @@ export function createTranscripts(o: {
       ) reconcile();
     },
     removeServer(server) {
+      supervision.get(server)?.release();
+      supervision.delete(server);
       for (const [id, value] of resources) {
         if (value.target.sidecarId === server) {
           value.owner.stop();
@@ -352,6 +495,9 @@ export function createTranscripts(o: {
     stop() {
       if (stopped) return;
       stopped = true;
+      for (const state of supervision.values()) state.release();
+      supervision.clear();
+      scopeWarm.clear();
       if (timer !== undefined) clock.clear(timer);
       for (const value of resources.values()) value.owner.stop();
       resources.clear();

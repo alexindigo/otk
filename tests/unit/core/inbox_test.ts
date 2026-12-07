@@ -5,6 +5,8 @@ import {
   Finishes,
   finishesMigrations,
   OtkDb,
+  programsMigrations,
+  ProgramStore,
   Projects,
   projectsMigrations,
   ProjectTemplates,
@@ -18,6 +20,97 @@ import type { IndexEntry } from "@otk/protocol";
 import { InboxFeature } from "../../../core/features/inbox.ts";
 import { IndexStore } from "../../../core/index/store.ts";
 import { fixture } from "../../support/config.ts";
+import { ManualClock } from "../../support/manual-clock.ts";
+
+test("Programs counts explicit Host roots by canonical project across inventory changes", async () => {
+  const db = new OtkDb(await fixture(), [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+    programsMigrations,
+  ], { busyms: 5000 });
+  const programs = new ProgramStore(db);
+  const index = new IndexStore();
+  const feature = new InboxFeature(
+    {
+      projects: new Projects(db),
+      tasks: new Tasks(db),
+      seen: new Seen(db),
+      finishes: new Finishes(db),
+      templates: new ProjectTemplates(db),
+      programs,
+    },
+    index,
+    "alice",
+    () => Promise.resolve([]),
+  );
+  try {
+    const order = feature.projectOrder.store;
+    const id = order.create("alice", "/p");
+    order.attach("alice", "/p-tree", id);
+    const other = order.create("alice", "/other");
+    const state = (projectID = id) =>
+      feature.programs!.frame("alice").execution!.find(({ scope }) =>
+        scope.kind === "project" && scope.id === projectID
+      )!;
+    const root: IndexEntry = {
+      id: "root",
+      ownerKind: "host-custom",
+      directory: "/p",
+      projectID: "native-project",
+      title: "Session",
+      archived: false,
+      status: "idle",
+      timeCreated: 1,
+      timeUpdated: 1,
+      digest: { state: "digesting", revision: 0, turns: {} },
+      attention: {
+        permissions: 0,
+        questions: 0,
+        childPermissions: 0,
+        childQuestions: 0,
+      },
+    };
+    const checkout = { ...root, id: "checkout", directory: "/p-tree" };
+    const scope = { kind: "project", id } as const;
+    programs.policies.setExecution(scope, { mode: "host" });
+    assertEquals(state().explicitHostSessions, 0);
+    index.reset([
+      root,
+      checkout,
+      { ...root, id: "helper", parentID: root.id },
+      { ...root, id: "inherited", ownerKind: "host-default" },
+      { ...root, id: "container", ownerKind: "container-custom" },
+      { ...root, id: "other", directory: "/other" },
+      { ...root, id: "deleted" },
+    ]);
+    assertEquals(state().explicitHostSessions, 3);
+    index.applyDigest({
+      id: "deleted",
+      revision: 1,
+      summary: { state: "ready", revision: 1 },
+      turns: { upsert: {}, remove: [] },
+      deleted: { at: 2, how: "provider" },
+    });
+    index.snapshot();
+    assertEquals(state().explicitHostSessions, 2);
+    assertEquals(state(other).explicitHostSessions, 1);
+    programs.policies.setExecution(scope, { mode: "inherit" });
+    assertEquals(state().targetKind, "host-default");
+    assertEquals(state().explicitHostSessions, 2);
+    index.upsert({ ...checkout, parentID: root.id });
+    index.snapshot();
+    assertEquals(state().explicitHostSessions, 1);
+    index.upsert({ ...root, ownerKind: "host-default" });
+    index.snapshot();
+    assertEquals(state().explicitHostSessions, 0);
+  } finally {
+    feature.close();
+    db.close();
+  }
+});
 
 test("core records real status edges at the single index owner and clears persisted inactive marks for working, blocked and unread activity", async () => {
   const db = new OtkDb(await fixture(), [
@@ -36,6 +129,8 @@ test("core records real status edges at the single index owner and clears persis
     templates: new ProjectTemplates(db),
   };
   const discovery = new Map<string, boolean>();
+  const clock = new ManualClock();
+  let elapsedDuringTask = 0;
   const index = new IndexStore(),
     feature = new InboxFeature(
       stores,
@@ -47,6 +142,7 @@ test("core records real status edges at the single index owner and clears persis
       undefined,
       undefined,
       (directory, active) => discovery.set(directory, active),
+      { ...clock, now: () => clock.now() + elapsedDuringTask },
     );
   const idle: IndexEntry = {
     digest: { state: "digesting", revision: 0, turns: {} },
@@ -98,6 +194,17 @@ test("core records real status edges at the single index owner and clears persis
       attention: { ...idle.attention, permissions: 1 },
       activity: { permissions: { keys: ["permission"], fresh: true } },
     });
+    assertEquals(stores.projects.get("alice", "/p").inactive, true);
+    // Time can pass inside a task before the ready timer gets its turn. The
+    // summary must not publish an input edge ahead of the wakeup that makes
+    // Inbox reconcile the persisted project policy.
+    elapsedDuringTask = 1000;
+    feature.summaries.mark("s");
+    assertEquals(feature.navigationStatus("s"), "none");
+    assertEquals(stores.projects.get("alice", "/p").inactive, true);
+    elapsedDuringTask = 0;
+    clock.runNext();
+    assertEquals(feature.navigationStatus("s"), "blocked");
     assertEquals(stores.projects.get("alice", "/p").inactive, false);
     index.upsert(idle);
     stores.projects.inactive("alice", "/p", true);

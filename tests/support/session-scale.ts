@@ -3,8 +3,11 @@ import { DatabaseSync } from "node:sqlite";
 import { dirname, isAbsolute, join, resolve } from "@std/path";
 import { opencodeV1SessionID as ids } from "@otk/harness-opencode-v1";
 import { nativeBinary, nativeVersion } from "./native.ts";
-import { freePort, waitFor } from "./opencode.ts";
+import { waitFor } from "./opencode.ts";
+import { announcedEndpoint } from "./bound-endpoint.ts";
+import { nativeListeningURL } from "./native-announcement.ts";
 import { ownedProcess } from "./process.ts";
+import { startModelCatalogNative } from "./model-catalog-native.ts";
 import { resources, withResources } from "./resources.ts";
 import {
   seedProviderPackages,
@@ -96,13 +99,28 @@ export interface SnapshotManifest {
 
 /** Own stock-server lifecycle and disk-backed XDG tree; never uses operator state. */
 export class SessionScale {
-  readonly port = freePort();
-  readonly url = `http://127.0.0.1:${this.port}`;
+  #endpoint?: URL;
+  get url(): string {
+    if (!this.#endpoint) throw new Error("Scale server has not bound");
+    return this.#endpoint.origin;
+  }
+  get port(): number {
+    if (!this.#endpoint) throw new Error("Scale server has not bound");
+    return Number(this.#endpoint.port);
+  }
   readonly directory: string;
   readonly db: string;
   manifest!: ScaleManifest;
   #env: Record<string, string>;
   #process?: ReturnType<typeof ownedProcess>;
+  #catalog?: ReturnType<typeof startModelCatalogNative>;
+  modelCatalog() {
+    return this.#catalog ??= startModelCatalogNative(
+      this.directory,
+      this.#env,
+      this.root,
+    );
+  }
   log = "";
   private constructor(readonly root: string, fake: FakeLlm) {
     this.directory = join(root, "project");
@@ -458,7 +476,10 @@ export class SessionScale {
           ? this.directory
           : join(this.root, "background");
         const title = `Scale session ${String(i).padStart(4, "0")}`;
-        const parent = i >= 10 && i < 40
+        // Catalog qualification owns 251 human tasks, not helper-only groups.
+        const parent = options.files
+          ? null
+          : i >= 10 && i < 40
           ? `ses_scale${String(i - 1).padStart(6, "0")}`
           : i === 40
           ? "ses_missing_parent"
@@ -503,7 +524,7 @@ export class SessionScale {
           const id = `msg_scale${String(globalMessage++).padStart(9, "0")}`;
           const time = clock + m * 10;
           let data: Record<string, unknown>;
-          if (scaleRole(i, m, options.messages) === "user") {
+          if (scaleRole(i, m, options) === "user") {
             turn = id;
             data = {
               role: "user",
@@ -612,7 +633,7 @@ export class SessionScale {
       "--hostname",
       "127.0.0.1",
       "--port",
-      String(this.port),
+      "0",
     ], {
       cwd: this.directory,
       env: this.#env,
@@ -629,6 +650,11 @@ export class SessionScale {
         );
       });
     }
+    this.#endpoint = await announcedEndpoint(
+      process.child,
+      "stdout",
+      (line) => nativeListeningURL(line, "opencode-v1"),
+    );
     await waitFor(
       async () => {
         try {
@@ -670,6 +696,7 @@ export class SessionScale {
     if (owner) {
       await owner.stop();
       this.#process = undefined;
+      this.#endpoint = undefined;
     }
   }
 }

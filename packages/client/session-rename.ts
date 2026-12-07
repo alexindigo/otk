@@ -1,101 +1,70 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type FailureValue, failureValue } from "./failure-features.ts";
+import { failureValue, type OperationReportPort } from "./failure-features.ts";
+import {
+  createInlineRename,
+  type InlineRename,
+  type InlineRenameState,
+} from "./inline-rename.ts";
 import type { Selection } from "./session.ts";
-import { createState, type StateFactory } from "./state.ts";
+import type { StateFactory } from "./state.ts";
 
 export type RenameOrigin = "tab" | "chip" | "row";
 export interface RenameTarget extends Selection {
   title: string;
+  directory?: string;
+  /** The Sessions panel's project, which may contain a nested session directory. */
+  projectDirectory?: string;
 }
-export interface SessionRenameState {
-  editing?: RenameTarget & { origin: RenameOrigin };
-  pending: boolean;
-  error?: FailureValue;
-}
-export interface SessionRename {
-  readonly state: SessionRenameState;
+type ActiveRename = RenameTarget & { origin: RenameOrigin };
+export type SessionRenameState = InlineRenameState<ActiveRename>;
+export interface SessionRename
+  extends Omit<InlineRename<ActiveRename>, "start" | "matches"> {
+  pendingWrites?(
+    target: Selection,
+  ): import("./session-writes.ts").SessionWrite[];
+  requestedTitle?(target: Selection): string | undefined;
   start(target: RenameTarget, origin: RenameOrigin): void;
-  cancel(): void;
-  commit(title: string): Promise<void>;
-  matches(target: Selection, origin: RenameOrigin): boolean;
-  observe(): void;
+  matches(target: Omit<RenameTarget, "title">, origin: RenameOrigin): boolean;
 }
 
-/** Editing and request identity live here, not in tabs, rows or their inputs. */
-export function createSessionRename(options: {
+export function createSessionRename(o: {
   rename(target: Selection, title: string): Promise<unknown>;
   factory?: StateFactory;
+  reportOperation?: OperationReportPort;
   title?(target: Selection): string | undefined;
+  deleted?(target: Selection): boolean;
+  pendingWrites?: SessionRename["pendingWrites"];
 }): SessionRename {
-  const store = (options.factory ?? createState)<SessionRenameState>({
-    pending: false,
+  const owner = createInlineRename<ActiveRename>({
+    same: (a, b) =>
+      a.origin === b.origin && a.sidecarId === b.sidecarId &&
+      a.sessionID === b.sessionID &&
+      (a.origin !== "row" || a.projectDirectory === b.projectDirectory),
+    rename: o.rename,
+    current: o.title,
+    factory: o.factory,
+    reportOperation: o.reportOperation,
+    failure: (error, target) =>
+      failureValue(error, {
+        action: "session.rename",
+        target: { ...target, label: target.title },
+      }),
   });
-  let editing: SessionRenameState["editing"];
-  let generation = 0;
-  let pending = false;
-  let waitingTitle: string | undefined;
-  const cancel = () => {
-    generation++;
-    editing = undefined;
-    pending = false;
-    waitingTitle = undefined;
-    store.update((state) => {
-      state.editing = undefined;
-      state.error = undefined;
-      state.pending = false;
-    });
-  };
   return {
-    state: store.state,
-    start(target, origin) {
-      cancel();
-      editing = { ...target, origin };
-      store.update((state) => {
-        state.editing = editing;
-      });
+    ...owner,
+    pendingWrites: o.pendingWrites,
+    requestedTitle: (target) =>
+      o.pendingWrites?.(target).find((write) => write.kind === "rename")?.title,
+    get editing() {
+      return owner.editing;
     },
-    cancel,
+    start: (target, origin) => owner.start({ ...target, origin }),
+    matches: (target, origin) =>
+      owner.matches({ ...target, title: "", origin }),
     observe() {
-      if (
-        editing && waitingTitle !== undefined &&
-        options.title?.(editing) === waitingTitle
-      ) cancel();
-    },
-    matches(target, origin) {
-      const active = store.state.editing;
-      return !!active && active.origin === origin &&
-        active.sidecarId === target.sidecarId &&
-        active.sessionID === target.sessionID;
-    },
-    async commit(input) {
-      if (!editing || pending) return;
-      const title = input.trim();
-      if (!title || title === editing.title) {
-        cancel();
-        return;
-      }
-      const target = editing, current = generation;
-      pending = true;
-      store.update((state) => {
-        state.pending = true;
-        state.error = undefined;
-      });
-      try {
-        await options.rename(target, title);
-        if (generation !== current) return;
-        if (!options.title || options.title(target) === title) cancel();
-        else waitingTitle = title;
-      } catch (error) {
-        if (generation !== current) return;
-        pending = false;
-        store.update((state) => {
-          state.pending = false;
-          state.error = failureValue(error, {
-            action: "session.rename",
-            target: { ...target, label: target.title },
-          });
-        });
-      }
+      const target = owner.state.editing;
+      if (target && o.deleted?.(target)) owner.cancel();
+      else owner.observe();
     },
   };
 }

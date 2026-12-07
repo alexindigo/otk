@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   type ClockedContent,
+  compareTranscriptVersion,
   type ContentClock,
+  ContentDeliveryDiagnostics,
   type ContentOp,
   isAttentionOp,
   type MessagePolicy,
+  type TranscriptDelta,
   type TranscriptInvalidation,
+  type TranscriptPosition,
   type TranscriptVersion,
 } from "@otk/protocol";
+import { TranscriptCaptureRace } from "./transcript-read.ts";
 interface Capture {
   events: ClockedContent[];
   bytes: number;
@@ -16,10 +21,16 @@ interface Capture {
 interface Session {
   clock: ContentClock;
   captures: Set<Capture>;
+  revisions: Map<string, number>;
+  recent: { frame: ClockedContent; bytes: number }[];
+  bytes: number;
 }
-/** Bounded event-aligned capture only: no native reader, bodies cache or timers. */
+/** Bounded event-aligned capture and reconnect suffix, never a native reader. */
 export class ContentReplay {
+  readonly delivery: ContentDeliveryDiagnostics =
+    new ContentDeliveryDiagnostics("native");
   #sessions = new Map<string, Session>();
+  #subscribed = new Set<string>();
   #generation = 0;
   #revisions = new Map<string, number>();
   constructor(
@@ -34,6 +45,9 @@ export class ContentReplay {
       session = {
         clock: { epoch: this.options.nonce(), seq: 0 },
         captures: new Set(),
+        revisions: new Map(),
+        recent: [],
+        bytes: 0,
       };
       this.#sessions.set(id, session);
     }
@@ -42,11 +56,50 @@ export class ContentReplay {
   clock(id: string): ContentClock {
     return { ...this.#session(id).clock };
   }
+  /** Scalar body witnesses share the publication clock's lifetime, not a cache. */
+  revisions(id: string, messageIDs: readonly string[]): Record<string, number> {
+    const session = this.#session(id);
+    return Object.fromEntries(
+      messageIDs.map((
+        messageID,
+      ) => [
+        messageID,
+        session.revisions.get(messageID) ?? 0,
+      ]),
+    );
+  }
   version(id: string): TranscriptVersion {
     return {
       generation: this.#generation,
       revision: this.#revisions.get(id) ?? 0,
     };
+  }
+  subscribed(id: string, enabled: boolean): void {
+    if (enabled) this.#subscribed.add(id);
+    else {
+      this.#subscribed.delete(id);
+      const session = this.#sessions.get(id);
+      if (session) {
+        session.recent = [];
+        session.bytes = 0;
+      }
+    }
+  }
+  since(id: string, from: TranscriptPosition): TranscriptDelta | undefined {
+    const session = this.#sessions.get(id);
+    if (
+      !session || !this.#subscribed.has(id) ||
+      compareTranscriptVersion(from.version, this.version(id)) !== 0 ||
+      from.clock.epoch !== session.clock.epoch ||
+      from.clock.seq > session.clock.seq ||
+      from.clock.seq <
+        (session.recent[0]?.frame.clock.seq ?? session.clock.seq + 1) - 1
+    ) return;
+    const events = session.recent.flatMap(({ frame }) =>
+      frame.clock.seq > from.clock.seq ? [frame] : []
+    );
+    if (events.some(({ event }) => event.op === "stream.reconcile")) return;
+    return { from, clock: { ...session.clock }, events };
   }
   invalidate(sessionID?: string): TranscriptInvalidation {
     if (sessionID === undefined) {
@@ -73,8 +126,21 @@ export class ContentReplay {
       seq: session.clock.seq + 1,
     };
     const frame = { clock, event };
-    if (session.captures.size) {
+    if (event.op === "message.upsert") {
+      session.revisions.set(event.message.id, clock.seq);
+    } else if ("messageID" in event) {
+      session.revisions.set(event.messageID, clock.seq);
+    }
+    if (session.captures.size || this.#subscribed.has(id)) {
       const bytes = new TextEncoder().encode(JSON.stringify(frame)).byteLength;
+      if (this.#subscribed.has(id)) {
+        session.recent.push({ frame, bytes });
+        session.bytes += bytes;
+        while (
+          session.recent.length > this.options.replayops ||
+          session.bytes > this.options.replaybytes
+        ) session.bytes -= session.recent.shift()!.bytes;
+      }
       for (const capture of session.captures) {
         if (
           capture.events.length >= this.options.replayops ||
@@ -90,6 +156,13 @@ export class ContentReplay {
         }
       }
     }
+    this.delivery.record({
+      sessionID: id,
+      operation: event.op,
+      clock,
+      state: "emitted",
+      ...(event.op === "message.upsert" ? { messageID: event.message.id } : {}),
+    });
     this.options.emit(id, event, clock);
     return { ...clock };
   }
@@ -105,9 +178,9 @@ export class ContentReplay {
     return {
       from,
       seal: () => {
-        if (capture.error) throw new Error(capture.error);
+        if (capture.error) throw new TranscriptCaptureRace(capture.error);
         if (released || this.#sessions.get(id) !== session) {
-          throw new Error("capture-stale");
+          throw new TranscriptCaptureRace("capture-stale");
         }
         const events = capture.events;
         session.captures.delete(capture);

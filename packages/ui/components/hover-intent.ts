@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import {
+  closesOnAnchorLeave,
+  closesOnPreviewLeave,
+} from "./surface/help-pointer.ts";
 
 /** One hover/focus lifetime, including optional portalled regions. Callers own
  * presentation; this owner alone reads policy, schedules and cancels deadlines. */
 export function hoverIntent(element: HTMLElement, options: {
   open(reason: "pointer" | "keyboard"): void;
   close(): void;
+  closeOn?: "anchor-leave" | "preview-leave";
 }) {
   const style = getComputedStyle(element);
   const delay = (token: string) => {
@@ -40,7 +45,9 @@ export function hoverIntent(element: HTMLElement, options: {
     };
     opening = setTimeout(tick, openDelay);
   };
-  const leave = () => {
+  const leave = (event: MouseEvent) => {
+    if (closeAtPreviewBoundary(event)) return;
+    if (event.currentTarget === element && closeAtAnchorBoundary(event)) return;
     cancel();
     const deadline = performance.now() + closeDelay;
     const tick = () => {
@@ -52,11 +59,40 @@ export function hoverIntent(element: HTMLElement, options: {
     closing = setTimeout(tick, closeDelay);
   };
   const blur = (event: FocusEvent) => {
+    if (closeAtPreviewBoundary(event)) return;
+    if (event.currentTarget === element && closeAtAnchorBoundary(event)) return;
     if (!contains(event.relatedTarget as Node | null) && !hovered()) {
       cancel();
       options.close();
     }
   };
+  function closeAtPreviewBoundary(event: FocusEvent | MouseEvent): boolean {
+    if (
+      !closesOnPreviewLeave(
+        options.closeOn,
+        event.type,
+        contains(event.relatedTarget as Node | null),
+      )
+    ) return false;
+    cancel();
+    options.close();
+    return true;
+  }
+  function closeAtAnchorBoundary(event: FocusEvent | MouseEvent): boolean {
+    if (
+      closesOnAnchorLeave(
+        options.closeOn,
+        event.type === "mouseleave" ? "pointerleave" : event.type,
+        event.relatedTarget instanceof Node &&
+          element.contains(event.relatedTarget),
+      )
+    ) {
+      cancel();
+      options.close();
+      return true;
+    }
+    return false;
+  }
   const focus = (event: FocusEvent) => {
     cancel();
     if (

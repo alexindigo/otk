@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../support/transcript-publication.ts";
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { selectHarness } from "../../harness-selection.ts";
 import {
@@ -20,6 +21,7 @@ import { resources, withResources } from "../support/resources.ts";
 import { waitFor } from "../support/opencode.ts";
 import { SidecarTest } from "../support/sidecar.ts";
 import { WsClient } from "../support/ws-client.ts";
+import { FreezeProxy } from "../support/freeze-proxy.ts";
 
 Deno.test({
   name:
@@ -44,12 +46,21 @@ Deno.test({
       });
       const ws = new WsClient(app.url);
       await ws.connect();
-      const page = await ws.rpc<SessionListPage>("sessions.list", {
-        directory: native.directory,
-        parentID: null,
-      });
+      const list = () =>
+        ws.rpc<SessionListPage>("sessions.list", {
+          directory: native.directory,
+          parentID: null,
+        });
+      const first = await list();
+      // D124: a retained page can answer before native inventory is ready.
+      const page = first.load.state === "loading"
+        ? await waitFor(list, (current) => current.load.state === "complete")
+        : first;
       assertEquals(page.load.state, "complete");
       assertEquals(page.items.map((row) => row.id), [target.id]);
+      for (const row of first.items) {
+        assertEquals(page.items.some((current) => current.id === row.id), true);
+      }
       await native.prompt(target.id, "verify wildcard live events");
       const status = async () =>
         (await ws.rpc<InboxBaseline>("inbox.get", {})).inbox.summaries
@@ -81,7 +92,7 @@ Deno.test({
         serviceFile: native.serviceFile,
         harness: config.harness,
         messages: config.messages,
-      });
+      }, testPublication(config.messages));
       resources().defer("V2 adapter", () => adapter.core.stop());
       const entries = new Map<string, SessionMetadata>();
       let bootstraps = 0;
@@ -256,9 +267,8 @@ Deno.test({
         "no credentials were sent (harness.url fallback)",
       );
 
-      const closed = Deno.listen({ hostname: "127.0.0.1", port: 0 });
-      const url = `http://127.0.0.1:${closed.addr.port}`;
-      closed.close();
+      const unavailable = new FreezeProxy();
+      const url = `http://127.0.0.1:${unavailable.port}`;
       const unreachable = await assertRejects(
         () => selectHarness({ ...config, url }, env),
         Error,

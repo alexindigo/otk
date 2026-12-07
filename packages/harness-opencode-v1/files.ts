@@ -35,6 +35,7 @@ export function files(
       const paths = await Promise.all(
         ["file", "directory"].map((type) =>
           client.json<string[]>("/find/file", {
+            lane: "interactive",
             query: { directory: dir, query: search, type, limit: 100 },
             signal,
           })

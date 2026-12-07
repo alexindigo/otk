@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { opencodeV1SessionID } from "@otk/harness-opencode-v1";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 import { assert, assertEquals } from "@std/assert";
@@ -7,7 +8,6 @@ import type { ContentOp } from "@otk/protocol";
 import type { SessionMetadata as IndexEntry } from "@otk/protocol";
 import { loadServiceConfig } from "../../../core/config/loader.ts";
 import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
-import { StreamBuffers } from "@otk/content";
 import type { Envelope } from "../types.ts";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 
@@ -185,7 +185,11 @@ test("adapter maps legacy event chain while ignoring its captured durable sync c
     });
     return Promise.resolve(new Response(stream));
   };
-  const adapter = new Opencode1Adapter(cfg, new StreamBuffers(), fetcher);
+  const adapter = new Opencode1Adapter(
+    cfg,
+    testPublication(cfg.messages),
+    fetcher,
+  );
   const ops: ContentOp[] = [], entries: IndexEntry[] = [];
   let removed = false, reconnects = 0;
   adapter.core.subscriptions(opencodeV1SessionID.encode(session.id), 1);
@@ -241,14 +245,14 @@ test("adapter maps legacy event chain while ignoring its captured durable sync c
         "message.upsert",
         "session.error",
         "permission.upsert",
-        "message.upsert",
         "permission.remove",
-        "question.upsert",
         "message.upsert",
-        "question.remove",
         "question.upsert",
-        "message.upsert",
         "question.remove",
+        "message.upsert",
+        "question.upsert",
+        "question.remove",
+        "message.upsert",
         "message.upsert",
         "part.upsert",
         "part.upsert",
@@ -370,7 +374,7 @@ test("adapter replays bootstrap events and invalidates streaming ownership on in
       ),
     );
   };
-  const buffers = new StreamBuffers(),
+  const buffers = testPublication(settings.messages),
     adapter = new Opencode1Adapter(settings, buffers, fetcher);
   const snapshots: IndexEntry[][] = [], updates: IndexEntry[] = [];
   const send = (type: string, properties: Record<string, unknown>) =>

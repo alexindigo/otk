@@ -6,6 +6,7 @@ import type { FrecencyRequestReceipts } from "./frecency.ts";
 import type { ApprovalRequestReceipts } from "./approvals.ts";
 import type { CoreRequestReceipts } from "./rpc.ts";
 import type { SessionActionsRequestReceipts } from "./capabilities/session-actions.ts";
+import type { ProjectEditRequestReceipts } from "./project-edit.ts";
 import type { TerminalRequestReceipts } from "./terminals.ts";
 import { isSessionID } from "./session-id.ts";
 /** Additive request services. Wire composition selects these at activation. */
@@ -25,14 +26,20 @@ export interface RequestRef extends IntentIdentity {
   id: string;
 }
 export type RequestPhase = "queued" | "running" | "waiting" | "reconciling";
-export type ProgressCode =
-  | "queued"
-  | "working"
-  | "stopping"
-  | "publishing"
-  | "backend-unavailable"
-  | "checking-outcome"
-  | "input-required";
+const progressCodes = [
+  "queued",
+  "working",
+  "stopping",
+  "publishing",
+  "backend-unavailable",
+  "checking-outcome",
+  "prompt-attempted",
+  "input-required",
+] as const;
+export type ProgressCode = typeof progressCodes[number];
+export function isProgressCode(value: unknown): value is ProgressCode {
+  return progressCodes.some((code) => code === value);
+}
 export interface RequestProgress {
   phase: RequestPhase;
   code: ProgressCode;
@@ -47,6 +54,8 @@ export interface FailureTarget {
 }
 /** Producer-selected public facts, never request bodies or raw exception data. */
 export interface FailureFacts {
+  /** This diagnostic belongs to the harness's terminal run verdict, not a request or read. */
+  runVerdict?: true;
   /** Opaque action identity, resolved through the selected description registry. */
   action?: string;
   /** Feature-authored public wording when no registered action description exists. */
@@ -56,12 +65,32 @@ export interface FailureFacts {
   status?: number;
   /** Specific next step from the action/cause owner; omit when none is known. */
   recovery?: string;
+  /** Producer-selected diagnostic facts, shown only inside Details. */
+  details?: string;
   outcome?: "unknown" | "unavailable" | "rejected";
   /** The input surface that caused this failure, independent of its transport. */
   origin?: RequestOrigin | "session";
   /** The producer has retained the full failure at this transcript identity. */
   record?: { messageID: string; label?: string };
+  /** The cause owner's revision of this failure; a notice dismissal is
+   * stored on the cause against it. */
+  revision?: string;
+  /** The cause owner already holds a dismissal of this revision. */
+  acknowledged?: true;
 }
+/** The Session Directory's refusal in words, agreeing with how many sessions
+ * one notice is about. The single source for both forms. */
+export function sessionMissingReason(count: number): string {
+  return count === 1
+    ? "That session is no longer available."
+    : "Those sessions are no longer available.";
+}
+/** Admission expiry is not a missing result and never authorizes replaying a mutation. */
+export const REQUEST_WINDOW_EXPIRED_FACTS = {
+  reason: "Request window expired",
+  recovery:
+    "Reconnect to OTK and refresh the session. Check whether the action already completed before trying it again.",
+} satisfies Pick<FailureFacts, "reason" | "recovery">;
 /** Capture only routing facts, never the request input or an invalid identity. */
 export function requestFailureFacts(
   action: string,
@@ -89,6 +118,8 @@ export interface PublicFailure {
   retry: "same-intent" | "new-intent" | "none";
   field?: string;
   diagnosticID: string;
+  /** The serving operation owner has already logged this occurrence. */
+  diagnosticSource?: "server";
   facts?: FailureFacts;
 }
 export type RequestEvent<R = unknown> =
@@ -110,7 +141,13 @@ export type RequestEvent<R = unknown> =
     t: "request.result";
     ref: RequestRef;
     seq: number;
-    outcome: { ok: true; result: R } | { ok: false; error: PublicFailure };
+    outcome:
+      | {
+        ok: true;
+        result: R;
+        taskProjection?: import("./inbox.ts").TaskProjectionReceipt;
+      }
+      | { ok: false; error: PublicFailure };
   }
   | { t: "request.rejected"; ref: RequestRef; error: PublicFailure };
 export type RequestControl =
@@ -185,8 +222,9 @@ export interface RequestReceipts
     FrecencyRequestReceipts,
     ApprovalRequestReceipts,
     CoreRequestReceipts,
+    SessionActionsRequestReceipts,
     TerminalRequestReceipts,
-    SessionActionsRequestReceipts {}
+    ProjectEditRequestReceipts {}
 export type ReceiptData = {
   [K in keyof RequestReceipts]: { kind: K; value: RequestReceipts[K] };
 }[keyof RequestReceipts];
@@ -195,9 +233,26 @@ export interface OperationContext {
   readonly key: Readonly<IntentIdentity>;
   progress(value: RequestProgress): void;
   beforeEffect(): Promise<void>;
+  /** A prompt-only fence, after preparation and immediately before admission. */
+  beforePrompt?(): Promise<void>;
   checkpoint(kind: string, receipt: ReceiptData): Promise<void>;
   /** Yield execution/interactive pressure, then re-queue when readiness/I/O settles. */
   wait?<T>(readiness: Promise<T>): Promise<T>;
+}
+
+/** Decorate only the actual prompt POST; selection and preparation use the original context. */
+export function promptPost(
+  operation?: OperationContext,
+): OperationContext | undefined {
+  if (!operation) return;
+  return {
+    ...operation,
+    async beforeEffect() {
+      await operation.beforeEffect();
+      if (operation.beforePrompt) await operation.beforePrompt();
+      operation.progress({ phase: "running", code: "prompt-attempted" });
+    },
+  };
 }
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export function requestRef(value: unknown, bootstrap = false): RequestRef {

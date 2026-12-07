@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertStrictEquals } from "@std/assert";
+import { assert, assertEquals, assertStrictEquals } from "@std/assert";
 import { Rpc } from "@otk/client";
 import type {
   IntentIdentity,
@@ -7,6 +7,148 @@ import type {
   SessionListPage,
 } from "@otk/protocol";
 import { createSessionLists } from "../session-lists.ts";
+
+Deno.test("session ancestry failure retains visible rows and retries the failed parent", async () => {
+  const rpc = new Rpc(() => {});
+  const reads: unknown[] = [];
+  const input = { directory: "/project", limit: 12 };
+  let refused = true;
+  rpc.call = (method, params, options) => {
+    reads.push([method, params]);
+    if (method === "session.get") {
+      return (refused
+        ? Promise.reject(new Error("parent refused"))
+        : Promise.resolve({
+          id: "parent",
+          directory: "/project",
+          title: "Parent",
+          time: { created: 1 },
+        })) as never;
+    }
+    return Promise.resolve({
+      items: [{ id: "child", directory: "/project", parentID: "parent" }],
+      older: null,
+      load: {
+        id: (options as { intent: IntentIdentity }).intent.key,
+        scope: { kind: "project-sessions", directory: input.directory },
+        boundary: { kind: "page", limit: 12 },
+        generation: "fixture",
+        revision: 1,
+        state: "complete",
+      },
+    }) as never;
+  };
+  const owner = createSessionLists(rpc, () => 1);
+  try {
+    const list = owner.get(input);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const failure = list.readout;
+    assert(failure.tag === "failed" && failure.cause.action);
+    assertEquals(failure.value?.map((item) => item.id), ["child"]);
+    refused = false;
+    await failure.cause.action.run();
+    assertEquals(
+      reads.slice(1),
+      Array.from({ length: 2 }, () => ["session.get", { sessionID: "parent" }]),
+    );
+    assertEquals(list.readout.tag, "ready");
+    assertEquals(list.structures.map((item) => item.id), ["child", "parent"]);
+  } finally {
+    owner.stop();
+  }
+});
+
+Deno.test("@sessions paging demand follows projected order, not native activity order", async () => {
+  const rpc = new Rpc(() => {});
+  const reads: {
+    input: SessionListInput;
+    intent: IntentIdentity;
+    resolve(page: SessionListPage): void;
+  }[] = [];
+  rpc.call = (_method, input, options) =>
+    new Promise((resolve) => {
+      reads.push({
+        input: input as SessionListInput,
+        intent: (options as { intent: IntentIdentity }).intent,
+        resolve: resolve as never,
+      });
+    }) as never;
+  const owner = createSessionLists(rpc, () => 1);
+  const input = { directory: "/project", limit: 12 };
+  const ordered = Array.from({ length: 12 }, (_, i) => `session-${i}`);
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+  // The projection is borrowed at advancement, including request settlement.
+  const viewport = owner.viewport;
+  try {
+    const list = owner.get(input);
+    const order = () =>
+      list.items.toSorted((a, b) => a.timeCreated! - b.timeCreated!).map((
+        item,
+      ) => item.id);
+    reads[0].resolve({
+      items: [...ordered].reverse().map((id, i) => ({
+        id,
+        title: id,
+        directory: input.directory,
+        timeCreated: 12 - i,
+      })),
+      older: "next-native-page",
+      load: {
+        id: reads[0].intent.key,
+        scope: { kind: "project-sessions", directory: input.directory },
+        boundary: { kind: "page", limit: 12 },
+        generation: "source",
+        revision: 1,
+        state: "complete",
+      },
+    });
+    await tick();
+    viewport(list, [ordered[0]], order);
+    assertEquals(
+      reads.length,
+      1,
+      "native tail at the projected start is not end demand",
+    );
+    viewport(list, [ordered.at(-1)!], order);
+    assertEquals(
+      reads.length,
+      2,
+      "projected end acquires the next opaque native page",
+    );
+    assertEquals(reads[1].input.before, "next-native-page");
+    viewport(list, [ordered.at(-1)!], order);
+    assertEquals(reads.length, 2, "one owner joins repeated range demand");
+    reads[1].resolve({
+      items: Array.from({ length: 12 }, (_, i) => ({
+        id: `session-${23 - i}`,
+        title: `session-${23 - i}`,
+        directory: input.directory,
+        timeCreated: 24 - i,
+      })),
+      older: "third-native-page",
+      load: {
+        id: reads[1].intent.key,
+        scope: { kind: "project-sessions", directory: input.directory },
+        boundary: { kind: "page", limit: 12, before: "next-native-page" },
+        generation: "source",
+        revision: 1,
+        state: "complete",
+      },
+    });
+    await tick();
+    assertEquals(
+      reads.length,
+      2,
+      "settlement borrows the extended projection, not the old frontier",
+    );
+    viewport(list, ["session-23"], order);
+    assertEquals(reads.length, 3);
+    assertEquals(reads[2].input.before, "third-native-page");
+  } finally {
+    owner.stop();
+    rpc.close();
+  }
+});
 
 Deno.test("@load @sessions list demand fences replacement/reconnect chunks, retains last-good rows and appends only its requested boundary", async () => {
   const rpc = new Rpc(() => {}),
@@ -33,7 +175,7 @@ Deno.test("@load @sessions list demand fences replacement/reconnect chunks, reta
     id: string,
     generation = "source",
   ): SessionListPage => ({
-    items: [{ id, title: id, directory: input.directory }],
+    items: [{ id, title: id, directory: input.directory, timeCreated: 1 }],
     older: "older",
     load: {
       id: reads[at].intent.key,
@@ -51,7 +193,7 @@ Deno.test("@load @sessions list demand fences replacement/reconnect chunks, reta
   const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
   try {
     const list = owner.get(input);
-    owner.viewport(list, ["first"]);
+    owner.viewport(list, ["first"], () => list.items.map((item) => item.id));
     reads[0].resolve(page(0, "first"));
     await tick();
     assertEquals(list.items.map((item) => item.id), ["first"]);
@@ -62,7 +204,7 @@ Deno.test("@load @sessions list demand fences replacement/reconnect chunks, reta
       2,
       "range acceptance before request settlement still acquires the reserve",
     );
-    owner.viewport(list, []);
+    owner.viewport(list, [], () => list.items.map((item) => item.id));
     reads[1].resolve(page(1, "second"));
     await tick();
     assertEquals(list.items.map((item) => item.id), ["first", "second"]);
@@ -130,7 +272,12 @@ Deno.test("@sessions page replacement preserves the acquired window and retained
     }) as never;
   const owner = createSessionLists(rpc, () => 1);
   const input = { directory: "/project", limit: 2 };
-  const item = (id: string) => ({ id, title: id, directory: input.directory });
+  const item = (id: string) => ({
+    id,
+    title: id,
+    directory: input.directory,
+    timeCreated: 1,
+  });
   const reply = (at: number, ids: string[], older: string | null) =>
     reads[at].resolve({
       items: ids.map(item),
@@ -212,7 +359,12 @@ Deno.test("hierarchy refresh invalidates inactive cached lists without I/O until
   const owner = createSessionLists(rpc, () => 1), input = { directory: "/p" };
   const finish = (at: number, title: string) =>
     reads[at].resolve({
-      items: [{ id: "child", directory: input.directory, title }],
+      items: [{
+        id: "child",
+        directory: input.directory,
+        title,
+        timeCreated: 1,
+      }],
       older: null,
       load: {
         id: reads[at].intent.key,
@@ -262,7 +414,12 @@ Deno.test("reactivating an invalidated inactive list cannot join its old in-flig
   const owner = createSessionLists(rpc, () => 1), input = { directory: "/p" };
   const finish = (at: number, title: string) =>
     reads[at].resolve({
-      items: [{ id: "child", directory: input.directory, title }],
+      items: [{
+        id: "child",
+        directory: input.directory,
+        title,
+        timeCreated: 1,
+      }],
       older: null,
       load: {
         id: reads[at].intent.key,

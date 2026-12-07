@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { nativeCommandModel, nativeVariant } from "./selection.ts";
 import { type CommandsCapability, HarnessError } from "@otk/harness";
 import type { AttachmentPolicy, CommandOption } from "@otk/protocol";
 import type { Client } from "./client.ts";
 import type { Directory } from "./directory.ts";
-import type { Launch } from "./shell.ts";
+import { awaitLaunch, type Launch } from "./shell.ts";
 import { mapPromptParts } from "./prompt.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import type { DirectoryCatalogs } from "./catalogs.ts";
 import { nativeCommands } from "./command-vocabulary.ts";
+import { submissionID } from "./submission-id.ts";
 export function commands(
   client: Client,
   directory: Directory,
@@ -28,9 +30,10 @@ export function commands(
       const [commands, skills] = await Promise.all([
         client.json<{ name: string; description?: string; source?: string }[]>(
           "/command",
-          { query: { directory: dir }, signal },
+          { lane: "interactive", query: { directory: dir }, signal },
         ),
         client.json<{ name: string; description?: string }[]>("/skill", {
+          lane: "interactive",
           query: { directory: dir },
           signal,
         }),
@@ -38,11 +41,13 @@ export function commands(
       return mergeCommands(mapCommands(commands), skills);
     },
     async command(input, operation) {
+      const messageID = input.messageID ?? submissionID();
       const dir = await directory.resolve(input.sessionID);
       if (input.skill) {
         const native = await client.json<{ name: string; source?: string }[]>(
           "/command",
           {
+            lane: "interactive",
             query: { directory: dir },
             signal: operation?.signal,
           },
@@ -64,18 +69,18 @@ export function commands(
         "command",
         `/session/${encodeURIComponent(ids.decode(input.sessionID))}/command`,
         {
+          lane: "interactive",
           method: "POST",
           query: { directory: dir },
           classification: "effect",
           ...(operation ? { operation } : {}),
           body: {
+            messageID,
             command: input.skill?.name ?? input.command,
             arguments: input.arguments,
             agent: input.agent,
-            variant: input.variant,
-            model: input.model
-              ? `${input.model.provider}/${input.model.model}`
-              : undefined,
+            variant: nativeVariant(input.variant),
+            model: input.model ? nativeCommandModel(input.model) : undefined,
             parts: await mapPromptParts(
               input.parts || [],
               dir,
@@ -85,7 +90,8 @@ export function commands(
           },
         },
       );
-      if (operation && launched) await launched.settled;
+      await awaitLaunch(launched, !!operation);
+      return { messageID, state: "accepted" };
     },
   };
 }

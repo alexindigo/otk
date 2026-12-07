@@ -82,14 +82,24 @@ test("scope release is joined and idempotent across explicit cleanup and scope c
   assertEquals(disposed, 1);
 });
 
-test("process owner terminates descendants even after its leader has exited", async () => {
+test("process owner joins a running leader's exit before stop resolves", async () => {
+  const { child, stop } = ownedProcess("/usr/bin/sleep", ["300"], {
+    stdio: "ignore",
+  });
+  let exited: string | null | undefined;
+  child.once("exit", (_code, signal) => exited = signal);
+  await stop();
+  assertEquals(exited, "SIGTERM");
+});
+
+test("process owner kills a TERM-resistant descendant after its leader has exited", async () => {
   let childPID = 0;
   await withResources("exited leader", async () => {
     const root = await resources().tempDir();
     const pidFile = join(root, "descendant");
     const { child } = ownedProcess("/usr/bin/bash", [
       "-c",
-      'sleep 300 & printf "%s" "$!" > "$1"',
+      'trap "" TERM; sleep 300 & printf "%s" "$!" > "$1"',
       "owned",
       pidFile,
     ], { stdio: "ignore" });
@@ -98,12 +108,17 @@ test("process owner terminates descendants even after its leader has exited", as
     assert(childPID > 0);
     Deno.kill(childPID, "SIGCONT");
   });
-  const output = await new Deno.Command("/usr/bin/ps", {
-    args: ["-o", "stat=", "-p", String(childPID)],
+  const output = await new Deno.Command("/usr/bin/cat", {
+    args: [`/proc/${childPID}/status`],
+    env: { LC_ALL: "C" },
+    stdout: "piped",
+    stderr: "piped",
   }).output();
-  const state = new TextDecoder().decode(output.stdout).trim();
+  const gone = !output.success &&
+    new TextDecoder().decode(output.stderr).includes("No such file");
+  const status = new TextDecoder().decode(output.stdout);
   assert(
-    !output.success || state.startsWith("Z"),
-    `Descendant survived: ${childPID} ${state}`,
+    gone || /^State:\s+Z\b/m.test(status),
+    `Descendant survived or was not observed: ${childPID}`,
   );
 });

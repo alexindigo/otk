@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectBrowserOperationDiagnostic } from "../../pages/otk-notice.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import {
@@ -25,15 +26,25 @@ test(
       "Close reply",
     ]);
     await expect(contextMenu(page).getByRole("group")).toHaveCount(2);
-    await expect(contextMenu(page).getByRole("separator")).toHaveCount(2);
+    await expect.poll(() =>
+      contextMenu(page).locator("[role=menuitem], [role=separator]")
+        .evaluateAll(
+          (items) => items.map((item) => item.getAttribute("role")),
+        )
+    ).toEqual(["menuitem", "separator", "menuitem", "separator", "menuitem"]);
     await page.keyboard.press("End");
     await page.keyboard.press("Space");
     await expect(result).toHaveText("closed");
     await expect(contextMenu(page)).toHaveCount(0);
+    await rightClick(page, "#confirm-target");
+    expect(await menuLabels(page)).toEqual(["Destroy probe"]);
+    await expect(contextMenu(page).getByRole("separator")).toHaveCount(0);
+    await dismiss(page);
     await page.locator("#rename").click();
     await page.locator("#disable").click();
     await rightClick(page, inner);
     expect(await menuLabels(page)).toEqual(["Inspect code", "Inspect changed"]);
+    await expect(contextMenu(page).getByRole("separator")).toHaveCount(1);
     await pick(page, "Inspect code");
     await expect(result).toHaveText("code:changed");
     await inner.click();
@@ -168,7 +179,7 @@ test(
     await page.locator("#remove-modal").evaluate((el) =>
       (el as HTMLElement).click()
     );
-    await expect(page.locator("dialog")).toHaveCount(0);
+    await expect(page.locator("dialog[open]")).toHaveCount(0);
     await expect(
       page.locator(
         ".otk-context-menu [data-context-command],.otk-popover-anchor",
@@ -241,27 +252,24 @@ test("menus.project-dots-shared-projection-owned-failure-and-readiness", {
   });
   await expect(dots.getByRole("menuitem")).toHaveText(["Mark inactive"]);
   await expect(dots.getByRole("menuitem")).toBeFocused();
+  const project = page.locator("#project-probe [data-project]");
+  const before = await project.boundingBox();
   await dots.getByRole("menuitem").click();
-  const alert = page.locator("#project-probe .otk-project-error");
-  await expect(alert).toHaveText(/OTK has no further details/);
-  await expect.poll(() =>
-    dots.getByRole("menuitem").evaluate((el) =>
-      document.getElementById(el.getAttribute("aria-describedby")!) ===
-        document.querySelector("#project-probe .otk-project-error")
-    )
-  ).toBe(true);
+  await expect(dots.getByRole("menuitem")).toBeFocused();
+  await expect(dots.getByRole("menuitem")).not.toHaveAccessibleDescription(
+    /OTK has no further details/,
+  );
   await expect(dots.getByRole("alert")).toHaveCount(0);
-  await expect.poll(() =>
-    alert.evaluate((el) => {
-      const row = document.querySelector("#project-probe [data-project]")!
-          .getBoundingClientRect(),
-        action = document.querySelector("#project-probe .otk-project-open")!
-          .getBoundingClientRect(),
-        r = el.getBoundingClientRect();
-      return r.top >= action.bottom && r.bottom <= row.bottom &&
-        r.left >= action.left && r.right <= row.right;
-    })
-  ).toBe(true);
+  await expectBrowserOperationDiagnostic(
+    page,
+    "Mark inactive failed",
+    "Project update failed",
+  );
+  await expect(project.getByRole("alert")).toHaveCount(0);
+  // D87: publishing operation feedback does not move the sidebar frame.
+  expect(await project.boundingBox()).toEqual(before);
+  await page.locator("#project-probe .otk-project-menu button").click();
+  await expect(dots).toBeVisible();
   await page.locator("#disconnect-project").evaluate((el) =>
     (el as HTMLElement).click()
   );

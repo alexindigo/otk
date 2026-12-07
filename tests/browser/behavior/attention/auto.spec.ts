@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { taskTab } from "../../pages/task-strip.ts";
+import type { Locator } from "@playwright/test";
+import type { ClientFrame, ServerFrame } from "@otk/protocol";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { notificationTest as hiddenTest } from "../../fixtures/notifications.ts";
@@ -17,7 +20,144 @@ import {
   notes,
 } from "../../pages/notifications.ts";
 
+// a794de26: the shared CodeBlock keeps an empty copy announcement region
+// mounted inside the permission details; silence means nothing is announced.
+const activityStatuses = (activity: Locator) =>
+  activity.getByRole("status").filter({ hasText: /\S/ });
+
 test.use({ profile: "contract-attention-auto" });
+test("attention.auto-choice-is-visible-before-wire-and-survives-reload", {
+  tag: ["@attention", "@isolated"],
+}, async ({ isolatedState: state, page }) => {
+  const root = await seed(state, "Reload with an unsaved approval choice");
+  const sent: (
+    & Pick<
+      Extract<ClientFrame, { t: "request" }>["ref"],
+      "key" | "clientID" | "window"
+    >
+    & { params: unknown }
+  )[] = [];
+  let forwarding = false;
+  let forward: (() => void) | undefined;
+  await page.routeWebSocket("**/api/ws", (socket) => {
+    const server = socket.connectToServer();
+    socket.onMessage((message) => {
+      const frame: ClientFrame = JSON.parse(message.toString());
+      if (frame.t === "request" && frame.method === "permission.auto") {
+        const { key, clientID, window } = frame.ref;
+        sent.push({ key, clientID, window, params: frame.params });
+        if (!forwarding) {
+          forward = () => server.send(message);
+          return;
+        }
+      }
+      server.send(message);
+    });
+  });
+  await openSession(state, page, root.id);
+  const toggle = page.getByRole("button", {
+    name: "Auto-approve",
+    exact: true,
+  });
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+  await toggle.click();
+  await page.getByRole("menuitem", { name: "Auto-accept", exact: true })
+    .click();
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0].params).toEqual({ sessionID: root.id, enabled: true });
+  await expect(toggle).toHaveAttribute("aria-busy", "true");
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+  forward = undefined;
+  await page.reload();
+  await expect.poll(() => sent.length).toBe(2);
+  await expect(toggle).toHaveAttribute("aria-busy", "true");
+  expect(sent).toEqual([sent[0], sent[0]]);
+  forwarding = true;
+  forward!();
+  await expect(toggle).toHaveAttribute("aria-pressed", "true");
+  await expect(toggle).not.toHaveAttribute("aria-busy", "true");
+  await page.reload();
+  await expect(toggle).toHaveAttribute("aria-pressed", "true");
+  expect(sent).toHaveLength(2);
+});
+
+test(
+  "attention.auto-choice-keeps-the-latest-target-on-remount-and-shows-refusal",
+  {
+    tag: ["@attention", "@isolated"],
+  },
+  async ({ isolatedState: state, page }) => {
+    const root = await seed(state, "Scoped approval"),
+      other = await seed(state, "Other approval");
+    const held: { value: unknown; forward(): void; refuse(): void }[] = [];
+    const reason = "This approval choice was refused by the fixture.";
+    await page.routeWebSocket("**/api/ws", (socket) => {
+      const server = socket.connectToServer();
+      socket.onMessage((message) => {
+        const frame: ClientFrame = JSON.parse(message.toString());
+        if (frame.t !== "request" || frame.method !== "permission.auto") {
+          server.send(message);
+          return;
+        }
+        held.push({
+          value: (frame.params as { enabled: unknown }).enabled,
+          forward: () => server.send(message),
+          refuse: () =>
+            socket.send(JSON.stringify(
+              {
+                t: "request.rejected",
+                ref: frame.ref,
+                error: {
+                  code: "permission",
+                  retry: "none",
+                  diagnosticID: "approval-fixture-refusal",
+                  facts: { reason },
+                },
+              } satisfies ServerFrame,
+            )),
+        });
+      });
+    });
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await state.product("prefs.set", { key: "animationsOff", value: false });
+    await openSession(state, page, root.id);
+    const shield = page.getByRole("button", {
+      name: "Auto-approve",
+      exact: true,
+    });
+    const choice = (name: string) =>
+      page.getByRole("menuitem", { name, exact: true });
+    await shield.click();
+    await choice("Auto-accept").click();
+    await expect(shield).toHaveAttribute("aria-busy", "true");
+    await expect(shield).toHaveCSS("animation-name", "otk-unsettled-pulse");
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await expect(shield).toHaveCSS("animation-name", "none");
+    await expect(shield).not.toHaveCSS("box-shadow", "none");
+    await shield.click();
+    await expect(choice("Auto-accept")).toHaveAttribute("aria-busy", "true");
+    await choice("Always ask").click();
+    await openSession(state, page, other.id);
+    await expect(shield).not.toHaveAttribute("aria-busy", "true");
+    await openSession(state, page, root.id);
+    await expect(shield).toHaveAttribute("aria-busy", "true");
+    await shield.click();
+    await expect(choice("Always ask")).toHaveAttribute("aria-busy", "true");
+    await page.keyboard.press("Escape");
+    expect(held.map((item) => item.value)).toEqual([true]);
+    held[0].forward();
+    await expect.poll(() => held.map((item) => item.value)).toEqual([
+      true,
+      false,
+    ]);
+    await expect(shield).toHaveAttribute("aria-busy", "true");
+    held[1].refuse();
+    await expect(shield).not.toHaveAttribute("aria-busy", "true");
+    await expect(shield).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByText(reason, { exact: true })).toBeVisible();
+  },
+);
+
 hiddenTest(
   "attention.automatic-held-permission-is-quiet-and-real-reply-updates-only-own-family",
   { tag: ["@attention", "@isolated"] },
@@ -34,6 +174,8 @@ hiddenTest(
     await openSession(state, observer, other.id);
     await state.product("prefs.set", { key: "notify.os", value: true });
     await page.locator(".otk-auto-approve-toggle").click();
+    await page.getByRole("menuitem", { name: "Auto-accept", exact: true })
+      .click();
     await expect(page.locator(".otk-auto-approve-toggle")).toHaveAttribute(
       "aria-pressed",
       "true",
@@ -41,11 +183,11 @@ hiddenTest(
     await expect(observer.locator(".otk-auto-mark")).toHaveCount(0);
     const ax = async () => {
       await expect(
-        page.getByRole("tab", { name: "Quiet automatic session", exact: true }),
-      ).toBeVisible();
+        taskTab(page, "discovered"),
+      ).toHaveAttribute("aria-selected", "true");
       await expect(
         page.getByRole("navigation", { name: "Task sessions" }).getByRole(
-          "button",
+          "link",
           {
             name: "Quiet automatic session",
             exact: true,
@@ -72,8 +214,11 @@ hiddenTest(
     await expect.poll(async () =>
       (await state.observe<{ replying: boolean }>()).replying
     ).toBe(true);
-    await expect(page.locator(".otk-auto-approving")).toHaveText(
-      "Auto-approving\u2026",
+    // WP1 keeps automatic status in the policy shield and retained records.
+    await expect(page.locator(".otk-auto-approving")).toHaveCount(0);
+    await expect(page.locator(".otk-auto-approve-toggle")).toHaveAttribute(
+      "aria-pressed",
+      "true",
     );
     await expect(page.locator(".otk-permission-dock")).toHaveCount(0);
     await expect(page.locator(".otk-composer")).toBeVisible();
@@ -107,8 +252,7 @@ hiddenTest(
     await page.locator('[data-panel-view="activity"]').click();
     const activity = page.locator(".otk-permission-activity");
     await expect(activity).toContainText("quiet-auto.txt");
-    await expect(activity.locator("[role=status]:not([aria-hidden=true])"))
-      .toHaveCount(0);
+    await expect(activityStatuses(activity)).toHaveCount(0);
     const reads = () =>
       a.sent.filter(({ frame }) => frame.method === "permission.activity")
         .length;
@@ -162,6 +306,8 @@ test(
     const toggle = page.locator(".otk-auto-approve-toggle");
     await expect(toggle).toHaveAttribute("aria-pressed", "false");
     await toggle.click();
+    await page.getByRole("menuitem", { name: "Auto-accept", exact: true })
+      .click();
     await expect(toggle).toHaveAttribute("aria-pressed", "true");
     await expect(second.locator(".otk-auto-approve-toggle")).toHaveAttribute(
       "aria-pressed",
@@ -171,7 +317,8 @@ test(
       await expect(page.locator(`[data-session="${id}"] .otk-auto-mark`))
         .toHaveCount(0);
     }
-    await expect(page.locator(`[data-tab="${root.id}"] .otk-auto-mark`))
+    await expect(taskTab(page, "discovered")).toBeVisible();
+    await expect(taskTab(page, "discovered").locator(".otk-auto-mark"))
       .toHaveCount(0);
     await expect(page.locator(`[data-session="${other.id}"] .otk-auto-mark`))
       .toHaveCount(0);
@@ -186,16 +333,16 @@ test(
     });
     await state.queue(["Automatic browser reply finished"]);
     await prompt(page, "Run the automatically approved command");
-    await reply(page, root.id, "Automatic browser reply finished");
+    // Establish native completion of the tool before measuring reply paint.
     await file(state, "browser-auto.txt", "browser-auto");
+    await reply(page, root.id, "Automatic browser reply finished");
     await page.locator('[data-panel-view="activity"]').click();
     const activity = page.locator(".otk-permission-activity"),
       rows = activity.locator("[data-activity]");
     await expect(activity).toContainText("browser-auto.txt");
     await expect(activity).toContainText("Allowed");
     await expect(activity).toContainText("Auto");
-    await expect(activity.locator("[role=status]:not([aria-hidden=true])"))
-      .toHaveCount(0);
+    await expect(activityStatuses(activity)).toHaveCount(0);
     expect(
       frames.sent.filter(({ frame }) => frame.method === "permission.activity"),
     ).toHaveLength(1);
@@ -208,7 +355,7 @@ test(
       "Permission replies will appear here.",
     );
     await expect(rows).toHaveCount(0);
-    await expect(page.locator(".otk-subagent-bar")).toBeVisible();
+    await expect(page.locator(`[data-crumb="${child.id}"]`)).toBeVisible();
     await expect(page.getByRole("region", { name: "Transcript", exact: true }))
       .toHaveAttribute("aria-busy", "false");
     await page.locator(`[data-crumb="${root.id}"]`).click();
@@ -240,15 +387,21 @@ test(
         .toBeVisible();
     };
     await palette();
-    page.once("dialog", (dialog) => dialog.dismiss());
     await page.locator('[data-command="permission.auto"]').click();
-    await expect(page.locator("dialog")).toHaveCount(0);
+    const confirmation = page.getByRole("dialog", { name: "Confirm action" });
+    await expect(confirmation).toContainText(
+      "Discard unsaved permission input",
+    );
+    await confirmation.getByRole("button", { name: "Cancel", exact: true })
+      .click();
+    await expect(page.locator("dialog[open]")).toHaveCount(0);
     await expect(dirty).toHaveValue("Keep my unsaved permission feedback");
     await file(state, "guarded-auto.txt", null);
     await palette();
-    page.once("dialog", (dialog) => dialog.accept());
     await page.locator('[data-command="permission.auto"]').click();
-    await expect(page.locator("dialog")).toHaveCount(0);
+    await confirmation.getByRole("button", { name: "Continue", exact: true })
+      .click();
+    await expect(page.locator("dialog[open]")).toHaveCount(0);
     await expect(page.locator(".otk-permission-dock")).toHaveCount(0);
     await file(state, "guarded-auto.txt", "guarded-auto");
     await expect(toggle).toHaveAttribute("aria-pressed", "true");
@@ -260,8 +413,7 @@ test(
         root.nativeID
       ]
     ).toBe(true);
-    await expect(activity.locator("[role=status]:not([aria-hidden=true])"))
-      .toHaveCount(0);
+    await expect(activityStatuses(activity)).toHaveCount(0);
     const disconnectedAt = frames.received.length;
     await scenario(state, "freeze");
     await expect.poll(
@@ -272,10 +424,12 @@ test(
       { timeout: 60_000 },
     ).toBe(true);
     await toggle.click();
+    await page.getByRole("menuitem", { name: "Always ask", exact: true })
+      .click();
     await expect(toggle).toHaveAttribute("aria-pressed", "false");
     await expect(rows).toHaveCount(2);
     await expect(
-      activity.locator("[role=alert],[role=status]:not([aria-hidden=true])"),
+      activity.getByRole("alert").or(activityStatuses(activity)),
     ).toHaveCount(0);
     const connectedAt = frames.received.length;
     await scenario(state, "thaw");
@@ -310,17 +464,22 @@ test(
     await scenario(state, "fail", root.nativeID);
     await page.reload();
     await expect(rows).toHaveCount(5);
-    await expect(activity.locator(".otk-error")).toContainText(
-      "Native policy refused the permission reply. Review this request before trying again.",
+    const failedReply = activity.getByRole("alert");
+    await failedReply.getByRole("button", { name: "Details", exact: true })
+      .click();
+    await expect(failedReply).toContainText(
+      "Native policy refused the permission reply.",
     );
-    await expect(activity.locator(".otk-error")).not.toContainText(
+    await expect(failedReply).toContainText(
+      "Review this request before trying again.",
+    );
+    await expect(failedReply).not.toContainText(
       "Stored failure fixture",
     );
     await expect(activity).toContainText(
       "Reply started; outcome not confirmed",
     );
-    await expect(activity.locator("[role=status]:not([aria-hidden=true])"))
-      .toHaveCount(0);
+    await expect(activityStatuses(activity)).toHaveCount(0);
     expect(
       await activity.evaluate((e) => {
         const r = e.getBoundingClientRect(),

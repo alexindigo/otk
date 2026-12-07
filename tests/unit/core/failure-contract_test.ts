@@ -45,7 +45,9 @@ Deno.test("a new failure code presents its facts without code registration", () 
       recovery: "Choose another title",
     },
   };
-  const feedback = createFailurePresenter().present(failure);
+  const feedback = createFailurePresenter().present(failure, {
+    surface: "notification",
+  });
   for (
     const fact of [
       "Renaming session",
@@ -77,7 +79,12 @@ Deno.test("finite native read timeout stays unavailable, not a terminal rejectio
       }),
   );
   const error = await assertRejects(
-    () => client.read((api) => api.session.get({ sessionID: "ses_fixture" })),
+    () =>
+      client.read(
+        (api) => api.session.get({ sessionID: "ses_fixture" }),
+        undefined,
+        "interactive",
+      ),
     OperationFailure,
   );
   assertEquals([error.outcome, error.code], [

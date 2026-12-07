@@ -1,29 +1,53 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { ProviderReadPort } from "./provider-reads.ts";
-import { preserveFailure } from "@otk/protocol";
+import { FailureCause, OperationFailure, preserveFailure } from "@otk/protocol";
 import type {
   CatalogDemand,
   CatalogDemandIntent,
   CatalogValue,
   DirectoryCatalog,
   DirectoryCatalogKinds,
+  PublicFailure,
 } from "@otk/protocol";
 import { CatalogFiles } from "./catalog-files.ts";
+import { CatalogFileWatch } from "./catalog-file-watch.ts";
+import { HarnessError } from "./types.ts";
 
-export type CatalogContributions = {
-  [K in keyof DirectoryCatalogKinds]?: (
+type Acquire<K extends keyof DirectoryCatalogKinds> = (
+  directory: string,
+  signal: AbortSignal,
+  owner: string,
+  intent: CatalogDemandIntent,
+  promotion?: AbortSignal,
+) => Promise<DirectoryCatalogKinds[K]>;
+export type SnapshotCatalogKind = "agents" | "models";
+export interface DirectoryCatalogSnapshots {
+  read<K extends SnapshotCatalogKind>(
     directory: string,
-    signal: AbortSignal,
-    owner: string,
-    intent: CatalogDemandIntent,
-  ) => Promise<DirectoryCatalogKinds[K]>;
+    kind: K,
+  ): DirectoryCatalogKinds[K] | undefined;
+  save<K extends SnapshotCatalogKind>(
+    directory: string,
+    kind: K,
+    value: DirectoryCatalogKinds[K],
+  ): void;
+}
+const snapshotKinds = ["agents", "models"] as const;
+const snapshotKind = (
+  kind: keyof DirectoryCatalogKinds,
+): kind is SnapshotCatalogKind => kind === "agents" || kind === "models";
+export type CatalogContributions = {
+  [K in keyof DirectoryCatalogKinds]?: Acquire<K> | { read: Acquire<K> };
 };
 interface KindState {
   state: CatalogValue<unknown>;
+  publishedFailure?: { causeKey: string; diagnosticID: string };
   dirty: boolean;
   work?: Promise<unknown>;
   intent: CatalogDemandIntent;
+  demanded?: boolean;
   acquisition?: AbortController;
+  promotion?: AbortController;
 }
 const promoted = Symbol("catalog consumer demand");
 interface Resource {
@@ -37,12 +61,9 @@ interface Resource {
   kinds: Map<keyof DirectoryCatalogKinds, KindState>;
   listeners: Set<() => void>;
   files?: CatalogFiles;
-  watcher?: { close(): void };
-  watch?: Promise<void>;
-  watchFailure?: unknown;
+  observation?: CatalogFileWatch;
   fileRefs: number;
-  demandedFiles: boolean;
-  fileEpoch: number;
+  fileObservers: number;
   fileController: AbortController;
 }
 export interface CatalogLease {
@@ -61,26 +82,62 @@ export interface CatalogLease {
 }
 export interface DirectoryCatalogOptions {
   pending: number;
+  /** Absolute acquisition budget, including admission and invalidated attempts. */
+  requestms?: number;
   contributions?: CatalogContributions;
   /** Only project file discovery is filesystem-driven. Native config is event-driven. */
   watchFiles?: boolean;
   watch?: (paths: readonly string[]) => Deno.FsWatcher;
   diagnostic?: (error: unknown) => void;
 }
-function detached<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return work.then((value) => structuredClone(value));
-  signal.throwIfAborted();
+function cancellable<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work;
   return new Promise((resolve, reject) => {
     const abort = () => reject(signal.reason);
     signal.addEventListener("abort", abort, { once: true });
     void work.then((value) => {
       signal.removeEventListener("abort", abort);
-      if (!signal.aborted) resolve(structuredClone(value));
+      if (!signal.aborted) resolve(value);
     }, (error) => {
       signal.removeEventListener("abort", abort);
       reject(error);
     });
+    if (signal.aborted) abort();
   });
+}
+function detached<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  return cancellable(work, signal).then((value) => structuredClone(value));
+}
+/** A catalog notice spans retries, but the thrown failure still identifies its attempt. */
+function catalogFailureForPublication(
+  item: KindState,
+  cause: unknown,
+): PublicFailure {
+  const failure = preserveFailure(cause, {
+    code: "native.unavailable",
+    retry: "same-intent",
+    diagnosticID: crypto.randomUUID(),
+  });
+  const { status, reason } = failure.facts ?? {};
+  // A generic unavailable outcome alone cannot distinguish otherwise unknown causes.
+  if (status === undefined && !reason) {
+    item.publishedFailure = undefined;
+    return failure;
+  }
+  const causeKey = JSON.stringify([
+    cause instanceof OperationFailure || cause instanceof HarnessError
+      ? cause.code
+      : undefined,
+    cause instanceof OperationFailure ? cause.outcome : failure.facts?.outcome,
+    status,
+    reason,
+  ]);
+  const previous = item.publishedFailure;
+  const published = previous?.causeKey === causeKey
+    ? previous
+    : { causeKey, diagnosticID: failure.diagnosticID };
+  item.publishedFailure = published;
+  return { ...failure, diagnosticID: published.diagnosticID };
 }
 /** One canonical volatile value per directory/kind, borrowed by every consumer. */
 export class DirectoryCatalogs {
@@ -89,6 +146,7 @@ export class DirectoryCatalogs {
   #callers = new Map<string, number>();
   #pending = new Set<Promise<unknown>>();
   #contributions: CatalogContributions;
+  #snapshots?: DirectoryCatalogSnapshots;
   constructor(
     readonly reads: ProviderReadPort,
     readonly options: DirectoryCatalogOptions,
@@ -128,12 +186,16 @@ export class DirectoryCatalogs {
         this.#resources.get(directory)!.files!.read(
           signal,
           intent === "warm" ? "background" : "user",
+          this.#resources.get(directory)!.observation,
         ),
       ...options.contributions,
     };
   }
   get size(): number {
     return this.#resources.size;
+  }
+  bindSnapshots(snapshots: DirectoryCatalogSnapshots): void {
+    this.#snapshots = snapshots;
   }
   /** Last complete native value, including while refreshing; never a readiness signal or new demand. */
   peek<K extends keyof DirectoryCatalogKinds>(
@@ -144,7 +206,11 @@ export class DirectoryCatalogs {
     if (!item || item.state.value === undefined) return;
     return structuredClone(item.state.value) as DirectoryCatalogKinds[K];
   }
-  acquire(directory: string, subscription = false): CatalogLease {
+  acquire(
+    directory: string,
+    subscription = false,
+    fileMode: "observe" | "read" | "retain" = subscription ? "read" : "observe",
+  ): CatalogLease {
     let resource = this.#resources.get(directory);
     if (!resource) {
       const owner = JSON.stringify([
@@ -160,8 +226,7 @@ export class DirectoryCatalogs {
         refs: 0,
         subscriptions: 0,
         fileRefs: 0,
-        demandedFiles: false,
-        fileEpoch: 0,
+        fileObservers: 0,
         fileController: new AbortController(),
         controller: new AbortController(),
         kinds: new Map(),
@@ -174,12 +239,43 @@ export class DirectoryCatalogs {
         this.options.pending,
       );
       this.#resources.set(directory, resource);
+      for (const kind of snapshotKinds) {
+        if (!this.#contributions[kind] || !this.#snapshots) continue;
+        try {
+          const value = this.#snapshots.read(directory, kind);
+          if (value !== undefined) {
+            resource.kinds.set(kind, {
+              state: {
+                state: "digesting",
+                transferState: "refreshing",
+                revision: 0,
+                value,
+              },
+              intent: "warm",
+              dirty: true,
+            });
+          }
+        } catch (error) {
+          this.options.diagnostic?.(error);
+        }
+      }
     }
     resource.refs++;
     if (subscription) resource.subscriptions++;
     const value = resource;
     let live = true;
     let files = false;
+    const observe = fileMode !== "read";
+    const borrowFiles = () => {
+      if (files) return;
+      files = true;
+      if (value.fileRefs++ === 0) value.fileController = new AbortController();
+      if (observe && value.fileObservers++ === 0 && value.kinds.has("files")) {
+        value.files?.invalidate();
+        value.kinds.get("files")!.dirty = true;
+      }
+    };
+    if (fileMode === "retain") borrowFiles();
     const listeners = new Set<() => void>();
     const check = () => {
       if (!live || value.controller.signal.aborted) {
@@ -191,12 +287,7 @@ export class DirectoryCatalogs {
       intent: CatalogDemandIntent = "consumer",
     ): Promise<DirectoryCatalogKinds[K]> => {
       check();
-      if (kind === "files" && !files) {
-        files = true;
-        if (value.fileRefs++ === 0) {
-          value.fileController = new AbortController();
-        }
-      }
+      if (kind === "files") borrowFiles();
       return this.#get(value, kind, intent);
     };
     return {
@@ -233,18 +324,20 @@ export class DirectoryCatalogs {
         live = false;
         for (const listener of listeners) value.listeners.delete(listener);
         listeners.clear();
-        if (files) this.#releaseFiles(value);
-        if (
-          subscription && --value.subscriptions === 0 && value.demandedFiles
-        ) {
-          value.demandedFiles = false;
-          this.#releaseFiles(value);
-        }
+        if (files) this.#releaseFiles(value, observe);
+        if (subscription) value.subscriptions--;
         if (--value.refs === 0) this.#retire(value);
       },
     };
   }
-  /** Per-kind wire intent borrows existing subscription demand, never another cache. */
+  retainFiles(directory: string, signal: AbortSignal): DirectoryCatalog {
+    signal.throwIfAborted();
+    const lease = this.acquire(directory, false, "retain");
+    signal.addEventListener("abort", lease.release, { once: true });
+    return lease.snapshot();
+  }
+
+  /** File demand never upgrades a passive directory subscription into an observer. */
   async demand(
     directory: string,
     demand: CatalogDemand,
@@ -252,26 +345,17 @@ export class DirectoryCatalogs {
   ): Promise<void> {
     signal?.throwIfAborted();
     const resource = this.#resources.get(directory);
-    if (resource?.subscriptions) {
-      // A wire consumer borrows its watch lifetime, not a one-shot file lease.
-      if (demand.kinds.includes("files") && !resource.demandedFiles) {
-        resource.demandedFiles = true;
-        if (resource.fileRefs++ === 0) {
-          resource.fileController = new AbortController();
-        }
-      }
+    const lease = this.acquire(directory, false, "read");
+    try {
       await detached(
         Promise.all(
-          demand.kinds.map((kind) => this.#get(resource, kind, demand.intent)),
+          demand.kinds.map((kind) =>
+            kind !== "files" && resource?.subscriptions
+              ? this.#get(resource, kind, demand.intent)
+              : lease.get(kind, signal, demand.intent)
+          ),
         ),
         signal,
-      );
-      return;
-    }
-    const lease = this.acquire(directory);
-    try {
-      await Promise.all(
-        demand.kinds.map((kind) => lease.get(kind, signal, demand.intent)),
       );
     } finally {
       lease.release();
@@ -283,6 +367,14 @@ export class DirectoryCatalogs {
     signal?: AbortSignal,
   ): Promise<DirectoryCatalogKinds[K]> {
     signal?.throwIfAborted();
+    if (kind === "files") {
+      const lease = this.acquire(directory, false, "read");
+      try {
+        return await lease.get(kind, signal);
+      } finally {
+        lease.release();
+      }
+    }
     let lease = this.#legacy.get(directory);
     if (!lease) this.#legacy.set(directory, lease = this.acquire(directory));
     this.#callers.set(directory, (this.#callers.get(directory) ?? 0) + 1);
@@ -308,14 +400,13 @@ export class DirectoryCatalogs {
       }
     }
   }
-  #releaseFiles(resource: Resource): void {
+  #releaseFiles(resource: Resource, observe: boolean): void {
+    if (observe && --resource.fileObservers === 0) {
+      resource.observation?.close();
+      resource.observation = undefined;
+    }
     if (--resource.fileRefs !== 0) return;
-    resource.fileEpoch++;
     resource.fileController.abort();
-    resource.watcher?.close();
-    resource.watcher = undefined;
-    resource.watch = undefined;
-    resource.watchFailure = undefined;
     resource.kinds.delete("files");
     resource.files = new CatalogFiles(
       resource.directory,
@@ -361,16 +452,25 @@ export class DirectoryCatalogs {
     kind: K,
     intent?: CatalogDemandIntent,
   ): Promise<DirectoryCatalogKinds[K]> {
-    const acquire = this.#contributions[kind];
-    if (!acquire) return Promise.reject(new Error("Catalog kind not selected"));
+    const contribution: Acquire<K> | { read: Acquire<K> } | undefined =
+      this.#contributions[kind];
+    if (!contribution) {
+      return Promise.reject(new Error("Catalog kind not selected"));
+    }
+    const acquire = typeof contribution === "function"
+      ? contribution
+      : contribution.read;
     if (
-      kind === "files" && !resource.watch &&
+      kind === "files" && resource.fileObservers && !resource.observation &&
       (this.options.watch || this.options.watchFiles)
     ) {
-      const watch = this.#watch(resource).finally(() => {
-        if (resource.watch === watch) resource.watch = undefined;
-      });
-      resource.watch = watch;
+      resource.observation = new CatalogFileWatch(
+        resource.directory,
+        (paths) => this.invalidate(resource.directory, ["files"], paths),
+        (work) => this.#track(work),
+        this.options.diagnostic,
+        this.options.watch,
+      );
     }
     let item = resource.kinds.get(kind);
     if (!item) {
@@ -383,7 +483,15 @@ export class DirectoryCatalogs {
     }
     if (intent === "consumer" && item.intent === "warm") {
       item.intent = "consumer";
-      item.acquisition?.abort(promoted);
+      if (item.promotion) item.promotion.abort();
+      else item.acquisition?.abort(promoted);
+    }
+    item.demanded = true;
+    if (
+      kind === "files" && intent && !item.work && resource.observation?.degraded
+    ) {
+      resource.files?.invalidate();
+      item.dirty = true;
     }
     if (!item.dirty && item.state.state === "ready") {
       return Promise.resolve(item.state.value as DirectoryCatalogKinds[K]);
@@ -394,6 +502,12 @@ export class DirectoryCatalogs {
       const signal = kind === "files"
         ? AbortSignal.any([controller.signal, resource.fileController.signal])
         : controller.signal;
+      const deadline = new AbortController();
+      const timer = setTimeout(() => {
+        const reason =
+          `The native catalog did not settle while reading ${kind}.`;
+        deadline.abort(new FailureCause(reason, { reason }));
+      }, this.options.requestms ?? 60_000);
       const work = Promise.resolve().then(async () => {
         do {
           signal.throwIfAborted();
@@ -406,62 +520,103 @@ export class DirectoryCatalogs {
           this.#publish(resource);
           const acquisition = new AbortController();
           current.acquisition = acquisition;
-          const attempt = AbortSignal.any([signal, acquisition.signal]);
+          // A contribution opts in to live promotion by supplying a read
+          // object. The promotion latch is separate from cancellation.
+          const promotion = typeof contribution !== "function" &&
+              current.intent === "warm"
+            ? new AbortController()
+            : undefined;
+          current.promotion = promotion;
+          const attempt = AbortSignal.any([
+            signal,
+            deadline.signal,
+            acquisition.signal,
+          ]);
           try {
-            const value = await acquire(
-              resource.directory,
-              attempt,
-              owner,
-              current.intent,
+            attempt.throwIfAborted();
+            const value = await cancellable(
+              acquire(
+                resource.directory,
+                attempt,
+                owner,
+                current.intent,
+                promotion?.signal,
+              ),
+              deadline.signal,
             );
             attempt.throwIfAborted();
-            if (kind === "files" && resource.watchFailure) {
-              throw resource.watchFailure;
-            }
-            if (!current.dirty) {
+            current.publishedFailure = undefined;
+            // Invalidation queues a new read, but a complete value is still
+            // last-good. Never discard first fill merely because refresh is due.
+            if (!current.dirty || snapshotKind(kind)) {
               current.state = {
-                state: "ready",
+                state: current.dirty ? "digesting" : "ready",
+                ...(current.dirty ? { transferState: "refreshing" } : {}),
                 revision: current.state.revision + 1,
                 value,
               };
+              this.#save(resource.directory, kind, value);
               this.#publish(resource);
             }
           } catch (error) {
             signal.throwIfAborted();
-            if (acquisition.signal.reason === promoted) {
+            if (
+              acquisition.signal.reason === promoted && !deadline.signal.aborted
+            ) {
               current.dirty = true;
               continue;
             }
+            const cause = deadline.signal.aborted
+              ? deadline.signal.reason
+              : error;
             current.state = {
               ...current.state,
               state: "unavailable",
-              failure: preserveFailure(error, {
-                code: "native.unavailable",
-                retry: "same-intent",
-                diagnosticID: crypto.randomUUID(),
-              }),
+              transferState: undefined,
+              failure: catalogFailureForPublication(current, cause),
             };
-            this.options.diagnostic?.(error);
             this.#publish(resource);
-            throw error;
+            this.options.diagnostic?.(cause);
+            throw cause;
           } finally {
             if (current.acquisition === acquisition) {
               current.acquisition = undefined;
+              current.promotion = undefined;
             }
           }
         } while (current.dirty);
         return current.state.value;
       }).finally(() => {
+        clearTimeout(timer);
         if (current.work === work) current.work = undefined;
       });
       current.work = work;
-      this.#pending.add(work);
-      void work.then(
-        () => this.#pending.delete(work),
-        () => this.#pending.delete(work),
-      );
+      this.#track(work);
     }
     return current.work as Promise<DirectoryCatalogKinds[K]>;
+  }
+  #track(work: Promise<unknown>): void {
+    this.#pending.add(work);
+    void work.then(
+      () => this.#pending.delete(work),
+      () => this.#pending.delete(work),
+    );
+  }
+  #save<K extends keyof DirectoryCatalogKinds>(
+    directory: string,
+    kind: K,
+    value: DirectoryCatalogKinds[K],
+  ): void {
+    if (!snapshotKind(kind) || !this.#snapshots) return;
+    try {
+      this.#snapshots.save<SnapshotCatalogKind>(
+        directory,
+        kind,
+        value as DirectoryCatalogKinds[SnapshotCatalogKind],
+      );
+    } catch (error) {
+      this.options.diagnostic?.(error);
+    }
   }
   invalidate(
     directory: string,
@@ -474,7 +629,7 @@ export class DirectoryCatalogs {
     for (const [kind, item] of resource.kinds) {
       if (kinds && !kinds.includes(kind)) continue;
       item.dirty = true;
-      if (!item.work) {
+      if (!item.work && item.demanded) {
         void this.#get(resource, kind).catch(
           () => {/* the resource publishes unavailable */},
         );
@@ -486,6 +641,24 @@ export class DirectoryCatalogs {
       this.invalidate(directory, kinds);
     }
   }
+  /** A checkout-tagged event can change the same project in sibling checkouts. */
+  invalidateProject(projectID?: string, directory?: string): void {
+    if (!projectID) {
+      this.invalidateAll(["project"]);
+      return;
+    }
+    for (const resource of this.#resources.values()) {
+      const current = resource.kinds.get("project")?.state.value as
+        | DirectoryCatalogKinds["project"]
+        | undefined;
+      if (
+        !current?.length || current.some((row) => row.id === projectID) ||
+        resource.directory === directory
+      ) {
+        this.invalidate(resource.directory, ["project"]);
+      }
+    }
+  }
   update<K extends keyof DirectoryCatalogKinds>(
     directory: string,
     kind: K,
@@ -494,11 +667,13 @@ export class DirectoryCatalogs {
     const resource = this.#resources.get(directory),
       item = resource?.kinds.get(kind);
     if (!resource || !item) return;
+    item.publishedFailure = undefined;
     item.state = {
       state: "ready",
       revision: item.state.revision + 1,
       value: structuredClone(value),
     };
+    this.#save(directory, kind, value);
     this.#publish(resource);
   }
   /** Native lifecycle authority renews values while preserving borrowed leases. */
@@ -524,75 +699,22 @@ export class DirectoryCatalogs {
       for (const item of resource.kinds.values()) {
         item.dirty = true;
         item.work = undefined;
-        item.state = { ...item.state, state: "digesting" };
+        item.publishedFailure = undefined;
+        item.state = {
+          ...item.state,
+          state: "digesting",
+          failure: undefined,
+          transferState: item.state.value === undefined
+            ? undefined
+            : "refreshing",
+        };
       }
       this.#publish(resource);
       for (const kind of resource.kinds.keys()) {
+        if (!resource.kinds.get(kind)?.demanded) continue;
         void this.#get(resource, kind).catch(
           () => {/* resource owns unavailable state */},
         );
-      }
-    }
-  }
-  async #watch(resource: Resource): Promise<void> {
-    let reconcile = false;
-    const epoch = resource.fileEpoch;
-    const retired = () =>
-      resource.controller.signal.aborted || !resource.fileRefs ||
-      resource.fileEpoch !== epoch;
-    for (;;) {
-      if (retired()) return;
-      let watcher: Deno.FsWatcher;
-      try {
-        watcher = (this.options.watch ?? ((paths) =>
-          Deno.watchFs([...paths], { recursive: true })))([resource.directory]);
-        resource.watchFailure = undefined;
-      } catch (error) {
-        resource.watchFailure = error;
-        resource.files?.invalidate();
-        const item = resource.kinds.get("files");
-        if (item) {
-          item.dirty = true;
-          item.state = {
-            ...item.state,
-            state: "unavailable",
-            failure: preserveFailure(error, {
-              code: "native.unavailable",
-              retry: "same-intent",
-              diagnosticID: crypto.randomUUID(),
-            }),
-          };
-        }
-        this.options.diagnostic?.(error);
-        this.#publish(resource);
-        return;
-      }
-      resource.watcher = watcher;
-      if (reconcile) this.invalidate(resource.directory, ["files"]);
-      try {
-        for await (const event of watcher) {
-          if (retired()) return;
-          const ignore = event.paths.some((path) =>
-            /(?:^|[/\\])(?:\.gitignore|\.ignore)$/.test(path)
-          );
-          this.invalidate(
-            resource.directory,
-            ["files"],
-            event.kind === "other" || ignore ? undefined : event.paths,
-          );
-        }
-        if (retired()) return;
-        throw new Error("File watch ended before its demand lifetime");
-      } catch (error) {
-        if (retired()) return;
-        this.options.diagnostic?.(error);
-        resource.files?.invalidate();
-        reconcile = true;
-      } finally {
-        if (resource.watcher === watcher) {
-          resource.watcher = undefined;
-          watcher.close();
-        }
       }
     }
   }
@@ -602,9 +724,8 @@ export class DirectoryCatalogs {
       this.#resources.delete(resource.directory);
     }
     resource.controller.abort();
-    const watcher = resource.watcher;
-    resource.watcher = undefined;
-    watcher?.close();
+    resource.observation?.close();
+    resource.observation = undefined;
     this.reads.release(resource.owner);
     resource.listeners.clear();
     resource.kinds.clear();
@@ -618,10 +739,7 @@ export class DirectoryCatalogs {
     }
   }
   async stop(): Promise<void> {
-    const tasks = [...this.#resources.values()].map((resource) =>
-      resource.watch
-    );
     this.dispose();
-    await Promise.allSettled([...tasks, ...this.#pending]);
+    await Promise.allSettled(this.#pending);
   }
 }

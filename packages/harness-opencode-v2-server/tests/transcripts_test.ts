@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { referenced } from "../native-source.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { mapMessage, mapTool, partID } from "../map.ts";
@@ -22,6 +23,7 @@ import {
 } from "@otk/protocol";
 const id = ids.encode("ses_fixture");
 const policy: MessagePolicy = {
+  bridgepages: 4,
   prefetchms: 1000,
   prefetchbytes: 100000,
   coolms: 1000,
@@ -53,6 +55,7 @@ const user = (key: string): NativeMessage => ({
 Deno.test("V2 Source follows acquired live tool progress without a persisted message read", async () => {
   const updates: ContentOp[] = [];
   const transcript = new Transcript({
+    publication: testPublication(),
     client: () => {
       throw new Error("No persisted read for acquired live source");
     },
@@ -148,6 +151,7 @@ Deno.test("V2 Source follows acquired live tool progress without a persisted mes
 Deno.test("V2 live historical tools and snapshot checkpoints use the same interpretation", async () => {
   const updates: ContentOp[] = [];
   const transcript = new Transcript({
+    publication: testPublication(),
     client: () => {
       throw new Error("No native read expected");
     },
@@ -287,6 +291,7 @@ Deno.test("V2 compaction carries its own lifecycle without becoming a prompt", (
 Deno.test("V2 queued compaction is provider context and keeps its inbox owner", async () => {
   const updates: ContentOp[] = [];
   const transcript = new Transcript({
+    publication: testPublication(),
     client: () => {
       throw new Error("No native read expected");
     },
@@ -332,6 +337,7 @@ Deno.test("V2 queued compaction is provider context and keeps its inbox owner", 
 Deno.test("V2 successive compactions keep distinct native lifecycle owners", async () => {
   const updates: ContentOp[] = [];
   const transcript = new Transcript({
+    publication: testPublication(),
     client: () => {
       throw new Error("No native read expected");
     },
@@ -375,6 +381,7 @@ Deno.test("V2 successive compactions keep distinct native lifecycle owners", asy
 Deno.test("re-staging the same message retires body authority for file-mode changes", async () => {
   const notices: unknown[] = [];
   const transcript = new Transcript({
+    publication: testPublication(),
     client: () => {
       throw new Error("No body acquisition permitted");
     },
@@ -414,6 +421,7 @@ Deno.test("re-staging the same message retires body authority for file-mode chan
 Deno.test("an already-observed API revert is not invalidated again by its delayed stage event", async () => {
   const notices: unknown[] = [];
   const transcript = new Transcript({
+    publication: testPublication(),
     client: () => {
       throw new Error("No body acquisition permitted");
     },
@@ -573,7 +581,7 @@ Deno.test("V2 all native message kinds are context or controls, never fake real 
   });
   assertEquals(mapped.length, rows.length);
   const projection = createTranscriptProjection();
-  projection.replace(mapped);
+  projection.reset(mapped);
   projection.busy(true);
   assertEquals([...projection.state.queuedIDs], []);
   assertEquals(
@@ -611,7 +619,7 @@ Deno.test("V2 real-user anchors and selection follow seq, not copied clocks or f
   assertEquals(facts.contexts.msg_fork_14.replyTo, "msg_fork_13");
   assertEquals(facts.metadata.prompt?.agent, "plan");
   const projection = createTranscriptProjection();
-  projection.replace(
+  projection.reset(
     [...rows].reverse().flatMap((r) => {
       const m = mapMessage(r, id, facts.contexts[r.id]);
       return m ? [m] : [];
@@ -680,6 +688,7 @@ Deno.test("V2 cache charges complete UTF8 key and payload, uses insertion TTL an
 Deno.test("V2 live terminal text replaces deltas, preserving stable part identity", async () => {
   const ops: ContentOp[] = [],
     t = new Transcript({
+      publication: testPublication(),
       client: () => {
         throw new Error("no native read expected");
       },
@@ -742,9 +751,141 @@ Deno.test("V2 live terminal text replaces deltas, preserving stable part identit
   assertEquals(last.part.id, partID("msg_live", "text", 0));
   await t.stop();
 });
+for (const kind of ["text", "reasoning"] as const) {
+  Deno.test(`V2 acquired ${kind} checkpoint cannot consume the live start that owns append source`, async () => {
+    const raw = assistant("msg_checkpoint", 3);
+    delete raw.time.completed;
+    raw.content = kind === "text"
+      ? [{ type: "text", text: "" }]
+      : [{ type: "reasoning", text: "", time: { created: 3 } }];
+    const projection = createTranscriptProjection();
+    const api = {
+      session: {
+        inbox: { list: () => Promise.resolve([]) },
+        get: () =>
+          Promise.resolve({
+            id: "ses_fixture",
+            projectID: "project",
+            location: { directory: "/project" },
+            time: { created: 1, updated: 3 },
+          }),
+      },
+      message: { list: () => Promise.resolve({ data: [raw], cursor: {} }) },
+    };
+    const client = {
+      service: { version: "2.2.6" },
+      read: <T>(run: (api: unknown) => Promise<T>) => run(api),
+    } as unknown as V2Client;
+    const t = new Transcript({
+      publication: testPublication(),
+      client: () => client,
+      policy,
+      facts: () =>
+        Promise.resolve(factsFrom([scalarMessage(raw, 1)], [raw.id])),
+      content: (_id, op) => projection.apply(op),
+      invalidated() {},
+      diagnostic() {},
+    });
+    t.subscriptions(id, 1);
+    try {
+      projection.reset((await t.page(id)).items);
+      await t.event({
+        type: "session.step.started",
+        created: 3,
+        data: {
+          sessionID: "ses_fixture",
+          assistantMessageID: raw.id,
+          agent: "build",
+          model: { providerID: "fake", id: "scripted" },
+          started: 3,
+        },
+      });
+      const data = {
+        sessionID: "ses_fixture",
+        assistantMessageID: raw.id,
+        ordinal: 0,
+      };
+      await t.event({ type: `session.${kind}.started`, created: 4, data });
+      await t.event({
+        type: `session.${kind}.delta`,
+        created: 5,
+        data: { ...data, delta: "Visible before terminal\n" },
+      });
+      // A duplicate native start must not reset the already-owned append source.
+      await t.event({ type: `session.${kind}.started`, created: 4, data });
+      t.publication.checkpoint(id);
+      assert(
+        JSON.stringify(projection.messages()).includes(
+          "Visible before terminal",
+        ),
+      );
+      assertEquals(t.recovery.snapshot(id), []);
+    } finally {
+      await t.stop();
+    }
+  });
+}
+Deno.test("V2 page acquisition observes a failed recovery without retrying or hiding its failure", async () => {
+  let reads = 0;
+  const failed = Promise.withResolvers<void>();
+  const api = {
+    session: {
+      inbox: { list: () => Promise.resolve([]) },
+      get: () =>
+        Promise.resolve({
+          id: "ses_fixture",
+          projectID: "project",
+          location: { directory: "/project" },
+          time: { created: 1, updated: 3 },
+        }),
+      message: {
+        get: () => {
+          reads++;
+          return Promise.reject(new Error("Unavailable checkpoint"));
+        },
+      },
+    },
+    message: {
+      list: () => Promise.resolve({ data: [], cursor: {} }),
+    },
+  };
+  const client = {
+    service: { version: "2.2.6" },
+    read: <T>(run: (api: unknown) => Promise<T>) => run(api),
+  } as unknown as V2Client;
+  const t = new Transcript({
+    publication: testPublication(),
+    client: () => client,
+    policy,
+    facts: () => Promise.resolve(factsFrom([], [])),
+    content: (_id, op) => {
+      if (op.op === "stream.recovery" && op.state === "unavailable") {
+        failed.resolve();
+      }
+    },
+    invalidated() {},
+    diagnostic() {},
+  });
+  t.subscriptions(id, 1);
+  try {
+    t.recovery.touch(id, "msg_missing", "text");
+    await failed.promise;
+    const page = await t.page(id);
+    assertEquals(reads, 1);
+    assertEquals(page.recovering[0].state, "unavailable");
+    await t.page(id);
+    assertEquals(reads, 1);
+    t.recovery.retry(id);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assertEquals(reads, 2);
+  } finally {
+    await t.stop();
+  }
+});
 Deno.test("V2 retry reopens the same message only with explicit new-start authority", async () => {
   const projection = createTranscriptProjection(), ledger = new UsageLedger(id);
   const t = new Transcript({
+    publication: testPublication(),
     client: () => {
       throw new Error("no reads expected");
     },
@@ -870,6 +1011,132 @@ Deno.test("V2 untested cutoff scan uses bounded ordinary pages and preserves exa
     order: "desc",
   }, { sessionID: "ses_fixture", limit: 10, cursor: "exact-boundary" }]);
 });
+function boundaryFixture() {
+  const raw = user("msg_boundary"), updates: ContentOp[] = [];
+  const entered = Promise.withResolvers<AbortSignal>(),
+    resume = Promise.withResolvers<void>();
+  const reads = { headers: 0 };
+  const api = {
+    session: {
+      inbox: { list: () => Promise.resolve([]) },
+      message: { get: () => Promise.resolve(raw) },
+      get: () => {
+        reads.headers++;
+        return Promise.resolve({
+          id: "ses_fixture",
+          projectID: "project",
+          location: { directory: "/project" },
+          time: { created: 1, updated: 2 },
+        });
+      },
+    },
+    message: { list: () => Promise.resolve({ data: [raw], cursor: {} }) },
+  };
+  const client = {
+    service: { version: "2.2.6" },
+    read: <T>(run: (api: unknown) => Promise<T>) => run(api),
+  } as unknown as V2Client;
+  const t = new Transcript({
+    publication: testPublication(),
+    client: () => client,
+    policy,
+    facts: async (_input, signal) => {
+      entered.resolve(signal);
+      await resume.promise;
+      signal.throwIfAborted();
+      return factsFrom([scalarMessage(raw, 1)], [raw.id]);
+    },
+    content: (_id, op) => updates.push(op),
+    diagnostic() {},
+    invalidated() {},
+  });
+  t.subscriptions(id, 1);
+  return { t, raw, updates, entered, resume, reads };
+}
+
+for (const resubscribe of [false, true]) {
+  Deno.test(`V2 page crosses last unsubscribe (resubscribed: ${resubscribe})`, async () => {
+    const { t, raw, entered, resume, reads } = boundaryFixture();
+    const page = t.page(id);
+    void page.catch(() => {});
+    try {
+      const signal = await entered.promise;
+      t.subscriptions(id, 0);
+      if (resubscribe) t.subscriptions(id, 1);
+      assertEquals(signal.aborted, false);
+      resume.resolve();
+      const first = await page;
+      assertEquals(first.items.map(({ id }) => id), [raw.id]);
+      if (!resubscribe) t.subscriptions(id, 1);
+      const next = await t.page(id);
+      assertEquals(next.clock.epoch === first.clock.epoch, resubscribe);
+      assertEquals(reads.headers, resubscribe ? 1 : 2);
+    } finally {
+      resume.resolve();
+      await page.catch(() => {});
+      await t.stop();
+    }
+  });
+}
+
+for (const fence of ["invalidate", "disconnect", "stop"] as const) {
+  Deno.test(`V2 ${fence} still cancels a page across last unsubscribe`, async () => {
+    const { t, entered, resume } = boundaryFixture();
+    const page = t.page(id);
+    void page.catch(() => {});
+    let stopping: Promise<void> | undefined;
+    try {
+      const signal = await entered.promise;
+      t.subscriptions(id, 0);
+      assertEquals(signal.aborted, false);
+      if (fence === "invalidate") t.invalidate(id);
+      else if (fence === "disconnect") t.disconnect();
+      else stopping = t.stop();
+      resume.resolve();
+      await assertRejects(() => page, DOMException);
+    } finally {
+      resume.resolve();
+      await page.catch(() => {});
+      await (stopping ?? t.stop());
+    }
+  });
+}
+
+for (const fail of [false, true]) {
+  Deno.test(`V2 inbox delivery owns its projection across last unsubscribe (native error: ${fail})`, async () => {
+    const { t, raw, updates, entered, resume } = boundaryFixture();
+    const delivery = t.event({
+      type: "session.inbox.delivered",
+      data: { sessionID: "ses_fixture", inboxID: raw.id },
+    });
+    void delivery.catch(() => {});
+    const unavailable = new Error("Native delivery facts unavailable");
+    try {
+      const signal = await entered.promise;
+      t.subscriptions(id, 0);
+      assertEquals(signal.aborted, false);
+      if (fail) {
+        resume.reject(unavailable);
+        assert(await delivery.catch((error) => error) === unavailable);
+      } else {
+        t.subscriptions(id, 1);
+        resume.resolve();
+        await delivery;
+        assertEquals(
+          updates.flatMap((op) =>
+            op.op === "message.upsert" ? [op.message.id] : []
+          ),
+          [raw.id],
+        );
+      }
+    } finally {
+      resume.resolve();
+      await delivery.catch(() => {});
+      await t.stop();
+    }
+  });
+}
+
 Deno.test("V2 unsubscribe cancels and joins an in-flight reconnect body backfill", async () => {
   const entered = Promise.withResolvers<AbortSignal>(),
     outer = new AbortController();
@@ -889,6 +1156,7 @@ Deno.test("V2 unsubscribe cancels and joins an in-flight reconnect body backfill
       }),
   } as unknown as V2Client;
   const t = new Transcript({
+    publication: testPublication(),
     client: () => client,
     policy,
     content: () => {},
@@ -944,6 +1212,7 @@ Deno.test("V2 stale completed page cannot retire a newer retry or restore its fi
     read: <T>(run: (api: unknown) => Promise<T>) => run(api),
   } as unknown as V2Client;
   const t = new Transcript({
+    publication: testPublication(),
     client: () => client,
     policy,
     facts: async () => {
@@ -959,7 +1228,7 @@ Deno.test("V2 stale completed page cannot retire a newer retry or restore its fi
   });
   t.subscriptions(id, 1);
   try {
-    projection.replace((await t.page(id)).items);
+    projection.reset((await t.page(id)).items);
     block = true;
     const reading = t.page(id);
     await entered.promise;
@@ -982,7 +1251,7 @@ Deno.test("V2 stale completed page cannot retire a newer retry or restore its fi
       ),
       false,
     );
-    projection.replace(page.items);
+    projection.reset(page.items);
     for (const { event } of page.catchup) projection.apply(event);
     assertEquals(
       projection.messages()[0].parts.some((p) =>
@@ -1015,7 +1284,7 @@ Deno.test("V2 stale completed page cannot retire a newer retry or restore its fi
         sessionID: "ses_fixture",
         assistantMessageID: raw.id,
         ordinal: 0,
-        delta: "new attempt",
+        delta: "new attempt\n",
       },
     });
     const deadline = performance.now() + 1000;
@@ -1095,6 +1364,7 @@ Deno.test("V2 rename during revert preview cannot cache an obsolete presentation
     signal: new AbortController().signal,
   } as unknown as V2Client;
   const t = new Transcript({
+    publication: testPublication(),
     client: () => client,
     policy: { ...policy, prefetchbytes: 0 },
     facts: (input) =>
@@ -1188,6 +1458,7 @@ for (const failure of ["none", "hidden", "retained"] as const) {
       read: <T>(run: (api: unknown) => Promise<T>) => run(api),
     } as unknown as V2Client;
     const t = new Transcript({
+      publication: testPublication(),
       client: () => client,
       policy: { ...policy, prefetchbytes: 0 },
       facts: (input) =>
@@ -1294,6 +1565,17 @@ for (const failure of ["none", "hidden", "retained"] as const) {
       const controller = new AbortController();
       controller.abort();
       await assertRejects(() => t.snapshot(id, undefined, controller.signal));
+      if (failure === "none") {
+        const detached = await t.snapshot(id);
+        assert(detached.older);
+        const expected = await t.snapshot(id, detached.older);
+        t.subscriptions(id, 0);
+        assert(t.replay.clock(id).epoch !== live.clock.epoch);
+        const next = await t.snapshot(id, detached.older);
+        assertEquals(next.items, expected.items);
+        t.invalidate(id);
+        await assertRejects(() => t.snapshot(id, detached.older!));
+      }
     } finally {
       await t.stop();
     }

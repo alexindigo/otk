@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { send as composerSend } from "../../pages/primary-action.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { messages, prompt, reply } from "../../pages/composer.ts";
+import { sessionStatus, workPanel } from "../../pages/transcript.ts";
 
 test.use({ profile: "composer-plan" });
 test(
@@ -18,9 +20,9 @@ test(
     });
     const frames = await wire(page);
     const footer = async (agent: string, variant: string) => {
-      await expect(page.locator(".otk-composer-agent")).toHaveText(
-        agent === "plan" ? "Plan" : "Build",
-      );
+      await expect(
+        page.locator(".otk-composer-agent:not(.otk-overflow-measure *)"),
+      ).toHaveText(agent === "plan" ? "Plan" : "Build");
       await expect(page.locator(".otk-variant-picker > button > span"))
         .toHaveText(variant === "low" ? "Low" : "High");
     };
@@ -47,7 +49,7 @@ test(
     };
     const send = async (text: string) => {
       await prompt(page).fill(text);
-      await page.locator(".otk-prompt button[type=submit]").click();
+      await composerSend(page).click();
     };
     const nativeUser = async (text: string, agent: string, variant: string) => {
       await expect.poll(async () =>
@@ -60,7 +62,7 @@ test(
         model: { providerID: "fake2", modelID: "scripted", variant },
       });
       const frame = frames.sent.find(({ frame }) =>
-        frame.method === "session.prompt" &&
+        frame.method === "session.outbox.enqueue" &&
         (frame.params!.parts as { text?: string }[]).some((p) =>
           p.text === text
         )
@@ -73,11 +75,12 @@ test(
         });
     };
     const answer = async (index: number) => {
-      await page.locator(".otk-question-options [data-question-row]").nth(index)
+      const dock = page.locator(".otk-question-dock");
+      await dock.locator(".otk-question-options [data-question-row]").nth(index)
         .click();
-      await page.locator(".otk-question-actions .otk-primary").click();
-      await expect(page.locator(".otk-question-dock dl")).toBeVisible();
-      await page.locator(".otk-question-actions .otk-primary").click();
+      await expect(dock.getByRole("tablist")).toHaveCount(0);
+      await dock.getByRole("button", { name: "Send answer", exact: true })
+        .click();
     };
     if (state.controller.info!.version.startsWith("2.")) {
       // Stock V2 keeps Plan until an explicit user switch; plan_exit is not a
@@ -108,6 +111,9 @@ test(
       await openSession(state, page, session.id);
       await pick("plan");
       await footer("plan", "low");
+      // Prompt Ledger plan section 1: the stock V2 selection hook can
+      // promote a synthetic Steer reminder ahead of the queued prompt.
+      await queue(["Native Plan reminder acknowledged."]);
       await approval();
       await queue(["Plan approved."]);
       await send("P5 finish planning");
@@ -120,6 +126,7 @@ test(
       await nativeUser("P5 finish planning", "plan", "low");
       await pick("build");
       await footer("build", "high");
+      await queue(["Native Build reminder acknowledged."]);
       await queue(["Implementation selected."]);
       await send("P5 implement the approved plan");
       await reply(state, page, session.id, "Implementation selected.");
@@ -138,6 +145,7 @@ test(
         await footer("build", "high");
       }
       await pick("plan");
+      await queue(["Native Plan reminder acknowledged again."]);
       await queue(["Explicit plan selected."]);
       await send("P5 continue in plan");
       await reply(state, page, session.id, "Explicit plan selected.");
@@ -179,7 +187,7 @@ test(
       await footer("build", "high");
       await page.reload();
       await openSession(state, page, session.id);
-      await footer("plan", "low");
+      await footer("build", "high");
       return;
     }
     await openSession(state, page, session.id);
@@ -224,9 +232,17 @@ test(
     await expect(page.locator(".otk-question-dock .otk-question-options"))
       .toBeVisible();
     await answer(1);
-    await expect(page.locator("[data-tool-status=denied]")).toBeVisible();
-    await expect(page.locator(`[data-session="${session.id}"]`))
-      .toHaveAttribute("data-status", "idle");
+    // D74: the reply owns the failure summary, its Work view owns the tool.
+    await page.getByRole("alert", { name: /^plan_exit failed:/ })
+      .getByRole("button", { name: "Show in Work log", exact: true }).click();
+    await expect(
+      workPanel(page).locator(
+        '[data-tool="external"][data-tool-status="denied"]',
+      ).filter({
+        has: page.getByRole("button", { name: "plan_exit", exact: true }),
+      }),
+    ).toBeVisible();
+    await sessionStatus(page, session.id, "idle");
     await footer("plan", "low");
     await nativeUser("P5 keep refining the plan", "plan", "low");
     const observation = await state.observe<
@@ -261,6 +277,6 @@ test(
     await footer("build", "high");
     await page.reload();
     await openSession(state, page, session.id);
-    await footer("plan", "low");
+    await footer("build", "high");
   },
 );

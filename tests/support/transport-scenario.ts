@@ -2,39 +2,137 @@
 import { serve } from "./http.ts";
 import { resources } from "./resources.ts";
 import { FreezeProxy } from "./freeze-proxy.ts";
-import { type BrowserNative, browserScenarioPath } from "./browser-native.ts";
+import {
+  type BrowserNative,
+  browserNativeID,
+  browserScenarioPath,
+} from "./browser-native.ts";
 import type { Profile } from "./fixture-control.ts";
+
+const heartbeat = new TextEncoder().encode(": fixture heartbeat\n\n");
+
+function keepEventStreamAlive(
+  body: ReadableStream<Uint8Array>,
+  intervalMs: number,
+) {
+  const reader = body.getReader();
+  let atBoundary = false, previous = 0;
+  let timer: ReturnType<typeof setInterval>;
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      timer = setInterval(() => {
+        if (atBoundary && (controller.desiredSize ?? 0) > 0) {
+          controller.enqueue(heartbeat);
+        }
+      }, intervalMs);
+    },
+    async pull(controller) {
+      try {
+        const next = await reader.read();
+        if (next.done) {
+          clearInterval(timer);
+          controller.close();
+          return;
+        }
+        const bytes = next.value;
+        if (bytes.length) {
+          // Do not splice a comment into a native SSE event split by fetch.
+          const last = bytes[bytes.length - 1];
+          atBoundary = last === 10 && (bytes.at(-2) ?? previous) === 10;
+          previous = last;
+        }
+        controller.enqueue(bytes);
+      } catch (error) {
+        clearInterval(timer);
+        controller.error(error);
+      }
+    },
+    cancel(reason) {
+      clearInterval(timer);
+      return reader.cancel(reason);
+    },
+  });
+}
 
 /** Native-side faults belong to the Deno fixture, never browser routing. */
 export function transportScenario(oc: BrowserNative, profile: Profile) {
-  const freeze = ["transport-freeze", "transport-reconnect"].includes(profile)
-    ? new FreezeProxy(oc.port)
-    : undefined;
+  const heartbeatTimeout =
+    ["transport-freeze", "transport-stall"].includes(profile) ? 2 : undefined;
+  // Stock V1 sends heartbeats every 10 s. Keep the full-freeze fixture's
+  // stream healthy under its shortened watchdog until the proxy freezes.
+  const paceFrozenStream = profile === "transport-freeze" &&
+    oc.kind === "opencode-v1";
   let sessionID: string | undefined;
   let held = Promise.withResolvers<void>();
   let holding = false, entered = false, reads = 0, effects = 0;
   let shellReceipt: unknown;
   let clockAborts = 0, stripped = 0, permissionAcceptedAt: number | undefined;
+  let returnedAssistantPoints = 0;
+  const promptPosts: string[] = [];
+  async function interruptPrompt(
+    request: Request,
+  ): Promise<Response | undefined> {
+    const body = await request.clone().json();
+    promptPosts.push(body.id ?? body.messageID);
+    if (!holding || entered) return;
+    entered = true;
+    await held.promise;
+    // The test restarts OTK while this POST is parked. It never reaches native,
+    // even if the proxy is released before the abandoned socket closes.
+    return new Response(null, { status: 503 });
+  }
+  // transport-stall: open native event streams, and those currently stalled.
+  // A stall keeps the socket open and forwards no bytes; later streams flow.
+  const streams = new Set<() => void>();
+  let stalled: Promise<void> | undefined, resume = () => {};
+  let opened = 0, stalls = 0;
   const assistantMessages = new Set<string>();
   const release = () => {
     holding = false;
     held.resolve();
     freeze?.thaw();
+    resume();
   };
   resources().defer("release native transport scenario", release);
-  const proxy = [
+  const proxy = (paceFrozenStream || [
       "transport-page",
       "transport-deleted-seen",
       "transport-shell",
       "transport-errors-http",
       "transport-errors-late",
       "transport-enrichment",
-    ].includes(profile)
+      "transport-stall",
+      "transport-parked-send",
+      "transport-interrupted-prompt",
+    ].includes(profile))
     ? serve(
       { hostname: "127.0.0.1", port: 0, onListen() {} },
       async (request) => {
         const actual = new URL(request.url), url = new URL(request.url);
         url.pathname = browserScenarioPath(oc, url.pathname, request.method);
+        if (
+          profile === "transport-interrupted-prompt" && sessionID &&
+          request.method === "POST" &&
+          url.pathname === `/session/${browserNativeID(sessionID)}/prompt_async`
+        ) {
+          const interrupted = await interruptPrompt(request);
+          if (interrupted) return interrupted;
+        }
+        if (
+          profile === "transport-parked-send" && holding && !entered &&
+          request.method === "GET" && sessionID &&
+          url.pathname === `/session/${browserNativeID(sessionID)}`
+        ) {
+          entered = true;
+          reads++;
+          await held.promise;
+          // The downstream pair was closed before releasing this handler.
+          if (request.signal.aborted) {
+            return new Response(null, {
+              status: 503,
+            });
+          }
+        }
         if (
           profile === "transport-deleted-seen" && holding && !entered &&
           request.method === "GET" &&
@@ -71,9 +169,23 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
           entered = true;
           await held.promise;
         }
-        const response = await fetch(
+        let response = await fetch(
           new Request(oc.url + actual.pathname + actual.search, request),
         );
+        if (
+          paceFrozenStream && heartbeatTimeout !== undefined &&
+          url.pathname === "/global/event" &&
+          response.body &&
+          response.headers.get("content-type")?.includes("text/event-stream")
+        ) {
+          const headers = new Headers(response.headers);
+          headers.delete("content-encoding");
+          headers.delete("content-length");
+          response = new Response(
+            keepEventStreamAlive(response.body, heartbeatTimeout * 1000 / 4),
+            { status: response.status, headers },
+          );
+        }
         if (
           (profile === "transport-shell" ||
             profile === "transport-errors-late") &&
@@ -121,6 +233,38 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
               headers,
             });
         }
+        // Every native event stream (V2 also streams per session), not one path.
+        if (
+          profile === "transport-stall" && response.body &&
+          response.headers.get("content-type")?.includes("text/event-stream")
+        ) {
+          opened++;
+          const upstream = response.body.getReader();
+          let gate: Promise<void> | undefined;
+          const stall = () => gate = stalled;
+          streams.add(stall);
+          const headers = new Headers(response.headers);
+          headers.delete("content-encoding");
+          headers.delete("content-length");
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              async pull(controller) {
+                const next = await upstream.read();
+                // A stalled stream withholds bytes but never closes the socket.
+                if (gate) await gate;
+                if (next.done) {
+                  streams.delete(stall);
+                  controller.close();
+                } else controller.enqueue(next.value);
+              },
+              cancel(reason) {
+                streams.delete(stall);
+                return upstream.cancel(reason);
+              },
+            }),
+            { status: response.status, headers },
+          );
+        }
         if (profile === "transport-enrichment") {
           if (
             request.method === "GET" &&
@@ -134,6 +278,9 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
               if (holding) clockAborts++;
             }, { once: true });
             if (holding) await held.promise;
+            if (oc.kind !== "opencode-v1" && !request.signal.aborted) {
+              returnedAssistantPoints++;
+            }
           }
           if (url.pathname === "/global/event" && response.body) {
             let pending = "";
@@ -196,13 +343,19 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
   if (proxy) {
     resources().defer("native transport proxy", () => proxy.shutdown());
   }
+  // Put the heartbeat source upstream of the fault, not between the fault
+  // and the watchdog. Both native and fixture bytes stop at the same socket.
+  const upstream = proxy?.addr.port ?? oc.port;
+  const freeze =
+    ["transport-freeze", "transport-reconnect", "transport-parked-send"]
+        .includes(profile)
+      ? new FreezeProxy(upstream)
+      : undefined;
+  const port = freeze?.port ?? proxy?.addr.port;
   return {
-    port: proxy?.addr.port ?? freeze?.port,
-    url: proxy
-      ? `http://127.0.0.1:${proxy.addr.port}`
-      : freeze
-      ? `http://127.0.0.1:${freeze.port}`
-      : oc.url,
+    port,
+    url: port === undefined ? oc.url : `http://127.0.0.1:${port}`,
+    heartbeatTimeout,
     observe: () => ({
       holding,
       entered,
@@ -211,7 +364,12 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
       shellReceipt,
       clockAborts,
       stripped,
+      assistantMessages: [...assistantMessages],
+      returnedAssistantPoints,
       permissionAcceptedAt,
+      opened,
+      stalls,
+      ...(profile === "transport-interrupted-prompt" ? { promptPosts } : {}),
     }),
     control(action: "hold" | "release" | "freeze" | "thaw", id?: string) {
       if (action === "hold") {
@@ -223,10 +381,25 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
         holding = true;
         entered = false;
       } else if (action === "release") release();
-      else {
+      else if (profile === "transport-stall") {
+        // Stall every event stream open now; reconnections are unaffected.
+        if (action === "freeze") {
+          stalls++;
+          const wait = Promise.withResolvers<void>();
+          stalled = wait.promise;
+          resume = () => {
+            stalled = undefined;
+            wait.resolve();
+          };
+          for (const stall of streams) stall();
+        } else resume();
+      } else {
         if (!freeze) throw new Error("Scenario does not own a freeze proxy");
         if (action === "freeze") freeze.freeze();
-        else freeze.thaw();
+        else if (profile === "transport-parked-send") {
+          release();
+          freeze.retarget(upstream);
+        } else freeze.thaw();
       }
     },
     release,
@@ -234,6 +407,12 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
       await freeze?.stop();
     },
     disconnect() {
+      if (profile === "transport-parked-send" && freeze) {
+        if (!holding || !entered) throw new Error("Metadata GET was not held");
+        // Refuse fresh connections too: a V1 automatic HTTP retry must not race the outage.
+        freeze.retarget(undefined);
+        return;
+      }
       if (profile !== "transport-reconnect" || !freeze) {
         throw new Error("Scenario does not own a controlled disconnect");
       }

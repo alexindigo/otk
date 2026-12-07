@@ -1,13 +1,101 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals } from "@std/assert";
 import {
   createInbox,
   createSessionSubmission,
   createTabs,
   type InboxRpc,
+  IntentGroup,
+  ledgerOutcome,
+  RequestTracker,
   type TabInput,
 } from "@otk/client";
-import type { TaskRecord } from "@otk/protocol";
+import type { RequestControl, TaskRecord } from "@otk/protocol";
+
+// Every composer send is admitted into the Prompt Ledger (addendum 1): the
+// action's result is the ledger's receipt for the same identity.
+const receipt = {
+  outbox: { messageID: "submitted", state: { phase: "admitted" as const } },
+};
+
+Deno.test("composed Send dispatches under the fresh welcome after restart during admission", async () => {
+  const sent: RequestControl[] = [];
+  let current = "old-window";
+  const tracker = new RequestTracker({
+    send(frame) {
+      sent.push(frame);
+      if (frame.t !== "request") return;
+      if (frame.ref.window !== current) {
+        tracker.receive({
+          t: "request.rejected",
+          ref: frame.ref,
+          error: {
+            code: "request.expired",
+            retry: "none",
+            diagnosticID: "retired",
+          },
+        });
+        return;
+      }
+      tracker.receive({
+        t: "request.accepted",
+        ref: frame.ref,
+        seq: 0,
+        acceptedAt: Date.now(),
+        retentionUntil: Date.now() + 100000,
+        replayed: false,
+      });
+      tracker.receive({
+        t: "request.result",
+        ref: frame.ref,
+        seq: 1,
+        outcome: {
+          ok: true,
+          result: { messageID: "composed", state: { phase: "admitted" } },
+        },
+      });
+    },
+    kind: () => "mutation",
+  });
+  tracker.connect({ id: current, expiresAt: Date.now() + 100000 }, 8);
+  const directory = Promise.withResolvers<string>();
+  const admitted = Promise.withResolvers<void>();
+  const submit = createSessionSubmission({
+    sessionID: "opcv2-ses_composed",
+    group: () => new IntentGroup(tracker.intent()),
+    directory: () => directory.promise,
+    inbox: { visit: () => Promise.resolve() },
+    wrap: async (action) => {
+      await admitted.promise;
+      return await action();
+    },
+  });
+  const send = submit(async (options, dispatch, messageID) => {
+    dispatch();
+    return {
+      outbox: await tracker.start("session.outbox.enqueue", {
+        sessionID: "opcv2-ses_composed",
+        messageID,
+        mode: "normal",
+        parts: [{ kind: "text", text: "Composed before restart" }],
+      }, options).result,
+    };
+  }, "composed");
+  assertEquals(sent, []);
+  tracker.disconnect();
+  current = "fresh-window";
+  tracker.connect({ id: current, expiresAt: Date.now() + 100000 }, 8);
+  directory.resolve("/original");
+  admitted.resolve();
+  assertEquals(await send, { kind: "accepted", messageID: "composed" });
+  assertEquals(
+    sent.filter((frame) => frame.t === "request").map((frame) =>
+      frame.ref.window
+    ),
+    [current],
+  );
+  tracker.stop();
+});
 
 function fixture() {
   const calls: unknown[] = [];
@@ -26,7 +114,7 @@ function fixture() {
   const rpc: InboxRpc = {
     call(method, params) {
       calls.push([method, params]);
-      if (method === "tasks.create") {
+      if (method === "tasks.promote") {
         if (failPromotion) return Promise.reject(new Error("Cannot promote"));
         const task: TaskRecord = {
           id: "task",
@@ -59,65 +147,48 @@ function fixture() {
   };
 }
 
-Deno.test("session submission waits for directory resolution and shares promotion without metadata delivery", async () => {
+Deno.test("session submission dispatches while project bookkeeping waits for directory resolution", async () => {
   const f = fixture(), directory = Promise.withResolvers<string>();
+  const visited = Promise.withResolvers<void>();
   const submit = createSessionSubmission({
     sessionID: "original",
     directory: () => directory.promise,
-    inbox: f.inbox,
-    tabs: (value) => {
-      assertEquals(value, "/original");
-      return f.tabs;
+    inbox: {
+      visit: () => {
+        visited.resolve();
+        return Promise.resolve();
+      },
     },
   });
-  const action = () => {
+  const action: Parameters<typeof submit>[0] = (_options, dispatch) => {
+    dispatch();
     f.calls.push("submitted to original");
-    return Promise.resolve(42);
+    return Promise.resolve(receipt);
   };
-  const first = submit(action), second = submit(action);
-  assertEquals(f.calls, []);
+  const completed = submit(action, "submitted");
+  assertEquals(f.calls, ["submitted to original"]);
   directory.resolve("/original");
-  assertEquals(await Promise.all([first, second]), [42, 42]);
-  assertEquals(f.calls, [
-    ["tasks.create", {
-      directory: "/original",
-      name: "Original session",
-      sessions: ["original"],
-    }],
-    "submitted to original",
-    "submitted to original",
-    ["projects.visit", { directory: "/original", active: true }],
-    ["projects.visit", { directory: "/original", active: true }],
-  ]);
-  assertEquals(f.tabs.state.selected, { kind: "task", id: "task" });
-  assertEquals(
-    f.input.inbox.tasks,
-    [],
-    "Broadcast delivery is not an admission prerequisite",
-  );
+  assertEquals(await completed, { kind: "accepted", messageID: "submitted" });
+  await visited.promise;
 });
 
-Deno.test("session submission cannot admit or record a visit after failed promotion and can retry", async () => {
+Deno.test("session submission does not attempt task creation even when explicitly adding would fail", async () => {
   const f = fixture();
   const submit = createSessionSubmission({
     sessionID: "original",
     directory: () => Promise.resolve("/original"),
     inbox: f.inbox,
-    tabs: () => f.tabs,
   });
   f.failPromotion(true);
   let admitted = 0;
-  const action = () => Promise.resolve(++admitted);
-  await assertRejects(() => submit(action), Error, "Cannot promote");
-  assertEquals(admitted, 0);
+  const action = () => {
+    admitted++;
+    return Promise.resolve(receipt);
+  };
+  assertEquals((await submit(action, "submitted")).kind, "accepted");
+  assertEquals(admitted, 1);
+  for (let i = 0; i < 12 && !f.calls.length; ++i) await Promise.resolve();
   assertEquals(f.calls.map((value) => (value as unknown[])[0]), [
-    "tasks.create",
-  ]);
-  f.failPromotion(false);
-  assertEquals(await submit(action), 1);
-  assertEquals(f.calls.map((value) => (value as unknown[])[0]), [
-    "tasks.create",
-    "tasks.create",
     "projects.visit",
   ]);
 });
@@ -128,41 +199,54 @@ Deno.test("session submission preserves action errors without visits and retries
     sessionID: "original",
     directory: () => Promise.resolve("/original"),
     inbox: f.inbox,
-    tabs: () => f.tabs,
   });
-  await assertRejects(
-    () => submit(() => Promise.reject(new Error("Native rejection"))),
-    Error,
-    "Native rejection",
+  assertEquals(
+    (await submit(
+      () => Promise.reject(new Error("Native rejection")),
+      "submitted",
+    )).kind,
+    "refused",
   );
-  assertEquals(f.calls.map((value) => (value as unknown[])[0]), [
-    "tasks.create",
-  ]);
-  assertEquals(await submit(() => Promise.resolve("accepted")), "accepted");
-  assertEquals(f.calls.map((value) => (value as unknown[])[0]), [
-    "tasks.create",
+  assertEquals(f.calls, []);
+  assertEquals(await submit(() => Promise.resolve(receipt), "submitted"), {
+    kind: "accepted",
+    messageID: "submitted",
+  });
+  for (let i = 0; i < 12 && !f.calls.length; ++i) await Promise.resolve();
+  // Project visit is non-blocking; Send never creates a task.
+  assertEquals(f.calls.map((value) => String((value as unknown[])[0])).sort(), [
     "projects.visit",
   ]);
 });
 
-Deno.test("session submission propagates directory failure before creating a task or calling its action", async () => {
+Deno.test("session submission reports directory failure without dropping native Send", async () => {
   const f = fixture();
+  const reported = Promise.withResolvers<unknown>();
   const submit = createSessionSubmission({
     sessionID: "original",
     directory: () => Promise.reject(new Error("No directory")),
     inbox: f.inbox,
-    tabs: () => f.tabs,
+    report: reported.resolve,
   });
   let admitted = false;
-  await assertRejects(
-    () =>
-      submit(() => {
-        admitted = true;
-        return Promise.resolve();
-      }),
-    Error,
-    "No directory",
-  );
-  assertEquals(admitted, false);
+  const outcome = await submit(() => {
+    admitted = true;
+    return Promise.resolve(receipt);
+  }, "submitted");
+  assertEquals(outcome.kind, "accepted");
+  assertEquals(admitted, true);
+  assertEquals((await reported.promise as Error).message, "No directory");
   assertEquals(f.calls, []);
+});
+
+Deno.test("a ledger admission is accepted only by its own receipt", () => {
+  const receipt = {
+    outbox: { messageID: "msg_a", state: { phase: "admitted" as const } },
+  };
+  assertEquals(ledgerOutcome("msg_a", receipt), {
+    kind: "accepted",
+    messageID: "msg_a",
+  });
+  assertEquals(ledgerOutcome("msg_b", receipt).kind, "refused");
+  assertEquals(ledgerOutcome("msg_a", null).kind, "refused");
 });

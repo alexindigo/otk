@@ -1,35 +1,50 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   type IndexMetadata,
-  PROJECT_STATUS_PRIORITY,
-  type ProjectStatus,
   type ProjectSummary,
   type ProjectTopology,
+  UNKNOWN_REPOSITORY,
 } from "@otk/protocol";
 import { SessionSupervision } from "./supervision.ts";
-import { type IdentityChange, ProjectIdentity } from "./project-identity.ts";
-import type { SessionHierarchy } from "./session-hierarchy.ts";
+import { EntityStates } from "./entity-states.ts";
+import {
+  type IdentityChange,
+  nativeProjectKey,
+  ProjectIdentity,
+} from "./project-identity.ts";
+import type { ProjectMetadata, ProjectSeed } from "@otk/harness";
+
+type SeedContributor = ProjectSeed & { instance: string };
+type Population = { count: number; times: Map<number, number>; last: number };
+type Authority = ProjectSummary["authority"];
+const mergeAuthority = (values: Iterable<Authority>): Authority => {
+  let result: Authority = "unknown";
+  for (const value of values) {
+    if (value === "current") return value;
+    if (value === "stale") result = value;
+  }
+  return result;
+};
+const cover = (a: Authority | undefined, b: Authority): Authority =>
+  a === "unknown" || b === "unknown"
+    ? "unknown"
+    : a === "stale" || b === "stale"
+    ? "stale"
+    : "current";
 
 /** Scalar, keyed project owner. It never reads native APIs, digests or usage. */
 export class ProjectSummaries {
   readonly values = new Map<string, ProjectSummary>();
-  #sessions = new Map<string, { entry: IndexMetadata; leaf: string }>();
+  #sessions = new Map<
+    string,
+    { entry: IndexMetadata; leaf: string; instance: string }
+  >();
   #repoSessions = new Map<string, Set<string>>();
   #projects = new Map<string, Map<string, IndexMetadata>>();
-  #facts = new Map<
-    string,
-    { status: ProjectStatus; unseen: number; time: number }
-  >();
-  #totals = new Map<
-    string,
-    {
-      count: number;
-      unseen: number;
-      statuses: Map<ProjectStatus, number>;
-      times: Map<number, number>;
-      last: number;
-    }
-  >();
+  #residents = new Map<string, Map<string, number>>();
+  /** Inventory facts only; attention is read from the entity-state owner. */
+  #facts = new Map<string, { time: number }>();
+  #totals = new Map<string, Map<string, Population>>();
   #locationForms: Readonly<Record<string, number>> = {};
   #terminalScopes: ReadonlyMap<string, number> = new Map();
   #terminalCounts = new Map<string, number>();
@@ -60,45 +75,122 @@ export class ProjectSummaries {
       this.#update(directory);
     }
   }
-  #authority: ProjectSummary["authority"] = "unknown";
-  #catalog = false;
+  #authority = new Map<string, Authority>();
+  #leafAuthority = new Map<string, ReadonlyMap<string, Authority>>();
+  #catalog = new Set<string>();
   #known = new Set<string>();
   #retained = new Set<string>();
-  #seeds = new Map<string, import("@otk/harness").ProjectSeed>();
+  #seeds = new Map<string, SeedContributor>();
+  #projectScopes = new Map<string, Set<string>>();
+  #metadataEvents = new Map<string, number>();
   #leafSeeds = new Map<
     string,
-    Map<string, import("@otk/harness").ProjectSeed>
+    Map<string, SeedContributor>
   >();
-  #seeded = false;
+  #seeded = new Set<string>();
   #topology = new Map<string, ProjectTopology>();
   #leaves = new Map<string, Set<string>>();
   #direct = new Map<string, ProjectSummary>();
   /** Repository and checkout ownership belongs exclusively to ProjectIdentity. */
-  leaf(directory: string, repoID?: string): string {
-    return this.hierarchy?.project(directory, repoID) ??
-      this.identity.leaf(directory, repoID);
+  leaf(directory: string, repoID?: string, instance?: string): string {
+    return this.identity.leaf(directory, repoID, instance);
+  }
+  sessionLeaf(entry: IndexMetadata): string {
+    return this.leaf(entry.directory, entry.projectID, this.instance(entry.id));
+  }
+  #seedLeaf(seed: SeedContributor): string {
+    return this.leaf(seed.directory, undefined, seed.instance);
   }
   context(directory: string): string | undefined {
     return this.#topology.get(directory)?.parentDirectory;
   }
   seed(
-    values: readonly import("@otk/harness").ProjectSeed[],
+    values: readonly ProjectSeed[],
+    instance = this.identity.legacyInstance,
   ): readonly IndexMetadata[] {
-    const dirty = new Set(values.map((value) => this.leaf(value.directory)));
-    const change = this.identity.learn(values);
-    this.#seeded = true;
+    const dirty = new Set(
+      values.map((value) => this.#seedLeaf({ ...value, instance })),
+    );
+    const change = this.identity.learn(values, instance);
+    this.#seeded.add(instance);
     for (const value of values) {
-      this.#seeds.set(value.directory, {
+      const scope = nativeProjectKey(instance, value.directory);
+      const previous = this.#seeds.get(scope);
+      const id = value.presentation?.id;
+      if (previous?.presentation && previous.presentation.id !== id) {
+        const key = nativeProjectKey(instance, previous.presentation.id);
+        const scopes = this.#projectScopes.get(key);
+        scopes?.delete(scope);
+        if (!scopes?.size) this.#projectScopes.delete(key);
+      }
+      if (id) {
+        const key = nativeProjectKey(instance, id);
+        const scopes = this.#projectScopes.get(key) ?? new Set<string>();
+        scopes.add(scope);
+        this.#projectScopes.set(key, scopes);
+      }
+      // Inventory may have started before a newer metadata event was handled.
+      const newer = previous?.presentation?.id === id &&
+        previous?.nativeProject &&
+        value.nativeProject &&
+        previous.nativeProject.topology === value.nativeProject.topology &&
+        previous.nativeProject.updated > value.nativeProject.updated;
+      this.#seeds.set(scope, {
         ...value,
-        hasSessions: value.hasSessions ??
-          this.#seeds.get(value.directory)?.hasSessions,
+        instance,
+        ...(newer
+          ? {
+            presentation: previous!.presentation,
+            nativeProject: previous!.nativeProject,
+          }
+          : {}),
+        hasSessions: value.hasSessions ?? previous?.hasSessions,
       });
     }
     const affected = this.#reconcile(change, dirty);
-    for (const seed of values) dirty.add(this.leaf(seed.directory));
+    for (const seed of values) dirty.add(this.#seedLeaf({ ...seed, instance }));
+    this.admit?.(dirty, change.directories);
     this.#flush(dirty);
     this.retain(this.#known);
     return affected;
+  }
+  /** Replace presentation in place. Identity, population and attention do not change. */
+  metadata(
+    project: ProjectMetadata,
+    source: "event" | "reply",
+    instance = this.identity.legacyInstance,
+  ): boolean {
+    const { presentation, updated, topology } = project;
+    const id = nativeProjectKey(instance, presentation.id);
+    const scopes = this.#projectScopes.get(id);
+    if (!scopes?.size) return false;
+    const seeds = [...scopes].map((scope) => this.#seeds.get(scope)!);
+    if (seeds.some((seed) => seed.nativeProject?.topology !== topology)) {
+      return false;
+    }
+    if (source === "event") {
+      this.#metadataEvents.set(
+        id,
+        Math.max(updated, this.#metadataEvents.get(id) ?? 0),
+      );
+    }
+    const leaves = new Set<string>();
+    for (const seed of seeds) {
+      const before = seed.nativeProject!.updated;
+      if (
+        updated < before ||
+        (source === "reply" && this.#metadataEvents.get(id) === updated)
+      ) continue;
+      seed.nativeProject = { updated, topology };
+      if (
+        seed.presentation?.name === presentation.name &&
+        seed.presentation?.color === presentation.color
+      ) continue;
+      seed.presentation = presentation;
+      leaves.add(this.#seedLeaf(seed));
+    }
+    for (const leaf of leaves) this.#update(leaf);
+    return true;
   }
   /** Both native seeds and recorded roots revise the same shared projection. */
   #reconcile(change: IdentityChange, dirty: Set<string>): IndexMetadata[] {
@@ -110,21 +202,20 @@ export class ProjectSummaries {
     );
     for (const id of affected) {
       const row = this.#sessions.get(id)!;
-      const leaf = this.leaf(row.entry.directory, row.entry.projectID);
+      const leaf = this.sessionLeaf(row.entry);
       if (leaf === row.leaf) continue;
-      this.#contribute(row.entry, -1, row.leaf);
-      this.#projects.get(row.leaf)?.delete(id);
+      this.#contribute(row.entry, -1, row.leaf, row.instance);
+      this.#resident(row.leaf, row.instance, row.entry, -1);
       dirty.add(row.leaf);
       row.leaf = leaf;
-      const entries = this.#projects.get(leaf) ?? new Map();
-      entries.set(id, row.entry);
-      this.#projects.set(leaf, entries);
-      this.#contribute(row.entry, 1, leaf);
+      this.states.member(id, leaf);
+      this.#resident(leaf, row.instance, row.entry, 1);
+      this.#contribute(row.entry, 1, leaf, row.instance);
       dirty.add(leaf);
     }
     for (const [leaf, seeds] of this.#leafSeeds) {
-      for (const scope of seeds.keys()) {
-        const next = this.leaf(scope);
+      for (const seed of seeds.values()) {
+        const next = this.#seedLeaf(seed);
         if (next !== leaf) {
           dirty.add(leaf);
           dirty.add(next);
@@ -136,10 +227,10 @@ export class ProjectSummaries {
       this.#topology.set(topology.leafDirectory, topology);
     }
     this.#leafSeeds.clear();
-    for (const seed of this.#seeds.values()) {
-      const directory = this.leaf(seed.directory);
+    for (const [scope, seed] of this.#seeds) {
+      const directory = this.#seedLeaf(seed);
       const seeds = this.#leafSeeds.get(directory) ?? new Map();
-      seeds.set(seed.directory, seed);
+      seeds.set(scope, seed);
       this.#leafSeeds.set(directory, seeds);
     }
     this.#leaves.clear();
@@ -147,7 +238,11 @@ export class ProjectSummaries {
       const leaves = this.#leaves.get(topology.canonicalRoot) ?? new Set();
       leaves.add(topology.leafDirectory);
       this.#leaves.set(topology.canonicalRoot, leaves);
-      if (!this.#topology.has(topology.canonicalRoot)) {
+      // An unknown repository is a placement, never a fabricated project row.
+      if (
+        topology.canonicalRoot !== UNKNOWN_REPOSITORY &&
+        !this.#topology.has(topology.canonicalRoot)
+      ) {
         this.#topology.set(topology.canonicalRoot, {
           ...topology,
           leafDirectory: topology.canonicalRoot,
@@ -174,14 +269,34 @@ export class ProjectSummaries {
     }
     for (const directory of dirty) this.#publish(directory);
   }
+  /** Status and unseen counts belong to this owner; summaries place members. */
+  readonly states: EntityStates;
   constructor(
     readonly marks: (id: string) => { seen: number; finish: number },
     readonly publish: (summary: ProjectSummary) => void,
     readonly retire: (directory: string) => void = () => {},
     readonly supervision = new SessionSupervision(),
     readonly identity = new ProjectIdentity(),
-    readonly hierarchy?: SessionHierarchy,
-  ) {}
+    readonly instance: (id: string) => string = () => identity.legacyInstance,
+    states?: EntityStates,
+    clock?: EntityStates["clock"],
+    readonly admit?: (
+      directories: Iterable<string>,
+      revised?: Iterable<string>,
+    ) => void,
+  ) {
+    // Standalone summaries own a private, unpublished entity-state owner.
+    this.states = states ?? new EntityStates(
+      supervision,
+      {
+        getMetadata: (id) => this.#sessions.get(id)?.entry,
+        ancestors: () => [],
+        descendants: (id) => new Set([id]),
+      },
+      () => {},
+      clock,
+    );
+  }
   ensure(directory: string): void {
     this.#known.add(directory);
     directory = this.leaf(directory);
@@ -208,43 +323,60 @@ export class ProjectSummaries {
       }
       this.#projects.delete(directory);
       this.#totals.delete(directory);
+      this.#leafAuthority.delete(directory);
       this.#direct.delete(directory);
       this.values.delete(directory);
+      this.states.drop(directory);
       this.retire(directory);
     }
   }
-  authority(value: ProjectSummary["authority"]): void {
-    this.#authority = value;
-    this.supervision.freshness(value !== "stale");
-    if (value !== "stale") this.#catalog = true;
-    this.refresh();
+  authority(
+    value: ProjectSummary["authority"],
+    instance = this.identity.legacyInstance,
+  ): void {
+    this.#authority.set(instance, value);
+    this.supervision.freshness(value !== "stale", instance);
+    if (value !== "stale") this.#catalog.add(instance);
+    for (const row of this.#sessions.values()) {
+      if (row.instance === instance) {
+        const marks = this.marks(row.entry.id);
+        this.states.session(row.entry, marks.seen, marks.finish);
+      }
+    }
+    for (const directory of this.#projects.keys()) this.#update(directory);
   }
   entry(entry: IndexMetadata): readonly IndexMetadata[] {
     const before = this.#sessions.get(entry.id);
-    if (JSON.stringify(before?.entry) === JSON.stringify(entry)) return [];
+    const instance = this.instance(entry.id);
+    if (
+      before?.instance === instance &&
+      JSON.stringify(before.entry) === JSON.stringify(entry)
+    ) return [];
     const change = this.identity.remember(
       entry.directory,
       entry.projectID,
       entry.checkoutRoot,
+      instance,
     );
     if (before) {
-      this.#repoSessions.get(before.entry.projectID)?.delete(entry.id);
-      this.#contribute(before.entry, -1, before.leaf);
-      this.#projects.get(before.leaf)?.delete(
-        entry.id,
-      );
+      this.#repoSessions.get(
+        nativeProjectKey(before.instance, before.entry.projectID),
+      )?.delete(entry.id);
+      this.#contribute(before.entry, -1, before.leaf, before.instance);
+      this.#resident(before.leaf, before.instance, entry, -1);
     }
-    const directory = this.leaf(entry.directory, entry.projectID);
-    this.#sessions.set(entry.id, { entry, leaf: directory });
-    const repo = this.#repoSessions.get(entry.projectID) ?? new Set();
+    const directory = this.sessionLeaf(entry);
+    this.#sessions.set(entry.id, { entry, leaf: directory, instance });
+    this.states.member(entry.id, directory);
+    const key = nativeProjectKey(instance, entry.projectID);
+    const repo = this.#repoSessions.get(key) ?? new Set();
     repo.add(entry.id);
-    this.#repoSessions.set(entry.projectID, repo);
-    const project = this.#projects.get(directory) ?? new Map();
-    project.set(entry.id, entry);
-    this.#projects.set(directory, project);
-    this.#contribute(entry, 1, directory);
+    this.#repoSessions.set(key, repo);
+    this.#resident(directory, instance, entry, 1);
+    this.#contribute(entry, 1, directory, instance);
     const dirty = new Set([directory, ...before ? [before.leaf] : []]);
     const affected = change.repos.size ? this.#reconcile(change, dirty) : [];
+    if (change.directories.size) this.admit?.([], change.directories);
     this.#flush(dirty);
     if (change.repos.size) this.retain(this.#known);
     return affected;
@@ -252,61 +384,80 @@ export class ProjectSummaries {
   remove(id: string): void {
     const before = this.#sessions.get(id);
     if (!before) return;
-    this.#contribute(before.entry, -1, before.leaf);
+    this.#contribute(before.entry, -1, before.leaf, before.instance);
     this.#sessions.delete(id);
-    this.#repoSessions.get(before.entry.projectID)?.delete(id);
+    this.states.member(id);
+    this.states.remove(id);
+    this.#repoSessions.get(
+      nativeProjectKey(before.instance, before.entry.projectID),
+    )?.delete(id);
     const directory = before.leaf;
-    this.#projects.get(directory)?.delete(id);
+    this.#resident(directory, before.instance, before.entry, -1);
     this.#update(directory);
     this.retain(this.#known);
   }
   mark(id: string): void {
     const row = this.#sessions.get(id);
     if (row) {
-      this.#contribute(row.entry, -1, row.leaf);
-      this.#contribute(row.entry, 1, row.leaf);
+      this.#contribute(row.entry, -1, row.leaf, row.instance);
+      this.#contribute(row.entry, 1, row.leaf, row.instance);
       this.#update(row.leaf);
     }
   }
-  permissions(lookup: (id: string) => number): void {
-    this.supervision.permissions(lookup);
-    this.refresh();
+  /** Re-read one directory's attention from the owner. */
+  touch(directory: string): void {
+    const leaf = this.leaf(directory);
+    if (this.#projects.has(leaf)) this.#update(leaf);
   }
   refresh(): void {
     for (const row of this.#sessions.values()) {
-      this.#contribute(row.entry, -1, row.leaf);
-      this.#contribute(row.entry, 1, row.leaf);
+      this.#contribute(row.entry, -1, row.leaf, row.instance);
+      this.#contribute(row.entry, 1, row.leaf, row.instance);
     }
     for (const directory of this.#projects.keys()) this.#update(directory);
   }
-  #contribute(entry: IndexMetadata, sign: 1 | -1, directory: string): void {
-    if (entry.deleted) return;
-    let totals = this.#totals.get(directory);
-    if (!totals) {
-      totals = {
-        count: 0,
-        unseen: 0,
-        statuses: new Map(),
-        times: new Map(),
-        last: 0,
-      };
-      this.#totals.set(directory, totals);
+  #resident(
+    leaf: string,
+    instance: string,
+    entry: IndexMetadata,
+    sign: 1 | -1,
+  ): void {
+    const rows = this.#projects.get(leaf) ?? new Map();
+    const owners = this.#residents.get(leaf) ?? new Map<string, number>();
+    const count = (owners.get(instance) ?? 0) + sign;
+    if (count) owners.set(instance, count);
+    else owners.delete(instance);
+    if (owners.size) this.#residents.set(leaf, owners);
+    else this.#residents.delete(leaf);
+    if (sign > 0) rows.set(entry.id, entry);
+    else rows.delete(entry.id);
+    this.#projects.set(leaf, rows);
+  }
+  #contribute(
+    entry: IndexMetadata,
+    sign: 1 | -1,
+    directory: string,
+    instance: string,
+  ): void {
+    if (sign > 0) {
+      // The owner interprets the session once; this summary reads its state.
+      const marks = this.marks(entry.id);
+      this.states.session(entry, marks.seen, marks.finish);
     }
-    const marks = this.marks(entry.id);
-    const value = this.supervision.session(entry, marks.seen, marks.finish);
-    const unseen = Number(value.terminal > marks.seen);
-    const fact = sign === -1 ? this.#facts.get(entry.id)! : {
-      status: this.supervision.status(value),
-      unseen,
-      time: entry.timeUpdated,
-    };
+    if (entry.deleted) return;
+    const contributors = this.#totals.get(directory) ??
+      new Map<string, Population>();
+    let totals = contributors.get(instance);
+    if (!totals) {
+      totals = { count: 0, times: new Map(), last: 0 };
+      contributors.set(instance, totals);
+      this.#totals.set(directory, contributors);
+    }
+    const fact = sign === -1
+      ? this.#facts.get(entry.id)!
+      : { time: entry.timeUpdated };
     if (!fact) return;
     totals.count += sign;
-    totals.unseen += sign * fact.unseen;
-    totals.statuses.set(
-      fact.status,
-      (totals.statuses.get(fact.status) ?? 0) + sign,
-    );
     const count = (totals.times.get(fact.time) ?? 0) + sign;
     if (count) totals.times.set(fact.time, count);
     else totals.times.delete(fact.time);
@@ -321,7 +472,44 @@ export class ProjectSummaries {
         }
       }
       this.#facts.delete(entry.id);
+      if (!totals.count) contributors.delete(instance);
+      if (!contributors.size) this.#totals.delete(directory);
     }
+  }
+  #population(
+    directory: string,
+    instance: string,
+    seeds: readonly SeedContributor[],
+  ) {
+    const totals = this.#totals.get(directory)?.get(instance);
+    const count = totals?.count ?? 0, last = totals?.last ?? 0;
+    const known = this.#catalog.has(instance) && !this.#seeded.has(instance);
+    if (!seeds.length) {
+      return {
+        hasSessions: count > 0,
+        sessionCount: known ? count : null,
+        lastActivity: known ? last : null,
+      };
+    }
+    const knownLast = seeds.every((s) =>
+      s.lastActivity !== null || s.hasSessions === false
+    );
+    return {
+      hasSessions: count > 0 || seeds.some((s) => s.hasSessions === true)
+        ? true
+        : seeds.every((s) => s.hasSessions === false)
+        ? false
+        : undefined,
+      sessionCount: seeds.every((s) => s.sessionCount !== null)
+        ? seeds.reduce((n, s) => n + s.sessionCount!, 0)
+        : null,
+      lastActivity: knownLast || last
+        ? Math.max(
+          last,
+          ...(knownLast ? seeds.map((s) => s.lastActivity ?? 0) : []),
+        )
+        : null,
+    };
   }
   #update(directory: string, publish = true): void {
     const topology = this.identity.topology(directory);
@@ -344,69 +532,78 @@ export class ProjectSummaries {
       }
     }
     const entries = this.#projects.get(directory)!;
-    const totals = this.#totals.get(directory);
-    const count = totals?.count ?? 0,
-      unseen = totals?.unseen ?? 0,
-      last = totals?.last ?? 0;
-    const previous = this.values.get(directory);
+    const previous = this.#leafAuthority.get(directory);
     const locationForms = this.#locationForms[directory] ?? 0;
-    const dependencies = this.#terminalCounts.get(directory) ?? 0;
-    const authority = this.#authority === "stale"
-      ? previous?.authority === "unknown" ? "unknown" : "stale"
-      : locationForms
-      ? "current"
-      : entries.size
-      ? "current"
-      : this.#authority;
-    const status = locationForms
-      ? "blocked"
-      : PROJECT_STATUS_PRIORITY.find((s) =>
-        (totals?.statuses.get(s) ?? 0) > 0 ||
-        s === "dependencies" && dependencies > 0
-      ) ??
-        "none";
-    const knownCount = this.#catalog;
+    const checkout = this.states.checkout(
+      directory,
+      locationForms,
+      this.#terminalCounts.get(directory),
+    );
+    const unseen = checkout.counts.unseen;
+    const status = checkout.state;
     const seeds = [...this.#leafSeeds.get(directory)?.values() ?? []];
-    const seed = seeds.length
-      ? {
-        hasSessions: seeds.some((s) => s.hasSessions === true)
-          ? true
-          : seeds.every((s) => s.hasSessions === false)
-          ? false
-          : undefined,
-        sessionCount: seeds.every((s) => s.sessionCount !== null)
-          ? seeds.reduce((n, s) => n + s.sessionCount!, 0)
-          : null,
-        lastActivity:
-          seeds.every((s) => s.lastActivity !== null || s.hasSessions === false)
-            ? Math.max(0, ...seeds.map((s) => s.lastActivity ?? 0))
-            : null,
+    const contributors = new Set(seeds.map((seed) => seed.instance));
+    const resident = this.#residents.get(directory);
+    for (const instance of resident?.keys() ?? []) contributors.add(instance);
+    if (!contributors.size) contributors.add(this.identity.legacyInstance);
+    const authorityFacts = new Map<string, Authority>();
+    for (const instance of contributors) {
+      const state = this.#authority.get(instance) ?? "unknown";
+      if (state === "stale") {
+        authorityFacts.set(
+          instance,
+          previous?.get(instance) === "unknown" ? "unknown" : "stale",
+        );
+      } else {
+        authorityFacts.set(
+          instance,
+          locationForms || resident?.has(instance) ? "current" : state,
+        );
       }
-      : undefined;
+    }
+    this.#leafAuthority.set(directory, authorityFacts);
+    const authority = mergeAuthority(authorityFacts.values());
+    const knownCount = [...contributors].some((instance) =>
+      this.#catalog.has(instance)
+    );
+    const populations = [...contributors].map((instance) =>
+      this.#population(
+        directory,
+        instance,
+        seeds.filter((seed) => seed.instance === instance),
+      )
+    );
     const summary: ProjectSummary = {
       directory,
+      ...(seeds.length &&
+          seeds.every((seed) =>
+            seed.instance === seeds[0].instance &&
+            seed.presentation?.id === seeds[0].presentation?.id
+          ) &&
+          seeds[0].presentation
+        ? { presentation: seeds[0].presentation }
+        : {}),
       ...(this.identity.availability(directory)
         ? {
           availability: this.identity.availability(directory),
+          archived: this.identity.archived(directory),
           memberships: this.identity.memberships(directory),
         }
         : {}),
       ...(locationForms ? { locationForms } : {}),
-      ...(dependencies ? { dependencies } : {}),
-      hasSessions: count > 0 ? true : seed ? seed.hasSessions : false,
+      ...(checkout.dependencies ? { dependencies: checkout.dependencies } : {}),
+      hasSessions: populations.some((fact) => fact.hasSessions === true)
+        ? true
+        : populations.every((fact) => fact.hasSessions === false)
+        ? false
+        : undefined,
       status,
-      sessionCount: seed
-        ? seed.sessionCount
-        : knownCount && !this.#seeded
-        ? count
+      sessionCount: populations.every((fact) => fact.sessionCount !== null)
+        ? populations.reduce((count, fact) => count + fact.sessionCount!, 0)
         : null,
-      unseenCount: seed || knownCount ? unseen : null,
-      lastActivity: seed
-        ? seed.lastActivity === null && !last
-          ? null
-          : Math.max(seed.lastActivity ?? 0, last)
-        : knownCount && !this.#seeded
-        ? last
+      unseenCount: seeds.length || knownCount ? unseen : null,
+      lastActivity: populations.every((fact) => fact.lastActivity !== null)
+        ? Math.max(...populations.map((fact) => fact.lastActivity!))
         : null,
       authority,
       ...(this.#topology.has(directory) ||
@@ -424,6 +621,7 @@ export class ProjectSummaries {
         : {}),
     };
     this.#direct.set(directory, summary);
+    this.states.placement(summary);
     if (!publish) return;
     this.#publish(directory);
     const parent = summary.topology?.parentDirectory;
@@ -437,18 +635,24 @@ export class ProjectSummaries {
       [...leaves].map((leaf) => this.#direct.get(leaf)).filter((
         s,
       ): s is ProjectSummary => !!s);
+    const project = this.states.project(
+      directory,
+      summaries?.length ? summaries.map((s) => s.directory) : [directory],
+    );
+    const coverage = new Map<string, Authority>();
+    for (const summary of summaries ?? []) {
+      for (
+        const [instance, value] of this.#leafAuthority.get(summary.directory) ??
+          []
+      ) {
+        coverage.set(instance, cover(coverage.get(instance), value));
+      }
+    }
     const summary: ProjectSummary = summaries?.length
       ? {
         ...direct,
         direct,
-        ...(summaries.some((s) => s.dependencies)
-          ? {
-            dependencies: summaries.reduce(
-              (n, s) => n + (s.dependencies ?? 0),
-              0,
-            ),
-          }
-          : {}),
+        ...(project.dependencies ? { dependencies: project.dependencies } : {}),
         ...(summaries.some((s) => s.locationForms)
           ? {
             locationForms: summaries.reduce(
@@ -466,36 +670,34 @@ export class ProjectSummaries {
           ? summaries.reduce((n, s) => n + s.sessionCount!, 0)
           : null,
         unseenCount: summaries.every((s) => s.unseenCount !== null)
-          ? summaries.reduce((n, s) => n + s.unseenCount!, 0)
+          ? project.counts.unseen
           : null,
         lastActivity: summaries.every((s) => s.lastActivity !== null)
           ? Math.max(...summaries.map((s) => s.lastActivity!))
           : null,
-        status: PROJECT_STATUS_PRIORITY.find((status) =>
-          summaries.some((s) => s.status === status)
-        ) ?? "none",
-        authority: summaries.some((s) => s.authority === "unknown")
-          ? "unknown"
-          : summaries.some((s) => s.authority === "stale")
-          ? "stale"
-          : "current",
+        status: project.state,
+        authority: mergeAuthority(coverage.values()),
       }
       : direct;
     // Inventory topology is retained independently of row materialization.
     // Empty untracked checkouts are not fabricated projects on the wire.
     if (
-      this.#seeded && summary.hasSessions === false &&
+      this.#seeded.size && summary.hasSessions === false &&
       !summary.locationForms &&
       !summary.dependencies &&
       !this.#retained.has(directory) &&
       !this.#projects.get(directory)?.size
     ) {
-      if (this.values.delete(directory)) this.retire(directory);
+      if (this.values.delete(directory)) {
+        this.states.drop(directory);
+        this.retire(directory);
+      }
       return;
     }
     if (
       JSON.stringify(summary) === JSON.stringify(this.values.get(directory))
     ) return;
+    if (!this.values.has(directory)) this.admit?.([directory]);
     this.values.set(directory, summary);
     this.publish(summary);
   }

@@ -2,9 +2,12 @@
 import { assert, assertEquals, assertThrows } from "@std/assert";
 import type { ContentOp, Message } from "@otk/protocol";
 import { emptyContent, reduce } from "@otk/client";
+import { ManualClock } from "../../../tests/support/manual-clock.ts";
 import { markdown, StreamBuffers } from "../mod.ts";
 
-Deno.test("a mid-coalescing checkpoint aligns both existing and new viewers with the next published suffix", async () => {
+Deno.test("a mid-coalescing checkpoint aligns both existing and new viewers with the next published suffix", () => {
+  const clock = new ManualClock();
+  using _timers = clock.install();
   const buffers = new StreamBuffers();
   const message: Message = {
     id: "m",
@@ -34,15 +37,21 @@ Deno.test("a mid-coalescing checkpoint aligns both existing and new viewers with
     buffers.append("p", "one", emit);
     buffers.append("p", " two", emit);
     buffers.checkpoint("s", emit);
-    second = { ...emptyContent(), messages: [buffers.overlay(message)] };
+    second = { ...emptyContent(), messages: [buffers.overlay(message, true)] };
     const base = buffers.snapshot("p")!.part.stream!.version;
     buffers.append("p", " three\n", emit);
     buffers.append("p", "\nLast.", emit);
-    await new Promise((resolve) => setTimeout(resolve, 75));
+    clock.runNext();
     const delta = events.findLast((event) => event.op === "part.blocks");
     assert(delta?.op === "part.blocks");
     assertEquals(delta.baseVersion, base);
     assert(delta.stream.version > base);
+    for (const state of [first, second]) {
+      const text = state.messages[0].parts[0];
+      assert(text.kind === "text");
+      assertEquals(text.blocks, markdown("# First\n\none two three\n\n"));
+    }
+    buffers.flushSession("s", emit);
     for (const state of [first, second]) {
       const text = state.messages[0].parts[0];
       assert(text.kind === "text");

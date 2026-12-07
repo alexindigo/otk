@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assert, assertEquals } from "@std/assert";
 import { createTranscriptProjection } from "@otk/client";
 import { Transcript } from "../transcript.ts";
@@ -37,6 +38,7 @@ function fixture(status = "completed") {
     read: <T>(run: (value: typeof api) => Promise<T>) => run(api),
   } as unknown as V2Client;
   const transcript = new Transcript({
+    publication: testPublication(cfg().messages),
     client: () => client,
     policy: cfg().messages,
     facts: () => Promise.resolve(factsFrom([scalarMessage(old, 1)], [old.id])),
@@ -160,7 +162,7 @@ for (const phase of ["delta", "ended"] as const) {
 Deno.test("NT3 a snapshot may seed an absent active compaction and terminal-only records stay distinct", async () => {
   const f = fixture("running");
   try {
-    f.projection.replace((await f.transcript.page(sid)).items);
+    f.projection.reset((await f.transcript.page(sid)).items);
     await f.event("session.compaction.delta", 10, { text: " appended" });
     assert(
       JSON.stringify(f.projection.messages()[0]).includes(
@@ -188,7 +190,7 @@ Deno.test("NT3 completed boundary matcher accepts every declared completion dial
   const source = Deno.readTextFileSync(
     new URL("../../../tests/browser/pages/transcript.ts", import.meta.url),
   );
-  const declared = source.match(/completed: \/(\^Session compacted[^\n]+)\/,/);
+  const declared = source.match(/completed: \/(\^Context compacted[^\n]+)\/,/);
   assert(declared);
   const pattern = new RegExp(declared[1]);
   for (const native of [undefined, { messages: [] }]) {

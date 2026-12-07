@@ -10,6 +10,15 @@ export const checkoutsMigrations: FeatureMigrations = {
   }, {
     version: 2,
     sql: new URL("./migrations/checkouts/002.sql", import.meta.url),
+  }, {
+    version: 3,
+    sql: new URL("./migrations/checkouts/003.sql", import.meta.url),
+  }, {
+    version: 4,
+    sql: new URL("./migrations/checkouts/004.sql", import.meta.url),
+  }, {
+    version: 5,
+    sql: new URL("./migrations/checkouts/005.sql", import.meta.url),
   }],
 };
 /** Durable native affiliation, not rebuildable digest data or user policy. */
@@ -22,6 +31,11 @@ export interface CheckoutRecord {
   kind: "checkout" | "worktree" | "unknown";
   availability: "present" | "removed" | "unknown";
   proven: boolean;
+  /**
+   * The checkout's repository root, recorded from Git evidence and kept after
+   * the checkout is removed. Absent until known; may be UNKNOWN_REPOSITORY.
+   */
+  repository?: string;
 }
 export interface CheckoutAuthority {
   sources: readonly string[];
@@ -30,6 +44,17 @@ export interface CheckoutAuthority {
     scope: string;
     owners: readonly string[];
   }[];
+}
+export interface CheckoutRemote {
+  repository: string;
+  remote: string | null;
+  owner?: string;
+  firstSeen: number;
+  readAt: number;
+}
+export interface CheckoutRemoteAnchor {
+  remote: string;
+  repository: string;
 }
 export class Checkouts {
   constructor(readonly db: OtkDb) {}
@@ -45,6 +70,7 @@ export class Checkouts {
       kind: row.kind as CheckoutRecord["kind"],
       availability: row.availability as CheckoutRecord["availability"],
       proven: !!row.proven,
+      ...(row.repository == null ? {} : { repository: String(row.repository) }),
     }));
   }
   authority(): CheckoutAuthority | undefined {
@@ -73,14 +99,44 @@ export class Checkouts {
       scopes: [...scopes.values()],
     };
   }
-  /** Changed complete scope sets and active sources commit with their history rows. */
+  remotes(): CheckoutRemote[] {
+    return this.db.connection.prepare(
+      "SELECT * FROM checkout_remotes ORDER BY repository",
+    ).all().map((row) => ({
+      repository: String(row.repository),
+      remote: row.remote === null ? null : String(row.remote),
+      ...(row.owner === null ? {} : { owner: String(row.owner) }),
+      firstSeen: Number(row.first_seen),
+      readAt: Number(row.read_at),
+    }));
+  }
+  anchors(): CheckoutRemoteAnchor[] {
+    return this.db.connection.prepare(
+      "SELECT * FROM checkout_remote_anchors ORDER BY remote",
+    ).all().map((row) => ({
+      remote: String(row.remote),
+      repository: String(row.repository),
+    }));
+  }
+  departures(): CheckoutRemoteAnchor[] {
+    return this.db.connection.prepare(
+      "SELECT repository,remote FROM checkout_remote_departures ORDER BY repository",
+    ).all().map((row) => ({
+      remote: String(row.remote),
+      repository: String(row.repository),
+    }));
+  }
+  /** Native and Git identity evidence commit with the resulting anchors. */
   save(
     records: readonly CheckoutRecord[],
     authority?: CheckoutAuthority,
+    remotes: readonly CheckoutRemote[] = [],
+    anchors: readonly CheckoutRemoteAnchor[] = [],
+    departures?: readonly CheckoutRemoteAnchor[],
   ): void {
     this.db.write(() => {
       const statement = this.db.connection.prepare(
-        "INSERT INTO checkout_history VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(source,repo,scope) DO UPDATE SET canonical=excluded.canonical,checkout=excluded.checkout,kind=excluded.kind,availability=excluded.availability,proven=excluded.proven",
+        "INSERT INTO checkout_history(source,repo,scope,canonical,checkout,kind,availability,proven,repository) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(source,repo,scope) DO UPDATE SET canonical=excluded.canonical,checkout=excluded.checkout,kind=excluded.kind,availability=excluded.availability,proven=excluded.proven,repository=excluded.repository",
       );
       for (const r of records) {
         statement.run(
@@ -92,6 +148,7 @@ export class Checkouts {
           r.kind,
           r.availability,
           Number(r.proven),
+          r.repository ?? null,
         );
       }
       if (authority) {
@@ -107,6 +164,35 @@ export class Checkouts {
         for (const { source, scope, owners } of authority.scopes) {
           remove.run(source, scope);
           for (const repo of owners) insert.run(source, scope, repo);
+        }
+      }
+      if (remotes.length) {
+        const upsert = this.db.connection.prepare(
+          "INSERT INTO checkout_remotes VALUES(?,?,?,?,?) ON CONFLICT(repository) DO UPDATE SET remote=excluded.remote,owner=excluded.owner,read_at=excluded.read_at",
+        );
+        for (const r of remotes) {
+          upsert.run(
+            r.repository,
+            r.remote,
+            r.owner ?? null,
+            r.firstSeen,
+            r.readAt,
+          );
+        }
+      }
+      if (anchors.length) {
+        const upsert = this.db.connection.prepare(
+          "INSERT INTO checkout_remote_anchors VALUES(?,?) ON CONFLICT(remote) DO UPDATE SET repository=excluded.repository",
+        );
+        for (const a of anchors) upsert.run(a.remote, a.repository);
+      }
+      if (departures) {
+        this.db.connection.exec("DELETE FROM checkout_remote_departures");
+        const insert = this.db.connection.prepare(
+          "INSERT INTO checkout_remote_departures(repository,remote) VALUES(?,?)",
+        );
+        for (const departure of departures) {
+          insert.run(departure.repository, departure.remote);
         }
       }
     });

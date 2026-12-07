@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
 import {
-  ageing,
   createInbox,
   createTabs,
   inboxProjects,
   inboxStatus,
   rollup,
-  unread,
-  visitTime,
 } from "./supervision-fixture.ts";
-import { DEFAULT_PREFS, isPreference } from "@otk/protocol";
+import { age } from "../format.ts";
+import { unread } from "../inbox.ts";
+import { DEFAULT_PREFS, entityKey, isPreference } from "@otk/protocol";
+import { presentedEntity } from "../entity-state.ts";
 import type { InboxSnapshot, IndexEntry, TaskRecord } from "@otk/protocol";
 function entry(id: string, status: IndexEntry["status"] = "idle"): IndexEntry {
   return {
@@ -35,7 +35,6 @@ function snapshot(): InboxSnapshot {
   return {
     projects: [{
       directory: "/p",
-      order: 0,
       added: true,
       inactive: false,
       lastVisit: 0,
@@ -90,7 +89,7 @@ Deno.test("deleted metadata cannot retain live family attention or phantom tabs"
     tabs.stop();
   }
 });
-Deno.test("inbox roll-up gives blocked, unseen-finished, working then idle priority without treating idle startup as a finish", () => {
+Deno.test("D78: inbox rollup prioritizes unseen finishes over work without treating idle startup as a finish", () => {
   const inbox = snapshot(),
     idle = entry("idle"),
     busy = entry("busy", "busy"),
@@ -108,7 +107,7 @@ Deno.test("inbox roll-up gives blocked, unseen-finished, working then idle prior
   assertEquals(inboxStatus(blocked, inbox), "blocked");
   assertEquals(rollup([], inbox), "none");
 });
-Deno.test("tracked and discovered projects and task tabs share attention-first aggregation independently of input order", () => {
+Deno.test("D78: tracked and discovered projects and task tabs share attention-first aggregation independently of input order", () => {
   const inbox = snapshot(),
     done = entry("done"),
     busy = entry("busy", "busy"),
@@ -144,15 +143,31 @@ Deno.test("tracked and discovered projects and task tabs share attention-first a
   assertEquals(tabs.tabs()[0].status, "working");
   tabs.stop();
 });
-Deno.test("live-session unread compares finish and seen independently of working status", () => {
+Deno.test("live-session unread borrows the entity replica independently of work and legacy marks", () => {
   const inbox = snapshot();
   const session = entry("s");
+  const park = (unseen: boolean) =>
+    inbox.entities = {
+      "session:s": {
+        kind: "session",
+        id: "s",
+        state: "working",
+        previous: "none",
+        counts: { blocked: 0, working: 1, finished: 0, unseen: Number(unseen) },
+      },
+    };
   assertEquals(unread(session, inbox), false);
   inbox.finishes.s = 10;
+  assertEquals(unread(session, inbox), false);
+  park(true);
   assert(unread(session, inbox));
   inbox.seen.s = 10;
+  assert(unread(session, inbox));
+  park(false);
   assertEquals(unread(session, inbox), false);
   inbox.finishes.s = 11;
+  assertEquals(unread(session, inbox), false);
+  park(true);
   assert(unread(session, inbox));
   assertEquals(
     unread({ ...session, deleted: { at: 12, how: "provider" } }, inbox),
@@ -160,7 +175,9 @@ Deno.test("live-session unread compares finish and seen independently of working
   );
   assertEquals(inboxStatus(entry("s", "busy"), inbox), "working");
 });
-Deno.test("visit labels and ageing use the injected clock at exact 2h, 8h, 24h boundaries and configured thresholds", () => {
+// S4 (decision 62): names are not tinted by visit age; the neutral clock and
+// the stored ageing preference remain.
+Deno.test("visit labels use the injected clock and the stored ageing preference stays valid", () => {
   const h = 3_600_000, last = 1000;
   for (
     const [elapsed, text] of [
@@ -171,19 +188,8 @@ Deno.test("visit labels and ageing use the injected clock at exact 2h, 8h, 24h b
       [27 * h, "1d 3h"],
       [48 * h, "2d"],
     ] as const
-  ) assertEquals(visitTime(last, last + elapsed), text);
-  for (
-    const [elapsed, level] of [
-      [2 * h - 1, 0],
-      [2 * h, 1],
-      [8 * h - 1, 1],
-      [8 * h, 2],
-      [24 * h - 1, 2],
-      [24 * h, 3],
-    ]
-  ) assertEquals(ageing(last, last + elapsed), level);
-  assertEquals(ageing(last, last + 30, [10, 20, 30]), 3);
-  assertEquals(visitTime(last, 0), "now");
+  ) assertEquals(age(last, last + elapsed).text, text);
+  assertEquals(age(last, 0).text, "now");
   assertEquals(DEFAULT_PREFS.projectAgeing, [2 * h, 8 * h, 24 * h]);
   assert(isPreference("projectAgeing", [10, 20, 30]));
   for (
@@ -203,17 +209,19 @@ Deno.test("project projections keep stored order, freeze inactive visits and exp
   };
   inbox.projects.unshift({
     directory: "/q",
-    order: 1,
     added: false,
     inactive: false,
     lastVisit: 0,
   });
   const idle = entry("s");
   // Empty non-template directories retain policy metadata but no longer qualify as rows.
-  assertEquals(inboxProjects([idle], inbox, 120_000).map((p) => p.directory), [
-    "/p",
-  ]);
-  assertEquals(inboxProjects([idle], inbox, 120_000)[0].visitText, "1m");
+  const rows = inboxProjects([idle], inbox, 120_000);
+  assertEquals(rows.map((p) => p.directory), ["/p"]);
+  assertEquals(rows[0].timer?.time.text, "1m");
+  assert(
+    !("visitText" in rows[0]),
+    "Project rows only expose structured visits",
+  );
   for (
     const active of [entry("s", "busy"), {
       ...entry("s"),
@@ -249,7 +257,7 @@ Deno.test("opening a project or session and all action wrappers reset the same s
   }
   assertEquals(calls.filter((c) => c === "projects.visit").length, 6);
 });
-Deno.test("phantom rule 1: all ungrouped working, blocked and unseen-finished sessions survive a model reload", () => {
+Deno.test("Discovered rolls up all four unassigned roots across reload", () => {
   const inbox = snapshot(), blocked = entry("blocked");
   blocked.attention.questions = 1;
   inbox.finishes.finished = 10;
@@ -273,14 +281,14 @@ Deno.test("phantom rule 1: all ungrouped working, blocked and unseen-finished se
     });
     tabs.update({ directory: "/p", entries, inbox });
     assertEquals(tabs.tabs().map((t) => t.id), [
-      "blocked",
-      "finished",
-      "busy",
       "task",
+      "discovered",
     ]);
+    assertEquals(tabs.discovered()?.count, 4);
+    assertEquals(tabs.discovered()?.status, "blocked");
   }
 });
-Deno.test("phantom rule 2: a single preview replaces idle previews but cannot replace mandatory activity tabs or duplicate task sessions", () => {
+Deno.test("discovered selection changes its member, not the strip or activity lamp", () => {
   const inbox = snapshot(),
     tabs = createTabs(() => {
       throw new Error("unused");
@@ -297,21 +305,24 @@ Deno.test("phantom rule 2: a single preview replaces idle previews but cannot re
     entries: [entry("a"), entry("b"), entry("busy", "busy"), entry("grouped")],
     inbox,
   });
-  tabs.preview("a");
-  tabs.preview("b");
-  assertEquals(tabs.tabs().map((t) => t.id), ["busy", "b", "task"]);
-  tabs.preview("busy");
-  tabs.preview("a");
-  assertEquals(tabs.tabs().filter((t) => t.preview).map((t) => t.id), ["a"]);
-  assert(tabs.tabs().some((t) => t.id === "busy"));
-  tabs.preview("grouped");
+  tabs.observeSelection("a");
+  tabs.observeSelection("b");
+  assertEquals(tabs.tabs().map((t) => t.id), ["task", "discovered"]);
+  tabs.observeSelection("busy");
+  tabs.observeSelection("a");
+  assertEquals(
+    tabs.tabs().filter((t) => t.kind === "discovered").map((t) => t.id),
+    ["discovered"],
+  );
+  assertEquals(tabs.discovered()?.status, "working");
+  tabs.observeSelection("grouped");
   assertEquals(tabs.state.selected, { kind: "task", id: "task" });
-  assertEquals(tabs.tabs().map((t) => t.id), ["busy", "task"]);
+  assertEquals(tabs.tabs().map((t) => t.id), ["task", "discovered"]);
 });
 Deno.test("phantom rule 3: pin, double-click and sending promote to a title-named task through an injected port", async () => {
   for (const action of ["pin", "double-click", "send"]) {
     const inbox = snapshot(), s = entry("session title");
-    let promoted = 0, sent = 0;
+    let promoted = 0;
     const tabs = createTabs((session) => {
       const task: TaskRecord = {
         id: "solid",
@@ -326,13 +337,9 @@ Deno.test("phantom rule 3: pin, double-click and sending promote to a title-name
     });
     const input = { directory: "/p", entries: [s], inbox };
     tabs.update(input);
-    tabs.preview(s.id);
-    if (action === "send") {
-      await tabs.send(s.id, () => {
-        sent++;
-        return Promise.resolve();
-      });
-    } else await tabs.pin(s.id);
+    tabs.observeSelection(s.id);
+    if (action === "send") await tabs.ensureTask(s.id);
+    else await tabs.pin(s.id);
     tabs.update(input);
     assertEquals(tabs.tabs().map((t) => [t.kind, t.title, t.sessions]), [[
       "task",
@@ -341,10 +348,9 @@ Deno.test("phantom rule 3: pin, double-click and sending promote to a title-name
     ]]);
     assertEquals(tabs.state.selected, { kind: "task", id: "solid" });
     assertEquals(promoted, 1);
-    assertEquals(sent, action === "send" ? 1 : 0);
   }
 });
-Deno.test("phantom rule 4: idle and seen stays selected until leaving; busy or unseen never disappears on leave", () => {
+Deno.test("Discovered keeps quiet roots as work and seen facts change", () => {
   const inbox = snapshot(),
     s = entry("s", "busy"),
     other = entry("other", "busy");
@@ -353,18 +359,18 @@ Deno.test("phantom rule 4: idle and seen stays selected until leaving; busy or u
   });
   const input = { directory: "/p", entries: [s, other], inbox };
   tabs.update(input);
-  tabs.select({ kind: "session", id: "s" });
+  tabs.select({ kind: "discovered", sessionID: "s" });
   s.status = "idle";
   inbox.finishes.s = 10;
   tabs.update(input);
-  tabs.select({ kind: "session", id: "other" });
-  assert(tabs.tabs().some((t) => t.id === "s"));
-  tabs.select({ kind: "session", id: "s" });
+  tabs.select({ kind: "discovered", sessionID: "other" });
+  assertEquals(tabs.discovered()?.count, 2);
+  tabs.select({ kind: "discovered", sessionID: "s" });
   inbox.seen.s = 10;
   tabs.update(input);
-  assert(tabs.tabs().some((t) => t.id === "s"));
-  tabs.select({ kind: "session", id: "other" });
-  assertEquals(tabs.tabs().some((t) => t.id === "s"), false);
+  assertEquals(tabs.discovered()?.count, 2);
+  tabs.select({ kind: "discovered", sessionID: "other" });
+  assertEquals(tabs.discovered()?.count, 2);
   assertEquals(input.entries.length, 2);
 });
 
@@ -380,14 +386,14 @@ Deno.test("concurrent phantom promotions share one operation and a late result c
     entries: [entry("a", "busy"), entry("b", "busy")],
     inbox,
   });
-  tabs.preview("a");
+  tabs.observeSelection("a");
   const first = tabs.pin("a"), second = tabs.pin("a");
   await Promise.resolve();
-  tabs.preview("b");
+  tabs.observeSelection("b");
   resolve({ id: "new", directory: "/p", name: "a", order: 0, sessions: ["a"] });
   await Promise.all([first, second]);
   assertEquals(calls, 1);
-  assertEquals(tabs.state.selected, { kind: "session", id: "b" });
+  assertEquals(tabs.state.selected, { kind: "discovered", sessionID: "b" });
 });
 
 Deno.test("task selection remembers its session and publishes input invalidation for reactive consumers", () => {
@@ -402,6 +408,11 @@ Deno.test("task selection remembers its session and publishes input invalidation
     order: 0,
     sessions: ["a", "b"],
   });
+  // D103: "I need to be able to close them, and open them."
+  inbox.entities = Object.fromEntries(["a", "b"].map((id) => [
+    entityKey("session", id),
+    { ...presentedEntity("session", id, "none"), opened: true as const },
+  ]));
   const input = {
     directory: "/p",
     entries: [entry("a"), entry("b"), entry("busy", "busy")],
@@ -409,17 +420,17 @@ Deno.test("task selection remembers its session and publishes input invalidation
   };
   tabs.update(input);
   const revision = tabs.state.revision;
-  tabs.select({ kind: "task", id: "task" }, "b");
-  tabs.preview("busy");
+  tabs.observeSelection("b");
+  tabs.observeSelection("busy");
   tabs.select({ kind: "task", id: "task" });
   assertEquals(tabs.state.sessionID, "b");
   input.entries[2].status = "idle";
   tabs.update(input);
   assert(tabs.state.revision > revision);
-  assertEquals(tabs.tabs().map((t) => t.id), ["task"]);
+  assertEquals(tabs.tabs().map((t) => t.id), ["task", "discovered"]);
 });
 
-Deno.test("helper URLs select their owning task and removed membership preserves the viewed session under its parent phantom", () => {
+Deno.test("helper URLs retain their exact view after detachment without manufacturing Open", () => {
   const inbox = snapshot(),
     tabs = createTabs(() => {
       throw new Error("unused");
@@ -438,12 +449,25 @@ Deno.test("helper URLs select their owning task and removed membership preserves
     inbox,
   };
   tabs.update(input);
-  tabs.preview("helper");
+  tabs.observeSelection("helper");
   assertEquals(tabs.state.selected, { kind: "task", id: "task" });
-  assertEquals(tabs.sessionFor("task"), "helper");
+  assertEquals(tabs.rememberedFor("task"), "helper");
+  // D103: "I need to be able to close them, and open them." A URL only views.
+  assertEquals(tabs.sessionFor("task"), undefined);
   task.sessions = [];
   tabs.update(input);
-  assertEquals(tabs.state.selected, { kind: "session", id: "a" });
+  assertEquals(tabs.state.sessionID, "helper");
+  assertEquals(tabs.state.selected, {
+    kind: "discovered",
+    sessionID: "helper",
+  });
+  assertEquals(tabs.taskFor("helper"), undefined);
+  assertEquals(tabs.tabs().map((tab) => tab.id), ["task", "discovered"]);
+  tabs.observeSelection("helper");
+  assertEquals(tabs.state.selected, {
+    kind: "discovered",
+    sessionID: "helper",
+  });
   assertEquals(tabs.state.sessionID, "helper");
   task.sessions = ["a"];
   inbox.tasks.push({
@@ -454,8 +478,8 @@ Deno.test("helper URLs select their owning task and removed membership preserves
     sessions: ["helper"],
   });
   tabs.update(input);
-  tabs.preview("helper");
-  assertEquals(tabs.state.selected, { kind: "task", id: "helper-task" });
+  tabs.observeSelection("helper");
+  assertEquals(tabs.state.selected, { kind: "task", id: "task" });
 });
 
 Deno.test("selected helpers reconcile task ownership and remembered identity when task or ancestry metadata arrives late", () => {
@@ -467,7 +491,7 @@ Deno.test("selected helpers reconcile task ownership and remembered identity whe
     const root = entry("root"),
       helper = {
         ...entry("helper"),
-        parentID: late === "ancestry" ? undefined : "root",
+        parentID: "root",
       };
     const nested = { ...entry("nested"), parentID: "helper" };
     const task = {
@@ -478,20 +502,39 @@ Deno.test("selected helpers reconcile task ownership and remembered identity whe
       sessions: ["root"],
     };
     if (late === "ancestry") inbox.tasks.push(task);
-    const input = { directory: "/p", entries: [root, helper, nested], inbox };
+    const input = {
+      directory: "/p",
+      entries: late === "ancestry" ? [helper, nested] : [root, helper, nested],
+      inbox,
+    };
     tabs.update(input);
-    tabs.preview("nested");
-    assertEquals(tabs.state.selected, {
-      kind: "session",
-      id: late === "ancestry" ? "helper" : "root",
-    });
+    tabs.observeSelection("nested");
+    assertEquals(tabs.state.sessionID, "nested");
+    assertEquals(
+      tabs.state.selected,
+      late === "ancestry" ? undefined : {
+        kind: "discovered",
+        sessionID: "nested",
+      },
+    );
+    assertEquals(
+      tabs.state.selected?.kind === "discovered",
+      late !== "ancestry",
+    );
+    if (late === "ancestry") {
+      assertEquals(tabs.entry("nested")?.hierarchy?.membership, {
+        kind: "pending",
+      });
+    }
     if (late === "tasks") inbox.tasks.push(task);
-    else helper.parentID = "root";
+    else input.entries = [root, helper, nested];
     tabs.update(input);
     assertEquals(tabs.state.selected, { kind: "task", id: "root-task" });
     assertEquals(tabs.state.sessionID, "nested");
-    assertEquals(tabs.sessionFor("root-task"), "nested");
-    assertEquals(tabs.state.preview, undefined);
+    assertEquals(tabs.rememberedFor("root-task"), "nested");
+    // D103: "I need to be able to close them, and open them." No Open here.
+    assertEquals(tabs.sessionFor("root-task"), undefined);
+    assertEquals(tabs.state.selected?.kind === "discovered", false);
     inbox.tasks.push({
       ...task,
       id: "helper-task",
@@ -499,12 +542,21 @@ Deno.test("selected helpers reconcile task ownership and remembered identity whe
       order: 1,
     });
     tabs.update(input);
-    assertEquals(tabs.state.selected, { kind: "task", id: "helper-task" });
-    assertEquals(tabs.sessionFor("helper-task"), "nested");
+    assertEquals(tabs.state.selected, { kind: "task", id: "root-task" });
+    assertEquals(tabs.sessionFor("helper-task"), undefined);
     inbox.tasks = [task];
-    helper.parentID = undefined;
+    input.entries = [root, { ...helper, parentID: undefined }, nested];
     tabs.update(input);
-    assertEquals(tabs.state.selected, { kind: "session", id: "helper" });
+    assertEquals(tabs.state.selected, {
+      kind: "discovered",
+      sessionID: "nested",
+    });
+    assertEquals(tabs.state.sessionID, "nested");
+    tabs.observeSelection("nested");
+    assertEquals(tabs.state.selected, {
+      kind: "discovered",
+      sessionID: "nested",
+    });
     assertEquals(tabs.state.sessionID, "nested");
     tabs.stop();
   }

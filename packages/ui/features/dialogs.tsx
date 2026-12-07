@@ -2,12 +2,49 @@
 import Palette from "../components/Palette.tsx";
 import KeysHelp from "../components/KeysHelp.tsx";
 import ThemePicker from "../components/ThemePicker.tsx";
+import ActionButton from "../components/ActionButton.tsx";
+import "./dialogs.css" with { type: "text" };
 import { DisplayPreferences } from "../components/DisplayMenu.tsx";
 import { useCommandPorts } from "../keyboard/context.tsx";
 import { useShellPorts } from "../shell/context.tsx";
 import type { DialogRegistry } from "../registries/shell.ts";
-import { LOCAL_SIDECAR } from "@otk/client";
+import { dialogAction } from "../components/surface/dialog-action.ts";
+import {
+  acceptConfirmation,
+  type Confirmation,
+  endConfirmation,
+} from "./confirm-action.ts";
+
+export { confirmAction } from "./confirm-action.ts";
+
 export function registerCommandDialogs(dialogs: DialogRegistry): void {
+  dialogs.register<Confirmation>({
+    id: "confirm-action",
+    title: (input) => input.title ?? "Confirm action",
+    ended: endConfirmation,
+    component: ({ input }) => <p>{input.message}</p>,
+    actions: ({ input, close, initialFocus }) => (
+      <>
+        <ActionButton
+          class="otk-pill"
+          tooltip="Confirmation - close without taking the requested action."
+          action={dialogAction(close)}
+          autofocus={input.destructive}
+          ref={input.destructive ? initialFocus : undefined}
+        >
+          Cancel
+        </ActionButton>
+        <ActionButton
+          class="otk-pill"
+          appearance={input.destructive ? "danger-primary" : "primary"}
+          tooltip="Confirmation - take the action described here."
+          action={dialogAction(() => acceptConfirmation(input, close))}
+        >
+          {input.action ?? "Continue"}
+        </ActionButton>
+      </>
+    ),
+  });
   dialogs.register({
     id: "display",
     title: "Display preferences",
@@ -17,7 +54,6 @@ export function registerCommandDialogs(dialogs: DialogRegistry): void {
         <DisplayPreferences
           prefs={shell.toggles.state.prefs}
           ready={shell.toggles.state.ready}
-          error={shell.toggles.state.error}
           onSet={(key, value) => commands.run("prefs.set", { key, value })}
         />
       );
@@ -26,7 +62,17 @@ export function registerCommandDialogs(dialogs: DialogRegistry): void {
   dialogs.register({
     id: "palette",
     title: "Commands",
-    component: (props) => <Palette onClose={props.close} />,
+    component: (props) => {
+      const shell = useShellPorts();
+      return (
+        <Palette
+          catalog={shell.visibleCommands}
+          report={shell.reportFailure}
+          onClose={props.close}
+          initialFocus={props.initialFocus}
+        />
+      );
+    },
   });
   dialogs.register({
     id: "keys",
@@ -38,13 +84,10 @@ export function registerCommandDialogs(dialogs: DialogRegistry): void {
         <KeysHelp
           keymap={keyboard!.keymap}
           ready={shell.toggles.state.ready}
-          onSave={async (value) => {
-            await shell.connection(LOCAL_SIDECAR).rpc.call("prefs.set", {
-              key: "keymap",
-              value,
-            });
-          }}
-          onClose={props.close}
+          pending={shell.toggles.pending("keymap")}
+          onSave={(value) => shell.toggles.save("keymap", value)}
+          onClose={props.requestDismiss}
+          guard={props.guard}
         />
       );
     },
@@ -59,20 +102,14 @@ export function registerCommandDialogs(dialogs: DialogRegistry): void {
         <ThemePicker
           theme={shell.theme}
           ready={shell.toggles.state.ready}
+          pending={shell.toggles.pending("theme")}
           systemLightTheme={shell.toggles.state.prefs.systemLightTheme}
-          onSystemLightSave={async (value) => {
-            await shell.connection(LOCAL_SIDECAR).rpc.call("prefs.set", {
-              key: "systemLightTheme",
-              value,
-            });
-          }}
-          onSave={async (value) => {
-            await shell.connection(LOCAL_SIDECAR).rpc.call("prefs.set", {
-              key: "theme",
-              value,
-            });
-          }}
+          onSystemLightSave={(value) =>
+            shell.toggles.save("systemLightTheme", value)}
+          onSave={(value) => shell.toggles.save("theme", value)}
           onClose={props.close}
+          onDismiss={props.requestDismiss}
+          guard={props.guard}
         />
       );
     },

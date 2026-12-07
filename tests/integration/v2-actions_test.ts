@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../support/transcript-publication.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import {
   OpencodeV2ServerAdapter,
@@ -27,7 +28,7 @@ Deno.test({
         serviceFile: native.serviceFile,
         harness: settings.harness,
         messages: settings.messages,
-      });
+      }, testPublication(settings.messages));
       resources().defer("actions adapter", () => adapter.core.stop());
       const entries = new Map<string, SessionMetadata>();
       let boots = 0;
@@ -101,7 +102,10 @@ Deno.test({
         () => forms.list({ sessionID: target.id }),
         (rows) => rows.length === 1,
       );
-      assertEquals(entries.get(target.id)?.attention.questions, 1);
+      await waitFor(
+        () => entries.get(target.id)?.attention.questions,
+        (count) => count === 1,
+      );
       await assertRejects(() => forms.reply(form.id, { name: "fixture" }));
       assertEquals((await forms.list())[0].id, form.id);
       const answer: FormAnswer = {
@@ -288,7 +292,7 @@ Deno.test({
         harness: settings.harness,
         messages: settings.messages,
         attachments: settings.attachments,
-      });
+      }, testPublication(settings.messages));
       resources().defer("prompt adapter", () => adapter.core.stop());
       const entries = new Map<string, SessionMetadata>();
       await adapter.core.start({

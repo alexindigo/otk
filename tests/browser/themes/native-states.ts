@@ -3,6 +3,8 @@ import type { Page } from "@playwright/test";
 import { expect, test } from "@playwright/test";
 import type { TestState } from "../fixtures/test-state.ts";
 import { menuGeometry } from "./overlays.ts";
+import { cssLength } from "../pages/css-length.ts";
+import { expectOtkNotice } from "../pages/otk-notice.ts";
 export async function nativeStates({
   state,
   page,
@@ -29,9 +31,9 @@ export async function nativeStates({
       (await state.observe<{ native: { automaticReplying: boolean } }>()).native
         .automaticReplying
     ).toBe(true);
-    await expect(page.locator(".otk-auto-approving")).toHaveText(
-      "Auto-approving\u2026",
-    );
+    // 9937b571 keeps policy on the shield and retained records, not a transient
+    // composer paragraph. The held native reply and shield below still prove it.
+    await expect(page.locator(".otk-auto-approving")).toHaveCount(0);
     for (const theme of themes) {
       await paint(theme);
       await expect(
@@ -68,7 +70,7 @@ export async function nativeStates({
       .toContainText(
         "Quiet automatic reply completed",
       );
-    await page.locator('[data-panel-view="activity"]').click();
+    await page.getByRole("tab", { name: "Activity", exact: true }).click();
     await expect(page.locator(".otk-permission-activity")).toContainText(
       "quiet-auto.txt",
     );
@@ -86,20 +88,24 @@ export async function nativeStates({
       await expect(page.locator(".otk-permission-activity")).not.toContainText(
         "Stored failure fixture",
       );
-      await expect(
-        page.locator(
-          ".otk-permission-activity [role=status]:not([aria-hidden=true])",
-        ),
-      ).toHaveCount(0);
+      // Record-owned status labels are valid; the ready journal has no
+      // remaining pane-level loading status.
+      await expect(page.locator(
+        ".otk-permission-activity [role=status]:not([aria-hidden=true],[data-activity] *)",
+      )).toHaveCount(0);
       await shot(`native-auto-activity-${theme.id}`);
     }
     // Sidebar measurements own the Sessions projection, never the Activity
     // projection deliberately left by the persisted activity scenes above.
-    await page.locator('[data-panel-view="sessions"]').click();
+    await page.getByRole("tab", { name: "Sessions", exact: true }).click();
     await expect(page.locator(`[data-session="${native.automaticID}"]`))
       .toBeVisible();
     for (const enabled of [false, true]) {
       await page.locator(".otk-auto-approve-toggle").click();
+      await page.getByRole("menuitem", {
+        name: enabled ? "Auto-accept" : "Always ask",
+        exact: true,
+      }).click();
       await expect(page.locator(".otk-auto-approve-toggle")).toHaveAttribute(
         "aria-pressed",
         String(enabled),
@@ -114,18 +120,24 @@ export async function nativeStates({
         await page.keyboard.press("Escape");
       }
     }
-    await page.locator("[data-role=assistant] .otk-text").first().click({
-      button: "right",
+    const reply = page.locator('[data-role="assistant"]').filter({
+      hasText: "Quiet automatic reply completed",
     });
-    await page.locator(':popover-open [data-context-command="reply.usage"]')
-      .click();
+    const usage = reply.locator(".otk-turn-usage :popover-open");
     for (const theme of themes) {
       await paint(theme);
-      await expect(page.locator(".otk-usage-breakdown tbody tr").first())
+      // As in the usage matrix, CDP capture and theme changes can dismiss
+      // a preview. Acquire the same native reply through its real context
+      // action for each frame, not a still-mounted or stale ledger.
+      await reply.locator(".otk-text").click({ button: "right" });
+      await page.locator(':popover-open [data-context-command="reply.usage"]')
+        .click();
+      await expect(usage.locator(".otk-usage-breakdown tbody tr").first())
         .toBeVisible();
       await shot(`native-reply-usage-${theme.id}`);
+      if (await usage.isVisible()) await page.keyboard.press("Escape");
+      await expect(usage).toHaveCount(0);
     }
-    await page.keyboard.press("Escape");
     await state.controller.call("scenario", {
       lease: state.lease.lease,
       sessionID: "tstv1-native-interrupt",
@@ -138,14 +150,15 @@ export async function nativeStates({
     await page.keyboard.press("Escape");
     for (const theme of themes) {
       await paint(theme);
-      await expect(page.locator("[data-interrupt-confirmation][role=status]"))
-        .toHaveText("Esc again to interrupt");
+      await expect(page.locator("[data-interrupt-confirmation]"))
+        .toHaveAccessibleDescription(/Esc again to interrupt/);
       await shot(`native-interrupt-confirmation-${theme.id}`);
     }
     await page.keyboard.press("Escape");
-    await expect(page.locator(".otk-message-footer")).toContainText(
-      "interrupted",
-    );
+    await expect(page.locator("[data-role=assistant] .otk-message-footer"))
+      .toContainText(
+        "interrupted",
+      );
     for (const theme of themes) {
       await paint(theme);
       // An interruption is terminal evidence acknowledged by this open view.
@@ -162,8 +175,44 @@ export async function nativeStates({
             getComputedStyle(el.querySelector(".otk-lamp-body")!).borderRadius,
           ];
         }),
-      ).toEqual([8, 0, "50%"]);
+      ).toEqual([await cssLength(marker, "--lamp-size"), 0, "50%"]);
       await shot(`native-interrupted-marker-${theme.id}`);
+    }
+  });
+  await test.step("9/native-fork-notification", async () => {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    const source = new URL(`/#/local/${native.automaticID}`, native.url);
+    const reply = page.locator('[data-role="assistant"] .otk-text').filter({
+      hasText: "Quiet automatic reply completed",
+    });
+    for (const theme of themes) {
+      await page.goto(source.href);
+      await paint(theme);
+      await reply.click({ button: "right" });
+      await page.locator(':popover-open [data-context-command="reply.fork"]')
+        .click();
+      await page.getByRole("dialog", { name: "Fork session?", exact: true })
+        .getByRole("button", { name: "Fork", exact: true }).click();
+      await page.waitForURL((url) =>
+        url.origin === source.origin && /^#\/local\/[^/]+$/.test(url.hash) &&
+        url.hash !== source.hash
+      );
+
+      // 2.264: the shared-files reason is already visible; hold the timed
+      // card on its dismiss control rather than opening redundant Details.
+      const { card, close, trigger } = await expectOtkNotice(page, {
+        title: 'Forked from "Quiet automatic session"',
+        kind: "info",
+        lifetime: "timed",
+      });
+      await close.focus();
+      await expect(card.getByText("Files are shared with the original.", {
+        exact: true,
+      })).toBeVisible();
+      await expect(trigger).toHaveCount(0);
+      await expect(reply).toBeVisible();
+      await shot(`native-fork-notification-${theme.id}-1280`);
+      await close.click();
     }
   });
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { isAbsolute, join } from "@std/path";
+import type { SignInTerminal, SignInTerminalLaunch } from "@otk/protocol";
 import { embeddedPtyBinary, resolvePtyBinary } from "./binary.ts";
 import {
   DaemonNotSentError,
@@ -9,7 +10,12 @@ import {
 } from "./daemon.ts";
 import { hasSystemd, shellEnvironment, shellProgram } from "./env.ts";
 import type { ProcessInfo, Request, Response } from "./frames.ts";
-import { terminalGroup, terminalOwner } from "./ownership.ts";
+import {
+  terminalGroup,
+  terminalInScope,
+  terminalOwner,
+  type TerminalScope,
+} from "./ownership.ts";
 import { TerminalTracking } from "./tracking.ts";
 
 export class TerminalUnavailable extends Error {
@@ -51,6 +57,17 @@ export interface TerminalHostOptions {
   diagnostic?: (cause: unknown) => void;
 }
 
+export function signInTerminalGroup(instance: string, token: string): string {
+  return `otk-sign-in:${JSON.stringify([instance, token])}`;
+}
+
+interface SignInLease {
+  terminal: SignInTerminal;
+  daemon: PtyDaemon;
+  current(): boolean;
+  close?: SignInTerminalLaunch["close"];
+}
+
 /** One lazy daemon owner per server; application composition owns this lifetime. */
 export class TerminalHost {
   #daemon?: PtyDaemon;
@@ -58,6 +75,7 @@ export class TerminalHost {
   #stop?: Promise<void>;
   #stopped = false;
   #gone = new Set<() => void>();
+  #signIns = new Map<string, SignInLease>();
   #environment: Readonly<Record<string, string>>;
   readonly runtimeDir: string;
   readonly handoffFile: string;
@@ -129,7 +147,7 @@ export class TerminalHost {
       throw this.unavailable = new TerminalUnavailable(cause);
     }
   }
-  async list(directory: string): Promise<ProcessInfo[]> {
+  async list(scope: TerminalScope): Promise<ProcessInfo[]> {
     const daemon = await this.daemon();
     if (this.#stopped) throw new TerminalUnavailable();
     const reply = await sendRequest(daemon, { op: "list", mode: "pty" });
@@ -137,7 +155,7 @@ export class TerminalHost {
       throw new Error("Expected daemon process list");
     }
     return reply.processes.filter((terminal) =>
-      terminalOwner(terminal.group_id)?.dir === directory
+      terminalInScope(terminalOwner(terminal.group_id), scope)
     );
   }
   async create(
@@ -153,24 +171,40 @@ export class TerminalHost {
     cwd: string,
     cols: number,
     rows: number,
+    container?: { argv: readonly [string, ...string[]]; instance: string },
   ): Promise<() => Promise<ProcessInfo>> {
     if (!isAbsolute(cwd)) {
       throw new Error("Terminal working directory must be absolute");
     }
-    const program = await shellProgram(this.#environment);
+    const argv = container?.argv;
+    const program = argv?.[0] ?? await shellProgram(this.#environment);
     const daemon = await this.daemon();
     if (this.#stopped) throw new TerminalUnavailable();
     const request = {
       op: "create_pty" as const,
       program,
-      args: ["-l"],
+      args: argv ? argv.slice(1) : ["-l"],
       cwd,
       cols,
       rows,
       env: shellEnvironment(this.#environment),
-      group_id: terminalGroup({ dir: cwd, session: sessionID }),
-      title: program.split("/").at(-1) || "Shell",
+      group_id: terminalGroup({
+        dir: cwd,
+        session: sessionID,
+        ...(container
+          ? { target: "container", instance: container.instance }
+          : { instance: "host" }),
+      }),
+      title: argv ? "Container shell" : program.split("/").at(-1) || "Shell",
     };
+    return this.preparePty(daemon, request, true);
+  }
+  private preparePty(
+    daemon: PtyDaemon,
+    request: Extract<Request, { op: "create_pty" }>,
+    track: boolean,
+  ) {
+    const { program } = request;
     return async () => {
       if (this.#stopped) throw new TerminalUnavailable();
       let reply;
@@ -194,19 +228,99 @@ export class TerminalHost {
       if (reply.type !== "created") {
         throw new Error("Expected created terminal");
       }
-      await this.tracking.changed();
+      if (track) await this.tracking.changed();
       return reply.process;
     };
   }
-  async owned(sessionID: string, id: number): Promise<ProcessInfo | undefined> {
+  async prepareSignIn(
+    instance: string,
+    launch: SignInTerminalLaunch,
+    current: () => boolean,
+  ): Promise<() => Promise<SignInTerminal>> {
+    const daemon = await this.daemon();
+    const token = crypto.randomUUID();
+    const [program, ...args] = launch.argv;
+    if (!isAbsolute(launch.cwd)) throw new Error("Expected absolute home");
+    const spawn = this.preparePty(daemon, {
+      op: "create_pty",
+      program,
+      args,
+      cwd: launch.cwd,
+      cols: 80,
+      rows: 24,
+      env: shellEnvironment(this.#environment),
+      group_id: signInTerminalGroup(instance, token),
+      title: "Sign-in terminal",
+    }, false);
+    return async function openSignIn(this: TerminalHost) {
+      if (!current()) throw new TerminalRejected("terminal-unavailable");
+      let process: ProcessInfo;
+      try {
+        await launch.arm?.();
+        if (!current() || this.#stopped) {
+          throw new TerminalRejected("terminal-unavailable");
+        }
+        process = await spawn();
+      } catch (cause) {
+        await launch.close?.();
+        throw cause;
+      }
+      const terminal = { id: String(process.id), instance, token };
+      this.#signIns.set(token, {
+        terminal,
+        daemon,
+        current,
+        close: launch.close,
+      });
+      if (!current() || this.#stopped) {
+        await this.closeSignIn(terminal);
+        throw new TerminalRejected("terminal-unavailable");
+      }
+      return terminal;
+    }.bind(this);
+  }
+  signInGroup(terminal: SignInTerminal, daemon: unknown): string | undefined {
+    const lease = this.#signIns.get(terminal.token);
+    if (
+      lease?.daemon === daemon && lease?.terminal.id === terminal.id &&
+      lease.terminal.instance === terminal.instance && lease.current()
+    ) return signInTerminalGroup(terminal.instance, terminal.token);
+  }
+  async closeSignIn(terminal: SignInTerminal): Promise<void> {
+    const lease = this.#signIns.get(terminal.token);
+    if (lease?.terminal !== terminal) return;
+    this.#signIns.delete(terminal.token);
+    try {
+      await lease.close?.();
+    } finally {
+      await this.closeSignInPty(lease);
+    }
+  }
+  private async closeSignInPty(lease: SignInLease): Promise<void> {
+    if (!lease.daemon.alive) return;
+    try {
+      await sendRequest(lease.daemon, {
+        op: "terminate",
+        id: Number(lease.terminal.id),
+      });
+    } catch (cause) {
+      if (!(cause instanceof DaemonResponseError)) throw cause;
+    }
+  }
+  async owned(
+    scope: TerminalScope,
+    sessionID: string,
+    id: number,
+  ): Promise<ProcessInfo | undefined> {
     const daemon = await this.daemon();
     const reply = await daemon.request({ op: "get", id });
-    return reply.type === "process" &&
-        terminalOwner(reply.process.group_id)?.session === sessionID
-      ? reply.process
-      : undefined;
+    if (reply.type !== "process") return;
+    const owner = terminalOwner(reply.process.group_id);
+    if (owner?.session === sessionID && terminalInScope(owner, scope)) {
+      return reply.process;
+    }
   }
-  async close(directory: string, id: number): Promise<void> {
+  async close(scope: TerminalScope, id: number): Promise<void> {
     const daemon = await this.daemon();
     let reply;
     try {
@@ -222,7 +336,7 @@ export class TerminalHost {
     }
     if (
       reply.type !== "process" ||
-      terminalOwner(reply.process.group_id)?.dir !== directory
+      !terminalInScope(terminalOwner(reply.process.group_id), scope)
     ) {
       throw new TerminalRejected("not-found");
     }
@@ -240,6 +354,11 @@ export class TerminalHost {
   stop(): Promise<void> {
     this.#stopped = true;
     return this.#stop ??= (async () => {
+      await Promise.allSettled(
+        [...this.#signIns.values()].map((lease) =>
+          this.closeSignIn(lease.terminal)
+        ),
+      );
       await this.tracking.stop();
       try {
         await this.#starting;

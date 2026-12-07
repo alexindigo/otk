@@ -2,7 +2,7 @@
 import type { ChildProcess } from "node:child_process";
 import { join } from "@std/path";
 import type { FakeLlm } from "./fake-llm.ts";
-import { acquire, bounded, resources, tempDir } from "./resources.ts";
+import { acquire, tempDir } from "./resources.ts";
 import { ownedProcess } from "./process.ts";
 import { FreezeProxy } from "./freeze-proxy.ts";
 import { nativeVersion, seedProviderPackages } from "./provider-cache.ts";
@@ -10,7 +10,9 @@ import { nativeBinary } from "./native.ts";
 import { opencodeV1SessionID } from "@otk/harness-opencode-v1";
 import { isSessionID } from "@otk/protocol";
 import { nativeListeningURL } from "./native-announcement.ts";
-class NativePortCollision extends Error {}
+import { announcedEndpoint } from "./bound-endpoint.ts";
+import { startModelCatalogNative } from "./model-catalog-native.ts";
+import { NativeStartup, NativeStartupFailure } from "./native-startup.ts";
 function sessionFixture<T extends { id: string }>(
   raw: T,
 ): T & { nativeID: string } {
@@ -23,41 +25,6 @@ function sessionFixture<T extends { id: string }>(
       : {}),
     nativeID: raw.id,
   };
-}
-export function freePort(): number {
-  const root = Deno.env.get("OTK_TEST_PORTS_ROOT");
-  if (root) Deno.mkdirSync(root, { recursive: true });
-  for (let attempt = 0; attempt < 64; attempt++) {
-    const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
-    const port = (listener.addr as Deno.NetAddr).port;
-    try {
-      if (root) {
-        const record = join(root, `${port}.json`);
-        const owner = crypto.randomUUID();
-        try {
-          Deno.writeTextFileSync(
-            record,
-            JSON.stringify({ owner, pid: Deno.pid, port }),
-            { createNew: true },
-          );
-        } catch (error) {
-          if (error instanceof Deno.errors.AlreadyExists) continue;
-          throw error;
-        }
-        resources().defer(`port lease ${port}`, async () => {
-          const current = JSON.parse(await Deno.readTextFile(record));
-          if (current.owner !== owner) {
-            throw new Error("Port lease ownership changed");
-          }
-          await Deno.remove(record);
-        });
-      }
-      return port;
-    } finally {
-      listener.close();
-    }
-  }
-  throw new Error("Run port allocator exhausted its admission attempts");
 }
 export async function waitFor<T>(
   read: () => T | Promise<T>,
@@ -78,6 +45,8 @@ export async function waitFor<T>(
   }
   throw new Error(`Timed out waiting: ${JSON.stringify(last)}`);
 }
+type LocationReadiness = "warm" | "deferred";
+
 export class OpencodeTest {
   readonly kind = "opencode-v1" as const;
   readonly version = nativeVersion;
@@ -95,7 +64,35 @@ export class OpencodeTest {
   process!: ChildProcess;
   log = "";
   #env: Record<string, string> = {};
+  #proxy!: FreezeProxy;
   #logPath = "";
+  #catalog?: ReturnType<typeof startModelCatalogNative>;
+  #catalogProxy?: FreezeProxy;
+  async modelCatalog() {
+    this.#catalogProxy ??= new FreezeProxy();
+    const catalog = await (this.#catalog ??= this.#startCatalog());
+    return { ...catalog, url: `http://127.0.0.1:${this.#catalogProxy.port}` };
+  }
+  holdModelCatalog(hold: boolean): void {
+    if (!this.#catalogProxy) throw new Error("Model companion not started");
+    if (hold) this.#catalogProxy.freeze();
+    else this.#catalogProxy.thaw();
+  }
+  async #startCatalog() {
+    const catalog = await startModelCatalogNative(
+      this.directory,
+      this.#env,
+      Deno.env.get("OTK_TEST_LOG_ROOT") ?? this.root,
+    );
+    this.#catalogProxy!.retarget(Number(new URL(catalog.url).port));
+    return catalog;
+  }
+  async #stopCatalog() {
+    this.#catalogProxy?.retarget();
+    const catalog = this.#catalog;
+    this.#catalog = undefined;
+    if (catalog) await (await catalog).stop();
+  }
   #record(chunk: Uint8Array): void {
     const text = new TextDecoder().decode(chunk);
     this.log += text;
@@ -176,6 +173,10 @@ export class OpencodeTest {
         OPENCODE_PURE: "1",
         OPENCODE_DISABLE_EXTERNAL_SKILLS: "1",
         OPENCODE_DISABLE_CLAUDE_CODE_SKILLS: "1",
+        // Native Git watches are not part of OTK's file inventory. The
+        // bundled Parcel backend can hang startup when the test UID runs
+        // out of inotify instances, even for a one-file repository.
+        OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER: "1",
         ...options.env,
         TMPDIR: join(test.root, "tmp"),
       };
@@ -232,10 +233,9 @@ export class OpencodeTest {
           },
         }),
       );
-      // In-process listeners can bind atomically. Only the external native needs
-      // a numeric candidate with pre-admission collision recovery.
-      test.port = 0;
-      test.nativePort = await freePort();
+      test.#proxy = new FreezeProxy();
+      test.port = test.#proxy.port;
+      test.url = `http://127.0.0.1:${test.port}`;
       test.db = join(env.XDG_DATA_HOME, "opencode/opencode.db");
       test.#env = env;
       await test.#start();
@@ -363,98 +363,72 @@ export class OpencodeTest {
     return response.status === 204 ? undefined as T : await response.json();
   }
   async restart(): Promise<void> {
+    const paired = this.#catalog !== undefined;
     await this.stop();
+    if (paired) await this.modelCatalog();
     await this.#start();
   }
   async #start(): Promise<void> {
-    for (let attempt = 0;; attempt++) {
-      try {
-        await this.#generation();
-        return;
-      } catch (error) {
-        if (!(error instanceof NativePortCollision) || attempt >= 2) {
-          throw error;
-        }
-        this.#record(new TextEncoder().encode(
-          `Native pre-admission port collision; retired generation and reallocating ${this.nativePort}\n`,
-        ));
-        this.nativePort = freePort();
-      }
-    }
-  }
-  async #generation(): Promise<void> {
-    const ready = Promise.withResolvers<void>();
-    const endpoint = new FreezeProxy(this.nativePort, {
-      port: this.port,
-      ready: ready.promise,
-    });
-    this.port = endpoint.port;
-    this.url = `http://127.0.0.1:${this.port}`;
-    const owner = ownedProcess(nativeBinary, [
-      "serve",
-      "--hostname",
-      "127.0.0.1",
-      "--port",
-      String(this.nativePort),
-    ], {
-      cwd: this.directory,
-      env: this.#env,
-      detached: true,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    this.process = owner.child;
-    this.#stop = resources().defer("native generation", async () => {
-      try {
-        await endpoint.stop();
-      } finally {
-        await owner.stop();
-      }
-    });
-    const announced = Promise.withResolvers<void>();
-    let nativeAnnounced = false;
-    let output = "";
-    this.process.stdout!.on("data", (chunk) => {
-      this.#record(chunk);
-      output = (output + new TextDecoder().decode(chunk)).slice(-4096);
-      if (
-        nativeListeningURL(output, this.kind) === this.nativeURL
-      ) {
-        nativeAnnounced = true;
-        announced.resolve();
-      }
-    });
-    this.process.stderr!.on("data", (chunk) => {
-      this.#record(chunk);
-    });
-    this.process.once("error", (error) => announced.reject(error));
-    this.process.once("exit", (code, signal) => {
-      announced.reject(
-        new Error(`Native exited before readiness: ${code}/${signal}`),
-      );
-    });
+    const startup = new NativeStartup(this.root, this.version, this.directory);
     try {
+      await startup.phase("spawn", "owned V1 subprocess", () => {
+        const owner = ownedProcess(nativeBinary, [
+          "serve",
+          "--hostname",
+          "127.0.0.1",
+          "--port",
+          "0",
+        ], {
+          cwd: this.directory,
+          env: this.#env,
+          detached: true,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        this.process = owner.child;
+        this.#stop = owner.stop;
+        startup.pid = owner.child.pid;
+        this.process.stdout!.on("data", (chunk) => this.#record(chunk));
+        this.process.stderr!.on("data", (chunk) => this.#record(chunk));
+        if (!startup.pid) throw new NativeStartupFailure("no child PID");
+      });
       // Stock native can accept and lose requests before this announcement.
-      await bounded("native listener announcement", announced.promise, 60_000);
-      await this.#ready();
-      ready.resolve();
+      const endpoint = await startup.phase(
+        "port",
+        "stdout announcement",
+        () =>
+          announcedEndpoint(
+            this.process,
+            "stdout",
+            (line) => nativeListeningURL(line, this.kind),
+          ),
+      );
+      this.nativePort = Number(endpoint.port);
+      const signal = AbortSignal.timeout(60_000);
+      await startup.phase("health", "GET /global/health", async (observe) => {
+        const health = await waitFor(
+          async () => {
+            signal.throwIfAborted();
+            const response = await observe(this.nativeURL + "/global/health", {
+              signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+            });
+            if (!response.ok) {
+              await response.body?.cancel();
+              return;
+            }
+            return await response.json();
+          },
+          (health) => health?.healthy === true,
+          60_000,
+        );
+        if (health.version !== this.version) {
+          throw new NativeStartupFailure("unexpected V1 version");
+        }
+      }, signal);
+      await this.#readyDirectory(startup, signal);
+      this.#proxy.retarget(this.nativePort);
     } catch (error) {
-      let collision = false;
       const errors: unknown[] = [error];
       try {
-        // Never probe an unrelated server with HTTP or accept it as our native.
-        // Only a failed process before its own announcement can be reallocated.
-        if (!nativeAnnounced && this.process.exitCode !== null) {
-          try {
-            const probe = Deno.listen({
-              hostname: "127.0.0.1",
-              port: this.nativePort,
-            });
-            probe.close();
-          } catch (bind) {
-            if (!(bind instanceof Deno.errors.AddrInUse)) throw bind;
-            collision = true;
-          }
-        }
         const listeners = await new Deno.Command("ss", {
           args: ["-ltnp"],
           signal: AbortSignal.timeout(5000),
@@ -466,9 +440,7 @@ export class OpencodeTest {
               time: Date.now(),
               nativePort: this.nativePort,
               port: this.port,
-              pid: this.process.pid,
-              nativeAnnounced,
-              collision,
+              pid: startup.pid,
               error: String(error),
               listenersExit: listeners.code,
               listeners: new TextDecoder().decode(listeners.stdout),
@@ -489,53 +461,64 @@ export class OpencodeTest {
           "Native startup and evidence capture failed",
         );
       }
-      if (collision) {
-        throw new NativePortCollision(
-          `Native port ${this.nativePort} occupied before admission\n${this.log}`,
-          { cause: error },
-        );
-      }
       throw new Error(`${error}\n${this.log}`, { cause: error });
     }
   }
-  /** HTTP admission is earlier than native custom-tool dependency completion. */
-  async #ready(): Promise<void> {
-    const deadline = Date.now() + 60_000;
-    const health = await waitFor(
-      async () =>
-        (await fetch(this.nativeURL + "/global/health", {
-          signal: AbortSignal.timeout(5000),
-        })).json(),
-      (health) => health.healthy === true,
-      60_000,
+  /** Admit a directory, warming its location unless explicitly deferred. */
+  readyDirectory(
+    directory: string,
+    location?: LocationReadiness,
+  ): Promise<void> {
+    return this.#readyDirectory(
+      new NativeStartup(this.root, this.version, directory, this.process.pid),
+      AbortSignal.timeout(15_000),
+      location,
     );
-    if (health.version !== nativeVersion) {
-      throw new Error(
-        `Native fixture requires opencode ${nativeVersion}, received ${health.version}`,
-      );
+  }
+
+  async #readyDirectory(
+    startup: NativeStartup,
+    signal: AbortSignal,
+    location: LocationReadiness = "warm",
+  ) {
+    const get = async (
+      observe: typeof fetch,
+      path: string,
+    ): Promise<unknown> => {
+      const url = new URL(this.nativeURL + path);
+      url.searchParams.set("directory", startup.directory);
+      const response = await observe(url, { signal });
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw new NativeStartupFailure("request rejected");
+      }
+      return await response.json();
+    };
+    if (location === "warm") {
+      // The product file inventory joins the same native location graph as a turn.
+      await startup.phase("location", "GET /file?path=.", async (observe) => {
+        if (!Array.isArray(await get(observe, "/file?path=."))) {
+          throw new NativeStartupFailure("invalid file inventory");
+        }
+      }, signal);
     }
-    const url = new URL(this.nativeURL + "/experimental/tool/ids");
-    url.searchParams.set("directory", this.directory);
-    const response = await fetch(url, {
-      signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())),
-    });
-    if (!response.ok) {
-      throw new Error(
-        `Native tool readiness ${response.status}: ${await response.text()}`,
-      );
-    }
-    const tools: unknown = await response.json();
-    if (
-      !Array.isArray(tools) || !tools.length ||
-      !tools.every((tool) => typeof tool === "string")
-    ) {
-      throw new Error(
-        "Native tool registry returned an invalid readiness snapshot",
-      );
-    }
+    // The legacy custom-tool owner is independent of the file inventory.
+    await startup.phase(
+      "tools",
+      "GET /experimental/tool/ids",
+      async (observe) => {
+        const tools = await get(observe, "/experimental/tool/ids");
+        if (
+          !Array.isArray(tools) || !tools.length ||
+          !tools.every((tool) => typeof tool === "string")
+        ) throw new NativeStartupFailure("invalid tool registry snapshot");
+      },
+      signal,
+    );
   }
   async stop(): Promise<void> {
-    await this.#stop();
+    this.#proxy.retarget();
+    await Promise.all([this.#stop(), this.#stopCatalog()]);
   }
 }
 export { OpencodeTest as OpencodeV1Test };

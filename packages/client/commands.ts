@@ -1,21 +1,42 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { type FailureTarget, requestFailureFacts } from "@otk/protocol";
 import {
+  commandFailureFacts,
+  errorFeedback,
+  failureValue,
+  operationFailure,
+  type OperationReportPort,
+} from "./failure-features.ts";
+import { type Feedback, RequestReleased } from "./failures.ts";
+import {
+  commandArgumentProblem,
   type CommandArguments,
   freezeCommandArguments,
   noCommandArguments,
   parseCommandArguments,
-  validateCommandArguments,
 } from "./command-arguments.ts";
 export type { CommandArguments } from "./command-arguments.ts";
 /** Invocation-time context supplied by the consumer, never browser globals. */
 export interface CommandContext {
+  /** Invocation-local Option/Alt fact supplied by the open context menu. */
+  optionHeld?: boolean;
   origin?: import("@otk/protocol").RequestOrigin;
   sidecar?: string;
   session?: string;
+  /** False when selection is retained behind another view, such as Settings. */
+  viewing?: boolean;
   focus?: string;
   dialog?: string;
+  /** The active binding, present only for a keyboard dispatch. */
+  shortcut?: string;
+  /** An explicit action offer must change its target, unlike ordinary re-selection. */
+  transition?: true;
+  /** Record this invocation's result at the owning state publication. */
+  published?(): void;
   /** Prevent reentrant text commands from invoking their own input owner. */
   command?: string;
+  /** Invocation-local Send custody; not a command argument or RPC field. */
+  draftSend?: import("./drafts.ts").DraftSendCapture;
 }
 /** Data-only owner metadata; discovery visibility does not hide key labels. */
 export interface CommandMetadata {
@@ -25,11 +46,13 @@ export interface CommandMetadata {
   readonly name?: string;
   readonly aliases?: readonly string[];
   readonly description?: string;
+  /** Internal controls remain dispatchable without appearing in command menus. */
+  readonly userFacing?: boolean;
   readonly arguments?: CommandArguments;
   readonly scope?: string;
   readonly instance?: string;
   readonly source?: "builtin" | "server" | "mcp" | "skill" | "unknown";
-  /** Submissions participate in the prompt's captured send/clear lifecycle. */
+  /** Submissions participate in the prompt's captured Send lifecycle. */
   readonly kind?: "action" | "submission";
   /** An adapter contribution borrows the semantic owner's schema and behavior. */
   readonly action?: string;
@@ -38,18 +61,40 @@ export interface CommandMetadata {
 export type CommandAvailability = { available: true } | {
   available: false;
   reason: string;
+  /** A transition to the current place is not an offered action. */
+  hidden?: true;
 };
+export type ActionOutcome = { kind: "shown" } | {
+  kind: "refused" | "failed";
+  feedback: Feedback;
+};
+/** The only native action-control input: no separate handler or disabled flag. */
+export interface ActionControl {
+  /** The command whose public metadata describes this bound action. */
+  command?: string;
+  availability(): CommandAvailability;
+  subscribe(listener: () => void): () => void;
+  run(): Promise<ActionOutcome>;
+}
 export interface Command<A = unknown, R = unknown> extends CommandMetadata {
   /** Feature-owned context contribution; args are the target's captured data. */
-  context?: {
-    kind: string | readonly string[];
-    title?(args: A): string;
-    confirm?(args: A): string;
-    /** One feature registration may project several invocation-specific choices. */
-    items?(args: A): { key?: string; title: string; args: A }[];
-    destructive?: boolean;
-    order?: number;
-  };
+  context?:
+    & {
+      kind: string | readonly string[];
+      title?(args: A, context: CommandContext): string;
+      optionActivation?: boolean;
+      unsettled?(args: A): boolean;
+      confirm?(args: A): string;
+      destructive?: boolean;
+      group?: string;
+      showUnavailable?: boolean;
+      order?: number;
+    }
+    & ({ items?: undefined; arguments?: never } | {
+      /** Override only when a source target differs from generated arguments. */
+      arguments?: CommandArguments;
+      items(args: A): { key?: string; title: string; args: A }[];
+    });
   enabled?(context: CommandContext, args?: A): boolean;
   availability?(context: CommandContext, args?: A): CommandAvailability;
   run(context: CommandContext, args: A): R | Promise<R>;
@@ -72,6 +117,7 @@ function commandMetadata(command: CommandMetadata): CommandMetadata {
     name: command.name ?? command.id,
     aliases: Object.freeze([...(command.aliases ?? [])]),
     description: command.description ?? command.title,
+    userFacing: command.userFacing ?? true,
     arguments: command.arguments
       ? freezeCommandArguments(command.arguments)
       : noCommandArguments,
@@ -86,6 +132,9 @@ function commandMetadata(command: CommandMetadata): CommandMetadata {
 /** Empty, framework-free registry. Feature owners register and release behavior. */
 export class CommandHub {
   #commands = new Map<string, Command>();
+  #metadata = new Map<string, CommandMetadata>();
+  #bindings = new Map<string, Set<string>>();
+  #discovery?: readonly CommandMetadata[];
   #listeners = new Set<() => void>();
   #actions = new WeakMap<
     ContextAction,
@@ -93,8 +142,9 @@ export class CommandHub {
   >();
   constructor(
     readonly context: () => CommandContext = () => ({}),
-    readonly keys: (id: string) => string[] = () => [],
+    readonly keys: (id: string) => readonly string[] = () => [],
     readonly confirm?: (message: string) => boolean | Promise<boolean>,
+    readonly reportOperation?: OperationReportPort,
   ) {}
   register<A = void, R = unknown>(
     command: CommandDefinition<A, R>,
@@ -111,42 +161,75 @@ export class CommandHub {
       visited.add(action);
       action = this.#commands.get(action)?.action;
     }
+    const metadata = commandMetadata(command);
     const copy = Object.freeze({
       ...command,
-      ...commandMetadata(command),
+      ...metadata,
       context: command.context && Object.freeze({
         ...command.context,
+        ...(command.context.arguments
+          ? { arguments: freezeCommandArguments(command.context.arguments) }
+          : {}),
         kind: typeof command.context.kind === "string"
           ? command.context.kind
           : Object.freeze([...command.context.kind]),
       }),
     });
     this.#commands.set(command.id, copy as Command);
-    this.#changed();
+    this.#metadata.set(command.id, metadata);
+    if (command.action) {
+      let bindings = this.#bindings.get(command.action);
+      if (!bindings) this.#bindings.set(command.action, bindings = new Set());
+      bindings.add(command.id);
+    }
+    this.#registered(command.id);
     return () => {
-      if (this.#commands.get(command.id) !== copy) return;
-      this.#commands.delete(command.id);
-      this.#changed();
+      if (this.#commands.get(copy.id) !== copy) return;
+      this.unregister(copy.id);
     };
   }
   has(id: string): boolean {
     return this.#commands.has(id);
   }
   metadata(id: string): CommandMetadata | undefined {
-    const command = this.#commands.get(id);
-    if (!command) return;
-    const metadata = commandMetadata(command);
-    const target = command.action && this.metadata(command.action);
-    return target
-      ? Object.freeze({
-        ...metadata,
-        arguments: target.arguments,
-        kind: target.kind ?? "action",
-      })
-      : metadata;
+    return this.#metadata.get(id);
   }
   unregister(id: string): void {
-    if (this.#commands.delete(id)) this.#changed();
+    const command = this.#commands.get(id);
+    if (!command) return;
+    this.#commands.delete(id);
+    this.#metadata.delete(id);
+    if (command.action) {
+      const bindings = this.#bindings.get(command.action)!;
+      bindings.delete(id);
+      if (!bindings.size) this.#bindings.delete(command.action);
+    }
+    this.#registered(id);
+  }
+  #registered(id: string): void {
+    const refresh = (id: string): void => {
+      const command = this.#commands.get(id);
+      if (command?.action) {
+        const owner = this.metadata(command.action) ?? command;
+        const metadata = this.#metadata.get(id)!;
+        if (
+          metadata.arguments !== owner.arguments || metadata.kind !== owner.kind
+        ) {
+          this.#metadata.set(
+            id,
+            Object.freeze({
+              ...metadata,
+              arguments: owner.arguments,
+              kind: owner.kind,
+            }),
+          );
+        }
+      }
+      for (const binding of this.#bindings.get(id) ?? []) refresh(binding);
+    };
+    refresh(id);
+    this.#discovery = undefined;
+    this.#changed();
   }
   enabled(
     id: string,
@@ -169,19 +252,11 @@ export class CommandHub {
         reason: "Command input is already being handled",
       };
     }
-    try {
-      validateCommandArguments(
-        this.metadata(id)!.arguments ?? noCommandArguments,
-        args,
-      );
-    } catch (error) {
-      return {
-        available: false,
-        reason: error instanceof Error
-          ? error.message
-          : "Invalid command arguments",
-      };
-    }
+    const reason = commandArgumentProblem(
+      this.metadata(id)!.arguments ?? noCommandArguments,
+      args,
+    );
+    if (reason !== undefined) return { available: false, reason };
     const available: CommandAvailability =
       command.availability?.(context, args) ??
         ((command.enabled?.(context, args) ?? true) ? { available: true } : {
@@ -196,7 +271,125 @@ export class CommandHub {
     args?: unknown,
     context: CommandContext = this.context(),
   ): Promise<R> {
-    return await this.#run<R>(id, args, context, false);
+    return await this.#invoke<R>(
+      id,
+      args,
+      context,
+      false,
+      this.#commands.get(id)?.title,
+    );
+  }
+  /** The notification delivery owns the action's captured label and reports
+   * its rejection itself, including when the command is replaced meanwhile. */
+  async runNotification(id: string, args: unknown): Promise<unknown> {
+    return await this.#run(id, args, this.context(), false);
+  }
+  async #invoke<R>(
+    id: string,
+    args: unknown,
+    context: CommandContext,
+    confirmed: boolean,
+    title?: string,
+  ): Promise<R> {
+    const fields = args && typeof args === "object"
+      ? args as Record<string, unknown>
+      : {};
+    const sidecar = typeof fields.sidecarId === "string"
+      ? fields.sidecarId
+      : context.sidecar;
+    const facts = requestFailureFacts(id, args, sidecar);
+    const target = {
+      ...facts.target,
+      sessionID: facts.target?.sessionID ??
+        (sidecar === context.sidecar && !facts.target?.directory
+          ? context.session
+          : undefined),
+    };
+    const report = this.#commands.get(id)?.scope !== "control";
+    try {
+      return await this.#run<R>(id, args, context, confirmed);
+    } catch (cause) {
+      if (report) {
+        this.reportOperation?.(operationFailure(cause, {
+          facts: { ...commandFailureFacts({ id, title }), target },
+          taskID: typeof fields.taskID === "string" ? fields.taskID : undefined,
+        }));
+      }
+      throw cause;
+    }
+  }
+  /** Bind a control to the command owner and its published result. Effects
+   * without a publication boundary retain their settlement observation. */
+  control(id: string, args: unknown, options: {
+    target: FailureTarget;
+    /** A borrowed presentation lifetime, not another command registration. */
+    active?(): boolean;
+    shown?(): boolean | Promise<boolean>;
+    unshown: string;
+    recovery: string;
+  }): ActionControl {
+    let pending: Promise<ActionOutcome> | undefined;
+    const availability = (): CommandAvailability =>
+      options.active?.() === false
+        ? { available: false, reason: "This action is no longer available." }
+        : this.availability(id, { ...this.context(), transition: true }, args);
+    return {
+      command: id,
+      availability,
+      subscribe: (listener) => this.subscribe(listener),
+      run: () => {
+        if (pending) return pending;
+        const facts = {
+          ...commandFailureFacts({ id, title: this.#commands.get(id)?.title }),
+          target: { ...options.target },
+          recovery: options.recovery,
+        };
+        const refuse = (reason: string): ActionOutcome => ({
+          kind: "refused",
+          feedback: errorFeedback(reason, facts)!,
+        });
+        const outcome = Promise.withResolvers<ActionOutcome>();
+        const activation = outcome.promise;
+        let finished = false;
+        function finish(result: ActionOutcome) {
+          if (finished) return;
+          finished = true;
+          if (pending === activation) pending = undefined;
+          outcome.resolve(result);
+        }
+        function published() {
+          finish({ kind: "shown" });
+        }
+        // Reserve before any user code or availability callback can reenter.
+        pending = activation;
+        void Promise.resolve().then(async () => {
+          try {
+            const allowed = availability();
+            if (!allowed.available) return finish(refuse(allowed.reason));
+            const result = await this.run<unknown>(id, args, {
+              ...this.context(),
+              transition: true,
+              published,
+            });
+            if (finished) return;
+            if (result !== false && await options.shown?.()) published();
+            else finish(refuse(options.unshown));
+          } catch (cause) {
+            // The command's operation/feature owner reports failed follow-up.
+            if (finished) return;
+            finish({
+              kind: "failed",
+              feedback: failureValue(cause, facts) ||
+                errorFeedback(
+                  "The action was cancelled before its result was shown.",
+                  facts,
+                )!,
+            });
+          }
+        });
+        return activation;
+      },
+    };
   }
   async #run<R>(
     id: string,
@@ -213,7 +406,7 @@ export class CommandHub {
     if (command.context?.confirm && !confirmed) {
       if (!this.confirm) throw new Error("Command confirmation is unavailable");
       if (!await this.confirm(command.context.confirm(args))) {
-        throw new Error("Command cancelled");
+        throw new RequestReleased("Command cancelled");
       }
       if (this.#commands.get(id) !== command) {
         throw new Error("This action is no longer available.");
@@ -233,20 +426,32 @@ export class CommandHub {
     return !!source && source.command === this.#actions.get(right)?.command;
   }
   /** Context execution is bound to the contributing owner and current item list. */
-  async runContext<R = void>(action: ContextAction): Promise<R> {
+  async runContext<R = void>(
+    action: ContextAction,
+    context: CommandContext = this.context(),
+  ): Promise<R> {
     const source = this.#actions.get(action);
     if (!source || this.#commands.get(action.id) !== source.command) {
       throw new Error("This action is no longer available.");
     }
-    const current = this.contextActions(source.target).find((item) =>
-      item.key === action.key
-    );
+    const current = this.contextActions(source.target, false, context).find((
+      item,
+    ) => item.key === action.key);
     if (!current) throw new Error("This action is no longer available.");
-    return await this.#run<R>(current.id, current.args, this.context(), true);
+    return await this.#invoke<R>(
+      current.id,
+      current.args,
+      context,
+      true,
+      current.title,
+    );
   }
   /** Data-only menu projection; execution always rechecks the ordinary command. */
-  contextActions(target: ContextTarget): ContextAction[] {
-    const context = this.context();
+  contextActions(
+    target: ContextTarget,
+    includeUnavailable = false,
+    context: CommandContext = this.context(),
+  ): ContextAction[] {
     return [...this.#commands.values()].filter((command) =>
       typeof command.context?.kind === "string"
         ? command.context.kind === target.kind
@@ -256,39 +461,75 @@ export class CommandHub {
         Number(b.context?.destructive ?? false) ||
       (a.context?.order ?? 0) - (b.context?.order ?? 0)
     ).flatMap((command) => {
-      const items = command.context?.items?.(target.data) ??
-        (command.context?.items ? [] : [{
-          key: "",
-          title: command.context?.title?.(target.data) ?? command.title,
-          args: command.arguments?.type === "none" || !command.arguments
-            ? undefined
-            : target.data,
-        }]);
-      return items.filter((item) =>
-        this.enabled(command.id, context, item.args)
-      ).map((item) => {
+      const contribution = command.context;
+      if (
+        contribution?.items && commandArgumentProblem(
+            contribution.arguments ?? this.metadata(command.id)!.arguments ??
+              noCommandArguments,
+            target.data,
+          ) !== undefined
+      ) return [];
+      const items: { key?: string; title?: string; args: unknown }[] =
+        command.context?.items?.(target.data) ??
+          (command.context?.items ? [] : [{
+            key: "",
+            args: command.arguments?.type === "none" || !command.arguments
+              ? undefined
+              : target.data,
+          }]);
+      return items.flatMap((item) => {
+        const availability = this.availability(command.id, context, item.args);
+        if (
+          !availability.available &&
+          (availability.hidden ||
+            !includeUnavailable && !contribution?.showUnavailable)
+        ) return [];
+        // Presentation consumes the same admitted arguments as invocation. An
+        // area may exist before its target resource has finished reloading.
+        const title = item.title ??
+          command.context?.title?.(item.args, context) ??
+          command.title;
         const confirm = command.context?.confirm?.(item.args);
         const action = {
           id: command.id,
-          key: JSON.stringify([command.id, item.key ?? item.title]),
-          title: item.title,
+          key: JSON.stringify([command.id, item.key ?? title]),
+          title,
           args: item.args,
           destructive: command.context?.destructive ?? false,
+          group: contribution?.group,
+          ...(contribution?.optionActivation ? { optionActivation: true } : {}),
+          ...(contribution?.unsettled?.(item.args)
+            ? { unsettled: true as const }
+            : {}),
+          ...(!availability.available
+            ? { unavailable: availability.reason }
+            : {}),
           ...(confirm === undefined ? {} : { confirm }),
         };
         this.#actions.set(action, { command, target });
-        return action;
+        return [action];
       });
     });
   }
+  /** Static discovery changes only with the registry, not live availability. */
+  discover(): readonly CommandMetadata[] {
+    return this.#discovery ??= Object.freeze([...this.#metadata.values()]);
+  }
+  availableCommands(
+    context: CommandContext = this.context(),
+  ): CommandMetadata[] {
+    return this.discover().filter((cmd) =>
+      cmd.userFacing !== false && this.enabled(cmd.id, context)
+    );
+  }
   list(context: CommandContext = this.context()): ListedCommand[] {
-    return [...this.#commands.values()].map((cmd) => {
+    return this.discover().map((cmd) => {
       const availability = this.availability(cmd.id, context);
       return {
-        cmd: this.metadata(cmd.id)!,
+        cmd,
         enabled: availability.available,
         availability,
-        keys: this.keys(cmd.id),
+        keys: [...this.keys(cmd.id)],
       };
     });
   }
@@ -335,6 +576,10 @@ export class CommandHub {
       this.#listeners.delete(listener);
     };
   }
+  /** Notify projections that registered commands have new owner facts. */
+  contextChanged(): void {
+    this.#changed();
+  }
   #changed(): void {
     for (const listener of this.#listeners) listener();
   }
@@ -352,22 +597,31 @@ export interface ContextAction {
   title: string;
   args: unknown;
   destructive: boolean;
+  group?: string;
+  optionActivation?: boolean;
+  unavailable?: string;
   confirm?: string;
+  unsettled?: true;
 }
 /** Two innermost thing groups, then the nearest area; app only without a thing. */
 export function contextGroups(
   commands: CommandHub,
   targets: readonly ContextTarget[],
+  context: CommandContext = commands.context(),
 ): ContextAction[][] {
   const concrete = targets.filter((target) =>
     target.kind !== "app" && !target.area
   );
-  const groups = concrete.map((target) => commands.contextActions(target))
+  const groups = concrete.map((target) =>
+    commands.contextActions(target, false, context)
+  )
     .filter((actions) => actions.length).slice(0, 2);
   const area = targets.find((target) => target.area);
-  if (area) groups.push(commands.contextActions(area));
+  if (area) groups.push(commands.contextActions(area, false, context));
   if (!concrete.length) {
-    groups.push(commands.contextActions({ kind: "app", data: undefined }));
+    groups.push(
+      commands.contextActions({ kind: "app", data: undefined }, false, context),
+    );
   }
   // A shared action (e.g. New session in a panel and app) appears once, in its
   // most specific group. Preserve different choices of a multi-item command.

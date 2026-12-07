@@ -5,9 +5,9 @@ import { expect, type Locator, type Page } from "@playwright/test";
 export const PRIMARY_ACTION = "[data-primary-action]";
 /** Composer and takeover hosts that may each contain one primary action. */
 export const PRIMARY_HOSTS = ".otk-prompt,.otk-takeover";
-/** UI rule 3: unavailable secondary controls hide; only the primary may be disabled. */
+/** Rule 3; D71 explicitly keeps the two unavailable history arrows visible. */
 export const DISABLED_SECONDARY =
-  `:is(:disabled,[aria-disabled=true]):not(${PRIMARY_ACTION})`;
+  `:is(:disabled,[aria-disabled=true]):not(${PRIMARY_ACTION},.otk-history > button[aria-label="No earlier session in this tab"],.otk-history > button[aria-label="No later session in this tab"])`;
 
 export interface PrimaryFact {
   visible: boolean;
@@ -81,11 +81,15 @@ export async function expectPrimaryBlocked(
 ): Promise<void> {
   await expect(control).toBeVisible();
   await expect(control).toBeDisabled();
-  await expect(control).toHaveAttribute("aria-description", reason);
+  await expect(control).toHaveAccessibleDescription(
+    new RegExp(`${reason.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`),
+  );
 }
-/** The ordinary composer Send, located by its declared marker. */
+/** The composer's persistent Send control (Join in a collapsed child). */
 export const send = (page: Page): Locator =>
   page.locator(`.otk-prompt ${PRIMARY_ACTION}`);
+export const stop = (page: Page): Locator =>
+  page.locator('.otk-prompt [data-action="stop"]:visible');
 
 /** Locator form of rule 3 for scenes outside the rendered region audit. */
 export async function expectRuleThree(scope: Page | Locator): Promise<void> {
@@ -95,4 +99,18 @@ export async function expectRuleThree(scope: Page | Locator): Promise<void> {
 export function readPrimary(scope: Page | Locator): Promise<PrimaryFact[]> {
   const root = "mainFrame" in scope ? scope.locator(":root") : scope;
   return root.evaluate(primaryFacts, [PRIMARY_ACTION, PRIMARY_HOSTS] as const);
+}
+/** Slot geometry stays put even when the whole composer grows or docks. */
+export function primarySlot(button: Locator) {
+  return button.evaluate((element) => {
+    const box = element.getBoundingClientRect();
+    const toolbar = element.closest(".otk-prompt-actions")!
+      .getBoundingClientRect();
+    return {
+      width: box.width,
+      height: box.height,
+      left: box.left - toolbar.left,
+      top: box.top - toolbar.top,
+    };
+  });
 }

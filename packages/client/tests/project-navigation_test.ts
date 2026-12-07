@@ -2,9 +2,10 @@
 import { assertEquals } from "@std/assert";
 import {
   projectHash,
-  projectName,
   projectRoute,
+  rememberedProjectAction,
 } from "../project-navigation.ts";
+import { folderName } from "../project-names.ts";
 import { route } from "../session.ts";
 import * as client from "@otk/client";
 Deno.test("project-only routes preserve server and literal paths without colliding with session routes", () => {
@@ -17,17 +18,36 @@ Deno.test("project-only routes preserve server and literal paths without collidi
   assertEquals(route(hash), undefined);
   assertEquals(projectRoute("#/local/session"), undefined);
   assertEquals(projectRoute("#project/local/%"), undefined);
-  assertEquals(projectName(project.directory), "a #b");
+  assertEquals(folderName(project.directory), "a #b");
 });
 
 Deno.test("shell title preserves session, project and application join semantics", () => {
   assertEquals(
-    client.shellTitle("Session", { sidecarId: "s", directory: "/p/project" }),
+    client.shellTitle("Session", "project"),
     "Session — project — OTK",
   );
   assertEquals(
-    client.shellTitle(undefined, { sidecarId: "s", directory: "/" }),
+    client.shellTitle(undefined, "/"),
     "/ — OTK",
   );
   assertEquals(client.shellTitle("", undefined), "OTK");
+});
+
+Deno.test("remembered outcomes select, retain or fall back with only a proven notice", () => {
+  assertEquals(rememberedProjectAction(), { kind: "select" });
+  assertEquals(rememberedProjectAction("selected"), { kind: "select" });
+  for (const reason of ["unproven", "ownerUnavailable"] as const) {
+    assertEquals(rememberedProjectAction(reason), { kind: "retain" });
+  }
+  for (const reason of ["closed", "notOpened"] as const) {
+    assertEquals(rememberedProjectAction(reason), { kind: "fallback" });
+  }
+  assertEquals(rememberedProjectAction("deleted"), {
+    kind: "fallback",
+    notice: "The remembered session was deleted",
+  });
+  assertEquals(rememberedProjectAction("outOfProject"), {
+    kind: "fallback",
+    notice: "The remembered session is in another project",
+  });
 });

@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Harness } from "@otk/harness";
-import { type OtkDb, type Prefs, Requests } from "@otk/store";
+import {
+  type OtkDb,
+  type Prefs,
+  Requests,
+  SessionOwners,
+  StorageFailure,
+} from "@otk/store";
 import {
   type DiagnosticSink,
   type Preferences,
@@ -9,91 +15,228 @@ import {
 import { AuthState } from "./auth/state.ts";
 import type { ServiceConfig } from "./config/schema.ts";
 import { IndexStore } from "./index/store.ts";
+import { OwnershipMap } from "./index/ownership.ts";
 import { Connections } from "./ws/connections.ts";
-import type { FrameSource } from "./ws/connections.ts";
+import type { ConnectionRequests, FrameSource } from "./ws/connections.ts";
 import type { RpcRegistry } from "./ws/registry.ts";
 import { bind } from "./http/server.ts";
+import { servedBuild } from "./http/served-build.ts";
 import { diagnosticsLog } from "./diagnostics-log.ts";
+import { operationDiagnostic, publicFailure } from "./requests/failures.ts";
 import type { SectionObserver } from "./diagnostics.ts";
 import { RequestCoordinator } from "./requests/coordinator.ts";
 import { BootstrapRequests } from "./http/bootstrap.ts";
 import { clientRequestPolicy } from "./config/schema.ts";
+import { StorageFeature } from "./features/storage.ts";
+import { StorageRequests } from "./requests/storage.ts";
 import type { TerminalSockets } from "./terminals/mux.ts";
+import type { InlineImages } from "./files/inline-images.ts";
+import type { InstanceRegistry, InstanceRuntime } from "./instances.ts";
+import type { RequestHandles } from "./features/request-handles.ts";
+import type { PageSeed } from "./http/static.ts";
+import type { HeldTranscriptWindow } from "./features/held-transcripts.ts";
+import type { WebSocketPeerTransport } from "./peers/websocket.ts";
+import type { StartupPhase } from "./startup-phases.ts";
+import { heldOperation, rawHeldContent } from "./held-transcript-input.ts";
 
 export interface CoreOptions {
   cfg: ServiceConfig;
-  backend: Harness;
+  instances: InstanceRegistry;
   store: OtkDb;
   prefs: Prefs<Preferences>;
   rpc: RpcRegistry;
   staticRoot: string;
+  pageSeed?: PageSeed;
   index?: IndexStore;
+  ownership?: OwnershipMap;
   sources?: readonly FrameSource[];
+  requestHandles?: RequestHandles;
+  heldTranscripts?: HeldTranscriptWindow;
+  bindRequestEffects?(coordinator: RequestCoordinator, principal: string): void;
+  wakeRequestEffects?(harnessID: string, generation: string): void;
+  requestStorageRecovered?(): void;
+  projectOrder?: ConnectionRequests["projectOrder"];
+  programs?: ConnectionRequests["programs"];
   diagnostics?: SectionObserver;
   diagnostic?: DiagnosticSink;
   signal?: AbortSignal;
   requested?: () => void;
+  phase?: StartupPhase;
   terminals?: TerminalSockets;
+  inlineImages?: InlineImages;
+  peerTransport?: WebSocketPeerTransport;
+  bindInstanceLifecycle?(lifecycle: {
+    attach(instance: InstanceRuntime): Promise<void>;
+    publish(instance: InstanceRuntime): void;
+  }): void;
+  stopInstanceAdmission?(): Promise<void>;
 }
 export interface CoreServer {
   server: Deno.HttpServer<Deno.NetAddr>;
+  instances: InstanceRegistry;
+  /** Compatibility projection of the single instance, not a second owner. */
   backend: Harness;
   index: IndexStore;
+  ownership: OwnershipMap;
   connections: Connections;
   requests: RequestCoordinator;
   stop(): Promise<void>;
 }
-/** Bind the backend to the same authoritative index and live transport. */
-function startBackend(
-  backend: Harness,
+/** Bind a publisher's identity and lifetime before handing its sink to native code. */
+export function startInstance(
+  instance: InstanceRuntime,
   index: IndexStore,
-  connections: Connections,
-  sources: readonly import("./ws/connections.ts").FrameSource[] = [],
+  ownership: OwnershipMap,
+  connections:
+    & Pick<
+      Connections,
+      | "broadcast"
+      | "content"
+      | "publishHarness"
+      | "connection"
+      | "transcriptInvalidated"
+    >
+    & Partial<Pick<Connections, "instanceConnection">>,
+  sources: readonly FrameSource[] = [],
+  allowUnownedRetained = false,
+  requestHandles?: RequestHandles,
+  requests?: Pick<RequestCoordinator, "wake">,
+  held?: HeldTranscriptWindow,
 ): Promise<void> {
+  const admission = ownership.scope(instance.publication());
+  const view = index.scoped(admission);
+  const { active, allows, claim, instanceID } = admission;
+  const allowRelated = (event: import("@otk/protocol").ContentOp) => {
+    const related = event.op === "task.progress"
+      ? event.childSessionID
+      : event.op === "permission.upsert" || event.op === "question.upsert"
+      ? event.request.sessionID
+      : event.op === "form.upsert" && event.request.owner.kind === "session"
+      ? event.request.owner.sessionID
+      : event.op === "permission.remove" || event.op === "question.remove"
+      ? event.sessionID
+      : undefined;
+    return !related || allows(related);
+  };
+  if (held) {
+    instance.transcript?.bindRetention((id, input, existing) => {
+      if (!active()) return;
+      try {
+        if (!allowRelated(heldOperation(input))) return;
+        if (existing ? admission.owns(id) : claim(id)) {
+          held.content({ instanceID, sessionID: id }, input, existing);
+        }
+      } catch (error) {
+        // The store has already reported loss of durable availability. It
+        // must not abort a timer, a disconnect or the final browser tail.
+        if (!(error instanceof StorageFailure)) throw error;
+      }
+    });
+  }
+  const retained = (values: readonly string[]) =>
+    [...new Set(values)].filter(
+      (id) =>
+        admission.owns(id) ||
+        allowUnownedRetained && ownership.get(id) === undefined,
+    );
   let authoritySupplied = false;
-  return backend.core.start({
-    index,
-    retainedSessions: sources.flatMap((source) => source.retained?.() ?? []),
-    error: (value) => connections.broadcast({ t: "error", ...value }),
+  const wakeWhenReady = () => {
+    if (instance.nativeReady) {
+      requests?.wake(instanceID, instance.providerGeneration);
+    }
+  };
+  return instance.start({
+    index: view,
+    get retainedSessions() {
+      return retained(sources.flatMap((source) => source.retained?.() ?? []));
+    },
+    retainedTerminalSessions: retained(
+      sources.flatMap((source) => source.retainedTerminals?.() ?? []),
+    ),
+    error: (value) => {
+      if (active()) connections.broadcast({ t: "error", ...value });
+    },
+    capabilitiesChanged: () => {
+      if (active()) connections.publishHarness(instanceID);
+    },
     connection: (state) => {
-      if (state !== "connected") index.projectAuthority("stale");
-      connections.connection(state);
+      if (!active()) return;
+      instance.connectionState = state;
+      connections.instanceConnection?.(instanceID, state);
+      if (state !== "connected") index.projectAuthority("stale", instanceID);
+      if (index.defaultInstance === instanceID) connections.connection(state);
+      wakeWhenReady();
     },
     projectAuthority: (value) => {
+      if (!active()) return;
       authoritySupplied = true;
-      index.projectAuthority(value);
+      index.projectAuthority(value, instanceID);
     },
-    projectSeeds: (values) => index.projectSeeds(values),
-    indexReset: (entries) => index.resetMetadata(entries),
-    indexUpsert: (entry) => index.upsertMetadata(entry),
-    indexRemove: (id) => index.remove(id),
-    content: (id, event, clock) => connections.content(id, event, clock),
+    projectSeeds: (values) => {
+      if (active()) index.projectSeeds(values, instanceID);
+    },
+    projectMetadata: (project, source) =>
+      active() && index.projectMetadata(project, source, instanceID),
+    indexReset: view.resetMetadata,
+    indexUpsert: view.upsertMetadata,
+    indexRemove: view.remove,
+    content: (id, event, clock) => {
+      if (!active()) return;
+      if (allowRelated(event) && claim(id)) {
+        // Standalone producers can supply full native records directly. Even
+        // there, neither a numbered suffix nor its projected part is a body.
+        if (held && !instance.transcript && event.op !== "part.blocks") {
+          const input = rawHeldContent(event);
+          if (input) held.content({ instanceID, sessionID: id }, input);
+        }
+        for (const source of sources) source.content?.(id, event);
+        connections.content(
+          id,
+          requestHandles?.content(admission, event) ?? event,
+          clock,
+        );
+      }
+    },
+    heldContent: (id, event) => {
+      if (!held || !active() || !allowRelated(event) || !admission.owns(id)) {
+        return;
+      }
+      if (instance.transcript) instance.transcript.retain(id, event);
+      else {
+        const input = rawHeldContent(event);
+        if (input) held.content({ instanceID, sessionID: id }, input, true);
+      }
+    },
+    heldRepair: (id, target) => {
+      if (active() && admission.owns(id)) {
+        held?.invalidate({ instanceID, sessionID: id }, target);
+      }
+    },
     bootstrapComplete: () => {
-      if (!authoritySupplied) index.projectAuthority("current");
+      if (!active()) return;
+      instance.inventoryComplete();
+      if (!authoritySupplied) index.projectAuthority("current", instanceID);
       connections.broadcast({ t: "bootstrap.complete" });
     },
-    invalidate: (value) =>
-      connections.broadcast({ t: "transcript.invalidated", ...value }),
-  });
+    invalidate: (value) => {
+      if (active()) connections.transcriptInvalidated(admission, value);
+    },
+  }).then(wakeWhenReady);
 }
-/** Application composition supplies a backend, registrations, store and assets. */
+/** Takes ownership of the instance resources, sources and store on entry, even if startup fails. */
 export async function startCore(options: CoreOptions): Promise<CoreServer> {
-  const { cfg, backend, store, prefs, rpc, staticRoot } = options;
-  const diagnostic = options.diagnostic ?? diagnosticsLog(cfg.log.level);
-  const index = options.index ?? new IndexStore();
-  const requests = new RequestCoordinator({
-    registry: rpc,
-    receipts: new Requests(store),
-    policy: cfg.requests,
-    diagnostic: (id, cause) => diagnostic("warn", `request ${id}`, cause),
-  });
+  const { cfg, instances, store, prefs, rpc, staticRoot } = options;
+  const instance = instances.default;
+  const sources = [...options.sources ?? []];
+  let requests: RequestCoordinator | undefined;
   let bootstrap: BootstrapRequests | undefined;
   let maintenance: ReturnType<typeof setInterval> | undefined;
   let connections: Connections | undefined,
     server: Deno.HttpServer<Deno.NetAddr> | undefined;
   let stopping: Promise<void> | undefined;
-  const stop = (): Promise<void> =>
-    stopping ??= Promise.resolve().then(async () => {
+  const stop = (): Promise<void> => {
+    for (const owner of instances.values()) owner.retirePublications();
+    return stopping ??= Promise.resolve().then(async () => {
       const errors: unknown[] = [];
       clearInterval(maintenance);
       const attempt = async (release: () => unknown) => {
@@ -104,18 +247,24 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
         }
       };
       if (connections) await attempt(() => connections!.close());
-      else {for (const source of options.sources ?? []) {
+      else {
+        for (const source of sources) {
           await attempt(() => source.close?.());
-        }}
-      await attempt(() => requests.stop());
+        }
+      }
+      // Cancel and join in-flight profile materialization before taking the
+      // final registry snapshot. Registered native lifetimes detach below.
+      await attempt(() => options.stopInstanceAdmission?.());
+      await attempt(() => requests?.stop());
       if (bootstrap) await attempt(() => bootstrap!.stop());
-      await attempt(() => backend.core.stop());
+      for (const owner of instances.values()) await attempt(() => owner.stop());
       if (server) await attempt(() => server!.shutdown());
       await attempt(() => store.close());
       if (errors.length) {
         throw new AggregateError(errors, "Service cleanup failed");
       }
     });
+  };
   const cancelled = () => {
     void stop().catch(() => {});
   };
@@ -126,10 +275,92 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
   };
   options.signal?.addEventListener("abort", cancelled, { once: true });
   try {
+    const backend = instance.harness;
+    const diagnostic = options.diagnostic ?? diagnosticsLog(cfg.log.level);
+    const index = options.index ?? new IndexStore();
+    const ownership = options.ownership ??
+      new OwnershipMap(new SessionOwners(store), diagnostic);
+    index.bindProjectOwners(ownership, instance.descriptor.id);
+    // The index's accepted lifetime change opens or closes a held generation:
+    // a deletion fences old reads and writes, an authoritative resurrection
+    // opens a new generation instead of reusing the old one.
+    const stopTranscriptObservation = index.observe(
+      function observeTranscriptTerminal(entry, previous) {
+        const held = options.heldTranscripts;
+        const deleted = !!entry.deleted;
+        const deletionChanged = deleted !== !!previous?.deleted;
+        const idle = !deleted && previous && !previous.deleted &&
+          entry.status === "idle" && entry.activityAuthority === "current" &&
+          (previous.status !== "idle" ||
+            previous.activityAuthority !== "current");
+        const terminal = deleted && deletionChanged
+          ? "deleted"
+          : idle
+          ? "idle"
+          : undefined;
+        // An accepted live row is also native evidence that the session
+        // exists: it reopens a session native had called missing.
+        const reopened = !!held && !deleted && !deletionChanged &&
+          held.directory.isMissing(entry.id);
+        if (!terminal && (!held || !deletionChanged) && !reopened) return;
+        const instanceID = ownership.get(entry.id);
+        if (instanceID === undefined) return;
+        // Number the last trusted text before deleting the held copy or
+        // allowing the index to enqueue the accepted terminal change.
+        if (
+          terminal && (entry.owner === undefined || entry.owner === instanceID)
+        ) {
+          instances.get(instanceID)?.observeSessionTerminal(entry.id, terminal);
+        }
+        if (held && deletionChanged) {
+          const key = { instanceID, sessionID: entry.id };
+          if (deleted) held.store.purge(key);
+          else held.directory.accept(key, false);
+        } else if (held && reopened) {
+          held.directory.found({ instanceID, sessionID: entry.id });
+        }
+      },
+    );
+    sources.push({ listen: () => () => {}, close: stopTranscriptObservation });
+    rpc.bindSessions(instances, ownership);
+    if (options.heldTranscripts) {
+      rpc.bindDirectory(options.heldTranscripts.directory);
+    }
+    const coordinator = requests = new RequestCoordinator({
+      registry: rpc,
+      receipts: new StorageRequests(new Requests(store)),
+      policy: cfg.requests,
+      diagnostic: (id, cause, method) =>
+        operationDiagnostic(diagnostic, method ?? "request", id, cause),
+    });
+    sources.push(
+      new StorageFeature(
+        store.availability,
+        cfg.requests.livenessms,
+        () => {
+          // These facts reached the index before a store-backed observer failed.
+          // Replay its ordinary projection boundary without inventing inventory.
+          index.resetMetadata(
+            index.snapshotEntries().map(({ digest: _digest, ...metadata }) =>
+              metadata
+            ),
+          );
+        },
+        () => {
+          coordinator.storageRecovered();
+          options.requestStorageRecovered?.();
+        },
+      ),
+    );
+    const identity = {
+      build: await servedBuild(staticRoot),
+      instance: crypto.randomUUID(),
+    };
     check();
-    const auth = new AuthState(cfg);
     const listener = bind(cfg, undefined, diagnostic, options.requested);
     server = listener.server;
+    options.phase?.("port-bound");
+    const auth = new AuthState(cfg, server.addr.port);
     const transport = connections = new Connections(
       backend,
       index,
@@ -138,33 +369,111 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       rpc,
       cfg.messages,
       {
-        coordinator: requests,
+        coordinator,
+        diagnostic: (operation, id, cause) =>
+          operationDiagnostic(diagnostic, operation, id, cause),
+        server: identity,
         identity: () => cfg.auth.username.toLowerCase() || "local",
         policy: clientRequestPolicy(cfg),
         helloms: cfg.connection.helloms,
         attachments: cfg.attachments,
         requested: options.requested,
+        phase: options.phase,
+        projectOrder: options.projectOrder,
+        programs: options.programs,
       },
-      options.sources,
+      sources,
       options.diagnostics,
     );
-    await startBackend(backend, index, transport, options.sources);
-    check();
-    await requests.start();
+    const readiness: Pick<RequestCoordinator, "wake"> = {
+      wake(harnessID, generation) {
+        coordinator.wake(harnessID, generation);
+        options.wakeRequestEffects?.(harnessID, generation);
+      },
+    };
+    const starts = new Map<InstanceRuntime, Promise<void>>();
+    const attach = (owner: InstanceRuntime): Promise<void> => {
+      const existing = starts.get(owner);
+      if (existing) return existing;
+      if (stopping) {
+        return Promise.reject(new StoppedError("Instance admission stopped"));
+      }
+      const id = owner.descriptor.id;
+      const starting = Promise.resolve().then(() => {
+        if (stopping) throw new StoppedError("Instance admission stopped");
+        transport.instanceConnection(id, "connecting");
+        return startInstance(
+          owner,
+          index,
+          ownership,
+          transport,
+          sources,
+          false,
+          options.requestHandles,
+          readiness,
+          options.heldTranscripts,
+        );
+      }).catch(async (cause) => {
+        if (stopping) return;
+        const failure = publicFailure(
+          cause,
+          (key, error) =>
+            operationDiagnostic(diagnostic, "instance.attach", key, error),
+          { actionLabel: "Attaching execution instance" },
+        );
+        owner.container = { status: "error", failure };
+        coordinator.settleNativeUnavailable(id);
+        transport.instanceConnection(id, "reconnecting");
+        await owner.stop().catch((error) =>
+          operationDiagnostic(
+            diagnostic,
+            "instance.detach",
+            crypto.randomUUID(),
+            error,
+          )
+        );
+      });
+      starts.set(owner, starting);
+      return starting;
+    };
+    options.bindInstanceLifecycle?.({
+      attach,
+      publish: (owner) => {
+        const id = owner.descriptor.id;
+        transport.publishHarness(id);
+        if (owner.nativeReady) readiness.wake(id, owner.providerGeneration);
+        else if (owner.nativeUnavailable()) {
+          coordinator.settleNativeUnavailable(id);
+        }
+      },
+    });
+    await coordinator.start();
+    options.bindRequestEffects?.(
+      coordinator,
+      cfg.auth.username.toLowerCase() || "local",
+    );
+    options.phase?.("request-recovery-complete");
     check();
     bootstrap = new BootstrapRequests({
       cfg,
       auth,
       backend,
       store,
-      window: () => requests.window(),
-      diagnostic: (id, cause) =>
-        diagnostic("warn", `bootstrap request ${id}`, cause),
+      window: () => coordinator.window(),
+      diagnostic: (id, cause, method) =>
+        operationDiagnostic(diagnostic, method ?? "bootstrap", id, cause),
     });
     await bootstrap.start();
+    options.phase?.("auth-bootstrap-complete");
     check();
     maintenance = setInterval(
-      () => requests.maintenance(),
+      () => {
+        try {
+          coordinator.maintenance();
+        } catch (error) {
+          diagnostic("warn", "request maintenance", error);
+        }
+      },
       cfg.requests.livenessms,
     );
     await listener.handle({
@@ -174,20 +483,59 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       backend,
       connections: transport,
       staticRoot,
+      pageSeed: options.pageSeed,
+      ...identity,
       terminals: options.terminals,
+      inlineImages: options.inlineImages,
+      peerTransport: options.peerTransport,
+      operationDiagnostic: (operation, id, cause) =>
+        operationDiagnostic(diagnostic, operation, id, cause),
     });
+    options.phase?.("routes-listening");
     check();
+    await startInstance(
+      instance,
+      index,
+      ownership,
+      transport,
+      sources,
+      instances.size === 1,
+      options.requestHandles,
+      readiness,
+      options.heldTranscripts,
+    );
+    check();
+    options.phase?.("default-adapter-started");
+    // These attach-only probes cannot start a stopped container. Their errors
+    // stay on the affected roster entry and never abort the default service.
+    if (options.bindInstanceLifecycle) {
+      await Promise.all(
+        [...instances.values()].filter((owner) => owner !== instance).map(
+          attach,
+        ),
+      );
+    }
+    check();
+    options.phase?.("secondary-attach-complete");
     return {
       server,
+      instances,
       backend,
       index,
+      ownership,
       connections: transport,
-      requests,
+      requests: coordinator,
       stop,
     };
   } catch (error) {
     try {
-      await stop();
+      try {
+        if (instance.status === "failed") {
+          requests?.settleNativeUnavailable(instance.descriptor.id);
+        }
+      } finally {
+        await stop();
+      }
     } catch (cleanup) {
       throw new AggregateError(
         [error, cleanup],

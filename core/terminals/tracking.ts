@@ -4,6 +4,9 @@ import type { ProcessInfo } from "./frames.ts";
 import { terminalOwner, terminalRunning } from "./ownership.ts";
 
 export interface TerminalCounts {
+  /** Live owned PTYs, including shells waiting for input. */
+  ownedSessions: ReadonlyMap<string, number>;
+  /** Foreground work only, for session and checkout dependencies. */
   sessions: ReadonlyMap<string, number>;
   checkouts: ReadonlyMap<string, number>;
 }
@@ -36,7 +39,12 @@ export class TerminalTracking {
   #listeners = new Set<(change: TerminalChange) => void>();
   #processes: readonly ProcessInfo[] = [];
   #owners = new Map<string, readonly string[]>();
-  #counts: TerminalCounts = { sessions: new Map(), checkouts: new Map() };
+  #runningBySession = new Map<string, number[]>();
+  #counts: TerminalCounts = {
+    ownedSessions: new Map(),
+    sessions: new Map(),
+    checkouts: new Map(),
+  };
   #pending?: Promise<void>;
   #cancel?: () => void;
   #revision = 0;
@@ -55,6 +63,9 @@ export class TerminalTracking {
   }
   owners(directory: string): readonly string[] {
     return this.#owners.get(directory) ?? [];
+  }
+  runningIDs(sessionID: string): readonly number[] {
+    return this.#runningBySession.get(sessionID) ?? [];
   }
   listen(listener: (change: TerminalChange) => void): () => void {
     this.#listeners.add(listener);
@@ -75,10 +86,20 @@ export class TerminalTracking {
     this.#cancel = undefined;
     this.#processes = [];
     this.#owners.clear();
-    this.#publish({ sessions: new Map(), checkouts: new Map() });
+    this.#runningBySession.clear();
+    this.#publish({
+      ownedSessions: new Map(),
+      sessions: new Map(),
+      checkouts: new Map(),
+    });
   }
   #publish(next: TerminalCounts): void {
-    const changedSessions = changed(this.#counts.sessions, next.sessions);
+    const changedSessions = [
+      ...new Set([
+        ...changed(this.#counts.ownedSessions, next.ownedSessions),
+        ...changed(this.#counts.sessions, next.sessions),
+      ]),
+    ];
     const changedCheckouts = changed(this.#counts.checkouts, next.checkouts);
     this.#counts = next;
     if (!changedSessions.length && !changedCheckouts.length) return;
@@ -110,10 +131,12 @@ export class TerminalTracking {
           if (reply.type !== "processes") {
             throw new Error("Expected daemon process list");
           }
-          const sessions = new Map<string, number>(),
+          const ownedSessions = new Map<string, number>(),
+            sessions = new Map<string, number>(),
             checkouts = new Map<string, number>();
           const processes: ProcessInfo[] = [];
           const owners = new Map<string, Set<string>>();
+          const running = new Map<string, number[]>();
           for (let i = 0; i < reply.processes.length; i++) {
             if (i && i % this.batch === 0) {
               await new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -126,8 +149,17 @@ export class TerminalTracking {
               owner = terminalOwner(process.group_id);
             if (!owner || process.mode !== "pty") continue;
             processes.push(process);
+            if (process.lifecycle.status === "running") {
+              ownedSessions.set(
+                owner.session,
+                (ownedSessions.get(owner.session) ?? 0) + 1,
+              );
+            }
             if (!terminalRunning(process)) continue;
-            sessions.set(owner.session, (sessions.get(owner.session) ?? 0) + 1);
+            const idsForSession = running.get(owner.session) ?? [];
+            idsForSession.push(process.id);
+            running.set(owner.session, idsForSession);
+            sessions.set(owner.session, idsForSession.length);
             checkouts.set(owner.dir, (checkouts.get(owner.dir) ?? 0) + 1);
             const ids = owners.get(owner.dir) ?? new Set<string>();
             ids.add(owner.session);
@@ -138,10 +170,11 @@ export class TerminalTracking {
             revision === this.#revision
           ) {
             this.#processes = processes;
+            this.#runningBySession = running;
             this.#owners = new Map(
               [...owners].map(([directory, ids]) => [directory, [...ids]]),
             );
-            this.#publish({ sessions, checkouts });
+            this.#publish({ ownedSessions, sessions, checkouts });
           }
         } catch (cause) {
           if (!signal.aborted && daemon === this.#daemon && !this.#stopped) {

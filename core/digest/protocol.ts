@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { DigestPolicy, DirtySession } from "@otk/harness";
+import type { DigestPolicy, DigestScope, DirtySession } from "@otk/harness";
 import type {
   DigestDelta,
   SessionMetadata,
@@ -17,6 +17,7 @@ export type ProviderReadCommand = {
     input: ProviderReadKinds[K]["input"];
     priority: ProviderReadOptions["priority"];
     optional?: boolean;
+    promotable?: boolean;
   };
 }[keyof ProviderReadKinds];
 export type ProviderReadResult = {
@@ -51,6 +52,7 @@ export type ToWorker =
   & (
     | {
       t: "start";
+      instance?: string;
       provider: string;
       statePath: string;
       native: DigestNativeConfig;
@@ -58,12 +60,15 @@ export type ToWorker =
       since: number;
       connection?: number;
       diagnostics?: boolean;
+      storageRecovery?: true;
     }
     | { t: "catalog"; connection: number }
+    | { t: "retained.list"; input: import("@otk/protocol").SessionListInput }
     | { t: "projects"; connection: number; directory?: string }
     | { t: "hydrate"; sessions: string[]; retained?: boolean }
     | ProviderReadCommand
     | { t: "read.cancel" }
+    | { t: "read.promote" }
     | { t: "dirty"; connection: number; sessions: DirtySession[] }
     | {
       t: "deleted";
@@ -74,14 +79,11 @@ export type ToWorker =
         metadata?: SessionMetadata;
       }[];
     }
-    | {
+    | (DigestScope & {
       t: "scope";
       owner: string;
-      directory?: string;
-      sessions: string[];
-      pendingPage?: boolean;
       released?: boolean;
-    }
+    })
     | { t: "interactive"; owner: string; active: boolean }
     | { t: "requested"; elapsed: number }
     | { t: "detail"; sessionID: string; turnID: string }
@@ -102,7 +104,7 @@ export type ToWorker =
     }
     | { t: "credit"; publications: number; workms?: number }
     | { t: "cancel"; request: number }
-    | { t: "native.acquire" }
+    | { t: "native.acquire"; lane: import("@otk/harness").NativeReadLane }
     | { t: "native.release"; request: number }
     | { t: "stop" }
   );
@@ -137,6 +139,7 @@ export type FromWorker =
     | ({ t: "digest" } & DigestWorkerValue)
     | { t: "digests"; values: DigestWorkerValue[] }
     | { t: "progress"; values: import("@otk/protocol").ProgressFacts[] }
+    | { t: "storage"; state: import("@otk/store").StorageStatus }
     | {
       t: "detail";
       sessionID: string;
@@ -148,6 +151,7 @@ export type FromWorker =
       aggregation?: TurnUsageSnapshot["aggregation"];
       calls: TurnUsageSnapshot["calls"];
     }
+    | { t: "retained.list"; items: SessionMetadata[] }
     | ({ t: "pressure" } & DigestPressure)
     | {
       t: "error";

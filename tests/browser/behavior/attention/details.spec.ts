@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -14,10 +15,11 @@ test(
       b = await seed(state, "Review exact permission targets");
     await openSession(state, page, a.id);
     await focusNotifications(page);
-    await page.locator("textarea[name=prompt]").fill("Keep this unsent draft");
+    await promptBox(page).fill("Keep this unsent draft");
     const compare = async (kind: string, target: string) => {
       const note = page.locator(toast(b.id));
       await expect(note).toContainText("Allow once");
+      await note.getByRole("button", { name: "Details", exact: true }).click();
       const summary = note.locator(".otk-permission-summary");
       await expect(summary).toContainText(kind);
       await expect(summary).toContainText(target);
@@ -29,16 +31,14 @@ test(
             getComputedStyle(s).position === "static";
         }),
       ).toBe(true);
-      await note.locator(".otk-toast-actions button").first().click();
+      await note.locator("button.otk-toast-target").click();
       await expect(page).toHaveURL(new RegExp(`${b.id}$`));
       await expect(page.locator(".otk-permission-dock .otk-permission-summary"))
         .toContainText(target);
       await expect(page.locator(".otk-permission-dock .otk-permission-summary"))
         .toContainText(kind);
       await openSession(state, page, a.id);
-      await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-        "Keep this unsent draft",
-      );
+      await expectPrompt(promptBox(page), "Keep this unsent draft");
     };
     const answer = async (value: "once" | "reject") => {
       const [pending] = await state.product("permission.list", {

@@ -1,46 +1,98 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { InboxModel } from "./inbox.ts";
-import type { ClientTabs } from "./tabs.ts";
 import type { IntentGroup, RequestOptions } from "./requests.ts";
-import type { RequestOrigin } from "@otk/protocol";
+import type { OutboxWriteReceipt, RequestOrigin } from "@otk/protocol";
+import { refusedSend, type SendOutcome } from "./send-outcome.ts";
+import type { DraftSendCapture } from "./drafts.ts";
+import { reportDiagnostic, sendDiagnostic } from "./diagnostics.ts";
 
-/** Every session submission, independent of its mode-specific transport. */
+/** The ledger's receipt for one admitted intent. */
+export type SubmissionResult = { outbox: OutboxWriteReceipt } | null;
+
+/** Every composer send's admission into the Prompt Ledger: one target check,
+ * request intent, lifetime and bookkeeping, whatever the input kind. */
 export interface SessionSubmission {
-  <T>(
-    action: (options?: RequestOptions) => Promise<T>,
+  (
+    action: (
+      options: RequestOptions | undefined,
+      dispatch: () => void,
+      messageID: string,
+    ) => Promise<SubmissionResult>,
+    messageID: string,
     origin?: RequestOrigin,
-  ): Promise<T>;
+    capture?: DraftSendCapture,
+  ): Promise<SendOutcome>;
 }
 
-/** Bind identity and owners before asynchronous admission; never read selection. */
+/** A ledger receipt means OTK has the intent; anything else did not land. */
+export function ledgerOutcome(
+  messageID: string,
+  result: SubmissionResult,
+): SendOutcome {
+  return result?.outbox?.messageID === messageID
+    ? { kind: "accepted", messageID }
+    : {
+      kind: "refused",
+      reason: "OTK did not acknowledge the prompt.",
+    };
+}
+
+/** Bind identity and owners before asynchronous admission; never read
+ * selection. Child identities carry no window: the request owner binds the
+ * current welcome at dispatch. */
 export function createSessionSubmission({
   sessionID,
   directory,
   inbox,
-  tabs,
   wrap,
   group,
+  beforeDispatch,
+  report = (error) => console.debug("Send bookkeeping", error),
 }: {
   sessionID: string;
   directory(): Promise<string>;
-  inbox: Pick<InboxModel, "act">;
-  tabs(directory: string): Pick<ClientTabs, "send">;
+  inbox: Pick<InboxModel, "visit">;
+  beforeDispatch?(): void;
+  report?(error: unknown): void;
   /** Session-owned completion lifetime around the same real admission port. */
-  wrap?: SessionSubmission;
+  wrap?<T>(action: () => Promise<T>, capture?: DraftSendCapture): Promise<T>;
+  /** The request intent; a consumer without one admits without it. */
   group?(): IntentGroup;
 }): SessionSubmission {
-  const admit: SessionSubmission = async (action, origin = "composer") => {
-    const intent = group?.();
-    const promotion = intent?.options("promote", sessionID);
-    const send = { ...intent?.options("send", sessionID), origin };
-    const visit = intent?.options("visit", sessionID);
-    const project = await directory();
-    return await tabs(project).send(
-      sessionID,
-      () => inbox.act(project, () => action(send), visit),
-      promotion,
+  return (action, messageID, origin = "composer", capture) => {
+    const run = async (): Promise<SubmissionResult> => {
+      const intent = group?.();
+      const send = {
+        ...intent?.options("send", sessionID),
+        origin,
+        presentation: "delivery-result" as const,
+      };
+      const visit = intent?.options("visit", sessionID);
+      const trace = {
+        activation: capture?.activation,
+        messageID,
+        request: send.intent?.key,
+      };
+      const result = await action(send, () => {
+        beforeDispatch?.();
+        sendDiagnostic("dispatch", trace);
+      }, messageID);
+      sendDiagnostic("receipt", {
+        ...trace,
+        state: result?.outbox.state.phase ?? "unconfirmed",
+      });
+      // Project recency bookkeeping only; native admission already has its
+      // captured session identity, including when the index is cold.
+      void Promise.resolve().then(directory).then(
+        (path) => inbox.visit(path, visit),
+      ).catch((error) => reportDiagnostic(report, error));
+      return result;
+    };
+    // A refusal before or during admission is a closed outcome, never an
+    // escaped rejection.
+    return (wrap ? wrap(run, capture) : run()).then(
+      (result) => ledgerOutcome(messageID, result),
+      refusedSend,
     );
   };
-  return (action, origin) =>
-    wrap ? wrap(() => admit(action, origin)) : admit(action, origin);
 }

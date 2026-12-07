@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { decodeBase64, encodeBase64 } from "@std/encoding/base64";
-import { isSessionID } from "@otk/protocol";
+import {
+  isSessionID,
+  OperationFailure,
+  type PublicFailure,
+  type SignInTerminal,
+} from "@otk/protocol";
 import type { TerminalHost } from "./host.ts";
 import {
   type DaemonConnection,
@@ -8,7 +13,11 @@ import {
   type PtyDaemon,
 } from "./daemon.ts";
 import type { Response } from "./frames.ts";
-import { terminalOwner } from "./ownership.ts";
+import {
+  terminalInScope,
+  terminalOwner,
+  type TerminalScope,
+} from "./ownership.ts";
 import {
   TERMINAL_INPUT_MAX,
   TERMINAL_SOCKET_HIGH,
@@ -25,6 +34,7 @@ type RelayDaemon = Pick<
 export interface TerminalRelayHost {
   daemon(): Promise<RelayDaemon>;
   onGone: TerminalHost["onGone"];
+  signInGroup?: TerminalHost["signInGroup"];
 }
 const CHUNK = 16 * 1024;
 const CHANNEL_BUDGET = 256 * 1024;
@@ -34,10 +44,40 @@ const encoder = new TextEncoder();
 type Control = Record<string, unknown>;
 type Item = { data: string | Uint8Array; size: number; final?: boolean };
 type Interaction = { run: () => Promise<void>; release: () => void };
+type ResolveScope = (
+  session: string,
+  signal: AbortSignal,
+) => Promise<TerminalScope>;
+type AttachFailure = (cause: unknown) => PublicFailure;
+type AttachOwner = { session: string } | { signIn: SignInTerminal };
+
+export function terminalAttachOwner(message: Control): AttachOwner {
+  const { session, terminal, signIn } = message;
+  if (
+    typeof terminal !== "string" || !/^[1-9][0-9]*$/.test(terminal) ||
+    !Number.isSafeInteger(Number(terminal))
+  ) throw new Error("Attach identity");
+  if (signIn && typeof signIn === "object" && session === undefined) {
+    const { instance, token } = signIn as Record<string, unknown>;
+    if (
+      typeof instance === "string" && instance.length > 0 &&
+      instance.length <= 512 &&
+      typeof token === "string" && /^[a-f0-9-]{36}$/.test(token)
+    ) {
+      return { signIn: { instance, token, id: terminal } };
+    }
+  }
+  if (
+    signIn === undefined && typeof session === "string" &&
+    session.length <= 512 && isSessionID(session)
+  ) return { session };
+  throw new Error("Attach identity");
+}
+
 interface Channel {
   ch: number;
   id: number;
-  session: string;
+  owner: AttachOwner;
   attachment: string;
   cols: number;
   rows: number;
@@ -65,10 +105,8 @@ export class TerminalMux implements TerminalSockets {
   #stopped = false;
   constructor(
     private host: TerminalRelayHost,
-    private directory: (
-      sessionID: string,
-      signal: AbortSignal,
-    ) => Promise<string>,
+    private scope: ResolveScope,
+    private failure?: AttachFailure,
   ) {
     this.#unlisten = host.onGone(() => {
       for (const relay of this.#sockets) relay.gone();
@@ -82,8 +120,9 @@ export class TerminalMux implements TerminalSockets {
     const relay = new Relay(
       socket,
       this.host,
-      this.directory,
+      this.scope,
       () => this.#sockets.delete(relay),
+      this.failure,
     );
     this.#sockets.add(relay);
   }
@@ -110,11 +149,9 @@ class Relay {
   constructor(
     private socket: WebSocket,
     private host: TerminalRelayHost,
-    private directory: (
-      sessionID: string,
-      signal: AbortSignal,
-    ) => Promise<string>,
+    private scope: ResolveScope,
     private closed: () => void,
+    private failure?: AttachFailure,
   ) {
     socket.binaryType = "arraybuffer";
     socket.onmessage = (event) => {
@@ -230,12 +267,7 @@ class Relay {
     if (!positive(ch, 0xffffffff)) throw new Error("Channel number");
     if (message.t === "attach") {
       if (this.#used.has(ch)) throw new Error("Channel reused");
-      if (
-        typeof message.session !== "string" || message.session.length > 512 ||
-        !isSessionID(message.session) || typeof message.terminal !== "string" ||
-        !/^[1-9][0-9]*$/.test(message.terminal) ||
-        !Number.isSafeInteger(Number(message.terminal))
-      ) throw new Error("Attach identity");
+      const owner = terminalAttachOwner(message);
       this.#used.add(ch);
       if (this.#channels.size >= 16) {
         this.#send({ t: "error", ch, code: "too-many" });
@@ -246,7 +278,7 @@ class Relay {
       const channel: Channel = {
         ch,
         id: Number(message.terminal),
-        session: message.session,
+        owner,
         attachment: crypto.randomUUID(),
         cols: 80,
         rows: 24,
@@ -272,7 +304,13 @@ class Relay {
             this.#close(1013, "Terminal ingress overloaded");
             return;
           }
-          this.#send({ t: "error", ch, code: "not-found" });
+          const failure = this.failure?.(cause);
+          this.#send({
+            t: "error",
+            ch,
+            code: "not-found",
+            ...(failure ? { failure } : {}),
+          });
           this.#remove(channel);
           this.#channels.delete(ch);
         }
@@ -380,10 +418,10 @@ class Relay {
     }
   }
   async #attach(channel: Channel): Promise<void> {
-    const directory = await this.directory(
-      channel.session,
-      channel.abort.signal,
-    );
+    const owner = channel.owner;
+    const scope = "session" in owner
+      ? await this.scope(owner.session, channel.abort.signal)
+      : undefined;
     const daemon = await this.host.daemon();
     if (!channel.active || !this.#open) return;
     channel.daemon = daemon;
@@ -393,9 +431,19 @@ class Relay {
     );
     if (
       metadata.type !== "process" ||
-      terminalOwner(metadata.process.group_id)?.dir !== directory ||
+      !("signIn" in owner
+        ? this.host.signInGroup?.(owner.signIn, daemon) ===
+          metadata.process.group_id
+        : terminalInScope(terminalOwner(metadata.process.group_id), scope!)) ||
       !metadata.process.pty
-    ) throw new Error("Terminal not found");
+    ) {
+      throw new OperationFailure(
+        "rejected",
+        "not-found",
+        new Error("Terminal is not in the requested terminal scope"),
+        { reason: "Terminal not found." },
+      );
+    }
     if (!channel.active || !this.#open) return;
     let connection = await this.#subscribe(channel, 0n);
     if (!connection) return;

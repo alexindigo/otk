@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import FeedbackStatus from "./FeedbackStatus.tsx";
+import { tooltip } from "./tooltip.ts";
+import type { ComponentProps } from "@solidjs/web";
 import "./ListPicker.css" with { type: "text" };
 import {
   createEffect,
@@ -12,22 +13,57 @@ import {
 import { isCancellation } from "@otk/protocol";
 import VirtualList, { type VirtualListControl } from "./VirtualList.tsx";
 import { pickerProjection } from "./picker-projection.ts";
-import Popover, { type PopoverControl } from "./surface/Popover.tsx";
+import Popover, {
+  type PopoverControl,
+  PopoverFace,
+} from "./surface/Popover.tsx";
 import { selection } from "./selection.ts";
 import SelectionContent from "./SelectionContent.tsx";
-import ControlValue from "./ControlValue.tsx";
-import { ChevronDownIcon } from "./ChromeIcons.tsx";
+import PickerTrigger from "./PickerTrigger.tsx";
+import SearchField from "./SearchField.tsx";
+
+const pickerClass = (extra?: string) => `otk-list-picker ${extra ?? ""}`;
+const triggerClass = (extra?: string) => `otk-control-trigger ${extra ?? ""}`;
+
+/** The trigger's intrinsic geometry without its interactive lifetime. */
+export function ListPickerFace(props: {
+  class?: string;
+  triggerClass?: string;
+  children: Element;
+}): Element {
+  return (
+    <PopoverFace
+      class={pickerClass(props.class)}
+      triggerClass={triggerClass(props.triggerClass)}
+    >
+      <PickerTrigger kind="list">{props.children}</PickerTrigger>
+    </PopoverFace>
+  );
+}
+
+export function PickerHeading(props: { children: Element }) {
+  return <h3 class="otk-picker-heading otk-control-label">{props.children}</h3>;
+}
+export function PickerStatus(
+  props: { children: Element; role?: "status" | "alert" },
+) {
+  return <div class="otk-picker-status" role={props.role}>{props.children}
+  </div>;
+}
 
 export interface PickerItem<T = string> {
   key: string;
   value: T;
   label: string;
   description?: string;
+  tooltip?: string;
   search?: string;
   color?: string;
   tag?: string;
+  qualifier?: Element;
+  leading?: Element;
   unavailable?: string;
-  action?: { label: string; content: Element; run(): void };
+  action?: { label: string; tooltip?: string; content: Element; run(): void };
 }
 export interface PickerGroup<T = string> {
   key: string;
@@ -36,16 +72,24 @@ export interface PickerGroup<T = string> {
 }
 export interface ListPickerControl {
   open: PopoverControl["open"];
+  close: PopoverControl["close"];
 }
+const NO_GROUPS: readonly PickerGroup<never>[] = [];
 
 /** Shared list interaction; data, persistence and pick consequences are injected. */
 export default function ListPicker<T = string>(props: {
   label: string;
   triggerLabel?: string;
+  tooltip?: string;
+  optionTooltip?(item: PickerItem<T>): string;
   applied?: string;
   triggerColor?: string;
   trigger?: Element;
   triggerClass?: string;
+  triggerAttributes?: Pick<
+    ComponentProps<"button">,
+    "name" | "aria-describedby" | "aria-invalid"
+  >;
   groups: readonly PickerGroup<T>[];
   selected?: string;
   search?: string;
@@ -54,33 +98,41 @@ export default function ListPicker<T = string>(props: {
   error?: import("./FeedbackStatus.tsx").FeedbackInput;
   header?: Element;
   class?: string;
+  candidateMark?: boolean;
+  compact?: boolean;
+  footer?: Element;
+  replaceList?: boolean;
+  replacement?: Element;
+  onClose?(): void;
   onPick(value: T): void;
+  openIntent?: ComponentProps<typeof Popover>["openIntent"];
   onOpen?(): void;
-  focusAfterPick(): void;
+  focusAfterPick?(): void;
   control?(control: ListPickerControl): void;
 }): Element {
   const id = createUniqueId();
   const [query, setQuery] = createSignal("");
   const [highlighted, setHighlighted] = createSignal<string>();
-  const [opened, setOpened] = createSignal(false);
   const [focused, setFocused] = createSignal<{
     key: string;
     control: HTMLElement;
   }>();
-  let popover!: PopoverControl,
-    window: VirtualListControl | undefined,
-    root: HTMLDivElement | undefined,
+  const [popover, bindPopover] = createSignal<PopoverControl>();
+  let window: VirtualListControl | undefined,
+    list: HTMLElement | undefined,
     search: HTMLInputElement | undefined;
+  const opened = () => popover()?.expanded() ?? false;
   // Catalog projection has no query/candidate dependency. A query scans once;
   // each row then borrows indexed facts rather than rebuilding the population.
-  const groups = createMemo(() => props.groups);
+  const groups = createMemo(() => opened() ? props.groups : NO_GROUPS);
   const snapshot = createMemo(() => pickerProjection(groups(), query()));
   const candidate = createMemo(() => {
     const { indices, available } = snapshot();
     const highlightedKey = highlighted(), selectedKey = props.selected;
     return highlightedKey !== undefined && indices.has(highlightedKey)
       ? highlightedKey
-      : selectedKey !== undefined && indices.has(selectedKey)
+      : !props.candidateMark && selectedKey !== undefined &&
+          indices.has(selectedKey)
       ? selectedKey
       : available[0];
   });
@@ -89,6 +141,12 @@ export default function ListPicker<T = string>(props: {
       key !== undefined && snapshot().items.has(key) ? [`option:${key}`] : []
     )
   );
+  const optionID = (key: string) => `${id}-${encodeURIComponent(key)}`;
+  const activeDescendant = () => {
+    const key = candidate();
+    return key === undefined ? undefined : optionID(key);
+  };
+  const focusTarget = () => props.search ? search : list;
   createEffect(
     () => opened() ? { key: candidate(), snapshot: snapshot() } : undefined,
     (current) => {
@@ -102,9 +160,30 @@ export default function ListPicker<T = string>(props: {
       }
     },
   );
-  createEffect(opened, (open) => {
-    if (open) (props.search ? search : root)?.focus();
-  });
+  let waitingFocus: Node | null | undefined;
+  // A new group projection can still leave the picker in the same phase.
+  // Only a phase transition may hand focus to the input or listbox.
+  const phase = createMemo(() =>
+    !opened() ? "closed" : props.replaceList ? "status" : "list"
+  );
+  createEffect(
+    phase,
+    (phase) => {
+      if (phase === "status") {
+        waitingFocus = document.activeElement;
+        return;
+      }
+      // A status can open before the interactive content exists. Hand off
+      // focus when the list mounts, but do not pull it back from another control.
+      const active = document.activeElement;
+      if (
+        phase === "list" &&
+        (waitingFocus === undefined || active === waitingFocus ||
+          active === document.body)
+      ) focusTarget()?.focus();
+      waitingFocus = undefined;
+    },
+  );
   createEffect(
     () => opened() ? { snapshot: snapshot(), focused: focused() } : undefined,
     (current) => {
@@ -114,7 +193,7 @@ export default function ListPicker<T = string>(props: {
       if (
         active === target.control ||
         (!target.control.isConnected && active === document.body)
-      ) (props.search ? search : root)?.focus({ preventScroll: true });
+      ) focusTarget()?.focus({ preventScroll: true });
       setFocused(undefined);
     },
   );
@@ -126,7 +205,7 @@ export default function ListPicker<T = string>(props: {
     const item = snapshot().items.get(key);
     if (!item || item.unavailable) return;
     props.onPick(item.value);
-    popover.close(props.focusAfterPick);
+    popover()?.close(props.focusAfterPick);
   };
   const move = (key: string) => {
     const { available: items, indices } = snapshot();
@@ -139,254 +218,282 @@ export default function ListPicker<T = string>(props: {
       : (at + (key === "ArrowUp" ? -1 : 1) + items.length) % items.length;
     setHighlighted(items[next]);
   };
+  const searchFor = (value: string) => {
+    setQuery(value);
+    setHighlighted(undefined);
+  };
   return (
     <Popover
       label={props.label}
       triggerLabel={props.triggerLabel}
+      tooltip={props.tooltip ?? `${props.label} - open the list of choices.`}
       busy={props.loading}
-      description={props.loading
-        ? `Loading ${props.label.toLowerCase()}…`
-        : undefined}
       applied={props.applied}
       triggerColor={props.triggerColor}
       trigger={props.trigger === undefined
         ? undefined
-        : (
-          <ControlValue accessory={<ChevronDownIcon />}>
-            {props.trigger}
-          </ControlValue>
-        )}
-      triggerClass={`otk-control-trigger ${props.triggerClass ?? ""}`}
-      class={`otk-list-picker ${props.class ?? ""}`}
+        : <PickerTrigger kind="list">{props.trigger}</PickerTrigger>}
+      triggerClass={triggerClass(props.triggerClass)}
+      triggerAttributes={props.triggerAttributes}
+      class={pickerClass(props.class)}
+      size={props.compact ? "picker" : undefined}
       control={(control) => {
-        popover = control;
-        props.control?.({ open: control.open });
+        bindPopover(control);
+        props.control?.({ open: control.open, close: control.close });
       }}
       onOpen={() => {
         setQuery("");
         setHighlighted(undefined);
-        setOpened(true);
         props.onOpen?.();
       }}
       onClose={() => {
-        setOpened(false);
         setFocused(undefined);
         window = undefined;
-        root = undefined;
+        list = undefined;
         search = undefined;
+        props.onClose?.();
       }}
+      openIntent={props.openIntent}
     >
       <Show when={opened()}>
-        <div
-          class="otk-picker-content"
-          aria-busy={props.loading ? "true" : "false"}
-          ref={(el) => {
-            root = el;
-          }}
-          tabindex={-1}
-          onKeyDown={(event) => {
-            if (event.isComposing) return;
-            if (["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) {
-              event.preventDefault();
-              event.stopPropagation();
-              move(event.key);
-            } else if (
-              event.key === "Enter" &&
-              !(event.target as HTMLElement).closest(
-                "button:not(.otk-picker-option), a[href]",
-              )
-            ) {
-              if (event.repeat) return;
-              event.preventDefault();
-              event.stopPropagation();
-              const key = candidate();
-              if (key !== undefined) pick(key);
-            } else if (
-              props.search && event.key.length === 1 && !event.ctrlKey &&
-              !event.metaKey && !event.altKey && event.target !== search
-            ) {
-              search?.focus();
-            }
-          }}
-        >
-          {props.header}
-          <Show when={props.search}>
-            <input
-              ref={(el) => {
-                search = el;
+        <Show
+          when={props.replaceList}
+          fallback={
+            <div
+              class={["otk-picker-content", { "is-compact": props.compact }]}
+              aria-busy={props.loading ? "true" : "false"}
+              onKeyDown={(event) => {
+                if (event.isComposing) return;
+                if (
+                  ["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)
+                ) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  move(event.key);
+                } else if (
+                  event.key === "Enter" &&
+                  !(event.target as HTMLElement).closest(
+                    "button:not(.otk-picker-option), a[href]",
+                  )
+                ) {
+                  if (event.repeat) return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  const key = candidate();
+                  if (key !== undefined) pick(key);
+                } else if (
+                  props.search && event.key.length === 1 && !event.ctrlKey &&
+                  !event.metaKey && !event.altKey && event.target !== search
+                ) {
+                  search?.focus();
+                }
               }}
-              type="search"
-              aria-label={props.search}
-              placeholder={props.search}
-              value={query()}
-              aria-controls={id}
-              aria-activedescendant={candidate() === undefined
-                ? undefined
-                : `${id}-${encodeURIComponent(candidate()!)}`}
-              role="combobox"
-              aria-expanded="true"
-              aria-autocomplete="list"
-              onInput={(event) => {
-                setQuery(event.currentTarget.value);
-                setHighlighted(undefined);
-              }}
-            />
-          </Show>
-          {props.status}
-          <VirtualList
-            id={id}
-            class="otk-picker-groups"
-            listRole="listbox"
-            label={props.label}
-            keys={snapshot().keys}
-            revision={snapshot()}
-            pinned={pins()}
-            samples={[
-              { role: "heading", class: "otk-picker-group-heading" },
-              {
-                role: "first-heading",
-                class: "otk-picker-group-heading is-first",
-              },
-              {
-                role: "option",
-                class: "otk-picker-estimate",
-              },
-              {
-                role: "description",
-                class: "otk-picker-estimate has-description",
-              },
-            ]}
-            role={(key) => {
-              const row = snapshot().rows.get(key);
-              return row?.kind === "heading"
-                ? row.first ? "first-heading" : "heading"
-                : row?.item?.description || row?.item?.unavailable
-                ? "description"
-                : "option";
-            }}
-            itemAttributes={(key) => {
-              const row = snapshot().rows.get(key);
-              return row?.kind === "option"
-                ? { role: "group", "aria-label": row.label }
-                : { role: "presentation" };
-            }}
-            control={(control) => {
-              window = control;
-            }}
-            render={(key) => {
-              return (
-                <Show when={snapshot().rows.get(key)}>
-                  {(row) => {
-                    if (row().kind === "heading") {
-                      return (
-                        <h3
-                          class={`otk-control-label otk-picker-group-heading${
-                            row().first ? " is-first" : ""
-                          }`}
-                          title={row().label}
-                        >
-                          {row().label}
-                        </h3>
-                      );
-                    }
-                    const item = () => row().item!;
-                    return (
-                      <div
-                        role="option"
-                        id={`${id}-${encodeURIComponent(item().key)}`}
-                        data-picker-key={item().key}
-                        aria-disabled={item().unavailable ? "true" : undefined}
-                        aria-posinset={row().position}
-                        aria-setsize={row().size}
-                        data-otk-selection="vertical"
-                        {...selection({
-                          kind: "selected",
-                          selected: props.selected === item().key,
-                          highlighted: candidate() === item().key,
-                          class: `otk-picker-row${
-                            item().unavailable ? " is-unavailable" : ""
-                          }`,
-                        })}
-                        onPointerMove={() => {
-                          if (!item().unavailable) setHighlighted(item().key);
-                        }}
-                      >
-                        <SelectionContent>
-                          <button
-                            type="button"
-                            class="otk-picker-option"
-                            disabled={!!item().unavailable}
-                            aria-description={item().unavailable}
-                            onFocus={(event) =>
-                              focusOption(item().key, event.currentTarget)}
-                            onClick={() => pick(item().key)}
-                          >
-                            <span
-                              class="otk-picker-name"
-                              style={{ color: item().color }}
+            >
+              {props.header}
+              <Show when={props.search}>
+                {(label) => (
+                  <SearchField
+                    frame={props.compact ? "picker" : undefined}
+                    inputRef={(element) => search = element}
+                    label={label()}
+                    title={props.compact ? label() : undefined}
+                    placeholder={label()}
+                    value={query()}
+                    combobox={{
+                      controls: id,
+                      active: activeDescendant(),
+                      expanded: opened(),
+                    }}
+                    onQuery={searchFor}
+                  />
+                )}
+              </Show>
+              {props.status}
+              <VirtualList
+                id={id}
+                class="otk-picker-groups"
+                listRole="listbox"
+                activeDescendant={props.search ? undefined : activeDescendant()}
+                focusTarget={props.search ? undefined : (el) => {
+                  list = el;
+                }}
+                label={props.label}
+                keys={snapshot().keys}
+                revision={snapshot()}
+                pinned={pins()}
+                samples={[
+                  { role: "heading", class: "otk-picker-group-heading" },
+                  {
+                    role: "first-heading",
+                    class: "otk-picker-group-heading is-first",
+                  },
+                  {
+                    role: "option",
+                    class: "otk-picker-estimate",
+                  },
+                  {
+                    role: "description",
+                    class: "otk-picker-estimate has-description",
+                  },
+                ]}
+                role={(key) => {
+                  const row = snapshot().rows.get(key);
+                  return row?.kind === "heading"
+                    ? row.first ? "first-heading" : "heading"
+                    : row?.item?.description || row?.item?.unavailable
+                    ? "description"
+                    : "option";
+                }}
+                itemAttributes={(key) => {
+                  const row = snapshot().rows.get(key);
+                  return row?.kind === "option"
+                    ? { role: "group", "aria-label": row.label }
+                    : { role: "presentation" };
+                }}
+                control={(control) => {
+                  window = control;
+                }}
+                render={(key) => {
+                  return (
+                    <Show when={snapshot().rows.get(key)}>
+                      {(row) => {
+                        if (row().kind === "heading") {
+                          return (
+                            <h3
+                              class={`otk-control-label otk-picker-group-heading${
+                                row().first ? " is-first" : ""
+                              }`}
+                              title={row().label}
                             >
-                              <span
-                                class="otk-control-label"
-                                title={item().label}
-                              >
-                                {item().label}
-                              </span>
-                              <Show when={item().description}>
-                                <small
-                                  class="otk-control-label"
-                                  title={item().description}
-                                >
-                                  {item().description}
-                                </small>
-                              </Show>
-                              <Show when={item().unavailable}>
-                                <small
-                                  class="otk-control-label"
-                                  title={item().unavailable}
-                                >
-                                  {item().unavailable}
-                                </small>
-                              </Show>
-                            </span>
-                            <Show when={item().tag}>
-                              <small class="otk-picker-tag">{item().tag}</small>
-                            </Show>
-                          </button>
-                          <Show when={item().action}>
-                            {(action) => (
+                              {row().label}
+                            </h3>
+                          );
+                        }
+                        const item = () => row().item!;
+                        const help = () =>
+                          [
+                            item().tooltip ?? props.optionTooltip?.(item()) ??
+                              `${props.label} - select ${item().label}.`,
+                            item().unavailable,
+                          ].filter(Boolean).join(" ");
+                        return (
+                          <div
+                            role="option"
+                            {...tooltip(help())}
+                            id={optionID(item().key)}
+                            data-picker-key={item().key}
+                            aria-disabled={item().unavailable
+                              ? "true"
+                              : undefined}
+                            aria-posinset={row().position}
+                            aria-setsize={row().size}
+                            data-otk-selection="vertical"
+                            {...selection({
+                              kind: "selected",
+                              selected: props.selected === item().key,
+                              markSelected: !props.candidateMark,
+                              candidate: props.candidateMark &&
+                                candidate() === item().key,
+                              highlighted: !props.candidateMark &&
+                                candidate() === item().key,
+                              class: `otk-picker-row${
+                                item().unavailable ? " is-unavailable" : ""
+                              }${
+                                props.candidateMark &&
+                                  props.selected === item().key
+                                  ? " is-applied-choice"
+                                  : ""
+                              }`,
+                            })}
+                            onPointerMove={() => {
+                              if (!item().unavailable) {
+                                setHighlighted(item().key);
+                              }
+                            }}
+                          >
+                            <SelectionContent leading={item().leading}>
                               <button
                                 type="button"
-                                class="otk-picker-action otk-icon-button"
+                                class="otk-picker-option"
                                 disabled={!!item().unavailable}
-                                aria-label={action().label}
-                                title={action().label}
-                                onClick={() => action().run()}
+                                {...tooltip(help())}
                                 onFocus={(event) =>
                                   focusOption(item().key, event.currentTarget)}
+                                onClick={() => pick(item().key)}
                               >
-                                {action().content}
+                                <span
+                                  class="otk-picker-name"
+                                  style={{ color: item().color }}
+                                >
+                                  <span class="otk-control-label">
+                                    {item().label}
+                                  </span>
+                                  <Show when={item().description}>
+                                    <small class="otk-control-label">
+                                      {item().description}
+                                    </small>
+                                  </Show>
+                                  <Show when={item().unavailable}>
+                                    <small class="otk-control-label">
+                                      {item().unavailable}
+                                    </small>
+                                  </Show>
+                                </span>
+                                {item().qualifier}
+                                <Show when={item().tag}>
+                                  <small class="otk-picker-tag">
+                                    {item().tag}
+                                  </small>
+                                </Show>
                               </button>
-                            )}
-                          </Show>
-                        </SelectionContent>
-                      </div>
-                    );
-                  }}
-                </Show>
-              );
-            }}
-          />
-          <Show when={!props.loading && !props.error && !snapshot().items.size}>
-            <p class="otk-picker-empty">
-              {query() ? "No matches." : "No options available."}
-            </p>
-          </Show>
-          <Show
-            when={props.error && !props.loading && props.status === undefined}
-          >
-            <FeedbackStatus error={props.error} />
-          </Show>
-        </div>
+                              <Show when={item().action}>
+                                {(action) => (
+                                  <button
+                                    type="button"
+                                    class="otk-picker-action otk-icon-button"
+                                    disabled={!!item().unavailable}
+                                    aria-label={action().label}
+                                    {...tooltip(
+                                      action().tooltip ?? action().label,
+                                    )}
+                                    onClick={() => action().run()}
+                                    onFocus={(event) =>
+                                      focusOption(
+                                        item().key,
+                                        event.currentTarget,
+                                      )}
+                                  >
+                                    {action().content}
+                                  </button>
+                                )}
+                              </Show>
+                            </SelectionContent>
+                          </div>
+                        );
+                      }}
+                    </Show>
+                  );
+                }}
+              />
+              <Show
+                when={!props.loading && !props.error && !snapshot().items.size}
+              >
+                <p class="otk-picker-empty">
+                  {query() ? "No matches." : "No options available."}
+                </p>
+              </Show>
+              <Show
+                when={props.error && !props.loading &&
+                  props.status === undefined}
+              >
+                <p class="otk-picker-empty">Choices unavailable</p>
+              </Show>
+              {props.footer}
+            </div>
+          }
+        >
+          {props.replacement}
+        </Show>
       </Show>
     </Popover>
   );

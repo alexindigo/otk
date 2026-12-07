@@ -2,14 +2,27 @@
 import type { PromptRegistry } from "../../registries/prompt.ts";
 import { serverPath } from "../../components/prompt/attachments.ts";
 import {
-  editDraft,
+  inlineChip,
   insertChip,
   pasteLabel,
-} from "../../components/prompt/model.ts";
+  replaceDraftRange,
+} from "@otk/client";
 import { summarizePaste } from "../../components/prompt/paste.ts";
 export function registerPastePrompt(prompt: PromptRegistry): void {
   prompt.register({
     id: "paste",
+    ports: [
+      "acceptFiles",
+      "selection",
+      "prefs",
+      "change",
+      "supports",
+      "rpc",
+      "sessionID",
+      "active",
+      "settleDraft",
+      "fail",
+    ],
     create: (ctx) => ({
       async paste(event) {
         const data = event.clipboardData;
@@ -19,19 +32,24 @@ export function registerPastePrompt(prompt: PromptRegistry): void {
         const text = data.getData("text/plain").replace(/\r\n?/g, "\n"),
           { start, end } = ctx.selection();
         const summarized = summarizePaste(text, ctx.prefs().pasteSummary);
+        let prior: import("@otk/client").Draft;
+        const newChipCaret = (draft: import("@otk/client").Draft) => {
+          const chip = draft.chips.find((chip) =>
+            !prior.chips.some((old) => old.id === chip.id)
+          );
+          return chip && inlineChip(chip) ? chip.end + 1 : undefined;
+        };
         const draft = ctx.change(
-          (current) =>
-            summarized
+          (current) => {
+            prior = current;
+            return summarized
               ? insertChip(current, start, end, pasteLabel(text.trim()), {
                 kind: "text",
                 text: text.trim(),
               })
-              : editDraft(
-                current,
-                current.input.slice(0, start) + text + current.input.slice(end),
-              ),
-          start +
-            (summarized ? pasteLabel(text.trim()).length + 1 : text.length),
+              : replaceDraftRange(current, start, end, text).draft;
+          },
+          summarized ? newChipCaret : start + text.length,
         );
         try {
           const path = serverPath(text),
@@ -43,9 +61,10 @@ export function registerPastePrompt(prompt: PromptRegistry): void {
               : [];
           if (!ctx.active()) return;
           if (path && matches.some((file) => file.path === path)) {
-            ctx.change(
-              (current) =>
-                current === draft
+            ctx.settleDraft(
+              (current) => {
+                prior = current;
+                return current === draft
                   ? insertChip(
                     current,
                     start,
@@ -57,12 +76,13 @@ export function registerPastePrompt(prompt: PromptRegistry): void {
                       path,
                     },
                   )
-                  : current,
-              start + path.length + 2,
+                  : current;
+              },
+              newChipCaret,
             );
           }
         } catch (error) {
-          if (ctx.active() && ctx.change((current) => current) === draft) {
+          if (ctx.active() && ctx.settleDraft((current) => current) === draft) {
             ctx.fail(error);
           }
         }

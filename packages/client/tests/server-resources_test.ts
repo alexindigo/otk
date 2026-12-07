@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { sessionEntity } from "./supervision-fixture.ts";
 import {
   assert,
   assertEquals,
@@ -11,12 +12,30 @@ import {
   createIndex,
   createServerResources,
   createState,
+  notificationBody,
+  NotificationHub,
   NotificationTriggers,
   SidecarConnection,
   type SidecarState,
   type StateFactory,
 } from "@otk/client";
-import type { InboxSnapshot, IndexEntry, ServerFrame } from "@otk/protocol";
+import {
+  discoveredRoot,
+  entityKey,
+  type InboxOp,
+  type InboxSnapshot,
+  type IndexEntry,
+  projectSessionHierarchy,
+  type ProjectStatus,
+  type ServerFrame,
+  taskEntityID,
+} from "@otk/protocol";
+import { presentedEntity } from "../entity-state.ts";
+/** Decision 62: rows read the project entity the server publishes. */
+const projectEntity = (directory: string, state: ProjectStatus): InboxOp => ({
+  op: "entity.upsert",
+  value: presentedEntity("project", directory, state, state === "finished"),
+});
 import { DEFAULT_PREFS } from "@otk/protocol";
 
 function entry(id = "session", directory = "/p"): IndexEntry {
@@ -39,14 +58,74 @@ function entry(id = "session", directory = "/p"): IndexEntry {
   };
 }
 
-Deno.test("admitted finishes advance an existing clock silently while live and baseline recovery still complete", () => {
+Deno.test("keyed index observers include digest-only completion without attention changes or foreign/gapped frames", () => {
+  const f = fixture(), changes: string[][] = [];
+  const release = f.resources.observeIndex("local", (event) => {
+    assertStrictEquals(event, f.resources.indexChanges("local"));
+    changes.push([...event.ids]);
+  });
+  try {
+    f.receive("local", { t: "index.snapshot", rev: 0, entries: [entry()] });
+    f.receive("local", {
+      t: "index.patch",
+      rev: 1,
+      ops: [{
+        op: "digest",
+        id: "session",
+        revision: 1,
+        summary: { state: "ready", revision: 1 },
+        turns: { upsert: {}, remove: [] },
+        deleted: null,
+      }],
+    });
+    f.receive("remote", {
+      t: "index.snapshot",
+      rev: 0,
+      entries: [entry("foreign")],
+    });
+    f.receive("local", {
+      t: "index.patch",
+      rev: 3,
+      ops: [{ op: "upsert", entry: entry("gap") }],
+    });
+    assertEquals(changes, [["session"], ["session"]]);
+    release();
+    f.receive("local", {
+      t: "index.patch",
+      rev: 2,
+      ops: [{ op: "evict", id: "session" }],
+    });
+    assertEquals(changes.length, 2);
+  } finally {
+    release();
+    f.resources.stop();
+  }
+});
+
+Deno.test("observers borrow live entity outcomes, not clocks or admission replay", () => {
   const f = fixture();
   const completions: number[] = [];
+  const origins: unknown[] = [];
   const stop = f.resources.observeEntries("local", (event) => {
     for (const change of event.changes) {
-      if (change.completedAt) completions.push(change.completedAt);
+      if (change.entity?.terminal) {
+        const live = change.entity.terminalOrigin === "live" &&
+          !event.baseline && !change.admitted;
+        origins.push([change.entity.terminal, live ? "live" : "historical"]);
+        if (live) {
+          completions.push(change.entity.terminal);
+        }
+      }
     }
   });
+  const entity = (terminal: number) =>
+    sessionEntity("session", {
+      state: "finishedUnseen",
+      terminal,
+      outcome: "succeeded",
+      unseen: true,
+      terminalOrigin: "live",
+    });
   try {
     f.receive("local", { t: "index.snapshot", rev: 0, entries: [entry()] });
     f.receive("local", {
@@ -66,13 +145,14 @@ Deno.test("admitted finishes advance an existing clock silently while live and b
       ops: [{ op: "upsert", entry: entry() }],
     });
     completions.length = 0;
+    origins.length = 0;
     f.receive("local", {
       t: "inbox.patch",
       generation: "finishes",
       from: 0,
       revision: 1,
       admitted: true,
-      ops: [{ op: "finish", sessionID: "session", time: 20 }],
+      ops: [{ op: "entity.upsert", value: entity(20) }],
     });
     assertEquals(completions, [], "Lease replay is not a new completion");
     f.receive("local", {
@@ -92,27 +172,35 @@ Deno.test("admitted finishes advance an existing clock silently while live and b
       generation: "finishes",
       from: 2,
       revision: 3,
-      ops: [{ op: "finish", sessionID: "session", time: 30 }],
+      ops: [{ op: "entity.upsert", value: entity(30) }],
     });
     assertEquals(completions, [30]);
     f.receive("local", {
       t: "inbox.snapshot",
       generation: "finishes",
       revision: 4,
-      inbox: { ...metadata(), finishes: { session: 40 } },
+      inbox: {
+        ...metadata(),
+        finishes: { session: 40 },
+        entities: { [entityKey("session", "session")]: entity(40) },
+      },
     });
     assertEquals(
       completions,
-      [30, 40],
-      "Baseline recovery retains its existing behavior",
+      [30],
+      "Baseline recovery seeds its clock without a fresh alert",
     );
+    assertEquals(origins, [[20, "historical"], [30, "live"], [
+      40,
+      "historical",
+    ]]);
   } finally {
     stop();
     f.resources.stop();
   }
 });
 
-Deno.test("hierarchy preference reaches every server view before deferred bindings paint", () => {
+Deno.test("the retired hierarchy preference cannot change any server view", () => {
   const f = fixture((initial) => ({ ...createState(initial), update() {} }));
   const views: { tasksFollowParent?: boolean }[] = [];
   for (const connection of f.connections.values()) {
@@ -127,19 +215,18 @@ Deno.test("hierarchy preference reaches every server view before deferred bindin
       t: "prefs",
       prefs: { ...DEFAULT_PREFS, tasksFollowParent: true },
     });
-    assertEquals(views.length, 2);
-    assert(views.every((view) => view.tasksFollowParent === true));
+    assertEquals(views.length, 0);
     assertEquals(
       f.resources.tabSnapshot({ sidecarId: "local", directory: "/p" })
         .followParent,
-      true,
+      undefined,
     );
   } finally {
     f.resources.stop();
   }
 });
 
-Deno.test("turning parent-task inheritance off refreshes native hierarchy before a visible child can disappear", async () => {
+Deno.test("a legacy preference change cannot unassign a published cross-checkout helper", async () => {
   const f = fixture(), project = { sidecarId: "local", directory: "/p" };
   const connection = f.connections.get("local")!;
   const originalView = connection.view.bind(connection);
@@ -192,6 +279,7 @@ Deno.test("turning parent-task inheritance off refreshes native hierarchy before
         parentID: "root",
         directory: project.directory,
         title: "Child",
+        timeCreated: 1,
         hierarchy: {
           familyID: "root",
           rootID: "root",
@@ -201,7 +289,16 @@ Deno.test("turning parent-task inheritance off refreshes native hierarchy before
           mandatory: false,
           followParent: inherited,
           ...(inherited
-            ? { taskID: "foreign", taskDirectory: "/foreign" }
+            ? {
+              taskID: "foreign",
+              taskDirectory: "/foreign",
+              membership: {
+                kind: "assigned" as const,
+                taskID: "foreign",
+                taskDirectory: "/foreign",
+                rootID: "root",
+              },
+            }
             : {}),
         },
       }],
@@ -243,32 +340,277 @@ Deno.test("turning parent-task inheritance off refreshes native hierarchy before
     assertEquals(
       current,
       false,
-      "the new view must precede the hierarchy read",
+      "the retired option never reaches the wire",
     );
     assertEquals(
       f.listReads.length,
-      2,
-      "preference changes replace active cached hierarchy",
+      1,
+      "legacy preference changes do not invalidate published membership",
     );
-    assertEquals(readPreferences, [true, false]);
-    meta.tasks = [];
-    baseline();
-    reply(1, false);
+    assertEquals(readPreferences, [false]);
     await tick();
     assertEquals(
       f.resources.sessionRows(project).filter((row) => row.kind === "session")
         .map((row) => [row.id, row.group]),
-      [["child", ""]],
+      [["child", "foreign"]],
     );
   } finally {
     f.resources.stop();
   }
 });
+Deno.test("live Sessions context overlays preserve creation order when a page row becomes mandatory", async () => {
+  const f = fixture(), project = { sidecarId: "local", directory: "/p" };
+  const a = {
+    ...entry("a"),
+    timeCreated: 10,
+    status: "idle" as const,
+    attention: {
+      permissions: 0,
+      questions: 0,
+      childPermissions: 0,
+      childQuestions: 0,
+    },
+  };
+  const b = { ...a, id: "b", timeCreated: 20 };
+  const inbox = metadata();
+  inbox.tasks = [];
+  inbox.finishes = {};
+  inbox.seen = {};
+  inbox.supervision = {
+    a: { state: "none", terminal: 0 },
+    b: { state: "none", terminal: 0 },
+  };
+  try {
+    f.receive("local", { t: "index.snapshot", rev: 0, entries: [a, b] });
+    f.resources.scope(project);
+    const publish = (revision: number) =>
+      f.receive("local", {
+        t: "inbox.snapshot",
+        generation: "creation",
+        revision,
+        epoch: f.connections.get("local")!.viewEpoch,
+        inbox: structuredClone(inbox),
+      });
+    publish(0);
+    f.resources.sessionRows(project);
+    const read = f.listReads[0];
+    read.resolve({
+      items: [a, b],
+      older: null,
+      load: {
+        id: read.intent!.key,
+        scope: { kind: "project-sessions", directory: "/p", query: "" },
+        boundary: { kind: "page", limit: 20 },
+        generation: "native",
+        revision: 1,
+        state: "complete",
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const ids = () =>
+      f.resources.sessionRows(project).filter((row) => row.kind === "session")
+        .map((row) => row.id);
+    assertEquals(ids(), ["a", "b"]);
+    inbox.supervision!.b = { state: "working", terminal: 0 };
+    publish(1);
+    assertEquals(ids(), ["a", "b"]);
+    inbox.supervision!.a = { state: "needsYou", terminal: 0 };
+    publish(2);
+    assertEquals(ids(), ["a", "b"]);
+  } finally {
+    f.resources.stop();
+  }
+});
+
+function publishOrder(
+  f: ReturnType<typeof fixture>,
+  id: string,
+  directories: (string | string[])[],
+  revision = 1,
+  programs = true,
+) {
+  f.receive(id, {
+    t: "projects.order",
+    revision,
+    projects: directories.map((directory) => {
+      const aliases = typeof directory === "string" ? [directory] : directory;
+      return { id: aliases[0], directories: aliases };
+    }),
+  });
+  if (programs && !f.resources.programs(id).ready) {
+    f.receive(id, {
+      t: "programs",
+      revision: 1,
+      auto: false,
+      programs: [],
+      members: {},
+    });
+  }
+}
+
+Deno.test("programs and project order jointly gate rows per sidecar; roots borrow membership", () => {
+  const f = fixture();
+  const row = () =>
+    f.resources.projects(100).map((r) => [r.sidecarId, r.program]);
+  try {
+    for (const id of ["local", "remote"]) {
+      f.receive(id, {
+        t: "inbox.snapshot",
+        generation: "programs",
+        revision: 1,
+        inbox: metadata(),
+      });
+    }
+    publishOrder(f, "local", ["/p"], 1, false);
+    const membership = {
+      t: "programs" as const,
+      revision: 1,
+      auto: true,
+      programs: [{
+        id: "first",
+        name: "First",
+        named: true,
+        origin: "user" as const,
+      }],
+      members: { "/p": { program: "first", by: "user" as const } },
+    };
+    f.receive("remote", membership);
+    assertEquals(row(), []);
+    f.receive("local", membership);
+    assertEquals(row(), [["local", { id: "first", by: "user" }]]);
+    publishOrder(f, "remote", ["/p"], 1, false);
+    f.receive("remote", {
+      ...membership,
+      revision: 2,
+      members: {},
+    });
+    assertEquals(row(), [
+      ["local", { id: "first", by: "user" }],
+      ["remote", undefined],
+    ]);
+  } finally {
+    f.resources.stop();
+  }
+});
+
+Deno.test("sidebar identities stay ordered through state/recency ticks, explicit moves reorder and arrivals append", () => {
+  const f = fixture();
+  const inbox = metadata();
+  inbox.projects.push({ ...inbox.projects[0], directory: "/q" });
+  inbox.discovered = ["/new-discovered"];
+  const summary = (
+    directory: string,
+    status: "working" | "blocked" | "finished",
+    lastActivity: number,
+  ) => ({
+    directory,
+    status,
+    lastActivity,
+    sessionCount: 1,
+    unseenCount: 0,
+    hasSessions: true,
+    authority: "current" as const,
+  });
+  let revision = 0;
+  const publish = () =>
+    f.receive("local", {
+      t: "inbox.snapshot",
+      generation: "order",
+      revision: revision++,
+      inbox: structuredClone(inbox),
+    });
+  const ids = () =>
+    f.resources.projects(Date.now()).filter((row) => row.sidecarId === "local")
+      .map((row) => row.directory);
+  try {
+    inbox.summaries = {
+      "/p": summary("/p", "working", 100),
+      "/q": summary("/q", "blocked", 1),
+    };
+    publish();
+    assertEquals(ids(), []);
+    publishOrder(f, "local", ["/p", "/q", "/new-discovered"]);
+    const initial = ids();
+    assertEquals(initial, ["/p", "/q", "/new-discovered"]);
+    for (const status of ["working", "blocked", "finished"] as const) {
+      for (let tick = 0; tick < 10; tick++) {
+        inbox.summaries["/q"] = summary("/q", status, 100000 + tick);
+        inbox.summaries["/p"] = summary("/p", status, tick);
+        publish();
+        assertEquals(ids(), initial);
+      }
+    }
+    publishOrder(f, "local", ["/q", "/p", "/new-discovered"], 2);
+    assertEquals(ids(), ["/q", "/p", "/new-discovered"]);
+    inbox.summaries["/arrival"] = summary("/arrival", "blocked", 9999999);
+    publishOrder(f, "local", ["/q", "/p", "/new-discovered", "/arrival"], 3);
+    publish();
+    assertEquals(ids(), ["/q", "/p", "/new-discovered", "/arrival"]);
+    delete inbox.summaries["/q"];
+    inbox.projects = inbox.projects.filter((p) => p.directory !== "/q");
+    publish();
+    assertEquals(ids(), ["/p", "/new-discovered", "/arrival"]);
+  } finally {
+    f.resources.stop();
+  }
+});
+
+Deno.test("project order is the durable server and saved order, whichever server answers first after a reload", () => {
+  const answer = (
+    f: ReturnType<typeof fixture>,
+    id: string,
+    directories: string[],
+  ) => {
+    f.receive(id, {
+      t: "index.snapshot",
+      rev: 0,
+      entries: directories.map((d) => entry(`${id}${d}`, d)),
+    });
+    f.receive(id, {
+      t: "inbox.snapshot",
+      generation: "fixture",
+      revision: 0,
+      inbox: {
+        ...metadata(),
+        tasks: [],
+        projects: [...directories].reverse().map((directory) => ({
+          directory,
+          lastVisit: 1,
+          inactive: false,
+          added: true,
+        })),
+      },
+    });
+    publishOrder(f, id, directories);
+  };
+  const order = (f: ReturnType<typeof fixture>) =>
+    f.resources.projects(100).map((p) => `${p.sidecarId}:${p.directory}`);
+  const expected = [
+    "local:/b",
+    "local:/a",
+    "remote:/d",
+    "remote:/c",
+  ];
+  for (const first of ["local", "remote"]) {
+    const f = fixture();
+    const servers = { local: ["/b", "/a"], remote: ["/d", "/c"] };
+    const second = first === "local" ? "remote" : "local";
+    answer(f, first, servers[first as keyof typeof servers]);
+    // A render between the answers must not fix arrival order.
+    assertEquals(
+      order(f),
+      expected.filter((row) => row.startsWith(`${first}:`)),
+    );
+    answer(f, second, servers[second as keyof typeof servers]);
+    assertEquals(order(f), expected, `${first} answered first`);
+    f.resources.stop();
+  }
+});
+
 function metadata(): InboxSnapshot {
   return {
     projects: [{
       directory: "/p",
-      order: 0,
       lastVisit: 1,
       inactive: false,
       added: true,
@@ -282,7 +624,9 @@ function metadata(): InboxSnapshot {
     }],
     seen: { session: 1 },
     finishes: { session: 2 },
-    supervision: { session: { state: "needsYou", terminal: 2 } },
+    entities: {
+      [entityKey("project", "/p")]: presentedEntity("project", "/p", "blocked"),
+    },
     pathTemplates: [],
   };
 }
@@ -293,7 +637,7 @@ function fixture(
   const calls: unknown[] = [], order: string[] = [];
   const listReads: {
     input: import("@otk/protocol").SessionListInput;
-    intent?: import("@otk/protocol").IntentIdentity;
+    intent?: import("../requests.ts").ClientIntent;
     resolve(page: import("@otk/protocol").SessionListPage): void;
   }[] = [];
   const store = createState<{ list: SidecarState[] }>({
@@ -334,7 +678,7 @@ function fixture(
       if (method === "session.get") {
         return Promise.resolve(entry("missing")) as never;
       }
-      if (method === "tasks.create") {
+      if (method === "tasks.promote") {
         return Promise.resolve({
           id: "new-task",
           directory: "/p",
@@ -497,6 +841,79 @@ Deno.test("catalog page-ready input gates only current-folder warm-up, including
   }
 });
 
+Deno.test("same checkout catalogs and provider invalidations stay with their instance", async () => {
+  const f = fixture();
+  const { resources } = f;
+  const snapshot = (instance: string) => ({
+    directory: "/p",
+    instance,
+    generation: instance,
+    revision: 1,
+    values: {},
+    paths: { style: "posix" as const, separator: "/" as const },
+  });
+  const targets = ["a", "b"].map((id) => ({
+    id,
+    kind: "test",
+    label: id,
+    version: "1",
+    status: "connected" as const,
+    capabilities: ["catalogs" as const, "providers" as const],
+  }));
+  f.store.update((s) => {
+    s.list[0].roster = { default: "a", instances: targets };
+  });
+  f.connections.get("local")!.rpc.start = (method, params) => {
+    f.calls.push([method, params]);
+    return { result: new Promise(() => {}), release() {} } as never;
+  };
+  try {
+    f.receive("local", {
+      t: "index.snapshot",
+      rev: 0,
+      entries: targets.map(({ id }) => ({ ...entry(id), owner: id })),
+    });
+    const a = resources.directoryCatalog("local", "/p", "a");
+    const b = resources.directoryCatalog("local", "/p", "b");
+    f.receive("local", { t: "catalog.snapshot", catalog: snapshot("a") });
+    await Promise.resolve();
+    assertEquals(a.state.catalog?.generation, "a");
+    assertEquals(b.state.catalog, undefined);
+    f.receive("local", { t: "catalog.snapshot", catalog: snapshot("b") });
+    assertEquals(a.state.catalog?.generation, "a");
+    assertEquals(b.state.catalog?.generation, "b");
+    const changed: string[] = [];
+    resources.observeProviders("local", () => changed.push("a"), "a");
+    resources.observeProviders("local", () => changed.push("b"), "b");
+    f.receive("local", { t: "providers.changed", instance: "b" });
+    assertEquals(changed, ["b"]);
+    assertEquals(resources.linked("local", "a"), true);
+    f.store.update((s) => {
+      s.list[0].roster = {
+        default: "a",
+        instances: [targets[0], { ...targets[1], status: "reconnecting" }],
+      };
+    });
+    f.receive("local", { t: "harness", state: "connected" });
+    assert(!resources.linked("local", "b"));
+    assert(resources.linked("local", "a"));
+    assertEquals(a.state.catalog?.generation, "a");
+    assertEquals(
+      f.calls.filter((row) =>
+        Array.isArray(row) && row[0] === "catalogs.watch"
+      ),
+      [
+        ["catalogs.watch", { directory: "/p", instance: "a" }],
+        ["catalogs.watch", { directory: "/p", instance: "b" }],
+      ],
+    );
+    a.release();
+    b.release();
+  } finally {
+    resources.stop();
+  }
+});
+
 Deno.test("leaf Sessions demand keeps bounded exact native scopes and projects nested idle rows and tasks without a flat project", async () => {
   const f = fixture(), project = { sidecarId: "local", directory: "/tree" };
   const inbox: InboxSnapshot = {
@@ -544,10 +961,19 @@ Deno.test("leaf Sessions demand keeps bounded exact native scopes and projects n
     "/tree",
     "/tree/src",
   ]);
+  const idle = {
+    id: "tstv1-idle",
+    directory: "/tree/src",
+    title: "Idle nested",
+    timeCreated: 1,
+  };
   for (const read of f.listReads) {
     read.resolve({
       items: read.input.directory === "/tree/src"
-        ? [{ id: "tstv1-idle", directory: "/tree/src", title: "Idle nested" }]
+        ? [{
+          ...idle,
+          hierarchy: projectSessionHierarchy([idle], inbox.tasks).get(idle.id),
+        }]
         : [],
       older: null,
       load: {
@@ -571,6 +997,7 @@ Deno.test("leaf Sessions demand keeps bounded exact native scopes and projects n
     ) => [r.id, r.group]),
     [["tstv1-idle", "nested-task"]],
   );
+  publishOrder(f, "local", [["/tree", "/tree/src"]]);
   assertEquals(f.resources.projects(0).map((r) => r.directory), ["/tree"]);
   assertEquals(inbox.tasks[0].directory, "/tree/src");
   assertEquals(f.resources.tabs(project).tasks()[0].directory, "/tree/src");
@@ -594,12 +1021,18 @@ Deno.test("project acquisition delegates default selection without a client iden
     calls.push([method, params]);
     return Promise.resolve(
       (params as { preferred?: string }).preferred === "remembered"
-        ? "remembered"
-        : null,
+        ? { destination: "remembered", remembered: "selected" }
+        : { destination: null, remembered: "unproven" },
     ) as never;
   };
-  assertEquals(await f.resources.projectSession(p, "remembered"), "remembered");
-  assertEquals(await f.resources.projectSession(p, "missing"), undefined);
+  assertEquals(await f.resources.projectSession(p, "remembered"), {
+    destination: "remembered",
+    remembered: "selected",
+  });
+  assertEquals(await f.resources.projectSession(p, "missing"), {
+    destination: null,
+    remembered: "unproven",
+  });
   assertEquals(
     calls,
     ["remembered", "missing"].map((
@@ -614,7 +1047,7 @@ Deno.test("Sessions hierarchy waits for its requested page and coherent inbox bu
   const f = fixture(), project = { sidecarId: "local", directory: "/p" };
   f.resources.scope(project);
   const epoch = f.connections.get("local")!.viewEpoch;
-  assertEquals(f.resources.sessionRowsReady(project), false);
+  assertEquals(f.resources.projectContents(project), "loading");
   f.receive("local", {
     t: "inbox.snapshot",
     generation: "fixture",
@@ -624,7 +1057,12 @@ Deno.test("Sessions hierarchy waits for its requested page and coherent inbox bu
   });
   const read = f.listReads[0];
   read.resolve({
-    items: [{ id: "session", title: "Session", directory: "/p" }],
+    items: [{
+      id: "session",
+      title: "Session",
+      directory: "/p",
+      timeCreated: 1,
+    }],
     older: "page-2",
     load: {
       id: read.intent!.key,
@@ -636,7 +1074,7 @@ Deno.test("Sessions hierarchy waits for its requested page and coherent inbox bu
     },
   });
   await new Promise((resolve) => setTimeout(resolve, 0));
-  assertEquals(f.resources.sessionRowsReady(project), false);
+  assertEquals(f.resources.projectContents(project), "loading");
   f.receive("local", {
     t: "inbox.snapshot",
     generation: "fixture",
@@ -644,19 +1082,86 @@ Deno.test("Sessions hierarchy waits for its requested page and coherent inbox bu
     inbox: metadata(),
     epoch,
   });
-  assertEquals(f.resources.sessionRowsReady(project), true);
+  assertEquals(f.resources.projectContents(project), "items");
   assertEquals(f.resources.sessionRows(project)[0].key, "heading:task");
   f.resources.visibleRows(project, ["session"]);
-  assertEquals(f.resources.sessionRowsReady(project), true);
+  assertEquals(f.resources.projectContents(project), "items");
   const other = { ...project, directory: "/other" };
   f.resources.scope(other);
-  assertEquals(f.resources.sessionRowsReady(other), false);
+  assertEquals(f.resources.projectContents(other), "loading");
   assertEquals(
-    f.resources.sessionRowsReady(project),
-    true,
+    f.resources.projectContents(project),
+    "items",
     "same-directory retained inbox and page remain coherent",
   );
   f.resources.stop();
+});
+
+Deno.test("project collection distinguishes unknown, confirmed empty and items by project", async () => {
+  const f = fixture();
+  const empty = { sidecarId: "local", directory: "/empty" };
+  const items = { ...empty, directory: "/other" };
+  const list = f.resources.projectContents;
+  const snapshot = (revision: number) =>
+    f.receive("local", {
+      t: "inbox.snapshot",
+      generation: "fixture",
+      revision,
+      inbox: { ...metadata(), tasks: [] },
+      epoch: f.connections.get("local")!.viewEpoch,
+    });
+  const answer = async (p: typeof empty, hasItem: boolean) => {
+    const read = f.listReads.findLast((read) =>
+      read.input.directory === p.directory
+    )!;
+    read.resolve({
+      items: hasItem
+        ? [{
+          id: "item",
+          title: "Item",
+          directory: p.directory,
+          timeCreated: 1,
+        }]
+        : [],
+      older: null,
+      load: {
+        id: read.intent!.key,
+        scope: { kind: "project-sessions", directory: p.directory },
+        boundary: { kind: "page", limit: 20 },
+        generation: "source",
+        revision: 1,
+        state: "complete",
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  };
+  try {
+    f.resources.scope(empty);
+    assertEquals(list(empty), "loading");
+    snapshot(1);
+    assertEquals(list(empty), "loading");
+    await answer(empty, false);
+    assertEquals(list(empty), "empty");
+
+    f.resources.scope(items);
+    assertEquals(list(items), "loading");
+    await answer(items, true);
+    assertEquals(list(items), "loading", "waiting for the scoped task answer");
+    assertEquals(
+      f.resources.sessionCollection(items).state.value,
+      undefined,
+      "a first native page without coherent task membership is not retained display data",
+    );
+    snapshot(2);
+    assertEquals(list(items), "items");
+
+    f.resources.scope(empty);
+    assertEquals(list(empty), "empty", "revisit with a valid cache");
+    f.resources.scope(items);
+    assertEquals(list(items), "items", "revisit with a valid cache");
+  } finally {
+    f.resources.stop();
+  }
 });
 
 Deno.test("mandatory and task context paints with a coherent inbox while its list boundary is still loading", () => {
@@ -676,10 +1181,129 @@ Deno.test("mandatory and task context paints with a coherent inbox while its lis
     revision: 0,
     inbox: metadata(),
   });
-  assertEquals(f.resources.sessionRowsReady(project), true);
-  assertEquals(f.resources.sessionRowsLoading(project), true);
+  const collection = f.resources.sessionCollection(project);
+  assertEquals(collection.state.tag, "loading");
+  assert(collection.state.value?.some((row) => row.key === "session"));
+  assertEquals(collection.progress.busy, true);
   assert(f.resources.sessionRows(project).some((row) => row.key === "session"));
   f.resources.stop();
+});
+
+Deno.test("Discovered shows every published root before the session page answers", async () => {
+  const f = fixture(), project = { sidecarId: "local", directory: "/p" };
+  const ids = ["discovered-a", "discovered-b"];
+  const aggregate = taskEntityID("discovered", project.directory);
+  try {
+    f.resources.scope(project);
+    const epoch = f.connections.get("local")!.viewEpoch;
+    f.receive("local", {
+      t: "inbox.snapshot",
+      epoch,
+      generation: "fixture",
+      revision: 0,
+      inbox: {
+        ...metadata(),
+        entities: {
+          [entityKey("task", aggregate)]: {
+            ...presentedEntity("task", aggregate, "none"),
+            discovered: {
+              roots: ids.length,
+              members: ids.length,
+              roster: ids.map((id) => discoveredRoot(entry(id))),
+            },
+          },
+        },
+      },
+    });
+    const tabs = f.resources.tabs(project);
+    const rootIDs = (query?: string) =>
+      f.resources.sessionCollection(project, query).discovered.rows.flatMap((
+        row,
+      ) => row.kind === "session" && row.depth === 0 ? [row.id] : []).sort();
+    const collection = f.resources.sessionCollection(project);
+    assertEquals(tabs.discovered()?.count, ids.length);
+    assertEquals(collection.progress.busy, true);
+    assertEquals(collection.discovered.state.tag, "loading");
+    assertEquals(collection.discovered.state.value?.length, ids.length);
+    assertEquals(rootIDs(), ids);
+    assertEquals(
+      collection.rows.some((row) =>
+        row.kind === "session" && ids.includes(row.id)
+      ),
+      false,
+      "the Sessions sidebar has its own bounded native viewport",
+    );
+    const read = f.listReads[0];
+    read.resolve({
+      items: [entry("session")],
+      older: "more-native-history",
+      load: {
+        id: read.intent!.key,
+        scope: { kind: "project-sessions", directory: project.directory },
+        boundary: { kind: "page", limit: 20 },
+        generation: "native",
+        revision: 1,
+        state: "complete",
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assertEquals(rootIDs(), ids, "first native page proves neither root");
+    assertEquals(rootIDs(ids[0]), [ids[0]], "search does not wait for native");
+    assertEquals(
+      tabs.discovered()?.count,
+      ids.length,
+      "tab is not a search count",
+    );
+  } finally {
+    f.resources.stop();
+  }
+});
+
+Deno.test("D81 / 2.191: known Discovered titles are searchable without acquiring native history", () => {
+  const f = fixture(), project = { sidecarId: "local", directory: "/p" };
+  const roster = Array.from(
+    { length: 4_000 },
+    (_, i) => discoveredRoot(entry(`indexed-${i}`)),
+  );
+  const aggregate = taskEntityID("discovered", project.directory);
+  try {
+    f.resources.scope(project);
+    f.receive("local", {
+      t: "inbox.snapshot",
+      epoch: f.connections.get("local")!.viewEpoch,
+      generation: "fixture",
+      revision: 0,
+      inbox: {
+        ...metadata(),
+        entities: {
+          [entityKey("task", aggregate)]: {
+            ...presentedEntity("task", aggregate, "none"),
+            discovered: {
+              roots: roster.length,
+              members: roster.length,
+              roster,
+            },
+          },
+        },
+      },
+    });
+    const c = f.resources.sessionCollection(project);
+    assertEquals(f.resources.tabs(project).discovered()?.count, roster.length);
+    assertEquals(c.discovered.rows.length, roster.length);
+    assertEquals(f.listReads.length, 1);
+    const uncommon = f.resources.sessionCollection(project, "indexed-3999");
+    assertEquals(uncommon.discovered.rows.map((row) => row.key), [
+      "indexed-3999",
+    ]);
+    assertEquals(
+      f.listReads.length,
+      2,
+      "one bounded query page, no native scan",
+    );
+    assert(f.listReads.every(({ input }) => !input.before));
+  } finally {
+    f.resources.stop();
+  }
 });
 
 Deno.test("@load @sessions digest-only patches do zero project-row recomputations and zero attention-map rebuilds", () => {
@@ -691,6 +1315,7 @@ Deno.test("@load @sessions digest-only patches do zero project-row recomputation
     return createState(initial);
   };
   const f = fixture(factory);
+  publishOrder(f, "local", ["/p", "/other"]);
   f.receive("local", {
     t: "index.snapshot",
     rev: 0,
@@ -763,6 +1388,7 @@ Deno.test("project keys maintain membership, lamps, unread, name collisions and 
     attention: { ...entry().attention, permissions: 0 },
   };
   const b = { ...a, id: "b", directory: "/two/shared" };
+  publishOrder(f, "local", [a.directory, b.directory, "/empty"]);
   f.receive("local", { t: "index.snapshot", rev: 0, entries: [a, b] });
   f.receive("local", {
     t: "inbox.snapshot",
@@ -774,7 +1400,14 @@ Deno.test("project keys maintain membership, lamps, unread, name collisions and 
       tasks: [],
       seen: {},
       finishes: { a: 2 },
-      supervision: { a: { state: "finishedUnseen", terminal: 2 } },
+      entities: {
+        [entityKey("project", a.directory)]: presentedEntity(
+          "project",
+          a.directory,
+          "finished",
+          true,
+        ),
+      },
       discovered: ["/empty"],
     },
   });
@@ -790,12 +1423,11 @@ Deno.test("project keys maintain membership, lamps, unread, name collisions and 
     t: "inbox.patch",
     generation: "fixture",
     from: 0,
-    revision: 2,
+    revision: 3,
     ops: [{ op: "seen", sessionID: "a", time: 3 }, {
-      op: "supervision",
-      sessionID: "a",
-      value: { state: "none", terminal: 2 },
-    }],
+      op: "entity.upsert",
+      value: sessionEntity("a", { state: "none", terminal: 2 }),
+    }, projectEntity(a.directory, "none")],
   });
   assertEquals(
     f.resources.projectRow({ sidecarId: "local", directory: a.directory }, 100)
@@ -806,6 +1438,7 @@ Deno.test("project keys maintain membership, lamps, unread, name collisions and 
     f.resources.projects(100).find((r) => r.directory === b.directory),
     other,
   );
+  publishOrder(f, "local", [[a.directory, "/moved"], b.directory, "/empty"], 2);
   f.receive("local", {
     t: "index.patch",
     rev: 1,
@@ -818,13 +1451,12 @@ Deno.test("project keys maintain membership, lamps, unread, name collisions and 
   f.receive("local", {
     t: "inbox.patch",
     generation: "fixture",
-    from: 2,
-    revision: 3,
+    from: 3,
+    revision: 5,
     ops: [{
-      op: "supervision",
-      sessionID: "a",
-      value: { state: "working", terminal: 2 },
-    }],
+      op: "entity.upsert",
+      value: sessionEntity("a", { state: "working", terminal: 2 }),
+    }, projectEntity("/moved", "working")],
   });
   const currentMoved = f.resources.projects(100);
   assertEquals(moved.some((r) => r.directory === a.directory), false);
@@ -846,6 +1478,116 @@ Deno.test("project keys maintain membership, lamps, unread, name collisions and 
   f.resources.stop();
 });
 
+Deno.test("notification delivery projects the target's project, task and session for every session note", () => {
+  const f = fixture();
+  const root = { ...entry("root", "/other"), title: "Search implementation" };
+  const child = {
+    ...entry("child", "/other"),
+    parentID: root.id,
+    title: "Verify index",
+  };
+  const task = {
+    id: "task",
+    directory: "/other",
+    name: "Search",
+    sessions: [root.id],
+    order: 1,
+  };
+  const hierarchy = projectSessionHierarchy([root, child], [task]);
+  f.receive("local", {
+    t: "index.snapshot",
+    rev: 0,
+    entries: [root, child].map((row) => ({
+      ...row,
+      hierarchy: hierarchy.get(row.id),
+    })),
+  });
+  f.receive("local", {
+    t: "inbox.snapshot",
+    generation: "notification-location",
+    revision: 0,
+    inbox: {
+      ...metadata(),
+      tasks: [task],
+    },
+  });
+  const hub = new NotificationHub(
+    () => ({ channels: [] }),
+    async () => {},
+    () => {},
+    f.resources.notificationLocation,
+  );
+  for (
+    const kind of ["done", "permission", "question", "error", "info"] as const
+  ) {
+    const note = hub.publish({
+      id: kind,
+      kind,
+      sessionRef: { sidecar: "local", session: child.id },
+      title: kind,
+      actions: [],
+    });
+    assertEquals(note.location, {
+      project: { name: "other" },
+      task: "Search",
+      session: "Verify index",
+    });
+    assertEquals(notificationBody(note), "other · Search · Verify index");
+  }
+  f.receive("local", {
+    t: "inbox.patch",
+    generation: "notification-location",
+    from: 0,
+    revision: 1,
+    ops: [{ op: "task.remove", id: task.id }],
+  });
+  const background = hub.publish({
+    id: "background",
+    kind: "done",
+    sessionRef: { sidecar: "local", session: child.id },
+    title: "Session done",
+    actions: [],
+  });
+  assertEquals(notificationBody(background), "other · Search · Verify index");
+  f.resources.stop();
+});
+
+Deno.test("duplicate checkout hints follow native project name publications", () => {
+  const f = fixture();
+  const a = "/one/shared", b = "/two/shared";
+  f.receive("local", {
+    t: "inbox.snapshot",
+    generation: "names",
+    revision: 0,
+    inbox: metadata(),
+  });
+  const summary = (directory: string, name?: string) => ({
+    directory,
+    presentation: { id: directory, name },
+    hasSessions: true,
+    status: null,
+    sessionCount: 1,
+    unseenCount: 0,
+    lastActivity: null,
+    authority: "current" as const,
+  });
+  const publish = (from: number, ...summaries: ReturnType<typeof summary>[]) =>
+    f.receive("local", {
+      t: "inbox.summaries",
+      generation: "names",
+      from,
+      revision: from + summaries.length,
+      summaries,
+    });
+  publish(0, summary(a), summary(b));
+  assertEquals(f.resources.duplicateProjectName("shared"), true);
+  publish(2, summary(a, "Shared app"));
+  assertEquals(f.resources.duplicateProjectName("shared"), false);
+  assertEquals(f.resources.duplicateProjectName("Shared app"), false);
+  publish(3, summary(b, "Shared app"));
+  assertEquals(f.resources.duplicateProjectName("Shared app"), true);
+});
+
 Deno.test("keyed project attention follows operation lifetimes, task membership, policy and native link", () => {
   const f = fixture();
   const session = {
@@ -862,7 +1604,7 @@ Deno.test("keyed project attention follows operation lifetimes, task membership,
     t: "inbox.snapshot",
     generation: "fixture",
     revision: 0,
-    inbox: { ...metadata(), finishes: {}, supervision: {} },
+    inbox: { ...metadata(), finishes: {}, supervision: {}, entities: {} },
   });
   const p = { sidecarId: "local", directory: "/p" };
   f.resources.projects(100);
@@ -873,11 +1615,11 @@ Deno.test("keyed project attention follows operation lifetimes, task membership,
     title: "New",
   }, { owner: "task" });
   void operation.result.catch(() => {});
-  assertEquals(f.resources.projectRow(p, 100)?.status, "working");
+  // An operation not yet received remains in its request owner, not in any lamp.
+  assertEquals(f.resources.projectRow(p, 100)?.status, "none");
   assertEquals(
-    f.resources.metadataEntries().find((e) => e.id === "session")
-      ?.operationStatus,
-    "working",
+    f.resources.inbox("local").entities.get("session:session"),
+    undefined,
   );
   f.receive("local", {
     t: "inbox.patch",
@@ -890,14 +1632,8 @@ Deno.test("keyed project attention follows operation lifetimes, task membership,
     }],
   });
   assertEquals(
-    f.resources.metadataEntries().find((e) => e.id === "session")
-      ?.operationStatus,
+    f.resources.inbox("local").entities.get("session:other"),
     undefined,
-  );
-  assertEquals(
-    f.resources.metadataEntries().find((e) => e.id === "other")
-      ?.operationStatus,
-    "working",
   );
   rpc.receive({
     t: "request.result",
@@ -921,12 +1657,11 @@ Deno.test("keyed project attention follows operation lifetimes, task membership,
     t: "inbox.patch",
     generation: "fixture",
     from: 1,
-    revision: 2,
+    revision: 3,
     ops: [{
-      op: "supervision",
-      sessionID: "session",
-      value: { state: "needsYou", terminal: 0 },
-    }],
+      op: "entity.upsert",
+      value: sessionEntity("session", { state: "needsYou", terminal: 0 }),
+    }, projectEntity("/p", "blocked")],
   });
   assertEquals(f.resources.projectRow(p, 100)?.status, "blocked");
   f.receive("local", {
@@ -936,13 +1671,12 @@ Deno.test("keyed project attention follows operation lifetimes, task membership,
   f.receive("local", {
     t: "inbox.patch",
     generation: "fixture",
-    from: 2,
-    revision: 3,
+    from: 3,
+    revision: 5,
     ops: [{
-      op: "supervision",
-      sessionID: "session",
-      value: { state: "none", terminal: 0 },
-    }],
+      op: "entity.upsert",
+      value: sessionEntity("session", { state: "none", terminal: 0 }),
+    }, projectEntity("/p", "none")],
   });
   assertEquals(f.resources.projectRow(p, 100)?.status, "none");
   f.store.update((state) => {
@@ -1024,13 +1758,12 @@ Deno.test("server resources cache per server and per server-directory with readi
   );
   assertNotStrictEquals(f.resources.taskActions(p), f.resources.taskActions(p));
   // No index row or view-sync effect: pin must still resolve authoritative metadata.
-  await f.resources.tabs(p).pin("missing");
+  assertEquals((await f.resources.tabs(p).pin("missing")).id, "new-task");
   assertEquals(f.calls.slice(0, 2), [
     ["local", "session.get", { sessionID: "missing" }],
-    ["local", "tasks.create", {
-      directory: "/p",
+    ["local", "tasks.promote", {
       name: "missing",
-      sessions: ["missing"],
+      sessionID: "missing",
     }],
   ]);
   f.resources.stop();
@@ -1080,23 +1813,24 @@ Deno.test("server resources project per-server attention and labelled projects f
   });
   assertEquals(
     f.resources.entries().map((e) => [e.sidecarId, e.attention.permissions]),
-    [["local", 0], ["remote", 1]],
+    [["local", 1], ["remote", 1]],
   );
   f.receive("local", {
     t: "inbox.patch",
     generation: "fixture",
     from: 0,
-    revision: 1,
+    revision: 2,
     ops: [{
-      op: "supervision",
-      sessionID: "session",
-      value: { state: "working", terminal: 2 },
-    }],
+      op: "entity.upsert",
+      value: sessionEntity("session", { state: "working", terminal: 2 }),
+    }, projectEntity("/p", "working")],
   });
   assertEquals(
     f.resources.projectEntries({ sidecarId: "local", directory: "/other" }),
     [],
   );
+  publishOrder(f, "local", ["/p"]);
+  publishOrder(f, "remote", ["/p"]);
   assertEquals(
     f.resources.projects(100).map((p) => [p.sidecarId, p.label, p.status]),
     [["local", "This server", "working"], [
@@ -1166,16 +1900,52 @@ Deno.test("server resource tabs cache semantic snapshots while commands and sync
     sidecarId: "local",
     sessionID: "session",
   });
-  assertEquals(tabs.state.preview, "session");
+  assertEquals(tabs.state.selected, undefined);
+  assertEquals(tabs.state.selected?.kind === "discovered", false);
+  assertEquals(tabs.tabs(), []);
+  const row = { ...entry(), attention: current.entries[0].attention };
+  const task = {
+    id: "assigned",
+    directory: "/p",
+    name: "Assigned",
+    order: 0,
+    sessions: [row.id],
+  };
+  f.receive("local", {
+    t: "index.patch",
+    rev: 2,
+    ops: [{
+      op: "upsert",
+      entry: {
+        ...row,
+        hierarchy: projectSessionHierarchy([row], [task]).get(row.id),
+      },
+    }],
+  });
+  f.receive("local", {
+    t: "inbox.patch",
+    generation: "fixture",
+    from: 0,
+    revision: 1,
+    ops: [{ op: "task.upsert", task }],
+  });
+  f.resources.syncTabs(p, f.resources.tabSnapshot(p), {
+    sidecarId: "local",
+    sessionID: "session",
+    taskMember: true,
+  });
+  assertEquals(tabs.state.selected, { kind: "task", id: task.id });
+  assertEquals(tabs.state.sessionID, "session");
   const revision = tabs.state.revision;
   f.resources.syncTabs(p, f.resources.tabSnapshot(p), {
     sidecarId: "local",
     sessionID: "session",
+    taskMember: true,
   });
   assertEquals(
     tabs.state.revision,
     revision,
-    "unchanged inputs and already-selected preview publish no invalidation",
+    "unchanged inputs and already-selected member publish no invalidation",
   );
   f.resources.stop();
 });
@@ -1213,6 +1983,12 @@ Deno.test("shared projected deltas preserve manual sibling notes and fence rejec
     t: "approvals",
     approvals: { enabled: ["auto"], revision: 0 },
   });
+  f.receive("local", {
+    t: "inbox.snapshot",
+    generation: "manual",
+    revision: 0,
+    inbox: { ...metadata(), entities: {} },
+  });
   notes.length = changes.length = 0;
   f.receive("local", {
     t: "index.patch",
@@ -1238,10 +2014,23 @@ Deno.test("shared projected deltas preserve manual sibling notes and fence rejec
       },
     ],
   });
-  assertEquals(
-    f.resources.projected("local", "root")!.attention.childPermissions,
-    1,
-  );
+  assertEquals(notes, []);
+  const manualState = sessionEntity("manual", {
+    state: "needsYou",
+    terminal: 0,
+  });
+  manualState.evidence!.permissions = 1;
+  manualState.evidence!.requests = {
+    permissions: [{ id: "permission/manual" }],
+    questions: [],
+  };
+  f.receive("local", {
+    t: "inbox.patch",
+    generation: "manual",
+    from: 0,
+    revision: 1,
+    ops: [{ op: "entity.upsert", value: manualState }],
+  });
   assertEquals(notes, ["permission"]);
   const count = changes.length;
   f.receive("local", {
@@ -1254,25 +2043,13 @@ Deno.test("shared projected deltas preserve manual sibling notes and fence rejec
     count,
     "a rejected gap cannot reach the projection or notifications",
   );
-  f.store.update((state) => {
-    state.list[0].harness = "reconnecting";
-  });
   assertEquals(
-    f.resources.projected("local", "root")!.attention.childPermissions,
-    2,
-  );
-  assertEquals(notes, ["permission", "permission"]);
-  f.store.update((state) => {
-    state.list[0].harness = "connected";
-  });
-  assertEquals(
-    f.resources.projected("local", "root")!.attention.childPermissions,
+    f.resources.projected("local", "manual")?.attention.permissions,
     1,
   );
   assertEquals(
-    notes,
-    ["permission", "permission"],
-    "restoring auto coverage does not clear manual sibling attention",
+    f.resources.projected("local", "auto")?.attention.permissions,
+    0,
   );
   stop();
   f.resources.stop();

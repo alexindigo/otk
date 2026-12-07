@@ -1,0 +1,775 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import {
+  assert,
+  assertEquals,
+  assertObjectMatch,
+  assertRejects,
+  assertThrows,
+} from "@std/assert";
+import {
+  entityKey,
+  type ExecutionState,
+  type ProgramsFrame,
+} from "@otk/protocol";
+import {
+  OtkDb,
+  programsMigrations,
+  ProgramStore,
+  ProjectOrderStore,
+  projectsMigrations,
+  SessionOwners,
+  sessionOwnersMigrations,
+} from "@otk/store";
+import {
+  effectiveProgram,
+  ProjectPrograms,
+} from "../../../core/features/programs.ts";
+import { ProgramContainerRuntime } from "../../../core/features/program-container-runtime.ts";
+import { PlacementResolver } from "../../../core/placement.ts";
+import { InstanceRegistry } from "../../../core/instances.ts";
+import { OwnershipMap } from "../../../core/index/ownership.ts";
+import { RpcRegistry } from "../../../core/ws/registry.ts";
+import { stub } from "./rpc_test.ts";
+import { EntityStates } from "../../../core/index/entity-states.ts";
+import { SessionSupervision } from "../../../core/index/supervision.ts";
+import { fixture } from "../../support/config.ts";
+import { test } from "../../support/resources.ts";
+
+async function setup(runtime?: ProgramContainerRuntime) {
+  const path = await fixture();
+  const db = new OtkDb(path, [
+    projectsMigrations,
+    programsMigrations,
+    sessionOwnersMigrations,
+  ], {
+    busyms: 5000,
+  });
+  const order = new ProjectOrderStore(db, (user, retired, survivor, tx) => {
+    programs.mergeExecution(user, retired, survivor, tx);
+  });
+  const store = new ProgramStore(db);
+  const owners = new Map([["/a", "zeta"], ["/b", "alpha"], ["/c", "zeta"]]);
+  const programs = new ProjectPrograms(store, order, {
+    owner: (dir) => owners.get(dir),
+  }, runtime);
+  const a = order.create("u", "/a");
+  const b = order.create("u", "/b");
+  const c = order.create("u", "/c");
+  return {
+    db,
+    path,
+    order,
+    store,
+    programs,
+    owners,
+    a,
+    b,
+    c,
+    close() {
+      programs.close();
+      db.close();
+    },
+  };
+}
+
+const other = { kind: "other", id: "other" } as const;
+const mode = ["inherit", "host", "container"] as const;
+
+test("effectiveProgram derives only when the choice is empty and auto is on", () => {
+  const unexpectedOwnerLookup = () => {
+    throw new Error("Unexpected owner lookup");
+  };
+  assertEquals(effectiveProgram("manual", true, unexpectedOwnerLookup), {
+    program: "manual",
+    by: "user",
+  });
+  assertEquals(
+    effectiveProgram(undefined, false, unexpectedOwnerLookup),
+    undefined,
+  );
+  assertEquals(effectiveProgram(undefined, true, () => "owner"), {
+    program: "owner",
+    by: "auto",
+  });
+  assertEquals(effectiveProgram(undefined, true, () => undefined), undefined);
+});
+
+test("D129: a program choice survives regrouping until cleared", async () => {
+  const { programs, order, a, b, close } = await setup();
+  try {
+    const noRemote = order.create("u", "/local");
+    const frame = () => programs.frame("u");
+    programs.setAuto("u", true);
+    const zeta = frame().members[a].program!;
+    const alpha = frame().members[b].program!;
+    assertEquals(frame().members[noRemote], undefined);
+    programs.assign("u", { project: a, program: alpha });
+    for (const auto of [false, true]) {
+      programs.setAuto("u", auto);
+      assertEquals(frame().members[a], { program: alpha, by: "user" });
+      assertEquals(
+        frame().members[b],
+        auto ? { program: alpha, by: "auto" } : undefined,
+      );
+    }
+    programs.assign("u", { project: a, program: null });
+    assertEquals(frame().members[a], { program: zeta, by: "auto" });
+    programs.delete("u", zeta);
+    assertEquals(frame().members[a], undefined);
+  } finally {
+    close();
+  }
+});
+
+test("program delete receipts apply D129 fallback and D84 owner dismissal", async () => {
+  const { programs, db, a, b, close } = await setup();
+  try {
+    const rpc = new RpcRegistry(stub(), db);
+    programs.register(rpc, () => "u", () => 0);
+    const manual = programs.create("u", { name: "Manual", projects: [a] });
+    programs.setAuto("u", true);
+    const remove = (id: string) =>
+      rpc.dispatch("programs.delete", { id }) as Promise<
+        { projection?: { programs: ProgramsFrame } }
+      >;
+    const ordinary = (await remove(manual)).projection?.programs;
+    assertEquals(ordinary, programs.frame("u"));
+    const zeta = ordinary!.programs.find((row) => row.owner === "zeta")!;
+    assertEquals(ordinary!.members[a], { program: zeta.id, by: "auto" });
+    programs.assign("u", { project: b, program: zeta.id });
+    const automatic = (await remove(zeta.id)).projection?.programs;
+    assertEquals(automatic, programs.frame("u"));
+    const alpha = automatic!.programs.find((row) => row.owner === "alpha")!;
+    assertEquals(automatic!.members[b], { program: alpha.id, by: "auto" });
+    assertEquals(automatic!.members[a], undefined);
+  } finally {
+    close();
+  }
+});
+
+test("program assignment receipt carries the same membership and rank owners publish", async () => {
+  const { programs, order, db, a, b, c, close } = await setup();
+  try {
+    const rpc = new RpcRegistry(stub(), db);
+    let orderRevision = 1;
+    const unlisten = order.listen(() => orderRevision++);
+    const orderFrame = () => ({
+      t: "projects.order" as const,
+      revision: orderRevision,
+      projects: order.list("u").map(({ id, directories }) => ({
+        id,
+        directories,
+      })),
+    });
+    programs.register(rpc, () => "u", () => orderRevision, orderFrame);
+    const id = programs.create("u", { name: "Destination", projects: [c] });
+    try {
+      const receipt = await rpc.dispatch("programs.assign", {
+        project: a,
+        program: id,
+        after: c,
+      });
+      assertEquals(receipt, {
+        revision: programs.frame("u").revision,
+        orderRevision,
+        projection: { programs: programs.frame("u"), order: orderFrame() },
+      });
+      assertEquals(orderFrame().projects.map((project) => project.id), [
+        b,
+        c,
+        a,
+      ]);
+    } finally {
+      unlisten();
+    }
+  } finally {
+    close();
+  }
+});
+
+test("execution publishes owner kind even when the explicit setting equals its default", async () => {
+  const { programs, store, a, b, close } = await setup();
+  try {
+    const program = {
+      kind: "program",
+      id: programs.create("u", { name: "Work", projects: [a, b] }),
+    } as const;
+    const project = { kind: "project", id: a } as const;
+    const target = (id: string) =>
+      programs.frame("u").execution!.find(
+        (entry) => entry.scope.kind === "project" && entry.scope.id === id,
+      )!;
+    assertObjectMatch(target(a), { targetKind: "host-default" });
+    store.policies.setExecution(project, { mode: "host" });
+    assertObjectMatch(target(a), { targetKind: "host-custom" });
+    const choice = { mode: "container", template: "debian" } as const;
+    store.policies.setExecution(program, choice);
+    store.policies.setExecution(project, choice);
+    assertObjectMatch(target(a), { targetKind: "container-custom" });
+    assertObjectMatch(target(b), { targetKind: "container-default" });
+  } finally {
+    close();
+  }
+});
+
+test("execution profile publications follow lifecycle and retain old containers after a policy change", async () => {
+  const harness = stub();
+  const instances = new InstanceRegistry({ id: "host", kind: "stub" }, harness);
+  const runtime = new ProgramContainerRuntime(
+    "debian",
+    [{
+      name: "debian",
+      label: "Debian",
+      network: "host",
+      opencode: "2.2.6",
+      mounts: [],
+    }],
+    undefined,
+    () => Promise.reject(new Error("Must not start a container")),
+  );
+  const { programs, store, a, close } = await setup(runtime);
+  try {
+    const scope = {
+      kind: "program",
+      id: programs.create("u", { name: "Work", projects: [a] }),
+    } as const;
+    const frame = () => programs.frame("u");
+    store.policies.setExecution(scope, {
+      mode: "container",
+      template: "debian",
+    });
+    assertObjectMatch(frame(), {
+      profiles: [{
+        templateLabel: "Debian",
+        status: "not-started",
+        scopes: [scope],
+      }],
+    });
+    const instance = instances.add({ id: "p-work", kind: "stub" }, stub());
+    let applied = 0;
+    runtime.add({
+      instance,
+      scope,
+      template: "debian",
+      generation: 1,
+      lifecycle: {
+        startContainer: async () => {},
+        stopContainer: async () => {},
+        applyContainerTemplate: function applyTestTemplate() {
+          applied++;
+          runtime.publishTemplateStatus("p-work", {});
+          return Promise.resolve();
+        },
+      },
+    });
+    runtime.publishStatus("p-work", "running");
+    assertObjectMatch(frame(), {
+      profiles: [{ key: "p-work", status: "running", scopes: [scope] }],
+    });
+    runtime.publishTemplateStatus("p-work", {
+      templateChanged: ["+ mount ~/Sources"],
+    });
+    assertObjectMatch(frame(), {
+      profiles: [{
+        key: "p-work",
+        status: "running",
+        templateChanged: ["+ mount ~/Sources"],
+      }],
+    });
+    const release = instance.trackNativeEffect("busy", "session-1");
+    await assertRejects(() => runtime.applyInstanceTemplate("p-work"), Error);
+    assertEquals(applied, 0);
+    release();
+    await runtime.applyInstanceTemplate("p-work");
+    assertEquals(applied, 1);
+    assertEquals(frame().profiles?.[0]?.templateChanged, undefined);
+    store.policies.setExecution(scope, { mode: "host" });
+    assertObjectMatch(frame(), {
+      profiles: [{ key: "p-work", status: "running", scopes: [] }],
+    });
+  } finally {
+    close();
+  }
+});
+
+test("execution publishes the full project, program and Other precedence matrix", async () => {
+  const { programs, order, db, a, b, close } = await setup();
+  try {
+    const rpc = new RpcRegistry(stub(), db);
+    programs.register(rpc, () => "u", () => 0);
+    const p = {
+      kind: "program",
+      id: programs.create("u", { name: "Work", projects: [a] }),
+    } as const;
+    const project = { kind: "project", id: a } as const;
+    const unassigned = { kind: "project", id: b } as const;
+    order.attach("u", "/a/worktree", a);
+    const set = (
+      scope: typeof other | typeof p | typeof project,
+      choice: typeof mode[number],
+    ) =>
+      rpc.dispatch("execution.set", {
+        scope,
+        mode: choice,
+        ...(choice === "container"
+          ? { template: `template-${scope.kind}` }
+          : {}),
+      });
+    for (const fallback of mode) {
+      await set(other, fallback);
+      for (const program of mode) {
+        await set(p, program);
+        for (const override of mode) {
+          await set(project, override);
+          const { desired, setting } = await rpc.dispatch("execution.get", {
+            scope: project,
+          }) as ExecutionState;
+          assertEquals(setting.mode, override);
+          const source = override !== "inherit"
+            ? project
+            : program !== "inherit"
+            ? p
+            : undefined;
+          const effective = override !== "inherit" ? override : program;
+          assertEquals(
+            desired,
+            effective === "container"
+              ? {
+                mode: "container",
+                scope: source!,
+                template: `template-${source!.kind}`,
+              }
+              : { mode: "host", ...(source ? { scope: source } : {}) },
+          );
+          assertEquals(
+            programs.desiredExecution("u", { directory: "/a/worktree" }),
+            desired,
+          );
+          assertEquals(
+            (await rpc.dispatch("execution.get", {
+              scope: unassigned,
+            }) as ExecutionState).desired,
+            fallback === "container"
+              ? { mode: "container", scope: other, template: "template-other" }
+              : {
+                mode: "host",
+                ...(fallback === "host" ? { scope: other } : {}),
+              },
+          );
+        }
+      }
+    }
+    await set(project, "inherit");
+    await set(p, "container");
+    const desired = () => programs.desiredExecution("u", { directory: "/a" });
+    const resolver = new PlacementResolver(
+      "other",
+      () => desired().mode === "host" ? "host" : "work-profile",
+      (id) => id === "host" || id === "other",
+    );
+    assertEquals(resolver.resolve({ directory: "/a" }), "other");
+    await set(project, "host");
+    assertEquals(resolver.resolve({ directory: "/a" }), "host");
+    await set(project, "inherit");
+    programs.rename("u", p.id, "Renamed");
+    assertEquals(desired(), {
+      mode: "container",
+      scope: p,
+      template: "template-program",
+    });
+    programs.delete("u", p.id);
+    assertEquals(desired(), {
+      mode: "container",
+      scope: other,
+      template: "template-other",
+    });
+    await assertRejects(() => set(p, "host"), Error, "Unknown program");
+    programs.setAuto("u", true);
+    const auto = {
+      kind: "program",
+      id: programs.frame("u").members[a].program!,
+    } as const;
+    await set(auto, "container");
+    programs.delete("u", auto.id);
+    assertEquals(desired(), {
+      mode: "container",
+      scope: other,
+      template: "template-other",
+    });
+    assertEquals(programs.store.policies.execution(auto), undefined);
+  } finally {
+    close();
+  }
+});
+
+test("project retirement keeps the survivor's execution and reports the discarded difference after commit", async () => {
+  const { programs, order, db, a, b, c, close } = await setup();
+  try {
+    const backend = stub();
+    const rpc = new RpcRegistry(backend, db);
+    const oldBackend = stub();
+    const instances = new InstanceRegistry(
+      { id: "host", kind: "stub" },
+      backend,
+    );
+    const oldProfile = instances.add(
+      { id: "profile-b", kind: "stub" },
+      oldBackend,
+    );
+    const ownership = new OwnershipMap(new SessionOwners(db), () => {});
+    const existing = "tstv1-existing";
+    assert(ownership.scope(oldProfile.publication()).claim(existing));
+    rpc.bindSessions(
+      instances,
+      ownership,
+      new PlacementResolver(
+        "host",
+        (scope) =>
+          programs.desiredExecution("u", scope).mode === "host"
+            ? "host"
+            : "profile-b",
+        (id) => !!instances.get(id),
+      ),
+    );
+    programs.register(rpc, () => "u", () => 0);
+    const set = (id: string, choice: "host" | "container") =>
+      rpc.dispatch("execution.set", {
+        scope: { kind: "project", id },
+        mode: choice,
+        ...(choice === "container" ? { template: "work" } : {}),
+      });
+    await set(a, "host");
+    await set(b, "container");
+    assert(
+      rpc.context.placedTarget({ directory: "/b" }).harness === oldBackend,
+    );
+    const notices: unknown[] = [];
+    const stop = programs.executionNotices.listen((frame) =>
+      notices.push(frame)
+    );
+    assertThrows(
+      () =>
+        db.write((tx) => {
+          order.attach("u", "/b", a, tx);
+          throw new Error("rollback");
+        }),
+      Error,
+      "rollback",
+    );
+    assertEquals(notices, []);
+    assertEquals(
+      programs.desiredExecution("u", { directory: "/b" }).mode,
+      "container",
+    );
+    await set(c, "host");
+    order.attach("u", "/c", a);
+    assertEquals(notices, []);
+    order.attach("u", "/b", a);
+    assert(rpc.context.placedTarget({ directory: "/b" }).harness === backend);
+    assert(rpc.context.sessionTarget(existing).harness === oldBackend);
+    assertEquals(programs.desiredExecution("u", { directory: "/b" }), {
+      mode: "host",
+      scope: { kind: "project", id: a },
+    });
+    assertEquals(
+      programs.store.policies.execution({ kind: "project", id: b }),
+      undefined,
+    );
+    assertEquals(notices, [{
+      t: "execution.conflict",
+      survivor: a,
+      retired: b,
+      survivorName: "a",
+      retiredName: "b",
+      directory: "/a",
+      kept: { mode: "host" },
+      discarded: { mode: "container", template: "work" },
+    }]);
+    stop();
+  } finally {
+    close();
+  }
+});
+
+test("Other's container setting is server-scoped and independent of the running container", async () => {
+  const template = {
+    name: "debian",
+    label: "Debian",
+    network: "host" as const,
+    opencode: "2.2.6",
+    mounts: ["/work"],
+  };
+  const runtime = new ProgramContainerRuntime(
+    template.name,
+    [template],
+    template.name,
+  );
+  const { programs, store, db, close } = await setup(runtime);
+  try {
+    const settings = (user: string) => programs.frame(user).containerSettings!;
+    assertEquals(settings("u").setting, {
+      program: "other",
+      container: false,
+      template: "debian",
+    });
+    assertEquals(settings("u").status, "starting");
+    assertEquals(settings("v").restartRequired, true);
+    const published = new Set<string>();
+    const stop = programs.listen((user) => published.add(user));
+    runtime.setStatus("running");
+    assertEquals(published, new Set(["u", "v"]));
+    assertEquals(settings("v").status, "running");
+    stop();
+    const rpc = new RpcRegistry(stub(), db);
+    programs.register(rpc, () => "u", () => 0);
+    await rpc.dispatch("programs.container", {
+      program: "other",
+      container: true,
+      template: "debian",
+    });
+    assertObjectMatch(
+      await rpc.dispatch("execution.get", { scope: other }) as ExecutionState,
+      {
+        scope: other,
+        setting: { mode: "container", template: "debian" },
+        desired: { mode: "container", scope: other, template: "debian" },
+      },
+    );
+    const restarted = new ProjectPrograms(
+      store,
+      programs.order,
+      programs.identity,
+      runtime,
+    );
+    try {
+      const next = restarted.frame("u").containerSettings!;
+      assertEquals(restarted.frame("v").containerSettings, next);
+      assertEquals(next.setting.container, true);
+      assertEquals(next.restartRequired, false);
+    } finally {
+      restarted.close();
+    }
+  } finally {
+    close();
+  }
+});
+
+test("auto grouping survives reopening without overriding choices or reviving a dismissed owner", async () => {
+  const { programs, path, owners, a, b, c, close } = await setup();
+  try {
+    assertEquals(programs.frame("u").auto, false);
+    const manual = programs.create("u", { name: "Manual", projects: [a] });
+    programs.setAuto("u", true);
+    const frame = programs.frame("u");
+    const zeta = frame.programs.find((p) => p.owner === "zeta")!;
+    const alpha = frame.programs.find((p) => p.owner === "alpha")!;
+    assertEquals(frame.members, {
+      [a]: { program: manual, by: "user" },
+      [b]: { program: alpha.id, by: "auto" },
+      [c]: { program: zeta.id, by: "auto" },
+    });
+    programs.delete("u", zeta.id);
+  } finally {
+    close();
+  }
+  const db = new OtkDb(path, [projectsMigrations, programsMigrations], {
+    busyms: 5000,
+  });
+  const reopened = new ProjectPrograms(
+    new ProgramStore(db),
+    new ProjectOrderStore(db),
+    { owner: (dir) => owners.get(dir) },
+  );
+  try {
+    const frame = () => reopened.frame("u");
+    assertEquals(frame().auto, true);
+    assertEquals(reopened.frame("other").auto, false);
+    assertEquals(frame().programs.map((p) => p.name), ["Manual", "alpha"]);
+    const [manual, alpha] = frame().programs.map((p) => p.id);
+    assertEquals(frame().members, {
+      [a]: { program: manual, by: "user" },
+      [b]: { program: alpha, by: "auto" },
+    });
+    reopened.setAuto("u", false);
+    assertEquals(frame().programs.map((p) => p.name), ["Manual"]);
+    assertEquals(frame().members, { [a]: { program: manual, by: "user" } });
+    reopened.setAuto("u", true);
+    assertEquals(frame().programs.map((p) => p.name), ["Manual", "alpha"]);
+    assertEquals(frame().members, {
+      [a]: { program: manual, by: "user" },
+      [b]: { program: alpha, by: "auto" },
+    });
+  } finally {
+    reopened.close();
+    db.close();
+  }
+});
+
+test("programs honor explicit choices and stable automatic admission", async () => {
+  const { programs, order, owners, a, b, c, close } = await setup();
+  try {
+    const frame = () => programs.frame("u");
+    const manual = programs.create("u", { name: "Manual" });
+    programs.assign("u", { project: a, program: null });
+    programs.assign("u", { project: b, program: manual });
+    programs.setAuto("u", true);
+    const zeta = frame().programs[1].id;
+    assertEquals(frame().programs.map((p) => p.name), ["Manual", "zeta"]);
+    assertEquals(frame().members, {
+      [a]: { program: zeta, by: "auto" },
+      [b]: { program: manual, by: "user" },
+      [c]: { program: zeta, by: "auto" },
+    });
+    programs.unassign("u", b);
+    assertEquals(frame().members[a], { program: zeta, by: "auto" });
+    assertEquals(frame().programs.map((p) => p.name), [
+      "Manual",
+      "zeta",
+      "alpha",
+    ]);
+    const alpha = frame().programs[2].id;
+    programs.rename("u", zeta, "  Team  ");
+    programs.move("u", alpha, { before: manual });
+    programs.assign("u", { project: c, program: zeta });
+    programs.setAuto("u", false);
+    assertEquals(frame().programs.map((p) => p.name), ["Manual", "Team"]);
+    programs.setAuto("u", true);
+    assertEquals(frame().programs.map((p) => p.name), [
+      "alpha",
+      "Manual",
+      "Team",
+    ]);
+    assertEquals(frame().programs[2], {
+      id: zeta,
+      name: "Team",
+      named: true,
+      origin: "auto",
+      owner: "zeta",
+    });
+    programs.assign("u", { project: b, program: zeta });
+    programs.delete("u", zeta);
+    assertEquals([a, b, c].map((id) => frame().members[id]?.program ?? null), [
+      null,
+      alpha,
+      null,
+    ]);
+    programs.setAuto("u", false);
+    programs.setAuto("u", true);
+    const d = order.create("u", "/d");
+    owners.set("/d", "zeta");
+    programs.identityChanged("u");
+    assertEquals(frame().members[d]?.program ?? null, null);
+    assertEquals(frame().programs.map((p) => p.name), ["alpha", "Manual"]);
+    owners.set("/d", "new-owner");
+    programs.identityChanged("u");
+    assertEquals(frame().programs.map((p) => p.name), [
+      "alpha",
+      "Manual",
+      "new-owner",
+    ]);
+    assertEquals(programs.frame("other").programs, []);
+  } finally {
+    close();
+  }
+});
+
+test("assignment and move commit together; merge forgets only the retired ID", async () => {
+  const { programs, order, store, db, a, b, c, close } = await setup();
+  try {
+    const first = programs.create("u", { name: "First", projects: [a, b] });
+    const second = programs.create("u", { name: "Second", projects: [c] });
+    assertThrows(() =>
+      programs.assign("u", { project: b, program: second, before: "missing" })
+    );
+    assertEquals(store.members("u").get(b), first);
+    assertEquals(order.list("u").map((p) => p.id), [a, b, c]);
+    const observed: string[] = [];
+    const stopOrder = order.listen(({ user }) => {
+      assertEquals(store.members(user).get(b), second);
+      observed.push("order");
+    });
+    const stop = programs.listen(() => {
+      assertEquals(order.list("u").map((p) => p.id), [a, c, b]);
+      observed.push("programs");
+    });
+    db.write((tx) => {
+      programs.assign("u", { project: b, program: second, after: c }, tx);
+      assertEquals(observed, []);
+    });
+    assertEquals(observed.toSorted(), ["order", "programs"]);
+    stop();
+    stopOrder();
+    order.attach("u", "/b", a);
+    assertEquals(store.members("u"), new Map([[a, first], [c, second]]));
+    assertEquals(programs.frame("u").members[b], undefined);
+    programs.delete("u", first);
+    assertEquals(programs.frame("u").members[a]?.program ?? null, null);
+  } finally {
+    close();
+  }
+});
+
+test("program and Other entities follow D78 project evidence through moves", () => {
+  const states = new EntityStates(new SessionSupervision(), {
+    getMetadata: () => undefined,
+    ancestors: () => [],
+    descendants: () => new Set(),
+  }, () => {});
+  try {
+    const status = (id: string) => states.get(entityKey("program", id))?.state;
+    // Program membership can arrive before ProjectSummaries publishes leaves.
+    states.checkout("/local", 1);
+    states.programs(new Map([["local", ["/local"]]]));
+    assertEquals(status("local"), "blocked");
+    states.drop("/local");
+    assertEquals(status("local"), "none");
+    states.project("/red", ["/red/child"]);
+    states.project("/yellow", []);
+    states.project("/green", []);
+    states.checkout("/red/child", 1);
+    states.checkoutOperation("/green", "working");
+    const id = "tstv1-yellow";
+    states.member(id, "/yellow");
+    states.session(
+      {
+        id,
+        directory: "/yellow",
+        projectID: "yellow",
+        title: "yellow",
+        status: "idle",
+        timeCreated: 1,
+        timeUpdated: 2,
+        archived: false,
+        attention: {
+          permissions: 0,
+          questions: 0,
+          childPermissions: 0,
+          childQuestions: 0,
+        },
+        activity: { terminal: 2 },
+      },
+      0,
+      2,
+    );
+    states.programs(
+      new Map([["main", ["/red", "/yellow", "/green"]], ["none", []]]),
+    );
+    assertEquals(status("main"), "blocked");
+    states.programs(
+      new Map([["main", ["/yellow", "/green"]], ["none", ["/red"]]]),
+    );
+    assertEquals([status("main"), status("none")], ["finished", "blocked"]);
+    states.programs(
+      new Map([["main", ["/green"]], ["none", ["/red", "/yellow"]]]),
+    );
+    assertEquals(status("main"), "working");
+    states.checkout("/red/child", 0);
+    assertEquals(status("none"), "finished");
+    states.checkoutOperation("/green");
+    assertEquals(status("main"), "none");
+    states.programs(new Map());
+    assert(!states.get(entityKey("program", "main")));
+  } finally {
+    states.close();
+  }
+});

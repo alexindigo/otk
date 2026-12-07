@@ -31,6 +31,12 @@ import type { RestoreCapabilities } from "./capabilities/restore.ts";
 import type { DigestsCapabilities } from "./capabilities/digests.ts";
 import type { CatalogsCapabilities } from "./catalogs.ts";
 import type { FormsCapabilities } from "./capabilities/forms.ts";
+import type { SavedBranchesCapabilities } from "./saved-branches.ts";
+import type { ProjectEditCapabilities } from "./project-edit.ts";
+import type { ProvidersCapabilities } from "./providers.ts";
+import type { CallbacksCapabilities } from "./callbacks.ts";
+import type { TerminalCapabilities } from "./terminals.ts";
+import type { ImagesCapabilities } from "./task-images.ts";
 import {
   legacyResourcesCapabilities,
   type ResourcesCapabilities,
@@ -68,7 +74,13 @@ export interface CapabilityContracts
     RevertCapabilities,
     RestoreCapabilities,
     DigestsCapabilities,
-    CatalogsCapabilities {}
+    CatalogsCapabilities,
+    SavedBranchesCapabilities,
+    ProjectEditCapabilities,
+    ProvidersCapabilities,
+    CallbacksCapabilities,
+    TerminalCapabilities,
+    ImagesCapabilities {}
 export type CapabilityName = Extract<keyof CapabilityContracts, string>;
 export type Capabilities = Partial<CapabilityContracts>;
 
@@ -96,7 +108,11 @@ export const legacyCapabilities: readonly CapabilityName[] = Object.freeze([
   ...legacyRevertCapabilities,
 ]);
 
-export type { PromptCapability } from "./capabilities/prompt.ts";
+export type {
+  PromptCapability,
+  PromptDeliveryCapability,
+} from "./capabilities/prompt.ts";
+export { localPromptDelivery } from "./capabilities/prompt.ts";
 export type { ShellCapability } from "./capabilities/shell.ts";
 export type { CommandsCapability } from "./capabilities/commands.ts";
 export type {
@@ -114,6 +130,9 @@ export type { ResourcesCapability } from "./capabilities/resources.ts";
 export type { PermissionsCapability } from "./capabilities/permissions.ts";
 export type { QuestionsCapability } from "./capabilities/questions.ts";
 export type { FormsCapability } from "./capabilities/forms.ts";
-export type { RevertCapability } from "./capabilities/revert.ts";
+export type {
+  RevertCapability,
+  RevertCommitCapability,
+} from "./capabilities/revert.ts";
 export type { RestoreCapability } from "./capabilities/restore.ts";
 export type { SessionActionsCapability } from "./capabilities/session-actions.ts";

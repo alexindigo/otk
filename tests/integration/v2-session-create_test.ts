@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../support/transcript-publication.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import {
   OpencodeV2ServerAdapter,
   opencodeV2SessionID as ids,
 } from "@otk/harness-opencode-v2-server";
-import type { ContentSession, OperationContext } from "@otk/protocol";
+import type { OperationContext } from "@otk/protocol";
+import { createDuringHeldResync } from "../support/cold-session-create.ts";
 import { cfg } from "../support/config.ts";
 import { FakeLlm } from "../support/fake-llm.ts";
 import { nativeKind } from "../support/native.ts";
 import { OpencodeV2Test } from "../support/opencode-v2.ts";
 import { resources, withResources } from "../support/resources.ts";
-import { SidecarTest } from "../support/sidecar.ts";
-import { WsClient } from "../support/ws-client.ts";
 
 Deno.test({
   name:
@@ -27,7 +27,7 @@ Deno.test({
         serviceFile: native.serviceFile,
         harness: settings.harness,
         messages: settings.messages,
-      });
+      }, testPublication(settings.messages));
       resources().defer("creation adapter", () => adapter.core.stop());
       await adapter.core.start({
         connection() {},
@@ -111,13 +111,7 @@ Deno.test({
         (await native.listSessions()).map((row) => row.id).sort(),
         before,
       );
-      const app = await SidecarTest.start(native),
-        client = new WsClient(app.url);
-      await client.connect(native.directory);
-      const fromRpc = await client.rpc<ContentSession>("session.create", {
-        directory: native.directory,
-        title: "RPC creation",
-      });
+      const fromRpc = await createDuringHeldResync(native);
       assertEquals(fromRpc.directory, native.directory);
       assertEquals(
         (await native.api.session.get({ sessionID: ids.decode(fromRpc.id) }))
@@ -129,6 +123,5 @@ Deno.test({
         [],
         "session creation must not manufacture a model prompt",
       );
-      await client.close();
     }),
 });

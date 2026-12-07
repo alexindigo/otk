@@ -31,11 +31,17 @@ for (const outstanding of [false, true]) {
     const frames: ServerFrame[] = [], requests = new Set<string>();
     const sockets: WebSocket[] = [];
     const held: (() => void)[] = [];
+    const readFailures: unknown[] = [];
     let holding = false, nativeConnected = false, lateDeliveries = 0;
     const index = createIndex();
     const owner = createTranscripts({
       connection: () => connection,
       entry: (server, id) => index.get(server, id),
+      reportOperation: (report) => {
+        if (report.facts?.actionLabel === "Loading messages") {
+          readFailures.push(report);
+        }
+      },
     });
     const connection = new SidecarConnection(server.url, {
       status() {},
@@ -206,6 +212,14 @@ for (const outstanding of [false, true]) {
     for (const deliver of held.splice(0)) deliver();
     await latest;
     await refetch;
+    assertEquals(readFailures, []);
+    assertEquals(
+      frames.slice(boundary).filter((frame) =>
+        frame.t === "request.result" && requests.has(frame.ref.key) &&
+        !frame.outcome.ok
+      ),
+      [],
+    );
     assert(hasWitness());
     assert(
       JSON.stringify(transcript.state.version) !== JSON.stringify(initial),

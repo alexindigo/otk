@@ -1,0 +1,25 @@
+{
+  "schema": 2,
+  "issue": "D106",
+  "reason": "Send and Stop share one persistent submit control. A draft queues during a reply.",
+  "changes": [
+    {
+      "scene": "transcript-running",
+      "width": 1280,
+      "region": "composer-toolbar",
+      "expect": "one submit button: Stop while running"
+    },
+    {
+      "scene": "composer-steer",
+      "width": 1280,
+      "region": "composer-toolbar",
+      "expect": "one submit button: Send queues the draft while running"
+    },
+    {
+      "scene": "composer-steer",
+      "width": 600,
+      "region": "composer-toolbar",
+      "expect": "one submit button: Send queues the draft while running"
+    }
+  ]
+}

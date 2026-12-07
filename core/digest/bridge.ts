@@ -3,6 +3,7 @@ import type {
   DigestPolicy,
   DigestPort,
   DigestPublication,
+  DigestScope,
   DirtySession,
   ProviderReadCodecs,
   ProviderReadKinds,
@@ -10,6 +11,7 @@ import type {
 } from "@otk/harness";
 import type { SessionMetadata, TurnUsageSnapshot } from "@otk/protocol";
 import { OperationFailure, StoppedError } from "@otk/protocol";
+import { processStorage, type StorageAvailability } from "@otk/store";
 import type { DigestNativeConfig } from "./providers.ts";
 import type {
   DigestPressure,
@@ -20,6 +22,8 @@ import type {
 import type { SectionObserver } from "../diagnostics.ts";
 
 export interface DigestBridgeOptions {
+  /** Runtime identity for tracing, never a provider or cache key. */
+  instance?: string;
   statePath: string;
   provider: string;
   native: DigestNativeConfig;
@@ -32,6 +36,7 @@ export interface DigestBridgeOptions {
   pressure?(value: DigestPressure): void;
   admission?(): void;
   reads?: ProviderReadCodecs;
+  storage?: StorageAvailability;
 }
 interface Pending {
   receive(value: FromWorker): void;
@@ -90,10 +95,7 @@ export class DigestBridge implements DigestPort {
   #connection = 0;
   #timers = new Set<ReturnType<typeof setTimeout>>();
   #retry?: ReturnType<typeof setTimeout>;
-  #scopes = new Map<
-    string,
-    { directory?: string; sessions: string[]; pendingPage?: boolean }
-  >();
+  #scopes = new Map<string, DigestScope>();
   #interactive = new Set<string>();
   #requestedAt = -Infinity;
   #discoveryProjects = new Map<string, boolean>();
@@ -193,7 +195,10 @@ export class DigestBridge implements DigestPort {
     this.#run = crypto.randomUUID();
     const worker = this.#worker = new Worker(
       new URL("./worker.ts", import.meta.url),
-      { type: "module" },
+      {
+        type: "module",
+        name: this.options.instance && `digest:${this.options.instance}`,
+      },
     );
     worker.onmessage = ({ data }: MessageEvent<FromWorker>) => {
       if (worker !== this.#worker || data.run !== this.#run) return;
@@ -237,6 +242,26 @@ export class DigestBridge implements DigestPort {
           for (const listener of this.#progressListeners) listener(data.values);
         } else if (data.t === "pressure") {
           this.options.pressure?.(data);
+        } else if (data.t === "storage") {
+          const storage = this.options.storage ?? processStorage;
+          const database = `${this.options.statePath}/digest-worker`;
+          storage.remote(database, data.state);
+          const keys = [...this.#sequences.keys()];
+          if (data.state.degraded) this.options.unready?.(keys);
+          else if (data.state.gap) {
+            // A successful real commit re-admits demanded derived state and
+            // native catalog observation, never certifies the missing interval.
+            this.observe(
+              this.#connection,
+              keys.map((sessionID) => ({
+                sessionID,
+                revision: 0,
+                reason: "messages",
+              })),
+            );
+            this.#reconcile = this.#connection > 0;
+            this.#maybeReconcile();
+          }
         } else if (data.t === "error") {
           const error = new Error(data.message, {
             cause: { scope: data.scope, sessionID: data.sessionID },
@@ -270,6 +295,7 @@ export class DigestBridge implements DigestPort {
     const gate = Promise.withResolvers<void>();
     const id = this.#post({
       t: "start",
+      instance: this.options.instance,
       provider: this.options.provider,
       statePath: this.options.statePath,
       native: this.options.native,
@@ -277,6 +303,11 @@ export class DigestBridge implements DigestPort {
       since: Date.now(),
       connection: this.#connection,
       diagnostics: !!this.options.pressure,
+      ...((this.options.storage ?? processStorage).failure(
+          `${this.options.statePath}/digest-worker`,
+        )
+        ? { storageRecovery: true as const }
+        : {}),
     });
     this.#pending.set(id, {
       receive: (value) => {
@@ -373,10 +404,17 @@ export class DigestBridge implements DigestPort {
     command: Command,
     signal: AbortSignal,
     reduce: (value: FromWorker) => { value: T } | undefined,
+    promotion?: AbortSignal,
   ): Promise<T> {
     signal.throwIfAborted();
     const gate = Promise.withResolvers<T>();
     const id = this.#id + 1;
+    const worker = this.#worker, run = this.#run;
+    const promote = () => {
+      if (this.#pending.has(id) && worker === this.#worker) {
+        worker?.postMessage({ t: "read.promote", run, id } satisfies ToWorker);
+      }
+    };
     const cancel = () => {
       if (command.t === "read") {
         this.#worker?.postMessage(
@@ -409,20 +447,26 @@ export class DigestBridge implements DigestPort {
     });
     try {
       this.#post(command);
+      promotion?.addEventListener("abort", promote, { once: true });
+      if (promotion?.aborted) promote();
     } catch (error) {
       this.#pending.delete(id);
       gate.reject(error);
     }
-    return gate.promise.finally(() =>
-      signal.removeEventListener("abort", abort)
-    );
+    return gate.promise.finally(() => {
+      signal.removeEventListener("abort", abort);
+      promotion?.removeEventListener("abort", promote);
+    });
   }
-  async admission(signal: AbortSignal): Promise<() => void> {
+  async admission(
+    signal: AbortSignal,
+    lane: import("@otk/harness").NativeReadLane,
+  ): Promise<() => void> {
     await this.start();
     const worker = this.#worker, run = this.#run;
     const request = this.#id + 1;
     await this.#request(
-      { t: "native.acquire" },
+      { t: "native.acquire", lane },
       signal,
       (value) =>
         value.t === "native.granted" ? { value: undefined } : undefined,
@@ -599,6 +643,19 @@ export class DigestBridge implements DigestPort {
       },
     );
   }
+  async retainedList(
+    input: import("@otk/protocol").SessionListInput,
+    signal: AbortSignal,
+  ): Promise<SessionMetadata[]> {
+    signal.throwIfAborted();
+    await this.start();
+    return await this.#request(
+      { t: "retained.list", input },
+      signal,
+      (message) =>
+        message.t === "retained.list" ? { value: message.items } : undefined,
+    );
+  }
   async read<K extends keyof ProviderReadKinds>(
     kind: K,
     input: ProviderReadKinds[K]["input"],
@@ -620,14 +677,16 @@ export class DigestBridge implements DigestPort {
       if (!codec) throw new Error("Provider read not selected");
       const builder = codec.create();
       let part = 0;
+      const promotion = options.warm?.aborted ? undefined : options.warm;
       return await this.#request(
         {
           t: "read",
           owner: options.owner,
           kind,
           input,
-          priority: options.priority,
-          optional: options.optional,
+          priority: options.warm?.aborted ? "user" : options.priority,
+          optional: options.warm?.aborted ? undefined : options.optional,
+          ...(promotion ? { promotable: true } : {}),
         } as ProviderReadCommand,
         signal,
         (message) => {
@@ -647,6 +706,7 @@ export class DigestBridge implements DigestPort {
           builder.append(message.value);
           if (message.last) return { value: builder.finish() };
         },
+        promotion,
       );
     } finally {
       owners.delete(controller);
@@ -916,10 +976,7 @@ export class DigestBridge implements DigestPort {
       (message) => message.t === "accepted" ? { value: undefined } : undefined,
     );
   }
-  scope(
-    owner: string,
-    value: { directory?: string; sessions: string[]; pendingPage?: boolean },
-  ): void {
+  scope(owner: string, value: DigestScope): void {
     if (this.#stop) return;
     this.#scopes.set(owner, structuredClone(value));
     if (this.#worker) this.#post({ t: "scope", owner, ...value });

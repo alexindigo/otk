@@ -2,6 +2,7 @@
 import {
   type DigestPolicy,
   DigestScheduler,
+  type NativeReadLane,
   type ProviderReaders,
   type ProviderReadKinds,
   type ProviderReadOptions,
@@ -15,6 +16,7 @@ import { catalogReaders } from "./catalog-reads.ts";
 import { Messages } from "./messages.ts";
 import { messageOutput } from "./message-clock.ts";
 import { SessionLists } from "./session-lists.ts";
+import { opencodeV1IsolatedReads } from "./provider-reads.ts";
 
 /** Standalone integrations inject the same scheduler policy; no derived DB is needed. */
 export class CatalogExecutor implements ProviderReadPort {
@@ -77,13 +79,13 @@ export class CatalogExecutor implements ProviderReadPort {
   }
   #readAdmission(): ReadAdmission {
     return this.#admission ??= new ReadAdmission(
-      () => this.#start().interruptIO(),
+      undefined,
       this.concurrency,
     );
   }
   /** Serving reads borrow the same permission and joined preemption owner. */
-  admission(signal: AbortSignal): Promise<() => void> {
-    return this.#readAdmission().acquire(signal, true);
+  admission(signal: AbortSignal, lane: NativeReadLane): Promise<() => void> {
+    return this.#readAdmission().acquire(signal, true, undefined, lane);
   }
   async read<K extends keyof ProviderReadKinds>(
     kind: K,
@@ -103,12 +105,20 @@ export class CatalogExecutor implements ProviderReadPort {
     try {
       return await scheduler.execute(
         async (signal, execution) => {
+          const acquire = (signal: AbortSignal, lane: NativeReadLane) =>
+            admission.acquire(
+              signal,
+              execution.priority === "interactive",
+              () => scheduler.interruptIO(signal),
+              lane,
+              options.warm,
+            );
           const client = new Client(
             this.cfg.harness,
             this.fetcher,
             (value, join) =>
               join ? execution.join(value) : execution.wait(value, "io"),
-            (signal) => admission.acquire(signal, options.priority === "user"),
+            acquire,
           );
           const metadata = this.#metadata ??= new ReadAdmission(
             undefined,
@@ -149,7 +159,14 @@ export class CatalogExecutor implements ProviderReadPort {
               ),
             ...catalogReaders(
               client,
-              (signal) => metadata.acquire(signal, options.priority === "user"),
+              acquire,
+              (signal, lane) =>
+                metadata.acquire(
+                  signal,
+                  options.priority === "user",
+                  undefined,
+                  lane,
+                ),
             ),
             ...history.reader(
               this.cfg.attachments,
@@ -167,7 +184,8 @@ export class CatalogExecutor implements ProviderReadPort {
         options.priority === "user" ? "interactive" : options.priority,
         true,
         false,
-        options.optional === true,
+        options.optional === true && !opencodeV1IsolatedReads.has(kind),
+        options.warm,
       );
     } finally {
       owned.delete(controller);

@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { assertEquals } from "@std/assert";
+import { createTaskNavigation } from "../task-navigation.ts";
+import { entityKey, type TaskRecord } from "@otk/protocol";
+import { createEntityStateStore, presentedEntity } from "../entity-state.ts";
+import type { TrailCrumb } from "../task-breadcrumbs.ts";
+
+const trailCrumb = (id: string, depth = 0): TrailCrumb => ({
+  id,
+  kind: "member",
+  helper: depth > 0,
+  depth,
+  status: "none",
+});
+
+Deno.test("crumb snapshots preserve keys across reorder, shrink and empty rows and link only visible parents", () => {
+  const project = { sidecarId: "local", directory: "/project" };
+  let task: TaskRecord = {
+    id: "editor",
+    directory: project.directory,
+    name: "Editor",
+    order: 0,
+    sessions: ["root", "other"],
+  };
+  const replica = createEntityStateStore({ read: () => undefined });
+  try {
+    const navigation = createTaskNavigation(() => task, undefined, {
+      entry: (_, id) => ({
+        title: id,
+        ...(id === "helper" || id === "peer"
+          ? { hierarchy: { rootID: "root" }, parentID: "root" }
+          : {}),
+      }),
+      entities: () => replica,
+      opened: () =>
+        new Map([
+          ["root", {}],
+          ["peer", { openedAt: 1 }],
+          ["helper", { openedAt: 2 }],
+          ["other", {}],
+        ]),
+    });
+    navigation.accept({
+      ...project,
+      kind: "task",
+      taskID: task.id,
+      member: "other",
+    });
+    const view = navigation.current([trailCrumb("other")]);
+    const facts = (rows: typeof view.crumbs) =>
+      rows.map((item) => [item.key, item.childOfPrevious, item.current]);
+    assertEquals(facts(view.crumbs), [
+      ["root", false, false],
+      ["peer", true, false],
+      ["helper", false, false],
+      ["other", false, true],
+    ]);
+    assertEquals(facts(view.visibleCrumbs(["root", "helper", "other"])), [
+      ["root", false, false],
+      ["helper", true, false],
+      ["other", false, true],
+    ]);
+    assertEquals(facts(view.visibleCrumbs(["peer", "helper", "other"])), [
+      ["peer", false, false],
+      ["helper", false, false],
+      ["other", false, true],
+    ]);
+    const retained = view.crumbs[2];
+    assertEquals(facts(view.visibleCrumbs(["helper"])), [[
+      "helper",
+      false,
+      false,
+    ]]);
+    assertEquals(view.visibleCrumbs([]), []);
+    task = { ...task, sessions: ["other", "root"] };
+    assertEquals(facts(navigation.current([trailCrumb("other")]).crumbs), [
+      ["other", false, true],
+      ["root", false, false],
+      ["peer", true, false],
+      ["helper", false, false],
+    ]);
+    assertEquals(retained.key, "helper");
+    assertEquals("sessionID" in retained && retained.sessionID, "helper");
+    navigation.accept(undefined);
+    assertEquals(navigation.current().crumbs, []);
+  } finally {
+    replica.stop();
+  }
+});
+
+Deno.test("task navigation keeps both members after + and switching is selection only", () => {
+  const project = { sidecarId: "local", directory: "/project" };
+  let task: TaskRecord = {
+    id: "editor",
+    directory: "/project",
+    name: "Editor",
+    order: 0,
+    sessions: ["old"],
+  };
+  const opened = new Map([["old", {}]]);
+  const replica = createEntityStateStore({ read: () => undefined });
+  const navigation = createTaskNavigation(
+    (_, id) => id === task.id ? task : undefined,
+    undefined,
+    { entry: () => undefined, entities: () => replica, opened: () => opened },
+  );
+  const home = { ...project, kind: "task" as const, taskID: task.id };
+  navigation.accept(home);
+  assertEquals(navigation.creation(), home);
+  const row = (current?: string) =>
+    navigation.current(current ? [trailCrumb(current)] : []);
+  const members = (current?: string) =>
+    row(current).members.map(({ id }) => id);
+  assertEquals(members(), ["old"]);
+  task = { ...task, sessions: ["old", "new"] };
+  opened.set("new", {});
+  navigation.accept({ ...home, member: "new" });
+  assertEquals(members("new"), ["old", "new"]);
+  assertEquals(row("new").selected, "new");
+  navigation.accept({ ...home, member: "old" });
+  assertEquals(members("old"), ["old", "new"]);
+  assertEquals(row("old").selected, "old");
+  assertEquals(navigation.creation(), home);
+  replica.stop();
+});
+
+Deno.test("task navigation publishes ordered root verdicts even when a helper is foreground", () => {
+  const project = { sidecarId: "local", directory: "/project" };
+  const task: TaskRecord = {
+    id: "editor",
+    directory: project.directory,
+    name: "Editor",
+    order: 0,
+    sessions: ["running", "idle", "blocked", "unseen"],
+  };
+  const blocked = {
+    ...presentedEntity("session", "blocked", "blocked"),
+    dependencies: 2,
+  };
+  const replica = createEntityStateStore({
+    read: () => ({
+      [entityKey("session", "running")]: presentedEntity(
+        "session",
+        "running",
+        "working",
+      ),
+      [entityKey("session", "blocked")]: blocked,
+      [entityKey("session", "unseen")]: presentedEntity(
+        "session",
+        "unseen",
+        "finished",
+        true,
+      ),
+    }),
+  });
+  const navigation = createTaskNavigation(() => task, undefined, {
+    entry: (_project, id) =>
+      id === "helper"
+        ? {
+          title: "Not a root",
+          hierarchy: { rootID: "idle" },
+        }
+        : { title: ` ${id} title ` },
+    entities: () => replica,
+    opened: () => new Map(task.sessions.map((id) => [id, {}])),
+  });
+  const home = { ...project, kind: "task" as const, taskID: task.id };
+  navigation.accept({ ...home, member: "helper" });
+  // D103: the other sessions paint their existing verdicts when opened.
+  const current = navigation.current([
+    trailCrumb("idle"),
+    trailCrumb("helper", 1),
+  ]);
+  assertEquals(current.selected, "idle");
+  assertEquals(current.follow?.member, "helper");
+  assertEquals(
+    current.members.map((
+      { id, title, lamp, required, dependencies },
+    ) => [id, title, lamp.state, required, dependencies]),
+    [
+      ["running", "running title", "working", true, undefined],
+      ["idle", "idle title", "none", false, undefined],
+      ["blocked", "blocked title", "blocked", true, 2],
+      ["unseen", "unseen title", "finished", true, undefined],
+    ],
+  );
+  navigation.accept({ ...project, kind: "discovered", member: "external" });
+  assertEquals(navigation.current().members, []);
+  assertEquals(navigation.current().selected, undefined);
+  replica.stop();
+});

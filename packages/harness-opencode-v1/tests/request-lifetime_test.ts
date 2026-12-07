@@ -35,13 +35,20 @@ Deno.test("native effects do not capture read admission while their response is 
       return Promise.resolve(Response.json("independent read"));
     },
     undefined,
-    (signal) => gate.acquire(signal, true),
+    (signal) => gate.acquire(signal, true, undefined, "interactive"),
   );
-  const effect = client.json("/effect", { method: "POST" });
+  const effect = client.json("/effect", {
+    lane: "interactive",
+    method: "POST",
+  });
   try {
     await entered.promise;
     assertEquals(
-      await bounded("read during native effect", client.json("/read"), 1000),
+      await bounded(
+        "read during native effect",
+        client.json("/read", { lane: "interactive" }),
+        1000,
+      ),
       "independent read",
     );
   } finally {
@@ -78,6 +85,7 @@ Deno.test("classified native effect fences before I/O and reports ambiguous abor
   const failure = await assertRejects(
     () =>
       client.json("/effect", {
+        lane: "interactive",
         method: "POST",
         classification: "effect",
         operation: context,
@@ -99,6 +107,7 @@ Deno.test("classified native effect fences before I/O and reports ambiguous abor
   const error = await assertRejects(
     () =>
       rejected.json("/effect", {
+        lane: "interactive",
         method: "POST",
         classification: "effect",
         operation: context,
@@ -131,7 +140,7 @@ Deno.test("classified native reads have one injected deadline and safe backend l
       ),
   );
   const error = await assertRejects(
-    () => client.json("/read", { classification: "read" }),
+    () => client.json("/read", { lane: "interactive", classification: "read" }),
     NativeRequestFailure,
   );
   assertEquals(error.outcome, "unavailable");
@@ -167,12 +176,16 @@ Deno.test("V1 generation abort during a response body keeps reads unavailable an
         ),
       );
     });
-    const rejected = assertRejects(() =>
-      client.json("/pending", {
-        classification,
-        method: classification === "read" ? "GET" : "POST",
-        signal: generation.signal,
-      }), NativeRequestFailure);
+    const rejected = assertRejects(
+      () =>
+        client.json("/pending", {
+          lane: "interactive",
+          classification,
+          method: classification === "read" ? "GET" : "POST",
+          signal: generation.signal,
+        }),
+      NativeRequestFailure,
+    );
     await entered.promise;
     generation.abort(new TypeError("error reading a body from connection"));
     assertEquals(
@@ -236,6 +249,40 @@ Deno.test("mutating native ports forward the context and scoped launches join ac
   await work;
   assertEquals(completed, true);
 });
+
+for (const mode of ["command", "shell"] as const) {
+  Deno.test(`V1 ${mode} without context cannot return a receipt before native admission`, async () => {
+    const launched = Promise.withResolvers<void>();
+    const admitted = Promise.withResolvers<void>();
+    const rejection = new Error("Native refused the launch");
+    void admitted.promise.catch(() => {});
+    const launch = () => {
+      launched.resolve();
+      return { admitted: admitted.promise, settled: Promise.resolve() };
+    };
+    const client = new Client({
+      url: "http://fixture",
+      username: "",
+      password: "",
+      db: "",
+      heartbeattimeout: 25,
+      reconnectmax: 30,
+      requestms: 5,
+    });
+    const directory = {
+      validate: () => Promise.resolve([]),
+      cached: () => "/p",
+      resolve: () => Promise.resolve("/p"),
+    };
+    const input = { sessionID: "opcv1-s", command: "work", agent: "build" };
+    const outcome = mode === "command"
+      ? commands(client, directory, launch).command({ ...input, arguments: "" })
+      : shell(client, directory, launch).shell(input);
+    await launched.promise;
+    admitted.reject(rejection);
+    await assertRejects(() => outcome, Error, rejection.message);
+  });
+}
 
 Deno.test("native catalog readers propagate cancellation through directory preparation and HTTP", async () => {
   const controller = new AbortController(),

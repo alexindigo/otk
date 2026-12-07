@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { readTranscriptPage } from "@otk/harness";
 import { NATIVE_SCAN_ROWS } from "./messages.ts";
 import {
-  type ContentReplay,
   HarnessError,
+  type TranscriptIngress,
   type TranscriptMetadata,
 } from "@otk/harness";
 import {
@@ -21,10 +22,16 @@ import {
   type TranscriptInvalidation,
   withHelperProgress,
 } from "@otk/protocol";
-import type { StreamBuffers } from "@otk/content";
 import type { Messages, NativeMessage } from "./messages.ts";
 import type { Session } from "./types.ts";
-import { assistantSettled, mapMessage, mapPart, mapSession } from "./map.ts";
+import {
+  assistantSettled,
+  mapMessage,
+  mapPart,
+  mapSession,
+  mapStreamingShell,
+  textCheckpoint,
+} from "./map.ts";
 import { isPrompt } from "./records.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import {
@@ -93,8 +100,8 @@ function decode(token: string): Cursor {
     return value;
   } catch {
     throw new HarnessError(
-      "cursor-stale",
-      "Message continuation is no longer valid. Refresh messages.",
+      "params",
+      "This message continuation is not valid.",
     );
   }
 }
@@ -127,14 +134,12 @@ export class Transcript {
   >();
   constructor(
     readonly options: {
-      replay: ContentReplay;
+      publication: TranscriptIngress;
       invalidated?(value: TranscriptInvalidation): void;
       retire?(id?: string): void;
       recovering?(id: string): MessagePage["recovering"];
       scopedRecovery?(id: string): boolean;
-      retryRecovery?(id: string): void;
       reconciled?(id: string, messageID: string, partID?: string): void;
-      buffers: StreamBuffers;
       reader: Messages;
       requested?(): void;
       policy?: { prefetchms: number; prefetchbytes: number };
@@ -196,7 +201,7 @@ export class Transcript {
   }
   #key(id: string, baseline: Baseline, before: string): string {
     return JSON.stringify([
-      this.options.replay.version(id),
+      this.options.publication.replay.version(id),
       id,
       baseline.epoch,
       baseline.raw.revert?.messageID ?? null,
@@ -248,11 +253,11 @@ export class Transcript {
         return;
       }
       this.invalidate(id);
-      this.options.buffers.removeSession(id);
+      this.options.publication.release(id);
     }
     if (previous && previous.raw.revert?.messageID !== raw.revert?.messageID) {
       this.invalidate(id);
-      this.options.buffers.removeSession(id);
+      this.options.publication.release(id);
     }
     const current = this.#baselines.get(id);
     if (current) {
@@ -261,18 +266,18 @@ export class Transcript {
     } else {
       this.#baselines.set(id, {
         raw,
-        epoch: this.options.replay.clock(id).epoch,
+        epoch: this.options.publication.replay.clock(id).epoch,
         controller: new AbortController(),
       });
     }
   }
   release(id?: string): void {
     this.#retire(id);
-    this.options.replay.reset(id);
+    this.options.publication.resetClock(id);
   }
   invalidate(id?: string): void {
     this.#retire(id);
-    const value = this.options.replay.invalidate(id);
+    const value = this.options.publication.invalidate(id);
     this.options.invalidated?.(value);
   }
   #retire(id?: string): void {
@@ -298,7 +303,7 @@ export class Transcript {
     let opening = this.#opening.get(id);
     if (!opening) {
       const controller = new AbortController(),
-        epoch = this.options.replay.clock(id).epoch;
+        epoch = this.options.publication.replay.clock(id).epoch;
       const owner = {
         controller,
         users: 0,
@@ -314,7 +319,7 @@ export class Transcript {
         if (ids.encode(raw.id) !== id) {
           throw new HarnessError("session", "Session identity mismatch");
         }
-        if (epoch !== this.options.replay.clock(id).epoch) {
+        if (epoch !== this.options.publication.replay.clock(id).epoch) {
           throw new HarnessError(
             "cursor-stale",
             "Message baseline was retired",
@@ -323,7 +328,7 @@ export class Transcript {
         if (owner.observed) {
           if (owner.observed.revert?.messageID !== raw.revert?.messageID) {
             this.invalidate(id);
-            this.options.buffers.removeSession(id);
+            this.options.publication.release(id);
             throw new HarnessError("cursor-stale", "Message boundary changed");
           }
           if (owner.observed.time.updated >= raw.time.updated) {
@@ -364,7 +369,7 @@ export class Transcript {
     // fence its old response, not turn an accepted revert/restore into failure.
     while (true) {
       signal?.throwIfAborted();
-      const epoch = this.options.replay.clock(id).epoch;
+      const epoch = this.options.publication.replay.clock(id).epoch;
       try {
         let baseline: Baseline;
         const previous = this.#baselines.get(id);
@@ -376,7 +381,7 @@ export class Transcript {
         } else {
           const raw = await this.options.raw(id, signal);
           signal?.throwIfAborted();
-          if (epoch !== this.options.replay.clock(id).epoch) {
+          if (epoch !== this.options.publication.replay.clock(id).epoch) {
             const current = this.#baselines.get(id);
             if (!current) continue;
             baseline = current;
@@ -391,7 +396,7 @@ export class Transcript {
         return result;
       } catch (error) {
         signal?.throwIfAborted();
-        if (epoch !== this.options.replay.clock(id).epoch) continue;
+        if (epoch !== this.options.publication.replay.clock(id).epoch) continue;
         throw error;
       }
     }
@@ -402,14 +407,106 @@ export class Transcript {
     signal = new AbortController().signal,
     publish?: (page: MessagePage) => void,
   ): Promise<MessagePage> {
-    return this.#page(id, before, signal, publish);
+    return readTranscriptPage(
+      this.options.publication.replay,
+      id,
+      signal,
+      () => this.#page(id, before, signal, publish),
+    );
   }
   snapshot(
     id: string,
     before?: string,
     signal = new AbortController().signal,
+    scope?: import("@otk/protocol").MessageSnapshotScope,
   ): Promise<MessagePage> {
+    if (scope) return this.#snapshotIDs(id, scope, signal);
     return this.#page(id, before, signal, undefined, true);
+  }
+  async #snapshotIDs(
+    id: string,
+    scope: import("@otk/protocol").MessageSnapshotScope,
+    signal: AbortSignal,
+  ): Promise<MessagePage> {
+    ids.decode(id);
+    signal.throwIfAborted();
+    const owner = await this.#read(id, signal),
+      { publication: { replay }, reader } = this.options;
+    signal = AbortSignal.any([signal, owner.controller.signal]);
+    const ownedClock = () => {
+      signal.throwIfAborted();
+      const clock = replay.clock(id);
+      if (owner !== this.#baselines.get(id) || clock.epoch !== owner.epoch) {
+        throw new HarnessError("capture-stale", "Archive epoch changed");
+      }
+      return clock;
+    };
+    const from = ownedClock(),
+      revisions = replay.revisions(id, scope.messageIDs);
+    const items: Message[] = [];
+    if (!scope.validate) {
+      for (const messageID of scope.messageIDs) {
+        signal.throwIfAborted();
+        const raw = await reader.get(
+          id,
+          messageID,
+          signal,
+          owner.raw.directory,
+        );
+        items.push(
+          await this.options.decorate(
+            mapMessage(raw.info, raw.parts),
+            raw,
+            owner.raw.directory,
+            true,
+          ),
+        );
+      }
+    }
+    signal.throwIfAborted();
+    const raw = owner.raw;
+    const session = scope.validate || scope.bodyOnly
+      ? {
+        ...mapSession(raw),
+        ...(raw.revert && {
+          revert: {
+            boundaryID: raw.revert.messageID,
+            messageIDs: [],
+            files: [],
+          },
+        }),
+      }
+      : await this.options.info(raw, signal);
+    const clock = ownedClock();
+    const turns = [
+      ...new Set(
+        items.map((m) => m.role === "assistant" ? m.replyTo ?? m.id : m.id),
+      ),
+    ];
+    const summaries = scope.bodyOnly ? {} : this.options.summaries(id, turns);
+    return {
+      sessionID: id,
+      session,
+      items,
+      from,
+      clock,
+      revisions: scope.validate
+        ? replay.revisions(id, scope.messageIDs)
+        : revisions,
+      version: replay.version(id),
+      older: null,
+      catchup: [],
+      helpers: {},
+      recovering: [],
+      turns: Object.fromEntries(
+        turns.map((
+          turnID,
+        ) => [turnID, {
+          boundary: { turnID, complete: true },
+          summary: summaries[turnID],
+        }]),
+      ),
+    };
   }
   async #page(
     id: string,
@@ -421,12 +518,18 @@ export class Transcript {
     ids.decode(id);
     signal.throwIfAborted();
     this.options.requested?.();
-    const { replay, buffers, reader } = this.options;
+    const { publication, reader } = this.options, { replay } = publication;
     const token = before === undefined ? undefined : decode(before);
+    if (token && (!!token.snapshot !== snapshot || token.session !== id)) {
+      throw new HarnessError(
+        "params",
+        "This continuation belongs to another transcript.",
+      );
+    }
     let baseline = this.#baselines.get(id);
     if (
       token &&
-      (!baseline || !!token.snapshot !== snapshot || token.session !== id ||
+      (!baseline ||
         token.epoch !== replay.clock(id).epoch ||
         token.cutoff !== (baseline.raw.revert?.messageID ?? null))
     ) {
@@ -437,7 +540,6 @@ export class Transcript {
     }
     const capture = replay.capture(id);
     try {
-      if (!snapshot && !token) this.options.retryRecovery?.(id);
       baseline ??= await this.#read(id, signal);
       const owner = baseline;
       signal = AbortSignal.any([signal, owner.controller.signal]);
@@ -482,37 +584,37 @@ export class Transcript {
               !snapshot && raw.info.role === "assistant" &&
               assistantSettled(raw.info)
             ) {
-              buffers.removeMessage(raw.info.id, id);
+              publication.replyEnded(id, raw.info.id);
               this.options.reconciled?.(id, raw.info.id);
             }
             return this.options.decorate(
               mapMessage(raw.info, raw.parts, undefined, (part) => {
                 if (
                   snapshot || raw.info.role !== "assistant" ||
-                  assistantSettled(raw.info)
+                  raw.info.summary ||
+                  raw.info.role === "assistant" && assistantSettled(raw.info) ||
+                  part.synthetic ||
+                  (part.type !== "text" && part.type !== "reasoning") ||
+                  part.time?.start === undefined
                 ) {
                   return mapPart(part);
                 }
                 if (part.time?.end !== undefined) {
-                  buffers.remove(part.id);
                   this.options.reconciled?.(id, raw.info.id, part.id);
-                  return mapPart(part);
-                }
-                const retained = buffers.snapshot(part.id, id, raw.info.id)
-                  ?.part;
-                if (retained && !retained.stream?.recovering) return retained;
-                if (
-                  retained && (part.text?.length ?? 0) <=
-                    (retained.stream?.sourceLength ?? 0)
-                ) return retained;
-                const mapped = mapPart(part);
-                if (mapped.kind === "text" || mapped.kind === "reasoning") {
-                  mapped.stream = buffers.replacement(
+                  return publication.observePart(
                     id,
-                    part.text?.length ?? 0,
+                    raw.info.id,
+                    mapStreamingShell(part),
+                    () => textCheckpoint(part),
+                    true,
                   );
                 }
-                return mapped;
+                return publication.observePart(
+                  id,
+                  raw.info.id,
+                  mapStreamingShell(part),
+                  () => textCheckpoint(part),
+                );
               }),
               raw,
               owner.raw.directory,
@@ -676,24 +778,9 @@ export class Transcript {
           }])),
         };
       }
-      buffers.epoch(id, owner.epoch);
-      buffers.checkpoint(
-        id,
-        (sessionID, event) => replay.publish(sessionID, event),
-      );
-      items = items.map((message) => buffers.overlay(message));
+      publication.checkpoint(id);
+      items = items.map((message) => publication.overlay(message));
       const sealed = capture.seal();
-      // A synchronous source checkpoint supersedes every captured suffix for
-      // that part. Never replay a suffix over freshly parsed HTTP blocks.
-      const replacements = new Map<string, number>();
-      sealed.events.forEach(({ event }, i) => {
-        if (event.op === "part.upsert") {
-          replacements.set(`${event.messageID}/${event.part.id}`, i);
-        }
-        if (event.op === "part.remove") {
-          replacements.set(`${event.messageID}/${event.partID}`, i);
-        }
-      });
       const recovering: MessagePage["recovering"] =
         this.options.recovering?.(id) ?? [];
       // Fine keys lost to overflow are replaced by one scoped intent. A page
@@ -708,9 +795,10 @@ export class Transcript {
             parts: message.parts.map((part) => {
               if (
                 (part.kind !== "text" && part.kind !== "reasoning") ||
-                buffers.snapshot(part.id)
+                publication.part(id, message.id, part.id)?.stream?.mode ===
+                  "appendable"
               ) return part;
-              const stream = buffers.replacement(id);
+              const stream = part.stream ?? publication.replacement(id);
               recovering.push({
                 messageID: message.id,
                 partID: part.id,
@@ -721,18 +809,7 @@ export class Transcript {
           };
         });
       }
-      const catchup = sealed.events.filter(({ event }, i) => {
-        if (event.op !== "part.blocks") return true;
-        if (
-          (replacements.get(`${event.messageID}/${event.partID}`) ?? -1) > i
-        ) return false;
-        recovering.push({
-          messageID: event.messageID,
-          partID: event.partID,
-          generation: event.stream.generation,
-        });
-        return false;
-      });
+      const catchup = publication.pageCatchup(sealed.events, recovering);
       let selectionChanged = false;
       for (const { event } of catchup) {
         items = overlay(items, event);

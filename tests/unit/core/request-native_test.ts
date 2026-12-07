@@ -115,12 +115,18 @@ test("every native feature fences its backend effect, checkpoints only metadata 
       },
       shell: {
         shell: (_input, operation) =>
-          effect("session.shell", operation, undefined),
+          effect("session.shell", operation, {
+            messageID: "shell",
+            state: "accepted" as const,
+          }),
       },
       commands: {
         listCommands: () => Promise.resolve([]),
         command: (_input, operation) =>
-          effect("session.command", operation, undefined),
+          effect("session.command", operation, {
+            messageID: "command",
+            state: "accepted" as const,
+          }),
       },
       sessionActions: {
         compact: (_id, _model, operation) =>
@@ -140,7 +146,11 @@ test("every native feature fences its backend effect, checkpoints only metadata 
         revert: (_id, messageID, operation) =>
           effect("session.revertCode", operation, {
             ...base,
-            revert: { messageID, messageCount: 1, files: [] },
+            revert: {
+              boundaryID: messageID,
+              messageIDs: [messageID],
+              files: [],
+            },
           }),
       },
       revert: {
@@ -148,8 +158,8 @@ test("every native feature fences its backend effect, checkpoints only metadata 
           effect("session.revert", operation, {
             ...base,
             revert: {
-              messageID,
-              messageCount: 1,
+              boundaryID: messageID,
+              messageIDs: [messageID],
               files: [],
               prompt: {
                 input: "private prompt must never be stored",
@@ -331,6 +341,13 @@ test("every native feature fences its backend effect, checkpoints only metadata 
       assertEquals(calls.get(counter), (before.get(counter) ?? 0) + 1, method);
       const resumed = events.at(-1);
       assert(resumed?.t === "request.result" && resumed.outcome.ok, method);
+      if (method === "session.shell" || method === "session.command") {
+        assertEquals(
+          resumed.outcome.result,
+          result.outcome.result,
+          "Native identity survives receipt replay without another effect",
+        );
+      }
     }
     uncertain = true;
     for (const [method, params] of cases) {
@@ -358,13 +375,7 @@ test("every native feature fences its backend effect, checkpoints only metadata 
       );
       await coordinator.idle();
       assertEquals(calls.get(counter), before + 1, method);
-      assertEquals(
-        events.some((event) =>
-          event.t === "request.result" && !event.outcome.ok
-        ),
-        false,
-        method,
-      );
+      assertUncertainEvents(method, events);
       await coordinator.stop();
       coordinator = new RequestCoordinator({
         registry,
@@ -383,13 +394,7 @@ test("every native feature fences its backend effect, checkpoints only metadata 
         before + 1,
         `${method} must never resend a fenced uncertain effect`,
       );
-      assertEquals(
-        events.some((event) =>
-          event.t === "request.result" && !event.outcome.ok
-        ),
-        false,
-        method,
-      );
+      assertUncertainEvents(method, events);
     }
   } finally {
     await coordinator.stop();
@@ -397,3 +402,18 @@ test("every native feature fences its backend effect, checkpoints only metadata 
     db.close();
   }
 });
+
+function assertUncertainEvents(method: string, events: RequestEvent[]): void {
+  if (method === "session.prompt") {
+    const result = events.at(-1);
+    assert(result?.t === "request.result" && !result.outcome.ok, method);
+    assertEquals(result.outcome.error.facts?.outcome, "unknown");
+    assertEquals(result.outcome.error.retry, "none");
+  } else {
+    assertEquals(
+      events.some((event) => event.t === "request.result" && !event.outcome.ok),
+      false,
+      method,
+    );
+  }
+}

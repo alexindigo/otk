@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Element } from "solid-js";
 import type { PrimaryActionState } from "@otk/client";
+import { primaryIsBusy } from "./prompt/composer-rules.ts";
+import ButtonFace from "./ButtonFace.tsx";
 
 /** Persistent primary control. Callers supply state and an owner-bound intent. */
 export default function PrimaryAction(props: {
@@ -10,28 +12,39 @@ export default function PrimaryAction(props: {
   /** A submit primary may belong to a form outside its footer. */
   form?: string;
   title?: string;
+  tooltip?: string;
   description?: string;
+  armed?: boolean;
+  action?: string;
   children?: Element;
   ref?(element: HTMLButtonElement): void;
   onInvoke(): void;
 }): Element {
   return (
-    <button
+    <ButtonFace
+      appearance="primary"
       type={props.type ?? "button"}
       form={props.form}
       ref={props.ref}
       class={props.class}
       data-primary-action="true"
+      data-action={props.action}
+      data-interrupt-confirmation={props.armed || undefined}
       aria-label={props.state.label}
-      disabled={!props.state.available}
-      aria-busy={props.state.pending ? "true" : "false"}
-      aria-description={props.state.reason ?? props.description}
-      title={props.state.reason ?? props.title ?? props.state.label}
-      onClick={() => {
-        if (props.type !== "submit") props.onInvoke();
+      aria-disabled={props.state.available ? "false" : "true"}
+      aria-busy={primaryIsBusy(props.state)}
+      help={[
+        props.tooltip ?? props.title,
+        props.state.reason ? undefined : props.description,
+        props.state.reason,
+      ].filter(Boolean).join(" ")}
+      onClick={(event) => {
+        // aria-disabled preserves focus, but does not suppress activation.
+        if (!props.state.available) event.preventDefault();
+        else if (props.type !== "submit") props.onInvoke();
       }}
     >
       {props.children ?? props.state.label}
-    </button>
+    </ButtonFace>
   );
 }

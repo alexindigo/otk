@@ -3,6 +3,16 @@
   display: inline-flex;
   flex: none;
 }
+.otk-popover-bounds {
+  anchor-name: --otk-popover-bounds;
+  anchor-scope: --otk-popover-bounds;
+}
+.otk-popover-block-start:not([hidden]) {
+  anchor-name: --otk-transcript-content-start;
+}
+.otk-popover-block-clearance {
+  anchor-name: --otk-popover-block-clearance;
+}
 .otk-popover-panel {
   position: absolute;
   position-try-fallbacks:
@@ -12,22 +22,28 @@
     --otk-popover-inline-bounds,
     --otk-popover-inline-bounds flip-block;
   position-try-order: most-height;
-  /* The native inset rectangle owns both placement and available size. Anchor
-     edges stay flush; only edges outside the viewport gutter are clamped. */
+  /* One region owns the inline bounds; other panels use the viewport gutter. */
+  --popover-bound-left: anchor(--otk-popover-bounds left, var(--popover-gutter));
+  --popover-bound-right: anchor(--otk-popover-bounds right, var(--popover-gutter));
+  --popover-bound-width: anchor-size(--otk-popover-bounds width,
+    calc(100vw - 2 * var(--popover-gutter)));
   top: var(--popover-block-start, 0);
-  right: 0;
+  right: var(--popover-inline-end, var(--popover-bound-right));
   bottom: var(--popover-block-end, max(var(--popover-gutter), anchor(top)));
-  left: var(--popover-inline-start, max(var(--popover-gutter), anchor(left)));
+  left: var(--popover-inline-start, max(var(--popover-bound-left),
+    anchor(left)));
   align-self: end;
   justify-self: start;
-  margin: var(--popover-gutter) var(--popover-gutter) 0 0;
+  margin: var(--popover-gutter) 0 0;
   padding: 0;
   border: 0;
   background: transparent;
   color: var(--otk-fg);
   width: stretch;
-  min-width: min(200px, calc(100vw - 2 * var(--popover-gutter)));
-  max-width: min(28rem, calc(100vw - 2 * var(--popover-gutter)));
+  /* Try the other side when the content cannot fit here, not at a preset width. */
+  min-width: min-content;
+  min-width: calc-size(min-content, min(size, var(--popover-bound-width)));
+  max-width: min(28rem, var(--popover-bound-width));
   height: fit-content;
   /* An empty anchor side cannot admit a zero-height control surface. */
   min-height: var(--control-size);
@@ -39,36 +55,161 @@
   display: flex;
   flex-direction: column;
 }
-.otk-popover-panel > .otk-surface {
-  min-height: 0;
-  max-height: min(65vh, calc(100dvh - 2 * var(--popover-gutter)));
-}
-.otk-popover-wide {
-  --popover-inline-start: var(--popover-gutter);
+.otk-popover-panel.otk-popover-wide {
+  --popover-inline-start: var(--popover-bound-left);
   justify-self: center;
-  width: min(80rem, calc(100vw - 2 * var(--popover-gutter)));
-  max-width: min(80rem, calc(100vw - 2 * var(--popover-gutter)));
+  width: min(80rem, var(--popover-bound-width));
+  max-width: min(80rem, var(--popover-bound-width));
 }
 .otk-popover-content {
   width: fit-content;
+}
+.otk-popover-panel.otk-popover-fit {
+  width: max-content;
+  max-width: min(80rem, var(--popover-bound-width));
 }
 .otk-popover-anchor {
   position: fixed;
   pointer-events: none;
 }
-/* If neither inline side can hold the minimum width, use the bounded viewport
+/* If neither inline side can hold the content minimum, use the bounds rectangle
    while retaining the same native block-side choice. */
 @position-try --otk-popover-inline-bounds {
-  left: var(--popover-gutter);
-  right: 0;
-  margin-left: 0;
-  margin-right: var(--popover-gutter);
+  left: var(--popover-bound-left);
+  right: var(--popover-bound-right);
+  margin-inline: 0;
   justify-self: end;
 }
 .otk-popover-point {
   --popover-block-start: max(var(--popover-gutter), anchor(bottom));
   --popover-block-end: 0;
   align-self: start;
-  margin: 0 var(--popover-gutter) var(--popover-gutter) 0;
+  margin: 0 0 var(--popover-gutter);
   position-try-order: normal;
+}
+.otk-popover-panel.otk-popover-bounds-end {
+  --popover-block-start: anchor(--otk-popover-block-clearance bottom,
+    anchor(--otk-transcript-content-start top, 0px));
+  --popover-inline-start: var(--popover-bound-left);
+  --popover-block-end: anchor(--otk-popover-bounds top,
+    max(var(--popover-gutter), anchor(top)));
+  justify-self: end;
+  position-try-fallbacks: none;
+}
+.otk-popover-panel.otk-popover-picker {
+  width: min(19rem, var(--popover-bound-width));
+}
+@media (width < 600px) {
+  .otk-popover-panel.otk-popover-picker {
+    --popover-gutter: var(--space-3);
+    --popover-inline-start: var(--popover-bound-left);
+    width: var(--popover-bound-width);
+    max-width: var(--popover-bound-width);
+  }
+}
+.otk-tooltip-host {
+  display: contents;
+}
+.otk-popover-panel.otk-popover-tooltip {
+  position-visibility: anchors-visible;
+  min-height: 0;
+  width: max-content;
+  max-width: min(22rem, var(--popover-bound-width));
+  overflow-wrap: anywhere;
+  font: var(--text-ui)/var(--line-ui) var(--font-ui);
+}
+/* Passive help never owns a hit, even where a nested Surface opts into hits. */
+.otk-popover-panel.otk-popover-tooltip,
+.otk-popover-panel.otk-popover-tooltip * {
+  pointer-events: none !important;
+}
+.otk-action-help {
+  white-space: pre-line;
+}
+.otk-help-facts {
+  display: grid;
+  gap: calc(var(--space-1) / 2);
+}
+.otk-help-details {
+  color: var(--otk-fg-2);
+  white-space: pre-line;
+}
+.otk-help-source {
+  color: var(--otk-fg-3);
+  font-size: var(--text-meta);
+  line-height: var(--line-meta);
+}
+.otk-popover-panel.otk-popover-beside {
+  /* Start on the free side of a trailing-edge card. Narrow frames can
+     flip inline or use the full-width space above that card. */
+  --popover-block-start: auto;
+  --popover-block-end: auto;
+  --popover-inline-start: auto;
+  --popover-inline-end: auto;
+  position-area: left span-top;
+  position-try-fallbacks: flip-inline, --otk-popover-above-card;
+  position-try-order: normal;
+  align-self: end;
+  justify-self: end;
+  margin: var(--popover-gutter);
+  min-width: min(16rem, var(--popover-bound-width));
+  max-width: min(28rem, var(--popover-bound-width));
+}
+@position-try --otk-popover-above-card {
+  position-area: top span-all;
+  justify-self: end;
+}
+.otk-popover-tooltip[data-help-placement="clear-of-controls"] {
+  --popover-block-start: auto;
+  --popover-block-end: auto;
+  --popover-inline-start: auto;
+  --popover-inline-end: auto;
+  position-try-fallbacks: none;
+  align-self: center;
+  justify-self: start;
+  margin: var(--popover-gutter);
+}
+.otk-popover-tooltip[data-help-side="above"] {
+  position-area: block-start span-all;
+  align-self: end;
+  justify-self: anchor-center;
+}
+.otk-popover-tooltip[data-help-side="below"] {
+  position-area: block-end span-all;
+  align-self: start;
+  justify-self: anchor-center;
+}
+.otk-popover-tooltip[data-help-side="after"] {
+  position-area: block-end inline-end;
+}
+.otk-popover-tooltip[data-help-side="before"] {
+  position-area: block-end inline-start;
+  justify-self: end;
+}
+.otk-popover-panel.otk-popover-tooltip:is([data-help-side="after"], [data-help-side="before"]) {
+  align-self: start;
+  max-width: min(22rem, var(--popover-bound-width),
+    calc(100% - 2 * var(--popover-gutter)));
+}
+.otk-popover-panel.otk-popover-row {
+  --popover-block-start: auto;
+  --popover-block-end: auto;
+  --popover-inline-start: auto;
+  --popover-inline-end: auto;
+  position-area: block-end span-all;
+  position-try-fallbacks:
+    flip-block,
+    --otk-row-preview-fit,
+    --otk-row-preview-fit flip-block;
+  position-try-order: normal;
+  position-visibility: anchors-visible;
+  align-self: start;
+  justify-self: anchor-center;
+  /* Touching edges bridge pointer travel without an invisible hit target. */
+  margin: 0 var(--popover-gutter);
+  width: min(28rem, var(--popover-bound-width));
+  max-height: none;
+}
+@position-try --otk-row-preview-fit {
+  max-height: stretch;
 }

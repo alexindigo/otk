@@ -1,126 +1,150 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
+import { unsettled } from "./Unsettled.tsx";
 import "./MessageActions.css" with { type: "text" };
-import { createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import {
-  commandFailureFacts,
-  type ContextAction,
-  errorFeedback,
-  type FailureValue,
-  failureValue,
-} from "@otk/client";
-import FeedbackStatus from "./FeedbackStatus.tsx";
+  createSignal,
+  For,
+  Match,
+  onCleanup,
+  onSettled,
+  Switch,
+} from "solid-js";
+import type { ContextAction } from "@otk/client";
 import type { ContentTarget } from "../features/transcript-context.tsx";
+import { CODE_CONTROLS } from "../features/content-target.ts";
 import { commandHints, useCommandPorts } from "../keyboard/context.tsx";
-import { CopyIcon, ForkIcon, RevertIcon } from "./ChromeIcons.tsx";
-import { hoverIntent } from "./hover-intent.ts";
+import { CheckIcon, CopyIcon, ForkIcon, RevertIcon } from "./ChromeIcons.tsx";
+import { RunIcon } from "./tools/ToolIcons.tsx";
+import { copyConfirmation } from "../clipboard.ts";
 
 const actions = {
-  prompt: ["prompt.revert", "prompt.copy"],
+  prompt: ["prompt.revert", "prompt.copy", "prompt.recall"],
   reply: ["reply.fork", "reply.copy"],
+  code: ["code.copy", "code.run"],
 };
-/** Data-only command consumer; the message supplies its hover region and state. */
+/** Data-only command consumer; availability never depends on pointer state. */
 export default function MessageActions(props: {
-  kind: "prompt" | "reply";
+  kind: keyof typeof actions;
   class?: string;
   target: ContentTarget;
-  revealed: boolean;
-  region(): HTMLElement;
-  onReveal(value: boolean): void;
+  failure?: "line" | "marker";
 }) {
   const ports = useCommandPorts(), hints = commandHints(ports);
   const [revision, setRevision] = createSignal(0);
   const [pending, setPending] = createSignal("");
-  const [error, setError] = createSignal<FailureValue>("");
+  const [copied, setCopied] = createSignal("");
+  const confirmation = copyConfirmation(setCopied);
   let active = true;
   onCleanup(() => {
     active = false;
+    confirmation.stop();
   });
   onSettled(() => {
     const release = ports.commands.subscribe(() =>
       setRevision((value) => value + 1)
     );
     setRevision((value) => value + 1);
-    const hover = hoverIntent(props.region(), {
-      open: () => props.onReveal(true),
-      close: () => props.onReveal(false),
-    });
-    return () => {
-      release();
-      hover.dispose();
-    };
+    return release;
   });
   const available = () => {
     revision();
     const commands = ports.commands.contextActions({
-      kind: props.kind,
+      kind: props.kind === "code" ? CODE_CONTROLS : props.kind,
       data: props.target,
-    });
+    }, props.kind === "code");
     return actions[props.kind].flatMap((id) =>
       commands.filter((command) => command.id === id)
     );
   };
   const run = async (action: ContextAction) => {
-    if (pending()) return;
+    if (pending() || action.unavailable) return;
     const { id } = action;
-    const facts = commandFailureFacts(action);
-    setPending(id);
-    setError("");
-    try {
-      await ports.commands.run(id, props.target);
-    } catch (error) {
-      if (ports.failureOwned?.(error)) return;
-      if (active) {
-        setError(
-          failureValue(error, {
-            ...facts,
-            target: props.target,
-          }),
-        );
+    if (id === "reply.fork") {
+      if (!action.unsettled) {
+        void ports.commands.runContext(action).catch(() => {});
       }
+      return;
+    }
+    setPending(id);
+    try {
+      await ports.commands.runContext(action);
+      if (active && id.endsWith(".copy")) {
+        confirmation.copied(id);
+      }
+    } catch {
+      // The command owner delivers failure independently of this row.
     } finally {
       if (active) setPending("");
     }
   };
   return (
     <span
-      class={["otk-message-action-group", props.class, {
-        "is-revealed": props.revealed,
-      }]}
+      class={["otk-message-action-group", props.class]}
     >
       <span class="otk-message-actions">
         <For each={available()} keyed={(action) => action.id}>
-          {(action) => (
-            <button
-              type="button"
-              class={["otk-icon-button", {
-                "otk-copy-message": action().id === "reply.copy",
-              }]}
-              data-message-command={action().id}
-              aria-label={action().title}
-              title={hints.title(action().id, action().title)}
-              aria-busy={pending() === action().id ? "true" : undefined}
-              onClick={() => void run(action())}
-            >
-              <Show
-                when={action().id === "reply.fork"}
-                fallback={
-                  <Show
-                    when={action().id === "prompt.revert"}
-                    fallback={<CopyIcon />}
+          {(action) => {
+            const paint = () =>
+              unsettled(
+                action().unsettled
+                  ? {
+                    settled: "var(--otk-muted, currentColor)",
+                    requested: "currentColor",
+                  }
+                  : undefined,
+              );
+            return (
+              <button
+                type="button"
+                class={["otk-icon-button", paint()?.class, {
+                  "otk-copy-message": action().id === "reply.copy",
+                  "is-done": copied() === action().id,
+                }]}
+                data-message-command={action().id}
+                aria-label={action().title}
+                disabled={action().id !== "reply.copy" &&
+                  action().unavailable !== undefined}
+                aria-disabled={action().unavailable ? "true" : undefined}
+                {...tooltip(
+                  [
+                    action().id === "code.copy"
+                      ? hints.title(action().id, action().title)
+                      : hints.tooltip(action().id),
+                    action().unavailable,
+                  ]
+                    .filter(Boolean).join(" "),
+                )}
+                aria-busy={paint()?.["aria-busy"] ??
+                  (pending() === action().id ? "true" : undefined)}
+                style={paint()?.style}
+                onClick={() => void run(action())}
+              >
+                <Switch fallback={<CopyIcon />}>
+                  <Match when={copied() === action().id}>
+                    <CheckIcon />
+                  </Match>
+                  <Match when={action().id === "reply.fork"}>
+                    <ForkIcon />
+                  </Match>
+                  <Match
+                    when={action().id === "prompt.revert" ||
+                      action().id === "prompt.recall"}
                   >
                     <RevertIcon />
-                  </Show>
-                }
-              >
-                <ForkIcon />
-              </Show>
-            </button>
-          )}
+                  </Match>
+                  <Match when={action().id === "code.run"}>
+                    <RunIcon />
+                  </Match>
+                </Switch>
+              </button>
+            );
+          }}
         </For>
       </span>
-      <Show when={error()}>
-        <FeedbackStatus feedback={errorFeedback(error())} />
-      </Show>
+      <span class="otk-copy-confirmation" role="status">
+        {copied() ? "Copied" : ""}
+      </span>
     </span>
   );
 }

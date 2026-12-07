@@ -22,7 +22,15 @@ Deno.test("overlay owners enforce an internal Surface and normal-flow registered
   for (
     const [name, text] of [
       ["components/Bad.tsx", 'import Surface from "./surface/Surface.tsx";'],
+      [
+        "features/terminal/Terminal.tsx",
+        'import Frame from "../../components/surface/Surface.tsx"; <Frame density="panel" layout="popover" />;',
+      ],
       ["components/Bad.tsx", "<dialog />"],
+      ["features/Bad.tsx", '<div class="otk-dialog-backdrop" />'],
+      ["features/Bad.tsx", '<div aria-modal="true" />'],
+      ["features/Bad.tsx", '<div role="alertdialog" />'],
+      ["features/Bad.css", ".custom::backdrop { background: black; }"],
       ["components/Bad.tsx", '<div popover="auto" />'],
       [
         "components/surface/Popover.tsx",
@@ -58,6 +66,15 @@ Deno.test("overlay owners enforce an internal Surface and normal-flow registered
       ],
     ]
   ) assert(surfaceErrors(new Map([[name, text]])).length, text);
+  assertEquals(
+    surfaceErrors(
+      new Map([[
+        "features/terminal/Terminal.tsx",
+        'import Surface from "../../components/surface/Surface.tsx"; <Surface density="panel" layout="fill" />;',
+      ]]),
+    ),
+    [],
+  );
   for (const owner of ["Dialog", "Popover", "Menu", "Toast", "Takeover"]) {
     assertEquals(
       surfaceErrors(

@@ -12,7 +12,7 @@ export class OtkDb extends SqliteDb {
   #scope?: StoreWrite;
   #publish: (() => void)[] = [];
   constructor(
-    statePath: string,
+    readonly statePath: string,
     migrations: readonly FeatureMigrations[],
     options: SqliteOptions,
   ) {

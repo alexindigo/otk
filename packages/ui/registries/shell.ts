@@ -1,32 +1,42 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Element } from "solid-js";
+import type { SidecarConnection } from "@otk/client";
 import type { CapabilityName } from "@otk/protocol";
 import type { SessionPorts } from "./session.tsx";
 
 export interface DialogProps<T = unknown> {
   input: T;
   close(): void;
+  requestDismiss(afterClose?: () => void): void;
+  guard(policy: DialogGuard): void;
+  initialFocus(control: HTMLElement): void;
 }
-export interface DialogDefinition {
+export interface DialogGuard {
+  dirty?(): boolean;
+  pending?(): boolean;
+}
+export interface DialogDefinition<T = unknown> {
   id: string;
   size?: "form" | "standard" | "editor";
-  title?: string | ((input: unknown) => string);
+  /** A preview borrows attention without hiding the editor behind it. */
+  focusReturn?: "origin";
+  title?: string | ((input: T) => string);
   commandId?: string;
-  dismiss?(input: unknown, close: () => void): void;
-  component(props: DialogProps): Element;
+  dirty?(input: T): boolean;
+  pending?(input: T): boolean;
+  reviewDetail?: string;
+  /** Domain-specific dismissal after the frame has obtained any consent. */
+  dismiss?(input: T, close: () => void): void;
+  /** Called exactly once when this invocation stops being the open dialog,
+   * by any path: dismiss, dialog.close, replacement by another dialog,
+   * programmatic close, host disposal. */
+  ended?(input: T): void;
+  component(props: DialogProps<T>): Element;
+  actions?(props: DialogProps<T>): Element;
 }
 export class DialogRegistry {
   #items = new Map<string, DialogDefinition>();
-  register<T = unknown>(
-    definition: {
-      id: string;
-      size?: "form" | "standard" | "editor";
-      title?: string | ((input: T) => string);
-      commandId?: string;
-      dismiss?(input: T, close: () => void): void;
-      component(props: DialogProps<T>): Element;
-    },
-  ): void {
+  register<T = unknown>(definition: DialogDefinition<T>): void {
     if (this.#items.has(definition.id)) {
       throw new Error(`Duplicate dialog: ${definition.id}`);
     }
@@ -37,16 +47,22 @@ export class DialogRegistry {
   }
 }
 export interface PanelDefinition {
+  description?: string;
   id: string;
   title: string;
-  icon: string | (() => Element);
+  icon: () => Element;
   capability?: CapabilityName;
   component(): Element;
+}
+export interface TakeoverPorts {
+  notice?: () => Element;
+  focusNotice?(): void;
+  opened?(home: () => HTMLElement | undefined): void;
 }
 export interface TakeoverDefinition {
   id: string;
   capability: CapabilityName;
-  component(props?: { notice?: () => Element; focusNotice?(): void }): Element;
+  component(props?: TakeoverPorts): Element;
   active?(session: SessionPorts): boolean;
 }
 export interface GlobalSurfaceDefinition {
@@ -54,9 +70,15 @@ export interface GlobalSurfaceDefinition {
   capability?: CapabilityName;
   component(): Element;
 }
+export interface ComposerDockHost {
+  selection(): { sidecarId: string } | undefined;
+  connection(id: string): SidecarConnection;
+}
 export interface ComposerDockDefinition {
   id: string;
   capability?: CapabilityName;
+  /** Reactive: whether this contribution occupies space in the session pane. */
+  visible(session: SessionPorts, host: ComposerDockHost): boolean;
   component(): Element;
 }
 /** Open collections; consumers select features, machinery knows no implementations. */

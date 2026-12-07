@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { type ContentOp, type MessagePolicy, sourceAt } from "@otk/protocol";
 import { mapMessage } from "../map.ts";
@@ -9,6 +10,7 @@ import { Transcript } from "../transcript.ts";
 
 const sid = "opcv2-ses_fixture";
 const policy: MessagePolicy = {
+  bridgepages: 4,
   prefetchms: 1000,
   prefetchbytes: 100000,
   coolms: 1000,
@@ -31,6 +33,7 @@ Deno.test("V2 loaded records carry references; a Source read derives the exact s
   const updates: ContentOp[] = [];
   let reads = 0, fail = false, missing = false;
   const transcript = new Transcript({
+    publication: testPublication(),
     client: () =>
       ({
         read: (call: (api: unknown) => unknown) =>

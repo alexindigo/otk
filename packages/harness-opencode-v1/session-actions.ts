@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { nativeModel } from "./selection.ts";
 import type { SessionActionsCapability } from "@otk/protocol";
 import type { Client } from "./client.ts";
 import type { Directory } from "./directory.ts";
@@ -26,11 +27,14 @@ export function sessionActions(
         "compact",
         `/session/${encodeURIComponent(ids.decode(id))}/summarize`,
         {
+          lane: "interactive",
           method: "POST",
           query: { directory: dir },
           classification: "effect",
           ...(operation ? { operation } : {}),
-          body: { providerID: model.provider, modelID: model.model },
+          // V1 summarize requires an identity and cannot carry a variant; the
+          // applied variant survives through the selection reader instead.
+          body: nativeModel(model),
         },
       );
       if (operation && launched) await launched.settled;
@@ -63,6 +67,7 @@ export function sessionActions(
         await client.json<Session>(
           `/session/${encodeURIComponent(ids.decode(id))}/fork`,
           {
+            lane: "interactive",
             method: "POST",
             ...(operation
               ? { classification: "effect" as const, operation }
@@ -75,6 +80,7 @@ export function sessionActions(
     },
     async remove(id, operation) {
       await client.json(`/session/${encodeURIComponent(ids.decode(id))}`, {
+        lane: "interactive",
         method: "DELETE",
         ...(operation ? { classification: "effect" as const, operation } : {}),
         query: { directory: await directory.resolve(id) },
@@ -85,6 +91,7 @@ export function sessionActions(
         await client.json<Session>(
           `/session/${encodeURIComponent(ids.decode(id))}`,
           {
+            lane: "interactive",
             method: "PATCH",
             ...(operation
               ? { classification: "effect" as const, operation }

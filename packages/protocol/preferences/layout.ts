@@ -1,9 +1,20 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { RequestMetadata } from "../request-metadata.ts";
+import type { IntentIdentity } from "../requests.ts";
 export const layoutRequestMetadata: Readonly<Record<string, RequestMetadata>> =
   {
     "navigation.default": { kind: "read", pending: "Opening project" },
     "layout.patch": { kind: "mutation", pending: "Saving layout" },
+    "layout.project": {
+      kind: "mutation",
+      pending: "Saving project tree",
+      presentation: "bookkeeping",
+    },
+    "layout.tree": {
+      kind: "mutation",
+      pending: "Saving session tree",
+      presentation: "bookkeeping",
+    },
     "layout.location": {
       kind: "mutation",
       pending: "Saving location",
@@ -23,6 +34,12 @@ export interface ProjectLocation {
   directory: string;
   sessionID?: string;
 }
+/** Shared identity for persisted project-view state and client tree branches. */
+export function projectLayoutKey(
+  project: { sidecarId?: string; directory: string },
+): string {
+  return JSON.stringify([project.sidecarId, project.directory]);
+}
 export interface ShellLayout {
   leftWidth: number;
   leftCollapsed: boolean;
@@ -30,18 +47,111 @@ export interface ShellLayout {
   rightWidth?: number;
   rightView?: string;
   discoveredCollapsed?: boolean;
+  projectCollapsed?: Record<string, boolean>;
+  treeCollapsed?: Record<string, true>;
   projectLocations?: ProjectLocation[];
+}
+/** Only rail disclosure and panel choice have synchronous local publication. */
+export const SHELL_CHROME_FIELDS = [
+  "leftCollapsed",
+  "rightCollapsed",
+  "rightView",
+] as const;
+export type ShellChromeField = typeof SHELL_CHROME_FIELDS[number];
+export type DisclosureLayoutField =
+  | "discoveredCollapsed"
+  | `project:${string}`
+  | `tree:${string}`;
+export type ShellLayoutField = ShellChromeField | DisclosureLayoutField;
+export interface LayoutRevision {
+  readonly epoch: string;
+  readonly order: number;
+}
+export const LAYOUT_SUPERSEDED = "layout.superseded";
+
+/** Only guarded choices have a feature-owned cross-document replay. */
+export function isGuardedLayoutChoice(
+  method: string,
+  params: unknown,
+): boolean {
+  return (method === "layout.patch" || method === "layout.project" ||
+    method === "layout.tree") &&
+    !!params && typeof params === "object" &&
+    Object.hasOwn(params, "expectedLayout");
+}
+export interface ShellLayoutCommit {
+  readonly order: number;
+  readonly request: Readonly<Pick<IntentIdentity, "clientID" | "key">> | null;
+}
+/** Latest commit per field within one serving preference owner's lifetime. */
+export interface ShellLayoutCommits {
+  readonly epoch: string;
+  readonly fields: Readonly<
+    Partial<Record<ShellLayoutField, ShellLayoutCommit>>
+  >;
+}
+export type SessionTreeKind = "task" | "ungrouped" | "session";
+export function isSessionTreeKind(value: unknown): value is SessionTreeKind {
+  return value === "task" || value === "ungrouped" || value === "session";
+}
+export interface SessionTreeTarget {
+  sidecarId: string;
+  kind: SessionTreeKind;
+  id: string;
+}
+export function treeLayoutKey(target: SessionTreeTarget): string {
+  return JSON.stringify([target.sidecarId, target.kind, target.id]);
 }
 export interface LayoutPreferences {
   shellLayout: ShellLayout;
 }
+export type RememberedOutcome =
+  | "selected"
+  | "closed"
+  | "notOpened"
+  | "outOfProject"
+  | "deleted"
+  | "unproven"
+  | "ownerUnavailable";
+
+export interface ProjectDefault {
+  destination: string | null;
+  remembered?: RememberedOutcome;
+}
 export interface LayoutRpcMethods {
   "navigation.default": {
-    params: { directory: string; preferred?: string };
-    result: string | null;
+    params: { directory: string; preferred?: string; attention?: boolean };
+    result: ProjectDefault;
   };
-  "layout.patch": { params: Partial<ShellLayout>; result: Preferences };
+  "layout.patch": {
+    params: Partial<ShellLayout> & { expectedLayout?: LayoutRevision };
+    result: Preferences;
+  };
+  "layout.project": {
+    params: {
+      sidecarId: string;
+      directory: string;
+      collapsed: boolean;
+      expectedLayout?: LayoutRevision;
+    };
+    result: Preferences;
+  };
   "layout.location": { params: ProjectLocation; result: Preferences };
+  "layout.tree": {
+    params: SessionTreeTarget & {
+      collapsed: boolean;
+      expectedLayout?: LayoutRevision;
+    };
+    result: Preferences;
+  };
+}
+
+export function disclosureLayoutField(
+  target: SessionTreeTarget | { sidecarId?: string; directory: string },
+): `project:${string}` | `tree:${string}` {
+  return "kind" in target
+    ? `tree:${treeLayoutKey(target)}`
+    : `project:${projectLayoutKey(target)}`;
 }
 export function isProjectLocation(value: unknown): value is ProjectLocation {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -77,6 +187,8 @@ export function registerLayoutPreferences(registry: PreferenceRegistry): void {
           "rightWidth",
           "rightView",
           "discoveredCollapsed",
+          "projectCollapsed",
+          "treeCollapsed",
           "projectLocations",
         ].includes(key)
       ) &&
@@ -93,14 +205,26 @@ export function registerLayoutPreferences(registry: PreferenceRegistry): void {
             layout.rightWidth <= SHELL_WIDTHS.right.max)) &&
         (layout.discoveredCollapsed === undefined ||
           typeof layout.discoveredCollapsed === "boolean") &&
+        (layout.projectCollapsed === undefined ||
+          (!!layout.projectCollapsed &&
+            typeof layout.projectCollapsed === "object" &&
+            !Array.isArray(layout.projectCollapsed) &&
+            Object.values(layout.projectCollapsed).every((value) =>
+              typeof value === "boolean"
+            ))) &&
         (layout.projectLocations === undefined ||
           (Array.isArray(layout.projectLocations) &&
             layout.projectLocations.every(isProjectLocation) &&
             new Set(
-                layout.projectLocations.map((p) =>
-                  JSON.stringify([p.sidecarId, p.directory])
-                ),
+                layout.projectLocations.map((p) => projectLayoutKey(p)),
               ).size === layout.projectLocations.length)) &&
+        (layout.treeCollapsed === undefined ||
+          (!!layout.treeCollapsed &&
+            typeof layout.treeCollapsed === "object" &&
+            !Array.isArray(layout.treeCollapsed) &&
+            Object.values(layout.treeCollapsed).every((value) =>
+              value === true
+            ))) &&
         (layout.rightView === undefined ||
           (typeof layout.rightView === "string" &&
             layout.rightView.length <= 128));

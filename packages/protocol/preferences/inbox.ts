@@ -10,10 +10,9 @@ export const DEFAULT_PROJECT_AGEING: readonly number[] = [2, 8, 24].map((h) =>
 export function registerInboxPreferences(registry: PreferenceRegistry): void {
   registry.register({
     key: "tasksFollowParent",
-    label: "Tasks follow their parent across projects",
+    label: "Legacy task inheritance preference",
     default: false,
     validate: booleanPreference,
-    settings: { group: "projects", order: 0, control: { kind: "toggle" } },
   });
   registry.register({
     key: "projectAgeing",

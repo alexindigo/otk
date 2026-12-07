@@ -4,6 +4,66 @@ import { OtkDb, Tasks, tasksMigrations } from "@otk/store";
 import { test } from "../../../tests/support/resources.ts";
 import { fixture } from "./support.ts";
 
+test("task visibility upgrade retains old identifiers, anchors, order and empty rows", async () => {
+  const root = await fixture();
+  const legacy = new OtkDb(root, [{
+    ...tasksMigrations,
+    migrations: tasksMigrations.migrations.slice(0, 2),
+  }], { busyms: 5000 });
+  let id: string;
+  let emptyID: string;
+  try {
+    legacy.connection.prepare("INSERT INTO tasks VALUES (?, ?, ?, ?)").run(
+      id = crypto.randomUUID(),
+      "/repo",
+      "Saved",
+      3,
+    );
+    legacy.connection.prepare("INSERT INTO tasks VALUES (?, ?, ?, ?)").run(
+      emptyID = crypto.randomUUID(),
+      "/repo",
+      "Empty",
+      5,
+    );
+    for (const [position, member] of ["root", "legacy-helper"].entries()) {
+      legacy.connection.prepare("INSERT INTO task_sessions VALUES (?, ?, ?)")
+        .run(id, member, position);
+    }
+  } finally {
+    legacy.close();
+  }
+  const db = new OtkDb(root, [tasksMigrations], { busyms: 5000 });
+  try {
+    const tasks = new Tasks(db);
+    const saved = {
+      id,
+      directory: "/repo",
+      name: "Saved",
+      sessions: ["root", "legacy-helper"],
+      order: 3,
+    };
+    const empty = {
+      id: emptyID,
+      directory: "/repo",
+      name: "Empty",
+      sessions: [],
+      order: 5,
+    };
+    assertEquals(tasks.list(), [saved, empty]);
+    const closed = { ...saved, closed: true as const, closeRevision: 1 };
+    assertEquals(tasks.close(id), closed);
+    assertEquals(tasks.close(id), closed);
+    assertEquals(tasks.owner("root"), id);
+    assertThrows(() => tasks.reopen(id, 0, "root"));
+    const resumed = { ...saved, closeRevision: 1, reopenSession: "descendant" };
+    assertEquals(tasks.reopen(id, 1, "descendant"), resumed);
+    assertEquals(tasks.reopen(id, 1, "root"), resumed);
+    assertEquals(tasks.list(), [resumed, empty]);
+  } finally {
+    db.close();
+  }
+});
+
 test("task reads use two set statements, retain empty groups and scope membership in SQL", async () => {
   const db = new OtkDb(await fixture(), [tasksMigrations], { busyms: 5000 });
   try {

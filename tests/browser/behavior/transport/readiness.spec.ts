@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { receivedPrompt } from "../../fixtures/provider.ts";
+import { newSessionInTask, seedSessionTask } from "../../pages/crumbs.ts";
 
 test("transport.created-before-index", {
   tag: ["@transport", "@readiness"],
@@ -9,14 +11,45 @@ test("transport.created-before-index", {
   const seed = await state.native<{ id: string }>("/session", "POST", {
     title: "Existing project",
   });
+  const task = await seedSessionTask(state, seed.id, "Existing task");
   const frames = await wire(page);
   await openSession(state, page, seed.id);
-  frames.hold((frame) =>
-    frame.t === "index.patch" || frame.t === "index.snapshot"
+  const start = frames.sent.length;
+  const input = promptBox(page);
+  const seedDraft = "Keep this draft in the existing session";
+  await input.fill(seedDraft);
+  let holdDestination = true;
+  frames.hold((frame, request) =>
+    frame.t === "index.patch" || frame.t === "index.snapshot" ||
+    holdDestination && frame.t === "request.result" &&
+      request?.method === "tasks.destination" &&
+      !!request.params?.sessionID && request.params.sessionID !== seed.id
   );
-  await page.locator(".otk-project-tabs .otk-new-session").click();
+  await newSessionInTask(page).click();
   await expect(page).not.toHaveURL(new RegExp(`${seed.id}$`));
   const id = new URL(page.url()).hash.split("/").at(-1)!;
+  const heldDestination = () =>
+    frames.held.find(({ request }) =>
+      request?.method === "tasks.destination" &&
+      request.params?.sessionID === id
+    );
+  await expect.poll(heldDestination).toBeDefined();
+  // Placement succeeded; unresolved metadata belongs to the new route, not
+  // the old conversation. Its draft is kept and checked after navigating back.
+  await expect(input).toHaveCount(0);
+  await expect(
+    page.getByRole("status", { name: "" }).filter({
+      hasText: "Loading...",
+    }).first(),
+  ).toBeVisible();
+
+  // Replay only the destination's original frame; index delivery stays held.
+  holdDestination = false;
+  const destination = heldDestination()!;
+  frames.held.splice(frames.held.indexOf(destination), 1);
+  destination.deliver();
+  await expectPrompt(input, "");
+
   const prompt = "Show the scripted markdown before index delivery";
   await state.queue([
     "# Streaming\n\n",
@@ -24,8 +57,8 @@ test("transport.created-before-index", {
     "- first\n- second\n\n",
     "```ts\nconst otk = 1;\n```\n",
   ]);
-  await page.locator("textarea[name=prompt]").fill(prompt);
-  await page.locator("textarea[name=prompt]").press("Enter");
+  await input.fill(prompt);
+  await input.press("Enter");
   await expect(page.locator(".otk-text pre")).toHaveText("const otk = 1;\n");
   await expect.poll(async () =>
     receivedPrompt(
@@ -33,12 +66,31 @@ test("transport.created-before-index", {
       prompt,
     )
   ).toBe(true);
+  expect(
+    frames.sent.slice(start).filter(({ frame }) =>
+      frame.method === "tasks.promote"
+    ),
+  ).toHaveLength(0);
   expect(frames.held.length).toBeGreaterThan(0);
   await expect(page.locator(`[data-session="${id}"]`)).toHaveCount(0);
   await expect(page.locator(".otk-prompt [role=alert]")).toHaveCount(0);
-  expect(frames.sent.map(({ frame }) => frame.method)).toEqual(
-    expect.arrayContaining(["tasks.create", "session.prompt"]),
-  );
+  // New session in this task joins that exact task before sending, without
+  // making another task or promoting the route as a side effect of Send.
+  const requests = frames.sent.slice(start).map(({ frame }) => frame);
+  expect(requests.filter((frame) => frame.method === "tasks.createSession"))
+    .toEqual([expect.objectContaining({
+      params: { taskID: task.id },
+    })]);
+  expect(requests.filter((frame) => frame.method === "session.outbox.enqueue"))
+    .toEqual([expect.objectContaining({
+      params: expect.objectContaining({ sessionID: id }),
+    })]);
+  expect(requests.filter((frame) => frame.method === "tasks.create"))
+    .toHaveLength(0);
+  expect(
+    (await state.product("tasks.list", { directory: state.directory }))
+      .find(({ id }) => id === task.id)?.sessions,
+  ).toContain(id);
   frames.release();
   await expect(page.locator(`[data-session="${id}"]`)).toHaveAttribute(
     "data-status",
@@ -49,6 +101,8 @@ test("transport.created-before-index", {
     "page",
   );
   await expect(page.locator(".otk-text pre")).toContainText("const otk = 1;");
+  await openSession(state, page, seed.id);
+  await expectPrompt(input, seedDraft);
 });
 
 test("transport.new-session-held-loads", {
@@ -57,9 +111,10 @@ test("transport.new-session-held-loads", {
   const seed = await state.native<{ id: string }>("/session", "POST", {
     title: "New-session readiness",
   });
+  const task = await seedSessionTask(state, seed.id, "Readiness task");
   const frames = await wire(page);
   await openSession(state, page, seed.id);
-  let directory = false;
+  let holdPlacement = false;
   const hold = () =>
     frames.hold((frame, request) =>
       frame.t === "index.patch" || frame.t === "index.snapshot" ||
@@ -71,15 +126,15 @@ test("transport.new-session-held-loads", {
       frame.t === "request.result" &&
         (request?.method === "question.list" ||
           request?.method === "session.messages" ||
-          directory && request?.method === "session.get")
+          holdPlacement && request?.method === "tasks.createSession")
     );
   for (const mode of ["slash", "palette pointer", "palette keyboard"]) {
     const before = frames.sent.filter(({ frame }) =>
-      frame.method === "session.create"
+      frame.method === "tasks.createSession"
     ).length;
     const previous = page.url();
     hold();
-    await page.locator(".otk-project-tabs .otk-new-session").click();
+    await newSessionInTask(page).click();
     await expect(page).not.toHaveURL(previous);
     const pending = page.url(),
       pendingID = new URL(pending).hash.split("/").at(-1)!;
@@ -89,7 +144,7 @@ test("transport.new-session-held-loads", {
         request.params?.sessionID === pendingID
       )
     ).toBe(true);
-    const input = page.locator("textarea[name=prompt]");
+    const input = promptBox(page);
     if (mode === "slash") {
       await input.fill("/new");
       await expect(page.locator(".otk-autocomplete")).toContainText("/new");
@@ -105,17 +160,17 @@ test("transport.new-session-held-loads", {
     }
     await expect(page).not.toHaveURL(pending);
     const creates = frames.sent.filter(({ frame }) =>
-      frame.method === "session.create"
+      frame.method === "tasks.createSession"
     );
     expect(creates).toHaveLength(before + 2);
     expect(creates.at(-1)!.frame.params).toEqual({
-      directory: state.directory,
+      taskID: task.id,
     });
     expect(
       frames.sent.filter(({ frame }) =>
         frame.method === "session.get" && frame.params?.sessionID === pendingID
       ),
-    ).toHaveLength(1);
+    ).toHaveLength(0);
     expect(frames.held.length).toBeGreaterThanOrEqual(2);
     await expect(page.locator(".otk-prompt [role=alert]")).toHaveCount(0);
     frames.release();
@@ -124,35 +179,35 @@ test("transport.new-session-held-loads", {
   }
   expect(await state.native<unknown[]>("/session")).toHaveLength(7);
   const before = frames.sent.filter(({ frame }) =>
-    frame.method === "session.create"
+    frame.method === "tasks.createSession"
   ).length;
   const previous = page.url();
   hold();
-  await page.locator(".otk-project-tabs .otk-new-session").click();
+  await newSessionInTask(page).click();
   await expect(page).not.toHaveURL(previous);
   await expect.poll(() => frames.held.length).toBeGreaterThanOrEqual(2);
-  await page.locator("textarea[name=prompt]").fill("/new");
+  await promptBox(page).fill("/new");
   await expect(page.locator(".otk-autocomplete")).toContainText("/new");
-  directory = true;
-  const gets =
-    frames.sent.filter(({ frame }) => frame.method === "session.get").length;
-  await page.locator("textarea[name=prompt]").press("Enter");
+  holdPlacement = true;
+  await promptBox(page).press("Enter");
   await expect.poll(() =>
-    frames.sent.filter(({ frame }) => frame.method === "session.get").length
-  ).toBeGreaterThan(gets);
+    frames.held.filter(({ request }) =>
+      request?.method === "tasks.createSession"
+    ).length
+  ).toBe(1);
   // The later route belongs to a fresh document; replaying the old socket cannot steal it.
   await page.goto(`${state.url}/#/local/${seed.id}`);
-  await expect(page.locator("textarea[name=prompt]")).toBeAttached();
-  await page.locator("textarea[name=prompt]").fill(
+  await expect(promptBox(page)).toBeAttached();
+  await promptBox(page).fill(
     "Keep the newer session draft",
   );
-  directory = false;
+  holdPlacement = false;
   frames.release();
   await expect(page).toHaveURL(new RegExp(`${seed.id}$`));
-  await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-    "Keep the newer session draft",
-  );
-  expect(frames.sent.filter(({ frame }) => frame.method === "session.create"))
-    .toHaveLength(before + 1);
-  expect(await state.native<unknown[]>("/session")).toHaveLength(8);
+  await expectPrompt(promptBox(page), "Keep the newer session draft");
+  expect(
+    frames.sent.filter(({ frame }) => frame.method === "tasks.createSession"),
+  )
+    .toHaveLength(before + 2);
+  expect(await state.native<unknown[]>("/session")).toHaveLength(9);
 });

@@ -1,0 +1,24 @@
+/* SPDX-License-Identifier: LGPL-3.0-only */
+.otk-token-count {
+  display: inline-grid;
+  grid-template-areas: "reading";
+  align-items: baseline;
+  white-space: nowrap;
+}
+.otk-token-count-reserved::before {
+  /* Inline readouts reserve their label footprint; data cells size to paint. */
+  content: attr(aria-label);
+  visibility: hidden;
+  grid-area: reading;
+}
+.otk-token-count-face {
+  display: inline-flex;
+  gap: var(--space-1);
+  grid-area: reading;
+  align-items: center;
+  justify-self: start;
+}
+.otk-token-count-face > svg {
+  width: 1em;
+  height: 1em;
+}

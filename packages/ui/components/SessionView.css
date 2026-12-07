@@ -1,48 +1,48 @@
 /* SPDX-License-Identifier: LGPL-3.0-only */
 .otk-session-view {
+  container: session-view / size;
   flex: 1;
   min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
 }
+/* The transcript and spacer share free space only around the empty prompt.
+   The composer stays mounted in its own track as the spacer closes on send. */
+.otk-session-view::after {
+  content: "";
+  flex: 0 1 0;
+  transition: flex-grow 160ms ease-out;
+}
+.otk-session-view.is-empty:has(> [data-composer-layout="prompt"])::after {
+  flex-grow: 1;
+}
 .otk-messages {
   flex: 1;
   min-height: 0;
-  padding: 24px var(--lane-gutter);
+  padding-block-start: var(--space-6);
+  padding-inline: var(--lane-gutter);
   overflow-anchor: none;
 }
 .otk-message-flow {
+  /* One conversation gap after a block, including at the transcript tail. */
+  --message-gap: var(--space-6);
   display: flow-root;
   max-width: var(--lane-width);
   margin-inline: auto;
 }
 .otk-load-older {
   display: block;
-  margin: 0 auto 20px;
-}
-.otk-retry-banner {
-  background: var(--otk-surface);
-  border-radius: var(--radius-card);
-  padding: 12px;
-  margin-bottom: 16px;
-  color: var(--otk-fg-2);
+  margin: 0 auto var(--space-5);
 }
 .otk-composer-input {
   position: relative;
   background: var(--otk-bg-elevated);
   border-radius: var(--radius-composer);
 }
-.otk-composer-input.is-noticed {
-  grid-area: 2 / 1 / 4 / 2;
-  border-top: 1px solid var(--otk-border);
-}
-.otk-composer-stack.is-noticed {
-  display: grid;
-  grid-template-rows: auto var(--radius-composer) auto;
-}
 .otk-messages.is-empty {
   display: grid;
+  padding-block-end: var(--space-6);
 }
 .otk-messages.is-empty .otk-message-flow {
   grid-area: 1 / 1;
@@ -51,6 +51,7 @@
 }
 .otk-transcript-viewport {
   position: relative;
+  isolation: isolate;
   /* The scrollport's padding can exceed a fully-shrunk transcript track. */
   overflow: clip;
   display: flex;
@@ -58,4 +59,83 @@
   flex: 1;
   min-width: 0;
   min-height: 0;
+}
+.otk-message-flow .otk-transcript-delivery {
+  margin-block-end: var(--message-gap);
+}
+
+/* The transcript and notifications layer share one row above the dock. */
+.otk-transcript-stage {
+  /* The toast width query must not depend on the composer dock's presence. */
+  flex: 1;
+  min-block-size: min-content;
+  max-block-size: 100%;
+  min-inline-size: 0;
+  display: grid;
+  grid-template: minmax(auto, 1fr) / minmax(0, 1fr);
+  overflow: visible clip;
+}
+.otk-transcript-stage > * {
+  grid-area: 1 / 1;
+}
+/* Divide the overlay space while a dock popover or inline confirmation is
+   open. A floating dock control does not reallocate the transcript itself. */
+.otk-session-view:has([data-popover-placement="bounds-end"]:popover-open) .otk-transcript-stage,
+.otk-transcript-stage[data-inline-confirmation] {
+  grid-template-rows: fit-content(50%) minmax(0, 1fr);
+}
+.otk-session-view:has([data-popover-placement="bounds-end"]:popover-open) .otk-transcript-stage:not([data-inline-confirmation]) > .otk-transcript-viewport {
+  grid-row: 1 / -1;
+}
+.otk-transcript-stage[data-inline-confirmation] > .otk-transcript-viewport {
+  /* The inline action belongs to the transcript, not a floating surface. */
+  grid-row: 2;
+}
+.otk-transcript-stage.has-bounded-viewport > .otk-transcript-viewport {
+  /* A live transcript's demand comes from its viewport. Its rows cannot
+     size that viewport, even when no notification layer is mounted. */
+  contain: size;
+  container: transcript-viewport / size;
+}
+
+/* The content pane excludes the composer. A visible dock fills one half;
+   the transcript fills the other, or the whole pane when no dock is shown. */
+.otk-session-content {
+  flex: 1;
+  min-block-size: 0;
+  display: flex;
+  flex-direction: column;
+}
+.otk-session-content:has(> .otk-session-docks:not([hidden])) {
+  container: session-content / size;
+}
+.otk-session-docks {
+  display: none;
+}
+.otk-session-docks:not([hidden]) {
+  display: grid;
+  grid-auto-rows: minmax(0, 1fr);
+  flex: none;
+  block-size: 50cqb;
+  padding-inline: var(--lane-gutter);
+}
+.otk-session-content:has(> .otk-session-docks:not([hidden])) > .otk-transcript-stage {
+  min-block-size: 0;
+}
+.otk-composer-surface:not([hidden]) {
+  display: flex;
+  inline-size: 100%;
+  max-inline-size: var(--lane-width);
+  min-block-size: 0;
+  margin-inline: auto;
+}
+/* A new dock or takeover gets the noncentered layout from its first frame. */
+.otk-session-view:has(> .otk-session-content > .otk-session-docks:not([hidden]))::after,
+.otk-session-view:has(> [data-composer-layout="takeover"])::after {
+  transition: none;
+}
+.otk-viewport-range {
+  flex: none;
+  overflow-anchor: none;
+  pointer-events: none;
 }

@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+/** One prompt's bubble, derived from its single owner: the browser's unsent
+ * intent before the ledger acknowledges it, the ledger record after. The
+ * label and every action come from here, so no surface can disagree. */
+import { ledgerLabel, type LedgerState, type OutboxItem } from "@otk/protocol";
+import type { LocalPromptRecord } from "./prompt-record.ts";
+
+export interface PromptAction {
+  readonly enabled: boolean;
+  /** Why the action cannot run now; present exactly when disabled. */
+  readonly reason?: string;
+  readonly label: string;
+}
+export type PromptActionKey =
+  | "copy"
+  | "recall"
+  | "revert"
+  | "checkSend"
+  | "recoverDraft"
+  | "sendAgain"
+  | "sendAnyway";
+export type PromptActions = Readonly<Record<PromptActionKey, PromptAction>>;
+
+export interface PromptViewSource {
+  /** The browser's own unacknowledged intent, if the ledger lacks it. */
+  local?: Pick<LocalPromptRecord, "phase" | "reason">;
+  ledger?: OutboxItem;
+  /** The prompt's own text, the same text the bubble shows. */
+  text: string;
+  /** A Recall, check or consent for this prompt is in flight. */
+  acting?: boolean;
+  /** The adapter can cancel an exact native pending input (V2). */
+  nativeRecall?: boolean;
+  /** A prompt OTK does not hold is still pending in native's inbox. */
+  nativePending?: boolean;
+}
+
+export interface PromptView {
+  label?: string;
+  /** The delivery state in words, for the bubble's accessible description,
+   * also when no label is shown. */
+  description?: string;
+  /** In-flight work the user is waiting on: show the activity indicator. */
+  unsettled: boolean;
+  /** The prompt waits for its turn (held by OTK or in opencode's queue). */
+  waiting?: true;
+  /** The bubble's notice line for a state that needs a choice. */
+  notice?: string;
+  sendState?: "pending" | "failed";
+  actions: PromptActions;
+}
+
+const on = (label: string): PromptAction => ({ enabled: true, label });
+const off = (label: string, reason: string): PromptAction => ({
+  enabled: false,
+  label,
+  reason,
+});
+
+/** Held by OTK or queued in native: the prompt has not started. Handing it
+ * over is in-flight work, and Started or a failure are not waits. */
+export function waitsForTurn(state: LedgerState): boolean {
+  return state.phase === "admitted" || state.phase === "waiting" ||
+    state.phase === "accepted";
+}
+
+/** Why Recall cannot take this record back now. */
+export function recallLimit(
+  state: LedgerState,
+  nativeRecall = false,
+): string | undefined {
+  switch (state.phase) {
+    case "admitted":
+    case "waiting":
+      return;
+    case "handed":
+      return nativeRecall
+        ? "Handing to opencode; Recall is available once it is queued"
+        : "opencode 1.x can't take back a prompt once it is handed over";
+    case "accepted":
+      return nativeRecall && state.evidence === "native-inbox"
+        ? undefined
+        : "opencode 1.x can't take back a prompt once it is handed over";
+    case "unknown":
+      return "Delivery is not confirmed; check it or recover the draft";
+    case "settled":
+      return state.result === "failed" ? undefined : "Already sent";
+    case "started":
+      return "Already started";
+    case "withdrawn":
+      return "Already back in the composer";
+  }
+}
+
+/** Axiom 4: a bubble names its delivery only while that needs the person's
+ * attention. Once the prompt started (or finished, or came back), no label:
+ * the state stays in the record and the accessible description. */
+export function deliveryLabel(
+  state: LedgerState,
+  intent: "queue" | "steer" = "queue",
+): string | undefined {
+  if (
+    state.phase === "started" || state.phase === "withdrawn" ||
+    state.phase === "settled" && state.result === "ok"
+  ) return;
+  return ledgerLabel(state, intent);
+}
+
+function ledgerView(source: PromptViewSource, item: OutboxItem): PromptView {
+  const { state } = item;
+  const acting = !!source.acting;
+  const failed = state.phase === "settled" && state.result === "failed";
+  const consent = state.phase === "waiting" && state.reason === "consent";
+  // Input coming back to the composer reads as Edit (packet 1 addendum 2).
+  const editLike = failed || consent;
+  // The ledger says what it would accept; the limit only explains a refusal.
+  const recall = acting
+    ? off(editLike ? "Edit" : "Recall", "Already in progress")
+    : item.recallable
+    ? on(editLike ? "Edit" : "Recall")
+    : off(
+      "Recall",
+      recallLimit(state, source.nativeRecall) ?? "Not available now",
+    );
+  // D116: Edit moves a definitively refused record back to draft. Recover
+  // draft remains a separate affordance while native delivery is unknown.
+  const recover = state.phase === "unknown" && !acting && !item.resentAs;
+  const notice = failed
+    ? `Not sent: ${state.reason}`
+    : consent
+    ? ledgerLabel(state)
+    : state.phase === "unknown"
+    ? item.resentAs
+      ? "Sent again as a new prompt"
+      : item.resendable
+      ? `${
+        ledgerLabel(state)
+      }. Sending again may create a duplicate if the first copy still arrives.`
+      : ledgerLabel(state)
+    : undefined;
+  return {
+    label: acting && !consent
+      ? "Recalling"
+      : notice
+      ? undefined
+      : deliveryLabel(state, item.intent),
+    description: ledgerLabel(state, item.intent),
+    unsettled: acting || state.phase === "handed",
+    ...(waitsForTurn(state) && !acting && !notice ? { waiting: true } : {}),
+    ...(notice ? { notice } : {}),
+    sendState: failed || state.phase === "unknown" ? "failed" : "pending",
+    actions: {
+      copy: copy(source.text),
+      recall,
+      revert: state.phase === "started"
+        ? on("Revert from here")
+        : off("Revert", "This prompt is not in the conversation yet"),
+      checkSend: item.checkable && !acting
+        ? on("Check send")
+        : off("Check send", "Only an unconfirmed delivery can be checked"),
+      recoverDraft: recover
+        ? on("Recover draft")
+        : off("Recover draft", "The prompt is not lost"),
+      sendAgain: item.resendable && !acting && !item.resentAs
+        ? on("Send again")
+        : off(
+          "Send again",
+          "Only a prompt opencode 1.x lost can be sent again",
+        ),
+      sendAnyway: consent && item.consentBoundary && !acting
+        ? on("Send anyway")
+        : off("Send anyway", "No saved conversation is at risk"),
+    },
+  };
+}
+
+function copy(text: string): PromptAction {
+  return text ? on("Copy prompt") : off("Copy prompt", "Nothing to copy");
+}
+
+/** The bubble for one prompt. A prompt already in native history (neither
+ * local nor in the ledger) only offers its history actions. */
+export function promptView(source: PromptViewSource): PromptView {
+  const local = source.local;
+  // This tab's own unacknowledged Send or Recall is in flight: its record
+  // speaks until the ledger's answer arrives.
+  const inFlight = local?.phase === "sending" || local?.phase === "recalling";
+  if (source.ledger && !inFlight) return ledgerView(source, source.ledger);
+  const idle = off("Check send", "Only an unconfirmed delivery can be checked");
+  const none = {
+    checkSend: idle,
+    recoverDraft: off("Recover draft", "The prompt is not lost"),
+    sendAnyway: off("Send anyway", "No saved conversation is at risk"),
+  };
+  if (local?.phase === "recalling") {
+    return {
+      label: "Recalling",
+      unsettled: true,
+      sendState: "pending",
+      actions: {
+        copy: copy(source.text),
+        recall: off("Recall", "Already in progress"),
+        revert: off("Revert", "This prompt is not in the conversation yet"),
+        sendAgain: off("Send again", "The prompt is being recalled"),
+        ...none,
+      },
+    };
+  }
+  if (local?.phase === "not-sent") {
+    return {
+      notice: local.reason
+        ? `Not sent: ${local.reason}`
+        : "Not sent: this prompt did not reach OTK",
+      unsettled: false,
+      sendState: "failed",
+      actions: {
+        copy: copy(source.text),
+        recall: on("Edit"),
+        revert: off("Revert", "This prompt is not in the conversation yet"),
+        sendAgain: !local.reason && !source.acting
+          ? on("Send again")
+          : off("Send again", local.reason ?? "Already in progress"),
+        ...none,
+      },
+    };
+  }
+  if (local?.phase === "sending") {
+    return {
+      label: "Sending to OTK",
+      unsettled: true,
+      sendState: "pending",
+      actions: {
+        copy: copy(source.text),
+        recall: off("Recall", "Wait until OTK has the prompt"),
+        revert: off("Revert", "This prompt is not in the conversation yet"),
+        sendAgain: off("Send again", "The prompt is still being sent"),
+        ...none,
+      },
+    };
+  }
+  if (source.nativePending) {
+    return {
+      label: ledgerLabel({ phase: "accepted", evidence: "native-inbox" }),
+      unsettled: false,
+      waiting: true,
+      sendState: "pending",
+      actions: {
+        copy: copy(source.text),
+        recall: off("Recall", "This prompt was not sent through OTK"),
+        revert: off("Revert", "This prompt is not in the conversation yet"),
+        sendAgain: off("Send again", "The prompt is queued in opencode"),
+        ...none,
+      },
+    };
+  }
+  return {
+    unsettled: false,
+    actions: {
+      copy: copy(source.text),
+      recall: off("Recall", "Already started"),
+      revert: on("Revert from here"),
+      sendAgain: off("Send again", "The prompt was delivered"),
+      ...none,
+    },
+  };
+}

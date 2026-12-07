@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../support/prompt.ts";
 import { isolatedTest as test } from "../fixtures/isolated.ts";
 import { expect } from "../fixtures/evidence.ts";
 import {
+  pageTasks,
   stripContract,
   stripGeometry,
   stripShot,
@@ -22,7 +24,7 @@ test(
     >();
     expect(tasks).toHaveLength(300);
     await page.goto(`${state.url}/#/local/${ids[0]}`);
-    await expect(page.locator("textarea[name=prompt]")).toBeVisible();
+    await expect(promptBox(page)).toBeVisible();
     const samples = [];
     for (const width of [600, 800, 1280, 1920]) {
       await page.setViewportSize({ width, height: 800 });
@@ -113,8 +115,14 @@ test("scale.single-visible-task-pages-both-ways", {
 }, async ({ isolatedState: state, page }, info) => {
   const { ids } = await state.observe<{ ids: string[] }>();
   await page.setViewportSize({ width: 600, height: 800 });
+  // Keep the shell above its minimum width; sidebar state establishes one tab.
+  await state.product("layout.patch", {
+    leftWidth: 200,
+    leftCollapsed: false,
+    rightCollapsed: true,
+  });
   await page.goto(`${state.url}/#/local/${ids[150]}`);
-  await expect(page.locator("textarea[name=prompt]")).toBeVisible();
+  await expect(promptBox(page)).toBeVisible();
   for (const theme of stripThemes) {
     await state.product("prefs.set", { key: "theme", value: theme.id });
     await expect(page.locator("html")).toHaveAttribute(
@@ -127,15 +135,14 @@ test("scale.single-visible-task-pages-both-ways", {
     await expect.poll(async () => (await stripGeometry(page)).left).toBe(0);
     const first = await stripGeometry(page);
     expect(first.full).toEqual([first.tabs[0].id]);
-    await page.getByRole("button", { name: "Next tasks", exact: true }).click();
+    await pageTasks(page, "next");
     await expect.poll(async () => (await stripGeometry(page)).full).toEqual([
       first.tabs[1].id,
     ]);
     expect((await stripGeometry(page)).left).toBeGreaterThan(first.left);
     for (const direction of ["next", "previous"]) {
       if (direction === "previous") {
-        await page.getByRole("button", { name: "Previous tasks", exact: true })
-          .click();
+        await pageTasks(page, "previous");
         await expect.poll(async () => (await stripGeometry(page)).left).toBe(0);
         expect((await stripGeometry(page)).full).toEqual(first.full);
       }

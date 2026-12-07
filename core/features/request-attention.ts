@@ -70,15 +70,47 @@ export class RequestAttention implements FrameSource {
     return [...this.#routes.keys()];
   }
   project(entry: IndexEntry, view: ViewLease): IndexEntry {
+    const activity = entry.activity;
+    const requestID = this.index.requestID;
+    if (requestID && (activity?.permissions || activity?.inputs)) {
+      const permissions = activity.permissions, inputs = activity.inputs;
+      const permissionKeys = permissions?.keys.map((id) =>
+        requestID(entry.id, "permission", id)
+      );
+      const inputKeys = inputs?.keys.map((id) =>
+        requestID(entry.id, "question", id)
+      );
+      if (
+        permissionKeys?.some((id, i) => id !== permissions?.keys[i]) ||
+        inputKeys?.some((id, i) => id !== inputs?.keys[i])
+      ) {
+        entry = {
+          ...entry,
+          activity: {
+            ...activity,
+            ...(permissions && permissionKeys
+              ? { permissions: { ...permissions, keys: permissionKeys } }
+              : {}),
+            ...(inputs && inputKeys
+              ? { inputs: { ...inputs, keys: inputKeys } }
+              : {}),
+          },
+        };
+      }
+    }
     const directory = view.directory ??
       (view.selected
         ? this.index.getMetadata(view.selected)?.directory
         : undefined);
     const attention = this.#routes.get(entry.id);
+    const work = entry.activity?.work;
+    const runningDescendant = !!view.selected && !!work?.fresh &&
+      !!work.keys.length &&
+      this.index.ancestors(entry.id).includes(view.selected);
     if (
       !attention || entry.directory === directory ||
       entry.id === view.selected || view.crumbs.includes(entry.id) ||
-      view.rows.includes(entry.id)
+      view.rows.includes(entry.id) || runningDescendant
     ) return entry;
     return {
       id: entry.id,
@@ -92,6 +124,12 @@ export class RequestAttention implements FrameSource {
       timeCreated: 0,
       timeUpdated: 0,
       attention: { ...attention },
+      // Pending identities are routing facts, not work/activity history. Every
+      // presentation borrows their one request-owned arrival/settlement grace.
+      activity: {
+        permissions: entry.activity?.permissions,
+        inputs: entry.activity?.inputs,
+      },
       digest: { state: "digesting", revision: 0, turns: {} },
     };
   }

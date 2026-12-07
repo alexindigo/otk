@@ -17,19 +17,32 @@ test(
       title: "Failure owner fixture",
     });
     await openSession(state, page, session.id);
+    // Settle the initial visit before inducing failures in the rename operation.
+    await expect.poll(() => {
+      const key = traffic.sent.find(({ frame }) =>
+        frame.method === "sessions.seen" &&
+        frame.params?.sessionID === session.id
+      )?.frame.ref?.key;
+      return !!key &&
+        traffic.received.some((frame) =>
+          frame.t === "request.result" && frame.ref?.key === key &&
+          (frame.outcome as { ok: boolean }).ok
+        );
+    }).toBe(true);
     await focusNotifications(page);
-    await sessionContext(
-      page,
-      `[data-session="${session.id}"]`,
-      "session.rename",
-    );
+    const target = `[data-session="${session.id}"]`;
+    const row = page.locator(target);
+    const title = row.locator(".otk-sidebar-title-text");
     const editor = page.getByRole("textbox", {
       name: "Rename session",
       exact: true,
     });
-    const errorID = await editor.getAttribute("aria-describedby");
-    expect(errorID).toBeTruthy();
-    const entry = page.locator(`[id=${JSON.stringify(errorID)}]`);
+    const entry = page.locator('.otk-toast[data-kind="error"]').filter({
+      hasText: "Renaming session",
+    });
+    // Join the Sessions list read and capture the live row before deletion.
+    await sessionContext(page, target, "session.rename");
+    await expect(editor).toBeEditable();
     // Delay real authoritative deletion publication, not requests or native results.
     // This reproduces acting from an older rendered view of a real native session.
     traffic.hold((frame) =>
@@ -45,55 +58,38 @@ test(
     try {
       await state.native(`/session/${session.id}`, "DELETE");
       for (let n = 1; n <= 22; n++) {
+        // Issue 2.122: rejection restores the confirmed title, not the editor.
+        // Retry via the same explicit row command, after the last result settles.
+        if (n > 1) await sessionContext(page, target, "session.rename");
         await expect(editor).toBeEditable();
+        const errorID = await editor.getAttribute("aria-describedby");
+        expect(errorID).toBeTruthy();
         await editor.fill(`Rejected rename ${n}`);
         await editor.press("Enter");
+        await expect(editor).toHaveCount(0);
+        await expect(entry).toHaveCount(1);
         await expect(entry).toContainText("Renaming session");
         if (n > 1) await expect(entry).toContainText(`${n} identical failures`);
-        await expect(editor).toBeEditable();
+        await expect(row.getByRole("alert")).toHaveCount(0);
+        await expect(title.locator(".otk-rename-pending")).toHaveCount(0);
+        await expect(title).toHaveText("Failure owner fixture");
       }
-      await expect(entry.locator(".otk-failure-content")).toHaveCount(1);
-      const geometry = await entry.evaluate((el) => {
-        const row = el.closest(".otk-list-row")!;
-        const content = row.querySelector(".otk-list-row-content")!
-          .getBoundingClientRect();
-        const feedback = el.getBoundingClientRect();
-        return {
-          width: Math.abs(content.width - feedback.width),
-          left: Math.abs(content.left - feedback.left),
-          separate: !!el.closest(".otk-list-row-feedback"),
-        };
-      });
-      expect(geometry.separate).toBe(true);
-      expect(geometry.width).toBeLessThan(1);
-      expect(geometry.left).toBeLessThan(1);
+      await expect(row.locator(".otk-failure-content")).toHaveCount(0);
       await expect(entry).toContainText(/not found|no longer available/);
-      // A missing session has no owner-supplied recovery; do not invent advice.
-      await expect(entry.locator(".otk-failure-recovery")).toHaveCount(0);
-      for (
-        const surface of [
-          page.locator(".otk-operation-feedback"),
-          entry,
-        ]
-      ) {
-        await expect(
-          surface.getByRole("link", {
-            name: "Failure owner fixture",
-            exact: true,
-          }),
-        )
-          .toHaveAttribute("href", `#/local/${session.id}`);
-        await expect(surface).not.toContainText(`Session ${session.id}`);
-        expect(
-          await surface.locator(".otk-failure-content").evaluate((el) =>
-            el.closest(".otk-control-label") === null
-          ),
-          "Failure prose has its own content slot, never a single-line control label",
-        ).toBe(true);
-      }
-      // This selected target already owns inline feedback. Background-toast title
-      // and link coverage belongs to failure-toast-native.spec.ts, not a duplicate.
-      await expect(page.locator(".otk-toast")).toHaveCount(0);
+      await expect(entry.getByRole("button", { name: "Retry", exact: true }))
+        .toHaveCount(0);
+      const dismiss = entry.getByRole("button", {
+        name: "Dismiss notification",
+        exact: true,
+      });
+      await expect(dismiss).toHaveCount(1);
+      await expect(dismiss).toBeInViewport();
+      await expect(
+        page.locator(".otk-operation-feedback").filter({
+          hasText: "Renaming session",
+        }),
+      ).toHaveCount(0);
+      await expect(page.locator(".otk-toast")).toHaveCount(1);
       await expect(page.getByRole("img", { name: "Needs you", exact: true }))
         .toHaveCount(0);
       await badge(page, 0);

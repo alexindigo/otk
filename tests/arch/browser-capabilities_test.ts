@@ -1,6 +1,21 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
 import { dependencySpecifiers, productionSources, Source } from "./analysis.ts";
+import type { Node } from "@babel/types";
+
+const clipboardOwner = "packages/ui/clipboard.ts";
+
+function enclosingFunction(source: Source, node: Node): Node | undefined {
+  for (
+    let parent = source.parent.get(node);
+    parent;
+    parent = source.parent.get(parent)
+  ) {
+    if (/(?:Function(?:Declaration|Expression)?|Method)$/.test(parent.type)) {
+      return parent;
+    }
+  }
+}
 
 /** Conservative Vite graph: public package barrels, static/dynamic imports and
  * module-worker URLs. All browser libraries are roots, including content even
@@ -50,9 +65,42 @@ export function capabilityErrors(path: string, text: string): string[] {
     }
     if (
       name?.startsWith("navigator.clipboard") &&
-      path !== "packages/ui/clipboard.ts"
+      path !== clipboardOwner
     ) {
       errors.add("use the UI clipboard owner");
+    }
+    if (
+      node.type === "CallExpression" || node.type === "OptionalCallExpression"
+    ) {
+      const authority = source.name(node.callee);
+      if (
+        /^(?:(?:globalThis|window|self)\.)*navigator\.clipboard\.write(?:Text)?$/
+          .test(authority ?? "")
+      ) {
+        const gesture = enclosingFunction(source, node);
+        if (
+          source.all.some((prior) =>
+            prior.type === "AwaitExpression" &&
+            enclosingFunction(source, prior) === gesture &&
+            // `await navigator.clipboard.writeText(...)` starts the write first.
+            prior.end! < node.end!
+          )
+        ) errors.add("start clipboard writes before awaiting");
+      }
+      if (
+        path !== clipboardOwner &&
+        /(?:^|\.)document\.execCommand$/.test(authority ?? "") &&
+        source.string(node.arguments[0])?.toLowerCase() === "copy"
+      ) {
+        errors.add("use the UI clipboard owner");
+      }
+      if (
+        /^(?:(?:globalThis|window|self)\.|document\.defaultView\.)+(?:confirm|alert|prompt)(?:\.(?:call|apply|bind))?$/
+          .test(authority ?? "") ||
+        (node.callee.type === "Identifier" &&
+          /^(?:confirm|alert|prompt)$/.test(authority ?? "") &&
+          !source.binding(authority!, node.callee))
+      ) errors.add("use OTK Dialog, not a browser-native modal");
     }
   }
   return [...errors];
@@ -69,6 +117,27 @@ Deno.test("browser capabilities cannot bypass their plain HTTP owners", async ()
     capabilityErrors(path, files.get(path)!).map((error) => `${path}: ${error}`)
   );
   assertEquals(errors, []);
+});
+
+Deno.test("D54 bans browser-native modal functions without banning product commands", () => {
+  for (
+    const code of [
+      "confirm('Proceed?')",
+      "window.alert('Notice')",
+      "globalThis['prompt']?.('Name')",
+      "const { confirm: ask } = self; ask('Proceed?')",
+      "const page = window; page.alert.call(page, 'Notice')",
+      "document.defaultView?.confirm('Proceed?')",
+    ]
+  ) assert(capabilityErrors("web/src/dialogs.ts", code).length > 0, code);
+  for (
+    const code of [
+      "function confirm() {} confirm()",
+      "function act(prompt) { prompt() }",
+      "client.prompt(parts)",
+      "owner.confirm()",
+    ]
+  ) assertEquals(capabilityErrors("web/src/dialogs.ts", code), [], code);
 });
 
 Deno.test("capability gate follows aliases, computed access, barrels and workers", () => {
@@ -97,6 +166,46 @@ Deno.test("capability gate follows aliases, computed access, barrels and workers
   );
   assert(graph.has("packages/extra/nested.ts"));
   assert(graph.has("packages/extra/worker.ts"));
+});
+
+Deno.test("D85 rejects a delayed clipboard write and an owner bypass", () => {
+  assertEquals(
+    capabilityErrors(
+      clipboardOwner,
+      `
+    async function copy() { await read(); const c = window.navigator.clipboard; return c.writeText('x'); }
+  `,
+    ),
+    ["start clipboard writes before awaiting"],
+  );
+  assertEquals(
+    capabilityErrors(
+      clipboardOwner,
+      `
+    async function copy() { return navigator.clipboard.writeText(await read()); }
+  `,
+    ),
+    ["start clipboard writes before awaiting"],
+  );
+  assertEquals(
+    capabilityErrors(
+      clipboardOwner,
+      `
+    function copy(text) { return navigator.clipboard.writeText(text).catch(fallback); }
+  `,
+    ),
+    [],
+  );
+  for (
+    const code of [
+      "const { clipboard } = window.navigator; clipboard.writeText('x')",
+      "const d = document; d['execCommand']('copy')",
+    ]
+  ) {
+    assertEquals(capabilityErrors("web/src/bypass.ts", code), [
+      "use the UI clipboard owner",
+    ]);
+  }
 });
 
 Deno.test("browser graph excludes erased types but keeps runtime and mixed imports", () => {

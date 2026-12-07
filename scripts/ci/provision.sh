@@ -19,6 +19,14 @@ export OTK_TEST_OPENCODE=/opt/otk-test/opencode/$version/opencode
 export OTK_TEST_PROVIDER_CACHE=/opt/otk-test/provider-cache/opencode-$version
 p=$PWD/.test-state/provisioning
 mkdir -p "$TMPDIR" "$p/downloads/$version" "$HOME/.deno/bin"
+# Parallel native fixtures, Chromium, and OTK share these per-UID quotas.
+# V1's native watcher can wedge location startup if inotify has no free instances.
+inotify_conf=/etc/sysctl.d/90-otk-inotify.conf
+sudo -n tee "$inotify_conf" >/dev/null <<'EOF'
+fs.inotify.max_user_watches = 1048576
+fs.inotify.max_user_instances = 1048576
+EOF
+sudo -n sysctl -p "$inotify_conf"
 sudo -n env TMPDIR="$TMPDIR" DEBIAN_FRONTEND=noninteractive apt-get update
 sudo -n env TMPDIR="$TMPDIR" DEBIAN_FRONTEND=noninteractive apt-get install -y \
   ca-certificates curl unzip xz-utils git rsync python3 ripgrep build-essential \

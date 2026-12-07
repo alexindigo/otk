@@ -3,6 +3,7 @@ import type { DiscoveredService } from "./discovery.ts";
 import { serviceHeaders } from "./discovery.ts";
 import { V2Client } from "./client.ts";
 import { OperationFailure } from "@otk/protocol";
+import type { EventDispatchPressure } from "@otk/harness";
 
 export const V2_SILENCE_MS = 45_000;
 export interface V2Event {
@@ -43,7 +44,10 @@ export function decodeEvent(value: unknown): V2Event | undefined {
   return value as unknown as V2Event;
 }
 export interface StreamPorts {
-  admission?(signal: AbortSignal): Promise<() => void>;
+  admission?(
+    signal: AbortSignal,
+    lane: import("@otk/harness").NativeReadLane,
+  ): Promise<() => void>;
   discover(signal: AbortSignal): Promise<DiscoveredService>;
   /** Acquire snapshot without publishing. The returned commit is abort-fenced. */
   resync(
@@ -60,6 +64,7 @@ export interface StreamPorts {
   connected(client: V2Client, generation: number): void;
   disconnected(generation: number): void;
   diagnostic(error: unknown): void;
+  dispatch?(pressure: EventDispatchPressure): void;
 }
 /** Adapter-owned SSE consumer. No SDK queue, replay fiction or service lifecycle. */
 export class V2Stream {
@@ -68,7 +73,17 @@ export class V2Stream {
   #stopping?: Promise<void>;
   #ready?: PromiseWithResolvers<void>;
   #client?: V2Client;
+  #readClient?: V2Client;
   #generation = 0;
+  #connection?: AbortController;
+  #pressure?: () => EventDispatchPressure;
+  get pressure(): EventDispatchPressure | undefined {
+    return this.#pressure?.();
+  }
+  /** Background projection failures retire the same generation as handler errors. */
+  reconnect(error: unknown): void {
+    this.#connection?.abort(error);
+  }
   constructor(
     readonly ports: StreamPorts,
     readonly policy: {
@@ -79,7 +94,10 @@ export class V2Stream {
       replaybytes: number;
     },
     readonly fetcher: typeof fetch = fetch,
-    readonly admission?: (signal: AbortSignal) => Promise<() => void>,
+    readonly admission?: (
+      signal: AbortSignal,
+      lane: import("@otk/harness").NativeReadLane,
+    ) => Promise<() => void>,
   ) {}
   get client(): V2Client {
     if (!this.#client) {
@@ -90,6 +108,11 @@ export class V2Stream {
       );
     }
     return this.#client;
+  }
+  /** Finite reads can use the witnessed stream before inventory/replay commits.
+   * Effects continue to use client, which denotes the reconciled generation. */
+  get readClient(): V2Client {
+    return this.#readClient ?? this.client;
   }
   start(): Promise<void> {
     if (this.#lifetime || this.#stopping) {
@@ -104,6 +127,7 @@ export class V2Stream {
     if (this.#stopping) return this.#stopping;
     this.#lifetime?.abort();
     this.#client = undefined;
+    this.#readClient = undefined;
     return this.#stopping = (async () => {
       await this.#task;
       this.#lifetime = undefined;
@@ -119,6 +143,7 @@ export class V2Stream {
     while (!signal.aborted) {
       const generation = ++this.#generation;
       const owner = new AbortController();
+      this.#connection = owner;
       const current = AbortSignal.any([signal, owner.signal]);
       let client: V2Client | undefined;
       try {
@@ -150,7 +175,9 @@ export class V2Stream {
         if (!signal.aborted) this.ports.diagnostic(error);
       } finally {
         owner.abort();
+        if (this.#connection === owner) this.#connection = undefined;
         this.#client = undefined;
+        this.#readClient = undefined;
         this.ports.disconnected(generation);
         await client?.join();
       }
@@ -193,7 +220,44 @@ export class V2Stream {
     let queuedBytes = 0;
     const seen = new Set<string>();
     const sequences = new Map<string, number>();
-    const apply = async (event: V2Event) => {
+    const backlog = new Map<
+      number,
+      { event: V2Event; bytes: number; at: number }
+    >();
+    let next = 0, backlogBytes = 0, received = 0, handled = 0;
+    let active: { event: V2Event; at: number; started: number } | undefined;
+    let admitting: { bytes: number; at: number } | undefined;
+    let nativeLagMs = 0,
+      maxNativeLagMs = 0,
+      handlerMs = 0,
+      backpressured = false;
+    let dispatch: Promise<void> | undefined;
+    const capacity = new Set<() => void>();
+    const pressure = () => ({
+      generation,
+      received,
+      handled,
+      queued: queue.length + backlog.size + (admitting ? 1 : 0),
+      queuedBytes: queuedBytes + backlogBytes + (admitting?.bytes ?? 0),
+      oldestAgeMs: active
+        ? Date.now() - active.at
+        : backlog.size
+        ? Date.now() - backlog.values().next().value!.at
+        : 0,
+      nativeLagMs: active?.event.created === undefined
+        ? nativeLagMs
+        : Math.max(0, Date.now() - active.event.created),
+      maxNativeLagMs,
+      handlerMs: active ? performance.now() - active.started : handlerMs,
+      activeType: active?.event.type,
+      backpressured,
+    });
+    this.#pressure = pressure;
+    const report = () => this.ports.dispatch?.(pressure());
+    const reporting = this.ports.dispatch
+      ? setInterval(report, 1000)
+      : undefined;
+    const process = async (event: V2Event) => {
       signal.throwIfAborted();
       if (event.id && seen.has(event.id)) return;
       const aggregate = event.durable?.aggregateID;
@@ -201,18 +265,9 @@ export class V2Stream {
         typeof aggregate === "string" &&
         event.durable!.seq <= (sequences.get(aggregate) ?? -1)
       ) return;
-      try {
-        await this.ports.event(event, client, signal, generation);
-      } catch (error) {
-        signal.throwIfAborted();
-        // A live fact whose required scalar read failed needs the existing
-        // reconnect/resync owner, not a diagnostic-only dropped event.
-        if (
-          error instanceof OperationFailure && error.outcome === "unavailable"
-        ) throw error;
-        this.ports.diagnostic(error);
-        return;
-      }
+      // Any failed projection needs canonical resync. Logging and continuing
+      // would leave a permanently absent fact under an apparently healthy clock.
+      await this.ports.event(event, client, signal, generation);
       signal.throwIfAborted();
       if (typeof aggregate === "string") {
         sequences.set(aggregate, event.durable!.seq);
@@ -226,21 +281,88 @@ export class V2Stream {
         if (seen.size > 4096) seen.delete(seen.values().next().value!);
       }
     };
+    const apply = async (event: V2Event, at = Date.now()) => {
+      const started = performance.now();
+      active = { event, at, started };
+      if (event.created !== undefined) {
+        nativeLagMs = Math.max(0, Date.now() - event.created);
+        maxNativeLagMs = Math.max(maxNativeLagMs, nativeLagMs);
+      }
+      try {
+        await process(event);
+        handled++;
+      } finally {
+        handlerMs = performance.now() - started;
+        active = undefined;
+      }
+    };
+    const kick = () => {
+      if (dispatch) return;
+      dispatch = (async () => {
+        while (backlog.size) {
+          signal.throwIfAborted();
+          const [key, work] = backlog.entries().next().value!;
+          backlog.delete(key);
+          backlogBytes -= work.bytes;
+          for (const wake of capacity) wake();
+          capacity.clear();
+          await apply(work.event, work.at);
+        }
+      })().catch((error) => owner.abort(error)).finally(() => {
+        dispatch = undefined;
+        for (const wake of capacity) wake();
+        capacity.clear();
+        if (!signal.aborted && backlog.size) kick();
+      });
+    };
+    const enqueue = async (event: V2Event) => {
+      const bytes = new TextEncoder().encode(JSON.stringify(event)).byteLength;
+      const at = Date.now();
+      admitting = { bytes, at };
+      while (
+        backlog.size >= this.policy.replayops ||
+        (backlog.size > 0 && backlogBytes + bytes > this.policy.replaybytes)
+      ) {
+        backpressured = true;
+        pause();
+        try {
+          await new Promise<void>((resolve) => {
+            const done = () => {
+              capacity.delete(done);
+              signal.removeEventListener("abort", done);
+              resolve();
+            };
+            capacity.add(done);
+            signal.addEventListener("abort", done, { once: true });
+            if (signal.aborted) done();
+          });
+          signal.throwIfAborted();
+        } finally {
+          backpressured = false;
+          touch();
+        }
+      }
+      backlog.set(++next, { event, bytes, at });
+      admitting = undefined;
+      backlogBytes += bytes;
+      kick();
+    };
     const accept = async (raw: string) => {
       let value: unknown;
       try {
         value = JSON.parse(raw);
       } catch (error) {
-        this.ports.diagnostic(error);
-        return;
+        throw new Error("Malformed V2 event JSON requires resync", {
+          cause: error,
+        });
       }
       const event = decodeEvent(value);
       if (!event) {
-        this.ports.diagnostic(new Error("Ignored malformed V2 event frame"));
-        return;
+        throw new Error("Malformed V2 event frame requires resync");
       }
       if (event.type === "server.connected") {
         if (bootstrap) return;
+        this.#readClient = client;
         // The actual stream is iterated before any snapshot read or effect.
         bootstrap = (async () => {
           const commit = await this.ports.resync(client, signal, generation);
@@ -260,13 +382,9 @@ export class V2Stream {
         return;
       }
       if (!bootstrap) return;
+      received++;
       if (booted) {
-        pause();
-        try {
-          await apply(event);
-        } finally {
-          touch();
-        }
+        await enqueue(event);
         return;
       }
       const size = new TextEncoder().encode(JSON.stringify(event)).byteLength;
@@ -379,14 +497,21 @@ export class V2Stream {
         }
         if (start < text.length) fragments.push(text.slice(start));
       }
+      signal.throwIfAborted();
     } finally {
       owner.abort();
       pause();
+      clearInterval(reporting);
       signal.removeEventListener("abort", cancelBody);
       await cancelReader?.();
       await nextRead?.catch(() => {});
       reader?.releaseLock();
       await bootstrap?.catch(() => {});
+      await dispatch;
+      backlog.clear();
+      backlogBytes = 0;
+      report();
+      if (this.#pressure === pressure) this.#pressure = undefined;
     }
   }
 }

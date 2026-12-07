@@ -114,8 +114,10 @@ server-scoped. Project discovery preserves first-appearance order, including
 directories not explicitly added. Inactive marks freeze visit clocks; clearing a
 mark excludes the paused interval. Task membership is ordered and exclusive per
 session; replacement and creation with initial sessions are atomic. Closing a
-task deletes only its grouping. `Tasks.addSession` appends only a missing member
-and `Tasks.removeSession` deletes only that task/member pair, each in an
+task keeps its anchors, order and identity, and advances its close revision.
+Reopening checks that revision and keeps the first reopening member. Task schema
+v3 leaves every existing row open. `Tasks.addSession` appends only a missing
+member and `Tasks.removeSession` deletes only that task/member pair, each in an
 immediate transaction against current membership. Repeats preserve ordering;
 another task's exclusive membership is never stolen or removed. `Tasks.sessions`
 remains an intentional complete replacement, not an add/remove helper. Clocks
@@ -129,13 +131,35 @@ failures. Payloads are detached for each observer and from the mutation's
 returned value. Composite preference defaults are detached on every read.
 
 `OtkDb.transaction(run)` returns a synchronous callback's result after commit or
-rolls back and rethrows its failure. If rollback also fails, an AggregateError
-retains the original as its cause and first error. Nested transactions reject at
-BEGIN without retiring the caller's transaction. Migrations and metadata
-features share this connection primitive; feature notifications run only after
-commit.
+rolls back and rethrows its failure. SQLite can automatically roll back after
+FULL or I/O errors; cleanup first checks `isTransaction` and preserves that
+primary cause. A genuinely failed rollback retains both causes. Nested
+transactions reject at BEGIN without retiring the caller's transaction.
+Migrations and metadata features share this primitive; notifications run only
+after commit.
+
+All owned SQLite connections classify storage failures at execution, preparation
+and iterator stepping, retaining database/operation identity and the native
+cause in `StorageFailure`. `StorageAvailability` aggregates these failures in
+memory, with a shared `processStorage` default and an injectable owner for
+alternate compositions. Reads do not clear it. `probe()` commits one bounded
+random-page update per failed connection; recovery is published only after all
+affected owners prove a successful commit. Connections register and release
+their own probes. The observation-gap identity survives recovery. Core owns the
+retry lifetime and presentation; storage imports no protocol or UI policy. Owned
+files explicitly select `mmap_size=0` without changing WAL mode. Each isolate
+reports the effective mmap size and SQLite version once through the optional
+`diagnostic(message)` callback. Application and worker composition route it
+through the core diagnostics owner on stderr, never protocol stdout. This does
+not disable SQLite's native WAL-index mapping or contain a fatal native signal;
+durable installations still require process supervision.
 
 ### Composable writes and request receipts
+
+`CatalogSnapshots` and `catalogSnapshotsMigrations` add the optional
+`catalog_snapshots` feature. It replaces only the complete models or agents
+payload for one `(instance, directory, kind)` at a time. The upgrade does not
+read or rewrite pre-existing data; payload encoding belongs to composition.
 
 `OtkDb.write(tx => result)` opens one synchronous immediate transaction. An
 opaque `StoreWrite` is valid only for that callback and connection. Pass it as
@@ -212,7 +236,21 @@ a follow-up SELECT and both join explicit write scopes.
 transformation through an injected codec and `OtkDb.transaction`; the store and
 its SQL migration runner have no native identity knowledge.
 
+`SessionOwners` and `sessionOwnersMigrations` persist the first owner and its
+observation clock per session. An application can claim linked identities as a
+unit. A claim never overwrites another owner or refreshes the first-seen clock.
+The additive schema does not infer ownership from older application records.
+
 Use Deno read/write permissions for the state directory and packaged SQL.
+
+`SavedBranches` and `savedBranchesMigrations` retain earlier conversation copies
+and their drafts in `otk.db`, not in the derived digest database. The server
+supplies authenticated principal and browser-profile scope. A complete manifest
+publishes after bounded chunks commit; reads of provisional copies are not
+available through the public archive API. Explicit deletion retires an identity
+before reclaiming its chunks. Legacy receipts distinguish staged, published and
+retired imports, so retrying an old import cannot resurrect its deleted copy.
+User-state backups include these archives.
 
 ## Derived digest storage
 
@@ -252,10 +290,16 @@ lookahead bound; the application supplies `ACTIVITY_PAGE_SIZE + 1` and owns
 cursor page policy. Journal intents and their indexed family membership commit
 together, so old helper activity remains visible after its live index entry
 expires. Confirmed request identity is indexed for duplicate-send suppression;
-no transcript is stored. Listeners distinguish actual policy changes from
-journal changes. Journal notifications carry their persisted family IDs,
-including for outcome updates; unrelated families need no refresh. Repeating an
-unchanged policy emits nothing.
+no transcript is stored. `permission_activity.rule` is nullable in SQL: NULL
+means no deciding rule was recorded, including for every row predating
+permissions v3. The list reader omits `rule` for those rows without inferring a
+decision from the legacy owner or writing any backfill. Listeners distinguish
+actual policy changes from journal changes. Journal notifications carry their
+persisted family IDs, including for outcome updates; unrelated families need no
+refresh. Repeating an unchanged policy emits nothing. Permissions v4 scopes
+project policy by `(instance, native project ID)`. It assigns each v3 project
+choice once to `host`, without rewriting session choices, activity or
+activity-family links.
 
 License: LGPL-3.0-only. Validate with `deno task test:unit` and
 `deno task test:arch` from the workspace, or `deno task test` in this package.

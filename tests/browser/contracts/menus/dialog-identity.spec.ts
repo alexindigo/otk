@@ -10,6 +10,29 @@ test.beforeEach(async ({ isolatedState: state, page }) => {
 });
 const events = (page: Page) => page.evaluate<string[]>("dialogTest.events");
 const input = (page: Page) => page.locator("dialog[open] input[name=taskName]");
+test("menus.dialog-frame-outlives-its-invocations", {
+  tag: ["@menus", "@isolated"],
+}, async ({ page }) => {
+  await page.evaluate("dialogTest.task('First task')");
+  await expect(input(page)).toHaveValue("First task");
+  const frame = (await page.locator("dialog[open]").elementHandle())!;
+  await page.keyboard.press("Escape");
+  await expect(page.locator("dialog[open]")).toHaveCount(0);
+  expect(await frame.evaluate((el) => el.isConnected)).toBe(true);
+  await page.evaluate("dialogTest.probe('Second dialog')");
+  await expect(page.getByRole("dialog", { name: "Second dialog" }))
+    .toBeVisible();
+  expect(
+    await frame.evaluate((el) => el === document.querySelector("dialog[open]")),
+  ).toBe(true);
+  await page.evaluate("dialogTest.task('Third dialog')");
+  await expect(input(page)).toHaveValue("Third dialog");
+  expect(
+    await frame.evaluate((el) => el === document.querySelector("dialog[open]")),
+  ).toBe(true);
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#origin")).toBeFocused();
+});
 for (const close of ["escape", "command", "handle"]) {
   test(`menus.dialog-returns-focus-to-replaced-origin-${close}`, {
     tag: ["@menus", "@isolated"],
@@ -167,3 +190,66 @@ test("menus.standalone-palette-injected-close-callback", {
   await expect.poll(() => events(page)).toEqual(["action", "palette:closed"]);
   await expect(page.locator("input[name=command-search]")).toHaveCount(0);
 });
+
+for (
+  const { pose, branch, action, accepted } of [
+    {
+      pose: "whole-session",
+      branch: "using the whole session",
+      action: "Cancel",
+      accepted: false,
+    },
+    {
+      pose: "through-reply",
+      branch: "through the reply at 2:35 PM",
+      action: "Fork",
+      accepted: true,
+    },
+  ]
+) {
+  test(`menus.fork-confirm-scene-${pose}`, {
+    tag: ["@menus", "@isolated"],
+  }, async ({ page }, info) => {
+    const message = `Create a fork of "Release readiness review" ${branch}.`;
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await expect(page.locator("html")).toHaveAttribute(
+      "data-otk-theme",
+      "otk-dark",
+    );
+    await page.evaluate(
+      `dialogTest.openForkConfirmation(${JSON.stringify(message)})`,
+    );
+    const dialog = page.getByRole("dialog", {
+      name: "Fork session?",
+      exact: true,
+    });
+    await expect(dialog.and(page.locator(":modal"))).toBeVisible();
+    await expect(dialog).toHaveAttribute("data-dialog", "confirm-action");
+    const cancel = dialog.getByRole("button", { name: "Cancel", exact: true });
+    const fork = dialog.getByRole("button", { name: "Fork", exact: true });
+    await expect(cancel).toBeEnabled();
+    await expect(fork).toBeEnabled();
+    expect(await events(page)).toEqual([]);
+
+    for (const width of [1280, 600]) {
+      await page.setViewportSize({ width, height: 800 });
+      await page.mouse.move(0, 799);
+      await expect(dialog.getByText(message, { exact: true })).toBeInViewport({
+        ratio: 1,
+      });
+      await expect(cancel).toBeInViewport({ ratio: 1 });
+      await expect(fork).toBeInViewport({ ratio: 1 });
+      await page.evaluate(() => document.fonts.ready.then(() => undefined));
+      await page.screenshot({
+        path: info.outputPath(`fork-confirm-${pose}-${width}.png`),
+        animations: "disabled",
+        caret: "hide",
+      });
+    }
+
+    await dialog.getByRole("button", { name: action, exact: true }).click();
+    await expect(dialog).toBeHidden();
+    await expect.poll(() => events(page)).toEqual([`fork:${accepted}`]);
+    await expect(page.locator("#origin")).toBeFocused();
+  });
+}

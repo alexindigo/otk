@@ -1,28 +1,118 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { browserStorage, tryStorageOperation } from "./browser-storage.ts";
 import {
   clientRequestPolicyFrom,
   createRequestMetadata,
+  instanceLabel,
   messagePolicy,
   PROTOCOL_VERSION,
-  welcomeCapabilities,
 } from "@otk/protocol";
 import type {
   CapabilityName,
   ClientFrame,
   ClientRequestPolicy,
+  HarnessRoster,
   MessagePolicy,
   RequestControl,
   ServerFrame,
+  TranscriptPosition,
   ViewLease,
 } from "@otk/protocol";
 import { apiBase, type AuthStatus, bootstrapRequestMetadata } from "./auth.ts";
 import { Rpc } from "./rpc.ts";
 import { RequestTracker, type RequestTrackerOptions } from "./requests.ts";
 import { HttpReadFailure, HttpRequests } from "./http-requests.ts";
-import { FeedbackFailure, RequestReleased } from "./failures.ts";
+import {
+  type Feedback,
+  FeedbackFailure,
+  RequestFailure,
+  RequestReleased,
+} from "./failures.ts";
 import { type PublicDefaults, publicDefaultsFrom } from "./public-defaults.ts";
 import { authStatus, discoveryFailure } from "./discovery.ts";
 import { actionFeedback } from "./failure-features.ts";
+import { RequestLifetimes } from "./request-lifetime.ts";
+import type { SidecarState } from "./sidecars.ts";
+import { acceptHarnesses, instance, updateHarnesses } from "./harnesses.ts";
+import { ReloadRefused } from "./reload.ts";
+import { afterDelay } from "./clock.ts";
+import {
+  type ContinuityMemory,
+  graceElapsed,
+  lost,
+  newPageBuild,
+  outdated,
+  reached,
+  refused,
+  type ServerContinuity,
+  type ServerIdentity,
+  UNREACHABLE_GRACE_MS,
+  type UpdateReason,
+  welcomed,
+} from "./server-continuity.ts";
+
+export type ConnectionInput = Pick<
+  SidecarState,
+  | "label"
+  | "status"
+  | "harness"
+  | "error"
+  | "feedback"
+  | "continuity"
+  | "roster"
+  | "instanceProfile"
+>;
+export type ConnectionLightState =
+  | "updated"
+  | "connected"
+  | "reachable"
+  | "connecting"
+  | "reconnecting"
+  | "disconnected"
+  | "error";
+/** Partial native outages must not read as a lost OTK transport. */
+export function unavailableHarnesses(connection?: ConnectionInput): string {
+  const targets = connection?.roster?.instances;
+  if (connection?.status !== "connected" || !targets || targets.length < 2) {
+    return "";
+  }
+  const unavailable = targets.filter((target) => target.status !== "connected");
+  return unavailable.length > 0 && unavailable.length < targets.length
+    ? `Unavailable agent services: ${
+      unavailable.map((target) =>
+        instanceLabel(target, connection.instanceProfile?.(target.id))
+      ).join(", ")
+    }`
+    : "";
+}
+/** Both links must be healthy. Session work/attention never enters this owner. */
+export function connectionState(
+  connection?: ConnectionInput,
+): ConnectionLightState {
+  if (!connection) return "disconnected";
+  if (
+    connection.continuity?.kind === "updated" ||
+    connection.status === "client outdated" ||
+    connection.status === "protocol mismatch"
+  ) return "updated";
+  const outage = connection.continuity?.outage;
+  if (outage) {
+    return outage.check.kind === "back" ? "reachable" : "reconnecting";
+  }
+  if (
+    connection.error || connection.status === "login required" ||
+    connection.status === "setup required"
+  ) return "error";
+  if (unavailableHarnesses(connection)) return "connected";
+  if (
+    connection.status === "reconnecting" ||
+    connection.harness === "reconnecting"
+  ) return "reconnecting";
+  if (connection.status === "connected" && connection.harness === "connected") {
+    return "connected";
+  }
+  return "connecting";
+}
 
 export type ConnectionState =
   | "connecting"
@@ -30,13 +120,26 @@ export type ConnectionState =
   | "reconnecting"
   | "login required"
   | "setup required"
+  | "client outdated"
   | "protocol mismatch";
 export interface ConnectionSink {
+  harnesses?(value: HarnessRoster): void;
   defaults?(value: PublicDefaults): void;
-  status(state: ConnectionState, error?: string, authType?: string): void;
+  continuity?(state: ServerContinuity): void;
+  status(
+    state: ConnectionState,
+    error?: string,
+    authType?: string,
+    feedback?: Feedback,
+  ): void;
   frame(frame: ServerFrame): boolean | void;
 }
 export interface ConnectionOptions {
+  retireRequestDisclosures?(scope: string): void;
+  /** Application-owned lossless reload; the transport never reloads the page. */
+  reload?(): void | Promise<void>;
+  page?: { build?: string };
+  graceMs?: number;
   /** Application-supplied policy before this server returns its own authority. */
   policy?: ClientRequestPolicy;
   /** UI adapters acknowledge accepted state after its render opportunity. */
@@ -46,28 +149,62 @@ export interface ConnectionOptions {
   api?: URL;
   socket?: (url: URL) => WebSocket;
   fetcher?: typeof fetch;
-  requests?: Omit<RequestTrackerOptions, "send" | "server" | "available">;
+  requests?: Omit<
+    RequestTrackerOptions,
+    "send" | "server" | "available" | "renewWindow"
+  >;
 }
 export type ConnectionAttempt =
   | { kind: "checked"; auth: AuthStatus }
   | { kind: "failed"; cause: unknown }
   | { kind: "superseded" };
-function browserStorage(server: string): RequestTrackerOptions["storage"] {
-  if (
-    typeof globalThis.document === "undefined" ||
-    typeof globalThis.sessionStorage === "undefined"
-  ) return;
+export type RecoveredConnection = {
+  instance: string;
+  replaced: boolean;
+};
+function requestStorage(server: string): RequestTrackerOptions["storage"] {
+  if (typeof globalThis.document === "undefined") return;
+  const storage = browserStorage("sessionStorage");
+  if (!storage) return;
   const key = `otk.requests.v1:${server}`;
   return {
     load: () => {
-      const value = sessionStorage.getItem(key);
-      return value ? JSON.parse(value) : undefined;
+      const value = tryStorageOperation(
+        () => storage.getItem(key),
+        "sessionStorage",
+      );
+      try {
+        return value ? JSON.parse(value) : undefined;
+      } catch {
+        // A broken payload-free resume index cannot authorize an operation.
+        return undefined;
+      }
     },
-    save: (value) => sessionStorage.setItem(key, JSON.stringify(value)),
+    save(value) {
+      const bytes = JSON.stringify(value);
+      tryStorageOperation(() => storage.setItem(key, bytes), "sessionStorage");
+    },
   };
 }
 export class SidecarConnection {
   readonly base: URL;
+  readonly attention: RequestLifetimes;
+  readPermissions(
+    scope: string,
+    entry: import("@otk/protocol").SessionLookup,
+    signal?: AbortSignal,
+  ): Promise<import("@otk/protocol").PermissionRequest[]> {
+    return this.attention.readPermissions(
+      scope,
+      entry,
+      (owned) =>
+        this.supports("permissions", entry(scope)?.owner)
+          ? this.rpc.call("permission.list", { sessionID: scope }, owned)
+          : Promise.resolve([]),
+      this.messages,
+      signal,
+    );
+  }
   readonly rpc: Rpc;
   readonly requests: RequestTracker;
   readonly http: HttpRequests;
@@ -75,36 +212,105 @@ export class SidecarConnection {
   #controller?: AbortController;
   #retry?: ReturnType<typeof setTimeout>;
   #silence?: ReturnType<typeof setTimeout>;
+  #cancelAttachment?: () => void;
+  #grace?: () => void;
+  #cancelCheck?: () => void;
+  #checking?: AbortController;
+  #stopCheckEvents?: () => void;
+  #continuity: ServerContinuity = { kind: "away", since: Date.now() };
+  #memory: ContinuityMemory;
   #attempt = 0;
+  #invalidFailure?: string;
   #policy?: ClientRequestPolicy;
   #stopped = false;
   #welcomed = false;
-  #subscriptions = new Set<string>();
-  #capabilities = new Set<CapabilityName>();
+  #subscriptions = new Map<string, () => TranscriptPosition | undefined>();
+  #harnesses?: HarnessRoster;
+  #principal?: string;
+  get principal(): string | undefined {
+    return this.#principal;
+  }
+  #terminalStatusListeners = new Set<
+    (
+      status: import("@otk/protocol").ContainerTerminalStatus | undefined,
+    ) => void
+  >();
+  onContainerTerminal(
+    listener: (
+      status: import("@otk/protocol").ContainerTerminalStatus | undefined,
+    ) => void,
+  ): () => void {
+    this.#terminalStatusListeners.add(listener);
+    listener(this.containerTerminal());
+    return () => this.#terminalStatusListeners.delete(listener);
+  }
+  containerTerminal(
+    target?: string,
+  ): import("@otk/protocol").ContainerTerminalStatus | undefined {
+    return this.supports("containerTerminal", target)
+      ? instance(this.#harnesses, target)?.containerTerminal
+      : undefined;
+  }
+  harnessReady(target?: string): boolean {
+    return this.#welcomed &&
+      instance(this.#harnesses, target)?.status === "connected";
+  }
+  #publishHarnesses(value: HarnessRoster): void {
+    this.#harnesses = value;
+    this.sink.harnesses?.(value);
+  }
   #messages?: MessagePolicy;
+  transcriptReadOutcomes = false;
   #attachments?: import("@otk/protocol").AttachmentPolicy;
   #auth?: AuthStatus;
   #view: ViewLease = { epoch: 0, crumbs: [], rows: [] };
   #selectionGeneration = 0;
-  #pageSettled = false;
+  #page: "waiting" | "accepted" | "settled" = "waiting";
+  #attachment?: {
+    sentEpoch: number;
+    baseline: boolean;
+    acknowledgedEpoch?: number;
+    confirmsViews?: true;
+    resuming?: Set<string>;
+    recovered: boolean;
+    welcome?: {
+      identity: ServerIdentity & { instance: string };
+    };
+  };
+  #recoveredListeners = new Set<(connection: RecoveredConnection) => void>();
+  onRecovered(listener: (connection: RecoveredConnection) => void): () => void {
+    this.#recoveredListeners.add(listener);
+    return () => this.#recoveredListeners.delete(listener);
+  }
   /** Capture selection and transport generations before acquiring its first page. */
   firstPage(sessionID: string): () => void {
-    if (this.#pageSettled || this.#view.selected !== sessionID) return () => {};
+    if (this.#page !== "waiting" || this.#view.selected !== sessionID) {
+      return () => {};
+    }
     const generation = this.#selectionGeneration, controller = this.#controller;
     return () => {
       const accepted = () => {
         if (
           generation !== this.#selectionGeneration ||
           controller !== this.#controller ||
-          this.#view.selected !== sessionID || !this.#welcomed ||
-          this.#pageSettled
+          this.#view.selected !== sessionID || this.#page !== "waiting"
         ) return;
-        this.#pageSettled = true;
-        this.send({ t: "view.settled", epoch: this.#view.epoch, sessionID });
+        this.#page = "accepted";
+        this.#settlePage();
       };
       if (this.options.afterRender) this.options.afterRender(accepted);
       else queueMicrotask(accepted);
     };
+  }
+  #settlePage(): void {
+    const attachment = this.#attachment, { epoch, selected } = this.#view;
+    if (
+      this.#page !== "accepted" || !selected || !attachment ||
+      !this.connected ||
+      (attachment.confirmsViews && attachment.acknowledgedEpoch !== epoch)
+    ) return;
+    this.#page = "settled";
+    this.send({ t: "view.settled", epoch, sessionID: selected });
   }
   get viewEpoch(): number {
     return this.#view.epoch;
@@ -121,15 +327,58 @@ export class SidecarConnection {
     ) return;
     if (value.selected !== this.#view.selected) {
       this.#selectionGeneration++;
-      this.#pageSettled = false;
+      this.#page = "waiting";
     }
     this.#view = {
       ...value,
       crumbs: [...value.crumbs],
       rows: [...value.rows],
+      references: value.references?.slice(),
       epoch: this.#view.epoch + 1,
     };
-    if (this.#welcomed) this.send({ t: "view", ...this.#view });
+    this.#reconcileView();
+  }
+  #reconcileView(): void {
+    const attachment = this.#attachment;
+    if (
+      !this.connected || !attachment ||
+      attachment.sentEpoch === this.#view.epoch
+    ) return;
+    attachment.sentEpoch = this.#view.epoch;
+    this.send({ t: "view", ...this.#view });
+    // An overtaken hello can only have published a baseline for the old
+    // epoch. A patch cannot initialize a replacement socket's index replica.
+    if (attachment.confirmsViews && !attachment.baseline) {
+      this.send({ t: "resnapshot" });
+    }
+  }
+  #recover(): void {
+    const attachment = this.#attachment, welcome = attachment?.welcome;
+    if (
+      !attachment || !welcome || attachment.recovered ||
+      (attachment.confirmsViews &&
+        (!attachment.baseline ||
+          attachment.acknowledgedEpoch !== this.#view.epoch))
+    ) return;
+    attachment.recovered = true;
+    this.#cancelAttachment?.();
+    this.#cancelAttachment = undefined;
+    this.#clearGrace();
+    this.#attempt = 0;
+    const identity = welcome.identity;
+    const previous = this.#memory.current?.instance;
+    const result = welcomed(this.#continuity, this.#memory, identity);
+    this.#memory = result.memory;
+    this.#publishReached(result.state);
+    if (this.#attachment !== attachment) return;
+    this.sink.status("connected");
+    for (const listener of this.#recoveredListeners) {
+      if (this.#attachment !== attachment) break;
+      listener({
+        instance: identity.instance,
+        replaced: previous !== undefined && previous !== identity.instance,
+      });
+    }
   }
   get attachments(): import("@otk/protocol").AttachmentPolicy | undefined {
     return this.#attachments ?? this.options.attachments;
@@ -143,18 +392,28 @@ export class SidecarConnection {
     readonly options: ConnectionOptions = {},
   ) {
     this.base = options.api ?? apiBase(baseUrl);
+    this.attention = new RequestLifetimes(
+      undefined,
+      options.retireRequestDisclosures,
+      options.requests?.sidecarId ?? this.base.href,
+    );
+    this.#memory = { page: options.page };
     this.#policy = options.policy && clientRequestPolicyFrom(options.policy);
     const metadata = createRequestMetadata();
     this.requests = new RequestTracker({
       ...options.requests,
       server: this.base.href,
-      storage: options.requests?.storage ?? browserStorage(this.base.href),
+      storage: options.requests?.storage ?? requestStorage(this.base.href),
       kind: options.requests?.kind ??
         ((method) =>
           metadata.get(method)?.kind ??
             bootstrapRequestMetadata[method]?.kind ??
             "mutation"),
       available: (control) => this.#welcomed || this.#bootstrap(control),
+      renewWindow: () => {
+        this.#retire();
+        this.#schedule();
+      },
       send: (control) => this.#route(control),
     });
     this.rpc = new Rpc((frame) => this.send(frame), this.requests);
@@ -164,6 +423,8 @@ export class SidecarConnection {
       fetcher: options.fetcher,
       policy: this.#policy,
     });
+    this.sink.continuity?.(this.#continuity);
+    this.#startGrace();
   }
   #bootstrap(control: RequestControl): boolean {
     if (control.t === "request") return control.ref.window === "bootstrap";
@@ -203,15 +464,24 @@ export class SidecarConnection {
     }
     this.#socket.send(JSON.stringify(frame));
   }
-  supports(capability: CapabilityName): boolean {
-    return this.#welcomed && this.#capabilities.has(capability);
+  supports(capability: CapabilityName, target?: string): boolean {
+    return this.#welcomed &&
+      (instance(this.#harnesses, target)?.capabilities.includes(capability) ??
+        false);
   }
-  subscribe(sessionID: string, enabled: boolean): void {
-    if (enabled) this.#subscriptions.add(sessionID);
+  subscribe(
+    sessionID: string,
+    enabled: boolean,
+    position: () => TranscriptPosition | undefined = () => undefined,
+  ): void {
+    if (enabled) this.#subscriptions.set(sessionID, position);
     else this.#subscriptions.delete(sessionID);
     if (this.#welcomed) {
       this.send({ t: enabled ? "subscribe" : "unsubscribe", sessionID });
     }
+  }
+  resumingTranscript(sessionID: string): boolean {
+    return this.#attachment?.resuming?.has(sessionID) ?? false;
   }
   async connect(discovered?: AuthStatus): Promise<ConnectionAttempt> {
     if (this.#stopped) return { kind: "superseded" };
@@ -220,6 +490,13 @@ export class SidecarConnection {
     const current = () =>
       this.#controller === controller && !controller.signal.aborted &&
       !this.#stopped;
+    // HTTP bootstrap, opening a socket, and accepting its view are one
+    // attempt. A ping (or any other traffic) only proves socket liveness.
+    this.#cancelAttachment = afterDelay(UNREACHABLE_GRACE_MS, () => {
+      if (!current()) return;
+      this.#retire();
+      this.#schedule();
+    });
     this.sink.status(this.#attempt === 0 ? "connecting" : "reconnecting");
     try {
       const auth = authStatus(
@@ -230,12 +507,17 @@ export class SidecarConnection {
         this.base.href,
       );
       if (!current()) return { kind: "superseded" };
+      this.#invalidFailure = undefined;
       this.#auth = auth;
       const defaults = publicDefaultsFrom(auth.defaults);
       if (defaults) this.sink.defaults?.(defaults);
       this.#policy = clientRequestPolicyFrom(auth.requests.policy);
       this.http.policy(this.#policy);
       if (auth.setupRequired || !auth.authenticated) {
+        this.#cancelAttachment?.();
+        this.#cancelAttachment = undefined;
+        this.#clearGrace();
+        this.#publishReached(reached(this.#continuity));
         this.requests.authenticationRequired();
         this.sink.status(
           auth.setupRequired ? "setup required" : "login required",
@@ -251,75 +533,176 @@ export class SidecarConnection {
           : "ws:";
       const socket = this.#socket = this.options.socket?.(url) ??
         new WebSocket(url);
+      const document = globalThis.document;
+      const watchSilence = () => {
+        clearTimeout(this.#silence);
+        const policy = this.#policy;
+        if (!policy || !this.#attachment || document?.hidden) return;
+        this.#silence = setTimeout(() => {
+          if (current() && !document?.hidden) {
+            this.#retire();
+            this.#schedule();
+          }
+        }, policy.silencems);
+      };
+      // A renderer clock expiring after suspension cannot prove wire silence.
+      // On return give incoming frames a full opportunity to be delivered.
+      document?.addEventListener("visibilitychange", watchSilence, {
+        signal: controller.signal,
+      });
       socket.onopen = () => {
         if (current() && socket === this.#socket) {
+          this.#attachment = {
+            sentEpoch: this.#view.epoch,
+            baseline: false,
+            recovered: false,
+          };
           socket.send(
             JSON.stringify({
               t: "hello",
               protocol: PROTOCOL_VERSION,
               view: this.#view,
+              transcriptResume: true,
+              socketHeartbeat: true,
             }),
           );
         }
       };
       socket.onmessage = ({ data }) => {
-        if (!current() || socket !== this.#socket) return;
-        const frame: ServerFrame = JSON.parse(data);
+        const attachment = this.#attachment;
+        if (!current() || socket !== this.#socket || !attachment) return;
+        let frame: ServerFrame;
+        try {
+          frame = JSON.parse(data);
+          if (!frame || typeof frame.t !== "string") throw new TypeError();
+        } catch {
+          this.#retire();
+          this.#schedule();
+          return;
+        }
+        // List invalidations belong to their directory, not the selection
+        // that observed the change. Inbox patches and settlement edges have
+        // their own revision fences across view changes.
         if (
-          frame.t !== "load.chunk" && frame.epoch !== undefined &&
+          frame.t !== "load.chunk" && frame.t !== "inbox.patch" &&
+          frame.t !== "inbox.settlement" && frame.t !== "sessions.changed" &&
+          frame.epoch !== undefined &&
           frame.epoch < this.#view.epoch
         ) return;
-        if (this.#policy) {
-          clearTimeout(this.#silence);
-          this.#silence = setTimeout(() => {
-            if (current()) {
-              this.#retire();
-              this.#schedule();
-            }
-          }, this.#policy.silencems);
-        }
+        watchSilence();
         if (frame.t === "ping") {
           socket.send(JSON.stringify({ t: "pong" }));
           return;
         }
         if (frame.t === "welcome") {
+          if (this.#welcomed) return;
+          const facts = {
+            protocol: frame.protocol,
+            build: frame.sidecar?.build,
+          };
           if (frame.protocol !== PROTOCOL_VERSION) {
-            this.#protocolMismatch();
+            this.#refuseAttachment("protocol", facts);
             return;
           }
+          let harnesses: HarnessRoster;
           try {
+            if (
+              typeof frame.sidecar?.instance !== "string" ||
+              typeof frame.requests?.window?.id !== "string"
+            ) throw new TypeError();
+            harnesses = acceptHarnesses(frame);
             this.#messages = messagePolicy(frame.messages);
+            this.transcriptReadOutcomes = frame.transcriptReadOutcomes === true;
             this.#attachments = frame.attachments;
             this.#policy = clientRequestPolicyFrom(frame.requests.policy);
           } catch {
-            this.#protocolMismatch();
+            this.#refuseAttachment("welcome", facts);
             return;
           }
+          attachment.welcome = {
+            identity: {
+              build: frame.sidecar.build,
+              instance: frame.sidecar.instance,
+            },
+          };
+          attachment.confirmsViews = frame.viewAcknowledgements;
+          if (!current()) return;
           this.#welcomed = true;
-          this.#capabilities = new Set(welcomeCapabilities(frame));
-          this.#attempt = 0;
+          this.#principal = frame.requests.principal;
+          this.#publishHarnesses(harnesses);
           this.http.policy(this.#policy);
-          for (const id of this.#subscriptions) {
-            this.send({ t: "subscribe", sessionID: id });
+          this.#reconcileView();
+          for (const [id, position] of this.#subscriptions) {
+            const from = frame.transcriptResume === true
+              ? position()
+              : undefined;
+            if (from) (attachment.resuming ??= new Set()).add(id);
+            this.send({ t: "subscribe", sessionID: id, from });
           }
           this.requests.connect(
             frame.requests.window,
             this.#policy.resumebatch,
             frame.requests.principal,
           );
-          this.sink.status("connected");
+          if (!current()) return;
+          if (!attachment.confirmsViews) this.#recover();
+          this.#settlePage();
         }
         if (frame.t === "error" && frame.code === "protocol") {
-          this.#protocolMismatch();
+          this.#refuseAttachment("protocol", {
+            protocol: frame.protocol,
+            build: frame.build,
+          });
           return;
         }
+        if (!this.#welcomed) return;
+        if (frame.t === "transcript.resume") {
+          if (!attachment.resuming?.delete(frame.sessionID)) return;
+        }
+        if (frame.t === "view.ready") {
+          if (frame.epoch === attachment.sentEpoch) {
+            attachment.acknowledgedEpoch = frame.epoch;
+            this.#settlePage();
+            this.#recover();
+          }
+          return;
+        }
+        if (
+          attachment.confirmsViews && !attachment.baseline &&
+          frame.t === "index.patch"
+        ) return;
         this.rpc.receive(frame);
+        if (frame.t === "harness" && this.#harnesses) {
+          const before = this.#harnesses;
+          const next = updateHarnesses(before, frame);
+          if (next !== before) {
+            const target = instance(next, frame.target?.id)!;
+            if (target.status !== "connected") {
+              this.attention.resetPermissionScopes((scope, lookup) =>
+                (lookup(scope)?.owner ??
+                  (next.instances.length === 1 ? next.default : undefined)) ===
+                  target.id
+              );
+            }
+            this.#publishHarnesses(next);
+            if (target.id === next.default) {
+              for (const listener of this.#terminalStatusListeners) {
+                listener(this.containerTerminal());
+              }
+            }
+          }
+        }
         const accepted = this.sink.frame(frame);
+        if (!current() || socket !== this.#socket) return;
         if (
           accepted !== false && frame.epoch !== undefined &&
           (frame.t === "index.snapshot" || frame.t === "index.patch")
         ) {
           this.send({ t: "index.applied", epoch: frame.epoch, rev: frame.rev });
+          if (frame.t === "index.snapshot") {
+            attachment.baseline = true;
+            this.#recover();
+          }
         }
       };
       socket.onclose = () => {
@@ -331,48 +714,176 @@ export class SidecarConnection {
       return { kind: "checked", auth: this.#auth };
     } catch (cause) {
       if (current() && !(cause instanceof RequestReleased)) {
+        const invalid =
+          cause instanceof HttpReadFailure && cause.kind === "invalid" ||
+          cause instanceof FeedbackFailure;
+        const feedback = !invalid && !(cause instanceof RequestFailure)
+          ? undefined
+          : actionFeedback(
+            cause instanceof FeedbackFailure || cause instanceof RequestFailure
+              ? cause
+              : discoveryFailure(
+                this.base.href,
+                cause instanceof HttpReadFailure
+                  ? cause.reason
+                  : "the browser could not open the OTK connection",
+                "Check that the server and this page run matching OTK versions",
+              ),
+          );
+        const failure = feedback?.text;
+        // A fresh connection must confirm malformed data before it becomes an
+        // error. Readiness, transport gaps and reset volatile receipts never do.
+        const persistent = invalid && failure !== undefined &&
+          failure === this.#invalidFailure;
+        this.#invalidFailure = invalid ? failure : undefined;
         this.#retire();
-        this.#schedule();
-        this.sink.status(
-          "reconnecting",
-          actionFeedback(
-            cause instanceof FeedbackFailure ? cause : discoveryFailure(
-              this.base.href,
-              cause instanceof HttpReadFailure
-                ? cause.reason
-                : "the browser could not open the OTK connection",
-              "Check that OTK is running and reachable, then reload this page",
-            ),
-          )?.text,
+        this.#schedule(
+          cause instanceof HttpReadFailure ? cause.retryAfter : undefined,
+          persistent || cause instanceof RequestFailure ? feedback : undefined,
         );
         return { kind: "failed", cause };
       }
       return { kind: "superseded" };
     }
   }
-  #schedule(): void {
+  #schedule(retryAfter = 0, feedback?: Feedback): void {
     if (this.#stopped) return;
+    this.#publish(lost(this.#continuity, Date.now()));
+    this.#startGrace();
     const attempt = this.#attempt++;
     if (this.#policy) {
       this.#retry = setTimeout(
         () => void this.connect(),
-        Math.min(
-          this.#policy.retrybase * 2 ** Math.min(attempt, 30),
-          this.#policy.retrymax,
+        Math.max(
+          retryAfter,
+          Math.min(
+            this.#policy.retrybase * 2 ** Math.min(attempt, 30),
+            this.#policy.retrymax,
+          ),
         ),
       );
     }
-    this.sink.status("reconnecting");
+    this.sink.status("reconnecting", feedback?.text, undefined, feedback);
+  }
+  #publish(next: ServerContinuity): void {
+    if (next === this.#continuity) return;
+    this.#continuity = next;
+    this.sink.continuity?.(next);
+  }
+  #startGrace(): void {
+    if (this.#continuity.kind !== "away" || this.#grace !== undefined) return;
+    this.#grace = afterDelay(
+      this.options.graceMs ?? UNREACHABLE_GRACE_MS,
+      () => {
+        this.#grace = undefined;
+        const next = graceElapsed(this.#continuity);
+        if (next.kind !== "unreachable") return;
+        const online = () => void this.#checkNow();
+        const visible = () => {
+          if (globalThis.document?.visibilityState === "visible") online();
+        };
+        globalThis.addEventListener("online", online);
+        globalThis.document?.addEventListener("visibilitychange", visible);
+        this.#stopCheckEvents = () => {
+          globalThis.removeEventListener("online", online);
+          globalThis.document?.removeEventListener("visibilitychange", visible);
+        };
+        this.#scheduleCheck(next, next.since);
+      },
+    );
+  }
+  #scheduleCheck(state: ServerContinuity, since: number, attempts = 0): void {
+    const delay = Math.min(
+      10_000,
+      1000 * 2 ** Math.min(attempts, 4),
+    );
+    this.#cancelCheck = afterDelay(delay, () => void this.#checkNow());
+    this.#publish({
+      ...state,
+      outage: {
+        since,
+        check: {
+          kind: "waiting",
+          nextCheckAt: Date.now() + delay,
+          waitMs: delay,
+          attempts,
+        },
+      },
+    });
+  }
+  async #checkNow(): Promise<void> {
+    const { outage } = this.#continuity;
+    if (!outage || outage.check.kind === "back" || this.#checking) return;
+    this.#cancelCheck?.();
+    this.#cancelCheck = undefined;
+    const check = this.#checking = new AbortController();
+    const attempts = outage.check.attempts + 1;
+    this.#publish({
+      ...this.#continuity,
+      outage: { since: outage.since, check: { kind: "checking", attempts } },
+    });
+    const health = await this.http.health(check.signal, !!this.#memory.page);
+    if (this.#checking !== check) return;
+    this.#checking = undefined;
+    if (health.kind === "reachable") {
+      if (
+        health.identity && newPageBuild(this.#memory, health.identity.build)
+      ) {
+        // A serving-origin health response identifies reloadable assets, but
+        // does not adjudicate wire compatibility. Keep attempting attachment.
+        this.#publishReached(outdated(
+          this.#continuity,
+          "attachment",
+          health.identity,
+        ));
+      } else this.#publishReached(this.#continuity);
+    } else this.#scheduleCheck(this.#continuity, outage.since, attempts);
+  }
+  #stopChecks(): void {
+    this.#cancelCheck?.();
+    this.#cancelCheck = undefined;
+    this.#checking?.abort();
+    this.#checking = undefined;
+    this.#stopCheckEvents?.();
+    this.#stopCheckEvents = undefined;
+  }
+  #publishReached(next: ServerContinuity): void {
+    const { outage } = this.#continuity;
+    this.#stopChecks();
+    this.#publish(
+      outage && next.kind !== "updated"
+        ? {
+          ...next,
+          outage: outage.check.kind === "back" ? outage : {
+            since: outage.since,
+            check: { kind: "back", attempts: outage.check.attempts },
+          },
+        }
+        : next,
+    );
+  }
+  dismissOutage(since: number): void {
+    if (this.#continuity.outage?.since !== since) return;
+    this.#stopChecks();
+    this.#publish({ ...this.#continuity, outage: undefined });
+  }
+  #clearGrace(): void {
+    this.#grace?.();
+    this.#grace = undefined;
   }
   #retire(): void {
     this.#selectionGeneration++;
-    this.#pageSettled = false;
+    this.#page = "waiting";
+    this.#attachment = undefined;
+    this.#cancelAttachment?.();
+    this.#cancelAttachment = undefined;
     this.#controller?.abort();
     this.#controller = undefined;
     clearTimeout(this.#retry);
     clearTimeout(this.#silence);
     this.#retry = undefined;
     this.#welcomed = false;
+    this.attention.resetPermissionScopes();
     this.requests.disconnect();
     const socket = this.#socket;
     this.#socket = undefined;
@@ -381,12 +892,37 @@ export class SidecarConnection {
       socket.close();
     }
   }
-  #protocolMismatch(): void {
-    this.stop();
-    this.sink.status(
-      "protocol mismatch",
-      "Reload after updating the client and sidecar together.",
-    );
+  #refuseAttachment(
+    reason: Extract<UpdateReason, "protocol" | "welcome">,
+    facts: { protocol?: number; build?: string },
+  ): void {
+    // Retire transport, not captured mutation/input custody. Reload owns that.
+    this.#stopped = true;
+    this.#retire();
+    this.requests.clientOutdated();
+    this.#clearGrace();
+    this.#publishReached(outdated(this.#continuity, reason, facts));
+    this.sink.status("client outdated");
+  }
+  async reload(): Promise<void> {
+    const { outage } = this.#continuity;
+    if (outage && outage.check.kind !== "back") {
+      await this.#checkNow();
+      return;
+    }
+    if (!this.options.reload) return;
+    this.#publish(refused(this.#continuity));
+    try {
+      await this.options.reload();
+    } catch (cause) {
+      console.error("Reload checkpoint diagnostic", cause);
+      this.#publish(refused(
+        this.#continuity,
+        cause instanceof ReloadRefused
+          ? cause.message
+          : "Your work could not be saved for Reload. This page has not reloaded.",
+      ));
+    }
   }
   async login(input: { username: string; password: string }): Promise<void> {
     await this.http.start("login", input, { owner: "login" }).result;
@@ -404,6 +940,7 @@ export class SidecarConnection {
         "login required",
         actionFeedback(failure)?.text,
         attempt.auth.authType,
+        actionFeedback(failure),
       );
       throw failure;
     }
@@ -417,8 +954,11 @@ export class SidecarConnection {
   }
   stop(): void {
     this.#stopped = true;
+    this.#stopChecks();
+    this.#clearGrace();
     this.#retire();
     this.#subscriptions.clear();
+    this.#recoveredListeners.clear();
     this.requests.stop();
     void this.http.stop();
   }

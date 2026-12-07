@@ -1,0 +1,7 @@
+{
+  "issue": "2.273 / D79",
+  "frames": {
+    "sidebar-run-clock@1280": "A green project row shows its muted run clock in the wide sidebar.",
+    "sidebar-run-clock@600": "The same green project row and muted run clock remain visible in the compact sidebar."
+  }
+}

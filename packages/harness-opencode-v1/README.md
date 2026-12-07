@@ -6,12 +6,22 @@ anchors. Mixed messages retain their prompt and carry each synthetic expansion
 as an outgoing part. Snapshot, live projection, worker SQL and API fallback
 share this evidence contract. Bookkeeping, compaction, interruption, delegation,
 retry and unknown records remain visible with their native source; task result
-envelopes share one decoder and render as blocks. Malformed optional child
-relationships never invalidate their containing record: task envelopes fall back
-to exact outgoing context, and tool metadata keeps its source without a child
-link. Record deltas return their coherent header/parts snapshot independently of
-cache retention; missing headers use bounded recovery. Unavailable optional
-revert SQL likewise leaves the existing API fallback active.
+envelopes share one decoder, supply neutral helper count nouns and render as
+blocks. Malformed optional child relationships never invalidate their containing
+record: task envelopes fall back to exact outgoing context, and tool metadata
+keeps its source without a child link. Record deltas return their coherent
+header/parts snapshot independently of cache retention; missing headers use
+bounded recovery. Unavailable optional revert SQL likewise leaves the existing
+API fallback active.
+
+`delivery.ts` classifies completed task envelopes and received synthetic result
+envelopes inside the worker. Running launch envelopes, failed calls and missing
+or mismatched child identities never acknowledge a result. A received failure
+report can acknowledge its proven run. Invocation clocks and native terminal
+history distinguish foreground runs; ambiguous synthetic correlation stays
+unacknowledged. The private digest index stores receipt scalars and resumable
+coverage only, never legacy envelope bodies. Source/revision-fenced backfill
+shares the existing SQLite owner, read admission and credited publication.
 
 `V1RecordRetention` owns the versioned V1 request/outcome and retry schema.
 Application composition injects an isolated `PluginStorage` through
@@ -51,14 +61,11 @@ Point and live-page metadata overlay current SessionErrors after native/revert
 info acquisition. Unchanged native baselines do not freeze error observations,
 and error changes do not invalidate bodies, prefetch or Source resources.
 
-`FailureAttempts` owns launch admission by attempt identity. HTTP success or
-failure and the first native report settle admission immediately; cancellation,
-new prompts, deletion and disposal retire it. Settled native-report identities
-only deduplicate an already observed reason/cause or exact event replay; they
-are never a pending session-wide match for an unrelated late error. Each HTTP
-continuation retains its own captured attempt key, so an older settlement cannot
-consume a newer attempt. Native prompt identity and retained chronological
-records remain separate from this ephemeral correlation lifecycle.
+`FailureAttempts` owns native report replay and reason/cause deduplication
+within the observed turn. New admissions, cancellation, new prompts, deletion
+and disposal retire that turn's deduplication state. An HTTP continuation owns
+its launch record by its captured request token. A V1 session error names the
+session, not that request, so it never uses the launch record or its origin.
 
 Prompt, shell and command admission share one causal-association reset,
 retaining only the creation watermark. Only newly observed native prompt facts
@@ -353,23 +360,31 @@ metadata forever.
 
 `capabilities.models.listModels(sessionID, signal?)` borrows the directory's
 connected model catalog. Initial acquisition reads native
-`GET /config/providers` and `GET /config`; other sessions share it, with
-per-caller cancellation and last-demand cancellation of acquisition. It
-allowlists connected provider and model display metadata, including finite
-positive native `limit.context` as `contextLimit`, and all four finite
-nonnegative native cost rates as `cost` (USD per million tokens), never
-credentials/options/headers/environment fields. Missing/incomplete/invalid
-prices stay absent; known zero rates remain zero. Variant names come from the
-model's variant keys. `free` is true only when every applicable reported rate is
-known zero, false when a known rate is positive, and null for unreported
-pricing, independently of provider identity. Configured `model` becomes the
-catalog default only if present among the connected models. `agents.list` uses
-the same neutral colour normalization as transcripts and includes configured
-model/variant metadata; its optional read signal also reaches native `/agent`
-acquisition. Native user `info.model.variant` maps to OTK `UserMessage.variant`
-(stock 1.18.34). Session/composer discovery fetches only connected metadata. A
-future Connect provider flow must acquire the all-provider `/provider` inventory
-on demand, rather than prefetch it during ordinary session navigation.
+`GET /config/providers` and `GET /config` for the exact directory on the
+operator-owned `harness.modelcatalogurl` (`OTK_HARNESS_MODELCATALOGURL`)
+companion; other sessions share the result, with per-caller cancellation and
+last-demand cancellation of acquisition. Run the same stock version,
+project/user config, provider environment and auth on a distinct loopback
+listener, with `OPENCODE_DB=:memory:` instead of the serving database. OTK does
+not supervise the companion or follow redirects. If it is unset or fails, the
+model catalog is unavailable; neither endpoint falls back to the serving native.
+The existing warm demand uses a separate native permit in the same worker and
+scheduler. The model catalog allowlists connected provider and model display
+metadata, including finite positive native `limit.context` as `contextLimit`,
+and all four finite nonnegative native cost rates as `cost` (USD per million
+tokens), never credentials/options/headers/environment fields.
+Missing/incomplete/invalid prices stay absent; known zero rates remain zero.
+Variant names come from the model's variant keys. `free` is true only when every
+applicable reported rate is known zero, false when a known rate is positive, and
+null for unreported pricing, independently of provider identity. Configured
+`model` becomes the catalog default only if present among the connected models.
+`agents.list` uses the same neutral colour normalization as transcripts and
+includes configured model/variant metadata; its optional read signal also
+reaches native `/agent` acquisition. Native user `info.model.variant` maps to
+OTK `UserMessage.variant` (stock 1.18.34). Session/composer discovery fetches
+only connected metadata. A future Connect provider flow must acquire the
+all-provider `/provider` inventory on demand, rather than prefetch it during
+ordinary session navigation.
 
 `usage.getUsage(sessionID,turnID,signal?)` reads only that turn's assistant
 usage headers and existing tool labels. The shipped worker queries indexed
@@ -415,7 +430,7 @@ second timeout.
 
 HTTP results publish a header before requested parts, share the stream owner's
 generation clock, and never seed appends or fabricate output receipt clocks. The
-browser shows “Refreshing response…” until a full native part event or a
+browser shows "Refreshing response..." until a full native part event or a
 terminal checkpoint supplies authority. Failed checkpoints expose unavailable
 state and explicit Retry response; a distinct authoritative header can retry,
 but deltas cannot. Unsubscribe, cutoff, epoch retirement, removal, disposal,
@@ -570,10 +585,25 @@ wire leases are exposed by
 `demand(directory,{kinds,intent},signal?)` and
 `refresh(directory,signal?,kinds?)`. Watching is passive; per-kind warm and
 consumer intents use the same acquisition owner at background and user priority.
-File demand borrows the subscription lifetime; the last subscription releases
-its file tree/watch even if a standalone choice borrower remains. Pending user
-requests keep their independent attention authority. Compatibility methods still
-borrow the same acquisition owner.
+V1 model discovery sends only `GET /config/providers` and `GET /config` for the
+requested directory to the operator-owned `harness.modelcatalogurl` companion.
+Use the same stock version, project/user config, provider environment and auth
+as the serving native, with `OPENCODE_DB=:memory:` and a distinct loopback
+listener. Redirects are rejected. Missing configuration and companion failures
+make models unavailable without sending either request to the serving native.
+
+An admitted selection can warm models as soon as its exact directory is known,
+before page-ready; a different directory or a disconnected server retires that
+lease. Worker and standalone executors use the same scheduler and native
+admission owner, with a distinct single-permit lane for model exchanges. The
+companion does not need global page-ready, request silence or digest batch
+capacity. Picker and submit demand reuse the publication or promote the same
+pending read, including an exchange already on the companion. Agents, commands
+and skills retain their prior page-ready and background admission. File demand
+borrows the subscription lifetime; the last subscription releases its file
+tree/watch even if a standalone choice borrower remains. Pending user requests
+keep their independent attention authority. Compatibility methods still borrow
+the same acquisition owner.
 
 ### Reusable digest sink
 

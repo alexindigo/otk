@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { derivedValue } from "@otk/protocol";
+import { canonicalRequest, derivedValue } from "@otk/protocol";
 import {
   compareTranscriptVersion,
   type ContentClock,
@@ -7,6 +7,7 @@ import {
   type IndexEntry,
   type ModelCatalog,
   type ServerFrame,
+  transcriptInvalidationOwner,
   type TranscriptVersion,
   type TurnUsageDetail,
   usageHeader,
@@ -16,7 +17,12 @@ import {
   usageTool,
 } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
-import { type FailureValue, failureValue } from "./failure-features.ts";
+import {
+  type FailureValue,
+  failureValue,
+  operationFailure,
+  type OperationReportPort,
+} from "./failure-features.ts";
 import type { SidecarConnection } from "./connection.ts";
 import { type ClientIndex, createIndex } from "./index.ts";
 import { createTurnPricing, type TurnUsage } from "./usage.ts";
@@ -74,6 +80,7 @@ export function createSessionUsage(
   connection: (id: string) => SidecarConnection,
   factory: StateFactory = createState,
   metadata?: (target: UsageTarget) => IndexEntry | undefined,
+  reportOperation?: OperationReportPort,
 ): SessionUsageOwner {
   const state: UsageState = { entries: {} };
   const binding = factory({ revision: 0 });
@@ -86,10 +93,16 @@ export function createSessionUsage(
     summary?: string;
     witness?: string;
   }
+  // Usage summaries cross independent wire/store producers. Compare their JSON
+  // values, not producer property insertion order or framework object identity.
+  const summaryKey = (value: unknown): string | undefined =>
+    value === undefined
+      ? undefined
+      : canonicalRequest(JSON.parse(JSON.stringify(value)));
   const demand = (target: UsageTarget): Demand => {
     const result = indexed(target)?.digest.turns[target.turnID];
     return {
-      summary: JSON.stringify(derivedValue(result)),
+      summary: summaryKey(derivedValue(result)),
       witness: result?.state === "known"
         ? JSON.stringify([result.witness.source, result.witness.revision])
         : undefined,
@@ -115,6 +128,7 @@ export function createSessionUsage(
     pendingDemand?: Demand;
     refreshDemand?: Demand;
     retry?: ReturnType<typeof setTimeout>;
+    retireFailure?: () => void;
   }
   const resources = new Map<string, Resource>();
   const notify = () =>
@@ -143,9 +157,7 @@ export function createSessionUsage(
         bytes: 0,
         overflow: false,
         again: false,
-        summary: JSON.stringify(
-          derivedValue(indexed(target)?.digest.turns[target.turnID]),
-        ),
+        summary: demand(target).summary,
       };
       resources.set(key, resource);
       let unleased = [...resources.values()].filter((item) =>
@@ -296,7 +308,7 @@ export function createSessionUsage(
             resource.again = true;
             return;
           }
-          throw new Error("Refreshing usage breakdown…");
+          throw new Error("Refreshing usage breakdown...");
         }
         if (
           value.sessionID !== target.sessionID ||
@@ -304,7 +316,7 @@ export function createSessionUsage(
             call.turnID !== target.turnID
           )
         ) throw new Error("Usage detail identity mismatch");
-        if (resource.overflow) throw new Error("Refreshing usage breakdown…");
+        if (resource.overflow) throw new Error("Refreshing usage breakdown...");
         const ledger = new UsageLedger(
           value.sessionID,
           value.calls,
@@ -336,6 +348,8 @@ export function createSessionUsage(
         resource.positions = candidate.positions;
         resource.clock = candidate.clock;
         resource.minimum = value.version;
+        resource.retireFailure?.();
+        resource.retireFailure = undefined;
         publish(key, resource);
       } catch (error) {
         if (resources.get(key) === resource && !abort.signal.aborted) {
@@ -343,7 +357,17 @@ export function createSessionUsage(
             resource.again = true;
             return;
           }
-          publish(key, resource, false, failureValue(error));
+          const failure = failureValue(error, {
+            actionLabel: "Loading usage details",
+            target: resource.target,
+          });
+          if (failure && !resource.retireFailure) {
+            const retire = reportOperation?.(operationFailure(failure, {
+              severity: "quiet",
+            }));
+            if (retire) resource.retireFailure = retire;
+          }
+          publish(key, resource, false, failure);
           schedule(resource);
         }
       } finally {
@@ -354,7 +378,7 @@ export function createSessionUsage(
           const uncovered = requested && (
             (admittedDemand.witness !== undefined &&
               requested.witness !== admittedDemand.witness) ||
-            JSON.stringify(resource.value?.summary) !== requested.summary
+            summaryKey(resource.value?.summary) !== requested.summary
           );
           resource.pending = undefined;
           resource.pendingDemand = undefined;
@@ -435,14 +459,16 @@ export function createSessionUsage(
           resource.summary = requested.summary;
           if (
             resource.pending || (changed &&
-              JSON.stringify(resource.value?.summary) !== requested.summary)
+              summaryKey(resource.value?.summary) !== requested.summary)
           ) {
             void load(resource.target, true);
           }
         } else if (frame.t === "transcript.invalidated") {
           if (
-            frame.sessionID !== undefined &&
-            frame.sessionID !== resource.target.sessionID
+            !transcriptInvalidationOwner(frame, {
+              sessionID: resource.target.sessionID,
+              instanceID: indexed(resource.target)?.owner,
+            })
           ) continue;
           if (
             resource.minimum &&

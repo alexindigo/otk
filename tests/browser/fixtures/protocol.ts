@@ -60,6 +60,7 @@ export class Controller {
   #closed?: Promise<void>;
   #exit?: Promise<number | null>;
   #protocolError?: Error;
+  #container = process.env.OTK_VISUAL_HOOK === "1";
   constructor(readonly identity: string, readonly version: string) {
     const run = process.env.OTK_TEST_RUN;
     const root = process.env.OTK_TEST_RUN_ROOT;
@@ -73,35 +74,72 @@ export class Controller {
   }
   async start(profile: Profile = "ordinary"): Promise<this> {
     await mkdir(this.root, { recursive: true });
-    await appendFile(
-      process.env.OTK_TEST_UNIT_INVENTORY!,
-      JSON.stringify({ unit: this.unit, root: this.root }) + "\n",
-    );
-    const environment = Object.entries(process.env).filter(([key, value]) =>
+    const nativeVisual = profile === "project-settings" &&
+      this.identity === "visual-cta-save-project@1280";
+    if (
+      this.#container && profile !== "contract-visual-canon" &&
+      profile !== "contract-visual-completion" &&
+      profile !== "contract-visual-cta" &&
+      profile !== "contract-visual-desktop" &&
+      !nativeVisual
+    ) {
+      throw new Error(
+        "The hook container serves only the canonical visual profile",
+      );
+    }
+    if (!this.#container) {
+      await appendFile(
+        process.env.OTK_TEST_UNIT_INVENTORY!,
+        JSON.stringify({ unit: this.unit, root: this.root }) + "\n",
+      );
+    }
+    // Canonical visuals prepare web assets only. The native project fixture
+    // uses its existing source-sidecar route, not an empty binary pathname.
+    const { OTK_TEST_BINARY: preparedBinary, ...rest } = process.env;
+    const fixtureEnvironment = nativeVisual && !preparedBinary
+      ? rest
+      : process.env;
+    const environment = Object.entries(fixtureEnvironment).filter((
+      [key, value],
+    ) =>
       value !== undefined && (
         key.startsWith("OTK_TEST_") ||
         ["PATH", "TMPDIR", "PLAYWRIGHT_BROWSERS_PATH", "DENO_DIR", "HOME"]
           .includes(key)
       )
     ).map(([key, value]) => `--setenv=${key}=${value}`);
-    this.child = spawn("systemd-run", [
-      "--user",
-      "--pipe",
-      "--wait",
-      "--quiet",
-      `--unit=${this.unit}`,
-      "--property=KillMode=control-group",
-      "--property=TimeoutStopSec=10s",
-      `--working-directory=${join(process.cwd(), "../..")}`,
-      ...environment,
-      `--setenv=OTK_TEST_CONTROLLER_RECORD=${join(this.root, "owned.json")}`,
-      `--setenv=OTK_TEST_STACK_ID=${process.env.OTK_TEST_RUN}-${this.identity}`,
-      `--setenv=OTK_TEST_LOG_ROOT=${this.root}`,
+    const controller = [
       "deno",
       "run",
       "-A",
       "tests/support/fixture-controller.ts",
-    ], { stdio: "pipe" });
+    ];
+    this.child = this.#container
+      ? spawn(controller[0], controller.slice(1), {
+        cwd: join(process.cwd(), "../.."),
+        env: {
+          ...fixtureEnvironment,
+          OTK_TEST_CONTROLLER_RECORD: join(this.root, "owned.json"),
+          OTK_TEST_STACK_ID: `${process.env.OTK_TEST_RUN}-${this.identity}`,
+          OTK_TEST_LOG_ROOT: this.root,
+        },
+        stdio: "pipe",
+      })
+      : spawn("systemd-run", [
+        "--user",
+        "--pipe",
+        "--wait",
+        "--quiet",
+        `--unit=${this.unit}`,
+        "--property=KillMode=control-group",
+        "--property=TimeoutStopSec=10s",
+        `--working-directory=${join(process.cwd(), "../..")}`,
+        ...environment,
+        `--setenv=OTK_TEST_CONTROLLER_RECORD=${join(this.root, "owned.json")}`,
+        `--setenv=OTK_TEST_STACK_ID=${process.env.OTK_TEST_RUN}-${this.identity}`,
+        `--setenv=OTK_TEST_LOG_ROOT=${this.root}`,
+        ...controller,
+      ], { stdio: "pipe" });
     this.#exit = new Promise((resolve, reject) => {
       this.child!.once("error", reject);
       this.child!.once("close", (code) => {
@@ -213,40 +251,48 @@ export class Controller {
       errors.push(error);
     }
     try {
-      await exec("systemctl", ["--user", "stop", this.unit], {
-        timeout: 15_000,
-      });
+      if (this.#container) {
+        if (errors.length) this.child?.kill();
+      } else {await exec("systemctl", ["--user", "stop", this.unit], {
+          timeout: 15_000,
+        });}
     } catch (error) {
       if (
         !String((error as { stderr?: string }).stderr).includes("not loaded")
       ) errors.push(error);
     }
     try {
-      await expect.poll(async () => {
-        try {
-          const { stdout } = await exec("systemctl", [
-            "--user",
-            "show",
-            this.unit,
-            "--property=ControlGroup",
-            "--value",
-          ], { timeout: 5000 });
-          const group = stdout.trim();
-          if (!group) return true;
+      if (!this.#container) {
+        await expect.poll(async () => {
           try {
-            await access(join("/sys/fs/cgroup", group));
-            return false;
+            const { stdout } = await exec("systemctl", [
+              "--user",
+              "show",
+              this.unit,
+              "--property=ControlGroup",
+              "--value",
+            ], { timeout: 5000 });
+            const group = stdout.trim();
+            if (!group) return true;
+            try {
+              await access(join("/sys/fs/cgroup", group));
+              return false;
+            } catch (error) {
+              if (
+                (error as NodeJS.ErrnoException).code === "ENOENT"
+              ) return true;
+              throw error;
+            }
           } catch (error) {
-            if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+            if (
+              String((error as { stderr?: string }).stderr).includes(
+                "not found",
+              )
+            ) return true;
             throw error;
           }
-        } catch (error) {
-          if (
-            String((error as { stderr?: string }).stderr).includes("not found")
-          ) return true;
-          throw error;
-        }
-      }, { timeout: 15_000 }).toBe(true);
+        }, { timeout: 15_000 }).toBe(true);
+      }
       if (this.#exit) {
         const code = await this.#exit;
         if (code !== 0) {

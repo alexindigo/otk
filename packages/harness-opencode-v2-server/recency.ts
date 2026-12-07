@@ -1,19 +1,23 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { NativeReadLane } from "@otk/harness";
 import type { V2Client } from "./client.ts";
 import type { NativeSession } from "./metadata.ts";
 
 export async function readSessionActivity(
   client: V2Client,
   sessionID: string,
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
+  lane: NativeReadLane,
 ): Promise<NativeSession> {
   return await withSessionActivity(
     client,
     await client.read(
       (api) => api.session.get({ sessionID }, { signal }),
       signal,
+      lane,
     ),
     signal,
+    lane === "background" ? lane : "bulk",
   );
 }
 
@@ -66,13 +70,16 @@ export async function withSessionActivity<
   T extends {
     id: string;
     time: { created: unknown; busy?: unknown; idle?: unknown };
+    outcome?: unknown;
   },
 >(
   client: V2Client,
   raw: T,
-  signal?: AbortSignal,
-): Promise<T & { activity: number }> {
+  signal: AbortSignal | undefined,
+  lane: NativeReadLane,
+): Promise<T & { activity: number; terminalError?: unknown }> {
   let cursor: string | undefined;
+  let terminalError: unknown;
   while (true) {
     signal?.throwIfAborted();
     const page = await client.read(
@@ -83,11 +90,20 @@ export async function withSessionActivity<
           ...(cursor ? { cursor } : { order: "desc" }),
         }, { signal }),
       signal,
+      lane,
     );
+    const failed = page.data.find((row) =>
+      row.type === "idle" &&
+      row.outcome === "failed" && time(row.time.created) === time(raw.time.idle)
+    );
+    if (failed?.type === "idle" && raw.outcome === "failed") {
+      terminalError = failed.error;
+    }
     const message = page.data.find((row) => activityKinds.includes(row.type));
     if (message) {
       return {
         ...raw,
+        ...(terminalError ? { terminalError } : {}),
         activity: Math.max(
           time(message.time.created),
           time(

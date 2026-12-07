@@ -21,7 +21,10 @@ Deno.test("retiring a catalog read aborts both native provider/config lifetimes"
     return result.promise;
   };
   const catalog = models(
-    new Client(cfg().harness, fetcher),
+    new Client(
+      { ...cfg().harness, modelcatalogurl: "http://127.0.0.1:4098" },
+      fetcher,
+    ),
     { resolve: () => Promise.resolve("/p") } as unknown as Directory,
   );
   const retired = new AbortController();

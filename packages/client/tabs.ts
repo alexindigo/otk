@@ -3,85 +3,179 @@ import type {
   InboxSnapshot,
   IndexEntry,
   IndexMetadata,
+  SessionListRow,
   TaskRecord,
 } from "@otk/protocol";
-import type { SessionHierarchyNode } from "@otk/protocol";
 import {
-  aggregateStatus,
-  dependencyCount,
-  INBOX_STATUS_PRIORITY,
-  type InboxStatus,
-  rollup,
-} from "./inbox.ts";
+  discoveredRootID,
+  entityKey,
+  type SessionHierarchyNode,
+  taskEntityID,
+} from "@otk/protocol";
+import type { InboxStatus, OpenedMark, OperationAttention } from "./inbox.ts";
+import {
+  combinedLamp,
+  createEntityStateStore,
+  type EntityStateStore,
+} from "./entity-state.ts";
+import { createStableOrder } from "./stable-order.ts";
+import { sessionTitle } from "./session-title.ts";
 import { createState, type StateFactory } from "./state.ts";
 import type { RequestOptions } from "./requests.ts";
-import { groupBreadcrumbs, type TaskCrumb } from "./task-breadcrumbs.ts";
 import {
-  projectTabGroups,
-  resolveTabHierarchy,
-  type TabGroups,
-} from "./tab-groups.ts";
-import { attentionStatus, type OperationAttention } from "./inbox.ts";
-export type TabSelection = { kind: "task"; id: string } | {
-  kind: "session";
-  id: string;
+  createTrail,
+  type TrailCrumb,
+  type TrailModel,
+} from "./task-breadcrumbs.ts";
+import { publishedTaskGroups, type TabGroups } from "./tab-groups.ts";
+import {
+  discoveredMembership,
+  discoveredScopes,
+} from "./discovered-membership.ts";
+import {
+  createTaskNavigation,
+  emptyTaskNavigation,
+  type TaskLocation,
+  type TaskNavigationView,
+} from "./task-navigation.ts";
+export type TabSelection = { kind: "task"; id: TaskRecord["id"] } | {
+  kind: "discovered";
+  sessionID?: string;
 };
-export interface InboxTab {
-  kind: "task" | "phantom";
+export const DISCOVERED_TAB = "discovered";
+interface TabRow {
+  dependencies?: number;
   id: string;
   title: string;
   sessions: string[];
-  preview: boolean;
   status: InboxStatus;
-  dependencies?: number;
+  lamp: import("@otk/protocol").EntityLamp;
 }
+export type InboxTab =
+  & TabRow
+  & (
+    | { kind: "task"; task: TaskRecord }
+    | { kind: "discovered"; count: number }
+  );
+type TaskTab = Extract<InboxTab, { kind: "task" }>;
+type DiscoveredTab = Extract<InboxTab, { kind: "discovered" }>;
+type PendingTaskTab = TaskTab & { unsettled?: boolean; placeholder?: boolean };
+export type ProjectStripTab = PendingTaskTab | DiscoveredTab;
+
+/** Apply the existing task preview without letting it reorder Discovered. */
+export function projectTabStrip(
+  items: readonly InboxTab[],
+  preview?: (rows: readonly TaskTab[]) => readonly PendingTaskTab[],
+): { tasks: readonly PendingTaskTab[]; tabs: readonly ProjectStripTab[] } {
+  const rows = items.filter((item) => item.kind === "task");
+  const tasks: readonly PendingTaskTab[] = preview?.(rows) ?? rows;
+  const tabs: readonly ProjectStripTab[] = [
+    ...tasks,
+    ...items.filter((item) => item.kind === "discovered"),
+  ];
+  return { tasks, tabs };
+}
+
+export function tabFace(
+  item:
+    | Pick<TaskTab, "kind" | "title">
+    | Pick<DiscoveredTab, "kind" | "title" | "count">,
+): { title: string; count: number | undefined; label: string } {
+  const title = item.title || "Task";
+  const count = item.kind === "discovered" ? item.count : undefined;
+  return {
+    title,
+    count,
+    label: count === undefined ? item.title || "Session" : `${title} ${count}`,
+  };
+}
+const sameItems = <T>(a: readonly T[], b: readonly T[]) =>
+  a === b || a.length === b.length && a.every((value, at) => value === b[at]);
+const sameTask = (a: TaskRecord, b: TaskRecord) =>
+  a === b || a.id === b.id && a.directory === b.directory &&
+    a.name === b.name && a.order === b.order && a.closed === b.closed &&
+    a.closeRevision === b.closeRevision &&
+    a.reopenSession === b.reopenSession &&
+    sameItems(a.sessions, b.sessions);
 export interface TabInput {
   /** Invalidation identity for source-free handles from the project projection. */
   version?: number;
+  /** Source availability for standalone snapshots. Live callers borrow the
+   * entity replica's freshness; native work inventory also uses this hint. */
+  connected?: boolean;
   directory: string;
   /** Resolved checkout membership supplied by the shared project owner. */
   directories?: readonly string[];
   entries: readonly (IndexMetadata & OperationAttention)[];
   /** Borrowed cross-project ancestor context, never another metadata store. */
   context?: readonly (IndexMetadata & OperationAttention)[];
+  /** Deprecated standalone input, not a membership preference. */
   followParent?: boolean;
   taskActivity?: Readonly<Record<string, InboxStatus>>;
+  entities?: EntityStateStore;
   inbox: InboxSnapshot;
 }
 /** Promotion needs identity and naming metadata, not a replicated status row. */
-export type TabSession = Pick<IndexEntry, "id" | "directory" | "title">;
+export type TabSession = Pick<
+  IndexEntry,
+  "id" | "directory" | "title" | "parentID"
+>;
 export interface TabSources {
   /** Read owner-current inputs at invocation, independently of view effects. */
   input(): TabInput;
   /** Resolve a session not yet present in the streamed index. */
   session(sessionID: string): Promise<TabSession>;
+  /** Production tabs only borrow the accepted location. */
+  navigation?(): TaskLocation | undefined;
+  opened?(): ReadonlyMap<string, OpenedMark>;
+  taskNavigation?(path: TrailModel["path"]): TaskNavigationView | undefined;
 }
 export interface TabState {
   selected?: TabSelection;
-  preview?: string;
   sessionID?: string;
-  closed?: string[];
   revision: number;
 }
 export interface ClientTabs {
+  trail(): TrailModel;
+  taskNavigation(): TaskNavigationView;
+  sessionTitle(id: string): string;
   state: TabState;
+  entities(): EntityStateStore;
+  tabEntityKey(tab: Pick<InboxTab, "id" | "kind">): string | undefined;
+  discovered(): DiscoveredTab | undefined;
+  taskMembers(id: string): readonly Pick<
+    import("./task-navigation.ts").TaskMember,
+    "id" | "title" | "lamp" | "dependencies"
+  >[];
   subscribe(listener: (state: TabState) => void): () => void;
   tabs(): InboxTab[];
-  /** Naming for the selected task/phantom, independent of the tab population. */
+  taskTabs(): TaskTab[];
+  /** Naming for the selected tab, independent of the tab population. */
   selectedTitle(): string | undefined;
   tasks(): readonly TaskRecord[];
-  crumbs(): TaskCrumb[];
+  orderRows(rows: readonly SessionListRow[]): SessionListRow[];
+  /** Pointer, keyboard and portalled interactions share this ordering lifetime. */
+  holdOrder(): () => void;
+  crumbs(): TrailCrumb[];
+  /** Open-session identity and known ancestor links, independent of activity. */
+  path(): TrailCrumb[];
+  /** Compatibility view of the trail's off-path working/blocked helpers. */
   entry(id: string): (IndexMetadata & OperationAttention) | undefined;
   taskFor(id: string): TaskRecord | undefined;
+  /** The owning task or discovered family's title. */
+  taskTitleFor(id: string): string | undefined;
   /** The same session membership used by this tab's supervision lamp. */
   belongsToTab(tabID: string, sessionID: string): boolean;
-  sessionFor(taskID: string): string | undefined;
+  rememberedFor(taskID: string): string | undefined;
+  sessionFor(taskID: string, excluding?: readonly string[]): string | undefined;
   update(input: TabInput): void;
   /** Join canonical publication; false if the owner or this borrower retires. */
   taskReady(id: string, signal?: AbortSignal): Promise<boolean>;
-  select(selection: TabSelection, sessionID?: string): void;
-  preview(sessionID: string): void;
+  select(selection: TabSelection, destination?: "task-home"): void;
+  observeSelection(sessionID: string, taskMember?: true): void;
   close(sessionID: string): void;
+  /** Persist membership without taking over the currently selected view. */
+  ensureTask(sessionID: string, options?: RequestOptions): Promise<TaskRecord>;
   pin(sessionID: string, options?: RequestOptions): Promise<TaskRecord>;
   rename<T>(
     sessionID: string,
@@ -89,14 +183,9 @@ export interface ClientTabs {
     action: () => Promise<T>,
     options?: RequestOptions,
   ): Promise<T>;
-  send<T>(
-    sessionID: string,
-    action: () => Promise<T>,
-    options?: RequestOptions,
-  ): Promise<T>;
   stop(): void;
 }
-/** The current idle/seen phantom is retained until selection moves elsewhere. */
+/** Task and Discovered navigation against published membership. */
 export function createTabs(
   promote: (
     session: TabSession,
@@ -105,9 +194,59 @@ export function createTabs(
   factory: StateFactory = createState,
   sources?: TabSources,
 ): ClientTabs {
-  const store = factory<TabState>({ revision: 0 });
+  const store = factory({ revision: 0 });
+  const standaloneRoute = sources?.navigation
+    ? undefined
+    : createTaskNavigation(
+      (_project, id) => {
+        void store.state.revision;
+        prepare();
+        return taskByID.get(id);
+      },
+      factory,
+      { entry: (_, id) => lookup(id), entities: () => entities() },
+    );
+  const route = sources?.navigation ?? standaloneRoute!.follow;
+  const local = (selection?: TabSelection, member?: string) =>
+    standaloneRoute?.accept(
+      selection?.kind === "task"
+        ? {
+          sidecarId: "",
+          directory: input.directory,
+          kind: "task",
+          taskID: selection.id,
+          member,
+        }
+        : {
+          sidecarId: "",
+          directory: input.directory,
+          kind: selection ? "discovered" : "project",
+          member,
+        },
+    );
+  const state: TabState = {
+    get revision() {
+      return store.state.revision;
+    },
+    get sessionID() {
+      return route()?.member;
+    },
+    get selected(): TabSelection | undefined {
+      const location = route();
+      if (location?.kind === "task") {
+        return { kind: "task", id: location.taskID };
+      }
+      if (location?.kind === "discovered") {
+        return location.member
+          ? { kind: "discovered", sessionID: location.member }
+          : { kind: "discovered" };
+      }
+      return undefined;
+    },
+  };
   const promotions = new Map<string, Promise<TaskRecord>>();
-  const remembered = new Map<string, string>();
+  const remembered = new Map<string, { id: string; closeRevision?: number }>();
+  let awaitingTask = false;
   const taskWaiters = new Map<string, Set<(ready: boolean) => void>>();
   let selectionRevision = 0, stopped = false;
   let input: TabInput = {
@@ -122,7 +261,19 @@ export function createTabs(
     },
   };
   const belongs = (directory: string) =>
-    (input.directories ?? [input.directory]).includes(directory);
+    directory === input.directory ||
+    (input.directories ?? []).includes(directory);
+  let standaloneSnapshot: InboxSnapshot["entities"];
+  const standalone = createEntityStateStore({
+    read: () => standaloneSnapshot,
+    factory,
+  });
+  const entities = () => input.entities ?? standalone;
+  const groupKey = (id: string, kind: "task" | "session") =>
+    entityKey(
+      "task",
+      taskEntityID(kind, id),
+    );
   const refresh = () => {
     if (stopped) throw new Error("Project tabs are stopped");
     if (sources) model.update(sources.input());
@@ -130,154 +281,195 @@ export function createTabs(
   type Entry = IndexMetadata & OperationAttention;
   let byID = new Map<string, Entry>(), taskByID = new Map<string, TaskRecord>();
   let nodes: ReadonlyMap<string, SessionHierarchyNode> = new Map();
-  let partition: TabGroups | undefined, partitionKey = "";
-  let mandatory = new Set<string>();
-  let entries: Entry[] = [], tasks: TaskRecord[] = [];
+  let partition: TabGroups | undefined;
+  let tasks: TaskRecord[] = [];
   let derived: TabInput | undefined;
-  let cachedTabs: InboxTab[] | undefined, cachedSelection = "";
-  let cachedCrumbs: TaskCrumb[] = [],
-    crumbTabs: InboxTab[] | undefined,
-    crumbID: string | undefined;
+  let contextSource: readonly Entry[] | undefined;
+  let ordered: TaskTab[] = [], cachedOrder = ordered;
+  let cachedTabs: InboxTab[] = ordered;
+  let aggregate: DiscoveredTab | undefined;
+  let orderDirty = true;
+  const ordering = createStableOrder<TaskTab>(() => {
+    orderDirty = true;
+    store.update((s) => s.revision++);
+  });
+  const publishTrail = createTrail();
   const prepare = () => {
     if (derived === input) return;
     derived = input;
     const context = input.context ?? input.entries;
-    nodes = resolveTabHierarchy(context, input.inbox.tasks, {
-      project: (directory) => belongs(directory) ? input.directory : directory,
-      followParent: input.followParent,
-    });
-    entries = input.entries.filter((e) =>
-      belongs(e.directory) ||
-      nodes.get(e.id)?.projectDirectory === input.directory
+    // Versioned project handles borrow immutable publications; standalone
+    // callers may mutate their own snapshot before calling update again.
+    const sameContext = input.version !== undefined && contextSource &&
+      sameItems(contextSource, context);
+    if (!sameContext) {
+      nodes = new Map(context.flatMap((row) => {
+        const node = row.hierarchy;
+        return node ? [[row.id, node]] : [];
+      }));
+      byID = new Map(context.map((row) => [row.id, row]));
+      contextSource = context;
+    }
+    const nextTasks = input.inbox.tasks.filter((task) =>
+      belongs(task.directory)
     );
-    const inherited = new Set(
-      entries.map((entry) => nodes.get(entry.id)?.taskID),
-    );
-    tasks = input.inbox.tasks.filter((t) =>
-      belongs(t.directory) ||
-      input.followParent && inherited.has(t.id)
-    );
-    byID = new Map(context.map((e) => [e.id, e]));
+    if (sameContext && sameItems(tasks, nextTasks)) return;
+    tasks = nextTasks;
     taskByID = new Map(tasks.map((t) => [t.id, t]));
     partition = undefined;
-    mandatory = new Set(
-      context.filter((entry) =>
-        aggregateStatus(entry, input.inbox) !== "none" ||
-        nodes.get(entry.id)?.mandatory
-      ).map((entry) => entry.id),
-    );
-    cachedTabs = undefined;
   };
   const grouping = () => {
     prepare();
-    const retained = [
-      store.state.selected?.kind === "session"
-        ? store.state.selected.id
-        : undefined,
-      store.state.preview,
-    ]
-      .filter((id): id is string => id !== undefined);
-    const key = JSON.stringify(retained);
-    if (!partition || key !== partitionKey) {
-      partitionKey = key;
-      partition = projectTabGroups([...byID.values()], tasks, {
-        hierarchy: nodes,
-        mandatory,
-        retained: new Set(retained),
-        directory: input.directory,
-        directories: input.directories,
-        followParent: input.followParent,
-      });
-      cachedTabs = undefined;
-    }
-    return partition;
+    return partition ??= publishedTaskGroups([...byID.values()], tasks, nodes);
   };
-  function tabs(): InboxTab[] {
-    // Inputs are not owned by the state factory; expose their invalidation too.
+  let stripGroups: TabGroups | undefined,
+    stripReplica: EntityStateStore | undefined;
+  let stripRevision = -1, stripStale = false;
+  let launchers: { task: TaskRecord; roots: string[]; key: string }[] = [];
+  let taskRows = new Map<string, TaskTab>();
+  function taskTabs(): TaskTab[] {
     void store.state.revision;
-    // These are live resource getters, not cheap fields. Borrow one coherent
-    // snapshot before walking the population or ancestry.
     const groups = grouping();
-    const selection =
-      `${store.state.selected?.kind}/${store.state.selected?.id}/${store.state.preview}`;
-    if (cachedTabs && selection === cachedSelection) return cachedTabs;
-    cachedSelection = selection;
-    const { inbox, taskActivity } = input;
-    const families = new Map(
-      groups.groups.map((group) => [
-        group.id,
-        group.members.flatMap((id) => byID.has(id) ? [byID.get(id)!] : []),
-      ]),
-    );
-    // Saved tasks and mandatory phantoms borrow the same disjoint partition.
-    const activity = (id: string) =>
-      byID.get(id)?.timeUpdated ?? (families.get(id) ?? []).reduce(
-        (time, entry) => Math.max(time, entry.timeUpdated),
-        0,
+    const replica = entities(),
+      revision = replica.revision,
+      stale = replica.isStale;
+    const structureChanged = groups !== stripGroups;
+    if (
+      !structureChanged && replica === stripReplica &&
+      revision === stripRevision &&
+      stale === stripStale && !orderDirty
+    ) return ordered;
+    if (structureChanged) {
+      const byTask = new Map(
+        groups.groups.filter((group) =>
+          group.kind === "task" && group.launchable
+        ).map((group) => [group.id, group.roots]),
       );
-    const result: InboxTab[] = tasks.map((task) => ({
-      kind: "task",
-      id: task.id,
-      title: task.name,
-      sessions: [
-        ...groups.groups.find((group) =>
-          group.kind === "task" && group.id === task.id
-        )!.roots,
-      ],
-      preview: false,
-      dependencies: (families.get(task.id) ?? []).reduce(
-        (n, entry) => n + dependencyCount(entry, inbox),
-        0,
-      ),
-      status: attentionStatus(
-        taskActivity?.[task.id],
-        rollup(
-          families.get(task.id) ?? [],
-          inbox,
-        ),
-      ),
-    }));
-    const candidates = new Map(entries.map((entry) => [entry.id, entry]));
-    const selected = store.state.selected;
-    if (selected?.kind === "session") {
-      const root = byID.get(selected.id);
-      if (root) candidates.set(root.id, root);
+      launchers = tasks.flatMap((task) => {
+        const roots = byTask.get(task.id);
+        return !task.closed && roots
+          ? [{ task, roots, key: groupKey(task.id, "task") }]
+          : [];
+      });
     }
-    for (const entry of candidates.values()) {
-      const owner = groups.owners.get(entry.id);
-      if (owner?.kind !== "session" || owner.id !== entry.id) continue;
-      // An ungrouped mandatory child has its own tab and its own lamp. A
-      // parent's aggregate lamp is not a substitute for that visibility.
-      const status = rollup([entry], inbox);
+    stripGroups = groups;
+    stripReplica = replica;
+    stripRevision = revision;
+    stripStale = stale;
+    let changed = structureChanged || orderDirty;
+    const rows = launchers.map(({ task, roots, key }): TaskTab => {
+      const entity = stale ? undefined : replica.get(key);
+      const status = entity?.state ?? "none",
+        dependencies = entity?.dependencies;
+      const previous = taskRows.get(task.id);
       if (
-        status !== "none" || nodes.get(entry.id)?.mandatory ||
-        store.state.preview === entry.id ||
-        (store.state.selected?.kind === "session" &&
-          store.state.selected.id === entry.id)
-      ) {
-        result.push({
-          kind: "phantom",
-          id: entry.id,
-          title: entry.title,
-          sessions: [entry.id],
-          preview: store.state.preview === entry.id,
-          status,
-          dependencies: dependencyCount(entry, inbox),
-        });
-      }
+        previous && sameTask(previous.task, task) &&
+        previous.title === task.name &&
+        previous.status === status && previous.dependencies === dependencies &&
+        sameItems(previous.sessions, roots)
+      ) return previous;
+      changed = true;
+      return {
+        kind: "task",
+        task,
+        id: task.id,
+        title: task.name,
+        sessions: roots.slice(),
+        status,
+        lamp: { state: status },
+        dependencies,
+      };
+    });
+    if (changed) {
+      taskRows = new Map(rows.map((row) => [row.id, row]));
+      const next = ordering.order(
+        rows,
+        (tab) => ({ position: taskByID.get(tab.id)?.order }),
+      );
+      if (!sameItems(ordered, next)) ordered = next;
     }
-    return cachedTabs = result.sort((a, b) =>
-      INBOX_STATUS_PRIORITY.indexOf(a.status) -
-        INBOX_STATUS_PRIORITY.indexOf(b.status) ||
-      activity(b.id) - activity(a.id) || a.id.localeCompare(b.id)
-    );
+    orderDirty = false;
+    return ordered;
   }
+  function tabs(): InboxTab[] {
+    const rows = taskTabs(), last = discovered();
+    if (cachedOrder !== rows || last !== cachedTabs[rows.length]) {
+      cachedOrder = rows;
+      cachedTabs = last ? [...rows, last] : rows;
+    }
+    return cachedTabs;
+  }
+  function discovered(): DiscoveredTab | undefined {
+    void store.state.revision;
+    const replica = entities();
+    const keys = discoveredScopes(input.directory, input.directories);
+    const roots = discoveredMembership(replica, keys);
+    const sessions = [...roots.keys()];
+    const count = sessions.length;
+    if (!count) return aggregate = undefined;
+    const publication = combinedLamp(replica, keys);
+    const dependencies = replica.isStale ? undefined : keys.reduce(
+      (sum, key) => sum + (replica.get(key)?.dependencies ?? 0),
+      0,
+    ) || undefined;
+    if (
+      aggregate?.count === count && aggregate.status === publication.state &&
+      aggregate.dependencies === dependencies &&
+      aggregate.sessions.every((id) => roots.has(id))
+    ) return aggregate;
+    return aggregate = {
+      kind: "discovered",
+      id: DISCOVERED_TAB,
+      title: "Discovered",
+      count,
+      sessions,
+      status: publication.state,
+      lamp: publication,
+      dependencies,
+    };
+  }
+  const ancestry = () => {
+    void store.state.revision;
+    return publishTrail(
+      grouping().owners,
+      byID,
+      entities(),
+      state.sessionID,
+    );
+  };
+  let previousAncestry: TrailModel | undefined;
+  let visibleTrail: TrailModel | undefined;
+  const trail = () => {
+    const full = ancestry();
+    if (route()?.kind !== "task") return full;
+    const marks = sources?.opened?.();
+    const crumbs = full.path.filter(({ id }) =>
+      id === state.sessionID ||
+      (marks ? marks.has(id) : entities().get(entityKey("session", id))?.opened)
+    );
+    if (
+      previousAncestry === full && visibleTrail &&
+      sameItems(visibleTrail.crumbs, crumbs)
+    ) return visibleTrail;
+    previousAncestry = full;
+    return visibleTrail = { ...full, crumbs };
+  };
+  const taskNavigation = (): TaskNavigationView => {
+    const path = ancestry().path;
+    return sources?.taskNavigation?.(path) ?? standaloneRoute?.current(path) ??
+      emptyTaskNavigation;
+  };
   const lookup = (id: string) => {
     prepare();
     return byID.get(id);
   };
-  const rootFor = (id: string) => {
-    return grouping().owners.get(id)?.id ?? id;
+  const inDiscovered = (id: string) => {
+    const entry = lookup(id);
+    const root = discoveredRootID(entry?.hierarchy);
+    return !!root && !entry?.deleted && belongs(
+      byID.get(root)?.directory ??
+        entry?.hierarchy?.rootDirectory ?? entry?.directory ?? "",
+    );
   };
   const taskFor = (id: string) => {
     const owner = grouping().owners.get(id);
@@ -285,15 +477,42 @@ export function createTabs(
   };
   const contains = (task: TaskRecord, id: string) =>
     taskFor(id)?.id === task.id;
-  function sessionFor(taskID: string): string | undefined {
+  const isOpen = (id: string) => {
+    const marks = sources?.opened?.();
+    return marks
+      ? marks.has(id)
+      : entities().get(entityKey("session", id))?.opened === true;
+  };
+  const remember = (task: TaskRecord, id: string) => {
+    if (!task.closed) {
+      remembered.set(task.id, { id, closeRevision: task.closeRevision });
+    }
+  };
+  const rememberedFor = (taskID: string): string | undefined => {
+    prepare();
+    const task = taskByID.get(taskID), saved = remembered.get(taskID);
+    if (taskID === DISCOVERED_TAB) {
+      return saved && inDiscovered(saved.id) ? saved.id : undefined;
+    }
+    if (
+      !task || task.closed || !saved ||
+      saved.closeRevision !== task.closeRevision
+    ) return;
+    return contains(task, saved.id) ? saved.id : undefined;
+  };
+  function sessionFor(taskID: string, excluding: readonly string[] = []) {
     const groups = grouping();
     const task = taskByID.get(taskID);
-    const saved = remembered.get(taskID);
-    if (task && saved && contains(task, saved)) return saved;
-    const group = groups.groups.find((group) =>
-      group.kind === "task" && group.id === taskID
+    if (!task || task.closed) return undefined;
+    return [
+      rememberedFor(taskID),
+      task.reopenSession,
+      ...task.sessions,
+      ...groups.owners.keys(),
+    ].find((id): id is string =>
+      !!id && !excluding.includes(id) && isOpen(id) && contains(task, id) &&
+      !byID.get(id)?.deleted
     );
-    return group?.roots[0] ?? group?.members[0];
   }
   function persist(
     sessionID: string,
@@ -301,15 +520,15 @@ export function createTabs(
     named?: TabSession,
     ready?: Promise<unknown>,
   ): Promise<TaskRecord> {
+    const owner = taskFor(sessionID);
+    if (owner) return Promise.resolve(owner);
+    const root = discoveredRootID(nodes.get(sessionID));
+    if (root && root !== sessionID) return persist(root, options);
     const directories = input.directories ?? [input.directory];
     const entry = named ??
       input.entries.find((e) => e.id === sessionID && belongs(e.directory));
-    const existing = input.inbox.tasks.find((t) =>
-      belongs(t.directory) && t.sessions.includes(sessionID)
-    );
-    if (existing) return Promise.resolve(existing);
     if (!promotions.has(sessionID)) {
-      // One reservation owns pin, send and rename, independently of index or
+      // One reservation owns persistence and rename, independently of index or
       // inbox publication. Rename supplies its captured name and native result.
       const pending = Promise.resolve().then(async () => {
         if (ready) await ready;
@@ -319,6 +538,9 @@ export function createTabs(
           session?.id !== sessionID || !directories.includes(session.directory)
         ) {
           throw new Error("Unknown project session");
+        }
+        if (session.parentID) {
+          throw new Error("Task ancestry is not available yet");
         }
         return await promote(session, options);
       });
@@ -330,50 +552,106 @@ export function createTabs(
     return promotions.get(sessionID)!;
   }
   const model: ClientTabs = {
-    state: store.state,
-    subscribe: store.subscribe,
+    state,
+    entities,
+    taskNavigation,
+    sessionTitle(id) {
+      void store.state.revision;
+      return sessionTitle(id, lookup(id)?.title);
+    },
+    tabEntityKey: (tab) =>
+      tab.kind === "task" ? groupKey(tab.id, "task") : undefined,
+    discovered,
+    subscribe: (listener) => store.subscribe(() => listener(state)),
     tabs,
+    taskTabs,
+    taskMembers(id) {
+      void store.state.revision;
+      const group = grouping().groups.find((group) =>
+        group.kind === "task" && group.id === id
+      );
+      const replica = entities();
+      return group?.members.map((id) => {
+        const value = replica.isStale
+          ? undefined
+          : replica.get(entityKey("session", id));
+        return {
+          id,
+          title: sessionTitle(id, byID.get(id)?.title),
+          lamp: { state: value?.state ?? "none" },
+          dependencies: value?.dependencies,
+        };
+      }) ?? [];
+    },
     selectedTitle() {
       void store.state.revision;
       prepare();
-      const selected = store.state.selected;
+      const selected = state.selected;
       return selected?.kind === "task"
         ? taskByID.get(selected.id)?.name
         : selected
-        ? byID.get(selected.id)?.title
+        ? "Discovered sessions"
         : undefined;
     },
     tasks() {
       void store.state.revision;
       prepare();
-      return tasks;
+      return [...tasks].sort((a, b) => a.order - b.order);
+    },
+    holdOrder() {
+      taskTabs();
+      return ordering.hold();
+    },
+    orderRows(rows) {
+      void store.state.revision;
+      return ordering.sequence("sessions", rows, (row) => row.key);
     },
     entry(id) {
       void store.state.revision;
       return lookup(id);
     },
-    taskFor,
+    taskFor(id) {
+      void store.state.revision;
+      return taskFor(id);
+    },
+    taskTitleFor(id) {
+      void store.state.revision;
+      const owner = grouping().owners.get(id);
+      if (owner?.kind === "task") return taskByID.get(owner.id)?.name;
+      const published = byID.get(id)?.hierarchy;
+      if (
+        published?.taskTitle !== undefined
+      ) {
+        return published.taskTitle;
+      }
+      if (!owner) return undefined;
+      return sessionTitle(owner.id, byID.get(owner.id)?.title);
+    },
     belongsToTab(tabID, sessionID) {
       void store.state.revision;
-      return grouping().owners.get(sessionID)?.id === tabID;
+      return tabID === DISCOVERED_TAB
+        ? inDiscovered(sessionID)
+        : grouping().owners.get(sessionID)?.id === tabID;
     },
-    crumbs() {
-      const rows = tabs(), id = store.state.selected?.id;
-      const key = `${id}/${store.state.sessionID}`;
-      if (rows === crumbTabs && key === crumbID) return cachedCrumbs;
-      crumbTabs = rows;
-      crumbID = key;
-      const group = grouping().groups.find((group) => group.id === id);
-      return cachedCrumbs = group
-        ? groupBreadcrumbs(group, byID, mandatory, store.state.sessionID)
-        : [];
-    },
+    crumbs: () => trail().crumbs,
+    trail,
+    path: () => ancestry().path,
+    rememberedFor,
     sessionFor,
     update(next: TabInput): void {
       if (stopped) return;
       if (next.version !== undefined && input === next) return;
       const changedProject = next.directory !== input.directory;
+      if (changedProject) {
+        ordering.reset();
+        orderDirty = true;
+      }
       input = next;
+      if (!input.entities) {
+        standaloneSnapshot = input.inbox.entities;
+        standalone.stale(input.connected === false);
+        standalone.observe("all", "historical");
+      }
       derived = undefined;
       prepare();
       if (changedProject) selectionRevision++;
@@ -382,47 +660,32 @@ export function createTabs(
       }
       store.update((draft) => {
         draft.revision++;
-        const wasTask = draft.selected?.kind === "task";
+        for (const task of tasks) if (task.closed) remembered.delete(task.id);
         if (changedProject) {
-          delete draft.selected;
-          delete draft.preview;
-          delete draft.sessionID;
-          delete draft.closed;
+          awaitingTask = false;
+          standaloneRoute?.accept();
         }
+        const saved = remembered.get(DISCOVERED_TAB);
         if (
-          draft.selected?.kind === "task" &&
-          !input.inbox.tasks.some((t) =>
-            t.id === draft.selected!.id &&
-            tasks.some((task) => task.id === t.id)
-          )
-        ) delete draft.selected;
-        // Metadata arrival and user preview use the same current family owner.
-        // Keep the viewed identity when grouping/topology changes underneath it.
-        const id = draft.sessionID;
-        if (
-          id &&
-          input.entries.some((e) => e.id === id && belongs(e.directory))
+          saved && lookup(saved.id)?.hierarchy?.ancestry === "complete" &&
+          !inDiscovered(saved.id)
         ) {
-          const task = taskFor(id);
-          draft.selected = {
-            kind: task ? "task" : "session",
-            // Fix 4.2 narrows D3: an independent phantom selects itself;
-            // quiet children still select their nearest ancestor's group.
-            id: task?.id ?? rootFor(id),
-          };
-          if (task) {
-            remembered.set(task.id, id);
-            delete draft.preview;
-          } else if (draft.preview || wasTask) draft.preview = rootFor(id);
+          remembered.delete(DISCOVERED_TAB);
         }
+        const previous = state.selected;
         if (
-          draft.selected?.kind === "session" &&
-          !byID.has(draft.selected!.id)
-        ) delete draft.selected;
-        if (
-          draft.preview &&
-          !byID.has(draft.preview)
-        ) delete draft.preview;
+          previous?.kind === "task" &&
+          !tasks.some(({ id, closed }) => id === previous.id && !closed)
+        ) {
+          local(undefined, state.sessionID);
+        }
+        const id = state.sessionID;
+        if (id && byID.has(id)) {
+          const task = taskFor(id);
+          if (standaloneRoute) local(selectionFor(id), id);
+          if (task) remember(task, id);
+          else if (inDiscovered(id)) remembered.set(DISCOVERED_TAB, { id });
+        }
       });
       for (const [id, waiters] of taskWaiters) {
         if (!changedProject && !taskByID.has(id)) continue;
@@ -454,74 +717,60 @@ export function createTabs(
         if (signal?.aborted) cancel();
       });
     },
-    select(selection: TabSelection, sessionID?: string): void {
+    select(selection: TabSelection, destination?: "task-home"): void {
       refresh();
-      if (
-        !tabs().some((tab) =>
-          tab.id === selection.id &&
-          (selection.kind === "task"
-            ? tab.kind === "task"
-            : tab.kind === "phantom")
-        )
-      ) throw new Error("Unknown tab");
       const task = selection.kind === "task"
-        ? input.inbox.tasks.find((t) => t.id === selection.id)
+        ? taskByID.get(selection.id)
         : undefined;
-      const selectedID = sessionID ??
-        (task ? sessionFor(task.id) : selection.id);
-      if (
-        selectedID &&
-        (task
-          ? !contains(task, selectedID)
-          : rootFor(selectedID) !== selection.id)
-      ) {
-        throw new Error("Unknown task session");
+      if (selection.kind === "task" && (!task || task.closed)) {
+        throw new Error("Unknown tab");
       }
-      if (task && selectedID) remembered.set(task.id, selectedID);
+      const selectedID = task
+        ? destination === "task-home" ? undefined : sessionFor(task.id)
+        : selection.kind === "discovered"
+        ? selection.sessionID
+        : undefined;
+      awaitingTask = false;
+      if (task && selectedID) remember(task, selectedID);
+      if (selection.kind === "discovered" && selectedID) {
+        remembered.set(DISCOVERED_TAB, { id: selectedID });
+      }
       selectionRevision++;
+      local(selection, selectedID);
       store.update((draft) => {
-        draft.selected = selection.kind === "task" ? { ...selection } : {
-          kind: "session",
-          id: rootFor(selectedID ?? selection.id),
-        };
-        draft.sessionID = selectedID;
-        draft.closed = draft.closed?.filter((id) => id !== selectedID);
-        delete draft.preview;
+        draft.revision++;
       });
     },
-    preview(sessionID: string): void {
+    observeSelection(sessionID: string, taskMember?: true): void {
       refresh();
       if (
-        !input.entries.some((e) => e.id === sessionID && belongs(e.directory))
+        !byID.has(sessionID)
       ) throw new Error("Unknown project session");
       const task = taskFor(sessionID);
+      awaitingTask = !!taskMember && !task;
       selectionRevision++;
+      local(selectionFor(sessionID), sessionID);
+      if (task) remember(task, sessionID);
       store.update((draft) => {
-        draft.selected = {
-          kind: task ? "task" : "session",
-          id: task?.id ?? rootFor(sessionID),
-        };
-        draft.sessionID = sessionID;
-        draft.closed = draft.closed?.filter((id) => id !== sessionID);
-        if (task) remembered.set(task.id, sessionID);
-        if (task) delete draft.preview;
-        else draft.preview = rootFor(sessionID);
+        draft.revision++;
       });
+    },
+    ensureTask(sessionID, options) {
+      refresh();
+      return persist(sessionID, options);
     },
     async pin(
       sessionID: string,
       options?: RequestOptions,
     ): Promise<TaskRecord> {
-      refresh();
+      const pending = this.ensureTask(sessionID, options);
       const revision = selectionRevision;
-      const task = await persist(sessionID, options);
+      const task = await pending;
       if (!stopped && revision === selectionRevision) {
         selectionRevision++;
+        local({ kind: "task", id: task.id }, sessionID);
         store.update((draft) => {
-          draft.selected = { kind: "task", id: task.id };
-          draft.sessionID = sessionID;
-          draft.closed = draft.closed?.filter((id) => id !== sessionID);
-          delete draft.preview;
+          draft.revision++;
         });
       }
       return task;
@@ -533,10 +782,7 @@ export function createTabs(
       options?: RequestOptions,
     ): Promise<T> {
       refresh();
-      const phantom = tabs().some((tab) =>
-        tab.kind === "phantom" && tab.id === sessionID
-      );
-      if (!phantom) return await action();
+      if (!inDiscovered(sessionID)) return await action();
       const named = {
         id: sessionID,
         directory: lookup(sessionID)!.directory,
@@ -553,31 +799,22 @@ export function createTabs(
     close(sessionID) {
       refresh();
       selectionRevision++;
-      for (const [task, id] of remembered) {
-        if (id === sessionID) remembered.delete(task);
+      for (const [task, saved] of remembered) {
+        if (saved.id === sessionID) remembered.delete(task);
+      }
+      if (state.sessionID === sessionID) {
+        awaitingTask = false;
+        standaloneRoute?.accept();
       }
       store.update((draft) => {
-        draft.closed = [...new Set([...(draft.closed ?? []), sessionID])];
-        if (draft.preview === sessionID) delete draft.preview;
-        if (draft.sessionID === sessionID) {
-          delete draft.selected;
-          delete draft.sessionID;
-          delete draft.preview;
-        }
+        draft.revision++;
       });
-    },
-    async send<T>(
-      sessionID: string,
-      action: () => Promise<T>,
-      options?: RequestOptions,
-    ): Promise<T> {
-      await this.pin(sessionID, options);
-      if (stopped) throw new Error("Project tabs are stopped");
-      return await action();
     },
     stop() {
       if (stopped) return;
       stopped = true;
+      ordering.stop();
+      standalone.stop();
       selectionRevision++;
       for (const waiters of taskWaiters.values()) {
         for (const resolve of waiters) resolve(false);
@@ -596,14 +833,22 @@ export function createTabs(
           pathTemplates: [],
         },
       };
+      standaloneRoute?.accept();
       store.update((draft) => {
-        delete draft.selected;
-        delete draft.preview;
-        delete draft.sessionID;
-        delete draft.closed;
         draft.revision++;
       });
     },
   };
+  function selectionFor(id: string): TabSelection | undefined {
+    const task = taskFor(id);
+    if (task) {
+      awaitingTask = false;
+      return task.closed ? undefined : { kind: "task", id: task.id };
+    }
+    if (!awaitingTask && inDiscovered(id)) {
+      remembered.set(DISCOVERED_TAB, { id });
+      return { kind: "discovered", sessionID: id };
+    }
+  }
   return model;
 }

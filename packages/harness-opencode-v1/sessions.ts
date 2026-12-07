@@ -13,7 +13,7 @@ export function sessions(
   directory: Directory,
   lifecycle: Pick<
     HarnessCore,
-    "kind" | "version" | "start" | "stop" | "subscriptions"
+    "kind" | "version" | "start" | "stop" | "subscriptions" | "resumeTranscript"
   >,
   transcript: Transcript,
   lists: HarnessCore["listSessions"],
@@ -27,32 +27,55 @@ export function sessions(
     },
     start: (sink) => lifecycle.start(sink),
     stop: () => lifecycle.stop(),
-    subscriptions: (id, count) => {
+    subscriptions: (id, count, resumed) => {
       ids.decode(id);
-      lifecycle.subscriptions(id, count);
+      lifecycle.subscriptions(id, count, resumed);
     },
+    resumeTranscript: lifecycle.resumeTranscript,
     identities: (ids, signal) => directory.validate(ids, signal),
+    async findTaskCreateMarker(directory, marker, signal) {
+      // A receipt witness is not a UI page: do not borrow its cache, cursor
+      // generation, or index publication. Only this exact root may match.
+      const rows = await client.json<Session[]>("/experimental/session", {
+        lane: "interactive",
+        query: { directory, roots: "true", limit: 20 },
+        signal,
+      });
+      const matches = rows.filter((row) =>
+        row.directory === directory && !row.parentID &&
+        row.metadata?.["otk.task-create"] === marker
+      );
+      return matches.length === 1 ? ids.encode(matches[0].id) : undefined;
+    },
     getSession: (id, signal) => transcript.session(id, signal),
     listSessions: lists,
     listMessages: (id, opts, signal) =>
       transcript.page(id, opts.before, signal, opts.publish),
     snapshotMessages: (id, opts, signal) =>
-      transcript.snapshot(id, opts.before, signal),
+      transcript.snapshot(id, opts.before, signal, opts.scope),
     async listChildren(id, signal): Promise<ContentSession[]> {
       const raw = await client.json<Session[]>(
         `/session/${encodeURIComponent(ids.decode(id))}/children`,
-        { query: { directory: directory.cached(id) }, signal },
+        {
+          lane: "interactive",
+          query: { directory: directory.cached(id) },
+          signal,
+        },
       );
       return raw.map(mapSession).sort((a, b) => a.id.localeCompare(b.id));
     },
     async createSession(input, operation): Promise<ContentSession> {
-      const { directory, parentID, ...rest } = input;
+      const { directory, parentID, correlation, ...rest } = input;
       const body = {
         ...rest,
+        ...(correlation?.kind === "marker"
+          ? { metadata: { "otk.task-create": correlation.key } }
+          : {}),
         ...(parentID === undefined ? {} : { parentID: ids.decode(parentID) }),
       };
       return mapSession(
         await client.json<Session>("/session", {
+          lane: "interactive",
           method: "POST",
           ...(operation
             ? { classification: "effect" as const, operation }

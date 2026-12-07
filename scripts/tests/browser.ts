@@ -1,33 +1,72 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { join } from "@std/path";
-import { readBuild, sourceTree } from "./prepare.ts";
+import { readBuild } from "./prepare.ts";
+import { sourceTree } from "./source.ts";
 import { nativeLane } from "./lanes.ts";
+import { releasedPort } from "../../tests/support/listener-ownership.ts";
+import { visualWeb } from "./visual-web.ts";
 
-const tree = await sourceTree();
 const scale = Deno.args.includes("--scale");
 const themes = Deno.args.includes("--themes");
-const args = Deno.args.filter((arg) => !["--scale", "--themes"].includes(arg));
+const visual = Deno.args.includes("--visual");
+const exportOnly = visual && Deno.args.includes("--export-only");
+const perCommit = visual && Deno.args.includes("--per-commit");
+// The Podman hook starts from the verified staged archive, not a mutable
+// mixed source walk that may see materialized build tooling beside the source.
+const tracked = visual && Deno.env.get("OTK_VISUAL_HOOK") === "1" &&
+  Deno.env.get("OTK_TEST_TRACKED_SOURCE");
+const tree = tracked && /^[0-9a-f]{64}$/.test(tracked)
+  ? tracked
+  : await sourceTree();
+const args = Deno.args.filter((arg) =>
+  !["--scale", "--themes", "--visual", "--export-only", "--per-commit"]
+    .includes(arg)
+);
+if (visual && Deno.args.includes("--record-web")) {
+  await visualWeb(tree, true);
+  Deno.exit(0);
+}
 const retry = args.find((arg) => arg.startsWith("--retries="))?.slice(10) ??
   (args.includes("--retries")
     ? args[args.indexOf("--retries") + 1]
     : undefined);
 if (
   retry && retry !== "0" &&
-  !(retry === "1" && Deno.env.get("OTK_TEST_MATRIX_FULL") === "1")
+  !(!visual && retry === "1" && Deno.env.get("OTK_TEST_MATRIX_FULL") === "1")
 ) {
   throw new Error("Automatic retries are full-matrix-only");
 }
-const receipt = await readBuild(tree);
+const receipt = visual ? undefined : await readBuild(tree);
+const version = visual ? "2.2.6" : receipt!.native.version;
+const web = visual ? await visualWeb(tree) : "";
+if (
+  visual && (
+    Deno.env.get("OTK_TEST_VERSION") !== version ||
+    args.some((arg) =>
+      !["--project=visual-canonical", "--workers=1", "--retries=0"].includes(
+        arg,
+      )
+    ) ||
+    exportOnly && Deno.env.has("OTK_VISUAL_INPUT") ||
+    perCommit && (!Deno.env.has("OTK_VISUAL_INPUT") || exportOnly)
+  )
+) {
+  throw new Error(
+    "Visual project requires exact 2.2.6 lane, one worker, zero retries",
+  );
+}
 const project =
   Deno.args.find((arg) => arg.startsWith("--project="))?.slice(10) ??
     Deno.args[Deno.args.indexOf("--project") + 1];
 if (
   project !==
-    (themes
+    (visual
+      ? "visual-canonical"
+      : themes
       ? "themes"
-      : `${scale ? "scale" : "oc"}-${receipt.native.version}`) ||
+      : `${scale ? "scale" : "oc"}-${version}`) ||
   (themes &&
-    nativeLane(receipt.native.version, Deno.env.get("OTK_TEST_LANE")) !== "A")
+    nativeLane(version, Deno.env.get("OTK_TEST_LANE")) !== "A")
 ) {
   throw new Error(
     "Explicit project must match this guest's prepared native version",
@@ -39,16 +78,16 @@ const guest = Deno.env.get("OTK_TEST_GUEST") ??
     "1.18.35": "otk-tests-b",
     "1.19.3": "otk-tests-c",
     "2.2.6": `otk-tests-${
-      nativeLane(receipt.native.version, Deno.env.get("OTK_TEST_LANE"))
+      nativeLane(version, Deno.env.get("OTK_TEST_LANE"))
         .toLowerCase()
     }`,
-  } as Record<string, string>)[receipt.native.version];
+  } as Record<string, string>)[version];
 const shard =
   (Deno.args.find((arg) => arg.startsWith("--shard="))?.slice(8) ?? "all")
     .replaceAll("/", "-");
 const run = `otk-${guest}-${
-  themes ? "themes" : scale ? "scale" : "oc"
-}-${receipt.native.version}-${shard}-${
+  visual ? "visual" : themes ? "themes" : scale ? "scale" : "oc"
+}-${version}-${shard}-${
   new Date().toISOString().replace(/[^0-9]/g, "")
 }-${crypto.randomUUID()}`;
 const root = join(Deno.cwd(), ".test-state/runs", run);
@@ -56,17 +95,20 @@ await Deno.mkdir(root, { recursive: true });
 const inventory = join(root, "units.jsonl");
 const env = {
   OTK_TEST_TREE: tree,
-  OTK_TEST_BINARY: receipt.binary,
+  OTK_TEST_BINARY: receipt?.binary ?? "",
   OTK_TEST_RUN: run,
   OTK_TEST_RUN_ROOT: root,
   OTK_TEST_UNIT_INVENTORY: inventory,
   OTK_TEST_DENO_VERSION: Deno.version.deno,
-  // Nested acceptance invocations belong to the same allocator lifetime. A new
-  // evidence/run root must not let them lease an in-flight parent's port again.
-  OTK_TEST_PORTS_ROOT: Deno.env.get("OTK_TEST_PORTS_ROOT") ??
-    join(root, "ports"),
   OTK_TEST_GUEST: guest,
-  OTK_TEST_NATIVE_SHA256: receipt.native.sha256,
+  OTK_TEST_NATIVE_SHA256: receipt?.native.sha256 ?? "",
+  ...(visual
+    ? {
+      OTK_VISUAL_EXPORT: exportOnly ? "1" : "0",
+      OTK_VISUAL_PER_COMMIT: perCommit ? "1" : "0",
+      OTK_VISUAL_WEB: web,
+    }
+    : {}),
 };
 const start = performance.now();
 let exit = 1;
@@ -78,7 +120,7 @@ try {
       "--prefix",
       "tests/browser",
       "run",
-      themes ? "themes" : scale ? "scale" : "test",
+      visual ? "visual" : themes ? "themes" : scale ? "scale" : "test",
       "--",
       ...args,
     ],
@@ -147,23 +189,17 @@ try {
             await new Promise<void>((resolve) => setTimeout(resolve, 25));
           }
         }
+        const ports = [];
         for (const port of owned?.ports ?? []) {
-          let connection: Deno.TcpConn;
-          try {
-            connection = await Deno.connect({ hostname: "127.0.0.1", port });
-          } catch (error) {
-            if (error instanceof Deno.errors.ConnectionRefused) continue;
-            throw error;
-          }
-          connection.close();
-          throw new Error(`Owned port survived cleanup: ${port}`);
+          ports.push(await releasedPort(port, unit));
         }
         cleanupProof.push({
           unit,
           ...owned,
           cgroupEmpty: true,
           processesGone: true,
-          portsClosed: true,
+          ports,
+          portsReleased: true,
         });
       } catch (error) {
         errors.push(error);
@@ -180,8 +216,11 @@ try {
         run,
         parentRun: Deno.env.get("OTK_TEST_RUN") ?? null,
         tree,
-        native: receipt.native,
-        binary: { path: receipt.binary, sha256: receipt.binarySha256 },
+        native: receipt?.native ?? { version },
+        project,
+        binary: receipt
+          ? { path: receipt.binary, sha256: receipt.binarySha256 }
+          : null,
         command: Deno.args,
         exit,
         seconds: (performance.now() - start) / 1000,

@@ -5,10 +5,20 @@
 `InboxFeature` composes one `ProjectIdentity`, backed by the independently
 migrated `Checkouts` store in `otk.db`. Adapters supply native identity and
 inventory facts; ProjectSummaries consumes the owner's checkout projection.
-Native source/repository identity owns membership, while canonical paths remain
-mutable locators. Recorded checkout roots and learned history survive pruning,
-native restarts and canonical relocation. `present | removed | unknown` is an
-independent availability fact, never an automatic inactivity policy.
+Instance-qualified native source/repository identity owns membership, while
+canonical paths remain mutable locators. The existing checkout source key stores
+additional instances in a qualified namespace; the legacy instance retains its
+existing source keys and order witnesses without a migration. Only the reporting
+instance can replace its active sources or revise their inventory. Recorded
+checkout roots and learned history survive pruning, native restarts and
+canonical relocation. `present | removed | unknown` is an independent
+availability fact, never an automatic inactivity policy.
+
+Only a recorded `worktree` missing from a current authoritative inventory can be
+removed and project `archived: true`. Unequal paths, legacy topology loss and
+historical roots do not prove worktree kind. Live inventory coverage resets to
+unknown on restart; durable kind and affiliation survive. Archival is
+independent of the user's manual Inactive policy and of supervision lamps.
 
 Summary `memberships` retain exact scopes and every native owner on shared
 paths. Clients consume these exact mappings and never perform prefix inference.
@@ -27,22 +37,33 @@ to retained presentation leaves.
 
 ## Session hierarchy
 
+EntityStates owns the task's helper roster and resolves the Finished selection
+for `sessions.acknowledge`. Subtree acknowledgement uses the same published
+session terminals and full hierarchy across checkouts. Both bulk acknowledgement
+and `sessions.seen` use the per-user `Seen` watermark; neither settles live
+inputs. A later terminal is still unseen until acknowledged in its own right.
+
 `IndexStore.hierarchy` is the single `SessionHierarchy` owner. It retains only
-demanded structural identities, not digests or transcripts. Native family
-identity survives checkout moves; ancestry is explicitly complete, unresolved or
-cyclic. `ProjectIdentity` supplies checkout-local anchors. Nearest explicit task
-ownership is checkout-local unless the host-sidecar `tasksFollowParent`
-preference is on. The view carries that setting to every server, independently
-of execution paths.
+demanded structural identities, not digests or transcripts. A proven native root
+owns its whole subtree, including across checkouts. Legacy anchors on helpers
+cannot override the root. The owner's wire verdict distinguishes assigned,
+unassigned, and pending membership; an incomplete or cyclic family is pending.
+`ProjectIdentity` still supplies checkout-local display anchors, never task
+membership. Stored `tasksFollowParent` values do not affect membership.
 
 Index and bounded list pages publish the same neutral hierarchy nodes. Parent,
 task and topology changes reproject retained entries and demanded lists. Tabs,
 Sessions, family actions, approval coverage and project rollups use this
-contract; notification identity stays per session. Every ungrouped mandatory
-child keeps its own phantom and lamp; viewing a child selects its checkout-local
-display root or owning task. Foreign parents remain breadcrumb links. The open
-session's name is independent of the root/task label and lamp. Child pagination
-is parent-scoped, not checkout-scoped, on V1 and V2.
+contract; notification identity stays per session. Assigned sessions always
+select their owning task and keep their own native checkout. A proven unassigned
+root contributes its subtree to Discovered, keyed by the root's checkout. The
+entity owner publishes root and member counts and the D78 lamp; pending ancestry
+does not contribute. Family supervision still uses the individual root's roster.
+Moving a root between tasks, to Discovered or to a new task changes its anchor
+in one local write, with source, ancestry and destination checked at commit.
+Foreign parents remain breadcrumb links. The open session's name is independent
+of the root/task label and lamp. Child pagination is parent-scoped, not
+checkout-scoped, on V1 and V2.
 
 Hierarchy node caches consume the ProjectIdentity revision even when no session
 field changes. Bounded ancestry reads retain acquisition-local admission sets:
@@ -51,6 +72,12 @@ current row, not the awaited response, governs continued ancestry traversal.
 Connection task projections replay admitted existing records and retire departed
 ones through the same recipient reconciliation as scalar facts. Relevant foreign
 ancestor changes and view replacement do not require a later task mutation.
+
+Task visibility is a separate persisted transition. Close increments a task's
+close revision and releases explicit-open flags without changing the task's
+anchors. A subsequent explicit session route or fresh activity can reopen the
+same ID, with the real session as the selected member. Old project defaults
+cannot reopen a closed task.
 
 ## Evidence-based session supervision
 
@@ -82,14 +109,35 @@ safe background-error feedback, never a session error. Fresh successful
 inventory or reconnect seeding restores needs-you only for still-pending
 requests. Payload retention does not establish fresh attention or settlement.
 Complete loaded-location inventories retire dropped routing without inventing
-settlement. Rollups include children, but each session's lamp describes only
-that session.
+settlement. Each session lamp describes only that session. Task rollups include
+the whole ancestry task for navigation; checkout and project rollups include
+only sessions placed there by the project identity owner. A foreign helper can
+list its task without bringing the rest of the task's activity into its project.
 
 `sessions.seen` acknowledges the captured displayed terminal, never server time.
 Seen/finish feature v2 retains terminal tokens separately from legacy
 observation clocks. Old clocks survive but cannot acknowledge proven history.
 Native viewed state is neither read nor written. Completion requires a proven
 terminal.
+
+Plugins can additionally supply `activity.delivered`: a parent-owned receipt
+correlated to one exact child terminal. SessionSupervision alone computes
+effective acknowledgement from explicit per-user seen and that delivered token,
+and publishes `unseen` independently of the winning work/input state. Delivery
+does not rewrite seen marks or finish/outcome history, and cannot acknowledge a
+later run. Every count, mandatory family, lamp and notification borrows this
+projection.
+
+Failed helpers require explicit per-user acknowledgement: delivery to a parent
+does not acknowledge the failure. Their unacknowledged terminal takes needs-you
+priority through this same supervision owner, including project rollups.
+
+Historical delivery acquisition uses the existing worker/native connection and
+credited `supervision.deliveries` channel. Plugin-private digest tables retain
+only receipt scalars and resumable parent coverage. Coalesced parent work gives
+retained terminal helpers priority and yields between bounded keysets. It does
+not block startup, acquire browser transcripts or read a parent for each child.
+Unavailable or ambiguous native proof leaves a helper unseen.
 
 ## View-scoped publication (protocol 20)
 
@@ -106,6 +154,9 @@ acquisition and explicit eviction, separately from authoritative deletion. Only
 selection retains turn summaries; other leased entries carry scalar digest
 summaries. Feature-owned connection projections scope inbox tasks/marks and
 approval metadata. All projects retain their server-owned row/lamp summaries.
+The socket acknowledges an installed epoch with `view.ready` after its source
+baselines have been published. An overtaken baseline cannot acknowledge a newer
+lease. That acknowledgement is separate from first-page settlement.
 `sessions.list` supplies bounded project/query pages (20 by default, at most
 200), independently of catalog completeness. Cached rows publish through a
 request-correlated `load.chunk`; the ordinary result completes only that page's
@@ -114,13 +165,15 @@ same view, without preloading transcripts. Hierarchy and task grouping come from
 the shared server projection. Remembered selection uses authoritative keyed
 identity validation through `NavigationDefault`. Project clicks and
 cold/reloaded project routes share this read: supervision attention in the
-existing priority order, exact remembered identity (including children), then
-the newest top-level session across checkout scopes. Attention borrows
-SessionHierarchy membership; the fallback reads at most one native root per
-exact scope and never scans a transcript or acquires the project population.
-Host-sidecar layout memory is passed as a candidate, never accepted by a
-client-side shortcut. Recall resolves the selected identity before reading its
-project, never discovered sources.
+existing priority order, remembered identity, then the newest top-level session
+across checkout scopes. Attention borrows SessionHierarchy membership; the
+fallback reads at most one native root per exact scope and never scans a
+transcript or acquires the project population. Host-sidecar layout memory is
+passed as a candidate, never accepted by a client-side shortcut. Attention and
+remembered helpers resolve only through the hierarchy's complete `rootID` proof
+to their human root. Unresolved or cyclic ancestry falls through to the newest
+proven root, never an unproven helper. Recall resolves the selected identity
+before reading its project, never discovered sources.
 
 Index publication has one outstanding bounded chunk per socket. `index.applied`
 returns credit only after client reduction. Updates coalesce by key while credit
@@ -138,20 +191,23 @@ and close own its lifetime.
 RequestAttention contributes a feature-owned lease for pending manual
 permissions and questions on every connected server. Outside the ordinary view
 it publishes only routing identities, titles, project/parent links and pending
-counts, with no digest, usage or activity history. Existing permission/question
-reads deliver the pending request through their request-owned lifetime.
-Settlement evicts this metadata unless another view still owns it; automatic
-permissions do not acquire the user-attention lease.
+counts plus pending request identities/freshness, with no digest, usage or work
+history. Presentation grace borrows those same identities across project scopes.
+Existing permission/question reads deliver the pending request through their
+request-owned lifetime. Settlement evicts this metadata unless another view
+still owns it; automatic permissions do not acquire the user-attention lease.
 
 `FormsFeature` registers typed `form.list/reply/cancel` operations and publishes
 volatile `forms.pending` attention state. Answer values remain typed; completion
 receipts contain no answer or attachment bodies. Location-owned forms contribute
 scalar `ProjectSummary.locationForms` attention without inventing sessions or
-changing session counts. The shared `SurfaceRegistry` also supplies global
-surfaces for requests that have no selected session. Session forms use the
-existing takeover owner; both render the same retained form state, validation
-and exact review payload. Hidden/conditional drafts remain private when
-inactive, and opening an external link never substitutes for explicit
+changing session counts. Each instance owns its own form inventory and refresh
+generation; the wire publishes one aggregate snapshot. A reconnect marks only
+that instance's retained forms stale. The shared `SurfaceRegistry` also supplies
+global surfaces for requests that have no selected session. Session forms use
+the existing takeover owner; both render the same retained form state,
+validation and exact review payload. Hidden/conditional drafts remain private
+when inactive, and opening an external link never substitutes for explicit
 acknowledgement.
 
 ## Beta.2 startup and upgrade
@@ -176,13 +232,14 @@ upgrade instructions.
 ## Public discovery
 
 Served HTML extends the existing mount-relative base transform with one inert
-`otk-bootstrap` JSON value containing only `clientRequestPolicy(cfg)`. This safe
-numeric projection supplies the application's initial connection policy before
-any local or saved remote session read succeeds. It never serializes operator
-config, auth credentials or backend identity. The browser composition validates
-it and injects it into the shell; reusable client/UI packages do not read HTML
-or invent defaults. A remote's checked session and welcome replace this initial
-policy with that remote's authority. Static-only callers may omit config.
+`otk-bootstrap` JSON value containing the served `build` and
+`clientRequestPolicy(cfg)`. This safe numeric projection supplies the initial
+connection policy before any local or saved remote session read succeeds. It
+never serializes operator config, auth credentials or backend identity. The
+browser composition validates it and injects it into the shell; reusable
+client/UI packages do not read HTML or invent defaults. A remote's checked
+session and welcome replace this initial policy with that remote's authority.
+Static-only callers may omit config.
 
 The existing plain and tracked `/api/session` responses also carry `defaults`,
 an allowlisted `{ defaultPort }` projection from the shipped
@@ -191,12 +248,14 @@ Listener overrides do not change the advertised default; discovery's exact
 response and CORS stay unchanged.
 
 `GET /api/discovery` is reflectively discovered and returns only
-`{ product: "otk", protocol, version, originAllowed, signIn }`. Versions come
-from the protocol owner. `originAllowed` evaluates the request's Origin through
-the same origin predicate as normal API admission; missing and opaque (`null`)
-origins are not allowed. `signIn` describes the server requirement: `setup` for
-unconfigured auth, `login` for password/TOTP, and `none` for auth disabled. It
-does not describe or validate the caller's session.
+`{ product: "otk", protocol, version, build, originAllowed, signIn }`. Versions
+come from the protocol owner; `build` is computed once from the served index and
+shared with the HTML bootstrap, health and WebSocket handshake. `originAllowed`
+evaluates the request's Origin through the same origin predicate as normal API
+admission; missing and opaque (`null`) origins are not allowed. `signIn`
+describes the server requirement: `setup` for unconfigured auth, `login` for
+password/TOTP, and `none` for auth disabled. It does not describe or validate
+the caller's session.
 
 This metadata is public even to a refused Origin. GET and OPTIONS on this exact
 path alone use wildcard CORS without credentialed mode. Clients fetch it with
@@ -207,6 +266,29 @@ values or backend identity are exposed. Other routes retain their existing
 origin, auth and cookie behavior. Discovery adds no automatic time limit.
 
 ## Resumable request services
+
+`registerProjectEdit` selects the optional native project editor. It validates
+captured project ownership and writable fields before invoking the native
+effect, checkpoints only per-field hashes, and requires authoritative read-back.
+An uncertain outcome reconciles against the captured native project without
+re-dispatch; a newer resource witness prevents old intent confirmation. Startup
+scripts and icon bytes never become durable request receipts. This feature does
+not alter session/family permission policy.
+
+`ProjectPrograms` resolves desired execution for a canonical project: explicit
+project policy, then its program (or Other when unassigned), then host.
+`execution.get/set` and the legacy `programs.container` alias share the same
+server policy; the `programs` projection carries desired targets independently
+of what is running. A merged project keeps the survivor's policy and reports a
+discarded difference after commit. `PlacementResolver` uses only registered
+targets; shipped boot still provides only the legacy instance (`host` or
+`other`) and does not activate another profile on a policy change. Root
+`session.create`, `projects.add` and native project settings use placement;
+child creation uses the parent's owner. A durable mutation pins its instance
+before native preparation or dispatch. Retries and recovery do not consult
+placement again; pre-migration receipts retain the original singleton behavior.
+A project edit still validates the native project witness on the selected
+instance.
 
 Native registrations use `nativeExecution` and `nativeEffect`: the core fences
 independent backends before invocation, adapters repeat the fence at I/O, and
@@ -330,24 +412,35 @@ persistence. Opencode is one backend; core services accept any `Harness`.
 Root `main.ts` selects the backend/content buffers, resolves layered config and
 web assets, and owns process signals. Root `application.ts` supplies the shipped
 store migrations and feature registrations through
-`startApplication(cfg, backend, staticRoot)`. External-backend fixtures use that
-same composition. Its optional fourth `{ upgrade(store) }` port runs after the
-user-data schemas are composed and before feature construction/backend startup.
-Main injects the native codec into the application-owned atomic beta.1 reference
-upgrade; alternate backends need not supply it. The schema runner stays
-SQL-only. Subprocess fixtures launch `main.ts` directly.
-`startCore({ cfg, backend, store, prefs, rpc, staticRoot })` starts that backend
-and the application's reflective Pathfinder HTTP/WS service. Its `CoreServer`
-exposes `server`, `backend`, `index`, `connections` and `stop()`. Stop closes
-connections, stops the backend, shuts down HTTP and closes the store; the
-application owns this lifetime.
+`startApplication(cfg, instances, staticRoot)`. External-backend fixtures use
+that same composition with `InstanceRegistry.standalone(backend)`. The registry
+holds descriptors and runtimes; shipped boot still selects only
+`instances.default`. A runtime's generation and startup status describe the
+adapter lifetime, not the native connection. The optional fourth `{ upgrades }`
+list runs in order after the user-data schemas are composed and before feature
+construction/backend startup. Only the registered instance that owns a
+transition, running its target kind, can run that upgrade. Plugin storage uses
+the instance ID; existing instances keep their frozen kind-based namespaces
+without rewriting their stored keys. Main injects the native codec into the
+application-owned atomic beta.1 reference upgrade; alternate backends need not
+supply it. The schema runner stays SQL-only. Subprocess fixtures launch
+`main.ts` directly.
+`startCore({ cfg, instances, store, prefs, rpc, staticRoot })` starts that
+backend and the application's reflective Pathfinder HTTP/WS service. Its
+`CoreServer` exposes `server`, `instances`, the default `backend` projection,
+`index`, `ownership`, `connections` and `stop()`. Stop closes connections, stops
+the backend, shuts down HTTP and closes the store; the application owns this
+lifetime.
 
-Acquisition rolls back on auth, backend or listener failure. Feature sources,
-index/prefs/source subscriptions, backend, HTTP listener and store are each
-released even when another cleanup fails; startup and cleanup causes are
-retained. Concurrent stop calls join one idempotent teardown. Connections
-release timers and subscriptions immediately and cannot rearm them from a late
-RPC completion.
+Before handoff to `startCore`, application owns the store, frame sources and
+instance resources (including any host V2 upgrade worker). Acquisition is
+recorded before it is attempted, so partial startup still rolls back. After
+handoff, core owns those resources even if the HTTP bind or adapter start fails.
+Feature sources, index/prefs/source subscriptions, backend, HTTP listener and
+store are each released even when another cleanup fails; startup and cleanup
+causes are retained. Concurrent stop calls join one idempotent teardown.
+Connections release timers and subscriptions immediately and cannot rearm them
+from a late RPC completion.
 
 The listener is reserved before backend startup and admits routes only after
 startup completes. Signals installed by the process root cancel startup as well
@@ -360,9 +453,16 @@ levelled output owner, filtering cancellation and repeated failure objects.
 event types emit once at debug, with counts available on the adapter.
 
 `RpcRegistry(backend, store)` dispatches registered methods and gives handlers
-`RpcContext` (`harness`, `store`, authoritative `sessionDirectory(id)` and
-`sessionDirectories(ids,signal?)`). Both identity paths use the harness's narrow
-`identities` port rather than decorating session bodies. Collection mutation
+`RpcContext` (`harness`, `store`, `sessionReads`, authoritative
+`sessionDirectory(id)` and `sessionDirectories(ids,signal?)`). Session reads use
+the durable ownership map and resolve capabilities on that owner. Identity
+batches use the narrow `identities` port once per owner and reassemble in input
+order. The sole legacy adapter can prove an unadmitted identity with its native
+read during startup; with several instances an unadmitted key is never probed.
+Socket counts park until admission, and disconnect releases the bound owner.
+Exact-directory pages merge active sources by descending update time and ID,
+retaining each native continuation. Parent pages stay on the parent's owner;
+one-source pages keep the native cursor and generation. Collection mutation
 validation deduplicates and reads one batch; missing identities reject only
 after a successful authoritative read. Waiting releases interactive pressure and
 read cancellation reaches that same validation. Task ownership is revalidated in
@@ -375,30 +475,33 @@ Validators still accept untrusted wire objects and may return their own parsed
 representation; that representation types the handler's input.
 
 `registerSessions`, `registerPrefs` and `registerFrecency` provide core and
-store features; prefs/frecency take their store as a third argument. Optional
-`registerPrompt`, `registerShell`, `registerCommands`, `registerHistory`,
-`registerFiles`, `registerAgents`, `registerModels`, `registerUsage`,
-`registerResources`, `registerPermissions`, `registerQuestions` and
-`registerRevert` register only when their backend capability exists. Registry
-machinery never composes those features; `application.ts` does. `prefsOptions`
-and `frecencyOptions` retain OTK preference/path validation. `agents.list` keeps
-mention-list behavior by default and accepts optional boolean `primary` for the
-essential agent-cycle command. The neutral agents capability receives that
-optional selection; the native backend excludes hidden agents and selects
-primary/all agents for cycling, or subagent/all agents for mentions.
+store features; prefs/frecency take their store as a third argument. Shipped
+session capability methods register once and select the session's owner at
+execution. The singleton retains the existing optional method surface. With
+several instances a missing target capability rejects without consulting other
+ports. `sessionTarget` borrows the harness and admission for the same lifetime;
+a mutation proves an unadmitted singleton ID through its narrow identity port
+before fencing dispatch. Recovery uses that durable session claim, not the view
+or default harness. Registry machinery never composes those features;
+`application.ts` does. `prefsOptions` and `frecencyOptions` retain OTK
+preference/path validation. `agents.list` keeps mention-list behavior by default
+and accepts optional boolean `primary` for the essential agent-cycle command.
+The neutral agents capability receives that optional selection; the native
+backend excludes hidden agents and selects primary/all agents for cycling, or
+subagent/all agents for mentions.
 
 `models.list` validates a session ID and delegates to the optional models
 capability. Its catalog and agent metadata are neutral protocol shapes; native
 provider/config requests and credential filtering belong to the adapter.
 
-`registerSessionActions` contributes `session.rename` only when the optional
-`sessionActions` capability is present. It validates the session ID and a
-trimmed 1–200-character title, then forwards to that capability. Application
-composition selects this feature alongside the existing session registrations.
-It also contributes validated `session.delete` through `sessionActions.remove`.
-Authoritative deletion publishes a retained tombstone, preserving task
-membership. Explicit index eviction never mutates tasks. Removing a deleted
-member is a separate idempotent user-metadata operation.
+`registerSessionActions` requires `sessionActions` on the session's owner for
+`session.rename`. It validates the session ID and a trimmed 1–200-character
+title, then forwards to that capability. Application composition selects this
+feature alongside the existing session registrations. It also contributes
+validated `session.delete` through `sessionActions.remove`. Authoritative
+deletion publishes a retained tombstone, preserving task membership. Explicit
+index eviction never mutates tasks. Removing a deleted member is a separate
+idempotent user-metadata operation.
 
 `session.fork` validates its optional inclusive `through` message and activates
 the returned session's project through the same creation bookkeeping port as
@@ -481,8 +584,15 @@ unconfigured. Restart reads the same committed `auth.toml` through config.
 `Connections`, `IndexStore`, `serve`, `staticResponse`, `promptParts`, `object`
 and `text` are shared core implementation helpers. `IndexStore` extends the
 harness-neutral `SessionIndex` owner and adds wire revisions/batching. Core
-passes that same owner in the backend sink, so directory, family, attention and
-transport reads share one authoritative metadata index.
+binds the instance ID and generation into the backend sink and lends it a scoped
+view of that same store. Native session publications, digest publications and
+creation results must agree with the first durable owner before observing
+changes. A native parent link claims both ends together. A conflicting row or
+retired generation cannot reach the shared index or transport. Metadata resets
+remain upserts; neither eviction nor a tombstone relinquishes a claim. Ownership
+is durable in the user database, not the rebuildable digest store. Legacy
+installs learn ownership from native publications, not ID prefixes or stored
+references.
 
 Index snapshots establish publication boundaries: already-counted queued writes
 are delivered before a replacement baseline, never replayed after it. Hello
@@ -497,8 +607,15 @@ application composition accepting a backend, config and asset directory:
 
 ```ts
 import type { Harness } from "@otk/harness";
-import { OtkDb, Prefs, prefsMigrations } from "@otk/store";
 import {
+  OtkDb,
+  Prefs,
+  prefsMigrations,
+  requestsMigrations,
+  sessionOwnersMigrations,
+} from "@otk/store";
+import {
+  InstanceRegistry,
   prefsOptions,
   readExecution,
   registerPrefs,
@@ -510,7 +627,11 @@ import {
 } from "./mod.ts";
 
 async function run(backend: Harness, cfg: ServiceConfig, staticRoot: string) {
-  const store = new OtkDb(cfg.state.path, [prefsMigrations], cfg.storage);
+  const store = new OtkDb(
+    cfg.state.path,
+    [prefsMigrations, requestsMigrations, sessionOwnersMigrations],
+    cfg.storage,
+  );
   const prefs = new Prefs(store, prefsOptions);
   const rpc = new RpcRegistry(backend, store);
   registerSessions(rpc, backend);
@@ -521,7 +642,8 @@ async function run(backend: Harness, cfg: ServiceConfig, staticRoot: string) {
     execution: readExecution(() => ({})),
     handler: (ctx, id) => ctx.sessionDirectory(id),
   });
-  return await startCore({ cfg, backend, store, prefs, rpc, staticRoot });
+  const instances = InstanceRegistry.standalone(backend);
+  return await startCore({ cfg, instances, store, prefs, rpc, staticRoot });
 }
 ```
 
@@ -576,15 +698,19 @@ UI preference state still follows authoritative broadcasts without optimistic
 copies. Invalid patches cannot partially persist. Explicit `prefs.set`
 replacement remains available for complete preference values.
 
-`PermissionFeature` is selected by application composition only for a backend
-with permissions. Its independent store holds explicit session auto-approve
+`PermissionFeature` is selected by application composition when an instance
+offers permissions. Its independent store holds explicit session auto-approve
 policies and a durable reply journal. It observes the same authoritative index
 as the backend and lists pending families on attention and enabling, including
 bootstrap/reconnect; browser subscriptions are irrelevant. Cycle-safe ancestry
 and current policy are checked immediately before each automatic Allow once.
 Manual and automatic replies share request serialization and journal intent,
 confirmation and failure; shutdown leaves unacknowledged intent unconfirmed. The
-existing permissions registration accepts this injected reply owner.
+existing permissions registration accepts this injected reply owner. Native
+policy still runs first; for pending asks the session choice wins over the
+asking session's `(instance, native project)` rule. A native reconnect fences
+only the affected instance's scan lifetimes. The journal continues using
+globally unique session IDs and stores native request IDs unchanged.
 
 The reply owner reports its own pre-dispatch refusals (missing, already answered
 or stopping) as definite rejection to the request coordinator, even after the
@@ -600,9 +726,9 @@ feature contributes `permission.auto` and paged `permission.activity`, and uses
 the existing FrameSource lifetime for authoritative `approvals` snapshots. It is
 not a global preference or a native permanent grant. Its metadata stream
 contains explicit session IDs/revision, not transcripts; activity is read on
-demand in pages of100 for the selected family. Turning a policy off and reading
-its journal remain available while the native backend is offline; enabling
-validates the session through the existing backend lookup. Enabling validates
+demand in pages of 100 for the selected family. Turning an existing policy off
+and reading its journal remain available while the native backend is offline,
+even when the identity is outside the current index window. Enabling validates
 root-only eligibility on authoritative backend metadata; helpers inherit and
 cannot acquire an explicit policy by direct RPC. Explicit index removals delete
 stored policy, including IDs outside the current window; snapshot window
@@ -611,15 +737,14 @@ optional `FrameSource.connection` hook, including the initial connecting state
 before backend startup. Automatic scans retain dirty owners while disconnected
 and run on connection readiness, not on a metadata publication that may precede
 the native client. Connection edges fence in-flight scans independently of index
-replacement. Proven-not-dispatched unavailable replies finish their journal
-intent and become eligible on the next connected edge. Explicit index
-replacement (`index.snapshot`) also clears failed-request memoization and
-re-enqueues enabled sessions, allowing unavailable replies to be retried without
-another connected edge. Actual refusals stay memoized by request fingerprint
-across connection edges; uncertain dispatched replies stay unconfirmed and
-cannot be resent. Unrelated index updates cannot repeat a failed attempt or
-journal row. Policy revisions and affected-family activity invalidations are
-separate feature-owned frames.
+replacement. Automatic dispatch belongs to the session/request identity, never
+its mutable details, an index snapshot or a location's temporary absence.
+Proven-not-dispatched unavailable replies alone may retry, after 250 ms then
+1000 ms backoff, at most three attempts total and only while connected.
+Readiness and snapshot changes cannot bypass the delay or reset the bound.
+Actual refusals stay suppressed across all publications; uncertain dispatched
+replies stay unconfirmed and cannot be resent. Policy revisions and
+affected-family activity invalidations are separate feature-owned frames.
 
 Permission activity stores application-selected `PublicFailure` facts separately
 from legacy diagnostic error text. The existing activity row shows its safe
@@ -666,17 +791,28 @@ the one browser presenter, whose copy consumes those same immutable bounds.
 
 Native directory catalog reads share the existing worker's feature-contributed
 transient read channel, scheduler turns, native I/O permission and publication
-credits. No second worker or durable catalog database is composed. Native
-configuration remains authoritative for its instance lifetime; native lifecycle
-and relevant catalog events invalidate demanded values. Only file discovery has
-a project filesystem watch. Catalog results never become digest commits or
-durable request receipts. The current compatibility RPCs borrow these services;
-protocol17 directory leases and client resources borrow those same services. The
-catalog feature selects open per-kind codecs through its local composition entry
-and publishes metadata plus bounded complete-kind chunks, never a concrete kind
-switch in transport. Generic request-owned leases remain releasable after their
-initial result is received; socket disposal releases them too. Connection scope
-hints retain their distinct connection-owned lifetime.
+credits. V1 model discovery alone borrows a distinct bounded lane of the same
+permission owner for its operator-configured companion. No second worker or
+durable catalog database is composed. Native configuration remains authoritative
+for its instance lifetime; native lifecycle and relevant catalog events
+invalidate demanded values. Only file discovery has a project filesystem watch.
+Catalog results never become digest commits or durable request receipts. The
+current compatibility RPCs borrow these services; protocol17 directory leases
+and client resources borrow those same services. The catalog feature selects
+open per-kind codecs through its local composition entry and publishes metadata
+plus bounded complete-kind chunks, never a concrete kind switch in transport.
+Generic request-owned leases remain releasable after their initial result is
+received; socket disposal releases them too. Connection scope hints retain their
+distinct connection-owned lifetime.
+
+Catalog RPCs for the selected session's directory use that session's owner.
+Pre-session pickers use placement, including when an explicit placement request
+shares the composer's directory. A watch keeps its `(instance, directory)` port
+until release. Scoped metadata and chunks carry the same instance; legacy
+singleton catalog frames are unchanged. Early model warming and reconnect follow
+the selected session's admitted instance. Startup retention hints are
+partitioned by admitted owner; only a singleton receives legacy IDs that have
+not yet been admitted.
 
 Provider-backed prompt recall and attachment batches use that same transient
 read channel. Their feature-owned readers borrow the worker's existing native
@@ -689,10 +825,18 @@ upload bytes become digest commits or durable read receipts. The layered
 `attachments` policy is injected from the complete defaults into native read and
 prompt/slash preparation; libraries do not read operator environment values or
 invent policy defaults. The shipped `history.attachments` wire/client path
-batches by original sidecar and preserves all-or-fail send preparation.
-Transient read failures retain neutral certainty across the worker boundary:
-definite input/attachment rejection completes with safe failure metadata, while
-provider unavailability remains waiting under the existing request lifecycle.
+batches by original sidecar and preserves all-or-fail send preparation. Recall
+lists merge active readers, and recalled attachment references retain the owner
+in the existing opaque part key even if another instance is added later. Raw
+legacy references are accepted only by a singleton. An unavailable origin does
+not trigger foreign native reads. Transient read failures retain neutral
+certainty across the worker boundary: definite input/attachment rejection
+completes with safe failure metadata, while provider unavailability remains
+waiting under the existing request lifecycle.
+
+Provider list, account, start and watch resolve an explicit instance, defaulting
+only for a singleton. A sign-in attempt keeps its original adapter handle,
+generation and principal regardless of later selections.
 
 Inbox hydration keeps one project/task/template/mark projection. Committed store
 deltas update its keys; ordinary visits and seen/finish writes publish only
@@ -707,8 +851,12 @@ recency. Metadata/SSE and committed marks update contributions; digest-only
 changes do no summary work. Inbox baselines include `summaries` and their
 independent revision; additive `inbox.summaries` frames publish changed
 projects. Automatic-permission coverage borrows the existing policy owner.
-Population authority is independent of supervision. Stale activity evidence
-stops counting. No row requires session metadata to render its lamp or counts.
+Population authority is independent of supervision. Native presentation,
+inventory, and activity are partitioned by instance before aggregating at the
+shared checkout. Stale activity stops counting for the affected instance only.
+Archives borrow those checkout states and qualified native repository keys;
+recorded Git remote grouping still takes precedence. No row requires session
+metadata to render its lamp or counts.
 
 Optional seed topology adds worktree leaves beneath their canonical repo. The
 summary owner preserves direct-checkout counts and deduplicates repo rollups;
@@ -721,6 +869,24 @@ borrow those scopes for task and mandatory metadata without changing native list
 or stored task identities.
 
 ## Worker-backed digest services
+
+Storage availability is process-wide and memory-only. The serving store's
+`StorageAvailability` aggregates the digest worker's status across its existing
+generation-fenced bridge. `StorageFeature` contributes a snapshot/live frame and
+a lifetime-owned bounded real-commit probe timer. The existing failure presenter
+owns one replaceable server-storage notice and a recovery notice that names the
+observation gap. Recovery re-admits known derived identities and native catalog
+reconciliation; it does not claim that missing observation was complete.
+Replacement workers inherit unresolved storage recovery and commit a real probe
+before reporting healthy; reopening alone cannot clear the parent's fault.
+
+`StorageRequests` uses volatile receipts and admission windows for reloadable
+reads, while mutations lazily persist their window and receipt atomically.
+Mutations never fall back to volatile storage. Failed local completion retains
+its durable nonterminal request without reporting success or trying to save
+another failed result. Proven storage recovery resumes that request; native
+dispatch fences still require recovery rather than redispatch. HTTP and new read
+connections therefore do not require disk writes just to observe state.
 
 Derived units carry their own pending/unavailable/known result independently of
 refresh activity. Known values retain their source witness and finality through
@@ -773,9 +939,10 @@ eight slices instead of per-row native reads.
 
 The worker's incremental DigestProgress owns scalar scope generations, bounded
 enumeration denominators, completion/queue/chunk/message counts, active work
-time and actual wait reasons. Its one-second fact stream crosses the bridge
-through a view-scoped FrameSource; it opens no progress-only SQL reader or
-history scan.
+time and actual wait reasons. One view-scoped FrameSource aggregates the
+workers' one-second streams into one row per visible scope; it opens no
+progress-only SQL reader or history scan. First-page waits park only the
+selected session owner's optional work.
 
 `core/digest/worker.ts` is an application composition root over public store,
 harness and native entries. It alone opens `digest.db` and the digest's
@@ -817,13 +984,18 @@ tombstones. Persisted unseen routing keys survive restart independently of list
 acquisition. Stop retires caller gates immediately and joins queued/waiting
 cleanup before closing the worker's single SQLite owner.
 
-The shipped composition selects this worker and passes its optional port to the
-native adapter. Catalog parts seed metadata before digest deltas; the shared
-index preserves newer live status and attention. An accepted deletion event
-crosses the generation-fenced `DigestPort.deleted` port and commits
-independently of health/inventory. Current OTK intents classify matching
-deletions; stale generations and duplicate notifications do not change the
-retained outcome.
+Each digest-enabled runtime owns its bridge, worker and derived database
+directory; the provider key still identifies the codec in that database. Host
+keeps `state/digest.db`, and Other keeps
+`state/container-digests/other/digest.db`. The composition passes the port to
+that runtime's adapter and admits its publications through the same scoped index
+as the adapter. The aggregate turn loader, inbox hydration and attention resolve
+the session owner rather than selecting by provider. Catalog parts seed metadata
+before digest deltas; the shared index preserves newer live status and
+attention. An accepted deletion event crosses the generation-fenced
+`DigestPort.deleted` port and commits independently of health/inventory. Current
+OTK intents classify matching deletions; stale generations and duplicate
+notifications do not change the retained outcome.
 
 The bridge coalesces accepted deletion identities and admits one bounded batch
 at a time, retaining them across worker retries. It restores current logical

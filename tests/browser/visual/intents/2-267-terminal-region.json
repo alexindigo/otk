@@ -1,0 +1,11 @@
+{
+  "issue": "2.267 / D134",
+  "frames": {
+    "cta-terminal-run@1280": {
+      "composer-terminal": {
+        "expect": "Measure and name the composer terminal button separately from the Run action, with no change to its paint.",
+        "rects": [[1023, 741, 28, 28]]
+      }
+    }
+  }
+}

@@ -17,6 +17,11 @@ Deno.test("code revert and archive contributions require independent capabilitie
   const revert: SessionRevert = {
     state: {},
     matches: () => true,
+    ready: () => undefined,
+    confirm: () => Promise.resolve(),
+    cancel() {},
+    retry: () => Promise.resolve(),
+    dismiss() {},
     revertTo: (id, code) => {
       calls.push([id, code]);
       return Promise.resolve();
@@ -35,7 +40,7 @@ Deno.test("code revert and archive contributions require independent capabilitie
     remove: () => Promise.resolve(true),
     working: () => false,
     helpers: () => 0,
-    fork: () => Promise.resolve(),
+    confirmFork: () => Promise.resolve(),
     revert,
     revertAvailable: (_target, capability) =>
       capability === "revert" || available,
@@ -54,11 +59,11 @@ Deno.test("code revert and archive contributions require independent capabilitie
     });
   const session = () =>
     commands.contextActions({ kind: "session", data: target });
-  assertEquals(prompt().map((c) => c.title), ["Revert to here"]);
+  assertEquals(prompt().map((c) => c.title), ["Revert from here"]);
   assertEquals(session().some((c) => c.id === "session.archive"), false);
   available = true;
   assertEquals(prompt().map((c) => c.title), [
-    "Revert to here",
+    "Revert from here",
     "Revert code changes",
   ]);
   await commands.runContext(
@@ -95,12 +100,17 @@ Deno.test("pending Restore has one descriptive registry action for palette, slas
     working: () => false,
     helpers: () => 0,
     remove: () => Promise.resolve(true),
-    fork: () => Promise.resolve(),
+    confirmFork: () => Promise.resolve(),
     rolledBack: () => pending,
     revertAvailable: () => true,
     revert: {
       state: {},
       matches: () => true,
+      ready: () => undefined,
+      confirm: () => Promise.resolve(),
+      cancel() {},
+      retry: () => Promise.resolve(),
+      dismiss() {},
       revertTo: () => Promise.resolve(),
       undo: () => Promise.resolve(),
       redo: () => Promise.resolve(),
@@ -154,7 +164,7 @@ for (
       helpers: () => helpers,
       remove: () => Promise.resolve(true),
       current: () => undefined,
-      fork: () => Promise.resolve(),
+      confirmFork: () => Promise.resolve(),
     });
     try {
       const actions = commands.contextActions({
@@ -180,7 +190,6 @@ Deno.test("session context transitions: current-place no-ops vanish, background 
   const commands = new CommandHub();
   const target = { sidecarId: "one", sessionID: "same" };
   let current: Selection | undefined = target,
-    inTask = false,
     exists = true,
     connected = true;
   const effects: unknown[] = [];
@@ -188,27 +197,25 @@ Deno.test("session context transitions: current-place no-ops vanish, background 
     current: () => current,
     exists: () => exists,
     connected: () => connected,
-    inTask: () => inTask,
     open: (value) => {
       current = value;
       effects.push(["open", value]);
       return true;
     },
-    pin: (value) => {
-      current = value;
-      inTask = true;
-      effects.push(["task", value]);
-      return Promise.resolve(true);
-    },
     close: (value = current) => {
       effects.push(["close", value]);
+      return Promise.resolve(true);
+    },
+    hasNested: () => true,
+    closeNested: (value) => {
+      effects.push(["close nested", value]);
       return Promise.resolve(true);
     },
   });
   const items = () =>
     commands.contextActions({ kind: "session", data: target });
   const titles = () => items().map((item) => item.title);
-  assertEquals(titles(), ["Pin as task", "Close session"]);
+  assertEquals(titles(), ["Close session"]);
   assertEquals(
     commands.contextActions({ kind: "session", data: undefined }),
     [],
@@ -218,22 +225,22 @@ Deno.test("session context transitions: current-place no-ops vanish, background 
     "Close session",
   );
   await commands.runContext(items()[0]);
-  assertEquals(effects, [["task", target]]);
+  assertEquals(effects, [["close", target]]);
   assertEquals(titles(), ["Close session"]);
   current = { sidecarId: "one", sessionID: "other" };
-  assertEquals(titles(), ["Open", "Open as task", "Close session"]);
-  const [open, task] = items();
+  assertEquals(titles(), ["Open", "Close session"]);
+  const [open] = items();
   await commands.runContext(open);
   assertEquals(current, target);
   assertEquals(titles(), ["Close session"]);
   await assertRejects(
-    () => commands.runContext(task),
+    () => commands.runContext(open),
     Error,
     "no longer available",
   );
   // Same session ID on another sidecar is not the same place.
   current = { sidecarId: "two", sessionID: "same" };
-  assertEquals(titles(), ["Open", "Open as task", "Close session"]);
+  assertEquals(titles(), ["Open", "Close session"]);
   connected = false;
   assertEquals(titles(), ["Open"]);
   exists = false;
@@ -241,13 +248,21 @@ Deno.test("session context transitions: current-place no-ops vanish, background 
   exists = connected = true;
   current = target;
   // Visible controls can still re-select, independently of context projection.
-  await commands.run("session.preview", target);
+  await commands.run("session.open-target", target);
   assertEquals(effects.at(-1), ["open", target]);
   assertEquals(titles(), ["Close session"]);
   await commands.runContext(
     items().find((item) => item.title === "Close session")!,
   );
   assertEquals(effects.at(-1), ["close", target]);
+  const row = { ...target, origin: "row" };
+  const menu = commands.contextActions({ kind: "session", data: row });
+  assertEquals(menu.map((item) => item.title), [
+    "Close session",
+    "Close All Nested Sessions",
+  ]);
+  await commands.runContext(menu[1]);
+  assertEquals(effects.at(-1), ["close nested", row]);
   release();
   assertEquals(items(), []);
 });
@@ -269,7 +284,7 @@ Deno.test("fork commands share availability and capture complete reply boundarie
     remove: () => Promise.resolve(true),
     working: () => false,
     helpers: () => 0,
-    fork: (target, through) => {
+    confirmFork: (target, through) => {
       calls.push([target, through]);
       return Promise.resolve();
     },
@@ -286,7 +301,14 @@ Deno.test("fork commands share availability and capture complete reply boundarie
     await commands.runContext(
       commands.contextActions({ kind: "reply", data })[0],
     );
-    assertEquals(calls, [[{ sidecarId: "one", sessionID: "source" }, "last"]]);
+    assertEquals(calls, [[
+      { sidecarId: "one", sessionID: "source" },
+      { messageID: "first", lastID: "last" },
+    ]]);
+    assertEquals(
+      commands.contextActions({ kind: "reply", data: { ...data, lastID: "" } }),
+      [],
+    );
     await commands.run("session.fork");
     assertEquals(calls.at(-1), [target, undefined]);
     available = false;
