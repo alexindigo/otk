@@ -11,14 +11,16 @@ export interface Script {
   delay?: number;
   tool?: { name: string; input: Record<string, unknown> };
 }
+type QueuedScript = Script & {
+  /** Held before the step emits anything, its tool call included. */
+  start?: Promise<void>;
+  finish?: Promise<void>;
+  beforeChunk?: (index: number) => Promise<void>;
+  setup?: { request?: Record<string, unknown> };
+};
 export class FakeLlm {
   readonly requests: Record<string, unknown>[] = [];
-  #queue: (Script & {
-    /** Held before the step emits anything, its tool call included. */
-    start?: Promise<void>;
-    finish?: Promise<void>;
-    beforeChunk?: (index: number) => Promise<void>;
-  })[] = [];
+  #queue: QueuedScript[] = [];
   #holds = new Set<() => void>();
   #active = 0;
   #strict = false;
@@ -31,7 +33,15 @@ export class FakeLlm {
   }
   recordRequests(path: string): void {
     this.#requestLog = path;
-    Deno.writeTextFileSync(path, JSON.stringify(this.requests, null, 2));
+    this.#writeRequests();
+  }
+  #writeRequests(): void {
+    if (this.#requestLog) {
+      Deno.writeTextFileSync(
+        this.#requestLog,
+        JSON.stringify(this.requests, null, 2),
+      );
+    }
   }
   get pending(): number {
     return this.#queue.length;
@@ -64,12 +74,7 @@ export class FakeLlm {
         }
         const body = await request.json();
         this.requests.push(body);
-        if (this.#requestLog) {
-          Deno.writeTextFileSync(
-            this.#requestLog,
-            JSON.stringify(this.requests, null, 2),
-          );
-        }
+        this.#writeRequests();
         // Native title generation owns a separate reply on both protocols.
         // Match its instructions, never the user's ordinary prompt content.
         const titleRequest = body.messages?.some((
@@ -100,13 +105,12 @@ export class FakeLlm {
         if (this.#strict && streamed && index < 0) {
           this.#unexpected++;
         }
-        const script: Script & {
-          start?: Promise<void>;
-          finish?: Promise<void>;
-          beforeChunk?: (index: number) => Promise<void>;
-        } = streamed
-          ? index >= 0 ? this.#queue.splice(index, 1)[0] : this.#fallback
-          : { chunks: ["OTK session"] };
+        const queued = streamed && index >= 0
+          ? this.#queue.splice(index, 1)[0]
+          : undefined;
+        if (queued?.setup) queued.setup.request = body;
+        const script: QueuedScript = queued ??
+          (streamed ? this.#fallback : { chunks: ["OTK session"] });
         const id = `chatcmpl-${crypto.randomUUID()}`;
         if (script.failure) {
           await script.finish;
@@ -250,6 +254,31 @@ export class FakeLlm {
   }
   queue(...scripts: Script[]): void {
     this.#queue.push(...scripts);
+  }
+  /** A targeted fixture script owns only its queue entry and consuming request. */
+  queueSetup(script: Script & { forPrompt: string }): {
+    readonly consumed: boolean;
+    dispose(): void;
+  } {
+    const setup: NonNullable<QueuedScript["setup"]> = {};
+    const entry = { ...script, setup };
+    this.#queue.push(entry);
+    return {
+      get consumed() {
+        return setup.request !== undefined;
+      },
+      dispose: () => {
+        const queued = this.#queue.indexOf(entry);
+        if (queued >= 0) this.#queue.splice(queued, 1);
+        const recorded = setup.request
+          ? this.requests.indexOf(setup.request)
+          : -1;
+        if (recorded >= 0) {
+          this.requests.splice(recorded, 1);
+          this.#writeRequests();
+        }
+      },
+    };
   }
   /** Keep a real reply active until its consumer has exercised the busy state. */
   queueHeld(script: Script): { release(): void } {
