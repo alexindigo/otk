@@ -8,6 +8,7 @@ import {
   type ProviderIntegration,
   type ProviderMethod,
   type ProvidersCapability,
+  type ProviderStart,
 } from "@otk/protocol";
 import type { V2Client } from "./client.ts";
 import {
@@ -202,18 +203,7 @@ export class V2Providers implements ProvidersCapability {
         return null;
       }
       if (input.kind === "external") {
-        if (
-          !(input.signIn &&
-            await this.hasExternalReference(input, operation?.signal))
-        ) {
-          await client.effect((api) =>
-            api.integration.connect.external({
-              ...target,
-              methodID: input.methodID,
-              answer: input.answer,
-            }), operation);
-        }
-        this.changed();
+        await this.connectExternal(client, input, operation);
         return null;
       }
       const args = { ...target, methodID: input.methodID };
@@ -307,25 +297,30 @@ export class V2Providers implements ProvidersCapability {
         cancel,
       };
     });
-  async hasExternalReference(
-    input: Extract<import("@otk/protocol").ProviderStart, { kind: "external" }>,
-    signal?: AbortSignal,
-  ): Promise<boolean> {
-    if (!isClaudeExternal(input.integrationID, input.methodID)) return false;
-    const { data } = await this.client().read(
-      (api) =>
-        api.integration.get({
-          integrationID: input.integrationID,
-          location: input.directory
-            ? { directory: input.directory }
-            : undefined,
-        }),
-      signal,
-      "interactive",
-    );
-    return data.connections.some((row) =>
-      row.type === "credential" && row.method === "external"
-    );
+  private async connectExternal(
+    client: V2Client,
+    input: Extract<ProviderStart, { kind: "external" }>,
+    operation?: OperationContext,
+  ): Promise<void> {
+    if (isClaudeExternal(input.integrationID, input.methodID)) {
+      // Opening the login terminal must not tell OpenCode to check the login.
+      if (input.signIn) return;
+      const status = claudeExternalSource(this.claude, operation?.signal);
+      const source = await (operation?.wait?.(status) ?? status);
+      if (source.state !== "signed-in") {
+        throw new OperationFailure("rejected", "providers.external", undefined);
+      }
+    }
+    // V2 re-probes on Credential.Switched. Activating an already-active
+    // reference is a no-op; connect creates and activates a fresh reference.
+    await client.effect((api) =>
+      api.integration.connect.external({
+        integrationID: input.integrationID,
+        location: input.directory ? { directory: input.directory } : undefined,
+        methodID: input.methodID,
+        answer: input.answer,
+      }), operation);
+    this.changed();
   }
   account: ProvidersCapability["account"] = (input, operation) =>
     safe(async () => {

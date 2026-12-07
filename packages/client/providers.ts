@@ -230,6 +230,7 @@ interface AttemptView {
   pending: boolean;
   attempt?: ProviderAttemptInfo;
   terminal?: SignInTerminal;
+  externalConnected?: true;
   phase: "idle" | "waiting" | "complete" | "failed" | "expired";
 }
 export interface ProviderSignIn {
@@ -259,6 +260,8 @@ function createProviderSignIn(
   let start:
     | Operation<ProviderStartResult>
     | undefined;
+  let finish: Operation<ProviderStartResult> | undefined;
+  let terminalInput: Extract<ProviderStart, { kind: "external" }> | undefined;
   let id: string | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let externalTimer: ReturnType<typeof setTimeout> | undefined;
@@ -276,17 +279,57 @@ function createProviderSignIn(
     const live = integration.methods.find((item) =>
       item.kind === "external" && item.id === method.id
     );
-    return externalProviderView(
+    const view = externalProviderView(
       live?.kind === "external" ? live : method,
       integration,
       store.state.terminal,
     );
+    return store.state.terminal && !store.state.externalConnected
+      ? { ...view, complete: false }
+      : view;
   }
   function externalSignedIn(methodID: string): boolean {
     return externalIntegration()?.methods.some((method) =>
       method.kind === "external" && method.id === methodID &&
       method.source?.state === "signed-in"
     ) === true;
+  }
+  async function finishExternalSignIn(methodID: string) {
+    const input = terminalInput;
+    if (
+      input?.methodID !== methodID || finish || store.state.externalConnected
+    ) {
+      return;
+    }
+    await run("providers.start", async () => {
+      const request = rpc.start("providers.start", {
+        ...target,
+        kind: "external",
+        methodID: input.methodID,
+        answer: input.answer,
+      });
+      finish = request;
+      try {
+        await request.result;
+        if (controller.signal.aborted) return;
+        store.update((state) => {
+          state.externalConnected = true;
+        });
+        changed();
+      } catch (cause) {
+        if (controller.signal.aborted) return;
+        if (id) cancel(id);
+        id = undefined;
+        terminalInput = undefined;
+        store.update((state) => {
+          delete state.terminal;
+        });
+        throw cause;
+      } finally {
+        request.release();
+        finish = undefined;
+      }
+    });
   }
   function watchExternal(methodID?: string): void {
     if (methodID === externalMethod) return;
@@ -297,15 +340,17 @@ function createProviderSignIn(
     async function checkExternal() {
       if (
         controller.signal.aborted || generation !== externalGeneration ||
-        !methodID || externalSignedIn(methodID)
+        !methodID
       ) return;
-      await external!.list.refresh(true);
-      if (
-        generation === externalGeneration && !controller.signal.aborted &&
-        !externalSignedIn(methodID)
-      ) {
-        externalTimer = setTimeout(checkExternal, 1_500);
+      if (!externalSignedIn(methodID)) await external!.list.refresh(true);
+      if (generation !== externalGeneration || controller.signal.aborted) {
+        return;
       }
+      if (externalSignedIn(methodID) && !store.state.pending) {
+        await finishExternalSignIn(methodID);
+        return;
+      }
+      externalTimer = setTimeout(checkExternal, 1_500);
     }
     externalTimer = setTimeout(checkExternal, 1_500);
   }
@@ -396,6 +441,7 @@ function createProviderSignIn(
         }
         if (result?.info.kind === "terminal") {
           id = result.id;
+          if (input.kind === "external") terminalInput = input;
           const terminal = result.info.terminal;
           store.update((s) => {
             s.terminal = terminal;
@@ -429,6 +475,7 @@ function createProviderSignIn(
       controller.abort();
       if (id) cancel(id);
       start?.release();
+      finish?.release();
     },
   };
 }
