@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { StorageState } from "@otk/protocol";
 import { setTextSize } from "../../pages/text-size.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -19,6 +20,11 @@ test.describe("composer notice inset", () => {
     await openSession(state, page, session.id);
     const stack = page.getByRole("region", { name: "Notifications" });
     const plainReason = "The destination cannot be opened without access";
+    // A real healthy snapshot can otherwise withdraw the injected failure.
+    frames.hold((frame) =>
+      frame.t === "storage" &&
+      (frame.state as StorageState).degraded === false
+    );
     frames.fault({
       t: "storage",
       state: {
@@ -47,6 +53,7 @@ test.describe("composer notice inset", () => {
       animations: "disabled",
     });
     await notice.getByRole("button", dismiss).click();
+    await expect(notice).toHaveCount(0);
 
     const reason = "Could not read the observation journal";
     frames.fault({
@@ -58,6 +65,25 @@ test.describe("composer notice inset", () => {
       hasText: reason,
     });
     await expect(failure.getByText(reason, { exact: true })).toBeVisible();
+    // Use the next error as a witness that recovery leaves other notices alone.
+    const cards = stack.locator(".otk-toast");
+    const beforeRecovery = await cards.evaluateAll((nodes) =>
+      nodes.map((node) => node.getAttribute("data-note"))
+    );
+    frames.release();
+    // Recover the injected gap even if no healthy snapshot raced this run.
+    frames.fault({ t: "storage", state: { degraded: false, gap: 1 } });
+    const sent = frames.sent.length;
+    frames.fault({ t: "ping" });
+    await expect.poll(() =>
+      frames.sent.slice(sent).some(({ frame }) => frame.t === "pong")
+    ).toBe(true);
+    expect(
+      await cards.evaluateAll((nodes) =>
+        nodes.map((node) => node.getAttribute("data-note"))
+      ),
+    ).toEqual(beforeRecovery);
+    await expect(notice).toHaveCount(0);
     const diagnostic = { exact: true };
     await expect(failure.getByText("Diagnostic ID", diagnostic)).toHaveCount(0);
     await failure.getByRole("button", details).click();
