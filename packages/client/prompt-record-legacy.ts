@@ -18,6 +18,9 @@ import type { Selection } from "./session.ts";
 export interface LegacySend {
   id: string;
   messageID?: string;
+  /** Whether the older version handed it on (to OTK or native). */
+  attempted?: boolean;
+  forwarded?: boolean;
   prompt?: Pick<PromptInput, "parts" | "agent" | "model" | "variant">;
   entry?: Pick<PendingSend, "message">;
 }
@@ -68,6 +71,13 @@ export function legacySendDraft(send: LegacySend): Draft | undefined {
   return recalledPromptDraft([{ parts }], new Set());
 }
 
+/** Whether the older version recorded that this send never left the
+ * browser. Only then is it safe to hand over again (addendum 6); without the
+ * record it may have reached native. */
+export function legacySendUnattempted(send: LegacySend): boolean {
+  return send.attempted === false && send.forwarded !== true;
+}
+
 /** Hand one older send to the prompt owner. A send that never got a native
  * identity gets a fresh one: its evidence is absence, so it comes back with
  * Edit. False when there is nothing to keep or the owner already has it. */
@@ -83,7 +93,7 @@ export function adoptLegacySend(
     session: sessionKey(target.sidecarId, target.sessionID),
     phase: "sending",
     content,
-  });
+  }, { attempted: !legacySendUnattempted(send) });
 }
 
 /** The reload owners for the keys an older version saved sends under. They

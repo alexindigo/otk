@@ -31,6 +31,7 @@ import {
   type Disclosures,
   type DraftRecovery,
   type Drafts,
+  durableSends,
   type DurableStore,
   type InputGuard,
   keyedReload,
@@ -464,6 +465,10 @@ export function createShellState(
     savePrompts(records) {
       reload.writeInput("prompts", records);
     },
+    durablePrompts: durableSends(
+      browserStorage("localStorage"),
+      `otk.held-sends.v1:${o.api.href}:`,
+    ),
     unavailable(file) {
       navigation.fail(
         new RequestFailure({

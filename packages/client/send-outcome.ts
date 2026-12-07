@@ -91,3 +91,77 @@ export function requireCommittedSend(outcome: SendOutcome): void {
       : {}),
   });
 }
+
+/** Request failures that leave a held Send pending: its request window
+ * expired, the server asked for the input again, or the outcome is unknown
+ * or temporarily unavailable. */
+const recoverableCodes = new Set(["request.expired", "request.input-required"]);
+
+/** An authoritative, terminal refusal of a held Send, in plain words; or
+ * nothing when the Send stays pending under its own identity (addendum 6).
+ * Transport loss and anything without a structured verdict stay pending. */
+export function terminalRefusal(cause: unknown): string | undefined {
+  if (isCancellation(cause)) return "Sending was cancelled.";
+  if (!(cause instanceof RequestFailure)) return;
+  const failure = cause.failure;
+  if (
+    recoverableCodes.has(failure.code) || failure.retry === "same-intent" ||
+    failure.facts?.outcome === "unknown" ||
+    failure.facts?.outcome === "unavailable"
+  ) return;
+  return failure.facts?.reason?.trim() || "OTK refused this message.";
+}
+
+const unprovenEarlierSend =
+  "OTK can't tell whether opencode received this earlier message. Edit to send it again.";
+
+/** What restored storage evidence means for a Send this browser holds.
+ * `current` defers to the ledger's own record. */
+export function heldSendEvidence(
+  evidence: import("@otk/protocol").StorageReconcileState | undefined,
+  legacy: boolean,
+  unattempted = false,
+): "current" | true | "absent" | { notSent: string } {
+  switch (evidence?.state) {
+    case "current":
+      return evidence.outbox?.state.phase === "withdrawn"
+        ? { notSent: "Recalled before it was sent." }
+        : "current";
+    case "settled":
+      return true;
+    case "refused":
+      return { notSent: "OTK refused this message." };
+    default:
+      // An older version's attempted send is never sent again, even when
+      // native shows it absent: a request in flight could still land. Its
+      // input stays here for Edit. One it never handed on, native does not
+      // have, is held like any other Send.
+      return legacy && !unattempted
+        ? { notSent: unprovenEarlierSend }
+        : "absent";
+  }
+}
+
+/** Whether a failed live Send ends as Not sent, and why (addendum 6). After
+ * the wire only a terminal refusal ends it. Before the wire a local
+ * preparation error does (an attachment to attach again, browser storage),
+ * unless the server is simply unreachable or the request layer gave no
+ * terminal verdict: then the Send stays held for the pump. */
+export function sendFailure(
+  cause: unknown,
+  dispatched: boolean,
+  connected: boolean,
+): string | undefined {
+  const refusal = terminalRefusal(cause);
+  if (refusal !== undefined) return refusal;
+  if (dispatched || !connected || cause instanceof RequestFailure) return;
+  return cause instanceof Error && cause.message.trim()
+    ? cause.message
+    : "This message could not be prepared to send.";
+}
+
+/** The wait before the pump retries a held Send again; a new welcome resets
+ * it. */
+export function retryDelay(attempts: number): number {
+  return Math.min(30_000, 1000 * 2 ** Math.max(0, attempts - 1));
+}
