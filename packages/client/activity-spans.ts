@@ -64,13 +64,29 @@ function summary(
   failures = false,
 ): string {
   if (failures) {
-    const count = ids.filter((id) => {
-      return replies[id].message.parts.some((part) =>
-        part.kind === "external" &&
-        (!!part.failure || part.activity?.tone === "error")
-      );
-    }).length;
-    return count ? `${count} failed` : "";
+    let failed = 0, notStarted = 0;
+    for (const id of ids) {
+      const parts = replies[id].message.parts;
+      if (
+        parts.some((part) =>
+          part.kind === "external" && !!part.failure?.facts?.helperStart
+        )
+      ) notStarted++;
+      else if (
+        parts.some((part) =>
+          part.kind === "external" &&
+          (!!part.failure || part.activity?.tone === "error")
+        )
+      ) failed++;
+    }
+    return [
+      notStarted
+        ? `${notStarted} ${
+          notStarted === 1 ? "helper" : "helpers"
+        } couldn't start`
+        : "",
+      failed ? `${failed} failed` : "",
+    ].filter(Boolean).join(", ");
   }
   const counts = new Map<
     string,

@@ -6,6 +6,7 @@ import {
   type PublicFailure,
   publicFailureReason,
 } from "@otk/protocol";
+import { helperResultFailure } from "@otk/harness";
 
 /** V2 owns both tagged HTTP errors and legacy named errors from config. Raw
  * response/config bodies remain diagnostic, not Source or public record data. */
@@ -82,19 +83,16 @@ export function helperFailure(
   sessionID: string | undefined,
   label: string | undefined,
   recordID: string,
+  agent?: string,
 ): PublicFailure {
-  const facts = requestFailureFacts(cause);
-  return {
-    code: "helper.failure",
-    retry: "none",
-    diagnosticID: `helper/${recordID}`,
-    facts: {
-      actionLabel: "Running helper",
-      target: { sessionID, label },
-      recovery: "Open the helper to retry it.",
-      ...facts,
-    },
-  };
+  return helperResultFailure(
+    requestFailureFacts(cause),
+    recordID,
+    sessionID,
+    label,
+    cause,
+    agent,
+  );
 }
 /** Scalar terminal acquisition uses the same public native-cause codec as events. */
 export function terminalFailure(

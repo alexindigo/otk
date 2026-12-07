@@ -26,7 +26,7 @@ import { BoundDisclosure, useDisclosure } from "../Disclosure.tsx";
 export function RecordRow(props: PartProps): import("solid-js").Element {
   const session = useOptionalSessionPorts();
   const identity = useContentIdentity();
-  const failure = () => recordFailure(props.part, identity);
+  const failure = () => recordFailure(props.part, identity, session);
   const activity = () =>
     props.part.kind === "external" ? props.part.activity : undefined;
   const identify = transcriptDisclosureIdentity();

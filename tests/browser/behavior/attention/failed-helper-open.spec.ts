@@ -46,7 +46,7 @@ test("attention.failed-helper-preview-identifies-and-opens-session", {
   const card = await preview(page, anchor);
   await expect(anchor).toHaveText("Open helper");
   await expect(anchor).toHaveAccessibleName(`Open helper session: ${title}`);
-  await expect(row).toContainText("Open the helper to retry it.");
+  await expect(row).not.toContainText("Open the helper to retry it.");
   await expect(card).toContainText("Opens the helper's session");
   await expect(card.locator("dt", { hasText: /^Agent$/ }).locator("+ dd"))
     .toHaveText(child.startsWith("opcv2-") ? "explore" : "general");
