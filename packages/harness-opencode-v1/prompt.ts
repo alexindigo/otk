@@ -7,6 +7,7 @@ import {
   MAX_UPLOAD_BYTES,
   type OperationContext,
   OperationFailure,
+  type PromptBlocked,
   type PromptPart,
   type PromptReceipt,
   uploadSize,
@@ -49,6 +50,17 @@ export const v1PromptDelivery: PromptDeliveryCapability = {
   shellPrompt: true,
 };
 
+/** A no-admission outcome: native runs a reply and V1 has no queue. */
+export function nativeBusy(messageID: string): PromptBlocked {
+  return { state: "blocked", messageID, blocker: "native-busy" };
+}
+
+/** Native refused the prompt because the session is busy. */
+export function refusedBusy(cause: unknown): boolean {
+  return cause instanceof OperationFailure && cause.outcome === "rejected" &&
+    cause.code === "session.busy";
+}
+
 export function prompt(
   client: Client,
   directory: Directory,
@@ -59,7 +71,7 @@ export function prompt(
     messageID: string,
     origin?: import("@otk/protocol").RequestOrigin,
   ) => void,
-  reader = new Messages(client, directory.cached),
+  reader: Messages = new Messages(client, directory.cached),
   dispatched: (sessionID: string, messageID: string) => boolean = () => false,
 ): PromptCapability {
   const pending = new Map<string, Promise<Response>>();
@@ -104,14 +116,10 @@ export function prompt(
             signal: operation?.signal,
           },
         );
+        // A reply runs: nothing is posted. Returned, never thrown, so no
+        // wrapper records it as a failure (addendum 4).
         if (status[native] && status[native].type !== "idle") {
-          throw new OperationFailure(
-            "rejected",
-            "session.busy",
-            new Error(
-              "The session began other work before the prompt could be sent.",
-            ),
-          );
+          return nativeBusy(input.messageID ?? submissionID());
         }
       }
       const origin = operation?.key.origin;
@@ -142,6 +150,10 @@ export function prompt(
       pending.set(key, request);
       try {
         await request;
+      } catch (cause) {
+        // Native's own busy refusal: it did not take the prompt.
+        if (refusedBusy(cause)) return nativeBusy(messageID);
+        throw cause;
       } finally {
         if (pending.get(key) === request) pending.delete(key);
       }

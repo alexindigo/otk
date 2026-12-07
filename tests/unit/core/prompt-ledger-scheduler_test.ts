@@ -6,8 +6,11 @@ import type {
   PromptDeliveryCapability,
 } from "@otk/protocol";
 import {
+  activityEvidence,
+  blockerCleared,
   decideDelivery,
   handedAtOnce,
+  heldBlocker,
   inFlightReason,
   inherited,
   nativeIdle,
@@ -314,4 +317,126 @@ Deno.test("a prompt behind a running shell command waits, named, on both lanes; 
     inherited({ phase: "waiting", reason: "shell-running" }),
     "shell-running",
   );
+});
+
+// Addendum 4, rule 1: a native blocker is remembered apart from the shown
+// reason, and only fresh activity evidence with an idle session clears it.
+const asking = (status: IndexMetadata["status"]) =>
+  metadata(status, {
+    attention: {
+      permissions: 1,
+      questions: 0,
+      childPermissions: 0,
+      childQuestions: 0,
+    },
+  });
+
+Deno.test("2.275: a selection blocker survives a permission ask and settle while native stays busy", () => {
+  const blocked: SchedulingRecord = {
+    ...record("a", { phase: "waiting", reason: "selection-change" }),
+    blocker: { reason: "selection-change", since: 4 },
+  };
+  // The permission ask is shown, and the blocker stays under it.
+  assertEquals(
+    decideDelivery(blocked, [], v2, {
+      ...facts(asking("busy")),
+      activityRevision: 4,
+    }),
+    { kind: "hold", reason: "waiting-for-user" },
+  );
+  // The ask settles; the shown reason was overwritten, the blocker was not.
+  const overwritten = {
+    ...blocked,
+    state: { phase: "waiting", reason: "waiting-for-user" } as LedgerState,
+  };
+  assertEquals(
+    decideDelivery(overwritten, [], v2, {
+      ...facts(metadata("busy")),
+      activityRevision: 4,
+    }),
+    { kind: "hold", reason: "selection-change" },
+  );
+  // A stale idle sample without new activity evidence does not clear it.
+  assertEquals(
+    decideDelivery(overwritten, [], v2, {
+      ...facts(metadata("idle")),
+      activityRevision: 4,
+    }),
+    { kind: "hold", reason: "selection-change" },
+  );
+  // Fresh idle evidence does.
+  assertEquals(
+    decideDelivery(overwritten, [], v2, {
+      ...facts(metadata("idle")),
+      activityRevision: 5,
+    }),
+    { kind: "hand", mode: "queue" },
+  );
+});
+
+Deno.test("a blocker also holds an explicit Steer, so a refused switch is not retried on every fact", () => {
+  const steer: SchedulingRecord = {
+    ...record("a", { phase: "waiting", reason: "selection-change" }, "steer"),
+    blocker: { reason: "selection-change", since: 0 },
+  };
+  assertEquals(
+    decideDelivery(steer, [], v2, { ...facts(helpers), activityRevision: 3 }),
+    { kind: "hold", reason: "selection-change" },
+  );
+});
+
+Deno.test("blockerCleared needs an idle session and activity since the deferral", () => {
+  const block = { reason: "selection-change" as const, since: 2 };
+  assertEquals(
+    blockerCleared(block, { metadata: metadata("idle"), activityRevision: 2 }),
+    false,
+  );
+  assertEquals(
+    blockerCleared(block, { metadata: metadata("busy"), activityRevision: 3 }),
+    false,
+  );
+  assertEquals(
+    blockerCleared(block, { metadata: metadata("idle"), activityRevision: 3 }),
+    true,
+  );
+  // Restored without a revision: a current idle level is enough.
+  assertEquals(
+    blockerCleared({ ...block, since: -1 }, { metadata: metadata("idle") }),
+    true,
+  );
+});
+
+Deno.test("heldBlocker restores a selection wait without memory as needing only idle", () => {
+  assertEquals(
+    heldBlocker(record("a", { phase: "waiting", reason: "selection-change" })),
+    { reason: "selection-change", since: -1 },
+  );
+  assertEquals(
+    heldBlocker(record("a", { phase: "waiting", reason: "waiting-for-user" })),
+    undefined,
+  );
+  const remembered = { reason: "current-reply" as const, since: 7 };
+  assertEquals(
+    heldBlocker({ ...record("a"), blocker: remembered }),
+    remembered,
+  );
+});
+
+Deno.test("activity evidence ignores attention, titles and timestamps", () => {
+  const busy = metadata("busy");
+  assertEquals(activityEvidence(asking("busy")), activityEvidence(busy));
+  assertEquals(
+    activityEvidence({ ...busy, title: "Renamed", timeUpdated: 99 }),
+    activityEvidence(busy),
+  );
+  assertEquals(
+    activityEvidence(busy) === activityEvidence(metadata("idle")),
+    false,
+  );
+  assertEquals(
+    activityEvidence(busy) ===
+      activityEvidence({ ...busy, activityAuthority: "stale" }),
+    false,
+  );
+  assertEquals(activityEvidence(undefined), "null");
 });

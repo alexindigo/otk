@@ -20,6 +20,7 @@ import {
   type OutboxInput,
   type OutboxPrompt,
   type OutboxStatus,
+  type PromptBlocked,
   promptBranchBoundary,
   type PromptDeliveryCapability,
   type PromptEvidence,
@@ -58,7 +59,12 @@ import {
   promptBranchChanged,
   sameBranchAdmission,
 } from "./branch.ts";
-import { decideDelivery, nativeIdle } from "./scheduler.ts";
+import {
+  activityEvidence,
+  decideDelivery,
+  type HandoffBlock,
+  nativeIdle,
+} from "./scheduler.ts";
 import { commandInput } from "../commands.ts";
 import { shellInput } from "../shell.ts";
 import {
@@ -206,6 +212,8 @@ function parseBranchScope(value: unknown): OutboxPrompt["branchScope"] {
   return { profile, ...(boundaryID === undefined ? {} : { boundaryID }) };
 }
 const scope = ({ sessionID }: OutboxID) => ({ sessionID });
+const blockKey = (sessionID: string, messageID: string) =>
+  `${sessionID}\n${messageID}`;
 const same = (a: LedgerState, b: LedgerState) =>
   JSON.stringify(a) === JSON.stringify(b);
 
@@ -246,7 +254,7 @@ export function handOver(
   input: OutboxInput,
   mode: "queue" | "steer" | "idle",
   operation: OperationContext,
-): Promise<PromptReceipt | SubmissionReceipt | void> {
+): Promise<PromptReceipt | SubmissionReceipt | PromptBlocked | void> {
   switch (input.kind) {
     case "command": {
       const { kind: _, afterRecall: __, ...command } = input;
@@ -264,11 +272,39 @@ export function handOver(
   }
 }
 
+/** The wait a no-admission blocker names (addendum 4). */
+export function blockedReason(blocker: PromptBlocked["blocker"]): WaitReason {
+  return blocker === "selection-needs-idle"
+    ? "selection-change"
+    : "current-reply";
+}
+
+/** Deferrals that only fresh native activity can clear. */
+export function remembersBlocker(fact: LedgerFact): fact is {
+  type: "deferred";
+  reason: "selection-change" | "current-reply";
+} {
+  return fact.type === "deferred" &&
+    (fact.reason === "selection-change" || fact.reason === "current-reply");
+}
+
+/** Native content that can clear an inbox ahead of a held record: an item
+ * left the inbox, or one was promoted into history. */
+export function inboxCleared(event: ContentOp): boolean {
+  return event.op === "message.remove" ||
+    event.op === "message.upsert" && event.message.role === "user" &&
+      !event.message.inbox;
+}
+
 /** The adapter's answer to one handoff, as a ledger fact. */
 export function receiptFact(
   messageID: string,
-  receipt: PromptReceipt | SubmissionReceipt | void,
+  receipt: PromptReceipt | SubmissionReceipt | PromptBlocked | void,
 ): LedgerFact {
+  // Proven no-admission: nothing reached native, the input stays here.
+  if (receipt?.state === "blocked") {
+    return { type: "deferred", reason: blockedReason(receipt.blocker) };
+  }
   // The adapter ran it, but native named no message: it started, and its
   // input is released. It is never offered again (D119).
   if (receipt && receipt.state === "unconfirmed") {
@@ -340,6 +376,10 @@ export class PromptLedger implements FrameSource {
   readonly #observing = new Map<string, boolean>();
   readonly #generations = new Map<string, string>();
   readonly #hydrated = new Map<string, string>();
+  /** Native blockers of held records, apart from their displayed reason. */
+  readonly #blockers = new Map<string, HandoffBlock>();
+  /** Per session: how often its native activity evidence changed. */
+  readonly #activity = new Map<string, number>();
   /** Prompts shown as Started until their session's run settles. */
   readonly #started = new Map<string, Set<string>>();
   readonly #unlisten: (() => void)[] = [];
@@ -357,6 +397,9 @@ export class PromptLedger implements FrameSource {
     for (const id of this.#store.sessions()) this.#sessions.add(id);
     // Level-triggered: every session fact re-runs the decision.
     this.#unlisten.push(index.observe((entry, previous, delta) => {
+      if (activityEvidence(entry) !== activityEvidence(previous)) {
+        this.#activityChanged(entry.id);
+      }
       if (delta || entry === previous) return;
       if (this.#sessions.has(entry.id)) this.#pulse(entry.id);
       if (this.#started.has(entry.id) && nativeIdle(entry)) {
@@ -365,6 +408,47 @@ export class PromptLedger implements FrameSource {
       }
     }));
     this.register();
+  }
+
+  #activityChanged(id: string): void {
+    this.#activity.set(id, (this.#activity.get(id) ?? 0) + 1);
+  }
+
+  /** The one decision for a record, from the session's current facts and its
+   * remembered blocker. The lane rechecks it with the same inputs. */
+  #decide(
+    id: string,
+    rows: readonly Row[],
+    position: number,
+    available: boolean,
+  ) {
+    const row = rows[position];
+    const blocker = this.#blockers.get(blockKey(id, row.messageID));
+    return decideDelivery(
+      blocker ? { ...row, blocker } : row,
+      rows.slice(0, position),
+      this.#delivery(id),
+      {
+        connected: this.rpc.harnessConnected(this.index.projectInstance(id)),
+        available,
+        metadata: this.index.getMetadata(id),
+        activityRevision: this.#activity.get(id) ?? 0,
+      },
+    );
+  }
+
+  /** Forget blockers of records no longer held here. */
+  #forgetBlockers(id: string, rows: readonly Row[]): void {
+    const held = new Set(
+      rows.filter(({ state }) => ledgerLocal(state)).map(({ messageID }) =>
+        blockKey(id, messageID)
+      ),
+    );
+    for (const key of this.#blockers.keys()) {
+      if (key.startsWith(`${id}\n`) && !held.has(key)) {
+        this.#blockers.delete(key);
+      }
+    }
   }
 
   retained(): string[] {
@@ -402,6 +486,10 @@ export class PromptLedger implements FrameSource {
     if (found && row) this.#apply(row, found.fact);
     const inboxChanged = event.op === "message.remove" ||
       event.op === "message.upsert" && event.message.role === "user";
+    // Only a native inbox can hold work ahead of a selection change.
+    if (delivery.queue === "native" && inboxCleared(event)) {
+      this.#activityChanged(sessionID);
+    }
     if (inboxChanged) this.#pulse(sessionID);
   }
   open(view: () => ViewLease): FrameSource {
@@ -1142,18 +1230,14 @@ export class PromptLedger implements FrameSource {
       for (const row of this.#store.live(id)) this.#observe(row, target);
     }
     const delivery = this.#delivery(id);
-    const facts = () => ({
-      connected: this.rpc.harnessConnected(instance),
-      available: !!target && target.available !== false,
-      metadata: this.index.getMetadata(id),
-    });
     const rows = this.#store.live(id);
+    this.#forgetBlockers(id, rows);
     for (const [position, row] of rows.entries()) {
-      const decision = decideDelivery(
-        row,
-        rows.slice(0, position),
-        delivery,
-        facts(),
+      const decision = this.#decide(
+        id,
+        rows,
+        position,
+        !!target && target.available !== false,
       );
       if (decision.kind === "hold") {
         this.#apply(row, { type: "hold", reason: decision.reason });
@@ -1195,11 +1279,7 @@ export class PromptLedger implements FrameSource {
       const rows = this.#store.live(id);
       const position = rows.findIndex((r) => r.messageID === row.messageID);
       if (position < 0) return { kind: "none" } as const;
-      return decideDelivery(rows[position], rows.slice(0, position), delivery, {
-        connected: this.rpc.harnessConnected(this.index.projectInstance(id)),
-        available: target.available !== false,
-        metadata: this.index.getMetadata(id),
-      });
+      return this.#decide(id, rows, position, target.available !== false);
     };
     await this.#lane!.sessionEffect(
       this.#principal,
@@ -1218,6 +1298,8 @@ export class PromptLedger implements FrameSource {
         const current = this.#store.get(id, row.messageID)!;
         if (!sameBranchAdmission(before, current)) return;
         if (!this.#apply(current, { type: "handoff" })) return;
+        // Cleared by fresh evidence: a new deferral records a new blocker.
+        this.#blockers.delete(blockKey(id, row.messageID));
         const handed = this.#store.get(id, row.messageID)!;
         let attempted = false;
         function observePrompt(progress: { code?: string }): void {
@@ -1258,6 +1340,12 @@ export class PromptLedger implements FrameSource {
           }
         }
         const latest = this.#store.get(id, row.messageID);
+        if (remembersBlocker(fact)) {
+          this.#blockers.set(blockKey(id, row.messageID), {
+            reason: fact.reason,
+            since: this.#activity.get(id) ?? 0,
+          });
+        }
         if (latest) this.#apply(latest, fact, rejection);
         if (fact.type === "lost" || fact.type === "deferred") this.#pulse(id);
       },
