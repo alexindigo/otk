@@ -42,10 +42,10 @@ function oauthLabel(
         const label = match[2];
         // An account's recorded method survives a change in offered methods.
         if (oauthMethodLabel(recordedMethod, label) === connection.label) {
-        return {
+          return {
             recordedMethod,
             label: label || integration.name,
-        };
+          };
         }
       } catch {
         return { label: connection.label };

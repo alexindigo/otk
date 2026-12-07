@@ -9,6 +9,7 @@ import {
   openSignInLinkMenu,
   signInOutput,
 } from "../../pages/provider-sign-in-link.ts";
+import { join } from "node:path";
 
 test.use({ profile: "contract-core" });
 
@@ -34,7 +35,11 @@ async function fixture(page: Page) {
     status: "connected",
     capabilities: ["providers"],
   };
-  const requests: { method: string; settle(outcome: unknown): void }[] = [];
+  const requests: {
+    method: string;
+    params: unknown;
+    settle(outcome: unknown): void;
+  }[] = [];
   let changed: () => void;
   await page.routeWebSocket("**/api/ws", (socket) => {
     changed = () => socket.send(JSON.stringify({ t: "providers.changed" }));
@@ -63,15 +68,20 @@ async function fixture(page: Page) {
         }));
       if (frame.method === "providers.watch") {
         settle({ ok: true, result: null });
-      } else requests.push({ method: frame.method, settle });
+      } else {requests.push({
+          method: frame.method,
+          params: frame.params,
+          settle,
+        });}
     });
   });
   return {
     changed: () => changed(),
     async take(method: string) {
       await expect.poll(() => requests[0]?.method).toBe(method);
-      const { settle } = requests.shift()!;
+      const { params, settle } = requests.shift()!;
       return {
+        params,
         ok: (result: unknown) => settle({ ok: true, result }),
         fail: (diagnosticID: string, details: string) =>
           settle({
@@ -93,6 +103,31 @@ async function settings(page: Page, url: string) {
   await page.goto(url);
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   return page.getByRole("region", { name: "Providers", exact: true });
+}
+
+async function captureSignInScene(
+  page: Page,
+  provider: ReturnType<Page["getByRole"]>,
+  state: "mismatch" | "compatible",
+  changeTheme: (theme: string) => Promise<unknown>,
+) {
+  const output = process.env.OTK_PROVIDER_SIGNIN_SHOTS;
+  if (!output) return;
+  for (
+    const [theme, id] of [["dark", "otk-dark"], ["linen", "otk-light"], [
+      "stone",
+      "otk-stone",
+    ]]
+  ) {
+    await changeTheme(id);
+    await expect(page.locator("html")).toHaveAttribute("data-otk-theme", id);
+    await provider.scrollIntoViewIfNeeded();
+    await page.evaluate(() => document.fonts.ready);
+    await page.screenshot({
+      path: join(output, `provider-signin-${state}-${theme}.png`),
+      animations: "disabled",
+    });
+  }
 }
 
 async function failure(page: Page, title: string, id: string, details: string) {
@@ -384,4 +419,74 @@ test("transport.sign-in-output-shares-link-menu", {
   await expect(opened).toHaveURL(url);
   await opened.close();
   await expect(dialog).toBeVisible();
+});
+
+test("transport.provider-mismatch-offers-one-other-sign-in-without-toasts", {
+  tag: ["@transport", "@isolated"],
+}, async ({ isolatedState, page }) => {
+  const rpc = await fixture(page);
+  const panel = await settings(page, isolatedState.url);
+  const browser = { kind: "oauth", id: "browser", label: "Browser" } as const;
+  const device = { kind: "oauth", id: "device", label: "Device code" } as const;
+  const article = panel.getByRole("article", { name: provider.name });
+  const connect = page.getByRole("dialog", {
+    name: `Connect ${provider.name}`,
+  });
+  const toasts = page.locator(".otk-toast");
+  const line = article.getByText(
+    "Junior's model Fixture Sol isn't available with this sign-in",
+    { exact: true },
+  );
+  const open = async () => {
+    await article.getByRole("button", {
+      name: `Provider actions for ${provider.name}`,
+    }).click();
+    await page.getByRole("menuitem", { name: "Connect another account" })
+      .click();
+  };
+  const settle = async (method: string) => {
+    await expect(connect.getByRole("button", { name: /Connection method/ }))
+      .toHaveCount(0);
+    await connect.getByRole("button", { name: "Start sign-in" }).click();
+    const start = await rpc.take("providers.start");
+    expect(start.params).toMatchObject({ methodID: method });
+    start.ok({
+      id: method,
+      info: {
+        kind: "oauth",
+        url: "https://fixture.invalid",
+        instructions: "Fixture sign-in",
+        mode: "auto",
+        expires: Date.now() + 10_000,
+      },
+    });
+    (await rpc.take("providers.status")).ok("complete");
+  };
+
+  (await rpc.take("providers.list")).ok([{ ...provider, methods: [browser] }]);
+  await expect(line).toHaveCount(0);
+  await open();
+  await settle("browser");
+  (await rpc.take("providers.list")).ok([{
+    ...provider,
+    methods: [browser],
+    mismatch: { agent: "Junior", model: "Fixture Sol", method: device },
+  }]);
+  await connect.getByRole("button", { name: "Done" }).click();
+  await expect(line).toHaveCount(1);
+  await expect(line).toBeVisible();
+  await expect(toasts).toHaveCount(0);
+  const changeTheme = (theme: string) =>
+    isolatedState.product("prefs.set", { key: "theme", value: theme });
+  await captureSignInScene(page, article, "mismatch", changeTheme);
+  const other = article.getByRole("button", { name: "Sign in the other way" });
+  await expect(other).toHaveCount(1);
+  await other.click();
+  await settle("device");
+  (await rpc.take("providers.list")).ok([{ ...provider, methods: [browser] }]);
+  await connect.getByRole("button", { name: "Done" }).click();
+  await expect(line).toHaveCount(0);
+  await expect(other).toHaveCount(0);
+  await expect(toasts).toHaveCount(0);
+  await captureSignInScene(page, article, "compatible", changeTheme);
 });
