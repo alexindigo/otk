@@ -5,6 +5,7 @@ import { stringify } from "@std/toml";
 import {
   createDockerHarness,
   dockerConfig,
+  dockerPaths,
   SHIPPED_TEMPLATE,
 } from "@otk/harness-opencode-docker";
 import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
@@ -36,10 +37,31 @@ case "$*" in
     touch "$HOME/.fixture-claude-signed-in"
     printf '%s\\n' 'Sign-in complete.'
     ;;
-  '--version') printf '%s\\n' '2.1.257 (fixture)' ;;
+  '--version') printf '%s\\n' '2.1.323 (fixture)' ;;
   'fixture-unrelated') while :; do sleep 10; done ;;
-  *) exit 2 ;;
+  *) exec python3 /usr/local/lib/otk/fixture-claude-probe.py ;;
 esac
+`;
+
+// The real SDK sends newline-delimited control requests; no prompt is needed
+// to discover the catalog. A model exists only after the fixture signs in.
+const fakeClaudeProbe = `import json, pathlib, sys
+
+signed_in = (pathlib.Path.home() / '.fixture-claude-signed-in').exists()
+for line in sys.stdin:
+    message = json.loads(line)
+    assert message['type'] == 'control_request', message['type']
+    control = message['request']['subtype']
+    reply = {'subtype': 'success', 'request_id': message['request_id']}
+    if control == 'initialize':
+        reply['response'] = dict(commands=[], agents=[], output_style='default', available_output_styles=[],
+            claude_code_version='2.1.323', account={'tokenSource': 'claude.ai' if signed_in else 'none', 'apiProvider': 'firstParty'},
+            models=[dict(value='opus', displayName='Fixture Opus', description='Fixture model')] if signed_in else [])
+    elif control == 'get_context_usage':
+        reply['response'] = {'rawMaxTokens': 1000000}
+    elif control != 'set_model':
+        raise RuntimeError(control)
+    print(json.dumps({'type': 'control_response', 'response': reply}), flush=True)
 `;
 
 export async function verifyExternalProvider() {
@@ -63,8 +85,12 @@ export async function verifyExternalProvider() {
   );
   await Deno.writeTextFile(join(root, "claude"), fakeClaude, { mode: 0o755 });
   await Deno.writeTextFile(
+    join(root, "fixture-claude-probe.py"),
+    fakeClaudeProbe,
+  );
+  await Deno.writeTextFile(
     join(root, "Containerfile"),
-    `FROM ${template.image}\nCOPY claude /usr/local/bin/claude\n`,
+    `FROM ${template.image}\nCOPY claude /usr/local/bin/claude\nCOPY fixture-claude-probe.py /usr/local/lib/otk/fixture-claude-probe.py\n`,
   );
   await dockerPodman("build", "--tag", image, root);
   resources().defer("remove fake Claude image", async () => {
@@ -112,12 +138,27 @@ export async function verifyExternalProvider() {
     Boolean,
     25_000,
   );
+  const { url, password } = JSON.parse(
+    await Deno.readTextFile(dockerPaths(docker).activeServiceFile),
+  );
+  async function native(path: string, method = "GET") {
+    const response = await fetch(new URL(path, url), {
+      method,
+      headers: { Authorization: `Basic ${btoa(`opencode:${password}`)}` },
+    });
+    assert(response.ok, `Native ${method} ${path} returned ${response.status}`);
+    return response.status === 204 ? undefined : (await response.json()).data;
+  }
   await dockerPodman("exec", "-d", container, "claude", "fixture-unrelated");
   const witness = Deno.serve(
     { hostname: "127.0.0.1", port: 0, onListen() {} },
     async (request) => {
       const path = new URL(request.url).pathname;
       if (path === "/reset" && request.method === "POST") {
+        const integration = await native("/api/integration/claude-agent");
+        for (const connection of integration.connections) {
+          await native(`/api/credential/${connection.id}`, "DELETE");
+        }
         await dockerPodman(
           "exec",
           container,
@@ -126,6 +167,18 @@ export async function verifyExternalProvider() {
           'rm -f "$HOME/.fixture-claude-signed-in"',
         );
         return new Response("reset");
+      }
+      if (path === "/catalog") {
+        const integration = await native("/api/integration/claude-agent");
+        const models = await native("/api/model");
+        return Response.json({
+          connections: integration.connections.length,
+          models: models.filter((model: { providerID: string }) =>
+            model.providerID === "claude-agent"
+          ).map((
+            { id, limit }: { id: string; limit: { context: number } },
+          ) => ({ id, context: limit.context })),
+        });
       }
       if (path === "/login") {
         const top = await dockerPodman("top", container, "args");

@@ -10,6 +10,109 @@ import { createProviderControls, externalProviderView } from "../providers.ts";
 import { Rpc } from "../rpc.ts";
 import { createState } from "../state.ts";
 
+Deno.test("container sign-in completes by connecting after the source reports signed in", async () => {
+  const external = {
+    id: "claude-agent",
+    name: "Claude Agent",
+    methods: [{
+      kind: "external",
+      id: "claude-login",
+      label: "Claude Code",
+      source: {
+        state: "sign-in-needed",
+        description: "Claude Code in this container",
+        signIn: true,
+      },
+    }],
+    connections: [{
+      kind: "credential",
+      method: "external",
+      id: "old-reference",
+      label: "Claude Agent",
+      needsAuth: true,
+    }],
+  } as const satisfies ProviderIntegration;
+  const [method] = external.methods;
+  const terminal = { id: "1", instance: "test", token: "fixture" };
+  const finishing = Promise.withResolvers<void>();
+  const confirmed = Promise.withResolvers<void>();
+  const changes = Promise.withResolvers<void>();
+  const starts: unknown[] = [];
+  let signedIn = false;
+  const rpc = new Rpc(() => {});
+  Object.assign(rpc, {
+    start(name: string, params: { signIn?: boolean }) {
+      if (name !== "providers.start") {
+        return { result: Promise.resolve(null), release() {} };
+      }
+      starts.push(params);
+      if (params.signIn) {
+        return {
+          result: Promise.resolve({
+            id: "login",
+            info: { kind: "terminal", terminal },
+          }),
+          release() {},
+        };
+      }
+      finishing.resolve();
+      return { result: confirmed.promise, release() {} };
+    },
+    call(name: string) {
+      return Promise.resolve(
+        name !== "providers.list" ? null : [{
+          ...external,
+          methods: [{
+            ...method,
+            source: {
+              ...method.source,
+              state: signedIn ? "signed-in" : "sign-in-needed",
+            },
+          }],
+        }],
+      );
+    },
+  });
+  const controls = createProviderControls(rpc, createState, {
+    instance: "test",
+  });
+  const list = controls.list({ directory: "/work" });
+  const signIn = controls.signIn(
+    { directory: "/work", integrationID: external.id },
+    () => {
+      if (signIn.externalView(method)?.complete) changes.resolve();
+    },
+    external.name,
+    { list, integration: external },
+  );
+  try {
+    await list.refresh();
+    signIn.external(method.id);
+    const input = {
+      kind: "external",
+      integrationID: external.id,
+      methodID: method.id,
+      directory: "/work",
+    } as const;
+    await signIn.connect({ ...input, signIn: true });
+    const scope = { ...input, instance: "test" };
+    assertEquals(starts, [{ ...scope, signIn: true }]);
+    signedIn = true;
+    await finishing.promise;
+    assertEquals(starts, [{ ...scope, signIn: true }, {
+      ...scope,
+      answer: undefined,
+    }]);
+    assertEquals(signIn.externalView(method)?.complete, false);
+    confirmed.resolve();
+    await changes.promise;
+    assertEquals(signIn.externalView(method)?.complete, true);
+  } finally {
+    signIn.dispose();
+    list.dispose();
+  }
+});
+
 function fixture(unavailable?: string) {
   const rpc = new Rpc(() => {});
   const listReads: ReturnType<
