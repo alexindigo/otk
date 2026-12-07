@@ -39,6 +39,7 @@ import {
   operationNotice,
   permissionActivityDisclosureScope,
   permissionTool,
+  preferenceFailure,
   type ProjectSelection,
   RequestFailure,
   route,
@@ -179,14 +180,7 @@ export function createShellState(
         principal,
       ]),
     intent: () => sidecars.connection(LOCAL_SIDECAR).rpc.intent(),
-    failed: (key, cause) =>
-      o.reportOperation(operationFailure(cause, {
-        facts: {
-          action: "prefs.set",
-          actionLabel: "Saving preferences",
-          ...(key && { target: { label: key } }),
-        },
-      })),
+    failed: (key, cause) => o.reportOperation(preferenceFailure(key, cause)),
   });
   const layout = resources.shellLayout;
   const expanded = (collapsed: boolean | undefined) =>
