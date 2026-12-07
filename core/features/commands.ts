@@ -3,7 +3,7 @@ import { type Harness, HarnessError } from "@otk/harness";
 import type { CommandInput, PromptPart } from "@otk/protocol";
 import type { RpcRegistry } from "../ws/registry.ts";
 import { object, sessionID, text } from "../ws/params.ts";
-import { promptParts } from "./prompt-parts.ts";
+import { promptParts, selectionEdits } from "./prompt-parts.ts";
 import {
   capability,
   sessionCapability,
@@ -43,6 +43,7 @@ export function commandInput(p: Record<string, unknown>): CommandInput {
     arguments: text(p, "arguments", true) ?? "",
     agent: text(p, "agent", true),
     variant: text(p, "variant", true),
+    ...selectionEdits(p),
     parts: parts as Extract<PromptPart, { kind: "file" }>[],
     ...(model
       ? {

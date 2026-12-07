@@ -3,7 +3,7 @@ import { type Harness, HarnessError } from "@otk/harness";
 import { ascendingID, type PromptInput } from "@otk/protocol";
 import type { RpcRegistry } from "../ws/registry.ts";
 import { object, sessionID, text } from "../ws/params.ts";
-import { promptParts } from "./prompt-parts.ts";
+import { promptParts, selectionEdits } from "./prompt-parts.ts";
 import { recoverPrompt } from "./prompt-recovery.ts";
 import {
   capability,
@@ -54,6 +54,7 @@ export function register(
         mode: "normal",
         agent: text(p, "agent", true),
         variant: text(p, "variant", true),
+        ...selectionEdits(p),
       };
       if (p.delivery !== undefined) {
         if (

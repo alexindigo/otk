@@ -879,7 +879,13 @@ export function createSessionActions(o: {
         target,
         records,
         capture,
-        () => recalledPromptDraft([{ parts, ...selection }], new Set()),
+        () =>
+          recalledPromptDraft([{
+            parts,
+            agent: selection.agent,
+            model: selection.model,
+            variant: selection.variant,
+          }], new Set()),
         retry,
       );
       const afterRecall = recalledVersionOf(records, messageID, retry);
@@ -894,6 +900,9 @@ export function createSessionActions(o: {
         agent: selection.agent,
         model: selection.model && { ...selection.model },
         variant: selection.variant,
+        ...(selection.selectionEdits
+          ? { selectionEdits: [...selection.selectionEdits] }
+          : {}),
         delivery: deliveryMode,
         ...(afterRecall ? { afterRecall } : {}),
       };
