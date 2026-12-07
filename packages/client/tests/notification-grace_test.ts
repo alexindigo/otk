@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import type { IndexEntry } from "@otk/protocol";
-import { EntityStates } from "../../../core/index/entity-states.ts";
+import {
+  EntityStates,
+  PERMISSION_GRACE_MS,
+} from "../../../core/index/entity-states.ts";
 import { SessionSupervision } from "../../../core/index/supervision.ts";
 import { ManualClock } from "../../../tests/support/manual-clock.ts";
 import { NotificationTriggers } from "../notification-triggers.ts";
@@ -98,7 +101,7 @@ Deno.test("WP5 auto-approved permission produces no notification", () => {
     f.send(["p"]);
     f.tick(200);
     f.send([]);
-    f.tick(500);
+    f.tick(PERMISSION_GRACE_MS);
     assertEquals(f.notes, []);
   } finally {
     f.stop();
@@ -110,7 +113,7 @@ Deno.test("WP5 held permission borrows arrival deadline and notifies once", () =
     f.send(["p"]);
     f.tick(300);
     f.send(["p"]);
-    f.tick(199);
+    f.tick(PERMISSION_GRACE_MS - 300 - 1);
     assertEquals(f.notes, []);
     f.tick(1);
     assertEquals(f.notes, ["permission"]);
@@ -146,7 +149,7 @@ Deno.test("WP5 rapid replacement cannot postpone a surviving request", () => {
     f.send(["survives", "short"]);
     f.tick(300);
     f.send(["survives", "replacement"]);
-    f.tick(199);
+    f.tick(PERMISSION_GRACE_MS - 300 - 1);
     assertEquals(f.notes, []);
     f.tick(1);
     assertEquals(f.notes, ["permission"]);
@@ -161,7 +164,7 @@ Deno.test("WP5 settlement restores remaining eligible request facts without anot
   const f = fixture();
   try {
     f.send(["p", "q"]);
-    f.tick(500);
+    f.tick(PERMISSION_GRACE_MS);
     assertEquals(f.requests, ["permission/p", "permission/q"]);
     // Content settlement may arrive before the index count changes. The note
     // must no longer offer an action for q while the already-alerted p remains.

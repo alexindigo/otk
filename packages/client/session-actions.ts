@@ -453,8 +453,13 @@ export function createSessionActions(o: {
       ? resources.entry(target.sidecarId, target.sessionID)
       : undefined;
   };
+  let publishedInfo: ContentSession | undefined;
   const info = (): ContentSession | undefined =>
-    liveSessionInfo(session.state.info, selectedEntry());
+    publishedInfo = liveSessionInfo(
+      session.state.info,
+      selectedEntry(),
+      publishedInfo,
+    );
   const taskFor = (target: Selection, id = target.sessionID) => {
     const member = resources.entry(target.sidecarId, id)?.hierarchy?.membership;
     return member?.kind === "assigned"

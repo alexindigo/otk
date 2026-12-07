@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import { entityKey, type IndexMetadata } from "@otk/protocol";
-import { EntityStates } from "../../../core/index/entity-states.ts";
+import {
+  EntityStates,
+  PERMISSION_GRACE_MS,
+  permissionSlot,
+} from "../../../core/index/entity-states.ts";
 import { SessionSupervision } from "../../../core/index/supervision.ts";
 import { ManualClock } from "../../support/manual-clock.ts";
 
@@ -62,11 +66,11 @@ Deno.test("server permission deadlines publish one verdict to the session, task 
   });
   clock.advanceTo(400);
   put("new");
-  clock.advanceTo(500);
+  clock.advanceTo(PERMISSION_GRACE_MS);
   assertEquals(session()?.state, "working");
-  clock.advanceTo(899);
+  clock.advanceTo(400 + PERMISSION_GRACE_MS - 1);
   assertEquals(project()?.state, "working");
-  clock.advanceTo(900);
+  clock.advanceTo(400 + PERMISSION_GRACE_MS);
   assertEquals(session()?.state, "blocked");
   assertEquals(task()?.state, "blocked");
   assertEquals(task()?.helpers?.counts, {
@@ -77,14 +81,47 @@ Deno.test("server permission deadlines publish one verdict to the session, task 
   assertEquals(project()?.state, "blocked");
   put();
   assertEquals(project()?.state, "working");
-  assertEquals(clock.pending, 0);
+  assertEquals(session()?.evidence?.requests?.permissions, []);
+  assertEquals(session()?.evidence?.permissionSlotHeld, true);
+  assertEquals(clock.pending, 1);
 
   // The native inventory lists the automatic request first. Policy selects
   // the second identity; neither the lamp nor its evidence may borrow the first.
   supervision.permissions(() => ["manual"]);
   put("automatic", "manual");
   assertEquals(session()?.state, "working");
-  clock.advanceTo(1400);
+  clock.advanceTo(400 + 2 * PERMISSION_GRACE_MS);
   assertEquals(session()?.evidence?.requests?.permissions, [{ id: "manual" }]);
   assertEquals(project()?.state, "blocked");
+  assertEquals(session()?.evidence?.permissionSlotHeld, undefined);
+  put();
+  clock.advanceTo(400 + 3 * PERMISSION_GRACE_MS);
+  assertEquals(session()?.evidence?.permissionSlotHeld, undefined);
+  assertEquals(clock.pending, 0);
+});
+
+Deno.test("permission slot is held only after an eligible permission and through an in-time successor", () => {
+  const deadline = PERMISSION_GRACE_MS;
+  assertEquals(permissionSlot(undefined, false, 0, -Infinity, Infinity), {
+    wake: Infinity,
+  });
+  const { slot, wake } = permissionSlot(
+    { kind: "active" },
+    false,
+    0,
+    -Infinity,
+    Infinity,
+  );
+  assertEquals(slot, { kind: "holding", until: deadline });
+  assertEquals(wake, deadline);
+  assertEquals(permissionSlot(slot, false, deadline, deadline, Infinity), {
+    wake: Infinity,
+  });
+  assertEquals(
+    permissionSlot(slot, false, deadline - 1, -Infinity, 2 * deadline - 1),
+    {
+      slot,
+      wake: 2 * deadline - 1,
+    },
+  );
 });

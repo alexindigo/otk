@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { oldestPermission, requestIdle } from "@otk/client";
-import { For } from "solid-js";
+import { createMemo, createSignal, For } from "solid-js";
 import QuestionDock from "../components/QuestionDock.tsx";
 import PermissionDock from "../components/PermissionDock.tsx";
+import {
+  createTakeoverSlot,
+  measureTakeoverSlot,
+} from "../components/takeover-slot.ts";
 import { useCommandPorts, useOperationReporter } from "../keyboard/context.tsx";
 import { type SessionPorts, useSessionPorts } from "../registries/session.tsx";
 import type {
@@ -71,27 +75,41 @@ export function registerPermissionTakeover(
     id: "permissions",
     capability: "permissions",
     component: PermissionTakeover,
-    active: (session) => !!permissionForTakeover(session),
+    active: (session) => {
+      const { request, held } = permissionForTakeover(session);
+      return !!(request || held);
+    },
   });
 }
 
-function permissionForTakeover(session: SessionPorts) {
-  return oldestPermission(
+function permissionForTakeover(session: SessionPorts): ReturnType<
+  NonNullable<SessionPorts["permissionDock"]>
+> {
+  if (session.permissionDock) return session.permissionDock();
+  const request = oldestPermission(
     session.permissions().filter((request) =>
       session.permissionVisible?.(request) ?? true
     ),
     session.sessionID(),
     session.entry,
   );
+  return { request };
 }
 
 function PermissionTakeover(props: TakeoverPorts = {}) {
   const session = useSessionPorts(), { commands } = useCommandPorts();
   const report = useOperationReporter();
-  const active = () => permissionForTakeover(session);
+  const dock = createMemo(() => permissionForTakeover(session));
+  const card = () => dock().request ?? dock().held;
+  const slot = createTakeoverSlot();
+  const [measurement, recordMeasurement] = createSignal(0);
+  const reserved = createMemo(() => {
+    measurement();
+    return slot.extent(card()?.id);
+  });
   return (
     <For
-      each={active() ? [active()!] : []}
+      each={card() ? [card()!] : []}
       keyed={(request) => request.id}
     >
       {(request) => {
@@ -103,6 +121,11 @@ function PermissionTakeover(props: TakeoverPorts = {}) {
             focusNotice={props.focusNotice}
             opened={props.opened}
             request={request()}
+            held={!dock().request && dock().held?.id === request().id}
+            reserved={reserved()}
+            measure={(element) =>
+              measureTakeoverSlot(slot, request().id, element, () =>
+                recordMeasurement((version) => version + 1))}
             activity={requestIdle(
               session.entry(request().sessionID)?.timeUpdated,
               Date.now(),
@@ -116,10 +139,16 @@ function PermissionTakeover(props: TakeoverPorts = {}) {
               : undefined}
             onDirty={(value, input) =>
               session.dirty("permissions", value, input)}
-            onDismiss={session.requests &&
-              (() => session.requests!.dismiss("permission", request().id))}
-            onReply={(input) => session.replyPermission?.(input) ??
-              commands.run("permission.reply", input)}
+            onDismiss={session.requests && (() => {
+              if (dock().request?.id === request().id) {
+                session.requests!.dismiss("permission", request().id);
+              }
+            })}
+            onReply={(input) =>
+              dock().request?.id === input.requestID
+                ? session.replyPermission?.(input) ??
+                  commands.run("permission.reply", input)
+                : Promise.resolve()}
           />
         );
       }}

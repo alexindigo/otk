@@ -9,7 +9,6 @@ import type {
   RunStatus,
 } from "@otk/protocol";
 import {
-  canonicalRequest,
   compareMessages,
   isAssistantTerminal,
   isRealPrompt,
@@ -25,6 +24,7 @@ import {
   createRecordProjection,
   type RecordProjection,
 } from "./activity-spans.ts";
+import { equalRecordContent, reconcileKeyed } from "./reconcile-keyed.ts";
 
 export interface TranscriptReply {
   key: string;
@@ -186,22 +186,12 @@ function isIncompletePromptHeader(
   return message.role === "context" && send?.phase !== "committed" &&
     send?.message.sessionID === message.sessionID;
 }
-const sameJSON = (a: Message | Part, b: Message | Part): boolean =>
-  a === b || canonicalRequest(JSON.parse(JSON.stringify(a))) ===
-    canonicalRequest(JSON.parse(JSON.stringify(b)));
 const sameMessage = (a: Message, b: Message): boolean =>
-  a.id === b.id && sameJSON(a, b);
+  a.id === b.id && equalRecordContent(a, b);
 
 function retainParts(previous: Message, next: Message): Message {
-  const byID = new Map(previous.parts.map((part) => [part.id, part]));
-  let reused = false;
-  const parts = next.parts.map((part) => {
-    const old = byID.get(part.id);
-    if (!old || !sameJSON(old, part)) return part;
-    reused ||= old !== part;
-    return old;
-  });
-  return reused ? { ...next, parts } : next;
+  const parts = reconcileKeyed(previous.parts, next.parts, (part) => part.id);
+  return parts === next.parts ? next : { ...next, parts };
 }
 /** Explicit neutral activity facts, shared by queue admission and presentation. */
 export function hasActiveRecord(message: Message): boolean {
@@ -795,7 +785,14 @@ export function createTranscriptProjection(): TranscriptProjection {
     const previous = read(message.id),
       oldKey = previous && entryKey(previous),
       key = entryKey(message);
-    if (previous === message && !promoted) return;
+    if (
+      previous && !promoted &&
+      state.repliesByID[oldKey!]?.send === sends.get(message.id) &&
+      sameMessage(previous, message)
+    ) return;
+    if (previous && !preservePartIndex && previous.parts !== message.parts) {
+      message = retainParts(previous, message);
+    }
     witnesses.delete(message.id);
     if (parked.has(message.id)) {
       state.messagesByID[message.id] = message;

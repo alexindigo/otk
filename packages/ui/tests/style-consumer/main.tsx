@@ -87,6 +87,7 @@ const scenes = {
   journal: () => import("./journal.tsx"),
   siblings: () => import("./siblings.tsx"),
   chrome: () => import("./chrome.tsx"),
+  "clock-tick": () => import("./clock-tick.tsx"),
   lists: () => import("./lists.tsx"),
   "virtual-list-focus": () => import("./virtual-list-focus.tsx"),
   "record-lifetime": () => import("./record-lifetime.tsx"),

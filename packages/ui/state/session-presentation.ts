@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   type BranchHistory,
+  equalRecordContent,
   type FeedbackOwner,
   revertPresentation,
   type SessionFailurePlacement,
@@ -12,6 +13,7 @@ import { bindFeedback } from "./feedback.ts";
 
 export interface SessionPresentation {
   rollback(): ReturnType<typeof revertPresentation>;
+  confirmationMessageID(): string | undefined;
   failures(): SessionFailurePlacement;
   retry(): Promise<void>;
 }
@@ -28,15 +30,19 @@ export function bindSessionPresentation(input: {
   retry(): Promise<void>;
 }): SessionPresentation {
   const requestFeedback = bindFeedback(() => input.feedback);
-  const rollback = createMemo(() =>
-    revertPresentation(
-      input.rollback?.state ?? {},
-      requestFeedback(),
-      input.history?.state,
-    )
+  const rollback = createMemo(
+    (previous?: ReturnType<typeof revertPresentation>) => {
+      const next = revertPresentation(
+        input.rollback?.state ?? {},
+        requestFeedback(),
+        input.history?.state,
+      );
+      return previous && equalRecordContent(previous, next) ? previous : next;
+    },
   );
   return {
     rollback,
+    confirmationMessageID: createMemo(() => rollback().confirmationMessageID),
     failures: createMemo(() =>
       sessionFailurePlacement({
         ...input.failures(),
