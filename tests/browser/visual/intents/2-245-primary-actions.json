@@ -1,0 +1,595 @@
+{
+  "schema": 2,
+  "issue": "2.245",
+  "reason": "Use globnotes' outlined CTA label and interaction paint while preserving OTK fills and composer footer layout.",
+  "changes": [
+    {
+      "scene": "completion-mention",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "completion-mention",
+      "width": 600,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "completion-slash",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "completion-slash",
+      "width": 600,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "composer-agent",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "composer-draft",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "composer-idle",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "composer-idle",
+      "width": 600,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "composer-model",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "composer-shield-held",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "composer-shield-held",
+      "width": 600,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "composer-steer",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "composer-steer",
+      "width": 600,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "composer-variant",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "cta-activate-account",
+      "width": 1280,
+      "region": "primary-cta",
+      "expect": "The primary button uses the shared contrast-safe fill and outlined label."
+    },
+    {
+      "scene": "cta-add-project",
+      "width": 1280,
+      "region": "primary-cta",
+      "expect": "The primary button uses the shared contrast-safe fill and outlined label."
+    },
+    {
+      "scene": "cta-add-project",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "cta-add-server",
+      "width": 1280,
+      "region": "primary-cta",
+      "expect": "The primary button uses the shared contrast-safe fill and outlined label."
+    },
+    {
+      "scene": "cta-complete-sign-in",
+      "width": 1280,
+      "region": "primary-cta",
+      "expect": "The primary button uses the shared contrast-safe fill and outlined label."
+    },
+    {
+      "scene": "cta-confirm-close",
+      "width": 1280,
+      "region": "primary-cta",
+      "expect": "The primary button uses the shared contrast-safe fill and outlined label."
+    },
+    {
+      "scene": "cta-confirm-close",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "cta-connect-provider",
+      "width": 1280,
+      "region": "primary-cta",
+      "expect": "The primary button uses the shared contrast-safe fill and outlined label."
+    },
+    {
+      "scene": "cta-delete-program",
+      "width": 1280,
+      "region": "primary-cta",
+      "expect": "The primary button uses the shared contrast-safe fill and outlined label."
+    },
+    {
+      "scene": "cta-delete-program",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "cta-login",
+      "width": 1280,
+      "region": "primary-cta",
+      "expect": "The primary button uses the shared contrast-safe fill and outlined label."
+    },
+    {
+      "scene": "cta-remove-account",
+      "width": 1280,
+      "region": "primary-cta",
+      "expect": "The primary button uses the shared contrast-safe fill and outlined label."
+    },
+    {
+      "scene": "cta-rename-account",
+      "width": 1280,
+      "region": "primary-cta",
+      "expect": "The primary button uses the shared contrast-safe fill and outlined label."
+    },
+    {
+      "scene": "cta-retry-execution",
+      "width": 1280,
+      "region": "primary-cta",
+      "expect": "The primary button uses the shared contrast-safe fill and outlined label."
+    },
+    {
+      "scene": "cta-retry-execution",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "cta-save-execution",
+      "width": 1280,
+      "region": "primary-cta",
+      "expect": "The primary button uses the shared contrast-safe fill and outlined label."
+    },
+    {
+      "scene": "cta-save-project",
+      "width": 1280,
+      "region": "primary-cta",
+      "expect": "The primary button uses the shared contrast-safe fill and outlined label."
+    },
+    {
+      "scene": "cta-save-task",
+      "width": 1280,
+      "region": "primary-cta",
+      "expect": "The primary button uses the shared contrast-safe fill and outlined label."
+    },
+    {
+      "scene": "cta-save-task",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "cta-save-theme",
+      "width": 1280,
+      "region": "primary-cta",
+      "expect": "The primary button uses the shared contrast-safe fill and outlined label."
+    },
+    {
+      "scene": "cta-save-theme",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "cta-setup",
+      "width": 1280,
+      "region": "primary-cta",
+      "expect": "The primary button uses the shared contrast-safe fill and outlined label."
+    },
+    {
+      "scene": "cta-start-sign-in",
+      "width": 1280,
+      "region": "primary-cta",
+      "expect": "The primary button uses the shared contrast-safe fill and outlined label."
+    },
+    {
+      "scene": "cta-terminal-run",
+      "width": 1280,
+      "region": "primary-cta",
+      "expect": "The primary button uses the shared contrast-safe fill and outlined label."
+    },
+    {
+      "scene": "cta-terminal-run",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "discovered-working",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "discovered-working",
+      "width": 600,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "display-dialog",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "display-dialog",
+      "width": 600,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "form-dock",
+      "width": 1280,
+      "region": "request-cta",
+      "expect": "Only the visible request button receives the shared primary button paint."
+    },
+    {
+      "scene": "image-dialog",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "model-picker",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "model-picker",
+      "width": 600,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "panel-activity",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "panel-images-agent",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "panel-images-yours",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "panel-sessions",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "panel-timeline",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "panel-work-collapsed",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "panel-work-expanded",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "permission-dock",
+      "width": 1280,
+      "region": "request-cta",
+      "expect": "Only the visible request button receives the shared primary button paint."
+    },
+    {
+      "scene": "permission-hidden",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "permission-hidden",
+      "width": 600,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "project-inactive-held",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "project-inactive-held",
+      "width": 600,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "question-answered-native",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "question-answered-native",
+      "width": 600,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "question-answered",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "question-answered",
+      "width": 600,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "question-composer-answer",
+      "width": 1280,
+      "region": "request-cta",
+      "expect": "Only the visible request button receives the shared primary button paint."
+    },
+    {
+      "scene": "question-composer-answer",
+      "width": 600,
+      "region": "request-cta",
+      "expect": "Only the visible request button receives the shared primary button paint."
+    },
+    {
+      "scene": "question-dock",
+      "width": 1280,
+      "region": "request-cta",
+      "expect": "Only the visible request button receives the shared primary button paint."
+    },
+    {
+      "scene": "question-dock",
+      "width": 600,
+      "region": "request-cta",
+      "expect": "Only the visible request button receives the shared primary button paint."
+    },
+    {
+      "scene": "question-hidden",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "question-hidden",
+      "width": 600,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "recovered-retry",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "recovered-retry",
+      "width": 600,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "run-failed",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "run-failed",
+      "width": 600,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "settings-program-auto-held",
+      "width": 1280,
+      "region": "save-templates",
+      "expect": "Only Save templates receives the shared primary button paint."
+    },
+    {
+      "scene": "settings-program-auto-held",
+      "width": 600,
+      "region": "save-templates",
+      "expect": "Only Save templates receives the shared primary button paint."
+    },
+    {
+      "scene": "settings-program-execution-held",
+      "width": 1280,
+      "region": "save-templates",
+      "expect": "Only Save templates receives the shared primary button paint."
+    },
+    {
+      "scene": "settings-program-execution-held",
+      "width": 600,
+      "region": "save-templates",
+      "expect": "Only Save templates receives the shared primary button paint."
+    },
+    {
+      "scene": "settings-rows",
+      "width": 1280,
+      "region": "save-templates",
+      "expect": "Only Save templates receives the shared primary button paint."
+    },
+    {
+      "scene": "settings-rows",
+      "width": 600,
+      "region": "save-templates",
+      "expect": "Only Save templates receives the shared primary button paint."
+    },
+    {
+      "scene": "sidebar",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "sidebar-worktrees",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "sidebar-worktrees",
+      "width": 600,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "task-crumbs-opened",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "task-crumbs-opened",
+      "width": 600,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "task-crumbs",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "task-crumbs",
+      "width": 600,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "terminal-dock",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "toast-update",
+      "width": 1280,
+      "region": "reload-cta",
+      "expect": "Only the Reload button fill, outlined label and icon paint change."
+    },
+    {
+      "scene": "toast-update",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "toast-update",
+      "width": 600,
+      "region": "reload-cta",
+      "expect": "Only the Reload button fill, outlined label and icon paint change."
+    },
+    {
+      "scene": "toast-update",
+      "width": 600,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "transcript-error",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "transcript-reply",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "transcript-running",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button fill and label or icon paint change."
+    },
+    {
+      "scene": "composer-stop-held",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the held Stop button paint changes."
+    },
+    {
+      "scene": "composer-stop-held",
+      "width": 600,
+      "region": "composer-submit",
+      "expect": "Only the held Stop button paint changes."
+    },
+    {
+      "scene": "transcript-compaction",
+      "width": 1280,
+      "region": "composer-submit",
+      "expect": "Only the composer button paint changes."
+    },
+    {
+      "scene": "transcript-compaction",
+      "width": 600,
+      "region": "composer-submit",
+      "expect": "Only the composer button paint changes."
+    }
+  ]
+}

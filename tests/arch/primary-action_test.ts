@@ -131,7 +131,16 @@ Deno.test("Prompt and takeovers use the persistent shared primary control and ow
     text.includes('aria-disabled={props.state.available ? "false" : "true"}'),
   );
   assert(!/\sdisabled=/.test(text));
-  assert(text.includes("{...tooltip(") && text.includes("props.state.reason"));
+  assert(
+    /<ButtonFace\b[\s\S]*?help=\{\[[^\]]*props\.state\.reason,[^\]]*\]/
+      .test(text),
+    "The persistent primary sends the unavailable reason to the button face",
+  );
+  const face = await Deno.readTextFile("packages/ui/components/ButtonFace.tsx");
+  assert(
+    face.includes("{...tooltip(props.help)}"),
+    "The native button face binds help through the shared tooltip owner",
+  );
   assert(!/\bhidden=|<Show\b/.test(text));
   const takeover = await Deno.readTextFile(
     "packages/ui/components/surface/Takeover.tsx",
