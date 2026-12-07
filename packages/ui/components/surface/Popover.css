@@ -118,6 +118,11 @@
   overflow-wrap: anywhere;
   font: var(--text-ui)/var(--line-ui) var(--font-ui);
 }
+/* Passive help never owns a hit, even where a nested Surface opts into hits. */
+.otk-popover-panel.otk-popover-tooltip,
+.otk-popover-panel.otk-popover-tooltip * {
+  pointer-events: none !important;
+}
 .otk-action-help {
   white-space: pre-line;
 }

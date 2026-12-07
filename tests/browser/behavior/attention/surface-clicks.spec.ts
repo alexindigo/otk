@@ -177,29 +177,78 @@ test("attention.floating-surfaces-own-clicks-on-their-copy-and-padding", {
   const tooltip = page.locator(
     ".otk-popover-tooltip:popover-open .otk-surface",
   );
-  await test.step("passive tooltip", async () => {
+  await test.step("passive tooltip passes clicks through its copy and padding", async () => {
     await search.hover();
     await expect(tooltip).toBeVisible();
+    await expect(tooltip).toHaveText(
+      /Command search - open the searchable list/,
+    );
     await page.screenshot({
       path: info.outputPath("help-over-conversation.png"),
     });
-    await probeCard(page, tooltip, {
-      // 2.239: painted help owns its clicks. The transient-surface rule
-      // closes hover help when the pointer leaves its anchor, so park the
-      // pointer before opening this same help by keyboard focus.
-      beforeClick: async ({ x, y }) => {
-        await page.keyboard.press("Escape");
-        await search.evaluate((button) => button.blur());
+    await watchUnderlay(tooltip);
+    const underlay = page.locator("#surface-click-witness");
+    try {
+      const points = await tooltip.evaluate((card) => {
+        const range = document.createRange();
+        range.selectNodeContents(card.querySelector(".otk-action-help")!);
+        const { x, y, width, height } = range.getClientRects()[0];
+        const box = card.getBoundingClientRect();
+        const style = getComputedStyle(card);
+        return [
+          { x: x + width / 2, y: y + height / 2 },
+          {
+            x: box.left + parseFloat(style.borderLeftWidth) +
+              parseFloat(style.paddingLeft) / 2,
+            y: box.top + box.height / 2,
+          },
+        ];
+      });
+      for (const [i, { x, y }] of points.entries()) {
+        // Hover help closes on anchor exit. Focus help with the pointer
+        // already over the underlay so movement cannot dismiss it first.
         await page.mouse.move(x, y);
         await search.evaluate((button) =>
           button.focus({ focusVisible: true } as FocusOptions)
         );
-      },
-      uncover: async () => {
-        await page.keyboard.press("Escape");
+        await expect(tooltip).toBeVisible();
+        const region = i === 0 ? "copy" : "padding";
+        expect(
+          await underlay.evaluate(
+            (witness, { x, y }) => document.elementFromPoint(x, y) === witness,
+            { x, y },
+          ),
+          `${region} hit goes to the underlay while help is visible`,
+        ).toBe(true);
+        await underlay.evaluate((witness) => {
+          const help = document.querySelector(".otk-popover-tooltip")!;
+          const card = help.querySelector(".otk-surface")!;
+          witness.removeAttribute("data-pressed-under-help");
+          globalThis.addEventListener("pointerdown", (event) => {
+            const { left, right, top, bottom } = card.getBoundingClientRect();
+            witness.setAttribute(
+              "data-pressed-under-help",
+              String(
+                event.isTrusted && event.target === witness &&
+                  help.matches(":popover-open") &&
+                  event.clientX > left && event.clientX < right &&
+                  event.clientY > top && event.clientY < bottom,
+              ),
+            );
+          }, { capture: true, once: true });
+        });
+        await page.mouse.down();
+        await page.mouse.up();
+        await expect(underlay).toHaveAttribute(
+          "data-pressed-under-help",
+          "true",
+        );
+        await expect(underlay).toHaveAttribute("data-clicks", String(i + 1));
         await expect(tooltip).toBeHidden();
-      },
-    });
+      }
+    } finally {
+      await underlay.evaluate((el) => el.remove());
+    }
   });
 
   await test.step("native menu", async () => {

@@ -4,13 +4,17 @@ import { type Rule, rules, selectorAlternatives } from "./styles.ts";
 const surface = "components/surface/Surface.css";
 const toasts = "components/Toasts.css";
 const jump = "components/JumpToLatest.css";
+const popover = "components/surface/Popover.css";
+const tooltip = ".otk-popover-panel.otk-popover-tooltip";
+const helpTargets = [tooltip, `${tooltip} *`];
+const helpPolicy = "none !important";
 
 // Only empty placement stacks and pieces of a control (not cards) opt out.
 // A piece inherits the click behavior of the surface or control behind it.
 const transparent: Readonly<Record<string, readonly string[]>> = {
   [toasts]: [".otk-toasts"],
   [jump]: [".otk-jump-slot"],
-  "components/surface/Popover.css": [".otk-popover-anchor"],
+  [popover]: [".otk-popover-anchor"],
   "components/ChromeMeta.css": [".otk-meta-measure"],
   "components/EditorPlaceholder.css": [".otk-editor-placeholder-hint"],
   "components/MessageActions.css": [".otk-copy-confirmation"],
@@ -54,6 +58,10 @@ export function surfaceHitErrors(files: ReadonlyMap<string, string>): string[] {
     for (const { selector, declarations } of sheet) {
       if (!declarations.has("pointer-events")) continue;
       const value = declarations.get("pointer-events")!;
+      if (
+        file === popover && helpTargets.includes(selector) &&
+        value === helpPolicy
+      ) continue;
       if (value === "auto" || value === "auto !important") continue;
       if (
         file === "components/ScrollRegion.css" &&
@@ -74,6 +82,17 @@ export function surfaceHitErrors(files: ReadonlyMap<string, string>): string[] {
         rule.declarations.get("pointer-events") === "auto"
       )
     ) errors.push(`${file}: ${selector} must own its whole painted box`);
+  }
+  const helpSheet = sheets.get(popover);
+  if (helpSheet) {
+    for (const selector of helpTargets) {
+      if (
+        !helpSheet.some((rule) =>
+          !rule.condition && rule.selector === selector &&
+          rule.declarations.get("pointer-events") === helpPolicy
+        )
+      ) errors.push(`${popover}: ${selector} must pass pointer hits through`);
+    }
   }
   return errors;
 }
