@@ -2,14 +2,29 @@
 import type { FormAnswer, FormField } from "./forms.ts";
 import type { OperationContext } from "./requests.ts";
 import type { RequestMetadata } from "./request-metadata.ts";
+import type { SignInTerminal, SignInTerminalLaunch } from "./terminals.ts";
+
+export interface ExternalProviderSource {
+  description: string;
+  state: "signed-in" | "sign-in-needed" | "unavailable";
+  reason?: string;
+  signIn?: boolean;
+}
 
 export type ProviderMethod =
   | { kind: "key"; label: string; fields?: FormField[] }
   | {
-    kind: "oauth" | "external";
+    kind: "oauth";
     id: string;
     label: string;
     fields?: FormField[];
+  }
+  | {
+    kind: "external";
+    id: string;
+    label: string;
+    fields?: FormField[];
+    source?: ExternalProviderSource;
   }
   | { kind: "command"; id: string; label: string; command: string[] };
 export type ProviderConnection =
@@ -46,7 +61,8 @@ export type ProviderStart =
   & { integrationID: string }
   & (
     | { kind: "key"; key: string; answer?: FormAnswer }
-    | { kind: "oauth" | "external"; methodID: string; answer?: FormAnswer }
+    | { kind: "oauth"; methodID: string; answer?: FormAnswer }
+    | { kind: "external"; methodID: string; answer?: FormAnswer; signIn?: true }
     | { kind: "command"; methodID: string }
   );
 export type ProviderAccountAction = ProviderLocation & {
@@ -54,17 +70,20 @@ export type ProviderAccountAction = ProviderLocation & {
   connectionID: string;
 } & ({ kind: "rename"; label: string } | { kind: "activate" | "remove" });
 export type ProviderAttemptInfo =
-  & { expires: number }
-  & (
-    | { kind: "command" }
-    | {
-      kind: "oauth";
-      url: string;
-      instructions: string;
-      deviceCode?: string;
-      mode: "auto" | "code";
-      paste?: true;
-    }
+  | { kind: "terminal"; terminal: SignInTerminal }
+  | (
+    & { expires: number }
+    & (
+      | { kind: "command" }
+      | {
+        kind: "oauth";
+        url: string;
+        instructions: string;
+        deviceCode?: string;
+        mode: "auto" | "code";
+        paste?: true;
+      }
+    )
   );
 export type ProviderAttemptState =
   | "pending"
@@ -80,6 +99,10 @@ export interface ProviderAttemptHandle {
   cancel(operation?: OperationContext): Promise<void>;
 }
 export interface ProvidersCapability {
+  /** Fixed launch specification; never accepts a command or cwd from the view. */
+  signIn?(input: Extract<ProviderStart, { kind: "external" }>):
+    | SignInTerminalLaunch
+    | undefined;
   list(
     target: ProviderLocation,
     signal?: AbortSignal,
@@ -94,6 +117,9 @@ export interface ProvidersCapability {
   ): Promise<void>;
   observe(listener: () => void): () => void;
 }
+export type ProviderStartResult =
+  | { id: string; info: ProviderAttemptInfo }
+  | null;
 export interface ProvidersCapabilities {
   providers: ProvidersCapability;
 }
@@ -105,7 +131,7 @@ export interface ProviderRpcMethods {
   "providers.watch": { params: ProviderInstanceSelector; result: null };
   "providers.start": {
     params: ProviderStart & ProviderDialogTarget;
-    result: { id: string; info: ProviderAttemptInfo } | null;
+    result: ProviderStartResult;
   };
   "providers.status": { params: { id: string }; result: ProviderAttemptState };
   "providers.complete": { params: { id: string; code: string }; result: null };

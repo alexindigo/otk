@@ -73,3 +73,11 @@
 .otk-provider-field p {
   margin: 0;
 }
+
+.otk-provider-terminal {
+  display: flex;
+  flex-direction: column;
+  min-block-size: 12rem;
+  min-inline-size: 0;
+  background: var(--otk-bg-side);
+}

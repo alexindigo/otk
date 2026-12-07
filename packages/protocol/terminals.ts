@@ -2,6 +2,19 @@
 import type { RequestMetadata } from "./request-metadata.ts";
 
 export type TerminalTarget = "host" | "container";
+
+export interface SignInTerminalLaunch {
+  argv: readonly [string, ...string[]];
+  cwd: string;
+  arm?(): Promise<void>;
+  close?(): Promise<void>;
+}
+
+export interface SignInTerminal {
+  id: string;
+  instance: string;
+  token: string;
+}
 export type ContainerTerminalStatus = { available: true } | {
   available: false;
   reason: string;

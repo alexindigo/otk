@@ -10,6 +10,10 @@ import {
 import type { SessionPorts } from "../registries/session.tsx";
 import type { ComposerDockHost } from "../registries/shell.ts";
 import { solidState } from "../state/binding.ts";
+import type { SignInTerminal } from "@otk/protocol";
+import type { ThemeEngine } from "../theme/engine.ts";
+import { createTerminalRenderer, type TerminalRenderer } from "./adapter.ts";
+import type { TerminalAttachment } from "@otk/client";
 
 export function sessionTerminalTarget(
   session: Pick<SessionPorts, "sessionID">,
@@ -65,6 +69,57 @@ export function terminalSocketFor(
   let socket = sockets.get(connection);
   if (!socket) sockets.set(connection, socket = new TerminalSocket(connection));
   return socket;
+}
+
+export function mountSignInTerminal(
+  connection: SidecarConnection,
+  theme: ThemeEngine,
+  terminal: SignInTerminal,
+  element: HTMLElement,
+  unavailable: () => void,
+  makeRenderer = createTerminalRenderer,
+): () => void {
+  let alive = true;
+  let renderer: TerminalRenderer | undefined;
+  let attached: TerminalAttachment | undefined;
+  let size: [number, number] | undefined;
+  function resize(cols: number, rows: number) {
+    size = [cols, rows];
+    attached?.resize(cols, rows);
+  }
+  function meta(change: import("@otk/client").TerminalMeta) {
+    if (change.connected) renderer?.focus();
+  }
+  function updateTheme() {
+    renderer?.theme(theme.snapshot().colors);
+  }
+  const stop = theme.subscribe(updateTheme);
+  void makeRenderer(element, {
+    colors: theme.snapshot().colors,
+    input: (bytes) => attached?.input(bytes),
+    resize,
+    selection() {},
+    meta,
+  }).then(function ready(value) {
+    if (!alive) return value.dispose();
+    renderer = value;
+    updateTheme();
+    attached = terminalSocketFor(connection).attach(
+      terminal,
+      terminal.id,
+      value.sink,
+    );
+    if (size) attached.resize(...size);
+    value.visible(true);
+  }).catch(function fail() {
+    if (alive) unavailable();
+  });
+  return function unmount() {
+    alive = false;
+    stop();
+    attached?.close();
+    renderer?.dispose();
+  };
 }
 
 /** Shell connection ownership, independent of the mounted panel's lifetime. */

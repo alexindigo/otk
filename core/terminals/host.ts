@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { isAbsolute, join } from "@std/path";
+import type { SignInTerminal, SignInTerminalLaunch } from "@otk/protocol";
 import { embeddedPtyBinary, resolvePtyBinary } from "./binary.ts";
 import {
   DaemonNotSentError,
@@ -56,6 +57,17 @@ export interface TerminalHostOptions {
   diagnostic?: (cause: unknown) => void;
 }
 
+export function signInTerminalGroup(instance: string, token: string): string {
+  return `otk-sign-in:${JSON.stringify([instance, token])}`;
+}
+
+interface SignInLease {
+  terminal: SignInTerminal;
+  daemon: PtyDaemon;
+  current(): boolean;
+  close?: SignInTerminalLaunch["close"];
+}
+
 /** One lazy daemon owner per server; application composition owns this lifetime. */
 export class TerminalHost {
   #daemon?: PtyDaemon;
@@ -63,6 +75,7 @@ export class TerminalHost {
   #stop?: Promise<void>;
   #stopped = false;
   #gone = new Set<() => void>();
+  #signIns = new Map<string, SignInLease>();
   #environment: Readonly<Record<string, string>>;
   readonly runtimeDir: string;
   readonly handoffFile: string;
@@ -184,6 +197,14 @@ export class TerminalHost {
       }),
       title: argv ? "Container shell" : program.split("/").at(-1) || "Shell",
     };
+    return this.preparePty(daemon, request, true);
+  }
+  private preparePty(
+    daemon: PtyDaemon,
+    request: Extract<Request, { op: "create_pty" }>,
+    track: boolean,
+  ) {
+    const { program } = request;
     return async () => {
       if (this.#stopped) throw new TerminalUnavailable();
       let reply;
@@ -207,9 +228,84 @@ export class TerminalHost {
       if (reply.type !== "created") {
         throw new Error("Expected created terminal");
       }
-      await this.tracking.changed();
+      if (track) await this.tracking.changed();
       return reply.process;
     };
+  }
+  async prepareSignIn(
+    instance: string,
+    launch: SignInTerminalLaunch,
+    current: () => boolean,
+  ): Promise<() => Promise<SignInTerminal>> {
+    const daemon = await this.daemon();
+    const token = crypto.randomUUID();
+    const [program, ...args] = launch.argv;
+    if (!isAbsolute(launch.cwd)) throw new Error("Expected absolute home");
+    const spawn = this.preparePty(daemon, {
+      op: "create_pty",
+      program,
+      args,
+      cwd: launch.cwd,
+      cols: 80,
+      rows: 24,
+      env: shellEnvironment(this.#environment),
+      group_id: signInTerminalGroup(instance, token),
+      title: "Sign-in terminal",
+    }, false);
+    return async function openSignIn(this: TerminalHost) {
+      if (!current()) throw new TerminalRejected("terminal-unavailable");
+      let process: ProcessInfo;
+      try {
+        await launch.arm?.();
+        if (!current() || this.#stopped) {
+          throw new TerminalRejected("terminal-unavailable");
+        }
+        process = await spawn();
+      } catch (cause) {
+        await launch.close?.();
+        throw cause;
+      }
+      const terminal = { id: String(process.id), instance, token };
+      this.#signIns.set(token, {
+        terminal,
+        daemon,
+        current,
+        close: launch.close,
+      });
+      if (!current() || this.#stopped) {
+        await this.closeSignIn(terminal);
+        throw new TerminalRejected("terminal-unavailable");
+      }
+      return terminal;
+    }.bind(this);
+  }
+  signInGroup(terminal: SignInTerminal, daemon: unknown): string | undefined {
+    const lease = this.#signIns.get(terminal.token);
+    if (
+      lease?.daemon === daemon && lease?.terminal.id === terminal.id &&
+      lease.terminal.instance === terminal.instance && lease.current()
+    ) return signInTerminalGroup(terminal.instance, terminal.token);
+  }
+  async closeSignIn(terminal: SignInTerminal): Promise<void> {
+    const lease = this.#signIns.get(terminal.token);
+    if (lease?.terminal !== terminal) return;
+    this.#signIns.delete(terminal.token);
+    try {
+      await lease.close?.();
+    } finally {
+      await this.closeSignInPty(lease);
+    }
+  }
+  private async closeSignInPty(lease: SignInLease): Promise<void> {
+    if (!lease.daemon.alive) return;
+    try {
+      await sendRequest(lease.daemon, {
+        op: "terminate",
+        id: Number(lease.terminal.id),
+      });
+    } catch (cause) {
+      if (!(cause instanceof DaemonResponseError)) throw cause;
+    }
   }
   async owned(
     scope: TerminalScope,
@@ -258,6 +354,11 @@ export class TerminalHost {
   stop(): Promise<void> {
     this.#stopped = true;
     return this.#stop ??= (async () => {
+      await Promise.allSettled(
+        [...this.#signIns.values()].map((lease) =>
+          this.closeSignIn(lease.terminal)
+        ),
+      );
       await this.tracking.stop();
       try {
         await this.#starting;

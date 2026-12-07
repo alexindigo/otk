@@ -6,7 +6,7 @@ import {
   type OperationReport,
 } from "../failure-features.ts";
 import { RequestFailure } from "../failures.ts";
-import { createProviderControls } from "../providers.ts";
+import { createProviderControls, externalProviderView } from "../providers.ts";
 import { Rpc } from "../rpc.ts";
 import { createState } from "../state.ts";
 
@@ -102,4 +102,69 @@ Deno.test("unsupported provider list never acquires a watch or a read", async ()
     reason: "Provider settings unavailable",
   });
   assertEquals(requests, []);
+});
+Deno.test("a saved external reference appears without claiming to be connected", async () => {
+  const { list, listReads } = fixture();
+  try {
+    const pending = list.refresh();
+    await Promise.resolve();
+    listReads[0].resolve([{
+      id: "external",
+      name: "External",
+      methods: [{ kind: "external", id: "native", label: "Native sign-in" }],
+      connections: [{
+        kind: "credential",
+        id: "reference",
+        label: "Native sign-in",
+        method: "native",
+        needsAuth: true,
+      }],
+    }]);
+    await pending;
+    const row = list.snapshot()?.visible[0];
+    assertEquals(row?.connectionLabel, "Sign-in needed");
+    assertEquals(row?.connected, false);
+  } finally {
+    list.dispose();
+  }
+});
+
+Deno.test("external provider view offers sign-in until the source is usable", () => {
+  const method = {
+    kind: "external",
+    id: "native",
+    label: "Native",
+    source: {
+      description: "Uses Native",
+      state: "sign-in-needed",
+      signIn: true,
+    },
+  } as const;
+  const integration: ProviderIntegration = {
+    id: "external",
+    name: "External",
+    methods: [method],
+    connections: [{
+      kind: "credential",
+      id: "ref",
+      label: "Native",
+      method: "external",
+      needsAuth: true,
+    }],
+  };
+  assertEquals(externalProviderView(method, integration).action, "Sign in");
+  assertEquals(
+    externalProviderView(method, integration, {
+      id: "1",
+      instance: "other",
+      token: "test",
+    }).action,
+    undefined,
+  );
+  const signed = externalProviderView({
+    ...method,
+    source: { ...method.source, state: "signed-in" },
+  }, integration);
+  assertEquals(signed.label, "Signed in");
+  assertEquals(signed.complete, true);
 });
