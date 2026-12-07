@@ -138,7 +138,6 @@ export default function Dialog(props: {
     if (ports.keyboard) {
       ports.keyboard.focusOwner.surfaceClosed(
         origin,
-        true,
         options,
         dialog.contains(document.activeElement),
       );

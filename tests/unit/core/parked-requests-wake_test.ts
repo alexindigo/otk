@@ -259,3 +259,28 @@ for (const proof of ["queued", "started", "missing", "failed-read"] as const) {
     }
   });
 }
+
+test("a session's native ordering permission is visible while another effect holds it", async () => {
+  const { coordinator } = await setup();
+  const signal = new AbortController().signal;
+  const release = Promise.withResolvers<void>();
+  try {
+    assertEquals(coordinator.sessionEffectPending("local", "s"), false);
+    const holding = coordinator.sessionEffect(
+      "local",
+      "s",
+      signal,
+      () => release.promise,
+    );
+    assertEquals(coordinator.sessionEffectPending("local", "s"), true);
+    assertEquals(coordinator.sessionEffectPending("local", "other"), false);
+    assertEquals(coordinator.sessionEffectPending("someone", "s"), false);
+    release.resolve();
+    await holding;
+    await Promise.resolve();
+    assertEquals(coordinator.sessionEffectPending("local", "s"), false);
+  } finally {
+    release.resolve();
+    await coordinator.stop();
+  }
+});

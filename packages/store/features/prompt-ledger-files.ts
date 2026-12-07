@@ -8,8 +8,9 @@ function syncDirectory(path: string): void {
   handle.syncSync();
 }
 
-/** A reference is generated here, never from a supplied ID or filename. */
-export class PromptOutboxFiles {
+/** A reference is generated here, never from a supplied ID or filename. The
+ * directory name predates the ledger; installed state keeps it. */
+export class PromptLedgerFiles {
   readonly #root: string;
 
   constructor(readonly statePath: string) {

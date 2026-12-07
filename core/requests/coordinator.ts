@@ -750,6 +750,10 @@ export class RequestCoordinator {
     entry.turn?.release();
     entry.turn = undefined;
   }
+  /** Another native effect holds this session's ordering permission now. */
+  sessionEffectPending(principal: string, sessionID: string): boolean {
+    return this.#nativeEffects.has(JSON.stringify([principal, sessionID]));
+  }
   /** A durable feature can own its own receipt. It still takes the same
    * native ordering permission and yields the same executing turn on I/O. */
   sessionEffect<T>(

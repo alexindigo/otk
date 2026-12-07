@@ -10,7 +10,11 @@ import {
   nativeTextContext,
   registerBrowserContextCommands,
 } from "../features/context-menu.ts";
-import { contextTargets } from "./context-target.ts";
+import {
+  contextMenuOrigin,
+  contextTargets,
+  declaresContextTarget,
+} from "./context-target.ts";
 import CommandMenu from "./CommandMenu.tsx";
 import {
   anchorBounds,
@@ -74,7 +78,7 @@ export default function ContextMenu(
           (dispatcher?.focusOwner.modality() ?? reason) === "keyboard",
       };
       if (dispatcher) {
-        dispatcher.focusOwner.surfaceClosed(focused, false, options);
+        dispatcher.focusOwner.surfaceClosed(focused, options);
       } else focusControl(focused, options);
     };
     origin.dispatchEvent(
@@ -103,7 +107,8 @@ export default function ContextMenu(
     open(path, "keyboard", {
       x: left,
       y: top,
-      origin,
+      // Placed at the focused element, anchored to its target's owner.
+      origin: contextMenuOrigin(path, declaresContextTarget) ?? origin,
       returnTo: focused,
       width: origin === props.root ? 0 : width,
       height: origin === props.root ? 0 : height,
@@ -165,8 +170,9 @@ export default function ContextMenu(
         ? document.activeElement
         : null;
       const path = event.composedPath(), x = event.clientX, y = event.clientY;
-      const origin = path.find((node): node is HTMLElement =>
-        node instanceof HTMLElement
+      const origin = contextMenuOrigin(
+        path.filter((node): node is HTMLElement => node instanceof HTMLElement),
+        declaresContextTarget,
       ) ?? props.root;
       pending = () =>
         open(path, "pointer", { x, y, origin, returnTo: focused });

@@ -58,7 +58,7 @@ test("composer.interrupted-prompt-does-not-block-later-input", {
     expect(messageID).toMatch(/^msg_/);
     await expect.poll(() =>
       state.product("session.outbox.status", { sessionID, messageID })
-    ).toMatchObject({ state: "forwarding" });
+    ).toMatchObject({ state: { phase: "handed", evidence: "in-flight" } });
     expect(
       frames.sent.find(({ frame }) => frame.method === "session.outbox.enqueue")
         ?.frame.params?.messageID,
@@ -74,8 +74,9 @@ test("composer.interrupted-prompt-does-not-block-later-input", {
 
   await page.reload();
   const bubble = page.locator(`[data-message="${messageID}"]`);
+  // Prompt ledger: an unknown delivery names its evidence.
   const uncertain = bubble.getByText(
-    /^(Not confirmed|Checking whether this was sent)$/,
+    /^(Delivery not confirmed|Not found in opencode's history)/,
   );
   await expect(bubble).toContainText(text);
   await expect(uncertain).toBeVisible();
@@ -102,7 +103,7 @@ test("composer.interrupted-prompt-does-not-block-later-input", {
   } else {
     // V1 has no durable inbox acknowledgement. Absence permits explicit
     // Recall or Send again under Addendum 1, not a definite Not sent verdict.
-    await expect(bubble.getByText("Not confirmed", { exact: true }))
+    await expect(bubble.getByText(/^Not found in opencode's history/))
       .toBeVisible();
     await bubble.getByRole("button", { name: "Recall", exact: true }).click();
   }

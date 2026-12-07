@@ -197,7 +197,7 @@ export default function Popover(props: {
   let openedBy: PopoverOpenReason = "keyboard";
   let active = false;
   let pinned = false;
-  let panel!: HTMLDivElement, trigger!: HTMLElement;
+  let panel!: HTMLDivElement, face!: HTMLDivElement, trigger!: HTMLElement;
   let previewFocus: HTMLElement | undefined;
   let restoringFocus = false;
   let hover: ReturnType<typeof hoverIntent> | undefined;
@@ -260,7 +260,6 @@ export default function Popover(props: {
           if (ports.keyboard) {
             ports.keyboard.focusOwner.surfaceClosed(
               origin,
-              false,
               options,
               ownedFocus,
             );
@@ -339,7 +338,7 @@ export default function Popover(props: {
         release();
         return;
       }
-      if (props.helpPlacement && (!origin || !placeHelp(panel, origin))) {
+      if (props.helpPlacement && (!origin || !placeHelp(panel, origin, face))) {
         dismiss(false);
         return;
       }
@@ -645,7 +644,7 @@ export default function Popover(props: {
                   afterFocusLayout(() => {
                     if (!active && invoker.isConnected) {
                       if (ports.keyboard) {
-                        ports.keyboard.focusOwner.surfaceClosed(invoker, false);
+                        ports.keyboard.focusOwner.surfaceClosed(invoker);
                       } else focusControl(invoker);
                     }
                   });
@@ -665,6 +664,7 @@ export default function Popover(props: {
             }}
           >
             <Surface
+              ref={(element) => face = element}
               layout="popover"
               density={props.density}
               scrollable={!props.tooltipOnly}

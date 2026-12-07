@@ -68,7 +68,10 @@ async function checkInterruptedForwarding(accepted: boolean) {
       { messageID: id, state: "queued" },
     );
     await waitFor(() => posts.length, (count) => count === 1);
-    assertEquals((await status(first))?.state, "forwarding");
+    assertEquals((await status(first))?.state, {
+      phase: "handed",
+      evidence: "in-flight",
+    });
     if (accepted) await waitFor(nativeIDs, (ids) => ids.includes(id));
     else assertEquals(await nativeIDs(), []);
     assert(app.process.kill("SIGKILL"));
@@ -82,23 +85,39 @@ async function checkInterruptedForwarding(accepted: boolean) {
       () => status(recovered),
       (value) =>
         accepted
-          ? value?.state === "forwarded"
-          : value?.state === "uncertain" && value.item?.notConfirmed === true,
+          ? value?.state.phase === "accepted" ||
+            value?.state.phase === "started"
+          : value?.state.phase === "unknown" &&
+            value.state.evidence === "not-in-history" &&
+            value.item?.resendable === true,
     );
     assertEquals(posts, [id]);
     if (accepted) assertEquals(await nativeIDs(), [id]);
     else {
       assertEquals(await nativeIDs(), []);
       assertEquals(settled?.item?.parts, [{ kind: "text", text }]);
-      assertEquals(await recovered.rpc("session.outbox.retry", promptID), {
-        queued: true,
-      });
-      await waitFor(
-        () => status(recovered),
-        (value) => value?.state === "forwarded",
+      // Decision 3: Send again is a new intent linked to the unconfirmed one,
+      // never a second native submit of the same identity.
+      const again = await recovered.rpc<
+        { queued: boolean; messageID?: string }
+      >(
+        "session.outbox.retry",
+        promptID,
       );
-      assertEquals(posts, [id, id]);
-      assertEquals(await nativeIDs(), [id]);
+      assertEquals(again.queued, true);
+      assert(again.messageID && again.messageID !== id);
+      const linked = { sessionID: target.id, messageID: again.messageID };
+      await waitFor(
+        () =>
+          recovered.rpc<OutboxStatus | null>("session.outbox.status", linked),
+        (value) =>
+          value?.state.phase === "accepted" || value?.state.phase === "started",
+      );
+      assertEquals(posts, [id, again.messageID]);
+      assertEquals(await nativeIDs(), [again.messageID]);
+      assertEquals(await recovered.rpc("session.outbox.retry", promptID), {
+        queued: false,
+      });
     }
   } finally {
     release.resolve();

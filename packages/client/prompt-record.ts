@@ -1,6 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { ascendingID } from "@otk/protocol";
+import {
+  ascendingID,
+  isSessionID,
+  type OutboxStatus,
+  type StorageProbe,
+  type StorageReconcileState,
+} from "@otk/protocol";
 import type { Chip, Draft } from "./drafts.ts";
+import type { Selection } from "./session.ts";
+import type {
+  PersistedOwner,
+  StorageLookup,
+} from "./storage-reconciliation.ts";
 
 interface PromptIdentity {
   messageID: string;
@@ -26,6 +37,111 @@ export interface MergedPromptRecord extends PromptIdentity {
   into: string;
 }
 export type PromptRecord = LocalPromptRecord | MergedPromptRecord;
+export function promptTargetFromKey(key: string): Selection | undefined {
+  const separator = key.indexOf("/");
+  if (separator < 0) return;
+  return {
+    sidecarId: key.slice(0, separator),
+    sessionID: key.slice(separator + 1),
+  };
+}
+
+export function promptProbe(
+  target: Selection,
+  messageID?: string,
+): StorageProbe | undefined {
+  if (
+    isSessionID(target.sessionID) && messageID &&
+    /^msg_[a-zA-Z0-9]{20,40}$/.test(messageID)
+  ) {
+    return { kind: "prompt", sessionID: target.sessionID, messageID };
+  }
+}
+
+/** The registry relays evidence; the prompt owner decides custody and recovery. */
+export function createPromptReloadReconciliation(input: {
+  snapshot(): readonly PromptRecord[];
+  current(id: string): PromptRecord | undefined;
+  project(target: Selection, record: LocalPromptRecord): void;
+  orphan(target: Selection, record: LocalPromptRecord): void;
+  deleted?(target: Selection, record: LocalPromptRecord): void;
+  restore(
+    target: Selection,
+    record: LocalPromptRecord,
+    evidence: OutboxStatus | null,
+  ): void;
+}): PersistedOwner & { read(): void } {
+  const staged = new Map<
+    string,
+    { target: Selection; record: LocalPromptRecord; probe: StorageProbe }
+  >();
+  function read() {
+    for (const record of input.snapshot()) {
+      if (record.phase === "merged" || record.orphanSource) continue;
+      const target = promptTargetFromKey(record.session);
+      const probe = target && promptProbe(target, record.messageID);
+      if (!target || probe?.kind !== "prompt") continue;
+      staged.set(record.messageID, {
+        target,
+        record,
+        probe: record.phase === "draft"
+          ? { kind: "session", sessionID: target.sessionID }
+          : { ...probe, kind: "outbox" },
+      });
+      if (record.phase !== "draft") input.project(target, record);
+    }
+  }
+  function* records() {
+    for (const { target, probe } of staged.values()) {
+      yield { sidecar: target.sidecarId, probe };
+    }
+  }
+  function reconcile(lookup: StorageLookup, sidecar: string) {
+    for (const [id, { target, record, probe }] of staged) {
+      if (target.sidecarId !== sidecar) continue;
+      if (input.current(id) !== record) {
+        staged.delete(id);
+        continue;
+      }
+      const evidence = lookup(probe);
+      const disposition = restoredPromptDisposition(record, evidence);
+      if (disposition === "keep") continue;
+      staged.delete(id);
+      if (disposition === "orphan") input.orphan(target, record);
+      else if (disposition === "deleted") input.deleted?.(target, record);
+      else if (disposition === "restore") {
+        input.restore(
+          target,
+          record,
+          evidence.state === "current"
+            ? evidence.outbox ?? null
+            : evidence.state === "settled"
+            ? {
+              state: {
+                phase: "settled",
+                result: "ok",
+                reason: "opencode has the prompt",
+              },
+            }
+            : null,
+        );
+      }
+    }
+  }
+  return { read, records, reconcile };
+}
+
+export function restoredPromptDisposition(
+  record: LocalPromptRecord,
+  evidence: StorageReconcileState,
+) {
+  if (evidence.state === "unavailable") return "keep";
+  if (evidence.state === "orphan") {
+    return evidence.tombstone ? "deleted" : "orphan";
+  }
+  if (record.phase === "draft" || record.orphanSource) return "done";
+  return "restore";
+}
 export type RecallStatus = "removed" | "queued" | "forwarded";
 export type RecallVerdict = "removed" | "forwarded" | {
   removed: ReadonlyMap<string, string>;
@@ -52,7 +168,9 @@ export interface PromptRecords {
     ) => Promise<boolean>,
   ): Promise<boolean>;
   failSend(messageID: string, reason: string): void;
-  receipt(messageID: string): boolean;
+  /** The ledger acknowledged this intent: drop the browser's copy (D117).
+   * `handoff` installs the ledger's projection before observers run. */
+  receipt(messageID: string, handoff?: () => void): boolean;
   reconcile(
     messageID: string,
     lookup: (row: LocalPromptRecord) => Promise<SendEvidence>,
@@ -167,7 +285,10 @@ export function createPromptRecords(options: {
     );
   }
   function deletedPrompts(session: string): LocalPromptRecord[] {
-    return bubbles(session).filter(editablePrompt);
+    return [...records.values()].filter((row): row is LocalPromptRecord =>
+      row.session === session && row.phase !== "merged" && !row.orphanSource &&
+      editablePrompt(row)
+    );
   }
   function ownsDeleted(source: LocalPromptRecord): boolean {
     return editablePrompt(source) && records.get(source.messageID) === source;

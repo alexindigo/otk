@@ -15,6 +15,10 @@ import type { HeldRepair } from "@otk/harness";
 export class HeldTranscriptWindow {
   constructor(readonly store: HeldTranscripts) {}
 
+  get directory() {
+    return this.store.directory;
+  }
+
   messages(key: HeldTranscriptKey): Message[] {
     return this.store.read(key).map(({ body }) => JSON.parse(body) as Message);
   }
@@ -22,7 +26,7 @@ export class HeldTranscriptWindow {
   save(
     key: HeldTranscriptKey,
     messages: Message[],
-    generation = this.store.generation(key),
+    generation = this.directory.generation(key),
   ): void {
     if (generation === undefined) return;
     const pending = new Set(

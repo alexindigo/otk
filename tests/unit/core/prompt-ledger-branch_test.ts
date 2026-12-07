@@ -6,7 +6,7 @@ import {
   decidePromptBranch,
   promptBranchChanged,
   sameBranchAdmission,
-} from "../../../core/features/prompt-outbox-branch.ts";
+} from "../../../core/features/prompt-ledger/branch.ts";
 import {
   type ContentSession,
   OperationFailure,
@@ -184,11 +184,16 @@ Deno.test("the pre-POST fence cannot turn outstanding consent into a fresh Send"
 Deno.test("a branch check cannot apply after recall or a concurrent consent transition", () => {
   const row = {
     fingerprint: "original",
-    state: "needs-consent" as const,
+    state: { phase: "waiting", reason: "consent" },
     blockedBoundary: promptBranchBoundary(session()),
     consentBoundary: null,
   };
   assertEquals(sameBranchAdmission(row, { ...row }), true);
+  // A stored state is compared by value, not by object identity.
+  assertEquals(
+    sameBranchAdmission(row, { ...row, state: { ...row.state } }),
+    true,
+  );
   assertEquals(sameBranchAdmission(row, undefined), false);
   assertEquals(
     sameBranchAdmission(row, { ...row, fingerprint: "after recall" }),
@@ -197,7 +202,7 @@ Deno.test("a branch check cannot apply after recall or a concurrent consent tran
   assertEquals(
     sameBranchAdmission(row, {
       ...row,
-      state: "queued",
+      state: { phase: "admitted" },
       blockedBoundary: null,
       consentBoundary: row.blockedBoundary,
     }),

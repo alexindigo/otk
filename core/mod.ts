@@ -38,7 +38,7 @@ export { MAX_UPLOAD_BYTES, promptParts } from "./features/prompt-parts.ts";
 export { register as registerSessions } from "./features/sessions.ts";
 export { register as registerSessionActions } from "./features/session-actions.ts";
 export { register as registerPrompt } from "./features/prompt.ts";
-export { PromptDeliveryOutbox } from "./features/prompt-outbox.ts";
+export { PromptLedger } from "./features/prompt-ledger/ledger.ts";
 export { registerStorageReconciliation } from "./features/storage-reconciliation.ts";
 export { register as registerShell } from "./features/shell.ts";
 export { register as registerCommands } from "./features/commands.ts";

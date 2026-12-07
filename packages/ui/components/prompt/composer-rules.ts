@@ -59,26 +59,26 @@ export function insertComposerNewline(range: DraftSelection) {
   return { kind: "replace", range, text: "\n" } as const;
 }
 
-export function submitFace(join: boolean, stop: boolean) {
-  if (join) {
-    return {
-      kind: "join",
-      class: "otk-primary otk-join-conversation",
-      action: undefined,
-    } as const;
-  }
-  if (stop) {
-    return {
-      kind: "stop",
-      class: "otk-primary otk-stop-button",
-      action: "stop",
-    } as const;
-  }
-  return {
+const submitFaces = {
+  join: {
+    kind: "join",
+    class: "otk-primary otk-join-conversation",
+    action: undefined,
+  },
+  stop: {
+    kind: "stop",
+    class: "otk-primary otk-stop-button",
+    action: "stop",
+  },
+  send: {
     kind: "send",
     class: "otk-primary otk-send-button",
     action: undefined,
-  } as const;
+  },
+} as const;
+
+export function submitFace(join: boolean, stop: boolean) {
+  return submitFaces[join ? "join" : stop ? "stop" : "send"];
 }
 
 export function submitRoute(
