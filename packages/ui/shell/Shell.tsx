@@ -139,6 +139,7 @@ import type { SessionContextTarget } from "../features/session-context.ts";
 import DeletedSession from "../components/DeletedSession.tsx";
 import DiscoveredPage from "../components/DiscoveredPage.tsx";
 import { deletedFacts, sessionRunning } from "@otk/client";
+import { ProgramSigningPort, SigningSettingsPort } from "./signing.tsx";
 import { entityKey } from "@otk/protocol";
 import { contextTarget } from "../components/context-target.ts";
 import { insertChip } from "../components/prompt/model.ts";
@@ -243,6 +244,13 @@ export default function Shell(
     fail: reportModelRecencyFailure,
   });
   const settings = () => navigation.state.settings;
+  const localSigning = resources.signing(LOCAL_SIDECAR);
+  createEffect(
+    () => settings() && resources.connected(LOCAL_SIDECAR),
+    function refreshSigning(ready) {
+      if (ready) void localSigning.refresh();
+    },
+  );
   const pane = createMemo(navigation.pane);
   const project = () => navigation.state.project;
   // Resolve the active model at the shell boundary rather than re-running
@@ -332,6 +340,8 @@ export default function Shell(
     const label = resources.projectLabel(target.sidecarId, target.directory);
     const execution = resources.projectExecution({ ...target, label });
     if (!execution) return;
+    const signing = resources.projectSigning(target);
+    void signing?.refresh();
     const editor =
       resources.server(target.sidecarId)?.capabilities.includes("projectEdit")
         ? await resources.openProjectEditor(target, { reportOperation }).catch(
@@ -344,6 +354,14 @@ export default function Shell(
         name: label,
         editor,
         execution,
+        signing: signing && {
+          get picker() {
+            return signing.picker;
+          },
+          pick(value: string) {
+            void signing.pick(value)?.catch(fail);
+          },
+        },
         openPrograms: () => void commands.run("settings.open"),
       },
     });
@@ -1017,6 +1035,7 @@ export default function Shell(
             projectMetadata: resources.projectMetadata,
             openProjectEditor: resources.openProjectEditor,
             projectExecution: resources.projectExecution,
+            projectSigning: resources.projectSigning,
             executionOwner: resources.executionOwner,
             metadataEntry: resources.metadataEntry,
             sessionCollection: resources.sessionCollection,
@@ -1739,6 +1758,13 @@ export default function Shell(
                               <>
                                 <ProgramExecutionSettings
                                   programs={resources.programs(LOCAL_SIDECAR)}
+                                  signing={(programID) => (
+                                    <ProgramSigningPort
+                                      owner={localSigning}
+                                      programID={programID}
+                                      fail={fail}
+                                    />
+                                  )}
                                   templates={settings().templates}
                                   connected={resources.connected(LOCAL_SIDECAR)}
                                   showStatus={(sidecars.state.list.find((
@@ -1864,6 +1890,9 @@ export default function Shell(
                           onSet={(key, value) =>
                             commands.run("prefs.set", { key, value })}
                         />
+                      }
+                      signing={
+                        <SigningSettingsPort owner={localSigning} fail={fail} />
                       }
                       sidecars={sidecars.state.list}
                       discovery={sidecars.state.discovery}

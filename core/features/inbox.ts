@@ -72,6 +72,10 @@ import {
   requireSessionSource,
 } from "./session-receipts.ts";
 import type { ContentSession } from "@otk/protocol";
+import { SigningFeature } from "./signing.ts";
+import type { SigningHolder } from "./signing-holder.ts";
+import type { SigningPeers } from "../peers/pool.ts";
+import { SigningPolicy } from "./signing-policy.ts";
 import type { RpcContext } from "../ws/registry.ts";
 import type {
   TerminalChange,
@@ -85,6 +89,8 @@ export interface InboxStores {
   templates: ProjectTemplates;
   checkouts?: Checkouts;
   programs?: ProgramStore;
+  signing?: SigningHolder;
+  signingPeers?: SigningPeers;
 }
 const orderMoveReceipt = metadataReceipt("project-order-move", (value) => {
   if (value !== true) throw new TypeError("Invalid project move receipt");
@@ -498,6 +504,7 @@ export class InboxFeature implements FrameSource {
   readonly summaries: ProjectSummaries;
   readonly projectOrder: ProjectOrder;
   readonly programs?: ProjectPrograms;
+  readonly signing?: SigningFeature;
   constructor(
     readonly stores: InboxStores,
     readonly index: IndexStore,
@@ -549,8 +556,10 @@ export class InboxFeature implements FrameSource {
     );
     const order = new ProjectOrderStore(
       stores.projects.db,
-      (user, retired, survivor, tx) =>
-        this.programs?.mergeExecution(user, retired, survivor, tx),
+      (user, retired, survivor, tx) => {
+        this.programs?.mergeExecution(user, retired, survivor, tx);
+        this.signing?.merge(retired, survivor, tx);
+      },
     );
     this.projectOrder = new ProjectOrder(order, identityOwner);
     if (stores.programs) {
@@ -589,6 +598,14 @@ export class InboxFeature implements FrameSource {
           return roots;
         },
       );
+      if (stores.signing) {
+        this.signing = new SigningFeature(
+          stores.signing,
+          new SigningPolicy(stores.signing.store, programs),
+          () => this.user,
+          stores.signingPeers,
+        );
+      }
       this.#stops.push(
         index.observeInventory(() => programs.inventoryChanged()),
       );
@@ -1064,6 +1081,7 @@ export class InboxFeature implements FrameSource {
     this.#projectRanks.clear();
     this.#dependencyAbort.abort();
     this.states.close();
+    this.signing?.close();
     this.programs?.close();
     this.projectOrder.close();
     for (const stop of this.#stops.splice(0)) stop();
@@ -1263,6 +1281,7 @@ export class InboxFeature implements FrameSource {
 
   register(rpc: RpcRegistry): void {
     this.taskCreation.register(rpc);
+    this.signing?.register(rpc);
     const s = this.stores, user = () => this.user;
     const added = (ctx: RpcContext, session: ContentSession) => {
       const run = (tx: StoreWrite) => {

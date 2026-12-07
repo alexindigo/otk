@@ -369,7 +369,7 @@ test("single harness application RPC methods and welcome wire", async () => {
     ws.once("message", (body) => first.resolve(JSON.parse(body.toString())));
     const frame = await bounded("welcome", first.promise);
     assert(frame.t === "welcome");
-    // Legacy method surface plus the additive execution policy RPCs.
+    // The shipped method surface includes execution and signing policy.
     assertEquals(app.connections.rpc.methods().sort(), [
       "execution.get",
       "execution.set",
@@ -413,6 +413,12 @@ test("single harness application RPC methods and welcome wire", async () => {
       "sessions.list",
       "sessions.opened",
       "sessions.seen",
+      "signing.peers.accept",
+      "signing.peers.add",
+      "signing.peers.remove",
+      "signing.set",
+      "signing.state",
+      "signing.volunteer",
       "storage.reconcile",
       "tasks.addSession",
       "tasks.close",
@@ -439,6 +445,7 @@ test("single harness application RPC methods and welcome wire", async () => {
       t: "welcome",
       protocol: PROTOCOL_VERSION,
       viewAcknowledgements: true,
+      transcriptReadOutcomes: true,
       messages: settings.messages,
       attachments: { ...settings.attachments, uploadbytes: MAX_UPLOAD_BYTES },
       requests: {

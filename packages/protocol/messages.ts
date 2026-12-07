@@ -88,6 +88,8 @@ type ServerMessage =
   | import("./project-order.ts").ProjectOrderFrame
   | import("./programs.ts").ProgramsFrame
   | import("./programs.ts").ExecutionConflict
+  | import("./signing.ts").SigningFrame
+  | import("./signing.ts").SigningConflict
   | import("./session-list.ts").LoadChunk
   | { t: "sessions.changed"; directory: string }
   | { t: "providers.changed"; instance?: string }
@@ -97,6 +99,7 @@ type ServerMessage =
     /** This peer acknowledges each installed view after publishing its baselines. */
     viewAcknowledgements?: true;
     transcriptResume?: true;
+    transcriptReadOutcomes?: true;
     messages: MessagePolicy;
     attachments?: AttachmentPolicy & { uploadbytes: number };
     roster?: HarnessRoster;

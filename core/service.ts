@@ -35,6 +35,7 @@ import type { InstanceRegistry, InstanceRuntime } from "./instances.ts";
 import type { RequestHandles } from "./features/request-handles.ts";
 import type { PageSeed } from "./http/static.ts";
 import type { HeldTranscriptWindow } from "./features/held-transcripts.ts";
+import type { WebSocketPeerTransport } from "./peers/websocket.ts";
 import type { StartupPhase } from "./startup-phases.ts";
 import { heldOperation, rawHeldContent } from "./held-transcript-input.ts";
 
@@ -63,6 +64,7 @@ export interface CoreOptions {
   phase?: StartupPhase;
   terminals?: TerminalSockets;
   inlineImages?: InlineImages;
+  peerTransport?: WebSocketPeerTransport;
   bindInstanceLifecycle?(lifecycle: {
     attach(instance: InstanceRuntime): Promise<void>;
     publish(instance: InstanceRuntime): void;
@@ -88,7 +90,11 @@ export function startInstance(
   connections:
     & Pick<
       Connections,
-      "broadcast" | "content" | "publishHarness" | "connection"
+      | "broadcast"
+      | "content"
+      | "publishHarness"
+      | "connection"
+      | "transcriptInvalidated"
     >
     & Partial<Pick<Connections, "instanceConnection">>,
   sources: readonly FrameSource[] = [],
@@ -213,9 +219,7 @@ export function startInstance(
       connections.broadcast({ t: "bootstrap.complete" });
     },
     invalidate: (value) => {
-      if (active() && (!value.sessionID || allows(value.sessionID))) {
-        connections.broadcast({ t: "transcript.invalidated", ...value });
-      }
+      if (active()) connections.transcriptInvalidated(admission, value);
     },
   }).then(wakeWhenReady);
 }
@@ -483,6 +487,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       ...identity,
       terminals: options.terminals,
       inlineImages: options.inlineImages,
+      peerTransport: options.peerTransport,
       operationDiagnostic: (operation, id, cause) =>
         operationDiagnostic(diagnostic, operation, id, cause),
     });

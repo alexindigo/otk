@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 export { instanceLabel } from "./instance-label.ts";
+export * from "./peers.ts";
 export * from "./catalogs.ts";
 export * from "./catalogs/codecs.ts";
 export * from "./catalogs/models.ts";
@@ -91,6 +92,20 @@ export {
   type ProgramsFrame,
   type ProgramTemplate,
 } from "./programs.ts";
+export type {
+  DesiredSigning,
+  SigningConflict,
+  SigningFrame,
+  SigningKey,
+  SigningKeyRef,
+  SigningPeer,
+  SigningPolicyEntry,
+  SigningPoolEntry,
+  SigningScope,
+  SigningSet,
+  SigningSource,
+  SigningVolunteer,
+} from "./signing.ts";
 export type {
   CollectionProjectionReceipt,
   ProgramContainerAction,

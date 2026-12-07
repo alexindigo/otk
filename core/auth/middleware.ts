@@ -2,6 +2,7 @@
 import { HttpError, type Middleware } from "@pathfinder/pathfinder";
 import type { ServiceConfig } from "../config/schema.ts";
 import type {} from "../http/app.ts";
+import { peerWebSocketPath } from "../peers/websocket.ts";
 export function allowedOrigin(
   req: Request,
   cfg: Pick<ServiceConfig, "server">,
@@ -18,6 +19,8 @@ const publicPaths = new Set([
   "/api/request-events",
 ]);
 const middleware: Middleware = async (request, { app }) => {
+  // Peer protocol admission is separate. It cannot reach browser RPCs.
+  if (request.path === peerWebSocketPath && request.method === "GET") return;
   // Discovery is public metadata, never a credential-bearing bootstrap call.
   // Keep its CORS separate so even a refused Origin can read the diagnosis.
   if (

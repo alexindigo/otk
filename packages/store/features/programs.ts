@@ -2,6 +2,7 @@
 import type { OtkDb, StoreWrite } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
 import { key, MetadataChanges, validateKey } from "./metadata.ts";
+import type { SigningStore } from "./signing.ts";
 
 export const programsMigrations: FeatureMigrations = {
   feature: "programs",
@@ -97,7 +98,7 @@ function nameOf(name: string): string {
 /** Durable choices only; the application owns membership derivation. */
 export class ProgramStore extends MetadataChanges<{ user: string }> {
   readonly policies: ExecutionPolicyStore;
-  constructor(readonly db: OtkDb) {
+  constructor(readonly db: OtkDb, private readonly signing?: SigningStore) {
     super(db);
     this.policies = new ExecutionPolicyStore(db);
   }
@@ -224,6 +225,7 @@ export class ProgramStore extends MetadataChanges<{ user: string }> {
         { mode: "inherit" },
         scope,
       );
+      this.signing?.setPolicy({ kind: "program", id }, undefined, scope);
       if (!dismiss) this.#ranks(user, this.list(user).map((row) => row.id));
       this.changed({ user }, scope);
     }, tx);
