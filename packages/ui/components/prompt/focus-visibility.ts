@@ -11,12 +11,27 @@ export function composerIsShown(facts: {
   return facts.laidOut && facts.inViewport && facts.pageVisible && !facts.modal;
 }
 
+export function composerVisibility(facts: {
+  laidOut: boolean;
+  inViewport: boolean;
+  pageVisible: boolean;
+  dialog?: "origin" | "occluding";
+  popover: boolean;
+}) {
+  // A preview blocks interaction while open, but its dismissal returns the
+  // reader to its source, rather than revealing an unchanged editor anew.
+  return {
+    shown: composerIsShown({ ...facts, modal: facts.dialog === "occluding" }),
+    attention: facts.dialog === "origin" || facts.popover,
+  };
+}
+
 export function composerReveal(
   previous: boolean,
   shown: boolean,
   attention: boolean,
 ) {
-  // An ordinary picker doesn't hide the editor. Keep its focus return, unless
+  // A picker or preview doesn't hide the editor. Keep its focus return, unless
   // the editor was actually revealed while the picker still held attention.
   const visible = shown && (previous || !attention);
   return { visible, focus: becameEditorReady(visible, previous) };
@@ -31,16 +46,19 @@ export function observeComposerVisibility(
   let inViewport = false, connected = true;
   function sample() {
     if (!connected) return;
-    const shown = composerIsShown({
+    const dialog = doc.querySelector("dialog[open]");
+    const { shown, attention } = composerVisibility({
       laidOut: canFocus(editor),
       inViewport,
       pageVisible: doc.visibilityState === "visible",
-      modal: !!doc.querySelector("dialog[open]"),
+      dialog: !dialog
+        ? undefined
+        : dialog.getAttribute("data-focus-return") === "origin"
+        ? "origin"
+        : "occluding",
+      popover: !!doc.querySelector(":popover-open:not(.otk-popover-tooltip)"),
     });
-    change(
-      shown,
-      !!doc.querySelector(":popover-open:not(.otk-popover-tooltip)"),
-    );
+    change(shown, attention);
   }
   const viewport = new IntersectionObserver(([entry]) => {
     inViewport = entry.isIntersecting && entry.intersectionRatio > 0;
@@ -53,7 +71,7 @@ export function observeComposerVisibility(
   surfaces.observe(doc, {
     subtree: true,
     attributes: true,
-    attributeFilter: ["open"],
+    attributeFilter: ["open", "data-focus-return"],
   });
   const layout = new MutationObserver(sample);
   for (let node: HTMLElement | null = editor; node; node = node.parentElement) {

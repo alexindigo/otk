@@ -3,6 +3,7 @@ import { assertEquals } from "@std/assert";
 import {
   composerIsShown,
   composerReveal,
+  composerVisibility,
 } from "../components/prompt/focus-visibility.ts";
 
 Deno.test("composer visibility requires layout, page, viewport and released modal", () => {
@@ -40,4 +41,34 @@ Deno.test("composerReveal focuses on reveal, not a later paint or a picker toggl
     visible: false,
     focus: false,
   });
+});
+
+Deno.test("a preview preserves the previous reveal; forms still reveal the editor on close", () => {
+  const facts = {
+    laidOut: true,
+    inViewport: true,
+    pageVisible: true,
+    popover: false,
+  };
+  const preview = composerVisibility({ ...facts, dialog: "origin" });
+  const form = composerVisibility({ ...facts, dialog: "occluding" });
+  const closed = composerVisibility(facts);
+  for (
+    const [opened, shouldFocus] of [[preview, false], [form, true]] as const
+  ) {
+    const during = composerReveal(true, opened.shown, opened.attention);
+    assertEquals(during.focus, false);
+    const after = composerReveal(
+      during.visible,
+      closed.shown,
+      closed.attention,
+    );
+    assertEquals(after.focus, shouldFocus);
+  }
+  const newlyShown = composerReveal(false, preview.shown, preview.attention);
+  assertEquals(newlyShown, { visible: false, focus: false });
+  assertEquals(
+    composerReveal(newlyShown.visible, closed.shown, closed.attention).focus,
+    true,
+  );
 });

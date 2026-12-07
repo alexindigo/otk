@@ -255,6 +255,19 @@
       "specs": ["tests/browser/behavior/attention/surface-clicks.spec.ts"]
     },
     {
+      "area": "composer",
+      "owners": ["packages/ui/components/prompt/focus-visibility.ts"],
+      "specs": ["tests/browser/behavior/composer/navigation-focus.spec.ts"]
+    },
+    {
+      "area": "messages",
+      "owners": [
+        "packages/ui/components/prompt/focus-visibility.ts",
+        "packages/ui/components/parts/FilePart.tsx"
+      ],
+      "specs": ["tests/browser/behavior/messages/inline-images.spec.ts"]
+    },
+    {
       "area": "menus",
       "owners": ["packages/ui/components/surface/Popover.css"],
       "specs": ["tests/browser/contracts/menus/session-actions.spec.ts"]
