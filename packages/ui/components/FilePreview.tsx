@@ -54,6 +54,7 @@ export function registerFilePreviewDialog(dialogs: DialogRegistry): void {
   dialogs.register<Input>({
     id: "file-preview",
     size: "standard",
+    focusReturn: "origin",
     title: (input) => input.preview.name,
     component: (props) => <FilePreviewView input={props.input} />,
     actions: (props) => (

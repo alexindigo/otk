@@ -18,6 +18,8 @@ export interface DialogGuard {
 export interface DialogDefinition<T = unknown> {
   id: string;
   size?: "form" | "standard" | "editor";
+  /** A preview borrows attention without hiding the editor behind it. */
+  focusReturn?: "origin";
   title?: string | ((input: T) => string);
   commandId?: string;
   dirty?(input: T): boolean;

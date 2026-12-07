@@ -643,7 +643,10 @@ original aspect ratio and semantic role radii in both themes. Image buttons
 expose content-scoped native IDs across rendering lifetimes. Dialog captures the
 opening control's ID before showing the modal and resolves the current element
 at close; controls without an ID retain connected-node focus return. Feature
-content supplies no dialog-close focus handler.
+content supplies no dialog-close focus handler. File and image previews borrow
+attention without resetting the composer's visibility, so dismissal can return
+to their opener. A form that obscures the composer still permits autofocus on
+reveal.
 
 Features may contribute `settings()` content to the existing footer and one
 `selection(draft)` projection. `PromptContext.nextSelection()` reads that shared

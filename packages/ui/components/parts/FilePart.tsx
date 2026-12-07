@@ -50,6 +50,7 @@ export interface ImageDialogInput {
 export function registerImageDialog(dialogs: DialogRegistry): void {
   dialogs.register<ImageDialogInput>({
     id: "image",
+    focusReturn: "origin",
     title: (input) => input.name,
     component: (props) => <ImageDialogBody input={props.input} />,
     actions: (props) => (
