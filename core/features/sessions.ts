@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type Harness, HarnessError } from "@otk/harness";
+import { type Harness, HarnessError, TranscriptReadRace } from "@otk/harness";
 import type { RpcRegistry } from "../ws/registry.ts";
 import { sessionID, text } from "../ws/params.ts";
 import {
@@ -13,6 +13,7 @@ import {
   type SessionListInput,
   type SessionListPage,
   type SessionMetadata,
+  supersededTranscript,
 } from "@otk/protocol";
 import { projectPath } from "./project-scan.ts";
 import {
@@ -364,7 +365,8 @@ export function register(
     params(p) {
       if (
         Object.keys(p).some((key) =>
-          key !== "sessionID" && key !== "before" && key !== "retryRecovery"
+          key !== "sessionID" && key !== "before" && key !== "retryRecovery" &&
+          key !== "readOutcome"
         )
       ) throw new HarnessError("params", "Unknown message page parameter");
       if (
@@ -373,6 +375,12 @@ export function register(
         throw new HarnessError("params", "Invalid response retry intent");
       }
       const before = text(p, "before", true);
+      if (p.readOutcome !== undefined && p.readOutcome !== true) {
+        throw new HarnessError(
+          "params",
+          "Invalid transcript read outcome capability",
+        );
+      }
       if (
         before !== undefined &&
         (!before.length || before.length > MAX_MESSAGE_CURSOR_LENGTH)
@@ -381,6 +389,7 @@ export function register(
         sessionID: sessionID(p)!,
         before,
         retryRecovery: p.retryRecovery as boolean | undefined,
+        readOutcome: p.readOutcome as true | undefined,
       };
     },
     cancelled: (p, request) =>
@@ -394,9 +403,11 @@ export function register(
       if (settle) signal?.addEventListener("abort", settle, { once: true });
       try {
         signal?.throwIfAborted();
-        const target = held && ctx.sessionTarget(p.sessionID);
+        const target = (held || p.readOutcome)
+          ? ctx.sessionTarget(p.sessionID)
+          : undefined;
         const instanceID = target?.sessionAdmission?.instanceID;
-        const key = instanceID
+        const key = instanceID && held
           ? { instanceID, sessionID: p.sessionID }
           : undefined;
         const generation = key ? held?.directory.generation(key) : undefined;
@@ -464,8 +475,23 @@ export function register(
               data: { kind: "message-page", page },
             });
           },
-        }, signal);
+        }, signal).catch((reason) => {
+          if (!(reason instanceof TranscriptReadRace) || !p.readOutcome) {
+            throw reason;
+          }
+          requireCurrent();
+          return supersededTranscript({
+            ...reason.witness,
+            owner: { sessionID: p.sessionID, instanceID },
+          });
+        });
         requireCurrent();
+        if ("kind" in page) {
+          return {
+            ...page,
+            load: { ...load, revision: 2, state: "complete" as const },
+          };
+        }
         if (!published) retainNewest(page);
         return {
           ...page,

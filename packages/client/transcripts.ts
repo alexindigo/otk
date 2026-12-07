@@ -449,9 +449,11 @@ export function createTranscripts(o: {
       }
       if (
         frame.t === "transcript.resume" ||
+        (frame.t === "transcript.invalidated" &&
+          frame.sessionID !== undefined) ||
         (frame.t === "content" && !isAttentionOp(frame.event))
       ) {
-        resources.get(sessionKey(server, frame.sessionID))?.owner.receive(
+        resources.get(sessionKey(server, frame.sessionID!))?.owner.receive(
           server,
           frame,
         );
