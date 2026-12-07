@@ -17,7 +17,11 @@ import {
 import { mapSession, millis } from "./map.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { readSessionActivity } from "./recency.ts";
-import { applySelection, type SelectionInput } from "./selection.ts";
+import {
+  applySelection,
+  deliberateSelection,
+  type SelectionInput,
+} from "./selection.ts";
 
 /** Selection checkpoints contain metadata only, never command or prompt bodies. */
 export async function selectAction(
@@ -26,7 +30,8 @@ export async function selectAction(
   input: SelectionInput,
   operation?: OperationContext,
 ): Promise<void> {
-  await applySelection(client, raw, input, operation, async (raw) => {
+  const request = deliberateSelection(input);
+  await applySelection(client, raw, request, operation, async (raw) => {
     await operation?.checkpoint("session-selection", {
       kind: "session-selection",
       value: {

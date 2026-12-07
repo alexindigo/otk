@@ -248,6 +248,10 @@ export interface PromptInput {
   agent?: string;
   model?: ModelRef;
   variant?: string;
+  /** The selection fields the person changed on this draft. The other fields
+   * are captured context: they keep the session's applied value (addendum 4).
+   * Absent on older payloads, see `planSelection`. */
+  selectionEdits?: readonly import("./selection-plan.ts").SelectionField[];
 }
 /** Native acceptance is not transcript admission or visible presentation. */
 export interface PromptReceipt {
@@ -331,6 +335,8 @@ export interface CommandInput {
   agent?: string;
   model?: ModelRef;
   variant?: string;
+  /** As on `PromptInput`: the fields the person changed on this draft. */
+  selectionEdits?: readonly import("./selection-plan.ts").SelectionField[];
   parts?: Extract<PromptPart, { kind: "file" }>[];
 }
 /** Wire contracts. Features extend this interface through module augmentation. */

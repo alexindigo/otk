@@ -35,6 +35,7 @@ export * from "./preferences.ts";
 export * from "./rpc.ts";
 export * from "./prompt-outbox.ts";
 export * from "./prompt-ledger.ts";
+export * from "./selection-plan.ts";
 export * from "./storage-reconciliation.ts";
 export * from "./session-tree.ts";
 export * from "./session-hierarchy.ts";

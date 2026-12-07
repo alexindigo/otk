@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { MAX_UPLOAD_BYTES, type PromptPart, uploadSize } from "@otk/protocol";
+import {
+  MAX_UPLOAD_BYTES,
+  type PromptPart,
+  type SelectionField,
+  uploadSize,
+} from "@otk/protocol";
 import { HarnessError } from "@otk/harness";
 import { object, text } from "../ws/params.ts";
 export { MAX_UPLOAD_BYTES } from "@otk/protocol";
@@ -91,4 +96,23 @@ export function promptParts(value: unknown): PromptPart[] {
       },
     };
   });
+}
+
+const selectionFields = new Set<unknown>(["agent", "model", "variant"]);
+
+/** The edited selection fields of a prompt or command (addendum 4). Absent
+ * on older payloads; duplicates and unknown names are refused. */
+export function selectionEdits(
+  p: Record<string, unknown>,
+): { selectionEdits?: SelectionField[] } {
+  const value = p.selectionEdits;
+  if (value === undefined) return {};
+  if (
+    !Array.isArray(value) ||
+    value.some((field) => !selectionFields.has(field)) ||
+    new Set(value).size !== value.length
+  ) {
+    throw new HarnessError("params", "Invalid selection edits");
+  }
+  return { selectionEdits: [...value].sort() as SelectionField[] };
 }

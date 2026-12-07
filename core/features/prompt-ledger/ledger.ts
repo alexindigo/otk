@@ -49,7 +49,7 @@ import {
 import type { FrameSource } from "../../ws/connections.ts";
 import { object, sessionID, text } from "../../ws/params.ts";
 import type { RpcRegistry, SessionTarget } from "../../ws/registry.ts";
-import { promptParts } from "../prompt-parts.ts";
+import { promptParts, selectionEdits } from "../prompt-parts.ts";
 import { capability } from "../session-capability.ts";
 import type { PreservePromptBranch } from "../saved-branches.ts";
 import {
@@ -150,6 +150,7 @@ function prompt(p: Record<string, unknown>): OutboxPrompt {
     delivery: p.delivery === "steer" ? "steer" : "queue",
     ...(agent === undefined ? {} : { agent }),
     ...(variant === undefined ? {} : { variant }),
+    ...selectionEdits(p),
     ...(branchScope ? { branchScope } : {}),
     ...(branchConsent ? { branchConsent } : {}),
     ...(afterRecall ? { afterRecall } : {}),
