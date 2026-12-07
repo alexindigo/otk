@@ -14,6 +14,8 @@ import type { SignInTerminal } from "@otk/protocol";
 import type { ThemeEngine } from "../theme/engine.ts";
 import { createTerminalRenderer, type TerminalRenderer } from "./adapter.ts";
 import type { TerminalAttachment } from "@otk/client";
+import { bindContextTarget } from "../components/context-target.ts";
+import { linkContextAt } from "../features/link-target.ts";
 
 export function sessionTerminalTarget(
   session: Pick<SessionPorts, "sessionID">,
@@ -94,6 +96,9 @@ export function mountSignInTerminal(
     renderer?.theme(theme.snapshot().colors);
   }
   const stop = theme.subscribe(updateTheme);
+  const releaseContext = bindContextTarget(element, function signInLink(point) {
+    return linkContextAt((x, y) => renderer?.linkAt(x, y), point);
+  });
   void makeRenderer(element, {
     colors: theme.snapshot().colors,
     input: (bytes) => attached?.input(bytes),
@@ -116,6 +121,7 @@ export function mountSignInTerminal(
   });
   return function unmount() {
     alive = false;
+    releaseContext();
     stop();
     attached?.close();
     renderer?.dispose();

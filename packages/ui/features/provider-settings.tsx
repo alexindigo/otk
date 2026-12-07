@@ -34,13 +34,13 @@ import CommandMenu from "../components/CommandMenu.tsx";
 import ListPicker from "../components/ListPicker.tsx";
 import { MoreIcon } from "../components/ChromeIcons.tsx";
 import { copyText } from "../clipboard.ts";
-import { tooltip } from "../components/tooltip.ts";
 import type { DialogProps, DialogRegistry } from "../registries/shell.ts";
 import Form, { FormInput } from "../components/Form.tsx";
 import FormField from "../components/FormField.tsx";
 import Select from "../components/Select.tsx";
 import FeedbackStatus from "../components/FeedbackStatus.tsx";
 import TerminalMount from "../components/TerminalMount.tsx";
+import Link from "../components/Link.tsx";
 import "./provider-settings.css" with { type: "text" };
 
 interface ServerInput {
@@ -513,15 +513,14 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
                   </>
                 )}
               </Show>
-              <a
+              <Link
                 class="otk-pill"
-                {...tooltip("Open the provider's sign-in page in a new tab.")}
+                description="Open the provider's sign-in page in a new tab."
                 href={details().url}
-                target="_blank"
-                rel="noopener noreferrer"
+                newTab
               >
                 Open sign-in page
-              </a>
+              </Link>
             </div>
             <Show when={details().mode === "code" || details().paste}>
               <Form

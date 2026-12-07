@@ -3,6 +3,8 @@ import { type CommandHub, type ContextTarget, runnableText } from "@otk/client";
 import { copyText, selectionTextAt } from "../clipboard.ts";
 import { nativeTextField } from "../keyboard/ownership.ts";
 import { type ContentIdentity, TEXT_SNIPPET } from "./content-target.ts";
+import type { ContextPoint } from "../components/context-target.ts";
+import { linkContext } from "./link-target.ts";
 
 interface TextTarget {
   text: string;
@@ -38,8 +40,9 @@ export function selectedContextTargets(
  * by the menu view. Non-field selections are captured before focus moves. */
 export function browserContextTargets(
   path: readonly EventTarget[],
-  declared: (element: HTMLElement) => ContextTarget[] = () => [],
-  point?: { x: number; y: number },
+  declared: (element: HTMLElement, point?: ContextPoint) => ContextTarget[] =
+    () => [],
+  point?: ContextPoint,
 ): ContextTarget[] {
   if (nativeTextContext(path)) return [];
   const nodes = path.filter((node): node is HTMLElement =>
@@ -53,8 +56,12 @@ export function browserContextTargets(
   );
   const images: { index: number; target: ContextTarget }[] = [];
   for (const node of nodes) {
-    if (node instanceof HTMLAnchorElement && node.href) {
-      targets.push({ kind: "link", data: { text: node.href } });
+    const bound = declared(node, point);
+    if (
+      node instanceof HTMLAnchorElement && node.href &&
+      !bound.some(({ kind }) => kind === "link")
+    ) {
+      targets.push(linkContext(node.href));
     }
     if (node instanceof HTMLImageElement && (node.currentSrc || node.src)) {
       images.push({
@@ -68,7 +75,7 @@ export function browserContextTargets(
         },
       });
     }
-    targets.push(...declared(node));
+    targets.push(...bound);
   }
   // A declared file target owns its image in the ancestor path.
   if (!targets.some((target) => target.kind === "file")) {
