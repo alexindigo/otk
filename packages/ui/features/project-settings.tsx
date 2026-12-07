@@ -309,9 +309,8 @@ function ProjectExecution(
       </Show>
       <div class="otk-control-row">
         <ActionButton
-          class={editor.canSave
-            ? "otk-action-compact otk-primary"
-            : "otk-action-compact"}
+          class="otk-action-compact"
+          appearance={editor.canSave ? "primary" : undefined}
           action={commands.control(save.commandId, undefined, {
             target: { label: editor.name },
             unshown: "The execution setting was not saved.",

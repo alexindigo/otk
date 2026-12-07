@@ -155,9 +155,7 @@ export default function ServerCheck(props: {
             face="label"
             pending={reload() ? reloadPending() : !!pending()}
             label={props.action.label}
-            class={reload()
-              ? "otk-server-check-action otk-primary"
-              : "otk-server-check-action"}
+            class="otk-server-check-action"
             action={action}
           />
         </ActionSlot>

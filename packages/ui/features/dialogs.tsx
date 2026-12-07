@@ -50,9 +50,8 @@ export function registerCommandDialogs(dialogs: DialogRegistry): void {
           Cancel
         </ActionButton>
         <ActionButton
-          class={input.destructive
-            ? "otk-confirm-danger otk-pill"
-            : "otk-primary otk-pill"}
+          class="otk-pill"
+          appearance={input.destructive ? "danger-primary" : "primary"}
           tooltip="Confirmation - take the action described here."
           action={dialogAction(() => {
             input.resolve(true);

@@ -14,6 +14,8 @@ import { nativeAttributes } from "./native-attributes.ts";
 import type { location, selection } from "./selection.ts";
 import { commandHints, useCommandPorts } from "../keyboard/context.tsx";
 import { tooltip } from "./tooltip.ts";
+import ButtonFace from "./ButtonFace.tsx";
+import type { ButtonAppearance } from "./button-appearance.ts";
 
 type ActionPresentation =
   | {
@@ -43,6 +45,7 @@ export default function ActionButton(
     /** A composite hit target may choose among the same owner's actions. */
     hitAction?(event: MouseEvent | KeyboardEvent): ActionControl;
     class?: string;
+    appearance?: ButtonAppearance;
     label?: string;
     title?: string;
     autofocus?: boolean;
@@ -93,6 +96,13 @@ export default function ActionButton(
     return value.available ? undefined : value;
   };
   const ownerStatus = () => props.status === "owner-tooltip";
+  const actionHelp = () =>
+    props.menu
+      ? props.tooltip ?? help()
+      : ownerStatus()
+      ? [help(), unavailable()?.reason].filter(Boolean).join(" ")
+      : help();
+  const nativeButton = () => !props.inline && props.href === undefined;
   const busy = () =>
     props.menu?.kind === "command"
       ? props.menu.busy
@@ -156,7 +166,7 @@ export default function ActionButton(
   }));
   // Text-flow actions need a non-atomic inline box; activation stays here.
   const Control = dynamic(() =>
-    props.inline ? "span" : props.href === undefined ? "button" : "a"
+    props.inline ? "span" : props.href === undefined ? ButtonFace : "a"
   );
   return (
     <Show
@@ -165,7 +175,9 @@ export default function ActionButton(
     >
       <Control
         id={props.id}
-        type={!props.inline && props.href === undefined ? "button" : undefined}
+        type={nativeButton() ? "button" : undefined}
+        appearance={nativeButton() ? props.appearance : undefined}
+        help={nativeButton() ? actionHelp() : undefined}
         href={props.href}
         role={props.menu?.kind === "command"
           ? "menuitem"
@@ -175,13 +187,7 @@ export default function ActionButton(
         tabindex={props.tabindex ?? (props.inline ? 0 : undefined)}
         data-inline-action={props.inline ? "true" : undefined}
         aria-haspopup={props.inline?.popup}
-        {...tooltip(
-          props.menu
-            ? props.tooltip ?? help()
-            : ownerStatus()
-            ? [help(), unavailable()?.reason].filter(Boolean).join(" ")
-            : help(),
-        )}
+        {...tooltip(nativeButton() ? undefined : actionHelp())}
         ref={(element: HTMLElement) => {
           native.ref(element);
           props.ref?.(element);

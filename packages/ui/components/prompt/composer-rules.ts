@@ -62,17 +62,17 @@ export function insertComposerNewline(range: DraftSelection) {
 const submitFaces = {
   join: {
     kind: "join",
-    class: "otk-primary otk-join-conversation",
+    class: "otk-join-conversation",
     action: undefined,
   },
   stop: {
     kind: "stop",
-    class: "otk-primary otk-stop-button",
+    class: "otk-stop-button",
     action: "stop",
   },
   send: {
     kind: "send",
-    class: "otk-primary otk-send-button",
+    class: "otk-send-button",
     action: undefined,
   },
 } as const;

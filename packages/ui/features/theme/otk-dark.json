@@ -19,6 +19,8 @@
     "fg-2": "#e6eaefb3",
     "fg-3": "#e6eaefa6",
     "accent-on": "#1a1c1e",
+    "cta-label": "#ffffff",
+    "cta-stroke": "#4b5563",
     "focus": "#ff4d00",
     "age-1": "#e8c547",
     "age-2": "#ff8a3d",

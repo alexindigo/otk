@@ -334,7 +334,7 @@ function RequestDock(
                     ? "reject"
                     : "once",
                 )}
-              class="otk-primary otk-pill"
+              class="otk-pill"
               tooltip={mode() === "normal"
                 ? focusedHint(once.commandId, shortcuts.once.key)
                 : hints.tooltip(answerCommand.commandId)}
