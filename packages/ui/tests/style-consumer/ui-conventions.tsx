@@ -173,6 +173,78 @@ function sceneLedger(
   };
 }
 
+function sceneUserMessage(id: string, text: string): UserMessage {
+  return {
+    id,
+    sessionID: "opcv2-ses_review",
+    role: "user",
+    time: { created: at },
+    parts: [{
+      id: "text",
+      kind: "text",
+      synthetic: false,
+      blocks: [{ b: "paragraph", inline: [{ i: "text", text }] }],
+    }],
+  };
+}
+
+/** Addendum 1: a slash command, a skill and a shell command are ledger
+ * records with the same bubble as a prompt, in each state a Send can show. */
+function ComposerSends() {
+  const sends = [
+    { kind: "command", text: "/review the staged diff" },
+    { kind: "command", text: "/reviewer check the release notes" },
+    { kind: "shell", text: "git status --short" },
+  ] as const;
+  const states: {
+    name: string;
+    local?: PromptViewSource["local"];
+    state?: LedgerState;
+  }[] = [
+    { name: "Sending", local: { phase: "sending" } },
+    {
+      name: "Not sent",
+      local: { phase: "not-sent", reason: "OTK is not connected" },
+    },
+    { name: "Started", state: { phase: "started", evidence: "native-reply" } },
+  ];
+  return (
+    <section class="error-review-run" data-composer-sends>
+      <h2>Composer sends</h2>
+      <For each={states} keyed={(row) => row.name}>
+        {(row) => (
+          <>
+            <h3>{row().name}</h3>
+            <For each={sends} keyed={(send) => send.text}>
+              {(send) => (
+                <div
+                  data-send-scene={`${send().kind}:${row().name}`}
+                >
+                  <Message
+                    message={sceneUserMessage(
+                      `${send().kind}-${row().name}-${send().text}`,
+                      send().text,
+                    )}
+                    prefs={{ ...DEFAULT_PREFS, timestamps: true }}
+                    permissions={[]}
+                    queued={false}
+                    onOpenChild={() => {}}
+                    prompt={sceneLedger(
+                      row().state,
+                      row().local,
+                      send().kind,
+                    )}
+                  />
+                </div>
+              )}
+            </For>
+          </>
+        )}
+      </For>
+    </section>
+  );
+}
+
 /** Controlled inputs go through the same owners as app data, not copied markup. */
 function SpanTrigger(props: { label: string }) {
   const owner = createDisclosures({ factory: solidState });
@@ -360,6 +432,7 @@ export default function UiConventions() {
       </section>
     );
   }
+  if (surface === "composer-sends") return <ComposerSends />;
   if (surface === "icons") {
     const base = {
       status: "completed" as const,
