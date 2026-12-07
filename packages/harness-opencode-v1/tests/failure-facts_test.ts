@@ -30,7 +30,7 @@ Deno.test("V1 selects native semantic reasons independently of legacy display co
         ),
     );
     const failure = await assertRejects(
-      () => client.json("/session/fixture/revert"),
+      () => client.json("/session/fixture/revert", { lane: "interactive" }),
       NativeRequestFailure,
     );
     assertEquals(failure.facts?.status, 400);

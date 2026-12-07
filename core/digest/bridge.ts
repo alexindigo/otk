@@ -462,7 +462,7 @@ export class DigestBridge implements DigestPort {
   }
   async admission(
     signal: AbortSignal,
-    lane?: import("@otk/harness").NativeReadLane,
+    lane: import("@otk/harness").NativeReadLane,
   ): Promise<() => void> {
     await this.start();
     const worker = this.#worker, run = this.#run;

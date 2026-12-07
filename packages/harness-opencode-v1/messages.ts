@@ -39,7 +39,7 @@ export class Messages {
     }
     const response = await this.client.request(
       `/session/${encodeURIComponent(ids.decode(id))}/message`,
-      { query: { directory, limit, before }, signal },
+      { lane: "interactive", query: { directory, limit, before }, signal },
     );
     const items: NativeMessage[] = await this.client.wait(response.json());
     const next = response.headers.get("x-next-cursor") ?? undefined;
@@ -80,6 +80,7 @@ export class Messages {
         encodeURIComponent(message)
       }`,
       {
+        lane: "interactive",
         query: { directory },
         signal,
         maxResponseBytes: attachmentBudget === undefined

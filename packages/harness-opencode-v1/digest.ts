@@ -88,7 +88,7 @@ export interface OpencodeV1DigestStorage {
 export interface OpencodeV1DigestReadiness {
   requestTranscript?(id: string): void;
   wait?<T>(readiness: Promise<T>, join?: boolean): Promise<T>;
-  ioWait?<T>(readiness: Promise<T>, join?: boolean): Promise<T>;
+  ioWait?: import("@otk/harness").WaitForNativeRead;
   retryable?(error: unknown): boolean;
   admission?: import("@otk/harness").DigestPort["admission"];
   work?(elapsedMs: number): void;
@@ -425,7 +425,7 @@ export class OpencodeV1DigestSink implements DigestSink {
       "sessions.list": async (input, signal) => {
         const health = await this.#client.json<{ healthy: boolean }>(
           "/global/health",
-          { signal },
+          { lane: "background", signal },
         );
         if (!health.healthy) {
           throw new NativeRequestFailure(
@@ -781,7 +781,7 @@ export class OpencodeV1DigestSink implements DigestSink {
     const connection = this.#connection;
     const health = await this.#client.json<{ healthy: boolean }>(
       "/global/health",
-      { signal },
+      { lane: "background", signal },
     );
     if (!health.healthy) {
       throw new NativeRequestFailure(
@@ -836,7 +836,7 @@ export class OpencodeV1DigestSink implements DigestSink {
       (id, signal) =>
         this.#client.json<Session>(
           `/session/${encodeURIComponent(ids.decode(id))}`,
-          { signal },
+          { lane: "background", signal },
         ),
     ).validate(unique, signal);
     signal.throwIfAborted();
@@ -861,7 +861,7 @@ export class OpencodeV1DigestSink implements DigestSink {
           try {
             const raw = await this.#client.json<Session>(
               `/session/${encodeURIComponent(ids.decode(id))}`,
-              { signal },
+              { lane: "background", signal },
             );
             rows.push(mapIndex(raw));
           } catch (error) {
@@ -951,7 +951,7 @@ export class OpencodeV1DigestSink implements DigestSink {
     try {
       const reported = await this.#client.json<
         import("./project-seeds.ts").NativeProjectRoot[]
-      >("/project", { signal });
+      >("/project", { lane: "background", signal });
       if (!projectFileMatches(native.db, reported)) return { projects };
       this.#projectVerified = true;
       const repositories = await CheckoutRepositories.discover(
@@ -1071,6 +1071,7 @@ export class OpencodeV1DigestSink implements DigestSink {
     } else {
       if (this.#discoveryAPIComplete) return { entries: [], complete: true };
       const response = await this.#client.request("/experimental/session", {
+        lane: "background",
         query: { limit: this.policy.batch, cursor: this.#discoveryAPICursor },
         signal,
       });
@@ -1132,6 +1133,7 @@ export class OpencodeV1DigestSink implements DigestSink {
     if (this.#nativeVerified) return native;
     const connection = this.#connection;
     const response = await this.#client.request("/experimental/session", {
+      lane: "background",
       query: { limit: 1 },
       signal,
     });
@@ -1161,6 +1163,7 @@ export class OpencodeV1DigestSink implements DigestSink {
     do {
       signal.throwIfAborted();
       const response = await this.#client.request("/experimental/session", {
+        lane: "background",
         query: { limit: 200, cursor },
         signal,
       });
@@ -1237,7 +1240,7 @@ export class OpencodeV1DigestSink implements DigestSink {
     };
     const health = await this.#client.json<{ healthy: boolean }>(
       "/global/health",
-      { signal },
+      { lane: "background", signal },
     );
     current();
     if (!health.healthy) throw new Error("Native provider is unavailable");
@@ -1267,6 +1270,7 @@ export class OpencodeV1DigestSink implements DigestSink {
         }
         // Health plus an API identity sample binds this configured file to the service.
         const response = await this.#client.request("/experimental/session", {
+          lane: "background",
           query: { limit: 1 },
           signal,
         });
@@ -2103,7 +2107,7 @@ export class OpencodeV1DigestSink implements DigestSink {
           this.#work?.(performance.now() - started);
           return hashes;
         });
-      });
+      }, "background");
       rows = values.map((value, i) => baseline(value, generation, hashes[i]));
     } catch (error) {
       signal.throwIfAborted();

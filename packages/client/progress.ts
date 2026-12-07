@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ProgressFacts } from "@otk/protocol";
+import { nativePermitWait, type ProgressFacts } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
 import { elapsed, remaining } from "./format.ts";
 
@@ -11,6 +11,7 @@ export interface ProgressDisplay {
   eta?: [number, number];
 }
 function waiting(reason: string | undefined, page: boolean): string {
+  if (reason === nativePermitWait) return nativePermitWait;
   if (reason === "queued behind current work") {
     return page
       ? "waiting for another session to load"

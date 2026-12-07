@@ -2,7 +2,9 @@
 import { readFile } from "node:fs/promises";
 import { expect } from "../../fixtures/evidence.ts";
 import { expectPrompt, promptValue } from "../../support/prompt.ts";
+import { hasSessionNativeWorkPatch } from "../../../support/inbox-work-patch.ts";
 import { assertPromptCustody } from "../../../support/prompt-custody.ts";
+import type { ServerFrame } from "@otk/protocol";
 import type { Locator, Page, TestInfo } from "@playwright/test";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { receivedPrompt } from "../../fixtures/provider.ts";
@@ -1274,9 +1276,20 @@ test("composer.native-client-wins-idle-handoff", tags, async ({
   const frames = await wire(page);
   await openSession(state, page, id);
   const status = page.locator(`[data-session="${id}"]`);
-  await state.queue(["The initial turn is complete."]);
+  const setupReply = "The initial turn is complete.";
+  const setup = await state.queue([setupReply], "held");
   await prompt(page, "Set the same model and agent for the race.");
-  await settledNativeReply(state, id, "The initial turn is complete.");
+  await expect.poll(
+    () =>
+      frames.received.some((frame) =>
+        hasSessionNativeWorkPatch(frame as unknown as ServerFrame, id)
+      ),
+    { message: "Initial session work is published to the browser" },
+  ).toBe(true);
+  // Observe busy first so the idle check cannot match the pre-turn render.
+  await expect(status).toHaveAttribute("data-status", "busy");
+  await state.release(setup.gate);
+  await settledNativeReply(state, id, setupReply);
   await expect(status).toHaveAttribute("data-status", "idle");
   frames.hold((frame) =>
     frame.t === "inbox.patch" || frame.t === "inbox.snapshot"
@@ -1289,7 +1302,13 @@ test("composer.native-client-wins-idle-handoff", tags, async ({
   await expect.poll(async () =>
     (await providerRequests(state)).some((body) => body.includes(external))
   ).toBe(true);
-  await expect(status).toHaveAttribute("data-status", "idle");
+  await expect.poll(
+    () =>
+      frames.held.some(({ frame }) =>
+        hasSessionNativeWorkPatch(frame as unknown as ServerFrame, id)
+      ),
+    { message: "Competing session work is held from the browser" },
+  ).toBe(true);
   const text = "Keep this exact send when idle evidence races.";
   const row = page.locator("[data-message][data-role=user]").filter({
     hasText: text,
@@ -1297,6 +1316,7 @@ test("composer.native-client-wins-idle-handoff", tags, async ({
   // 2.150 and Snow Leopard packet 1: a busy session keeps the input in
   // the outbox. A readiness check that never posts is not a failed send.
   await state.queue(["The same queued input ran once."]);
+  await expect(status).toHaveAttribute("data-status", "idle");
   await prompt(page, text);
   await expect(row.getByText(waitingLabel)).toBeVisible();
   const messageID = await row.getAttribute("data-message");

@@ -43,6 +43,7 @@ export async function selectionModel(
           signal: operation?.signal,
         }),
       operation?.signal,
+      "interactive",
     );
     const applied = agents.data.find((entry) => entry.id === agent)?.model;
     if (sameModel(applied, identity)) variant = applied?.variant;

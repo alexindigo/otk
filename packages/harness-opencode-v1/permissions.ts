@@ -31,6 +31,7 @@ export function permissions(
       await client.json(
         `/permission/${encodeURIComponent(input.requestID)}/reply`,
         {
+          lane: "interactive",
           method: "POST",
           ...(operation
             ? { classification: "effect" as const, operation }

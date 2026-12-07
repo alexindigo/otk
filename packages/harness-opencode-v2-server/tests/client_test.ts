@@ -74,10 +74,14 @@ Deno.test("V2 finite reads retain the shared native permission through SDK body 
     fetch,
     () => grant.promise,
   );
-  const reading = client.read(() => {
-    entered = true;
-    return result.promise;
-  });
+  const reading = client.read(
+    () => {
+      entered = true;
+      return result.promise;
+    },
+    undefined,
+    "interactive",
+  );
   await Promise.resolve();
   assertEquals(entered, false);
   grant.resolve(() => {
@@ -100,10 +104,14 @@ Deno.test("V2 finite reads retain the shared native permission through SDK body 
     () => late.promise,
   );
   let dispatched = false;
-  const pending = waiting.read(() => {
-    dispatched = true;
-    return Promise.resolve(0);
-  });
+  const pending = waiting.read(
+    () => {
+      dispatched = true;
+      return Promise.resolve(0);
+    },
+    undefined,
+    "interactive",
+  );
   const rejected = assertRejects(() => pending, DOMException, "retired");
   cancel.abort(new DOMException("retired", "AbortError"));
   late.resolve(() => {
@@ -220,7 +228,11 @@ Deno.test("V2 finite-read owner classifies missing, authentication and unavailab
       new AbortController().signal,
       fetcher,
     );
-    return client.read((api) => api.session.get({ sessionID: "ses_missing" }));
+    return client.read(
+      (api) => api.session.get({ sessionID: "ses_missing" }),
+      undefined,
+      "interactive",
+    );
   };
   const missing = await assertRejects(
     () =>
@@ -326,10 +338,14 @@ Deno.test("V2 worker cancellation joins the real exchange before releasing nativ
     () => Promise.resolve(() => releases++),
     wait,
   );
-  const reading = client.read(() => {
-    entered.resolve();
-    return body.promise;
-  });
+  const reading = client.read(
+    () => {
+      entered.resolve();
+      return body.promise;
+    },
+    undefined,
+    "interactive",
+  );
   const rejected = assertRejects(() => reading, DOMException, "retired");
   void reading.then(() => {
     settled = true;
@@ -369,6 +385,7 @@ Deno.test("V2 read cancellation reaches the SDK without caller-specific transpor
   const reading = client.read(
     (api) => api.session.get({ sessionID: "ses_one" }),
     caller.signal,
+    "interactive",
   );
   const rejected = assertRejects(() => reading, DOMException, "cancelled");
   await entered.promise;
@@ -393,12 +410,17 @@ Deno.test("V2 read deadlines remain unavailable, while late lifecycle continuati
       }),
   );
   const failure = await assertRejects(
-    () => client.read((api) => api.session.get({ sessionID: "ses_one" })),
+    () =>
+      client.read(
+        (api) => api.session.get({ sessionID: "ses_one" }),
+        undefined,
+        "interactive",
+      ),
     OperationFailure,
   );
   assertEquals(failure.outcome, "unavailable");
   const gate = Promise.withResolvers<number>();
-  const pending = client.read(() => gate.promise);
+  const pending = client.read(() => gate.promise, undefined, "interactive");
   const cancelled = assertRejects(() => pending, DOMException, "retired");
   owner.abort(new DOMException("retired", "AbortError"));
   gate.resolve(42);
@@ -440,7 +462,7 @@ Deno.test("V2 generation loss keeps dispatched mutations unknown and queued work
   assertEquals((await first).outcome, "unknown");
   assertEquals((await queued).outcome, "unavailable");
   const read = await assertRejects(
-    () => client.read(() => Promise.resolve(42)),
+    () => client.read(() => Promise.resolve(42), undefined, "interactive"),
     OperationFailure,
   );
   assertEquals(read.outcome, "unavailable");

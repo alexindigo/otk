@@ -79,7 +79,12 @@ Deno.test("finite native read timeout stays unavailable, not a terminal rejectio
       }),
   );
   const error = await assertRejects(
-    () => client.read((api) => api.session.get({ sessionID: "ses_fixture" })),
+    () =>
+      client.read(
+        (api) => api.session.get({ sessionID: "ses_fixture" }),
+        undefined,
+        "interactive",
+      ),
     OperationFailure,
   );
   assertEquals([error.outcome, error.code], [
