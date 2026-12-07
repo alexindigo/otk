@@ -350,6 +350,7 @@ export interface ServerResources {
     action: "start" | "stop",
     target: import("@otk/protocol").ProgramContainerAction,
   ): Promise<void>;
+  applyExecutionTemplate(sidecarId: string, instance: string): Promise<void>;
   setPreference(
     key: keyof Preferences,
     value: unknown,
@@ -1969,6 +1970,12 @@ export function createServerResources(o: {
       await sidecars.connection(sidecarId).rpc.call(
         `programs.container.${action}`,
         target,
+      );
+    },
+    async applyExecutionTemplate(sidecarId, instance) {
+      await sidecars.connection(sidecarId).rpc.call(
+        "programs.container.applyTemplate",
+        { instance },
       );
     },
     setPreference(key, value, options) {

@@ -4,12 +4,15 @@ import type {
   ProgramContainerStatus,
   SignInTerminalLaunch,
 } from "@otk/protocol";
+import { OperationFailure } from "@otk/protocol";
 import { setTimeout as delay } from "node:timers/promises";
 import { type DockerConfig, validateMounts } from "./config.ts";
 import { type PodmanRunner, runPodman } from "./podman.ts";
 import { containerSignIn } from "./sign-in.ts";
 import { register, removeFile, writePrivate } from "./registration.ts";
 import { ensureReleases, type ReleaseFiles } from "./releases.ts";
+import { type TemplateUpdate, templateUpdate } from "./template-changes.ts";
+import type { LoadedContainerTemplate } from "./template.ts";
 import {
   compatibilitySigningProgram,
   type DockerSigning,
@@ -29,6 +32,8 @@ const nativeDb = ".local/share/opencode/opencode.db";
 const nativeTmp = ".cache/opencode/tmp";
 const nativeBinary = "/usr/local/lib/otk/opencode";
 const pastaPort = 4096;
+type Bind = readonly [string, "ro" | "rw"];
+type PreparedLaunch = { binds: readonly Bind[]; releases: ReleaseFiles };
 const cliWrapper = `#!/bin/sh
 if [ "\${1-}" = serve ] || [ -z "\${OTK_OPENCODE_SERVER-}" ]; then
   exec ${nativeBinary} "$@"
@@ -158,7 +163,6 @@ export class DockerInstance {
   readonly #name: string;
   readonly #run: PodmanRunner;
   readonly #ports: InstancePorts;
-  #releases?: ReleaseFiles;
   #snapshot?: LaunchSnapshot;
   #watch?: { abort: AbortController; done: Promise<void> };
   #port?: number;
@@ -186,6 +190,82 @@ export class DockerInstance {
 
   get running(): boolean {
     return this.#port !== undefined;
+  }
+
+  get network(): DockerConfig["network"] {
+    return (this.#snapshot?.config ?? this.#config).network;
+  }
+
+  async templateUpdate(
+    templates: readonly LoadedContainerTemplate[],
+  ): Promise<TemplateUpdate | undefined> {
+    return await templateUpdate(await loadSnapshot(this.#config), templates);
+  }
+
+  /** Reuse the exact ownership, registration and signing checks used by Start/Stop. */
+  async applyTemplate(
+    config: DockerConfig,
+    signal: AbortSignal,
+    activeSessions: (signal: AbortSignal) => Promise<number>,
+  ): Promise<void> {
+    const snapshot = await loadSnapshot(this.#config);
+    if (!snapshot) throw new NeedsRecovery("No recorded container launch");
+    const container = await this.#findContainer(snapshot);
+    if (container) await this.#identity(container, snapshot);
+    const running = container?.State.Status === "running" &&
+      container.State.Running;
+    if (running) {
+      await this.#verifyRunningLaunch(snapshot, container);
+      await this.#verifyRegistration(snapshot, signal);
+      await requireIdle(activeSessions, signal);
+    } else if (container && !exited(container)) {
+      throw new NeedsRecovery("Container state is not safely stopped");
+    }
+    // Preflight the new release and mount recipe before interrupting the old one.
+    const prepared = await this.#prepareLaunch(config, signal).catch(
+      (error) => {
+        signal.throwIfAborted();
+        throw new OperationFailure(
+          "rejected",
+          "container-template-invalid",
+          error,
+          {
+            reason: this.#redact(message(error)),
+          },
+        );
+      },
+    );
+    const watched = !!this.#watch;
+    await this.#unwatch();
+    try {
+      const current = await loadSnapshot(this.#config);
+      if (JSON.stringify(current) !== JSON.stringify(snapshot)) {
+        throw new OperationFailure("rejected", "container-busy", undefined, {
+          reason:
+            "The container changed while preparing the template. Try again.",
+        });
+      }
+      if (running) await requireIdle(activeSessions, signal);
+    } catch (error) {
+      if (watched && !signal.aborted) this.watch(signal);
+      throw error;
+    }
+    signal.throwIfAborted();
+    this.#ports.status?.("stopping");
+    try {
+      await this.stop();
+      if (running) await this.#command(["stop", "-t", "10", container.Id]);
+      await this.#save({ ...snapshot, stopped: true });
+      await removeFile(this.#paths.serviceFile);
+      // Never force or remove volumes. An externally restarted ID is not replaced.
+      if (container) await this.#command(["rm", container.Id]);
+      this.#ports.status?.("starting");
+      const started = await this.#launch(config, signal, prepared);
+      await this.#admit(started, signal, "launch");
+    } catch (error) {
+      this.#statusFailure(error, signal);
+      throw error;
+    }
   }
 
   terminalArgv(
@@ -665,13 +745,13 @@ export class DockerInstance {
     );
   }
 
-  async #launch(
+  async #prepareLaunch(
     cfg: DockerConfig,
     signal: AbortSignal,
-  ): Promise<LaunchSnapshot> {
+  ): Promise<PreparedLaunch> {
     const paths = this.#paths;
     await validateMounts(cfg);
-    this.#releases = await (this.#ports.releases ?? ensureReleases)(
+    const releases = await (this.#ports.releases ?? ensureReleases)(
       cfg,
       signal,
     );
@@ -686,6 +766,17 @@ export class DockerInstance {
       ...binds.map(([path]) => path),
       ...(cfg.opencode_config ? [dirname(cfg.opencode_config)] : []),
     ]);
+    return { binds, releases };
+  }
+
+  async #launch(
+    cfg: DockerConfig,
+    signal: AbortSignal,
+    prepared?: PreparedLaunch,
+  ): Promise<LaunchSnapshot> {
+    const paths = this.#paths;
+    const { binds, releases } = prepared ??
+      await this.#prepareLaunch(cfg, signal);
     signal.throwIfAborted();
     // Host networking has no port publishing. Preserve its direct loopback bind.
     const containerPort = cfg.network === "pasta" ? pastaPort : undefined;
@@ -748,7 +839,7 @@ export class DockerInstance {
         args.push("-v", `${source}:${dest}:${mode}`);
       mount(paths.home, home, "rw");
       for (const [path, mode] of binds) mount(path, path, mode);
-      mount(this.#releases!.opencode, nativeBinary, "ro");
+      mount(releases.opencode, nativeBinary, "ro");
       mount(paths.cli, "/usr/local/bin/opencode", "ro");
       if (snapshot.signing) {
         const wrapper = join(paths.control, "otk-git-sign");
@@ -763,8 +854,8 @@ export class DockerInstance {
           mount(wrapper, compatibilitySigningProgram, "ro");
         }
       }
-      if (this.#releases!.claude) {
-        mount(this.#releases!.claude, "/usr/local/bin/claude", "ro");
+      if (releases.claude) {
+        mount(releases.claude, "/usr/local/bin/claude", "ro");
       }
       signal.throwIfAborted();
       // Private PID namespace (Podman's default), as proved against stock V2.
@@ -866,4 +957,17 @@ export class DockerInstance {
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+export async function requireIdle(
+  activeSessions: (signal: AbortSignal) => Promise<number>,
+  signal: AbortSignal,
+): Promise<void> {
+  const count = await activeSessions(signal);
+  signal.throwIfAborted();
+  if (count) {
+    throw new OperationFailure("rejected", "container-busy", undefined, {
+      reason: `Busy: ${count} active ${count === 1 ? "session" : "sessions"}`,
+    });
+  }
 }

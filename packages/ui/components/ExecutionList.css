@@ -93,3 +93,16 @@
     padding-inline-start: 0;
   }
 }
+
+.otk-execution-followup {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-3);
+}
+
+.otk-execution-followup > * {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}

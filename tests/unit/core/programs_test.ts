@@ -246,6 +246,7 @@ test("execution profile publications follow lifecycle and retain old containers 
       }],
     });
     const instance = instances.add({ id: "p-work", kind: "stub" }, stub());
+    let applied = 0;
     runtime.add({
       instance,
       scope,
@@ -254,12 +255,34 @@ test("execution profile publications follow lifecycle and retain old containers 
       lifecycle: {
         startContainer: async () => {},
         stopContainer: async () => {},
+        applyContainerTemplate: function applyTestTemplate() {
+          applied++;
+          runtime.publishTemplateStatus("p-work", {});
+          return Promise.resolve();
+        },
       },
     });
     runtime.publishStatus("p-work", "running");
     assertObjectMatch(frame(), {
       profiles: [{ key: "p-work", status: "running", scopes: [scope] }],
     });
+    runtime.publishTemplateStatus("p-work", {
+      templateChanged: ["+ mount ~/Sources"],
+    });
+    assertObjectMatch(frame(), {
+      profiles: [{
+        key: "p-work",
+        status: "running",
+        templateChanged: ["+ mount ~/Sources"],
+      }],
+    });
+    const release = instance.trackNativeEffect("busy", "session-1");
+    await assertRejects(() => runtime.applyInstanceTemplate("p-work"), Error);
+    assertEquals(applied, 0);
+    release();
+    await runtime.applyInstanceTemplate("p-work");
+    assertEquals(applied, 1);
+    assertEquals(frame().profiles?.[0]?.templateChanged, undefined);
     store.policies.setExecution(scope, { mode: "host" });
     assertObjectMatch(frame(), {
       profiles: [{ key: "p-work", status: "running", scopes: [] }],

@@ -1787,6 +1787,11 @@ export default function Shell(
                                       action,
                                       target,
                                     )}
+                                  onApplyTemplate={(instance) =>
+                                    resources.applyExecutionTemplate(
+                                      LOCAL_SIDECAR,
+                                      instance,
+                                    )}
                                   onProject={(project) => {
                                     if (!project.directory) {
                                       return;

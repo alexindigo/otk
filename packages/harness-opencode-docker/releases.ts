@@ -99,7 +99,7 @@ export async function ensureReleases(
   fetcher = fetch,
 ): Promise<ReleaseFiles> {
   const { opencode, claude, releases } = config;
-  const directory = join(
+  const versionDirectory = join(
     releases,
     `${opencode.version}-${claude?.version ?? "none"}`,
   );
@@ -111,6 +111,7 @@ export async function ensureReleases(
     opencode: opencode.sha256,
     claude: claude?.sha256,
   });
+  const directory = await releaseDirectory(versionDirectory, manifest);
   const hit = async (): Promise<boolean> => {
     const stat = await Deno.lstat(directory).catch((error: unknown) => {
       if (error instanceof Deno.errors.NotFound) return undefined;
@@ -165,4 +166,35 @@ export async function ensureReleases(
       await Deno.remove(staging, { recursive: true });
     }
   }
+}
+
+/** Keep old pins available to other profiles even when a version is re-pinned. */
+async function releaseDirectory(
+  versionDirectory: string,
+  manifest: string,
+): Promise<string> {
+  try {
+    if (!(await Deno.lstat(versionDirectory)).isDirectory) {
+      return versionDirectory;
+    }
+    const current = await Deno.readTextFile(
+      join(versionDirectory, "sha256.json"),
+    );
+    if (current !== manifest) {
+      const pins = JSON.parse(current);
+      if (
+        /^[a-f0-9]{64}$/.test(pins?.opencode ?? "") &&
+        (pins.claude === undefined || /^[a-f0-9]{64}$/.test(pins.claude))
+      ) {
+        return `${versionDirectory}-${
+          createHash("sha256").update(manifest).digest("hex")
+        }`;
+      }
+    }
+  } catch (error) {
+    if (
+      !(error instanceof Deno.errors.NotFound || error instanceof SyntaxError)
+    ) throw error;
+  }
+  return versionDirectory;
 }
