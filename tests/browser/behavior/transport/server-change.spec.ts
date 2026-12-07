@@ -5,6 +5,7 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, throughDuration, wire } from "../../fixtures/wire.ts";
 import { expectForwardedPromptHandoff } from "./forwarded-prompt.ts";
+import { reloadOutboxProbeIndex } from "./reload-probe.ts";
 import { auditUiRules } from "../../pages/ui-rules.ts";
 import {
   expectNoticeGeometry,
@@ -31,15 +32,16 @@ test(
       title: "Pending across Reload",
     });
     await openSession(state, page, session.id);
+    let reloadMessageID: string | undefined = undefined;
     frames.hold((frame, request) =>
       (frame.t === "content" || frame.t === "session.outbox") &&
         frame.sessionID === session.id ||
       frame.t === "load.chunk" &&
         (frame.data as { kind?: string })?.kind === "message-page" ||
       request?.method === "session.messages" ||
-      (request?.method === "session.outbox.enqueue" ||
-          request?.method === "session.outbox.status") &&
-        frame.t === "request.result"
+      request?.method === "session.outbox.enqueue" &&
+        frame.t === "request.result" ||
+      reloadOutboxProbeIndex(frame, request, session.id, reloadMessageID) >= 0
     );
     const answer = "Accepted only once.";
     const text = "Keep this pending submission";
@@ -70,6 +72,7 @@ test(
       build: nextBuild,
     });
     frames.held.splice(0);
+    reloadMessageID = id;
     await page.locator(serverToast).getByRole("button", {
       name: "Reload",
       exact: true,

@@ -6,6 +6,7 @@ import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { chips } from "../../pages/composer.ts";
 import { expectForwardedPromptHandoff } from "./forwarded-prompt.ts";
+import { reloadOutboxProbeIndex } from "./reload-probe.ts";
 
 /** D136 (addendum 6, rule 4): the first build or protocol change upgrades
  * the page by itself and keeps the draft. The same change again finds that
@@ -336,15 +337,16 @@ test(
     });
     const frames = await wire(page);
     await openSession(state, page, session.id);
+    let reloadMessageID: string | undefined = undefined;
     frames.hold((frame, request) =>
       (frame.t === "content" || frame.t === "session.outbox") &&
         frame.sessionID === session.id ||
       frame.t === "load.chunk" &&
         (frame.data as { kind?: string })?.kind === "message-page" ||
       request?.method === "session.messages" ||
-      (request?.method === "session.outbox.enqueue" ||
-          request?.method === "session.outbox.status") &&
-        frame.t === "request.result"
+      request?.method === "session.outbox.enqueue" &&
+        frame.t === "request.result" ||
+      reloadOutboxProbeIndex(frame, request, session.id, reloadMessageID) >= 0
     );
     const text = "Original pending send, preserve its identity and bytes";
     const answer = "One native send survived Reload.";
@@ -376,6 +378,7 @@ test(
       build: "next-build",
     });
     frames.held.splice(0);
+    reloadMessageID = id;
     await page.locator(".otk-server-connections").getByRole("button", {
       name: "Reload",
       exact: true,
