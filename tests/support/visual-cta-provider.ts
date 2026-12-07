@@ -1,17 +1,24 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { ProvidersCapability } from "@otk/protocol";
 
-export function visualCtaProvider(expires: number): ProvidersCapability {
+export function visualCtaProvider(
+  expires: number,
+  offered: () => "key" | "oauth" | undefined = () => undefined,
+): ProvidersCapability {
+  const methods = [{ kind: "key", label: "API key" }, {
+    kind: "oauth",
+    id: "visual-oauth",
+    label: "Browser sign-in",
+  }] as const;
   return {
-    list: () =>
-      Promise.resolve([{
+    list: () => {
+      const only = offered();
+      return Promise.resolve([{
         id: "visual-provider",
         name: "Visual provider",
-        methods: [{ kind: "key", label: "API key" }, {
-          kind: "oauth",
-          id: "visual-oauth",
-          label: "Browser sign-in",
-        }],
+        methods: methods.filter(({ kind }) =>
+          only === undefined || kind === only
+        ),
         connections: [{
           kind: "credential",
           id: "visual-account",
@@ -25,7 +32,8 @@ export function visualCtaProvider(expires: number): ProvidersCapability {
           method: "key",
           needsAuth: false,
         }],
-      }]),
+      }]);
+    },
     start: () =>
       Promise.resolve({
         info: {
