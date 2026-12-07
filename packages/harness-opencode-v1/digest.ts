@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { CheckoutRepositories, DigestImages } from "@otk/harness";
+import { DigestImages } from "@otk/harness";
 import {
   v1ApiImageAttachment,
   v1ImageFacts,
@@ -954,11 +954,6 @@ export class OpencodeV1DigestSink implements DigestSink {
       >("/project", { lane: "background", signal });
       if (!projectFileMatches(native.db, reported)) return { projects };
       this.#projectVerified = true;
-      const repositories = await CheckoutRepositories.discover(
-        reported.flatMap((
-          project,
-        ) => [project.worktree, ...project.sandboxes ?? []]),
-      );
       let after = "";
       for (;;) {
         signal.throwIfAborted();
@@ -966,16 +961,13 @@ export class OpencodeV1DigestSink implements DigestSink {
           connection !== this.#connection ||
           native.fileIdentity() !== native.identity
         ) throw new Error("Project authority changed");
-        const page = await repositories.seeds(
-          projectSeeds(
-            native.db,
-            after,
-            this.policy.batch,
-            directory,
-            reported,
-            "opencode-v1:" + native.file,
-          ),
-          signal,
+        const page = projectSeeds(
+          native.db,
+          after,
+          this.policy.batch,
+          directory,
+          reported,
+          "opencode-v1:" + native.file,
         );
         if (!page.length) break;
         projects.push(...page);
@@ -995,22 +987,22 @@ export class OpencodeV1DigestSink implements DigestSink {
           for (const root of [project.worktree, ...project.sandboxes ?? []]) {
             if (known.has(root)) continue;
             known.add(root);
-            const [empty] = await repositories.seeds([emptyProjectSeed(
+            const empty = emptyProjectSeed(
               root,
               reported,
               "opencode-v1:" + native.file,
-            )], signal);
+            );
             projects.push(empty);
             await publish?.([empty]);
           }
         }
       }
       if (directory !== undefined && !projects.length) {
-        const [empty] = await repositories.seeds([emptyProjectSeed(
+        const empty = emptyProjectSeed(
           directory,
           reported,
           "opencode-v1:" + native.file,
-        )], signal);
+        );
         projects.push(empty);
         await publish?.([empty]);
       }

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
-import { CheckoutRepositories, type ProjectSeed } from "@otk/harness";
+import { type ProjectSeed, reconcileProjectEvidence } from "@otk/harness";
+import { V2ProjectTopology } from "@otk/harness-opencode-v2-server";
 import { entityKey, type IndexEntry } from "@otk/protocol";
 import {
   Checkouts,
@@ -9,6 +10,8 @@ import {
   Finishes,
   finishesMigrations,
   OtkDb,
+  programsMigrations,
+  ProgramStore,
   ProjectOrderStore,
   Projects,
   projectsMigrations,
@@ -42,6 +45,140 @@ const stores = (db: OtkDb) => ({
   seen: new Seen(db),
   finishes: new Finishes(db),
   templates: new ProjectTemplates(db),
+});
+
+test("D128/D129: added and template-discovered zero-session projects follow late Git evidence", async () => {
+  const directory = await tempDir("project-evidence-roster-");
+  const added = join(directory, "added"),
+    discovered = join(directory, "discovered");
+  for (const path of [added, discovered]) {
+    await Deno.mkdir(path);
+    for (
+      const args of [
+        ["init", "--quiet"],
+        [
+          "remote",
+          "add",
+          "origin",
+          `https://github.com/alexindigo/${path.split("/").at(-1)}.git`,
+        ],
+      ]
+    ) {
+      assertEquals(
+        (await new Deno.Command("git", { cwd: path, args }).output()).code,
+        0,
+      );
+    }
+  }
+  const db = new OtkDb(directory, [
+    ...migrations,
+    checkoutsMigrations,
+    programsMigrations,
+  ], { busyms: 0 });
+  const owners = new ProgramStore(db);
+  const saved = stores(db);
+  saved.projects.add(user, added);
+  owners.setAuto(user, true);
+  const gate = Promise.withResolvers<void>();
+  const index = new IndexStore();
+  const inbox = new InboxFeature(
+    { ...saved, programs: owners },
+    index,
+    user,
+    () => Promise.resolve([discovered]),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      read: async (request, signal) => {
+        await gate.promise;
+        return await reconcileProjectEvidence(request, signal);
+      },
+      diagnostic: (error) => {
+        throw error;
+      },
+    },
+  );
+  try {
+    await Promise.resolve(); // Complete the already-resolved template scan.
+    const ids = inbox.projectOrder.frame(user).projects.map((row) => row.id);
+    assertEquals(ids.length, 2);
+    assertEquals(inbox.get().projects.map((p) => p.directory), [added]);
+    assertEquals(Object.keys(inbox.programs!.frame(user).members), []);
+    const orderRevision = inbox.projectOrder.revision;
+    const both = Promise.withResolvers<void>();
+    const stop = inbox.programs!.listen(() => {
+      if (
+        ids.every((id) =>
+          inbox.programs!.frame(user).members[id]?.by === "auto"
+        )
+      ) both.resolve();
+    });
+    try {
+      gate.resolve();
+      await both.promise;
+      const frame = inbox.programs!.frame(user);
+      assertEquals(frame.programs.map((p) => p.name), ["alexindigo"]);
+      assertEquals(
+        inbox.projectOrder.frame(user).projects.map((row) => row.id),
+        ids,
+      );
+      assert(inbox.projectOrder.revision >= orderRevision);
+      assertEquals(owners.members(user).size, 0);
+    } finally {
+      stop();
+    }
+  } finally {
+    gate.resolve();
+    await inbox.stopDependencies();
+    inbox.close();
+    db.close();
+  }
+});
+
+test("D128: an unscoped native project can derive its checkout's GitHub owner", async () => {
+  const directory = await tempDir("unscoped-remote-");
+  for (
+    const args of [
+      ["init", "--quiet"],
+      ["remote", "add", "origin", "git@github.com:alexindigo/glassqml.git"],
+    ]
+  ) {
+    const result = await new Deno.Command("git", { cwd: directory, args })
+      .output();
+    assertEquals(result.code, 0, new TextDecoder().decode(result.stderr));
+  }
+  const native = new V2ProjectTopology([{ id: "global", canonical: "/" }]);
+  const identity = new ProjectIdentity();
+  identity.learn([{
+    directory,
+    authority: "current",
+    sessionCount: 1,
+    lastActivity: null,
+    identities: native.facts(directory, "global", "opencode-v2", ""),
+  }]);
+  const signal = AbortSignal.timeout(10_000);
+  identity.reconcileEvidence(
+    await reconcileProjectEvidence(
+      identity.evidenceRequest(directory, [directory]),
+      signal,
+    ),
+  );
+  assertEquals(identity.owner(directory), "alexindigo");
+  assertEquals(identity.memberships(directory).map((r) => r.repoID), [
+    "global",
+  ]);
+  const nativeFree = new ProjectIdentity();
+  nativeFree.reconcileEvidence(
+    await reconcileProjectEvidence({ directory }, signal),
+  );
+  assertEquals(nativeFree.owner(directory), "alexindigo");
+  assertEquals(nativeFree.memberships(directory), []);
 });
 
 test("D84 upgrade groups existing clones without resurfacing or losing user state", async () => {
@@ -115,11 +252,7 @@ test("D84 upgrade groups existing clones without resurfacing or losing user stat
       canonicalRoot: directory === clone ? main : directory,
     }],
   });
-  const discovery = await CheckoutRepositories.discover(paths);
-  const seeds = await discovery.seeds(
-    paths.map(seed),
-    AbortSignal.timeout(10_000),
-  );
+  const seeds = paths.map(seed);
   const open = (upgrade: boolean) =>
     new OtkDb(base, [
       ...migrations,
@@ -181,16 +314,15 @@ test("D84 upgrade groups existing clones without resurfacing or losing user stat
     });
     // Today's owners receive repository facts without the new evidence, and
     // write the old schema before the upgraded inbox is even constructed.
-    identity.learn(
-      seeds.map((value) => ({
-        ...value,
-        identities: value.identities!.map(({ repository, ...fact }) => {
-          if (!repository) return fact;
-          const { remote: _, ...previous } = repository;
-          return { ...fact, repository: previous };
-        }),
-      })),
-    );
+    identity.learn(seeds);
+    for (const directory of paths) {
+      const facts = await reconcileProjectEvidence(
+        { directory },
+        AbortSignal.timeout(10_000),
+      );
+      if (facts.repository) delete facts.repository.remote;
+      identity.reconcileEvidence(facts);
+    }
     const orderStore = new ProjectOrderStore(before);
     const order = new ProjectOrder(orderStore, identity);
     for (const directory of paths) {
@@ -220,11 +352,35 @@ test("D84 upgrade groups existing clones without resurfacing or losing user stat
   for (const restart of [false, true]) {
     const db = open(true);
     const index = new IndexStore();
+    const entriesReady = Promise.withResolvers<void>();
+    const scanned = Promise.withResolvers<void>();
+    const initial = new Set(paths);
     const inbox = new InboxFeature(
       stores(db),
       index,
       user,
       () => Promise.resolve([]),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        read: async (request, signal) => {
+          await entriesReady.promise;
+          const facts = await reconcileProjectEvidence(request, signal);
+          if (initial.delete(request.directory) && initial.size === 0) {
+            scanned.resolve();
+          }
+          return facts;
+        },
+        diagnostic: (error) => {
+          throw error;
+        },
+      },
     );
     try {
       index.projectSeeds(seeds);
@@ -250,6 +406,30 @@ test("D84 upgrade groups existing clones without resurfacing or losing user stat
         };
         index.upsert(entry);
       }
+      entriesReady.resolve();
+      await scanned.promise;
+      // Both clone roots were seen; order converges when their remote evidence is committed.
+      await new Promise<void>((resolve, reject) => {
+        const done = () =>
+          inbox.projectOrder.frame(user).projects.some((row) =>
+            row.directories[0] === main && row.directories.includes(clone)
+          );
+        if (done()) {
+          resolve();
+          return;
+        }
+        const stop = inbox.projectOrder.listen(() => {
+          if (done()) {
+            stop();
+            clearTimeout(timeout);
+            resolve();
+          }
+        });
+        const timeout = setTimeout(() => {
+          stop();
+          reject(new Error("Clone order did not converge"));
+        }, 10_000);
+      });
       assertEquals(
         inbox.projectOrder.frame(user).projects,
         projects.filter((p) => p.root !== clone).map(({ id, directories }) => ({
@@ -303,6 +483,8 @@ test("D84 upgrade groups existing clones without resurfacing or losing user stat
         ).get(),
       );
     } finally {
+      entriesReady.resolve();
+      await inbox.stopDependencies();
       inbox.close();
       db.close();
     }
