@@ -35,3 +35,7 @@
   --surface-block-inset: 0px;
   --surface-title-block-inset: 0px;
 }
+
+.otk-takeover.fills-slot {
+  flex: 1 1 auto;
+}
