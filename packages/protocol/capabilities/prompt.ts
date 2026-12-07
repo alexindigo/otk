@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type {
+  PromptBlocked,
   PromptEvidence,
   PromptInput,
   PromptReceipt,
@@ -47,7 +48,7 @@ export interface PromptCapability {
   prompt(
     input: PromptInput,
     operation?: OperationContext,
-  ): Promise<PromptReceipt | void>;
+  ): Promise<PromptReceipt | PromptBlocked | void>;
   abort(sessionID: string, operation?: OperationContext): Promise<void>;
   /** Positive evidence from the exact native history or inbox identity. */
   findSubmission?(

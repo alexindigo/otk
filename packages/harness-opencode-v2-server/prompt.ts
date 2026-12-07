@@ -9,6 +9,7 @@ import {
   nativeAhead,
   type OperationContext,
   OperationFailure,
+  type PromptBlocked,
   type PromptCapability,
   type PromptDeliveryCapability,
   type PromptEvidence,
@@ -269,6 +270,16 @@ export function inboxKind(type: string): AheadKind {
     : "control";
 }
 
+/** The pre-switch check found native work or an inbox item ahead. */
+class SelectionBlocked {}
+
+/** A switch native itself refused as busy, before any prompt was posted. */
+export function selectionRefusedBusy(cause: unknown): boolean {
+  return cause instanceof SelectionBlocked ||
+    cause instanceof OperationFailure && cause.outcome === "rejected" &&
+      cause.code === "session.busy";
+}
+
 /** Direct callers and core callers share one same-session selection/prompt sequence. */
 export class V2Prompt implements PromptCapability {
   readonly delivery = v2PromptDelivery;
@@ -356,7 +367,7 @@ export class V2Prompt implements PromptCapability {
   async prompt(
     input: PromptInput,
     operation?: OperationContext,
-  ): Promise<PromptReceipt> {
+  ): Promise<PromptReceipt | PromptBlocked> {
     const native = ids.decode(input.sessionID),
       client = this.client();
     const work = client.sequence(native, async () => {
@@ -387,53 +398,21 @@ export class V2Prompt implements PromptCapability {
       // A drain is an immediate handoff when idle, not a second FIFO. A native
       // run racing it may accept a same-selection prompt in its own inbox.
       const effective = input.delivery === "idle" ? undefined : input.delivery;
-      await applySelection(
-        client,
-        session,
-        input,
-        operation,
-        async (raw, change) => {
-          await operation?.checkpoint("prompt-selection", {
-            kind: "prompt-selection",
-            value: change === "agent"
-              ? { sessionID: input.sessionID, agent: input.agent }
-              : {
-                sessionID: input.sessionID,
-                model: {
-                  provider: raw.model!.providerID,
-                  model: raw.model!.id,
-                },
-                ...(raw.model!.variant === undefined
-                  ? {}
-                  : { variant: raw.model!.variant }),
-                ...(input.agent === undefined ? {} : { agent: input.agent }),
-              },
-          });
-        },
-        input.delivery === "idle" || input.delivery === "queue"
-          ? async () => {
-            const inbox = await this.reader.inbox(
-              input.sessionID,
-              operation?.signal ?? client.signal,
-            );
-            if (
-              inbox.state !== "available" || inbox.items.some((item) =>
-                item.type !== "synthetic"
-              ) || await busy()
-            ) {
-              throw new OperationFailure(
-                "rejected",
-                "session.busy",
-                new Error(
-                  "The session began other work before its selection could change.",
-                ),
-              );
-            }
-          }
-          : undefined,
-      );
-      const origin = operation?.key.origin;
       const id = input.messageID ?? submissionID();
+      try {
+        await this.#select(input, session, operation, busy);
+      } catch (cause) {
+        // A real selection change waits for a quiet session. Nothing was
+        // posted: this is a proven no-admission outcome, returned so that no
+        // wrapper can record it as a failure (addendum 4).
+        if (!selectionRefusedBusy(cause)) throw cause;
+        return {
+          state: "blocked",
+          messageID: id,
+          blocker: "selection-needs-idle",
+        } satisfies PromptBlocked;
+      }
+      const origin = operation?.key.origin;
       if (this.submitted && origin) {
         await this.submitted(input.sessionID, id, origin);
       }
@@ -466,6 +445,53 @@ export class V2Prompt implements PromptCapability {
     } finally {
       if (this.#tails.get(native) === tail) this.#tails.delete(native);
     }
+  }
+  /** Apply the prompt's planned selection. A Queue or idle handoff changes
+   * it only into a quiet session with no inbox item ahead. */
+  async #select(
+    input: PromptInput,
+    session: Parameters<typeof applySelection>[1],
+    operation: OperationContext | undefined,
+    busy: () => Promise<boolean>,
+  ): Promise<void> {
+    const client = this.client();
+    await applySelection(
+      client,
+      session,
+      input,
+      operation,
+      async (raw, change) => {
+        await operation?.checkpoint("prompt-selection", {
+          kind: "prompt-selection",
+          value: change === "agent"
+            ? { sessionID: input.sessionID, agent: input.agent }
+            : {
+              sessionID: input.sessionID,
+              model: {
+                provider: raw.model!.providerID,
+                model: raw.model!.id,
+              },
+              ...(raw.model!.variant === undefined
+                ? {}
+                : { variant: raw.model!.variant }),
+              ...(input.agent === undefined ? {} : { agent: input.agent }),
+            },
+        });
+      },
+      input.delivery === "idle" || input.delivery === "queue"
+        ? async () => {
+          const inbox = await this.reader.inbox(
+            input.sessionID,
+            operation?.signal ?? client.signal,
+          );
+          if (
+            inbox.state !== "available" ||
+            inbox.items.some((item) => item.type !== "synthetic") ||
+            await busy()
+          ) throw new SelectionBlocked();
+        }
+        : undefined,
+    );
   }
   abort(id: string, operation?: OperationContext): Promise<void> {
     if (this.interruptSession) return this.interruptSession(id, operation);

@@ -248,6 +248,10 @@ export interface PromptInput {
   agent?: string;
   model?: ModelRef;
   variant?: string;
+  /** The selection fields the person changed on this draft. The other fields
+   * are captured context: they keep the session's applied value (addendum 4).
+   * Absent on older payloads, see `planSelection`. */
+  selectionEdits?: readonly import("./selection-plan.ts").SelectionField[];
 }
 /** Native acceptance is not transcript admission or visible presentation. */
 export interface PromptReceipt {
@@ -258,6 +262,19 @@ export interface PromptReceipt {
   /** Exact native inbox entries ahead of this input, by kind. */
   ahead?: readonly import("./prompt-ledger.ts").AheadKind[];
 }
+/** A proven no-admission outcome: the port did not hand the input to native
+ * because a named native condition holds. Returned, never thrown, so no
+ * adapter wrapper can record it as a failure; core decides what it means
+ * (addendum 4, D133). */
+export interface PromptBlocked {
+  state: "blocked";
+  messageID: string;
+  blocker: HandoffBlocker;
+}
+/** `native-busy`: native is running a reply and has no queue for this input.
+ * `selection-needs-idle`: a real agent, model or variant change must wait
+ * until native work and its inbox are clear. */
+export type HandoffBlocker = "native-busy" | "selection-needs-idle";
 /** Evidence for one exact session/message pair, never a send instruction. */
 export type PromptEvidence =
   | { state: "present"; receipt: PromptReceipt }
@@ -331,6 +348,8 @@ export interface CommandInput {
   agent?: string;
   model?: ModelRef;
   variant?: string;
+  /** As on `PromptInput`: the fields the person changed on this draft. */
+  selectionEdits?: readonly import("./selection-plan.ts").SelectionField[];
   parts?: Extract<PromptPart, { kind: "file" }>[];
 }
 /** Wire contracts. Features extend this interface through module augmentation. */

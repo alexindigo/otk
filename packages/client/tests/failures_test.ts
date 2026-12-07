@@ -259,3 +259,29 @@ Deno.test("FP1 informational contributions cannot downgrade an uncertain outcome
   assertEquals(error.kind, "error");
   assertEquals(error.failure?.tone, "error");
 });
+
+// Addendum 7, rule 2: a records card counts its own failures, never the
+// shared total of every card with the same wording.
+Deno.test("a record card counts only its own failure; live feedback still groups", () => {
+  const failure = (diagnosticID: string) => ({
+    code: "native.rejected",
+    retry: "new-intent" as const,
+    diagnosticID,
+    facts: {
+      action: "session.prompt",
+      reason: "Refused",
+      target: { sessionID: "s" },
+      outcome: "rejected" as const,
+    },
+  });
+  const presenter = createFailurePresenter();
+  for (const id of ["a", "b", "c"]) {
+    const card = presenter.present(failure(id), {
+      surface: "record",
+      view: { sessionID: "s" },
+    });
+    assertEquals(card.failure?.count, 1);
+    assertEquals(card.failure?.occurrences, [id]);
+  }
+  assertEquals(presenter.present(failure("d")).failure?.count, 4);
+});

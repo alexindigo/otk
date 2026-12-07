@@ -8,6 +8,8 @@ export {
   type OpencodeV1Config,
 } from "./config.ts";
 export { opencodeV1SessionID } from "./ids.ts";
+/** The prompt port, for composition with a scripted native API. */
+export { prompt as opencodeV1Prompt } from "./prompt.ts";
 export { opencodeV1DigestMigrations } from "./digest-migrations.ts";
 export {
   opencodeV1IsolatedReads,

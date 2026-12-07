@@ -1,9 +1,33 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { type Harness, HarnessError } from "@otk/harness";
-import { ascendingID, type PromptInput } from "@otk/protocol";
+import {
+  ascendingID,
+  OperationFailure,
+  type PromptBlocked,
+  type PromptInput,
+  type PromptReceipt,
+} from "@otk/protocol";
+
+/** A direct prompt has no ledger to hold it: a no-admission blocker is its
+ * terminal refusal, which its requesting owner reports once (addendum 4). */
+export function directReceipt(
+  receipt: PromptReceipt | PromptBlocked | void,
+): PromptReceipt | null {
+  if (!receipt) return null;
+  if (receipt.state !== "blocked") return receipt;
+  throw new OperationFailure(
+    "rejected",
+    "session.busy",
+    new Error(
+      receipt.blocker === "selection-needs-idle"
+        ? "The session is busy, so its model or agent cannot change yet."
+        : "The session is busy with a reply.",
+    ),
+  );
+}
 import type { RpcRegistry } from "../ws/registry.ts";
 import { object, sessionID, text } from "../ws/params.ts";
-import { promptParts } from "./prompt-parts.ts";
+import { promptParts, selectionEdits } from "./prompt-parts.ts";
 import { recoverPrompt } from "./prompt-recovery.ts";
 import {
   capability,
@@ -54,6 +78,7 @@ export function register(
         mode: "normal",
         agent: text(p, "agent", true),
         variant: text(p, "variant", true),
+        ...selectionEdits(p),
       };
       if (p.delivery !== undefined) {
         if (
@@ -87,7 +112,9 @@ export function register(
       if (owner) ctx.execution?.pinInstance?.(owner);
       const messageID = ctx.execution?.resourceID ?? input.messageID;
       return sessionEffect(ctx, target, input.sessionID, async (operation) => {
-        return await port.prompt({ ...input, messageID }, operation) ?? null;
+        return directReceipt(
+          await port.prompt({ ...input, messageID }, operation),
+        );
       }, sent);
     },
   });

@@ -99,3 +99,17 @@ Deno.test("fixture control admits the explicit visual Discovered seed", () => {
     params,
   );
 });
+
+Deno.test("a provider script may hold its whole step, its tool call included", () => {
+  const script = (gate: unknown) =>
+    request({
+      v: 1,
+      id: "script",
+      command: "queueScript",
+      params: { lease: "l", chunks: [], gate },
+    });
+  for (const gate of ["held", "held-start", "stepped"]) {
+    assertEquals((script(gate).params as { gate: string }).gate, gate);
+  }
+  assertThrows(() => script("held-end"), Error, "Invalid script gate");
+});

@@ -13,6 +13,18 @@ export interface SessionFacts {
   available: boolean;
   /** Missing when the index has no row for the session. */
   metadata?: IndexMetadata;
+  /** How many times the session's native activity evidence changed in this
+   * process. Missing counts as none. */
+  activityRevision?: number;
+}
+
+/** A native condition that kept a handed record from native admission
+ * (addendum 4). It is remembered apart from the displayed wait reason, so a
+ * later hold with another reason cannot release it. */
+export interface HandoffBlock {
+  reason: WaitReason;
+  /** The activity revision at the deferral; -1 when restored without one. */
+  since: number;
 }
 
 export interface SchedulingRecord {
@@ -21,6 +33,8 @@ export interface SchedulingRecord {
   /** Commands and shell are handed over at once (addendum 1). */
   kind?: "prompt" | "command" | "shell";
   state: LedgerState;
+  /** The native blocker this record is held behind, if any. */
+  blocker?: HandoffBlock;
 }
 
 export type Decision =
@@ -35,6 +49,45 @@ export function nativeIdle(row: IndexMetadata | undefined): boolean {
     row.activityAuthority !== "unknown" && row.status === "idle" &&
     !row.activity?.completion?.pending.length &&
     !row.activity?.completion?.continuation?.length;
+}
+
+/** The facts that can clear a native blocker: activity, never attention,
+ * titles or a repeated notification. */
+export function activityEvidence(row: IndexMetadata | undefined): string {
+  return JSON.stringify(
+    row
+      ? [
+        row.status,
+        row.activityAuthority ?? null,
+        row.activity ?? null,
+        row.retry ?? null,
+        !!row.deleted,
+      ]
+      : null,
+  );
+}
+
+/** The record's blocker. A record restored in a selection wait without one
+ * (a restart) needs only a current idle session. */
+export function heldBlocker(
+  record: Pick<SchedulingRecord, "state" | "blocker">,
+): HandoffBlock | undefined {
+  if (record.blocker) return record.blocker;
+  const { state } = record;
+  return state.phase === "waiting" && state.reason === "selection-change"
+    ? { reason: "selection-change", since: -1 }
+    : undefined;
+}
+
+/** A blocker clears only on fresh evidence: native activity changed since
+ * the deferral and the session is now idle. Unchanged facts, attention or a
+ * new admission never clear it. */
+export function blockerCleared(
+  block: HandoffBlock,
+  facts: Pick<SessionFacts, "metadata" | "activityRevision">,
+): boolean {
+  return nativeIdle(facts.metadata) &&
+    (facts.activityRevision ?? 0) > block.since;
 }
 
 function waitsForUser(row: IndexMetadata | undefined): boolean {
@@ -116,13 +169,14 @@ export function decideDelivery(
   if (waitsForUser(facts.metadata)) {
     return { kind: "hold", reason: "waiting-for-user" };
   }
+  // Native proved this record could not be admitted yet (a selection change
+  // into a busy session, or V1 found a reply running). Retrying before fresh
+  // evidence clears it would only repeat the deferral.
+  const block = heldBlocker(record);
+  if (block && !blockerCleared(block, facts)) {
+    return { kind: "hold", reason: block.reason };
+  }
   if (steer) return { kind: "hand", mode: "steer" };
-  // Native refused a model or agent change while busy: only an idle session
-  // can take it, so retrying earlier would only repeat the refusal.
-  if (
-    state.phase === "waiting" && state.reason === "selection-change" &&
-    !nativeIdle(facts.metadata)
-  ) return { kind: "hold", reason: "selection-change" };
   if (capability.queue === "native") return { kind: "hand", mode: "queue" };
   if (!activityKnown(facts.metadata)) {
     return { kind: "hold", reason: "activity-unknown" };

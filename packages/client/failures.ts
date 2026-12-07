@@ -97,6 +97,10 @@ export type FailurePlacement = "record" | {
   /** The live transcript projection, not a mounted DOM or a retained observation. */
   hasRecord?(messageID: string): boolean;
 };
+/** A retained record's own card, as opposed to a live feedback surface. */
+export function recordPlacement(placement?: FailurePlacement): boolean {
+  return placement === "record" || placement?.surface === "record";
+}
 export function sameView(a?: FailureTarget, b?: FailureTarget): boolean {
   return !!a?.sessionID && a.sessionID === b?.sessionID &&
     (a.sidecarId ?? "local") === (b.sidecarId ?? "local");
@@ -305,13 +309,18 @@ export class FailurePresenter {
     }
     group.occurrences.add(failure.diagnosticID);
     const value = this.#present(failure, placement);
+    // A record card is one stored failure: it counts its own, never the
+    // group's running total (addendum 7).
+    const occurrences = recordPlacement(placement)
+      ? [failure.diagnosticID]
+      : [...group.occurrences];
     return {
       ...value,
       identity: group.identity,
       failure: {
         ...value.failure!,
-        count: group.occurrences.size,
-        occurrences: [...group.occurrences],
+        count: occurrences.length,
+        occurrences,
       },
     };
   }
