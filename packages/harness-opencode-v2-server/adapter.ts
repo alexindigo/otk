@@ -644,12 +644,10 @@ export class OpencodeV2ServerAdapter implements Harness {
             priority: "user",
             signal,
           })
-          : await this.#lists.read(
-            input,
-            this.stream.client,
-            undefined,
-            signal,
-          );
+          : await this.#lists.readFrom(input, signal, () => ({
+            client: this.stream.client,
+            db: undefined,
+          }));
         for (const row of result.items) this.#merge(row);
         return {
           ...result,

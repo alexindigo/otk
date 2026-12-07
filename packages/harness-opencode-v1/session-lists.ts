@@ -5,8 +5,11 @@ import {
   type SessionListInput,
   sessionListKey,
 } from "@otk/protocol";
-import type { SessionListResult } from "@otk/harness";
-import { HarnessError } from "@otk/harness";
+import {
+  HarnessError,
+  type SessionListResult,
+  settleSessionListRead,
+} from "@otk/harness";
 import type { Client } from "./client.ts";
 import type { DigestNativeDb } from "./digest-db.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
@@ -31,15 +34,31 @@ export class SessionLists {
   invalidate(): void {
     this.#pages.clear();
   }
-  async read(
+  read(
     input: SessionListInput,
     signal: AbortSignal,
     client = this.client,
     wait: <T>(value: Promise<T>) => Promise<T> = this.wait,
   ): Promise<SessionListResult> {
-    signal.throwIfAborted();
-    const generation = this.#generation,
-      limit = input.limit ?? SESSION_LIST_SIZE;
+    return settleSessionListRead({
+      signal,
+      generation: () => this.#generation,
+      // Keep the request's wait at its I/O boundaries on every attempt.
+      read: (generation) => this.#read(input, signal, client, wait, generation),
+      store: (value) => this.#pages.set(sessionListKey(input), value),
+      retiredContinuation: input.before
+        ? () => new Error("Session list generation changed")
+        : undefined,
+    });
+  }
+  async #read(
+    input: SessionListInput,
+    signal: AbortSignal,
+    client: Client,
+    wait: <T>(value: Promise<T>) => Promise<T>,
+    generation: string,
+  ): Promise<SessionListResult> {
+    const limit = input.limit ?? SESSION_LIST_SIZE;
     if (
       !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_SESSION_LIST_SIZE
     ) {
@@ -75,8 +94,7 @@ export class SessionLists {
         );
       }
     }
-    const key = sessionListKey(input);
-    const cached = this.#pages.get(key);
+    const cached = this.#pages.get(sessionListKey(input));
     if (cached) return cached;
     const native = await this.native(signal);
     signal.throwIfAborted();
@@ -164,12 +182,6 @@ export class SessionLists {
         older = next && last ? encode(mapIndex(last), next) : null;
       } while (continuation && items.length < limit);
     }
-    signal.throwIfAborted();
-    if (generation !== this.#generation) {
-      throw new Error("Session list generation changed");
-    }
-    const value = { items, older, generation };
-    this.#pages.set(key, value);
-    return value;
+    return { items, older, generation };
   }
 }
