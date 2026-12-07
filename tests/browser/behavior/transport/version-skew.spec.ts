@@ -241,16 +241,50 @@ for (const outcome of ["rejected", "preparing"] as const) {
     await expectPrompt(prompt, "Newer draft stays independent");
     await expect(page.locator('[data-connection-state="connected"]').first())
       .toBeVisible();
-    // D116/D117: a reload does not resume preparation or replay a lost
-    // admission result. The exact absent ID owns one Not sent bubble.
-    await expect(entry).toHaveAttribute("data-send-state", "failed");
-    await expect(entry).toContainText("This prompt did not reach the server");
-    await expect(entry).toHaveCount(1);
-    expect(
+    // D136 (addendum 6, rules 2 and 5): the reload resumes the held Send
+    // under its own ID. While the test still holds its result (rejected) or
+    // its attachment read (preparing) it stays Sending, as one bubble.
+    const enqueued = () =>
       frames.sent.filter(({ frame }) =>
-        frame.method === "session.outbox.enqueue"
-      ),
-    ).toHaveLength(outcome === "rejected" ? 1 : 0);
+        frame.method === "session.outbox.enqueue" &&
+        (frame.params as { messageID?: string } | undefined)?.messageID === id
+      ).length;
+    if (outcome === "rejected") {
+      await expect.poll(enqueued).toBe(2);
+    } else {
+      await expect.poll(() =>
+        frames.held.some(({ request }) =>
+          request?.method === "history.attachments"
+        )
+      ).toBe(true);
+      // Its reply, once it reaches native.
+      await state.queue(["The resumed prompt ran."]);
+    }
+    await expect(entry).toHaveAttribute("data-send-state", "pending");
+    await expect(entry).toHaveCount(1);
+    frames.release();
+    if (outcome === "rejected") {
+      // The server's refusal ends it, in its own words.
+      await expect(entry).toHaveAttribute("data-send-state", "failed");
+      await expect(entry).toContainText("Not sent: ");
+      await expect(entry).not.toContainText("did not reach");
+      expect(enqueued()).toBe(2);
+    } else {
+      // Prepared again, it reaches native once.
+      await expect.poll(async () =>
+        (await state.native<{ info: { id: string; role: string } }[]>(
+          `/session/${session.id}/message`,
+        )).filter(({ info }) => info.id === id).length
+      ).toBe(1);
+      await expect.poll(async () =>
+        JSON.stringify(
+          await state.native(`/session/${session.id}/message`),
+        )
+      ).toContain("The resumed prompt ran.");
+      expect(enqueued()).toBe(1);
+      await expect(entry).not.toHaveAttribute("data-send-state", "failed");
+    }
+    await expect(entry).toHaveCount(1);
     await expectPrompt(prompt, "Newer draft stays independent");
   });
 }

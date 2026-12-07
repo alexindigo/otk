@@ -105,6 +105,7 @@ import FeedbackStatus from "./FeedbackStatus.tsx";
 import ActionButton from "./ActionButton.tsx";
 import { messagePartPresentation } from "./message-layout.ts";
 import { projectRenderableTranscriptRows } from "./transcript-rows.ts";
+import { transcriptOpeningReady } from "./transcript-opening.ts";
 import {
   createTranscriptPaintReporter,
   observeTranscriptPaint,
@@ -1037,9 +1038,17 @@ export default function SessionView(props: {
                                       keys={renderableRows().keys}
                                       revision={recordGroups().revision}
                                       anchorable={(key) => !gapKey(key)}
-                                      openingReady={!props.loading &&
-                                        props.continuity !== "loading" &&
-                                        props.continuity !== "missing"}
+                                      openingReady={transcriptOpeningReady({
+                                        loading: props.loading,
+                                        continuity: props.continuity,
+                                        messageIDs: projection().messageIDs,
+                                        held: (id) => {
+                                          const send = props.transcript
+                                            ?.projection.entry(id)?.send;
+                                          return !!send &&
+                                            send.phase !== "committed";
+                                        },
+                                      })}
                                       livePrompt={(key) => {
                                         const message = projection()
                                           .repliesByID[key]
