@@ -59,6 +59,7 @@
     "settings-program-auto-held",
     "settings-templates-held",
     "settings-program-execution-held",
+    "settings-template-changes",
     "settings-project-execution-held",
     "project-inactive-held",
     "discovered-working",
@@ -3970,6 +3971,12 @@
           33
         ]
       ]
+    },
+    "settings-template-changes@1280": {
+      "program-execution": [[273, 168, 934, 89]]
+    },
+    "settings-template-changes@600": {
+      "program-execution": [[73, 132, 454, 137]]
     },
     "settings-project-execution-held@1280": {
       "task-strip": [

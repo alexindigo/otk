@@ -37,7 +37,7 @@ export class CallbackRelays implements CallbacksCapability {
   #active = new Map<CallbackHandle, () => void>();
   constructor(
     readonly instance: string,
-    readonly network: "pasta" | "host",
+    readonly network: "pasta" | "host" | (() => "pasta" | "host"),
     readonly running: () => boolean,
   ) {}
 
@@ -48,7 +48,12 @@ export class CallbackRelays implements CallbacksCapability {
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       throw reject("Invalid sign-in callback port.");
     }
-    if (this.network === "host") return { port, relayed: false };
+    if (
+      (typeof this.network === "function" ? this.network() : this.network) ===
+        "host"
+    ) {
+      return { port, relayed: false };
+    }
     const owner = owners.get(port);
     if (owner) {
       throw reject(

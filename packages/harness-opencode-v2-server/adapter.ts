@@ -1019,6 +1019,23 @@ export class OpencodeV2ServerAdapter implements Harness {
     }
     this.#upsert(entry);
   }
+  /** Check fresh native activity as well as admitted prompts and running tools. */
+  async activeSessions(signal: AbortSignal): Promise<number> {
+    const client = this.stream.client;
+    const active = await client.read(
+      (api) => api.session.active({ signal }),
+      signal,
+      "interactive",
+    );
+    return new Set([
+      ...Object.keys(active),
+      ...this.#shells.sessions(),
+      ...[...this.#admissions.keys()].map(ids.decode),
+      ...[...this.pending.routes()]
+        .map((row) => row.sessionID).filter((id) => id !== "global"),
+    ]).size;
+  }
+
   #completion = new Map<
     string,
     NonNullable<NonNullable<SessionMetadata["activity"]>["completion"]>
