@@ -46,6 +46,58 @@ const requests = async (state: TestState) =>
 
 test.describe("native picker choices", () => {
   test.use({ profile: "composer-pickers" });
+  const retained = { provider: "fake", model: "scripted" };
+  const scripted = { provider: "fake2", model: "scripted" };
+  for (
+    const { name, before, action, after } of [
+      {
+        name: "composer.favourites-add-with-existing-favourites",
+        before: [retained],
+        action: "Add Scripted with variants to favourites",
+        after: [scripted, retained],
+      },
+      {
+        name: "composer.favourites-remove-while-another-remains",
+        before: [scripted, retained],
+        action: "Remove Scripted with variants from favourites",
+        after: [retained],
+      },
+    ]
+  ) {
+    test(name, { tag: ["@composer", "@isolated"] }, async ({
+      isolatedState: state,
+      page,
+    }) => {
+      const key = "models.favourite";
+      const session = await state.native<{ id: string }>("/session", "POST", {
+        title: "Model favourites",
+      });
+      // Seed each isolated fixture before opening the browser picker.
+      await state.product("prefs.set", { key, value: before });
+      const frames = await wire(page);
+      await openSession(state, page, session.id);
+      await openPicker(page, "model");
+      const retainedKey = JSON.stringify([retained.provider, retained.model]);
+      await expect(
+        page.locator(
+          `.otk-model-picker [data-picker-key=${JSON.stringify(retainedKey)}]`,
+        ).getByRole("button", {
+          name: /^Remove .+ from favourites$/,
+        }),
+      ).toBeVisible();
+      await page.locator(".otk-model-picker input[type=search]").fill(
+        "Scripted with variants",
+      );
+      await page.getByRole("button", { name: action, exact: true }).click();
+      await expect.poll(() =>
+        frames.sent.filter(({ frame }) =>
+          frame.method === "prefs.set" && frame.params?.key === key
+        ).map(({ frame }) => frame.params?.value)
+      ).toEqual([after]);
+      await expect.poll(async () => (await state.product("prefs.get", {}))[key])
+        .toEqual(after);
+    });
+  }
   test("composer.picker-focused-option-enter-follows-candidate", {
     tag: ["@composer", "@isolated"],
   }, async ({ isolatedState: state, page }) => {

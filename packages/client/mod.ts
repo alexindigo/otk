@@ -301,6 +301,7 @@ export {
   operationNotice,
   type OperationReport,
   type OperationReportPort,
+  preferenceFailure,
   trackedOperationReport,
 } from "./failure-features.ts";
 export {
