@@ -763,6 +763,7 @@ export function placeFailure(
 export interface SessionFailurePlacement {
   readonly target: Pick<Selection, "sidecarId" | "sessionID">;
   readonly composerProgress?: string;
+  readonly composerSubmitProgress?: string;
   readonly composerCommandProgress?: string;
   readonly composerRecord?: Feedback;
   readonly takeoverFeedback?: Feedback;
@@ -784,6 +785,17 @@ export function composerCommandProgress(
     (method === "session.shell" || method === "session.command" ||
       method === "session.compact")
   ) return feedback.text;
+}
+
+/** Session feedback can describe other controls; only submit facts reach Send. */
+export function composerSubmitProgress(
+  feedback?: Feedback,
+): string | undefined {
+  if (feedback?.kind !== "pending" && feedback?.kind !== "connection") return;
+  const method = feedback.method ?? feedback.failure?.value.facts?.action;
+  if (method === "session.prompt" || method === "session.outbox.enqueue") {
+    return feedback.text;
+  }
 }
 
 /** Place retained native facts once; operations keep their frame reporter. */
@@ -862,6 +874,7 @@ export function sessionFailurePlacement(input: {
   return {
     target,
     composerProgress: progress ? composer.text : undefined,
+    composerSubmitProgress: composerSubmitProgress(composer),
     composerCommandProgress: composerCommandProgress(composer),
     composerRecord: progress ? undefined : composer,
     takeoverFeedback: composer,

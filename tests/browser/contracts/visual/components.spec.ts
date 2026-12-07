@@ -83,7 +83,7 @@ test(
       if (operation === "feedback('error')") {
         await expectOtkNotice(page, {
           title: "Sending prompt failed",
-          reason: "Could not finish this action. Try again",
+          summaryOnlyReason: "Could not finish this action. Try again",
           kind: "error",
           lifetime: "sticky",
         });
