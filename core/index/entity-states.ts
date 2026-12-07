@@ -89,6 +89,10 @@ interface Contribution {
   requests: readonly string[];
   runStartedAt?: number;
 }
+interface TaskAssignment {
+  key: string;
+  ownerDirectory?: string;
+}
 function tally(): Tally {
   return {
     counts: own("none", false),
@@ -165,7 +169,9 @@ export class EntityStates {
   #archiveOf = new Map<string, string>();
   #archiveLeaves = new Map<string, Set<string>>();
   /** D69/D70: one partition over native ancestry, independent of all views. */
-  #taskOf = new Map<string, string>();
+  #assignments = new Map<string, TaskAssignment>();
+  /** Only currently running helpers, indexed by their explicit task owner. */
+  #runningHelpers = new Map<string, Set<string>>();
   #discoveredOf = new Map<string, string>();
   #discoveredRoots = new Map<string, Map<string, DiscoveredRoot>>();
   #members = new Map<string, Set<string>>();
@@ -200,7 +206,7 @@ export class EntityStates {
   composerLink(id: string): ComposerLinkState {
     const session = this.get(entityKey("session", id));
     if (!session) return "none";
-    const task = this.#taskOf.get(id);
+    const task = this.taskOf(id);
     const helpers = task
       ? this.get(entityKey("task", task))?.helpers
       : undefined;
@@ -245,7 +251,8 @@ export class EntityStates {
     this.#placement.clear();
     this.#archiveOf.clear();
     this.#archiveLeaves.clear();
-    this.#taskOf.clear();
+    this.#assignments.clear();
+    this.#runningHelpers.clear();
     this.#discoveredOf.clear();
     this.#discoveredRoots.clear();
     this.#members.clear();
@@ -345,18 +352,19 @@ export class EntityStates {
   /** Root record edits affect just those roots' trees. */
   membershipChanged(roots: Iterable<string>): void {
     const upserts: EntityState[] = [], removals: string[] = [];
-    const dirty = new Set<string>();
+    const dirty = new Set<string>(), projects = new Set<string>();
     for (const root of roots) {
       for (const id of this.family.descendants(root)) {
-        this.#assign(id, this.#contribution(id), dirty);
+        this.#assign(id, this.#contribution(id), dirty, projects);
       }
     }
     this.#refreshTasks(dirty, upserts, removals);
+    this.#refreshHelperProjects(projects, upserts);
     if (upserts.length || removals.length) this.publish(upserts, removals);
   }
 
   taskOf(id: string): string | undefined {
-    return this.#taskOf.get(id);
+    return this.#assignments.get(id)?.key;
   }
 
   listed(checkout: string): Iterable<string> {
@@ -371,7 +379,7 @@ export class EntityStates {
     const before = this.#checkoutOf.get(id);
     if (before === checkout) return;
     const upserts: EntityState[] = [];
-    const task = this.#taskOf.get(id);
+    const task = this.taskOf(id);
     const contribution = this.#contribution(id);
     if (before) {
       if (task) this.#list(before, task, -1);
@@ -513,10 +521,10 @@ export class EntityStates {
     const moved = parent !== entry.parentID;
     const admitted = !this.#own.has(entry.id);
     const relocated =
-      this.#taskOf.get(entry.id) === taskEntityID("session", entry.id) &&
+      this.taskOf(entry.id) === taskEntityID("session", entry.id) &&
       this.#discoveredOf.get(entry.id) !== this.#discoveredScope(entry.id);
     const previous = this.#states.get(entityKey("session", entry.id));
-    const tasks = new Set<string>();
+    const tasks = new Set<string>(), projects = new Set<string>();
     if (moved) {
       if (parent) this.#chain(parent, upserts);
       if (entry.parentID) this.#parents.set(entry.id, entry.parentID);
@@ -557,6 +565,7 @@ export class EntityStates {
           id,
           id === entry.id ? contribution : this.#contribution(id),
           tasks,
+          projects,
         );
       }
     }
@@ -565,7 +574,7 @@ export class EntityStates {
       this.#updateDiscoveredRoot(discovered, entry.id, tasks);
     }
     const current = this.#states.get(entityKey("session", entry.id));
-    const task = this.#taskOf.get(entry.id);
+    const task = this.taskOf(entry.id);
     if (
       task && (
         previous?.evidence?.helper !== current?.evidence?.helper ||
@@ -576,8 +585,9 @@ export class EntityStates {
           )
       )
     ) tasks.add(task);
-    this.#contribute(entry.id, contribution, tasks, upserts);
+    this.#contribute(entry.id, contribution, tasks, projects, upserts);
     this.#refreshTasks(tasks, upserts, removals);
+    this.#refreshHelperProjects(projects, upserts);
     if (upserts.length || removals.length) this.publish(upserts, removals);
     return verdict;
   }
@@ -588,17 +598,19 @@ export class EntityStates {
     const parent = this.#parents.get(id);
     this.#retire(id, removals);
     if (parent) this.#chain(parent, upserts);
-    const tasks = new Set<string>();
+    const tasks = new Set<string>(), projects = new Set<string>();
     for (const member of new Set([id, ...this.family.descendants(id)])) {
       this.#assign(
         member,
         member === id ? contribution : this.#contribution(member),
         tasks,
+        projects,
       );
     }
-    this.#contribute(id, contribution, tasks, upserts);
+    this.#contribute(id, contribution, tasks, projects, upserts);
     this.#checkoutOf.delete(id);
     this.#refreshTasks(tasks, upserts, removals);
+    this.#refreshHelperProjects(projects, upserts);
     if (upserts.length || removals.length) this.publish(upserts, removals);
   }
   #contribution(id: string): Contribution {
@@ -621,10 +633,15 @@ export class EntityStates {
     id: string,
     contribution: Contribution,
     tasks: Set<string>,
+    projects: Set<string>,
   ): void {
     const member = this.#own.has(id) ? this.membership(id) : undefined;
     const root = member?.kind === "unassigned" ? member.rootID : undefined;
-    const before = this.#taskOf.get(id);
+    const previous = this.#assignments.get(id);
+    const before = previous?.key;
+    const ownerDirectory = member?.kind === "assigned"
+      ? member.taskDirectory
+      : undefined;
     const next = member?.kind === "assigned"
       ? taskEntityID("task", member.taskID)
       : root
@@ -651,6 +668,19 @@ export class EntityStates {
     if (discovered && root === id) {
       this.#updateDiscoveredRoot(discovered, id, tasks);
     }
+    if (previous?.ownerDirectory !== ownerDirectory) {
+      this.#trackRunningHelper(
+        id,
+        previous?.ownerDirectory,
+        ownerDirectory,
+        projects,
+      );
+    }
+    if (
+      next && (before !== next || previous?.ownerDirectory !== ownerDirectory)
+    ) {
+      this.#assignments.set(id, { key: next, ownerDirectory });
+    } else if (!next) this.#assignments.delete(id);
     if (before === next) return;
     if (oldDiscovered && oldDiscovered === discovered) {
       if (before === taskEntityID("session", id)) {
@@ -664,10 +694,9 @@ export class EntityStates {
       if (checkout) this.#list(checkout, before, -1);
     }
     if (next) {
-      this.#taskOf.set(id, next);
       this.#adjustMembership(next, id, contribution, 1, tasks);
       if (checkout) this.#list(checkout, next, 1);
-    } else this.#taskOf.delete(id);
+    }
   }
 
   #adjustMembership(
@@ -717,21 +746,25 @@ export class EntityStates {
     tasks.add(task);
   }
 
-  #packetTasks?: Set<string>;
+  #packet?: { tasks: Set<string>; projects: Set<string> };
 
-  /** Derive full task/Discovered rosters once per synchronous publication packet. */
+  /** Derive task rosters and foreign helper rollups once per publication packet. */
   publicationPacket(apply: () => void): void {
-    if (this.#packetTasks) {
+    if (this.#packet) {
       apply();
       return;
     }
-    const tasks = this.#packetTasks = new Set<string>();
+    const { tasks, projects } = this.#packet = {
+      tasks: new Set<string>(),
+      projects: new Set<string>(),
+    };
     try {
       apply();
     } finally {
-      this.#packetTasks = undefined;
+      this.#packet = undefined;
       const upserts: EntityState[] = [], removals: string[] = [];
       this.#refreshTasks(tasks, upserts, removals);
+      this.#refreshHelperProjects(projects, upserts);
       if (upserts.length || removals.length) this.publish(upserts, removals);
     }
   }
@@ -741,8 +774,8 @@ export class EntityStates {
     upserts: EntityState[],
     removals: string[],
   ): void {
-    if (this.#packetTasks) {
-      for (const id of tasks) this.#packetTasks.add(id);
+    if (this.#packet) {
+      for (const id of tasks) this.#packet.tasks.add(id);
       return;
     }
     for (const id of tasks) {
@@ -781,11 +814,22 @@ export class EntityStates {
     id: string,
     before: Contribution,
     tasks: Set<string>,
+    projects: Set<string>,
     upserts: EntityState[],
   ): void {
     const after = this.#contribution(id);
+    const assignment = this.#assignments.get(id);
+    if (assignment?.ownerDirectory) {
+      this.#trackRunningHelper(
+        id,
+        assignment.ownerDirectory,
+        assignment.ownerDirectory,
+        projects,
+        before.runStartedAt !== after.runStartedAt,
+      );
+    }
     if (JSON.stringify(before) === JSON.stringify(after)) return;
-    for (const task of [this.#taskOf.get(id), this.#discoveredOf.get(id)]) {
+    for (const task of [assignment?.key, this.#discoveredOf.get(id)]) {
       if (!task) continue;
       this.#delta(task, before, -1, tasks);
       this.#delta(task, after, 1, tasks);
@@ -854,10 +898,62 @@ export class EntityStates {
       : undefined;
     return { members, forms, operation, dependencies };
   }
+  #trackRunningHelper(
+    id: string,
+    before: string | undefined,
+    owner: string | undefined,
+    projects: Set<string>,
+    clockChanged = false,
+  ): void {
+    // Use the same disposition as the task's running-helper roster.
+    const active =
+      this.get(entityKey("session", id))?.evidence?.helper === "running"
+        ? owner
+        : undefined;
+    if (before && before !== active) {
+      const helpers = this.#runningHelpers.get(before);
+      if (helpers?.delete(id)) {
+        if (!helpers.size) this.#runningHelpers.delete(before);
+        projects.add(before);
+      }
+    }
+    if (!active) return;
+    const helpers = this.#runningHelpers.get(active) ?? new Set<string>();
+    if (!helpers.has(id) || clockChanged) {
+      helpers.add(id);
+      this.#runningHelpers.set(active, helpers);
+      projects.add(active);
+    }
+  }
+  #refreshHelperProjects(projects: Set<string>, upserts: EntityState[]): void {
+    for (const directory of projects) {
+      if (this.#packet) this.#packet.projects.add(directory);
+      else if (this.#leaves.has(directory)) this.#project(directory, upserts);
+    }
+  }
+  #addForeignHelperWork(
+    directory: string,
+    leaves: readonly string[],
+    members: Tally,
+  ): void {
+    for (const id of this.#runningHelpers.get(directory) ?? []) {
+      const checkout = this.#checkoutOf.get(id);
+      if (checkout && leaves.includes(checkout)) continue;
+      const work = this.#contribution(id);
+      // Only current work crosses the ownership boundary, never unseen or PTYs.
+      add(members, {
+        counts: { ...own("none", false), working: work.counts.working },
+        dependencies: 0,
+        graced: 0,
+        requests: [],
+        runStartedAt: work.runStartedAt,
+      }, 1);
+    }
+  }
   #project(directory: string, upserts: EntityState[]): void {
-    const { members, forms, operation, dependencies } = this.#locations(
-      this.#leaves.get(directory) ?? [directory],
-    );
+    const leaves = this.#leaves.get(directory) ?? [directory];
+    const { members, forms, operation, dependencies } = this.#locations(leaves);
+    this.#addForeignHelperWork(directory, leaves, members);
     const value = this.#aggregate(
       "project",
       directory,

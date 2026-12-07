@@ -43,6 +43,11 @@ test("sessions.foreign-helper-project-does-not-inherit-its-root-run", {
     "aria-selected",
     "true",
   );
+  // 2.179: a reload must not turn the task's foreign listing into shell work.
+  await page.reload();
+  await expect(page.locator(`${tabSelector(task.id)} .otk-status-light`))
+    .toHaveAttribute("data-state", "working");
+  await expect(project(directory)).toHaveAttribute("data-rollup", "none");
 });
 
 test.describe("saved anchors after ancestry changes", () => {

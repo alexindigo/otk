@@ -114,6 +114,7 @@ function owner() {
   };
   const supervision = new SessionSupervision();
   let roots = new Map<string, string>();
+  let taskDirectory = "/p";
   const states = new EntityStates(
     supervision,
     family,
@@ -133,7 +134,7 @@ function owner() {
           kind: "assigned",
           rootID,
           taskID: task.slice("task/".length),
-          taskDirectory: "/p",
+          taskDirectory,
         }
         : { kind: "unassigned", rootID };
     },
@@ -151,9 +152,10 @@ function owner() {
     put,
     get,
     mature,
-    roots(next: Map<string, string>) {
+    roots(next: Map<string, string>, directory = "/p") {
       const keys = new Set([...roots.keys(), ...next.keys()]);
       roots = next;
+      taskDirectory = directory;
       states.membershipChanged(keys);
     },
   };
@@ -1441,6 +1443,111 @@ test("D84: task ancestry does not carry checkout work into another project", () 
   o.states.remove(base.id);
   assertEquals(get("project", "/other")?.state, "none");
   assertEquals(get("program", "both")?.counts.working, 0);
+});
+
+test("2.283: explicit task owner counts each live helper once across checkout and assignment changes", () => {
+  const { states, put, roots, get, published } = owner();
+  const task = "task/review";
+  const assign = (directory: string) =>
+    roots(new Map([[base.id, task]]), directory);
+  const entity = (kind: EntityState["kind"], id: string) =>
+    states.get(entityKey(kind, id));
+  const project = (directory: string) => entity("project", directory);
+  const counts = () =>
+    ["/owner", "/foreign", "/listed"].map((directory) =>
+      project(directory)?.counts.working
+    );
+  states.project("/owner", ["/p", "/sibling"]);
+  states.project("/foreign", ["/foreign"]);
+  states.project("/listed", ["/listed"]);
+  put(base);
+  states.member(base.id, "/p");
+  const helper = {
+    ...base,
+    id: "helper",
+    parentID: base.id,
+    directory: "/foreign",
+  };
+  const idle = { ...helper, id: "idle", directory: "/listed" };
+  put(idle);
+  states.member(idle.id, idle.directory);
+  states.member(helper.id, helper.directory);
+  const activity: IndexMetadata["activity"] = {
+    work: {
+      ...keys("run"),
+      items: [{
+        id: "run",
+        kind: "execution",
+        label: "Run",
+        title: "Run",
+        startedAt: 50,
+      }],
+    },
+  };
+  put({ ...helper, activity });
+  assertEquals(counts(), [0, 1, 0]);
+  assign("/owner");
+  assertEquals(counts(), [1, 1, 0]);
+  assertEquals(
+    project("/owner")?.runStartedAt,
+    entity("task", task)?.runStartedAt,
+  );
+  assertEquals(project("/owner")?.runStartedAt, 50);
+  assertEquals(get(base.id)?.state, "none");
+  assertEquals(entity("checkout", "/p")?.state, "none");
+  assertEquals([...states.listed("/listed")], [task]);
+
+  states.member(helper.id, "/sibling");
+  assertEquals(counts(), [1, 0, 0]);
+  states.member(helper.id, "/foreign");
+  assertEquals(counts(), [1, 1, 0]);
+  states.project("/owner", ["/p", "/foreign"]);
+  assertEquals(counts(), [1, 1, 0]);
+  states.project("/owner", ["/p"]);
+  assertEquals(counts(), [1, 1, 0]);
+  assign("/listed");
+  assertEquals(counts(), [0, 1, 1]);
+  assign("/owner");
+  assertEquals(counts(), [1, 1, 0]);
+
+  // A packet changing several helpers emits only the final owning-project rollup.
+  const withPty = { ...helper, id: "pty-helper" };
+  states.terminalOwners({
+    counts: {
+      ownedSessions: new Map([[withPty.id, 1]]),
+      sessions: new Map([[withPty.id, 1]]),
+      checkouts: new Map([[withPty.directory, 1]]),
+    },
+    runningIDs: (id) => id === withPty.id ? [7] : [],
+  });
+  states.member(withPty.id, withPty.directory);
+  states.checkout(withPty.directory, 0, 1);
+  const ownerUpserts = () =>
+    published.flatMap(({ upserts }) => upserts).filter(
+      (state) => state.kind === "project" && state.id === "/owner",
+    ).map((state) => state.counts.working);
+  published.length = 0;
+  states.publicationPacket(() => {
+    put({ ...idle, activity });
+    put(withPty);
+  });
+  assertEquals(counts(), [2, 1, 1]);
+  assertEquals(ownerUpserts(), [2]);
+  assertEquals(project("/owner")?.dependencies, undefined);
+  assertEquals(project("/foreign")?.dependencies, 1);
+  assertEquals(get(withPty.id)?.state, "none");
+
+  published.length = 0;
+  states.publicationPacket(() => {
+    put({ ...helper, activity: { terminal: 80 } });
+    put(idle);
+  });
+  assertEquals(ownerUpserts(), [0]);
+  assertEquals(counts(), [0, 0, 0]);
+  assertEquals(project("/owner")?.state, "none");
+  assertEquals(project("/owner")?.counts.unseen, 0);
+  assertEquals(project("/foreign")?.state, "finished");
+  assertEquals(entity("task", task)?.state, "finished");
 });
 
 test("D69/D70: one task spans checkouts and a project counts it once", () => {
