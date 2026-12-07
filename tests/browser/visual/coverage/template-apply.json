@@ -1,0 +1,7 @@
+{
+  "issue": "template-apply",
+  "frames": {
+    "settings-template-changes@1280": "The running Release engineering row shows the added ~/Sources mount and the explicit restart action below the existing cells.",
+    "settings-template-changes@600": "The running Release engineering row shows the diff and the one-line restart action under its narrow settings cells."
+  }
+}

@@ -387,6 +387,7 @@ export class RpcRegistry {
               }
             };
             let nativeOwner: InstanceRuntime | undefined;
+            let releaseEffect: (() => void) | undefined;
             let fenced = false;
             // The fence and native preflight check the same routed owner.
             const requireNativeReady = (selected?: SessionTarget): void => {
@@ -436,7 +437,14 @@ export class RpcRegistry {
                   beforeExternalEffect: fence,
                   beforeEffect: () => {
                     requireNativeReady();
-                    return fence();
+                    const committed = fence();
+                    if (nativeOwner?.container && !releaseEffect) {
+                      releaseEffect = nativeOwner.trackNativeEffect(
+                        owner,
+                        scope.sessionID,
+                      );
+                    }
+                    return committed;
                   },
                 }),
                 progress: (
@@ -510,6 +518,7 @@ export class RpcRegistry {
                 id,
               );
             } finally {
+              releaseEffect?.();
               observe(false);
               finished = true;
             }

@@ -12,6 +12,11 @@ export type ProgramContainerAction =
   | { scope: ExecutionScope }
   | { instance: string };
 
+export type ContainerTemplateStatus = {
+  templateChanged?: readonly string[];
+  templateError?: string;
+};
+
 export interface ProgramContainer {
   program: typeof OTHER_CONTAINER_PROGRAM;
   container: boolean;
@@ -63,7 +68,7 @@ export type ExecutionProfileStatus =
   | Exclude<ProgramContainerStatus, "restarting">
   | "reconnecting";
 
-export interface ExecutionProfile {
+export interface ExecutionProfile extends ContainerTemplateStatus {
   key: string;
   instance?: string;
   /** Name of the owning scope; the template label is a separate fact. */

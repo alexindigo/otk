@@ -12,6 +12,7 @@ import {
   type MessagePage,
   peerVersion,
   type ProgramContainerStatus,
+  type ProgramsFrame,
   type SigningFrame,
   type SigningKeyRef,
   type TaskRecord,
@@ -1123,7 +1124,7 @@ Deno.test("Other starts on explicit use with live shared config and private reta
     const fake = new FakeLlm(lan);
     const a = await dockerSidecar(fake, project, false);
     const home = Deno.env.get("HOME")!;
-    const sharedDirs = [];
+    const sharedDirs: string[] = [];
     for (const base of [".local/state", ".local/share"]) {
       const parent = join(home, base);
       await Deno.mkdir(parent, { recursive: true });
@@ -1261,6 +1262,127 @@ Deno.test("Other starts on explicit use with live shared config and private reta
       60_000,
     );
     assert(history.some((row) => row.input === "dock-test prompt A"));
+    await verifyTemplateApply();
+    async function verifyTemplateApply() {
+      const key = "other";
+      const priorID = await a.list();
+      const source = await Deno.readTextFile(template);
+      const config = {
+        ...SHIPPED_TEMPLATE,
+        name: templateName,
+        shared: [...SHIPPED_TEMPLATE.shared, ...sharedDirs],
+      };
+      const added = await Deno.makeTempDir({
+        dir: home,
+        prefix: "otk-test-sources-",
+      });
+      resources().defer(
+        "remove template-apply mount witness",
+        () => Deno.remove(added, { recursive: true }),
+      );
+      const marker = join(added, "mount-witness");
+      await Deno.writeTextFile(marker, "new mounted bytes");
+      const login = join(home, ".fixture-login");
+      await dockerPodman(
+        "exec",
+        priorID,
+        "sh",
+        "-c",
+        'printf "private signed-in state" > "$1"',
+        "_",
+        login,
+      );
+      const profile = (
+        when: (row: NonNullable<ProgramsFrame["profiles"]>[number]) => boolean,
+        start = left.frames.length,
+      ) =>
+        left.wait(
+          (frame): frame is ProgramsFrame =>
+            frame.t === "programs" && left.frames.indexOf(frame) >= start &&
+            frame.profiles?.some((row) => row.key === key && when(row)) ===
+              true,
+          60_000,
+        );
+      const apply = () =>
+        left.rpc("programs.container.applyTemplate", { instance: key });
+      const invalid = profile((row) =>
+        row.status === "running" && row.templateError === "Invalid TOML syntax"
+      );
+      await Deno.writeTextFile(template, "[[invalid");
+      await invalid;
+      await assertRejects(apply, Error, "Invalid TOML syntax");
+      assertEquals(await a.list(), priorID);
+      const changed = profile((row) =>
+        row.status === "running" &&
+        row.templateChanged?.includes(
+            `+ mount ~${added.slice(home.length)}`,
+          ) === true
+      );
+      await Deno.writeTextFile(
+        template,
+        stringify({ ...config, mounts: [...config.mounts, added] }),
+      );
+      await changed;
+      assertEquals(await a.list(), priorID);
+      const held = fake.queueHeld({ chunks: ["Release after checking apply"] });
+      const priorRequests = fake.requests.length;
+      try {
+        await left.rpc("session.prompt", {
+          sessionID: original.id,
+          mode: "normal",
+          parts: [{ kind: "text", text: "Docker apply busy witness" }],
+          model: { provider: "fake", model: "scripted" },
+        });
+        await waitFor(
+          () => Promise.resolve(fake.requests.length),
+          (count) => count > priorRequests,
+          60_000,
+        );
+        await assertRejects(apply, Error, "Busy: 1 active session");
+        assertEquals(await a.list(), priorID);
+      } finally {
+        held.release();
+      }
+      const beforeApply = left.frames.length;
+      await waitFor(
+        async () => {
+          try {
+            await apply();
+            return true;
+          } catch (error) {
+            if (
+              error instanceof Error && error.message.startsWith("Busy:")
+            ) return false;
+            throw error;
+          }
+        },
+        Boolean,
+        60_000,
+      );
+      const next = await a.list();
+      assert(next && next !== priorID);
+      assertEquals(
+        await dockerPodman("exec", next, "cat", marker),
+        "new mounted bytes",
+      );
+      assertEquals(
+        await dockerPodman("exec", next, "cat", login),
+        "private signed-in state",
+      );
+      await profile(
+        (row) =>
+          row.status === "running" && !row.templateChanged &&
+          !row.templateError,
+        beforeApply,
+      );
+      await left.wait((frame) =>
+        frame.t === "harness" && frame.target?.id === key &&
+        frame.target.status === "connected" &&
+        left.frames.indexOf(frame) >= beforeApply
+      );
+      await transcript(left, original.id, "dock-test output A");
+      await Deno.writeTextFile(template, source);
+    }
     const shared = join(a.config, `shared-${crypto.randomUUID()}`);
     await dockerPodman(
       "exec",

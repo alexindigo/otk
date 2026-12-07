@@ -776,6 +776,25 @@ export class ProjectPrograms {
       },
     });
     const lifecycle = this.runtime.lifecycle;
+    if (this.runtime.configured()) {
+      const runtime = this.runtime;
+      rpc.register("programs.container.applyTemplate", {
+        execution: nativeExecution((instance: string) => ({
+          resource: `container:${JSON.stringify({ instance })}`,
+        }), changed),
+        params: (p) => text(p, "instance")!,
+        handler: (ctx, instance) =>
+          nativeEffect(
+            ctx,
+            async function applyTemplate() {
+              await runtime.applyInstanceTemplate(instance);
+              return true as const;
+            },
+            changed,
+            "external",
+          ),
+      });
+    }
     if (lifecycle || this.runtime.configured()) {
       const runtime = this.runtime;
       for (const action of ["start", "stop"] as const) {

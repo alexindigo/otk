@@ -5,6 +5,7 @@ import { resolve } from "@std/path";
 import type { InstanceDigest } from "./digest/runtime.ts";
 import type { InstancePublication, OwnershipMap } from "./index/ownership.ts";
 import {
+  type ContainerTemplateStatus,
   FailureCause,
   type HarnessInstance,
   type HarnessState,
@@ -60,7 +61,7 @@ type StartResource = {
   stop(): Promise<void>;
 };
 type ResourceStatus = "attempted" | "started";
-type ContainerState = {
+type ContainerState = ContainerTemplateStatus & {
   status: ProgramContainerStatus;
   failure?: PublicFailure;
   existingSessionsOnly?: boolean;
@@ -78,6 +79,33 @@ type TranscriptPort = Pick<
 /** One adapter lifetime, irrespective of native connect/reconnect state. */
 export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
   container?: ContainerState;
+  #maintenance = false;
+  #effects = new Map<string, string>();
+
+  trackNativeEffect(owner: string, sessionID?: string): () => void {
+    this.#effects.set(owner, sessionID ?? owner);
+    return () => this.#effects.delete(owner);
+  }
+
+  async maintainContainer(work: () => Promise<void>): Promise<void> {
+    if (this.#maintenance) {
+      throw new OperationFailure("rejected", "container-busy", undefined, {
+        reason: "Container lifecycle is busy",
+      });
+    }
+    const count = new Set(this.#effects.values()).size;
+    if (count) {
+      throw new OperationFailure("rejected", "container-busy", undefined, {
+        reason: `Busy: ${count} active ${count === 1 ? "session" : "sessions"}`,
+      });
+    }
+    this.#maintenance = true;
+    try {
+      await work();
+    } finally {
+      this.#maintenance = false;
+    }
+  }
 
   /** Connection readiness and admission lifetime are separate. Dormant
    * profiles may still serve cached reads but never acquire active inventory. */
@@ -135,6 +163,11 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
 
   nativeUnavailable(): OperationFailure | undefined {
     if (this.#startFailure) return this.#startFailure;
+    if (this.#maintenance) {
+      return this.#nativeRejection(
+        "Container lifecycle is busy. No work was sent.",
+      );
+    }
     const container = this.container;
     if (
       this.publicationSignal.aborted || container &&

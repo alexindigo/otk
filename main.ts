@@ -115,7 +115,7 @@ export async function start(
   let instances: InstanceRegistry<InstanceDescriptor>;
   let signing: SigningBroker;
   let signingUid: number;
-  const bindProfile = (profile: DockerProfile) => {
+  function bindProfile(profile: DockerProfile) {
     const descriptor = describeContainer(cfg.state.path, profile, env);
     const { digest, makeInner, transcript } = v2(descriptor);
     const lifecycle = createDockerHarness({
@@ -123,6 +123,17 @@ export async function start(
       statePath: cfg.state.path,
       attachOnly: true,
       makeInner,
+      loadTemplates: () => loadContainerTemplates(env),
+      templateStatus(update) {
+        programContainers.publishTemplateStatus(
+          descriptor.id,
+          !update
+            ? {}
+            : "error" in update
+            ? { templateError: update.error }
+            : { templateChanged: update.changes },
+        );
+      },
       signing: {
         wrapper: renderGitSigningWrapper("container"),
         hasKey() {
@@ -150,7 +161,7 @@ export async function start(
       template: profile.templateSnapshot.name,
       templateLabel: profile.templateSnapshot.label,
     });
-  };
+  }
   const programContainers: ProgramContainerRuntime =
     new ProgramContainerRuntime(
       SHIPPED_TEMPLATE.name,

@@ -11,6 +11,21 @@ unchanged. Terminals open on the host by default; **New terminal in container**
 opens a shell named `otk-oc-<key>`. This is an x86-64 Linux home pilot, not an
 isolation boundary for untrusted tools or templates.
 
+When the same template's launch settings change, Settings > Programs shows the
+difference on the container's row. **Apply template changes (restarts the
+container)** validates the edited template and refuses while sessions are busy.
+It recreates only that profile's container, retaining the profile key, private
+home, OpenCode database and digest. Edits never restart a container by
+themselves. **Start** still uses the recorded launch, not the new template.
+
+From an authenticated OTK client, call
+`rpc.call("programs.container.applyTemplate", { instance: profileKey })` with
+the `key` from the `programs` frame's `profiles` list. Check the active work in
+the target container with the native `/api/session/active` endpoint first, not
+the Settings row's total history count. This read is advisory: Apply checks
+again, including OTK work still being admitted, and rejects with
+`container-busy` and `Busy: N active sessions` before stopping anything.
+
 The shipped `opencode-debian` template pins the Debian image, OpenCode 2.2.6 and
 Claude Code 2.1.323. Additional templates live in
 `$XDG_CONFIG_HOME/otk/templates/*.toml` (default `~/.config/otk/templates/`).
