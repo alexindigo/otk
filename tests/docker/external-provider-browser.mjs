@@ -31,6 +31,12 @@ async function loginProcess(state) {
   );
 }
 
+async function catalog() {
+  const response = await fetch(`${witness}/catalog`);
+  expect(response.ok).toBe(true);
+  return response.json();
+}
+
 async function open(page) {
   await button(page, "Add provider").click();
   await page.getByRole("combobox", { name: "Search providers" }).fill(
@@ -69,11 +75,12 @@ async function verify(page, name) {
   const terminal = dialog.getByRole("region", { name: "Sign-in terminal" });
   await expect(terminal).toBeVisible();
   await loginProcess("open");
+  expect(await catalog()).toEqual({ connections: 0, models: [] });
   await button(dialog, "Cancel").click();
   await expect(dialog).toHaveCount(0);
   await loginProcess("closed");
   expect(await (await fetch(`${witness}/unrelated`)).text()).toBe("running");
-  await expect(row.getByText("Sign-in needed", { exact: true })).toBeVisible();
+  await expect(row).toHaveCount(0);
   await open(page);
   await button(dialog, "Sign in").click();
   await expect(terminal).toBeVisible();
@@ -88,6 +95,10 @@ async function verify(page, name) {
   await expect(dialog).toHaveCount(0);
   await expect(row.getByText("Connected", { exact: true })).toBeVisible();
   await expect(row).toHaveCount(1);
+  await expect.poll(catalog).toEqual({
+    connections: 1,
+    models: [{ id: "opus", context: 1_000_000 }],
+  });
 }
 
 try {
