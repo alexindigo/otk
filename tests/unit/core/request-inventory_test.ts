@@ -139,7 +139,10 @@ async function composition(withContainerLifecycle = false) {
   const container = new ProgramContainerRuntime(
     "opencode-debian",
     [],
-    withContainerLifecycle ? "opencode-debian" : undefined,
+    undefined,
+    withContainerLifecycle
+      ? () => Promise.reject(new Error("Inventory does not launch containers"))
+      : undefined,
   );
   if (withContainerLifecycle) {
     container.bindLifecycle({
@@ -552,6 +555,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "signing.state",
     "programs.container.start",
     "programs.container.stop",
+    "programs.container.applyTemplate",
     "sessions.seen",
     "sessions.opened",
     "sessions.acknowledge",
@@ -595,7 +599,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     }
     assertEquals(counts, {
       read: 52,
-      native: 31,
+      native: 32,
       local: 38,
       "prepared-local": 13,
       lease: 3,

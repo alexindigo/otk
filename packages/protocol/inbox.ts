@@ -75,6 +75,10 @@ export const inboxRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
     kind: "mutation",
     pending: "Stopping container",
   },
+  "programs.container.applyTemplate": {
+    kind: "mutation",
+    pending: "Applying template changes",
+  },
   "projects.visit": {
     kind: "mutation",
     pending: "Saving project visit",
@@ -454,6 +458,10 @@ export interface InboxRpcMethods {
   };
   "programs.container.stop": {
     params: import("./programs.ts").ProgramContainerAction;
+    result: true;
+  };
+  "programs.container.applyTemplate": {
+    params: { instance: string };
     result: true;
   };
   "projects.visit": {

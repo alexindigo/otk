@@ -81,6 +81,10 @@ narrow capture shows only the Release engineering signing controls.
 `cta-save-execution` separately checks the enabled Save execution button and the
 Signing section below it.
 
+`settings-template-changes` publishes the pending `+ mount ~/Sources` diff for
+the running Release engineering profile and captures the explicit restart action
+at 1280 and 600 px without starting or changing a container.
+
 The provider and project Settings CTA scenes bound the vertical scrollbar thumb
 separately from their controls. The Add server scene also bounds the scrolled
 content separately from the thumb and the original button position.

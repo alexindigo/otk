@@ -34,6 +34,7 @@ export function ExecutionRow(props: {
   target: Element;
   status?: Element;
   actions?: Element;
+  followup?: Element;
 }) {
   return (
     <div
@@ -52,6 +53,9 @@ export function ExecutionRow(props: {
       <div class="otk-execution-target" role="cell">{props.target}</div>
       <div class="otk-execution-state" role="cell">{props.status}</div>
       <div class="otk-execution-actions" role="cell">{props.actions}</div>
+      <Show when={props.followup}>
+        <div class="otk-execution-followup" role="cell">{props.followup}</div>
+      </Show>
     </div>
   );
 }

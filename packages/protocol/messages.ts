@@ -40,7 +40,7 @@ export interface HarnessInstance {
   version: string;
   label: string;
   status: HarnessState;
-  container?: {
+  container?: import("./programs.ts").ContainerTemplateStatus & {
     status: import("./programs.ts").ProgramContainerStatus;
     failure?: import("./requests.ts").PublicFailure;
     existingSessionsOnly?: boolean;

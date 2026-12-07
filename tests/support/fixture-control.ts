@@ -248,6 +248,7 @@ export interface Commands {
       | "freeze"
       | "thaw"
       | "seed-visual-discovered"
+      | "template-changed"
       | "seed-visual-compaction"
       | "seed-visual-worktrees"
       | "disconnect"
@@ -585,6 +586,7 @@ export function request(value: unknown): ControlRequest {
           "freeze",
           "thaw",
           "seed-visual-discovered",
+          "template-changed",
           "seed-visual-compaction",
           "seed-visual-worktrees",
           "disconnect",

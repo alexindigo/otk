@@ -19,11 +19,14 @@ export function ExecutionButton(
   props: {
     label: string;
     help: string;
+    enabled?(): boolean;
     run(): void | Promise<void>;
   },
 ) {
   const { commands } = useCommandPorts();
-  const action = ownedAction(props.help, () => props.run());
+  const action = ownedAction(props.help, () => props.run(), {
+    enabled: () => props.enabled?.() ?? true,
+  });
   return (
     <ActionButton
       class="otk-action-compact"
@@ -210,6 +213,36 @@ export function ProfileActions(props: {
         >
           {label()}
         </ActionButton>
+      </Show>
+    </>
+  );
+}
+
+export function ProfileTemplateChanges(props: {
+  profile: ExecutionProfile;
+  connected: boolean;
+  apply(instance: string): Promise<void>;
+}) {
+  const diff = () => props.profile.templateChanged?.join(", ");
+  return (
+    <>
+      <span
+        class="otk-control-label"
+        title={props.profile.templateError ?? diff()}
+      >
+        {props.profile.templateError ?? diff()}
+      </span>
+      <Show when={diff() && props.profile.instance && props.profile.controls}>
+        <ExecutionButton
+          label="Apply template changes (restarts the container)"
+          help="Apply template changes"
+          enabled={() =>
+            props.connected &&
+            (props.profile.status === "running" ||
+              props.profile.status === "stopped" ||
+              props.profile.status === "error")}
+          run={() => props.apply(props.profile.instance!)}
+        />
       </Show>
     </>
   );
