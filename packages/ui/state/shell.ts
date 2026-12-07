@@ -127,7 +127,9 @@ export function createShellState(
   const storage = browserStorage();
   onCleanup(
     onBrowserStorageUnavailable((area) =>
-      o.reportOperation(operationNotice("info", browserStorageNotice(area)))
+      o.reportOperation(operationNotice("error", browserStorageNotice(area), {
+        severity: "quiet",
+      }))
     ),
   );
   const textSize = createTextSize({

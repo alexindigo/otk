@@ -193,22 +193,39 @@ test("sessions.project-memory-precedes-attention-and-defaults-are-visible", {
   await remember("tstv1-atmosphera");
   await page.goto(projectURL);
   await selected("tstv1-newest-root");
-  const note = page.locator(".otk-toast").filter({
-    hasText: "The remembered session is in another project",
-  });
-  await expect(note).toBeVisible();
+  await expect(page.locator(".otk-toast")).toHaveCount(0);
   await expect(page.locator(".otk-selection-notice")).toHaveCount(0);
   await expectNoticeGeometry(page, neighbours);
   for (const theme of ["otk-dark", "otk-light"]) {
     await state.product("prefs.set", { key: "theme", value: theme });
     await expect(page.locator("html")).toHaveAttribute("data-otk-theme", theme);
-    await note.locator(".otk-toast-close").focus();
     await page.screenshot({
       path: info.outputPath(`notice-remembered-${theme}.png`),
       animations: "disabled",
     });
   }
-  await note.locator(".otk-toast-close").click();
-  await expect(note).toHaveCount(0);
+  await expect(page.locator(".otk-toast")).toHaveCount(0);
   await expectNoticeGeometry(page, neighbours);
+  await page.goto("about:blank");
+  const deleted = "tstv1-deleted-remembered";
+  await remember(deleted);
+  stream.hold((frame, request) =>
+    frame.t === "request.result" && request?.method === "navigation.default" &&
+    request.params?.preferred === deleted
+  );
+  await page.goto(projectURL);
+  await expect.poll(() => stream.held.length).toBe(1);
+  const [{ frame }] = stream.held.splice(0);
+  stream.release();
+  // The on-wire deleted verdict is authoritative; the browser must take the
+  // same silent fallback as the real deletion in the Docker scenario.
+  stream.fault({
+    ...frame,
+    outcome: {
+      ...(frame.outcome as object),
+      result: { destination: "tstv1-newest-root", remembered: "deleted" },
+    },
+  });
+  await selected("tstv1-newest-root");
+  await expect(page.locator(".otk-toast")).toHaveCount(0);
 });

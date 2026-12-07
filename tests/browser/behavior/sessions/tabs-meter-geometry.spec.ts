@@ -42,15 +42,14 @@ for (
         `[data-session="${session.id}"]`,
         "session.fork",
       );
-      const toast = page.locator(".otk-toast").filter({
-        hasText: /Forked from/,
-      });
-      await expect(toast).toBeVisible();
+      await page.getByRole("dialog", { name: "Fork session?", exact: true })
+        .getByRole("button", { name: "Fork", exact: true }).click();
+      const toasts = page.locator(".otk-toast");
       await expect(page).not.toHaveURL(new RegExp(`${session.id}$`));
       const forkID = new URL(page.url()).hash.split("/").at(-1)!;
       const current = page.locator(`.otk-task-crumbs [data-crumb="${forkID}"]`);
       await expect(current).toBeVisible();
-      await toast.locator(".otk-toast-close").focus();
+      await expect(toasts).toHaveCount(0);
       await page.setViewportSize({ width, height: 900 });
       await state.product("layout.patch", {
         leftCollapsed: !expanded,
@@ -70,7 +69,7 @@ for (
 
       frames.release();
       await expect(meter).toHaveAttribute("data-tokens", /\d+/);
-      await expect(toast).toBeVisible();
+      await expect(toasts).toHaveCount(0);
       const after = await headerGeometry(page, "after digest");
       expect(before.modes.length).toBeGreaterThan(0);
       expect.soft(after.modes, "crumb fitting modes").toEqual(before.modes);
