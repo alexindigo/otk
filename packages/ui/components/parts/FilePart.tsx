@@ -17,7 +17,7 @@ import {
   type DraftImages,
   type ImageRead,
   lamp,
-  pictureSource,
+  messageImageSource,
 } from "@otk/client";
 import AddImageToPrompt from "../AddImageToPrompt.tsx";
 import { FilePathServices } from "../PathLink.tsx";
@@ -189,25 +189,23 @@ export function registerFilePart(parts: PartRegistry): void {
       const { commands } = useCommandPorts();
       const identity = useContentIdentity();
       const services = useContext(FilePathServices);
-      const source = () => {
-        const { picture, url } = props.part;
-        return picture && services?.api && identity.sessionID
-          ? pictureSource(
-            services.api(identity.sidecarId ?? "local"),
-            identity.sessionID,
-            picture,
-          )
-          : url
-          ? { src: url }
-          : undefined;
-      };
+      const source = () =>
+        messageImageSource(
+          props.part,
+          services?.api && identity.sessionID
+            ? {
+              api: services.api(identity.sidecarId ?? "local"),
+              sessionID: identity.sessionID,
+            }
+            : undefined,
+        );
       const read = () => imageRead(commands, source()!);
       const open = ownedAction("image.open", () =>
         commands.run("dialog.open", {
           id: "image",
           input: {
             name: props.part.name,
-            url: props.part.url ?? source()?.src,
+            url: source()?.stored ?? source()?.src,
             pictureRead: read(),
           },
         }));

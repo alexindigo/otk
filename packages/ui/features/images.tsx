@@ -62,7 +62,7 @@ export function registerImagesPanel(
               unwatch();
             });
             const thumbnail = ({ group, item }: ImagePosition) => {
-              if (item.path) {
+              if (item.source === "tool" && item.path) {
                 const parsed = imageSource(item.path);
                 if (parsed?.kind === "web") {
                   return { src: parsed.href, credentialed: false };
@@ -80,7 +80,6 @@ export function registerImagesPanel(
             };
             const draftImage = (position: ImagePosition): DraftImage => {
               const { group, item } = position;
-              const { src, credentialed } = thumbnail(position);
               return {
                 key: JSON.stringify([
                   connection.base.href,
@@ -90,10 +89,16 @@ export function registerImagesPanel(
                 ]),
                 name: item.name,
                 mime: item.mime,
-                read: async () =>
-                  await upload(
+                read: async () => {
+                  const source = thumbnail(position);
+                  const { state } = imageRead(commands, source);
+                  const { src, credentialed } = state.tag === "ready"
+                    ? state.value
+                    : source;
+                  return await upload(
                     await readInlineImage(src, item.name, !!credentialed),
-                  ),
+                  );
+                },
               };
             };
             const showMessage = async (
