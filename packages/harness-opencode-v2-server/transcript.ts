@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { readTranscriptPage } from "@otk/harness";
 import { HarnessError } from "@otk/harness";
 import type {
   DigestPort,
@@ -242,8 +243,8 @@ function decode(token: string): Cursor {
     return v;
   } catch {
     throw new HarnessError(
-      "cursor-stale",
-      "Message continuation is no longer valid. Refresh messages.",
+      "params",
+      "This message continuation is not valid.",
     );
   }
 }
@@ -1498,11 +1499,12 @@ export class Transcript {
     publish?: (page: MessagePage) => void,
   ): Promise<MessagePage> {
     return this.#own(
-      this.#withBoundary(
-        id,
-        signal,
-        (owned) => this.#page(id, before, owned, publish),
-      ),
+      readTranscriptPage(this.replay, id, signal, () =>
+        this.#withBoundary(
+          id,
+          signal,
+          (owned) => this.#page(id, before, owned, publish),
+        )),
     );
   }
   snapshot(
@@ -1661,6 +1663,12 @@ export class Transcript {
     ids.decode(id);
     signal.throwIfAborted();
     const token = before === undefined ? undefined : decode(before);
+    if (token && (!!token.snapshot !== snapshot || token.session !== id)) {
+      throw new HarnessError(
+        "params",
+        "This continuation belongs to another transcript.",
+      );
+    }
     const revision = this.requests.revision(id);
     const epoch = snapshot
       ? this.#archiveEpoch(id)
@@ -1668,8 +1676,7 @@ export class Transcript {
     let baseline = this.#baselines.get(id);
     if (
       token &&
-      (!!token.snapshot !== snapshot || token.session !== id ||
-        token.epoch !== epoch ||
+      (token.epoch !== epoch ||
         (!snapshot && (!baseline || token.source !== baseline.source)) ||
         token.revision !== revision)
     ) {

@@ -21,14 +21,78 @@ export interface TranscriptVersion {
 }
 export interface TranscriptInvalidation {
   version: TranscriptVersion;
-  /** Absent means a new producer generation, affecting every session. */
+  /** Native reset may omit the session; core projects it to each owned demand. */
   sessionID?: string;
+  /** Core stamps the admitted producer on the wire. */
+  instanceID?: string;
 }
 export function compareTranscriptVersion(
   a: TranscriptVersion,
   b: TranscriptVersion,
 ): number {
   return a.generation - b.generation || a.revision - b.revision;
+}
+export interface TranscriptOwnerKey {
+  sessionID: string;
+  instanceID?: string;
+}
+export interface TranscriptReadWitness {
+  owner: TranscriptOwnerKey;
+  version: TranscriptVersion;
+  clock?: ContentClock;
+}
+export interface TranscriptSuperseded extends TranscriptReadWitness {
+  kind: "superseded";
+}
+export type TranscriptReadOutcome<T> =
+  | { kind: "current"; value: T }
+  | TranscriptSuperseded
+  | { kind: "failed"; reason: unknown };
+
+export function supersededTranscript(
+  witness: TranscriptReadWitness,
+): TranscriptSuperseded {
+  return { kind: "superseded", ...witness };
+}
+
+export function isTranscriptSuperseded(
+  value: unknown,
+): value is TranscriptSuperseded {
+  return typeof value === "object" && value !== null &&
+    "kind" in value && value.kind === "superseded";
+}
+export function compareOwnedTranscriptVersion(
+  owner: TranscriptOwnerKey,
+  candidate: TranscriptVersion,
+  other: TranscriptOwnerKey,
+  observed: TranscriptVersion,
+): number | undefined {
+  if (
+    owner.sessionID !== other.sessionID || owner.instanceID !== other.instanceID
+  ) {
+    return;
+  }
+  return compareTranscriptVersion(candidate, observed);
+}
+
+/** A scoped frame for an as-yet unlabelled session already passed core admission. */
+export function transcriptInvalidationOwner(
+  frame: TranscriptInvalidation,
+  target: TranscriptOwnerKey,
+): TranscriptOwnerKey | undefined {
+  if (frame.sessionID !== undefined && frame.sessionID !== target.sessionID) {
+    return;
+  }
+  if (
+    frame.instanceID !== undefined &&
+    (frame.sessionID === undefined ||
+      (target.instanceID !== undefined &&
+        frame.instanceID !== target.instanceID))
+  ) return;
+  return {
+    sessionID: target.sessionID,
+    instanceID: frame.instanceID ?? target.instanceID,
+  };
 }
 export interface ContentClock {
   epoch: string;
@@ -125,6 +189,8 @@ export interface MessagePage {
 export interface MessagePageInput {
   sessionID: string;
   before?: MessageCursor;
+  /** Request typed read settlements when the sidecar offers them. */
+  readOutcome?: true;
   /** Explicit user retry, never implied by paging or baseline acquisition. */
   retryRecovery?: boolean;
 }

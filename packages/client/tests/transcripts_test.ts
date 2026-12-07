@@ -20,6 +20,7 @@ import { RequestReleased } from "../failures.ts";
 import {
   notificationFailure,
   operationFailureNote,
+  type OperationReport,
   type OperationReportPort,
   sessionFailurePlacement,
 } from "../failure-features.ts";
@@ -86,13 +87,18 @@ function fixture(
 ) {
   const time = clock();
   const requests: Extract<ClientFrame, { t: "request" }>[] = [];
+  let onNextRequest: ((request: (typeof requests)[number]) => void) | undefined;
   const subscriptions = new Set<string>();
   const connection = new SidecarConnection("http://example.test", {
     status() {},
     frame() {},
   }, { messages: policy });
   connection.send = (frame) => {
-    if (frame.t === "request") requests.push(frame);
+    if (frame.t !== "request") return;
+    requests.push(frame);
+    const notify = onNextRequest;
+    onNextRequest = undefined;
+    notify?.(frame);
   };
   Object.defineProperty(connection, "connected", {
     configurable: true,
@@ -136,6 +142,12 @@ function fixture(
   return {
     owner,
     requests,
+    waitForNextRequest() {
+      assert(!onNextRequest, "already waiting for the next request");
+      const next = Promise.withResolvers<(typeof requests)[number]>();
+      onNextRequest = next.resolve;
+      return next.promise;
+    },
     reply,
     subscriptions,
     connection,
@@ -299,7 +311,10 @@ for (const [scenario, name] of Object.entries(replayCases)) {
   Deno.test(`out-of-view newest replay ${name}`, async () => {
     const states: Record<string, EntityState> = {};
     const entities = createEntityStateStore({ read: () => states });
-    const f = fixture(policy, undefined, entities);
+    const reports: OperationReport[] = [];
+    const f = fixture(policy, undefined, entities, (report) => {
+      reports.push(report);
+    });
     const session = target("away"), { sidecarId, sessionID } = session;
     const key = entityKey("session", sessionID);
     const verdict = async (state: EntityState["state"]) => {
@@ -409,11 +424,25 @@ for (const [scenario, name] of Object.entries(replayCases)) {
           `${page.version.generation}:${page.version.revision}:${page.clock.epoch}`,
         revision: 1,
       };
+      const assertPendingReread = () => {
+        assertEquals(transcript.state.loading, true);
+        assertEquals(transcript.state.continuity, "loading");
+        assertEquals(transcript.state.pageError, undefined);
+        assertEquals(transcript.state.messageIDs, []);
+        assertEquals(reports, []);
+        return takeRead();
+      };
+      let reread: FixtureRequest | undefined;
       if (scenario !== "resultOnly") {
         chunk(newest, load, page);
         await turns();
-        assertEquals(transcript.state.loading, false);
-        assertEquals(f.requests.length, 0, "coverage is not complete yet");
+        if (scenario === "crossLifetime") {
+          assertEquals(transcript.state.loading, false);
+          assertEquals(f.requests.length, 0, "coverage is not complete yet");
+        } else {
+          // D139, approved under D136: supersession does not wait for coverage.
+          reread = assertPendingReread();
+        }
       }
       replyRequest(f.connection.rpc, newest, {
         ...page,
@@ -422,9 +451,20 @@ for (const [scenario, name] of Object.entries(replayCases)) {
       await turns();
 
       if (scenario !== "crossLifetime") {
-        assertEquals(transcript.state.continuity, "missing");
-        assert(transcript.state.pageError);
-        assertEquals(transcript.state.messageIDs, []);
+        const replacement = reread ?? assertPendingReread();
+        assert(replacement.ref.key !== newest.ref.key);
+        assertEquals(f.requests.length, 0);
+        replyRequest(
+          f.connection.rpc,
+          replacement,
+          fixturePage(sessionID, [fresh], undefined, undefined, liveClock),
+        );
+        await turns();
+        assertEquals(transcript.state.continuity, "ready");
+        assertEquals(transcript.state.pageError, undefined);
+        assertEquals(transcript.state.messageIDs, [fresh.id]);
+        assertEquals(transcript.state.messagesByID[retired.id], undefined);
+        assertEquals(reports, []);
         assertEquals(f.requests.length, 0);
         return;
       }
@@ -740,10 +780,22 @@ Deno.test("refetch reacquires older source after a same-version clock gap", asyn
     const olderWork = a.older();
     const older = f.requests.shift()!;
     assertEquals((older.params as { before?: string }).before, "fixture:70");
+    const nextRequest = f.waitForNextRequest();
     replyRequest(f.connection.rpc, older, page("fixture:70"));
+    const next = await Promise.race([
+      nextRequest,
+      olderWork.then(() => undefined),
+    ]);
+    assert(next, "older batch finished without requesting the next page");
+    assertEquals(next.method, "session.messages");
+    assertEquals(next.params, { sessionID: "a", before: "fixture:60" });
+    assertStrictEquals(f.requests.shift(), next);
+    replyRequest(f.connection.rpc, next, page("fixture:60"));
     await olderWork;
     assertEquals(a.residentSource?.("a-060", (part) => part.id), "edited");
     assertEquals(a.state.messagesByID["a-060"].parts[0].id, "edited");
+    assertEquals(a.state.pageError, undefined);
+    assertEquals(f.requests.length, 0);
   } finally {
     f.stop();
   }
