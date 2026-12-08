@@ -154,11 +154,17 @@ export interface ConnectionSink {
 }
 export interface ConnectionOptions {
   retireRequestDisclosures?(scope: string): void;
-  /** Application-owned lossless reload; the transport never reloads the page. */
-  reload?(): void | Promise<void>;
-  /** Whether to upgrade in place now for this key (addendum 6): the reload
-   * keeps drafts and held Sends, and the pump resumes them. */
-  autoUpgrade?(key: string): boolean;
+  /** Application-owned lossless reload; the transport never reloads the page.
+   * `spend`, when given, runs just before navigating; returning false keeps
+   * the page in place. */
+  reload?(spend?: () => boolean): void | Promise<void>;
+  /** The one automatic upgrade per target (addendum 6): the reload keeps
+   * drafts and held Sends, and the pump resumes them. `spend` is called only
+   * as the page navigates, so an attempt that did not reload is not spent. */
+  autoUpgrade?: {
+    spent(key: string): boolean;
+    spend(key: string): boolean;
+  };
   page?: { build?: string };
   graceMs?: number;
   /** Application-supplied policy before this server returns its own authority. */
@@ -240,6 +246,8 @@ export class SidecarConnection {
   #stopCheckEvents?: () => void;
   #continuity: ServerContinuity = { kind: "away", since: Date.now() };
   #memory: ContinuityMemory;
+  /** The automatic upgrade target this page already attempted. */
+  #upgradeAttempt?: string;
   #attempt = 0;
   #invalidFailure?: string;
   #policy?: ClientRequestPolicy;
@@ -812,7 +820,13 @@ export class SidecarConnection {
     this.#continuity = next;
     this.sink.continuity?.(next);
     const upgrade = autoUpgradeKey(next, this.#memory);
-    if (upgrade && this.options.autoUpgrade?.(upgrade)) void this.reload();
+    const auto = this.options.autoUpgrade;
+    if (upgrade && auto && upgrade !== this.#upgradeAttempt) {
+      // One attempt per target in this page, whatever its outcome, so a
+      // refusal's own publication cannot start another attempt.
+      this.#upgradeAttempt = upgrade;
+      if (!auto.spent(upgrade)) void this.reload(() => auto.spend(upgrade));
+    }
   }
   #startGrace(): void {
     if (this.#continuity.kind !== "away" || this.#grace !== undefined) return;
@@ -952,7 +966,7 @@ export class SidecarConnection {
   }
   /** Reload reads this owner's reachability only: while a check is still
    * unanswered it checks now; otherwise it reloads, without probing again. */
-  async reload(): Promise<void> {
+  async reload(spend?: () => boolean): Promise<void> {
     const { outage } = this.#continuity;
     if (outage && outage.check.kind !== "back") {
       await this.#checkNow();
@@ -961,7 +975,7 @@ export class SidecarConnection {
     if (!this.options.reload) return;
     this.#publish(refused(this.#continuity));
     try {
-      await this.options.reload();
+      await this.options.reload(spend);
     } catch (cause) {
       console.error("Reload checkpoint diagnostic", cause);
       this.#publish(refused(

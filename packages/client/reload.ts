@@ -161,7 +161,9 @@ export interface Reload {
   /** Write an explicitly prepared input snapshot before publishing its transition. */
   writeInput(name: string, value: unknown): void;
   persist(): Promise<void>;
-  run(): Promise<void>;
+  /** Save the tab's work, then navigate. `spend` runs just before navigating;
+   * when it returns false the page stays. */
+  run(spend?: () => boolean): Promise<void>;
 }
 export class ReloadRefused extends Error {}
 /** A tab-local handoff, not a server receipt or permission to resubmit effects.
@@ -455,15 +457,16 @@ export function createReload(options: {
     pending: false,
   });
   let work: Promise<void> | undefined;
-  async function perform() {
+  async function perform(spend?: () => boolean) {
     await ready;
     await options.files?.flush();
     checkpoint();
+    if (spend && !spend()) return;
     options.navigate();
   }
-  function run(): Promise<void> {
+  function run(spend?: () => boolean): Promise<void> {
     if (work) return work;
-    work = Promise.resolve().then(perform).finally(() => {
+    work = Promise.resolve().then(() => perform(spend)).finally(() => {
       work = undefined;
       update((draft) => draft.pending = false);
     });

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { opencodeV1SessionID } from "@otk/harness-opencode-v1";
-import { tempDir, test } from "../../../tests/support/resources.ts";
+import { bounded, tempDir, test } from "../../../tests/support/resources.ts";
 import { assert, assertEquals } from "@std/assert";
 import { fromFileUrl, join } from "@std/path";
 import type { ContentOp } from "@otk/protocol";
@@ -340,6 +340,8 @@ test("adapter replays bootstrap events and invalidates streaming ownership on in
   };
   let controller!: ReadableStreamDefaultController<Uint8Array>;
   let release!: (response: Response) => void, queries = 0, resyncs = 0;
+  const bootstrap = Promise.withResolvers<void>();
+  const resync = Promise.withResolvers<void>();
   const initialSnapshot = new Promise<Response>((resolve) => {
     release = resolve;
   });
@@ -406,6 +408,8 @@ test("adapter replays bootstrap events and invalidates streaming ownership on in
       invalidate() {},
       bootstrapComplete: () => {
         resyncs++;
+        if (resyncs === 1) bootstrap.resolve();
+        if (resyncs === 2) resync.resolve();
       },
     });
     await wait(() => !!controller);
@@ -435,8 +439,12 @@ test("adapter replays bootstrap events and invalidates streaming ownership on in
         entry.status === "busy"
       ),
     );
+    // Owning a replay buffer precedes completion of the history serving pass.
+    // Dispose the completed generation, not one whose completion is still due.
+    await bounded("initial bootstrap", bootstrap.promise, 2000);
     send("server.instance.disposed", {});
-    await wait(() => resyncs === 2);
+    await bounded("bootstrap after disposal", resync.promise, 2000);
+    assertEquals(resyncs, 2);
     assertEquals(snapshots[1][0].title, "After reload");
     assertEquals(snapshots[1][0].status, "idle");
     assertEquals(

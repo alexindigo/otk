@@ -124,6 +124,22 @@ Deno.test("Reload saves the tab's work, then navigates", async () => {
   assertEquals(steps, ["checkpoint", "navigate"]);
 });
 
+Deno.test("Reload spends an automatic attempt only as it navigates", async () => {
+  const steps: string[] = [];
+  const reload = steppedReload(steps);
+  await reload.run(() => {
+    steps.push("spend");
+    return false;
+  });
+  assertEquals(steps, ["checkpoint", "spend"]);
+  steps.length = 0;
+  await reload.run(() => {
+    steps.push("spend");
+    return true;
+  });
+  assertEquals(steps, ["checkpoint", "spend", "navigate"]);
+});
+
 Deno.test("input writes through before unload and its owner can retry an interrupted write", async () => {
   const values = new Map<string, string>();
   let denied = false;

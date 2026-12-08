@@ -180,8 +180,26 @@ export function autoUpgradeKey(
   return `${state.reason}:${state.build ?? `protocol-${state.protocol}`}`;
 }
 
+/** Whether this target's one automatic upgrade was already spent, without
+ * spending it. An attempt is spent only when the page navigates to it. */
+export function upgradeSpent(
+  storage: Pick<Storage, "getItem"> | null,
+  name: string,
+  key: string,
+  claimed: Set<string> = memoryClaims,
+): boolean {
+  if (claimed.has(key)) return true;
+  try {
+    return storage?.getItem(name) === key;
+  } catch {
+    // Without storage, one attempt per page.
+    return false;
+  }
+}
+
 /** One automatic upgrade per target: if the page came back on the old build,
- * the notice offers Reload instead of reloading again. */
+ * the notice offers Reload instead of reloading again. Spend it only as the
+ * page navigates, after the server answered (`autoUpgradeKey`). */
 export function claimUpgrade(
   storage: Pick<Storage, "getItem" | "setItem"> | null,
   name: string,

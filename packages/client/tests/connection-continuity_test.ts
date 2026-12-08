@@ -237,7 +237,8 @@ Deno.test("one grace timer across refused socket attempts, with welcome and Relo
 
 /** A page whose own server answers its socket with the given build. */
 function answeringPage(options: {
-  reload(): Promise<void>;
+  reload(spend?: () => boolean): Promise<void>;
+  autoUpgrade?: { spent(key: string): boolean; spend(key: string): boolean };
   health?(): void;
 }) {
   let socket!: {
@@ -267,6 +268,7 @@ function answeringPage(options: {
       return socket as unknown as WebSocket;
     },
     reload: options.reload,
+    autoUpgrade: options.autoUpgrade,
   });
   return {
     connection,
@@ -307,7 +309,7 @@ Deno.test("Reload follows the connection's answer and never probes the server ag
     navigate: () => steps.push("navigate"),
   });
   const page = answeringPage({
-    reload: () => tab.run(),
+    reload: (spend) => tab.run(spend),
     health: () => probes++,
   });
   try {
@@ -318,6 +320,66 @@ Deno.test("Reload follows the connection's answer and never probes the server ag
     assertEquals(probes, 0);
   } finally {
     page.connection.stop();
+  }
+});
+
+Deno.test("the automatic upgrade is spent only as the page navigates", async () => {
+  const claims = new Set<string>();
+  const autoUpgrade = {
+    spent: (key: string) => claims.has(key),
+    spend(key: string) {
+      if (claims.has(key)) return false;
+      claims.add(key);
+      return true;
+    },
+  };
+  // The tab's work can't be saved yet: this attempt did not reload the page.
+  const refusals: (boolean | undefined)[] = [];
+  const refusing = answeringPage({
+    autoUpgrade,
+    reload(spend) {
+      refusals.push(spend === undefined);
+      return Promise.reject(new ReloadRefused("Still restoring work"));
+    },
+  });
+  try {
+    await refusing.welcome("b");
+    await Promise.resolve();
+    // One automatic attempt; its refusal does not start another one.
+    assertEquals(refusals, [false]);
+    assertEquals(claims.size, 0);
+    // A manual Reload is the user's, not the automatic attempt.
+    await refusing.connection.reload();
+    assertEquals(refusals, [false, true]);
+    assertEquals(claims.size, 0);
+  } finally {
+    refusing.connection.stop();
+  }
+  // The next page's attempt navigates, and only then is it spent.
+  const navigations: string[] = [];
+  const reloading = () =>
+    answeringPage({
+      autoUpgrade,
+      reload(spend) {
+        if (!spend || spend()) navigations.push("navigate");
+        return Promise.resolve();
+      },
+    });
+  const upgrading = reloading();
+  try {
+    await upgrading.welcome("b");
+    assertEquals(navigations, ["navigate"]);
+    assertEquals([...claims], ["assets:b"]);
+  } finally {
+    upgrading.connection.stop();
+  }
+  // Back on the old build after that reload: no automatic reload again.
+  const returned = reloading();
+  try {
+    await returned.welcome("b");
+    assertEquals(navigations, ["navigate"]);
+  } finally {
+    returned.connection.stop();
   }
 });
 
