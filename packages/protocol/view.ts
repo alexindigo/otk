@@ -4,6 +4,9 @@ export interface ViewLease {
   epoch: number;
   directory?: string;
   selected?: string;
+  /** Unix milliseconds of the peer's last applied Inbox observation, held
+   * for this attachment. Omit on first use or when not supported. */
+  attentionWatermark?: number;
   /** Server-owned first-page settlement; clients acknowledge through view.settled. */
   pageSettled?: boolean;
   crumbs: string[];

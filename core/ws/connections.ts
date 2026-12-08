@@ -37,7 +37,7 @@ import { type Harness, type HarnessCore, HarnessError } from "@otk/harness";
 import type { Prefs } from "@otk/store";
 import type { IndexStore } from "../index/store.ts";
 import { IndexView } from "../index/view.ts";
-import { object, sessionID } from "./params.ts";
+import { object, sessionID, viewLease } from "./params.ts";
 import type { RpcRegistry } from "./registry.ts";
 import type { SectionObserver } from "../diagnostics.ts";
 import type { RequestCoordinator } from "../requests/coordinator.ts";
@@ -497,42 +497,6 @@ export class Connections {
       }));
       if (source.close) releases.add(() => source.close!());
     }
-    const view = (raw: Record<string, unknown>): ViewLease => {
-      const list = (value: unknown): string[] => {
-        if (!Array.isArray(value) || value.some((id) => !isSessionID(id))) {
-          throw new HarnessError(
-            "params",
-            "Expected qualified view identities",
-          );
-        }
-        return [...new Set(value)] as string[];
-      };
-      if (
-        !Number.isSafeInteger(raw.epoch) || Number(raw.epoch) < 0 ||
-        raw.directory !== undefined && typeof raw.directory !== "string" ||
-        raw.selected !== undefined && !isSessionID(raw.selected) ||
-        raw.historyNeighbors !== undefined &&
-          (!Array.isArray(raw.historyNeighbors) ||
-            raw.historyNeighbors.length > 2) ||
-        raw.query !== undefined && typeof raw.query !== "string"
-      ) {
-        throw new HarnessError("params", "Invalid view lease");
-      }
-      return {
-        epoch: Number(raw.epoch),
-        directory: raw.directory as string | undefined,
-        selected: raw.selected as string | undefined,
-        crumbs: list(raw.crumbs),
-        rows: list(raw.rows),
-        references: raw.references === undefined
-          ? undefined
-          : list(raw.references),
-        historyNeighbors: raw.historyNeighbors === undefined
-          ? undefined
-          : list(raw.historyNeighbors),
-        query: raw.query as string | undefined,
-      };
-    };
     const snapshots = async () => {
       const epoch = c.view.epoch;
       const current = () =>
@@ -683,7 +647,7 @@ export class Connections {
           principal = c.principal = this.requests.identity();
           const identity = await requestFingerprint(`principal:${principal}`);
           if (!this.#connections.has(c)) return;
-          if (raw.view) c.view = view(object(raw.view));
+          if (raw.view) c.view = viewLease(object(raw.view));
           this.requests.requested?.();
           selectionGeneration++;
           changed();
@@ -784,7 +748,7 @@ export class Connections {
           return;
         }
         if (frame.t === "view") {
-          const next = view(raw);
+          const next = viewLease(raw);
           this.requests.requested?.();
           if (next.epoch <= c.view.epoch) return;
           this.index.flush();
