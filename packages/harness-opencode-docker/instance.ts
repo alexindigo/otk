@@ -205,7 +205,11 @@ export class DockerInstance {
   async templateUpdate(
     templates: readonly LoadedContainerTemplate[],
   ): Promise<TemplateUpdate | undefined> {
-    return await templateUpdate(await loadSnapshot(this.#config), templates);
+    return await templateUpdate(
+      await loadSnapshot(this.#config),
+      templates,
+      this.#ports.signing?.wrapperVersion,
+    );
   }
 
   /** Reuse the exact ownership, registration and signing checks used by Start/Stop. */
@@ -840,6 +844,7 @@ export class DockerInstance {
       containerPort,
       password,
       stopped: false,
+      wrapperVersion: this.#ports.signing?.wrapperVersion,
     };
     const cidDir = await Deno.makeTempDir({
       dir: paths.control,

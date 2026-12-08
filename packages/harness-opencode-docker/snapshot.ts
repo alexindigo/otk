@@ -24,6 +24,7 @@ export interface LaunchSnapshot {
   readonly containerPort?: number;
   readonly password: string;
   readonly stopped: boolean;
+  readonly wrapperVersion?: number;
   // Read/write only for containers whose existing Podman label uses schemas 1/2.
   readonly legacy?:
     | { readonly schema: 1 }
@@ -55,6 +56,7 @@ export async function loadSnapshot(
       stopped,
       signing,
       gitConfig,
+      wrapperVersion,
     } = JSON.parse(await Deno.readTextFile(path));
     if (
       (schema !== 1 && schema !== 2 && schema !== 3) ||
@@ -62,6 +64,8 @@ export async function loadSnapshot(
       (schema !== 2 && signing !== undefined) ||
       (schema === 2 && typeof signing?.compatibility !== "boolean") ||
       (schema !== 3 && gitConfig !== undefined) ||
+      (wrapperVersion !== undefined && (schema !== 3 ||
+        !Number.isSafeInteger(wrapperVersion) || wrapperVersion < 1)) ||
       (id !== undefined && !validContainerID(id)) ||
       !Number.isInteger(port) || port < 0 || port > 65535 ||
       (port === 0 && containerPort === undefined) ||
@@ -99,6 +103,7 @@ export async function loadSnapshot(
       containerPort,
       password,
       stopped,
+      ...(wrapperVersion === undefined ? {} : { wrapperVersion }),
       ...(legacy ? { legacy } : {}),
     };
   } catch (error) {
@@ -130,7 +135,8 @@ export function saveSnapshot(snapshot: LaunchSnapshot): Promise<void> {
 
 /** An immutable Podman label binds the container to the recipe that launched it. */
 export async function launchFingerprint(
-  { config, port, containerPort, password, legacy }: LaunchSnapshot,
+  { config, port, containerPort, password, legacy, wrapperVersion }:
+    LaunchSnapshot,
 ) {
   return new Uint8Array(
     await crypto.subtle.digest(
@@ -147,6 +153,7 @@ export async function launchFingerprint(
           : legacy.schema === 2
           ? [2, legacy.compatibility]
           : []),
+        ...(wrapperVersion === undefined ? [] : [wrapperVersion]),
       ])),
     ),
   ).toHex();

@@ -323,6 +323,7 @@ export {
   type ProjectSigning,
   type Signing,
   signingDefaultScope,
+  type SigningPickerIntent,
   type SigningPickerView,
 } from "./signing.ts";
 export type { ExecutionIndicator } from "./execution-owner.ts";

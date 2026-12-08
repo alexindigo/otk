@@ -4,9 +4,9 @@ import {
   type DesiredSigning,
   OTHER_CONTAINER_PROGRAM,
   type SigningConflict,
-  type SigningKeyRef,
   type SigningPolicyEntry,
   type SigningScope,
+  type SigningSelection,
 } from "@otk/protocol";
 import type { SigningStore, StoreWrite } from "@otk/store";
 import type { PlacementScope } from "../placement.ts";
@@ -24,7 +24,7 @@ const other: SigningScope = Object.freeze({
 export function resolveSigningPolicy(
   scope: SigningScope,
   member: string | undefined,
-  read: (scope: SigningScope) => SigningKeyRef | undefined,
+  read: (scope: SigningScope) => SigningSelection | undefined,
 ): DesiredSigning | undefined {
   const chain = [scope];
   if (scope.kind === "project") {
@@ -115,7 +115,8 @@ export class SigningPolicy {
     this.store.setPolicy(scope, undefined, tx);
     if (
       kept?.fingerprint === discarded.fingerprint &&
-      kept.holderID === discarded.holderID
+      kept.holderID === discarded.holderID &&
+      JSON.stringify(kept.allowed) === JSON.stringify(discarded.allowed)
     ) return;
     return {
       t: "signing.conflict",

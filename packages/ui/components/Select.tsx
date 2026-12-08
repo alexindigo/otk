@@ -11,6 +11,8 @@ export interface SelectProps {
   name?: string;
   value?: string;
   triggerDetail?: string;
+  triggerText?: string;
+  panel?: Element;
   options: readonly {
     value: string;
     label: string;
@@ -29,7 +31,7 @@ export interface SelectProps {
 export default function Select(props: SelectProps): Element {
   const value = () => props.value ?? props.options[0]?.value ?? "";
   const selected = () => props.options.find((item) => item.value === value());
-  const label = () => selected()?.label ?? value();
+  const label = () => props.triggerText ?? selected()?.label ?? value();
   const detail = () => props.triggerDetail ?? selected()?.detail;
   const fullLabel = () => [label(), detail()].filter(Boolean).join(": ");
   const paint = () => unsettled(choicePaint(!!props.unsettled));
@@ -72,6 +74,8 @@ export default function Select(props: SelectProps): Element {
             name: props.name,
           }}
           selected={value()}
+          replaceList={props.panel !== undefined}
+          replacement={props.panel}
           groups={[{
             key: "options",
             items: props.options.map(({ detail, ...item }) => ({

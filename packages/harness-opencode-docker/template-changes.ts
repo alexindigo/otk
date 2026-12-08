@@ -98,6 +98,7 @@ function gitConfigChanges(before: GitConfig, after: GitConfig): string[] {
 export async function templateUpdate(
   snapshot: LaunchSnapshot | undefined,
   catalog: readonly LoadedContainerTemplate[],
+  wrapperVersion?: number,
 ): Promise<TemplateUpdate | undefined> {
   if (!snapshot) return;
   const { name, instance, home, data, releases, install } = snapshot.config;
@@ -113,6 +114,11 @@ export async function templateUpdate(
     };
     await validateMounts(config);
     const changes = templateChanges(snapshot.config, config);
+    if (
+      wrapperVersion !== undefined && snapshot.wrapperVersion !== wrapperVersion
+    ) {
+      changes.push("Git signing wrapper changed");
+    }
     if (snapshot.legacy?.schema === 2 && snapshot.legacy.compatibility) {
       changes.push(`- mount ${legacyCompatibilityMount}`);
     }

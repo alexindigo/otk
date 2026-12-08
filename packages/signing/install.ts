@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { join } from "@std/path";
+import { dirname, join } from "@std/path";
 import {
   renderGitSigningWrapper,
   signingWrapperMarker,
@@ -98,14 +98,15 @@ async function prepareSigningDirectory(
   };
 }
 
-/** Publish only to vacant destinations; an existing user file is never replaced. */
+/** Upgrade managed wrappers by rename, never truncate an executable in use. */
 async function installSigningWrapper(
   path: string,
   target: "host" | "container",
   uid: number,
 ) {
+  const body = renderGitSigningWrapper(target);
   try {
-    await Deno.writeTextFile(path, renderGitSigningWrapper(target), {
+    await Deno.writeTextFile(path, body, {
       createNew: true,
       mode: 0o700,
     });
@@ -114,12 +115,38 @@ async function installSigningWrapper(
     const stat = await Deno.lstat(path);
     if (
       !stat.isFile || stat.uid !== uid || stat.size > 16384 ||
-      (stat.mode! & 0o100) === 0 ||
-      (await Deno.readTextFile(path)).split("\n")[1] !== signingWrapperMarker
+      (stat.mode! & 0o100) === 0
     ) {
       throw new Error(
         `Git signing wrapper conflicts with an existing file: ${path}`,
       );
+    }
+    const previous = await Deno.readTextFile(path);
+    if (previous.split("\n")[1] !== signingWrapperMarker) {
+      throw new Error(
+        `Git signing wrapper conflicts with an existing file: ${path}`,
+      );
+    }
+    if (previous === body) return;
+    const next = await Deno.makeTempFile({
+      dir: dirname(path),
+      prefix: ".otk-signing-",
+    });
+    try {
+      await Deno.writeTextFile(next, body);
+      await Deno.chmod(next, 0o700);
+      const current = await Deno.lstat(path);
+      if (
+        current.dev !== stat.dev || current.ino !== stat.ino ||
+        await Deno.readTextFile(path) !== previous
+      ) {
+        throw new Error(`Git signing wrapper changed during upgrade: ${path}`);
+      }
+      await Deno.rename(next, path);
+    } finally {
+      await Deno.remove(next).catch(function ignoreRenamedTemp(error) {
+        if (!(error instanceof Deno.errors.NotFound)) throw error;
+      });
     }
   }
 }

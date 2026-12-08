@@ -11,6 +11,9 @@ export const signingMigrations: FeatureMigrations = {
   }, {
     version: 2,
     sql: new URL("./migrations/signing/002.sql", import.meta.url),
+  }, {
+    version: 3,
+    sql: new URL("./migrations/signing/003.sql", import.meta.url),
   }],
 };
 
@@ -38,6 +41,7 @@ export interface SigningKeyRecord {
 
 type Scope = { kind: "project" | "program" | "default"; id: string };
 type KeyRef = { holderID: string; fingerprint: string };
+type Selection = KeyRef & { allowed?: readonly KeyRef[] };
 
 function scopeID(scope: Scope): string {
   return scope.kind === "default" && scope.id === "" ? "" : key(scope.id);
@@ -214,28 +218,39 @@ export class SigningStore extends MetadataChanges {
     }, tx);
   }
 
-  policy(scope: Scope): KeyRef | undefined {
+  policy(scope: Scope): Selection | undefined {
     const row = this.db.connection.prepare(
-      "SELECT holder_id,fingerprint FROM signing_policy WHERE scope_kind=? AND scope_id=?",
+      "SELECT holder_id,fingerprint,allowed FROM signing_policy WHERE scope_kind=? AND scope_id=?",
     ).get(scope.kind, scopeID(scope));
     return row &&
-      { holderID: String(row.holder_id), fingerprint: String(row.fingerprint) };
+      {
+        holderID: String(row.holder_id),
+        fingerprint: String(row.fingerprint),
+        ...(typeof row.allowed === "string"
+          ? { allowed: JSON.parse(row.allowed) }
+          : {}),
+      };
   }
 
-  setPolicy(scope: Scope, choice: KeyRef | undefined, tx?: StoreWrite): void {
+  setPolicy(
+    scope: Scope,
+    choice: Selection | undefined,
+    tx?: StoreWrite,
+  ): void {
     this.db.write((write) => {
       const id = scopeID(scope);
       const result = choice
         ? this.db.connection.prepare(
-          `INSERT INTO signing_policy(scope_kind,scope_id,holder_id,fingerprint,updated) VALUES(?,?,?,?,?)
+          `INSERT INTO signing_policy(scope_kind,scope_id,holder_id,fingerprint,allowed,updated) VALUES(?,?,?,?,?,?)
            ON CONFLICT(scope_kind,scope_id) DO UPDATE SET holder_id=excluded.holder_id,
-           fingerprint=excluded.fingerprint,updated=excluded.updated
-           WHERE holder_id IS NOT excluded.holder_id OR fingerprint IS NOT excluded.fingerprint`,
+            fingerprint=excluded.fingerprint,allowed=excluded.allowed,updated=excluded.updated
+            WHERE holder_id IS NOT excluded.holder_id OR fingerprint IS NOT excluded.fingerprint OR allowed IS NOT excluded.allowed`,
         ).run(
           scope.kind,
           id,
           key(choice.holderID),
           key(choice.fingerprint),
+          choice.allowed ? JSON.stringify(choice.allowed) : null,
           this.clock(),
         )
         : this.db.connection.prepare(
