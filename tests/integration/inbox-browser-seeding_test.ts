@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects } from "@std/assert";
+import { UsageLedger } from "@otk/protocol";
 import { type OtkDb, type TaskRecord, Tasks } from "@otk/store";
 import { InstanceRegistry } from "../../core/instances.ts";
 import { cfg, fixture } from "../support/config.ts";
@@ -8,6 +9,7 @@ import {
   seedInboxBrowserFixture,
 } from "../support/inbox-browser.ts";
 import { test } from "../support/resources.ts";
+import { publishUsage } from "../support/usage-summary.ts";
 import { WsClient } from "../support/ws-client.ts";
 
 test("inbox seed writer closes before serving the seeded task", async () => {
@@ -64,4 +66,17 @@ test("inbox seed writer closes when initialization fails", async () => {
     "Fixture initialization failed",
   );
   assertEquals(seedStore?.connection.isOpen, false);
+});
+
+test("awaited inbox fixture add publishes metadata before the usage consumer", async () => {
+  const f = await inboxBrowserFixture(await fixture());
+  const base = f.entries[0];
+  const review = { ...base, id: "tstv1-post-start-review", title: "Review" };
+  const discovered = { ...base, id: "tstv1-post-start-discovered" };
+
+  await f.addPublished(review, discovered);
+  publishUsage(f.app.index, new UsageLedger(review.id, []).snapshot());
+
+  assertEquals(f.app.index.get(review.id)?.digest.state, "ready");
+  assertEquals(f.app.index.get(discovered.id)?.title, discovered.title);
 });

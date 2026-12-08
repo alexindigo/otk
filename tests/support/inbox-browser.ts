@@ -18,6 +18,10 @@ import { copyTree } from "./snapshots.ts";
 
 type FixtureBackend = (owns?: (entry: IndexEntry) => boolean) => Harness;
 type FixtureInitialize = (store: OtkDb, entries: IndexEntry[]) => void;
+// Direct-writer compositions publish synchronously and have no join port.
+type FixtureSink = HarnessSink & {
+  joinPublication?(current: () => boolean): Promise<void>;
+};
 
 /** Seed the disposable fixture DB, never the application's writer. */
 export async function seedInboxBrowserFixture(
@@ -92,7 +96,7 @@ export async function inboxBrowserFixture(
   setup?.seed?.(entries);
   const projectSeeds = await setup?.projectSeeds?.(entries);
   const newSessionTemplate = entries[0];
-  const publishers: { owns(entry: IndexEntry): boolean; sink: HarnessSink }[] =
+  const publishers: { owns(entry: IndexEntry): boolean; sink: FixtureSink }[] =
     [];
   const publisher = (entry: IndexEntry | undefined) =>
     (publishers.length === 1
@@ -299,6 +303,14 @@ export async function inboxBrowserFixture(
   );
   const stop = app.stop.bind(app);
   app.stop = scope.defer("inbox application", stop);
+  function enqueueAdd(entry: IndexEntry): FixtureSink {
+    // A new native session has no earlier facts; copied activity is not its own.
+    entry = { ...entry, activity: evidence(entry) };
+    entries.push(entry);
+    const sink = publisher(entry);
+    sink.indexUpsert(entry);
+    return sink;
+  }
   return {
     app,
     entries,
@@ -313,10 +325,13 @@ export async function inboxBrowserFixture(
       );
     },
     add(entry: IndexEntry) {
-      // A new native session has no earlier facts; copied activity is not its own.
-      entry = { ...entry, activity: evidence(entry) };
-      entries.push(entry);
-      publisher(entry).indexUpsert(entry);
+      enqueueAdd(entry);
+    },
+    /** Add rows and join their owner's publication before consuming them. */
+    async addPublished(...rows: IndexEntry[]): Promise<void> {
+      for (const sink of new Set(rows.map(enqueueAdd))) {
+        await sink.joinPublication?.(() => true);
+      }
     },
     url: `http://127.0.0.1:${app.server.addr.port}`,
   };
