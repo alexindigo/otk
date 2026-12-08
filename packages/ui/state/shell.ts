@@ -6,6 +6,7 @@ import {
   type BranchHistory,
   browserStorage,
   browserStorageNotice,
+  claimUpgrade,
   type ClientSession,
   type ConfirmActionOptions,
   connectBranchHistory,
@@ -31,6 +32,7 @@ import {
   type Disclosures,
   type DraftRecovery,
   type Drafts,
+  durableSends,
   type DurableStore,
   type InputGuard,
   keyedReload,
@@ -125,7 +127,9 @@ export function createShellState(
   const storage = browserStorage();
   onCleanup(
     onBrowserStorageUnavailable((area) =>
-      o.reportOperation(operationNotice("info", browserStorageNotice(area)))
+      o.reportOperation(operationNotice("error", browserStorageNotice(area), {
+        severity: "quiet",
+      }))
     ),
   );
   const textSize = createTextSize({
@@ -163,6 +167,14 @@ export function createShellState(
           policy: o.policy,
           requests: { reconcileStorage: true },
           reload: () => reload.run(),
+          // A build or protocol change on this page's server upgrades in
+          // place once; the reload keeps drafts and held Sends (addendum 6).
+          autoUpgrade: (key) =>
+            claimUpgrade(
+              browserStorage("sessionStorage"),
+              `otk.auto-upgrade.v1:${o.api.href}`,
+              key,
+            ),
           retireRequestDisclosures: (scope) => disclosures.retire({ scope }),
         },
         sessionTitle: (sidecarId, sessionID) =>
@@ -464,6 +476,10 @@ export function createShellState(
     savePrompts(records) {
       reload.writeInput("prompts", records);
     },
+    durablePrompts: durableSends(
+      browserStorage("localStorage"),
+      `otk.held-sends.v1:${o.api.href}:`,
+    ),
     unavailable(file) {
       navigation.fail(
         new RequestFailure({

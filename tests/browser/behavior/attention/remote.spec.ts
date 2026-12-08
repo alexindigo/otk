@@ -39,11 +39,6 @@ test(
     await page.locator("input[name=label]").fill("Remote notification host");
     await page.locator(".otk-settings-content > .otk-form button[type=submit]")
       .click();
-    await expect(
-      page.locator(".otk-toast[data-kind=info]").filter({
-        hasText: "Server added",
-      }),
-    ).toBeVisible();
     const server = page.locator("[data-settings-sidecar]").filter({
       hasText: "Remote notification host",
     });
@@ -55,6 +50,8 @@ test(
       }),
     )
       .toBeVisible();
+    await expect(page.locator(".otk-toast").filter({ hasText: "Server added" }))
+      .toHaveCount(0);
     const sidecar = (await server.getAttribute("data-settings-sidecar"))!;
     await closeSettings(page);
     await page.getByRole("button", { name: "Collapse projects", exact: true })

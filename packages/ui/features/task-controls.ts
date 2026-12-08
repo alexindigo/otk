@@ -11,7 +11,6 @@ export function chooseSessionTask(input: {
   };
   actions: Partial<Pick<TaskActions, "move" | "addToNewTask" | "addToTask">>;
   signal: AbortSignal;
-  added(task: TaskRecord): void;
   follow(task: TaskRecord | null): void | Promise<void>;
 }): Promise<void> {
   const { source, sessionID, destination, actions, title } = input;
@@ -30,7 +29,6 @@ export function chooseSessionTask(input: {
     : undefined;
   return Promise.resolve(result).then((task) => {
     if (input.signal.aborted) return;
-    if (!source && task) input.added(task);
     return input.follow(task ?? null);
   });
 }

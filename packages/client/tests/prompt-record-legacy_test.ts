@@ -11,6 +11,7 @@ import {
   adoptLegacySend,
   createLegacySendUpgrade,
   legacySendDraft,
+  legacySendUnattempted,
 } from "../prompt-record-legacy.ts";
 import { pendingMessage } from "../pending-send.ts";
 
@@ -122,4 +123,67 @@ Deno.test("a send stays in its old key until the prompt owner could write it", (
   upgrade.adopt();
   assertEquals(prompts.snapshot().map((row) => row.messageID), [missing]);
   assertEquals(upgrade.sends.snapshot(), []);
+});
+
+Deno.test("addendum 6: only an older send never attempted is resumed; an attempted or forwarded one is never sent again", () => {
+  const prompts = records();
+  const upgrade = createLegacySendUpgrade(() => prompts);
+  const send = (id: string, text: string, facts: object) => ({
+    id,
+    messageID: id,
+    prompt: { parts: [{ kind: "text" as const, text }] },
+    ...facts,
+  });
+  upgrade.sends.restore([{
+    target,
+    sends: [
+      send("msg_forwardedforwardedfor", "Forwarded, outcome unknown", {
+        attempted: true,
+        forwarded: true,
+      }),
+      send("msg_attemptedattemptedatt", "Attempted", { attempted: true }),
+      send("msg_queuedqueuedqueuedque", "Queued in the browser", {
+        attempted: false,
+        forwarded: false,
+      }),
+      // No record of whether it left the browser: never resent.
+      send("msg_unknownunknownunknown", "Unknown", {}),
+    ],
+  }]);
+  upgrade.adopt();
+  // Every older send waits for native evidence first: native may have it
+  // even when the older version recorded it as never handed on.
+  assertEquals(prompts.pending(), []);
+  assertEquals(
+    (prompts.snapshot() as LocalPromptRecord[]).map((row) => [
+      row.messageID,
+      !!row.legacy,
+      !!row.unattempted,
+    ]),
+    [
+      ["msg_forwardedforwardedfor", true, false],
+      ["msg_attemptedattemptedatt", true, false],
+      ["msg_queuedqueuedqueuedque", true, true],
+      ["msg_unknownunknownunknown", true, false],
+    ],
+  );
+  // Native does not have them: only the never-attempted one is held for the
+  // pump; an attempted one is never sent again.
+  for (const id of ["msg_forwardedforwardedfor", "msg_attemptedattemptedatt"]) {
+    assertEquals(prompts.releaseUnattempted(id), false);
+  }
+  assertEquals(prompts.releaseUnattempted("msg_queuedqueuedqueuedque"), true);
+  assertEquals(prompts.pending().map(({ messageID }) => messageID), [
+    "msg_queuedqueuedqueuedque",
+  ]);
+});
+
+Deno.test("an older send counts as never attempted only when it says so", () => {
+  assertEquals(legacySendUnattempted({ id: "a", attempted: false }), true);
+  assertEquals(
+    legacySendUnattempted({ id: "b", attempted: false, forwarded: true }),
+    false,
+  );
+  assertEquals(legacySendUnattempted({ id: "c", attempted: true }), false);
+  assertEquals(legacySendUnattempted({ id: "d" }), false);
 });

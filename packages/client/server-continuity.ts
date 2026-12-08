@@ -166,6 +166,43 @@ export function serverProblem(
   }
 }
 
+/** The upgrade the page's own server calls for, as one key, or nothing
+ * (addendum 6, rule 4). Only the server that served this page can be reached
+ * by reloading it: a remote server's build never reloads local assets. */
+export function autoUpgradeKey(
+  state: ServerContinuity,
+  memory: ContinuityMemory,
+): string | undefined {
+  if (state.kind !== "updated" || !memory.page) return;
+  // While the server is still being checked, Reload only checks again; the
+  // upgrade waits until the check finds it back.
+  if (state.outage && state.outage.check.kind !== "back") return;
+  return `${state.reason}:${state.build ?? `protocol-${state.protocol}`}`;
+}
+
+/** One automatic upgrade per target: if the page came back on the old build,
+ * the notice offers Reload instead of reloading again. */
+export function claimUpgrade(
+  storage: Pick<Storage, "getItem" | "setItem"> | null,
+  name: string,
+  key: string,
+  claimed: Set<string> = memoryClaims,
+): boolean {
+  try {
+    if (storage) {
+      if (storage.getItem(name) === key) return false;
+      storage.setItem(name, key);
+      return true;
+    }
+  } catch {
+    // Without storage, one attempt per page.
+  }
+  if (claimed.has(key)) return false;
+  claimed.add(key);
+  return true;
+}
+const memoryClaims = new Set<string>();
+
 export const SERVER_RELOAD = "server.reload";
 export const SERVER_RELOAD_LABEL = "Reload";
 export const SERVER_DISMISS_OUTAGE = "server.dismiss-outage";

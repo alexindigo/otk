@@ -222,13 +222,15 @@ Deno.test("warning toast titles describe an unconfirmed outcome without calling 
   ]);
 });
 
-Deno.test("info toast titles describe the outcome and time out", () => {
-  const report = operationNotice("info", "Server added");
+Deno.test("quiet failure toast titles describe the outcome and time out", () => {
+  const report = operationNotice("error", "Saving a local setting failed", {
+    severity: "quiet",
+  });
   const note = operationFailureNote(report)!;
   assertEquals([report.kind, note.kind, note.title, note.lifetime], [
-    "info",
-    "info",
-    "Server added",
+    "error",
+    "error",
+    "Saving a local setting failed",
     "timed",
   ]);
 });
