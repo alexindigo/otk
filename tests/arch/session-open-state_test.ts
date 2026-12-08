@@ -10,6 +10,11 @@ const taskNavigation = "packages/client/task-navigation.ts";
 const inbox = "core/features/inbox.ts";
 const inboxTasks = "core/features/inbox-tasks.ts";
 const creation = "core/features/task-create.ts";
+const taskWrites = "core/features/inbox-task-writes.ts";
+const creationWrites = "core/features/created-session-commands.ts";
+const inboxCommands = "core/storage/inbox-commands.ts";
+const durableWorker = "core/storage/durable-worker.ts";
+const openedMethod = "sessions.opened";
 const clientInbox = "packages/client/inbox.ts";
 const shell = "packages/ui/shell/Shell.tsx";
 const images = "packages/ui/features/images.tsx";
@@ -76,17 +81,302 @@ function field(source: Source, input: t.Node, key: string) {
   }
 }
 
-function writerViolations(source: Source): string[] {
+type Call = t.CallExpression | t.OptionalCallExpression;
+
+// Unlike the legacy client RPC checks, a positive owner proof cannot borrow
+// a field that a later spread would overwrite.
+function ownField(source: Source, input: t.Node, key: string) {
+  const object = source.value(input);
+  if (object?.type !== "ObjectExpression") return;
+  for (const item of [...object.properties].reverse()) {
+    if (item.type === "SpreadElement") return;
+    const name = item.computed ? source.string(item.key) : property(item.key);
+    if (name === undefined) return;
+    if (name === key) return item.type === "ObjectProperty" ? item.value : item;
+  }
+}
+
+function from(
+  source: Source,
+  call: Call,
+  module: string,
+  name: string,
+): boolean {
+  const imported = source.imported(call.callee);
+  return imported?.module === module && imported.name === name;
+}
+
+function reads(
+  source: Source,
+  node: t.Node | undefined,
+  declaration: t.Node | undefined,
+  ...fields: string[]
+): boolean {
+  const access = source.access(node);
+  return !!access && access.binding.declaration === declaration &&
+    access.fields.length === fields.length &&
+    fields.every((field, i) => field === access.fields[i]);
+}
+
+function returned(node: t.Node) {
+  if (node.type !== "BlockStatement") return;
+  const last = node.body.at(-1);
+  if (last?.type === "ReturnStatement") return last.argument;
+}
+
+function rpcOptions(source: Source, method: string) {
+  const registrations = source.calls("register").filter((call) =>
+    source.string(call.arguments[0]) === method
+  );
+  return registrations.length === 1 ? registrations[0].arguments[1] : undefined;
+}
+
+function parameterField(pattern: t.Node | undefined, key: string) {
+  if (pattern?.type !== "ObjectPattern") return;
+  return pattern.properties.find((item): item is t.ObjectProperty =>
+    item.type === "ObjectProperty" && !item.computed &&
+    property(item.key) === key
+  )?.value;
+}
+
+/** The named, validated command must return before the direct fixture fallback. */
+function fixtureOpenWrite(source: Source): Call | undefined {
+  const options = rpcOptions(source, openedMethod);
+  if (!options) return;
+  const execution = ownField(source, options, "execution");
+  const decode = ownField(source, options, "params");
+  const handler = ownField(source, options, "handler");
+  if (
+    !execution || source.string(ownField(source, execution, "durable")) !==
+      openedMethod ||
+    decode?.type !== "ArrowFunctionExpression" ||
+    decode.body.type !== "BlockStatement" || decode.body.body.length !== 2 ||
+    handler?.type !== "ArrowFunctionExpression" ||
+    handler.body.type !== "BlockStatement"
+  ) return;
+  const [check] = decode.body.body;
+  const decoded = returned(decode.body);
+  if (
+    check.type !== "IfStatement" || check.alternate ||
+    (check.consequent.type !== "ThrowStatement" &&
+      !(check.consequent.type === "BlockStatement" &&
+        check.consequent.body.length === 1 &&
+        check.consequent.body[0].type === "ThrowStatement")) ||
+    check.test.type !== "BinaryExpression" || check.test.operator !== "!==" ||
+    check.test.left.type !== "UnaryExpression" ||
+    check.test.left.operator !== "typeof" ||
+    !reads(source, check.test.left.argument, decode.params[0], "opened") ||
+    source.string(check.test.right) !== "boolean" || !decoded ||
+    !reads(
+      source,
+      ownField(source, decoded, "opened"),
+      decode.params[0],
+      "opened",
+    )
+  ) return;
+
+  const [ctx, params] = handler.params;
+  const sessionID = parameterField(params, "sessionID");
+  const opened = parameterField(params, "opened");
+  const gate = handler.body.body.at(-2);
+  if (
+    gate?.type !== "IfStatement" || gate.alternate ||
+    !reads(source, gate.test, ctx, "execution", "localCommand") ||
+    gate.consequent.type !== "BlockStatement" ||
+    gate.consequent.body.length !== 1
+  ) return;
+  const ack = returned(gate.consequent);
+  if (
+    ack?.type !== "MemberExpression" || ack.computed ||
+    property(ack.property) !== "value" || ack.object.type !== "AwaitExpression"
+  ) return;
+  const dispatch = ack.object.argument;
+  if (
+    dispatch.type !== "CallExpression" ||
+    !reads(source, dispatch.callee, ctx, "execution", "localCommand") ||
+    dispatch.arguments.length !== 1
+  ) return;
+  const command = dispatch.arguments[0];
+  const input = ownField(source, command, "input");
+  if (
+    source.string(ownField(source, command, "name")) !== openedMethod ||
+    !input ||
+    !reads(source, ownField(source, input, "opened"), opened, "opened") ||
+    !reads(source, ownField(source, input, "sessionID"), sessionID, "sessionID")
+  ) return;
+
+  const direct = returned(handler.body);
+  if (
+    direct?.type !== "CallExpression" ||
+    !from(source, direct, "../requests/policies.ts", "localWrite") ||
+    !reads(source, direct.arguments[0], ctx)
+  ) return;
+  const effect = direct.arguments[1];
+  if (effect?.type !== "ArrowFunctionExpression" || effect.async) return;
+  return source.calls("setOpened").find((call) =>
+    source.function(call) === effect &&
+    reads(source, call.arguments[1], sessionID, "sessionID") &&
+    reads(source, call.arguments[2], opened, "opened") &&
+    reads(source, call.arguments[3], effect.params[0])
+  );
+}
+
+function workerOpenWrite(source: Source): Call | undefined {
+  const registry = named(source, "inboxCompletionRegistry");
+  if (registry.type !== "FunctionDeclaration") return;
+  const table = returned(registry.body);
+  if (!table) return;
+  const completion = ownField(source, table, openedMethod);
+  if (completion?.type !== "FunctionExpression" || completion.async) return;
+  const result = returned(completion.body);
+  if (result?.type !== "ObjectExpression") return;
+  const spread = result.properties[0];
+  if (spread?.type !== "SpreadElement") return;
+  const command = spread.argument;
+  if (
+    command.type !== "CallExpression" ||
+    source.string(command.arguments[0]) !== openedMethod ||
+    !reads(source, command.arguments[1], completion.params[0]) ||
+    !reads(source, command.arguments[2], completion.params[1])
+  ) return;
+  const helper = source.access(command.callee)?.binding.callable;
+  const effect = command.arguments[3];
+  if (
+    helper?.type !== "FunctionDeclaration" || helper.async ||
+    source.parent.get(helper) !== registry.body ||
+    effect?.type !== "ArrowFunctionExpression" || effect.async ||
+    !source.calls("completeLocalTransaction").some((call) =>
+      source.function(call) === helper &&
+      from(
+        source,
+        call,
+        "../requests/local-completion.ts",
+        "completeLocalTransaction",
+      ) && reads(source, call.arguments[0], helper.params[2]) &&
+      reads(source, call.arguments[1], helper.params[3])
+    )
+  ) return;
+  const [input] = completion.params;
+  return source.calls("setOpened").find((call) =>
+    source.function(call) === effect &&
+    reads(source, call.callee, registry.params[1], "setOpened") &&
+    reads(source, call.arguments[0], input, "key", "principal") &&
+    reads(source, call.arguments[1], input, "sessionID") &&
+    reads(source, call.arguments[2], input, "opened") &&
+    reads(source, call.arguments[3], effect.params[0])
+  );
+}
+
+function workerCallsInboxRegistry(source: Source): boolean {
+  return source.calls("inboxCompletionRegistry").some((call) => {
+    const registry = source.function(call);
+    if (
+      registry?.type !== "ObjectMethod" || registry.computed ||
+      property(registry.key) !== "registry" ||
+      !from(source, call, "./inbox-commands.ts", "inboxCompletionRegistry")
+    ) return false;
+    const spread = source.parent.get(call);
+    const definition = source.parent.get(registry);
+    const runner = definition?.type === "ObjectExpression"
+      ? source.parent.get(definition)
+      : undefined;
+    const seen = source.value(call.arguments[1]);
+    const seenType = seen?.type === "NewExpression"
+      ? source.imported(seen.callee)
+      : undefined;
+    return spread?.type === "SpreadElement" &&
+      source.parent.get(spread) === returned(registry.body) &&
+      runner?.type === "CallExpression" &&
+      runner.arguments[0] === definition && !source.function(runner) &&
+      from(source, runner, "@otk/store", "runWriterWorker") &&
+      seenType?.module === "@otk/store" && seenType.name === "Seen" &&
+      seen?.type === "NewExpression" &&
+      reads(source, seen.arguments[0], registry.params[0]);
+  });
+}
+
+function sharedOpenWriter(source: Source, call: Call): boolean {
+  const owner = source.function(call);
+  const opened = call.arguments[2];
+  if (
+    owner?.type !== "FunctionDeclaration" || opened?.type !== "BooleanLiteral"
+  ) {
+    return false;
+  }
+  if (source.path === creationWrites) {
+    return owner.id?.name === "placeCreatedTask" && opened.value &&
+      reads(source, call.callee, owner.params[1], "setOpened") &&
+      reads(source, call.arguments[3], owner.params[5]);
+  }
+  if (source.path !== taskWrites) return false;
+  return reads(source, call.callee, owner.params[1], "setOpened") &&
+    reads(source, call.arguments[3], owner.params[2]) &&
+    (opened.value
+      ? owner.id?.name === "reopenTask" &&
+        guardedBy(
+          source,
+          call,
+          (node) => reads(source, node, owner.params[3], "retain"),
+        )
+      : owner.id?.name === "closeTask");
+}
+
+function taskRetainRequiresExplicit(source: Source): boolean {
+  const options = rpcOptions(source, "tasks.open");
+  if (!options) return false;
+  const handler = ownField(source, options, "handler");
+  if (handler?.type !== "ArrowFunctionExpression") return false;
+  const dispatch = returned(handler.body);
+  if (
+    dispatch?.type !== "CallExpression" ||
+    source.name(dispatch.callee) !== "writeCommand"
+  ) return false;
+  const command = dispatch.arguments[1];
+  const input = command && ownField(source, command, "input");
+  const retain = input && ownField(source, input, "retain");
+  return !!command &&
+    source.string(ownField(source, command, "name")) === "tasks.open" &&
+    retain?.type === "LogicalExpression" && retain.operator === "&&" &&
+    reads(
+      source,
+      retain.left,
+      parameterField(handler.params[1], "explicit"),
+      "explicit",
+    );
+}
+
+function writerViolations(source: Source, worker = false): string[] {
   const { path } = source;
   const errors: string[] = [];
+  const owned = worker && path === inboxCommands
+    ? workerOpenWrite(source)
+    : worker && path === inbox
+    ? fixtureOpenWrite(source)
+    : undefined;
+  if (worker && (path === inboxCommands || path === inbox) && !owned) {
+    errors.push(
+      "sessions.opened must use the named worker completion and its exact transaction",
+    );
+  }
+  if (worker && path === inboxTasks && !taskRetainRequiresExplicit(source)) {
+    errors.push("tasks.open can retain Open without explicit intent");
+  }
+  if (
+    worker && path !== durableWorker &&
+    source.calls("inboxCompletionRegistry").some((call) =>
+      source.imported(call.callee)?.name === "inboxCompletionRegistry"
+    )
+  ) errors.push("only the worker may compose the inbox completion registry");
   for (const call of source.calls("setOpened")) {
     const third = source.value(call.arguments[2]);
     const second = source.value(call.arguments[1]);
+    if (call === owned || worker && sharedOpenWriter(source, call)) continue;
     if (path === creation && third?.type === "BooleanLiteral" && third.value) {
       continue;
     }
     if (
-      path === inbox && third?.type === "Identifier" && third.name === "opened"
+      !worker && path === inbox && third?.type === "Identifier" &&
+      third.name === "opened"
     ) {
       continue; // validated boolean in the sessions.opened protocol owner
     }
@@ -222,13 +512,30 @@ function imagesMembershipWired(source: Source): boolean {
 }
 
 Deno.test("D85/D103: Open writes are owned by explicit session Open and creation", async () => {
-  const candidates = [...await productionSources()].filter(([path, text]) =>
+  const sources = await productionSources();
+  const worker = sources.get(durableWorker);
+  const workerMode = worker !== undefined;
+  if (worker !== undefined) {
+    assert(sources.has(inboxCommands), "missing inbox completion registry");
+    assert(
+      workerCallsInboxRegistry(new Source(worker, durableWorker)),
+      "the writer worker must install the inbox completion registry",
+    );
+  }
+  const candidates = [...sources].filter(([path, text]) =>
     !path.endsWith(".css") &&
-    /setOpened|sessions\.opened|tasks\.open/.test(text) &&
+    (/setOpened|sessions\.opened|tasks\.open|inboxCompletionRegistry/.test(
+      text,
+    ) ||
+      workerMode && [inbox, inboxCommands, inboxTasks].includes(path)) &&
     path !== "packages/ui/components/DialogHost.tsx"
   );
   for (const [path, text] of candidates) {
-    assertEquals(writerViolations(new Source(text, path)), [], path);
+    assertEquals(
+      writerViolations(new Source(text, path), workerMode),
+      [],
+      path,
+    );
   }
 });
 
@@ -363,5 +670,88 @@ Deno.test("D85/D103 guards reject incidental writers and kind-based visibility",
       memberListErrors(source, named(source, "taskMembers")).length > 0,
       text,
     );
+  }
+});
+
+Deno.test("D85/D103 rejects a serving-thread Open transaction even with a named worker branch", function rejectsServingThreadOpen() {
+  const serving = `
+    import { localWrite } from "../requests/policies.ts";
+    rpc.register("sessions.opened", {
+      execution: { durable: "sessions.opened" },
+      params: (p) => {
+        if (typeof p.opened !== "boolean") throw new Error("Expected boolean");
+        return { sessionID: p.sessionID, opened: p.opened };
+      },
+      handler: async (ctx, { sessionID, opened }) => {
+        if (ctx.execution?.localCommand) {
+          return (await ctx.execution.localCommand({
+            name: "sessions.opened", input: { sessionID, opened },
+          })).value;
+        }
+        return localWrite(ctx, (tx) => {
+          s.seen.setOpened(principal, sessionID, opened, tx);
+          return opened;
+        }, openedReceipt);
+      },
+    });`;
+  assertEquals(writerViolations(new Source(serving, inbox), true), []);
+  const direct = serving.replace(
+    "if (ctx.execution?.localCommand) {",
+    `s.seen.db.write((tx) => {
+          s.seen.setOpened(principal, sessionID, opened, tx);
+        });
+        if (ctx.execution?.localCommand) {`,
+  );
+  assertEquals(writerViolations(new Source(direct, inbox), true), [
+    "setOpened outside explicit Open, Close or creation",
+  ]);
+  for (
+    const [before, after] of [
+      ['durable: "sessions.opened"', 'durable: "sessions.seen"'],
+      ['name: "sessions.opened"', 'name: "sessions.seen"'],
+      ['typeof p.opened !== "boolean"', 'typeof p.opened !== "string"'],
+      ["input: { sessionID, opened }", "input: { sessionID, opened: true }"],
+      [
+        "if (ctx.execution?.localCommand)",
+        "if (other.execution?.localCommand)",
+      ],
+    ]
+  ) {
+    const source = new Source(serving.replace(before, after), inbox);
+    assert(writerViolations(source, true).length > 0, after);
+  }
+});
+
+Deno.test("D85/D103 worker Open requires the exact command input and transaction scope", function requiresWorkerScope() {
+  const worker = `
+    import { completeLocalTransaction } from "../requests/local-completion.ts";
+    export function inboxCompletionRegistry(tasks, seen, requests) {
+      function complete(method, input, tx, effect, receipt) {
+        return completeLocalTransaction(tx, effect, receipt.encode, receipt.validate, finish);
+      }
+      return {
+        "sessions.opened": function completeSessionOpened(input, tx) {
+          return {
+            ...complete("sessions.opened", input, tx, (scope) => {
+              seen.setOpened(input.key.principal, input.sessionID, input.opened, scope);
+              return input.opened;
+            }, openedReceipt),
+            openedSession: input.sessionID,
+          };
+        },
+      };
+    }`;
+  assertEquals(writerViolations(new Source(worker, inboxCommands), true), []);
+  for (
+    const [before, after] of [
+      ['"sessions.opened":', '"sessions.seen":'],
+      ['complete("sessions.opened"', 'complete("sessions.seen"'],
+      ["input.opened, scope", "true, scope"],
+      ["input.opened, scope", "input.opened, tx"],
+      ["completeLocalTransaction(tx,", "completeLocalTransaction(other, "],
+    ]
+  ) {
+    const source = new Source(worker.replace(before, after), inboxCommands);
+    assert(writerViolations(source, true).length > 0, after);
   }
 });

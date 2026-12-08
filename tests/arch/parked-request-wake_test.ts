@@ -10,15 +10,19 @@ function registeredAt(source: Source, line: number): boolean {
     if (node.type !== "ClassPrivateMethod" || node.key.id.name !== "park") {
       return false;
     }
-    const published = node.body.body.findIndex((statement) =>
-      statement.type === "ExpressionStatement" &&
-      statement.loc!.start.line <= line && line <= statement.loc!.end.line &&
-      statement.expression.type === "CallExpression" &&
-      source.text.slice(
-          statement.expression.callee.start!,
-          statement.expression.callee.end!,
-        ) === "this.#progress"
-    );
+    const published = node.body.body.findIndex((statement) => {
+      if (line < statement.loc!.start.line || line > statement.loc!.end.line) {
+        return false;
+      }
+      const progress = statement.type === "ExpressionStatement"
+        ? statement.expression
+        : statement.type === "ReturnStatement"
+        ? statement.argument
+        : undefined;
+      return progress?.type === "CallExpression" &&
+        source.text.slice(progress.callee.start!, progress.callee.end!) ===
+          "this.#progress";
+    });
     return published > 0 &&
       node.body.body.slice(0, published).some((statement) =>
         statement.type === "ExpressionStatement" &&
@@ -80,4 +84,20 @@ Deno.test("D85: rejects the park owner itself when it omits registration", () =>
     ),
     [2],
   );
+});
+
+Deno.test("D85: returned durable park progress still follows registration", () => {
+  const park = (register: string) =>
+    `class Coordinator {
+    #park(entry, harnessID) {
+      ${register}
+      return this.#progress(entry, { phase: "waiting", code: "backend-unavailable" });
+    }
+    #progress(entry, value) {}
+  }`;
+  assertEquals(
+    unregisteredParks(owner, park("entry.parked = { harnessID };")),
+    [],
+  );
+  assertEquals(unregisteredParks(owner, park("")), [4]);
 });

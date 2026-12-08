@@ -24,6 +24,8 @@ test(
       { length: 32 },
       (_, i) => `chunk${String(i).padStart(2, "0")} `,
     );
+    chunks[3] = "chunk03\n";
+    chunks[8] = "chunk08\n";
     const gate = await state.controller.call<{ gate: string }>("queueScript", {
       lease: state.lease.lease,
       chunks,
@@ -67,6 +69,7 @@ test(
       { length: 12 },
       (_, i) => `unwatched${String(i).padStart(2, "0")} `,
     );
+    unwatched[3] = "unwatched03\n";
     await state.controller.call("queueScript", {
       lease: state.lease.lease,
       chunks: unwatched,
