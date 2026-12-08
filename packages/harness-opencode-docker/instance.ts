@@ -14,6 +14,12 @@ import { ensureReleases, type ReleaseFiles } from "./releases.ts";
 import { type TemplateUpdate, templateUpdate } from "./template-changes.ts";
 import type { LoadedContainerTemplate } from "./template.ts";
 import {
+  openCodePublishArgs,
+  openCodeRouteURL,
+  planOpenCodeRoute,
+  readOpenCodePublication,
+} from "./tcp-routes.ts";
+import {
   compatibilitySigningProgram,
   type DockerSigning,
   launchSigningProgram,
@@ -31,7 +37,6 @@ import {
 const nativeDb = ".local/share/opencode/opencode.db";
 const nativeTmp = ".cache/opencode/tmp";
 const nativeBinary = "/usr/local/lib/otk/opencode";
-const pastaPort = 4096;
 type Bind = readonly [string, "ro" | "rw"];
 type PreparedLaunch = { binds: readonly Bind[]; releases: ReleaseFiles };
 const cliWrapper = `#!/bin/sh
@@ -125,15 +130,6 @@ export interface InstancePorts {
   signing?: DockerSigning;
 }
 
-function freePort(): number {
-  const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
-  try {
-    return listener.addr.port;
-  } finally {
-    listener.close();
-  }
-}
-
 async function exists(path: string): Promise<boolean> {
   try {
     await Deno.stat(path);
@@ -151,9 +147,6 @@ interface ContainerInspection {
   Mounts: { Type: string; Source: string; Destination: string; RW: boolean }[];
 }
 
-const endpoint = ({ port }: LaunchSnapshot) => `http://127.0.0.1:${port}`;
-const cliEndpoint = ({ port, containerPort }: LaunchSnapshot) =>
-  `http://127.0.0.1:${containerPort ?? port}`;
 const exited = ({ State }: ContainerInspection) =>
   State.Running === false && ["exited", "stopped"].includes(State.Status);
 
@@ -190,6 +183,10 @@ export class DockerInstance {
 
   get running(): boolean {
     return this.#port !== undefined;
+  }
+
+  get runningContainerID(): string | undefined {
+    return this.running ? this.#snapshot?.id : undefined;
   }
 
   get network(): DockerConfig["network"] {
@@ -300,14 +297,14 @@ export class DockerInstance {
   }
 
   claudeSignIn(): SignInTerminalLaunch | undefined {
-    const id = this.#snapshot?.id;
-    if (!this.running || !id) return;
+    const id = this.runningContainerID;
+    if (!id) return;
     return containerSignIn(
       this.#run,
       id,
       this.#config.home,
       this.#signIns,
-      () => this.running && this.#snapshot?.id === id,
+      () => this.runningContainerID === id,
     );
   }
 
@@ -516,7 +513,11 @@ export class DockerInstance {
         signal.throwIfAborted();
         await this.#save({ ...snapshot!, stopped: false });
         await this.#command(["start", container.Id]);
-        const started = await this.#readPublishedPort(snapshot!, container.Id);
+        const started = await readOpenCodePublication(
+          this.#run,
+          snapshot!,
+          container.Id,
+        );
         await this.#save(started);
         await this.#admit(started, signal, "reuse");
         return;
@@ -599,7 +600,9 @@ export class DockerInstance {
     return container.Config?.Labels?.["otk.launch"] ===
         await launchFingerprint(snapshot) &&
       env?.includes(`OPENCODE_PASSWORD=${snapshot.password}`) &&
-      env.includes(`OTK_OPENCODE_SERVER=${cliEndpoint(snapshot)}`);
+      env.includes(
+        `OTK_OPENCODE_SERVER=${openCodeRouteURL(snapshot, "instance")}`,
+      );
   }
 
   async #verifyRunningLaunch(
@@ -612,7 +615,8 @@ export class DockerInstance {
       );
     }
     if (
-      (await this.#readPublishedPort(snapshot, container.Id)).port !==
+      (await readOpenCodePublication(this.#run, snapshot, container.Id))
+        .port !==
         snapshot.port
     ) {
       throw new NeedsRecovery(
@@ -650,7 +654,7 @@ export class DockerInstance {
         ),
         `HOME=${home}`,
         `OPENCODE_PASSWORD=${snapshot.password}`,
-        `OTK_OPENCODE_SERVER=${cliEndpoint(snapshot)}`,
+        `OTK_OPENCODE_SERVER=${openCodeRouteURL(snapshot, "instance")}`,
         `OPENCODE_DB=${join(home, nativeDb)}`,
         ...(cfg.env.some((entry) => entry.startsWith("TMPDIR="))
           ? []
@@ -665,7 +669,7 @@ export class DockerInstance {
   #register(snapshot: LaunchSnapshot, signal: AbortSignal, verify = false) {
     return register(
       this.#paths.serviceFile,
-      endpoint(snapshot),
+      openCodeRouteURL(snapshot, "host"),
       snapshot.password,
       signal,
       this.#ports.readyTimeout ?? (verify ? 5_000 : 60_000),
@@ -778,11 +782,8 @@ export class DockerInstance {
     const { binds, releases } = prepared ??
       await this.#prepareLaunch(cfg, signal);
     signal.throwIfAborted();
-    // Host networking has no port publishing. Preserve its direct loopback bind.
-    const containerPort = cfg.network === "pasta" ? pastaPort : undefined;
-    const port = containerPort === undefined
-      ? (this.#ports.choosePort ?? freePort)()
-      : 0;
+    const route = planOpenCodeRoute(cfg.network, this.#ports.choosePort);
+    const { port, containerPort } = route;
     const password = crypto.getRandomValues(new Uint8Array(32)).toHex();
     const snapshot: LaunchSnapshot = {
       config: cfg,
@@ -831,9 +832,7 @@ export class DockerInstance {
         cid,
         "--workdir",
         cfg.mounts[0],
-        ...(containerPort === undefined
-          ? []
-          : ["-p", `127.0.0.1::${containerPort}`]),
+        ...openCodePublishArgs(snapshot),
       ];
       const mount = (source: string, dest: string, mode: "ro" | "rw") =>
         args.push("-v", `${source}:${dest}:${mode}`);
@@ -864,17 +863,17 @@ export class DockerInstance {
         "--entrypoint",
         nativeBinary,
         cfg.image,
-        "serve",
-        "--hostname",
-        cfg.network === "host" ? "127.0.0.1" : "0.0.0.0",
-        "--port",
-        String(containerPort ?? port),
+        ...route.args,
       ]);
       if (!validContainerID(result)) {
         throw new Error("Podman run returned no container ID");
       }
       await this.#save({ ...snapshot, id: result });
-      const started = await this.#readPublishedPort(this.#snapshot!, result);
+      const started = await readOpenCodePublication(
+        this.#run,
+        this.#snapshot!,
+        result,
+      );
       if (started !== this.#snapshot) await this.#save(started);
       return started;
     } catch (error) {
@@ -888,28 +887,6 @@ export class DockerInstance {
       await removeFile(cid);
       await Deno.remove(cidDir);
     }
-  }
-
-  async #readPublishedPort(
-    snapshot: LaunchSnapshot,
-    id: string,
-  ): Promise<LaunchSnapshot> {
-    if (snapshot.containerPort === undefined) return snapshot;
-    const mapping = await this.#run([
-      "port",
-      id,
-      `${snapshot.containerPort}/tcp`,
-    ]);
-    const match = /^127\.0\.0\.1:([1-9][0-9]{0,4})$/.exec(
-      mapping.stdout.trim(),
-    );
-    const port = Number(match?.[1]);
-    if (mapping.code !== 0 || !match || port > 65535) {
-      throw new NeedsRecovery(
-        "Cannot verify the container's published loopback port",
-      );
-    }
-    return { ...snapshot, port };
   }
 
   async #exists(type: "container", id: string): Promise<boolean> {

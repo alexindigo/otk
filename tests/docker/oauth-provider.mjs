@@ -1,11 +1,20 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // OpenCode V2's Promise Plugin.define returns this public plugin shape unchanged.
 import { createServer } from "node:http";
+import { lookup } from "node:dns/promises";
+import assert from "node:assert/strict";
+
+async function callbackHost(host) {
+  if (host === "127.0.0.1") return host;
+  const { address } = await lookup(host, { family: 6 });
+  assert.equal(address, "::1");
+  return address;
+}
 
 export default {
   id: "otk-fixture-auth",
   async setup(ctx) {
-    const { origin, port } = ctx.options;
+    const { origin, port, listenHost, redirectHost } = ctx.options;
     let listener;
     const credential = (methodID) => ({
       type: "oauth",
@@ -52,14 +61,16 @@ export default {
             });
           });
           listener = server;
+          const host = await callbackHost(listenHost);
           await new Promise((resolve, reject) => {
             server.once("error", reject);
-            server.listen(port, "127.0.0.1", resolve);
+            server.listen({ port, host, ipv6Only: host === "::1" }, resolve);
           });
+          assert.equal(server.address().address, host);
           const url = new URL("/authorize", origin);
           url.searchParams.set(
             "redirect_uri",
-            `http://127.0.0.1:${port}/callback`,
+            `http://${redirectHost}:${port}/callback`,
           );
           return {
             url: url.href,

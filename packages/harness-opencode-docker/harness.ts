@@ -5,7 +5,8 @@ import { OperationFailure } from "@otk/protocol";
 import type { DockerConfig } from "./config.ts";
 import { OPENCODE_VERSION } from "./templates.ts";
 import { DockerInstance, dockerPaths, type InstancePorts } from "./instance.ts";
-import { CallbackRelays, relayProviders } from "./callbacks.ts";
+import { relayProviders } from "./callbacks.ts";
+import { InstanceTcpRelays } from "./tcp-routes.ts";
 import { NeedsRecovery } from "./snapshot.ts";
 import type { LoadedContainerTemplate } from "./template.ts";
 import type { TemplateUpdate } from "./template-changes.ts";
@@ -35,10 +36,10 @@ export function createDockerHarness(
 ): Harness & DockerLifecycle {
   const { config, statePath, makeInner } = options;
   let capabilitySink: HarnessSink | undefined;
-  const callbacks = new CallbackRelays(
+  const callbacks = new InstanceTcpRelays(
     `otk-oc-${config.instance}`,
     () => instance.network,
-    () => instance.running,
+    () => instance.runningContainerID,
   );
   const instance = new DockerInstance(config, {
     ...options,
