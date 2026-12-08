@@ -65,18 +65,18 @@ test(
       })
     ).toMatchObject({ state: { phase: "started" } });
     await prompt.fill("Keep this newer draft too");
+    frames.held.splice(0);
+    reloadMessageID = id;
+    let loads = 0;
+    page.on("load", () => loads++);
+    const loaded = page.waitForEvent("load");
     frames.fault({
       t: "error",
       code: "protocol",
       protocol: 999,
       build: nextBuild,
     });
-    frames.held.splice(0);
-    reloadMessageID = id;
-    await page.locator(serverToast).getByRole("button", {
-      name: "Reload",
-      exact: true,
-    }).click();
+    await loaded;
     await expectPrompt(prompt, "Keep this newer draft too");
     await expectForwardedPromptHandoff(
       state,
@@ -96,6 +96,7 @@ test(
           .map(({ frame }) => frame.ref?.key),
       ),
     ).toEqual(new Set([key]));
+    expect(loads).toBe(1);
   },
 );
 
