@@ -93,6 +93,7 @@ export async function visualCanonScenario(
   const root = await fixture();
   const rich = profile === "desktop";
   const cta = profile === "cta";
+  let providerMethod: "key" | "oauth" = "key";
   const originIsPrinted = cta &&
     Deno.env.get("OTK_TEST_STACK_ID")?.endsWith("-visual-cta-add-server@1280");
   const completionCatalog = profile === "completion";
@@ -392,7 +393,8 @@ export async function visualCanonScenario(
       capabilities: {
         ...(cta
           ? {
-            providers: visualCtaProvider(Date.now() + 60 * 60 * 1000),
+            providers: visualCtaProvider(Date.now() + 60 * 60 * 1000, () =>
+              providerMethod),
           }
           : {}),
         promptDelivery: true,
@@ -714,6 +716,10 @@ export async function visualCanonScenario(
         }
         case "scenario": {
           const action = frame.params.action;
+          if (action === "select-visual-provider-oauth" && cta) {
+            providerMethod = "oauth";
+            return null;
+          }
           if (action === "seed-visual-compaction") {
             childMessages.splice(
               0,

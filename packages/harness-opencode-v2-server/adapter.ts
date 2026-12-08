@@ -345,7 +345,18 @@ export class OpencodeV2ServerAdapter implements Harness {
         // Catalog metadata remains available. V2 cannot materialize MCP URI inputs.
       }
       : {};
-    this.providers = new V2Providers(() => this.stream.client, config.claude);
+    this.providers = new V2Providers(
+      () => this.stream.client,
+      config.claude,
+      this.catalogs && (async ({ directory }, signal) => {
+        const resolved = directory ?? (await this.stream.client.read(
+          (api) => api.location.get({}, { signal }),
+          signal,
+          "interactive",
+        )).directory;
+        return this.catalogs!.readAgentModels(resolved, signal);
+      }),
+    );
     const capabilities: Capabilities = {
       ...(digest ? { images: imageReads(digest) } : {}),
       providers: this.providers,
@@ -1662,6 +1673,11 @@ export class OpencodeV2ServerAdapter implements Harness {
     generation: number,
   ): Promise<void> {
     this.catalogs?.event(event);
+    if (
+      !signal.aborted && generation === this.#generation &&
+      (event.type === "model.updated" || event.type === "provider.updated" ||
+        event.type === "agent.updated" || event.type === "config.updated")
+    ) this.providers.changed();
     if (
       event.type === "integration.updated" ||
       event.type === "credential.updated" ||

@@ -81,3 +81,11 @@
   min-inline-size: 0;
   background: var(--otk-bg-side);
 }
+
+.otk-provider-mismatch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding-block-end: var(--space-2);
+}
