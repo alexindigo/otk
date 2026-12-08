@@ -105,6 +105,7 @@ export type {
   SigningPolicyEntry,
   SigningPoolEntry,
   SigningScope,
+  SigningSelection,
   SigningSet,
   SigningSource,
   SigningVolunteer,
