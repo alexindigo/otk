@@ -42,6 +42,9 @@ export function connectionPublication(
     heldRepair: (id, target) => {
       if (!signal.aborted) sink.heldRepair?.(id, target);
     },
+    historyStarted: () => {
+      if (!signal.aborted) sink.historyStarted?.();
+    },
     bootstrapComplete: () => {
       if (!signal.aborted) sink.bootstrapComplete();
     },

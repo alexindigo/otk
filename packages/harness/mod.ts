@@ -25,6 +25,11 @@ export { type NativeReadLane, ReadAdmission } from "./read-admission.ts";
 export { NativeReadiness, type WaitForNativeRead } from "./native-readiness.ts";
 export { reviewActivity } from "./activity-review.ts";
 export { cachedStatements } from "./sqlite-statements.ts";
+export {
+  applyStartupChunks,
+  startupHistory,
+  yieldStartupTurn,
+} from "./startup-chunks.ts";
 export { DeliveryBackfill } from "./delivery-backfill.ts";
 export { DeliveryJoin } from "./delivery-join.ts";
 export { DeliveryIndex } from "./delivery-index.ts";

@@ -53,6 +53,7 @@ if (nativeVersion === "2.2.6") {
         const later = new Map<number, Promise<number>>();
         const first = Promise.withResolvers<void>();
         const listening = Promise.withResolvers<void>();
+        const history = Promise.withResolvers<void>();
         const app = start(
           settings,
           {
@@ -77,6 +78,7 @@ if (nativeVersion === "2.2.6") {
           () => {},
           (name) => {
             if (name === "routes-listening") listening.resolve();
+            if (name === "history-complete") history.resolve();
           },
         );
         let client: WsClient | undefined;
@@ -87,7 +89,10 @@ if (nativeVersion === "2.2.6") {
             atWelcome = packets;
           });
           void welcomed.catch(() => {});
-          await Promise.race([first.promise, app]);
+          // Startup can now resolve before history starts. A startup error
+          // still fails the test, but success cannot trigger the probe.
+          await Promise.race([first.promise, app.then(() => first.promise)]);
+          assertEquals(packets, 1, "health must be issued after packet one");
           const served = fetch(url + "/api/health").then(async (response) => {
             assert(response.ok);
             assert((await response.json()).ok);
@@ -96,6 +101,7 @@ if (nativeVersion === "2.2.6") {
           });
           await Promise.all([served, welcomed]);
           const running = await app;
+          await history.promise;
           assert(packets > 1);
           assertEquals(
             atHealth,

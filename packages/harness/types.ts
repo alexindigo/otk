@@ -66,6 +66,8 @@ export interface HarnessSink {
   ): void;
   /** An authoritative change without a renderable replacement yet. */
   heldRepair?(sessionID: string, target: HeldRepair): void;
+  /** This generation has a historical backlog; native readiness is separate. */
+  historyStarted?(): void;
   bootstrapComplete(): void;
   invalidate(value: TranscriptInvalidation): void;
 }

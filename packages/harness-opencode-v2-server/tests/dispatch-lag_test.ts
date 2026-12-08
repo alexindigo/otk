@@ -13,6 +13,7 @@ async function fixture(options?: {
   digest: DigestPort;
   retainedSessions: string[];
   publish(entry: SessionMetadata): void;
+  nativeReady?(): void;
 }) {
   const root = await tempDir("dispatch-lag-"), settings = cfg();
   const index = new SessionIndex(), calls: string[] = [], events: string[] = [];
@@ -31,6 +32,7 @@ async function fixture(options?: {
   let inventoryHold: Promise<void> | undefined;
   const locations: { directory: string }[] = [];
   let publications = 0;
+  const historyComplete = Promise.withResolvers<void>();
   let controller!: ReadableStreamDefaultController<Uint8Array>;
   const server = Deno.serve(
     { hostname: "127.0.0.1", port: 0, onListen() {} },
@@ -104,7 +106,9 @@ async function fixture(options?: {
   await adapter.core.start({
     index,
     retainedSessions: options?.retainedSessions,
-    connection() {},
+    connection(state) {
+      if (state === "connected") options?.nativeReady?.();
+    },
     indexReset() {},
     indexRemove: (id) => index.remove(id),
     content(id, op) {
@@ -116,7 +120,9 @@ async function fixture(options?: {
       }
     },
     invalidate() {},
-    bootstrapComplete() {},
+    bootstrapComplete() {
+      historyComplete.resolve();
+    },
     indexUpsert: (entry) => {
       publications++;
       index.upsertMetadata(entry);
@@ -146,6 +152,7 @@ async function fixture(options?: {
     ));
   return {
     adapter,
+    historyComplete: historyComplete.promise,
     locations,
     get publications() {
       return publications;
@@ -189,15 +196,15 @@ test("V2 resync never publishes older legacy proof over newer explicit ambiguity
     legacyAcknowledgement: { terminal: 10, runID: "msg_idle" },
   };
   const control = { ...child, id: "ses_history_only" };
-  const reads: string[] = [];
+  const startup: string[] = [];
   const receipts: unknown[] = [];
   const digest = {
     start: () => Promise.resolve(),
     stop: () => Promise.resolve(),
     release() {},
     read(kind: string, input: { after?: string; ids?: string[] }) {
-      reads.push(kind);
       if (kind === "supervision.terminals") {
+        if (!input.after) startup.push("history");
         return Promise.resolve(
           input.after ? [] : [metadata(child), metadata(control)],
         );
@@ -218,18 +225,19 @@ test("V2 resync never publishes older legacy proof over newer explicit ambiguity
   const f = await fixture({
     digest,
     retainedSessions: [`opcv2-${child.id}`],
+    nativeReady() {
+      startup.push("native-ready");
+    },
     publish(entry) {
       if (entry.id === `opcv2-${child.id}`) {
+        if (!receipts.length) startup.push("keyed-hydration");
         receipts.push(entry.activity?.legacyAcknowledgement);
       }
     },
   });
   try {
-    assertEquals(reads.slice(0, 3), [
-      "supervision.terminals",
-      "supervision.terminals",
-      "opcv2.sessions",
-    ]);
+    await bounded("historical catch-up", f.historyComplete);
+    assertEquals(startup, ["keyed-hydration", "native-ready", "history"]);
     assertEquals(
       f.index.getMetadata(`opcv2-${control.id}`)?.activity
         ?.legacyAcknowledgement,

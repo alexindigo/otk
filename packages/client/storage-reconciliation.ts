@@ -30,6 +30,7 @@ export function reconcilePersistedRecord(
         ? "recover"
         : "drop";
     case "unavailable":
+    case "unconfirmed":
       return "park";
   }
 }

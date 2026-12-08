@@ -337,6 +337,7 @@ export class Connections {
         ? "connecting"
         : "reconnecting",
       ...(instance.container ? { container: instance.container } : {}),
+      ...(instance.historyPending ? { historyPending: true as const } : {}),
       ...(harness.capabilities.providers
         ? { providerGeneration: instance.providerGeneration }
         : {}),

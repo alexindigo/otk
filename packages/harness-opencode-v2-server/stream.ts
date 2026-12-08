@@ -55,6 +55,11 @@ export interface StreamPorts {
     signal: AbortSignal,
     generation: number,
   ): Promise<() => void | Promise<void>>;
+  history?(
+    client: V2Client,
+    signal: AbortSignal,
+    generation: number,
+  ): Promise<void>;
   event(
     event: V2Event,
     client: V2Client,
@@ -216,6 +221,7 @@ export class V2Stream {
       );
     };
     let bootstrap: Promise<void> | undefined, booted = false;
+    let history: Promise<void> | undefined;
     const queue: V2Event[] = [];
     let queuedBytes = 0;
     const seen = new Set<string>();
@@ -377,6 +383,11 @@ export class V2Stream {
           signal.throwIfAborted();
           booted = true;
           ready();
+          history = this.ports.history?.(client, signal, generation).catch(
+            (error) => {
+              if (!signal.aborted) this.ports.diagnostic(error);
+            },
+          );
         })();
         void bootstrap.catch((error) => owner.abort(error));
         return;
@@ -508,6 +519,7 @@ export class V2Stream {
       reader?.releaseLock();
       await bootstrap?.catch(() => {});
       await dispatch;
+      await history;
       backlog.clear();
       backlogBytes = 0;
       report();

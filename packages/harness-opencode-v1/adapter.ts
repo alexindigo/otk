@@ -36,7 +36,7 @@ import { sessionErrorMessage, type SessionErrorState } from "@otk/protocol";
 import { BootstrapDb } from "./db.ts";
 import { terminalFacts, terminalToken } from "./db-hints.ts";
 import { History } from "./history.ts";
-import { imageReads } from "@otk/harness";
+import { applyStartupChunks, imageReads } from "@otk/harness";
 import { consumeEvents } from "./events.ts";
 import {
   assistantSettled,
@@ -1769,6 +1769,7 @@ export class OpencodeV1Adapter implements Harness {
       );
       let chain = Promise.resolve(), bootstrapping = false, ready = false;
       let review: Promise<void> | undefined;
+      let history: Promise<void> | undefined;
       const buffered: Envelope[] = [];
       let bufferedBytes = 0;
       try {
@@ -1800,22 +1801,28 @@ export class OpencodeV1Adapter implements Harness {
               this.catalogs.reset();
               this.#colors.reset();
               backoff.connected();
-              chain = this.#bootstrap(controller).then(async () => {
-                if (!this.#current(controller)) return;
-                ready = true;
-                sink.connection("connected");
-                if (!this.#current(controller)) return;
-                sink.bootstrapComplete();
-                bufferedBytes = 0;
-                for (const pending of buffered.splice(0)) {
-                  if (!this.#current(controller)) break;
-                  await this.#handle(pending, controller);
-                }
-                review = reviewActivity(
-                  controller.signal,
-                  () => this.#reviewActivity(controller),
-                );
-              }).catch((error) => {
+              chain = this.#bootstrap(controller).then(
+                async (publishHistory) => {
+                  if (!this.#current(controller)) return;
+                  while (buffered.length) {
+                    if (!this.#current(controller)) return;
+                    await this.#handle(buffered.shift()!, controller);
+                  }
+                  bufferedBytes = 0;
+                  ready = true;
+                  sink.connection("connected");
+                  if (!this.#current(controller)) return;
+                  history = publishHistory?.().catch((error) => {
+                    if (this.#current(controller)) {
+                      this.diagnostic("warn", "history", error);
+                    }
+                  });
+                  review = reviewActivity(
+                    controller.signal,
+                    () => this.#reviewActivity(controller),
+                  );
+                },
+              ).catch((error) => {
                 if (this.#current(controller)) {
                   this.diagnostic("warn", "bootstrap", error);
                 }
@@ -1870,6 +1877,7 @@ export class OpencodeV1Adapter implements Harness {
         watchdog.stop();
         this.#disconnect(controller);
         await chain;
+        await history;
         await review;
         buffered.length = 0;
         await this.#tasks.stop();
@@ -1905,9 +1913,12 @@ export class OpencodeV1Adapter implements Harness {
       });
     }
   }
-  async #bootstrap(controller: AbortController): Promise<void> {
+  async #bootstrap(
+    controller: AbortController,
+  ): Promise<(() => Promise<void>) | undefined> {
     if (!this.#current(controller)) return;
     const sink = this.#sink;
+    sink.historyStarted?.();
     this.#hydrated.clear();
     this.#recovery.release();
     this.#records.release();
@@ -2022,52 +2033,6 @@ export class OpencodeV1Adapter implements Harness {
       } while (cursor);
     }
     const previousPermissions = new Map(this.#permissions);
-    // Only positive terminal history is startup demand. It borrows the existing
-    // source-proven worker connection and credited, bounded read channel.
-    let after = "";
-    const terminalParents = new Set<string>();
-    for (;;) {
-      if (!this.#current(controller)) return;
-      let rows: IndexEntry[];
-      try {
-        rows = this.digest
-          ? await this.digest.read("supervision.terminals", { after }, {
-            owner: `supervision:${connection}`,
-            priority: "attention",
-            signal: controller.signal,
-          })
-          : this.#db.terminals(after, budget);
-      } catch (error) {
-        if (!this.#current(controller)) return;
-        this.diagnostic("warn", "terminal evidence unavailable", error);
-        break;
-      }
-      if (!rows.length) break;
-      await each(rows, (row) => {
-        const previous = entries.get(row.id);
-        // The standalone DB is only a candidate source until its identity agrees
-        // with this connection's API catalog. The worker already proves its file.
-        if (
-          !this.digest &&
-          (!previous || previous.directory !== row.directory ||
-            previous.timeCreated !== row.timeCreated)
-        ) return;
-        if (row.parentID) terminalParents.add(row.parentID);
-        // Source-proven durable completions are terminal evidence themselves.
-        // They do not demand a live native instance in every historical directory.
-        // Fresh work/input inventories and subscribed events remain independent.
-        this.#terminals.set(
-          row.id,
-          latestTerminal(this.#terminals.get(row.id), row.activity),
-        );
-        entries.set(row.id, {
-          ...row,
-          ...previous,
-          activity: previous?.activity,
-        });
-      });
-      after = rows.at(-1)!.id;
-    }
     const nextPermissions = new Map<string, PendingPermission>();
     const nextQuestions = new Map<string, PendingQuestion>();
     const knownQuestionDirectories = new Set<string>();
@@ -2120,7 +2085,7 @@ export class OpencodeV1Adapter implements Harness {
       local.push(entry);
       byDirectory.set(entry.directory, local);
     });
-    const routing = new Set<string>(terminalParents);
+    const routing = new Set<string>();
     const inventory = async (directory: string) => {
       const options = {
         owner: JSON.stringify(["activity", directory, this.#connection]),
@@ -2376,11 +2341,63 @@ export class OpencodeV1Adapter implements Harness {
             return parent ? [parent] : [];
           }),
       );
-      for (const parent of new Set([...retainedParents, ...terminalParents])) {
+      for (const parent of retainedParents) {
         this.#deliveries.request(parent);
       }
     }
     sink.projectAuthority?.(hints ? "current" : "unknown");
+    return () => this.#publishHistory(controller, sink, connection, budget);
+  }
+
+  async #publishHistory(
+    controller: AbortController,
+    sink: HarnessSink,
+    connection: number,
+    maxRows: number,
+  ): Promise<void> {
+    const current = () =>
+      this.#current(controller) && this.#connection === connection;
+    const signal = controller.signal;
+    const budget = {
+      maxRows,
+      budgetMs: this.cfg.digest.slicems,
+      cpu: this.cfg.digest.cpu,
+    };
+    let after = "";
+    while (current()) {
+      const rows = this.digest
+        ? await this.digest.read("supervision.terminals", { after }, {
+          owner: `supervision:${connection}`,
+          priority: "background",
+          signal,
+        })
+        : this.#db.terminals(after, maxRows);
+      if (!current()) return;
+      if (!rows.length) break;
+      await applyStartupChunks(rows, budget, signal, (page) => {
+        if (!current()) return;
+        this.#index.startupPacket(() => {
+          for (const row of page) {
+            const live = this.#index.getMetadata(row.id);
+            if (live?.deleted || !this.#errors.accepts(row.id)) continue;
+            // Only the worker's source is already proven. Standalone lookup
+            // still requires identity agreement with the live API catalog.
+            if (
+              !this.digest && (!live || live.directory !== row.directory ||
+                live.timeCreated !== row.timeCreated)
+            ) continue;
+            this.#terminals.set(
+              row.id,
+              latestTerminal(this.#terminals.get(row.id), row.activity),
+            );
+            sink.indexUpsert(live ?? row);
+            if (row.parentID) this.#deliveries?.request(row.parentID);
+          }
+        });
+      });
+      after = rows.at(-1)!.id;
+    }
+    if (current()) sink.bootstrapComplete();
   }
   /** Scalar routing/activity facts for IDs outside the demanded metadata window. */
   #activityEntry(id: string, directory: string): IndexEntry {
@@ -2630,13 +2647,13 @@ export class OpencodeV1Adapter implements Harness {
       this.catalogs.reset(event.directory);
       this.#colors.reset();
       try {
-        await this.#bootstrap(controller);
+        const publishHistory = await this.#bootstrap(controller);
+        await publishHistory?.();
       } catch (error) {
         // A failed authoritative bootstrap remains a connection-level failure.
         this.#disconnect(controller);
         throw error;
       }
-      if (this.#current(controller)) sink.bootstrapComplete();
       return;
     }
     const info = p.info as Info | undefined;

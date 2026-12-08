@@ -104,6 +104,7 @@ export function startInstance(
   requestHandles?: RequestHandles,
   requests?: Pick<RequestCoordinator, "wake">,
   held?: HeldTranscriptWindow,
+  phase?: StartupPhase,
 ): Promise<void> {
   const admission = ownership.scope(instance.publication());
   const view = index.scoped(admission);
@@ -167,6 +168,9 @@ export function startInstance(
       connections.instanceConnection?.(instanceID, state);
       if (state !== "connected") index.projectAuthority("stale", instanceID);
       if (index.defaultInstance === instanceID) connections.connection(state);
+      if (state === "connected" && index.defaultInstance === instanceID) {
+        phase?.("native-ready");
+      }
       wakeWhenReady();
     },
     projectAuthority: (value) => {
@@ -214,10 +218,18 @@ export function startInstance(
         held?.invalidate({ instanceID, sessionID: id }, target);
       }
     },
+    historyStarted: () => {
+      if (active()) instance.historyStarted();
+    },
     bootstrapComplete: () => {
       if (!active()) return;
+      const wasPending = instance.historyPending;
       instance.inventoryComplete();
       if (!authoritySupplied) index.projectAuthority("current", instanceID);
+      if (wasPending) {
+        connections.publishHarness(instanceID);
+        if (index.defaultInstance === instanceID) phase?.("history-complete");
+      }
       connections.broadcast({ t: "bootstrap.complete" });
     },
     invalidate: (value) => {
@@ -417,6 +429,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
           options.requestHandles,
           readiness,
           options.heldTranscripts,
+          options.phase,
         );
       }).catch(async (cause) => {
         if (stopping) return;
@@ -519,6 +532,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       options.requestHandles,
       readiness,
       options.heldTranscripts,
+      options.phase,
     );
     check();
     options.phase?.("default-adapter-started");

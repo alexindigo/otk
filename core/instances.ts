@@ -132,6 +132,7 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
   }
   #generation = 0;
   #initialInventory = false;
+  #historyPending = false;
   #inventoryListeners = new Set<() => void>();
   #publicationLifetime = new AbortController();
   #status: InstanceStatus = "idle";
@@ -189,11 +190,18 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
   get initialInventoryPending(): boolean {
     return !!this.digest && !this.#initialInventory;
   }
+  get historyPending(): boolean {
+    return this.#historyPending;
+  }
+  historyStarted(): void {
+    this.#historyPending = true;
+  }
   get publicationSignal(): AbortSignal {
     return this.#publicationLifetime.signal;
   }
 
   inventoryComplete(): void {
+    this.#historyPending = false;
     if (this.#initialInventory || this.publicationSignal.aborted) return;
     this.#initialInventory = true;
     const listeners = this.#inventoryListeners;

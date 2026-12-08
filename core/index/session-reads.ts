@@ -32,7 +32,11 @@ import {
 import { withHarnessFailure } from "../requests/harness-failure.ts";
 import { ExecutionFailure } from "../requests/failures.ts";
 
-type Source = { core: HarnessCore; admission?: SessionAdmission };
+type Source = {
+  core: HarnessCore;
+  admission?: SessionAdmission;
+  readonly historyPending?: boolean;
+};
 function readSource<T>(source: Source, run: () => Promise<T>): Promise<T> {
   return withHarnessFailure(source.admission?.instanceID, run);
 }
@@ -71,6 +75,10 @@ function missingSession(cause: string): never {
   );
   error.cause = new Error(cause);
   throw error;
+}
+
+function unconfirmedSession(): OperationFailure {
+  return new OperationFailure("unavailable", "session.unconfirmed", undefined);
 }
 
 /** Session reads bound to one routed target, through the Directory. */
@@ -130,6 +138,7 @@ export class SessionReads {
     if (verdict.state !== "live") throw sessionMissing(verdict);
     if (source.admission!.owns(id)) return key;
     if (!(await this.#probe(source, id))) {
+      if (source.historyPending) throw unconfirmedSession();
       this.directory!.missing(key);
       throw sessionMissing(this.directory!.verdict(key));
     }
@@ -173,6 +182,7 @@ export class SessionReads {
       return await read();
     } catch (cause) {
       if (key && isSessionNotFound(cause)) {
+        if (source.historyPending) throw unconfirmedSession();
         this.directory!.missing(key);
         throw sessionMissing(this.directory!.verdict(key));
       }
@@ -186,11 +196,15 @@ export class SessionReads {
     target: {
       harness: { core: HarnessCore };
       sessionAdmission?: SessionAdmission;
+      readonly historyPending?: boolean;
     },
   ): GuardedReads {
     const source: Source = {
       core: target.harness.core,
       admission: target.sessionAdmission,
+      get historyPending() {
+        return target.historyPending;
+      },
     };
     const { core } = source;
     return {
@@ -220,7 +234,7 @@ export class SessionReads {
           const key = this.#key(source, id);
           if (!key) continue;
           if (proven.has(id)) this.directory!.found(key);
-          else this.directory!.missing(key);
+          else if (!source.historyPending) this.directory!.missing(key);
         }
         return rows;
       },
@@ -237,6 +251,9 @@ export class SessionReads {
     return {
       core: instance.harness.core,
       admission: this.ownership!.scope(instance.publication()),
+      get historyPending() {
+        return instance.historyPending;
+      },
     };
   }
 
@@ -320,7 +337,7 @@ export class SessionReads {
       // Native answered and omitted these: they do not exist there.
       for (const id of keys) {
         const key = result.has(id) ? undefined : this.#key(source, id);
-        if (key) this.directory!.missing(key);
+        if (key && !source.historyPending) this.directory!.missing(key);
       }
     }
     return [...new Set(ids)].flatMap((id) =>

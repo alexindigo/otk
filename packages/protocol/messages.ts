@@ -49,6 +49,8 @@ export interface HarnessInstance {
   containerTerminal?: import("./terminals.ts").ContainerTerminalStatus;
   /** Changes when the instance is replaced or reconnects to its native service. */
   providerGeneration?: string;
+  /** Native is usable, but historical index membership is not yet final. */
+  historyPending?: true;
 }
 export interface HarnessRoster {
   default: string;

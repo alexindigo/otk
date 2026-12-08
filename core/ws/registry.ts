@@ -49,6 +49,7 @@ export interface SessionTarget {
   readonly sessionAdmission?: SessionAdmission;
   readonly providerGeneration?: string;
   readonly available?: boolean;
+  readonly historyPending?: boolean;
   readonly executionOwner?: ExecutionOwner;
 }
 
@@ -305,6 +306,9 @@ export class RpcRegistry {
       },
       get providerGeneration() {
         return instance.providerGeneration;
+      },
+      get historyPending() {
+        return instance.historyPending;
       },
     };
   }
