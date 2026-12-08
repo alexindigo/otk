@@ -31,6 +31,33 @@ interface InboxAssembly {
   dirty: Map<string, { kind: keyof InboxMaps; id: string }>;
   overflow: boolean;
 }
+
+type InboxShared = Pick<
+  InboxSnapshot,
+  "projects" | "pathTemplates" | "discovered" | "summaries" | "discoveryError"
+>;
+
+/** Freeze owned copies, never a mutable object borrowed from an Inbox owner. */
+function freezeInbox<T>(value: T): T {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    for (const child of Object.values(value)) freezeInbox(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+function awaitInbox<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work;
+  return new Promise<T>((resolve, reject) => {
+    const cancel = () => reject(signal.reason);
+    signal.addEventListener("abort", cancel, { once: true });
+    if (signal.aborted) cancel();
+    void work.then(resolve, reject).finally(() =>
+      signal.removeEventListener("abort", cancel)
+    );
+  });
+}
+
 export class InboxPublisher {
   #listeners = new Set<(frame: ServerFrame) => void>();
   readonly publications = new Set<
@@ -51,6 +78,9 @@ export class InboxPublisher {
     SessionSettlement | null
   >();
   #settlementRevision = 0;
+  #shared?: InboxShared;
+  #complete?: InboxBaseline;
+  #building?: Promise<InboxBaseline>;
   settlement(id: string, value?: SessionSettlement) {
     const before = this.#settlements.get(id);
     if (JSON.stringify(before) === JSON.stringify(value)) return;
@@ -92,6 +122,7 @@ export class InboxPublisher {
     this.#settlementPending.clear();
     this.#settlementRevision = 0;
     this.#summaryRevision = 0;
+    this.#shared = this.#complete = undefined;
     // A new generation re-baselines every client: no transition spans users.
   }
   clearListeners(): void {
@@ -103,12 +134,37 @@ export class InboxPublisher {
     this.#summaryPending.set(directory, value);
     this.#schedule();
   }
+  /** The common, unscoped part of every socket view belongs to this owner. */
+  shared(): InboxShared {
+    if (this.#shared) return this.#shared;
+    const maps = this.o.maps();
+    const discoveryError = this.o.discoveryError();
+    return this.#shared = freezeInbox(structuredClone({
+      projects: [...maps.projects.values()].sort((a, b) =>
+        a.directory.localeCompare(b.directory)
+      ),
+      pathTemplates: [...this.o.templates()],
+      discovered: [...this.o.discovered()],
+      summaries: Object.fromEntries(maps.summaries),
+      ...(discoveryError ? { discoveryError } : {}),
+    }));
+  }
   async baseline(signal?: AbortSignal): Promise<InboxBaseline> {
+    signal?.throwIfAborted();
+    if (this.o.closed()) throw new DOMException("Inbox closed", "AbortError");
+    this.o.identity();
+    this.flush();
+    if (this.#complete) return this.#complete;
+    const work = this.#building ??= this.#assemble().finally(() => {
+      this.#building = undefined;
+    });
+    return await awaitInbox(work, signal);
+  }
+  async #assemble(): Promise<InboxBaseline> {
     // Copy in bounded turns and replay only keys changed during that copy.
     // Ongoing mark traffic does not require a quiet serving isolate. Only a
     // generation replacement or bounded-capture overflow restarts assembly.
     for (;;) {
-      signal?.throwIfAborted();
       if (this.o.closed()) throw new DOMException("Inbox closed", "AbortError");
       this.o.identity();
       this.flush();
@@ -136,7 +192,6 @@ export class InboxPublisher {
             const snapshotRows = this.o.snapshotRows();
             if (snapshotRows && ++copied % snapshotRows === 0) {
               await new Promise((resolve) => setTimeout(resolve, 0));
-              signal?.throwIfAborted();
               if (this.o.closed()) {
                 throw new DOMException("Inbox closed", "AbortError");
               }
@@ -185,20 +240,22 @@ export class InboxPublisher {
             ? { discoveryError: this.o.discoveryError() }
             : {}),
         };
-        return {
+        return this.#complete = freezeInbox({
           generation,
           revision: this.#revision,
           summaryRevision: this.#summaryRevision,
           taskRevision: this.taskRevision,
           entityRevision: this.entityRevision,
           inbox,
-        };
+        });
       } finally {
         this.#assemblies.delete(assembly);
       }
     }
   }
   capture(kind: keyof InboxMaps, id: string): void {
+    this.#complete = undefined;
+    if (kind === "projects" || kind === "summaries") this.#shared = undefined;
     const key = JSON.stringify([kind, id]);
     for (const assembly of this.#assemblies) {
       if (assembly.overflow || assembly.dirty.has(key)) continue;
@@ -218,6 +275,8 @@ export class InboxPublisher {
     op: InboxOp,
     scope: Omit<InboxPublication, "value"> = {},
   ): void {
+    this.#complete = undefined;
+    if (key === "templates" || key === "discovery") this.#shared = undefined;
     this.#pending.set(key, { value: op, ...scope });
     this.#schedule();
   }
@@ -252,7 +311,7 @@ export class InboxPublisher {
         summaries,
         ...(remove.length ? { remove } : {}),
       };
-      for (const listener of this.#listeners) listener(structuredClone(frame));
+      this.#publish(frame);
     }
     if (this.o.closed()) return;
     if (!this.#pending.size) {
@@ -274,18 +333,21 @@ export class InboxPublisher {
       entityRevision: this.entityRevision,
       ops,
     };
-    for (const listener of this.#listeners) listener(structuredClone(frame));
+    this.#publish(frame);
     for (const listener of this.publications) listener(changes);
     this.#flushSettlements();
     this.#flushOpened();
+  }
+  #publish(frame: ServerFrame): void {
+    if (!this.#listeners.size) return;
+    const shared = freezeInbox(structuredClone(frame));
+    for (const listener of this.#listeners) listener(shared);
   }
   #flushOpened(): void {
     const echoes = this.#openedEchoes;
     if (!echoes.length || this.o.closed()) return;
     this.#openedEchoes = [];
-    for (const listener of this.#listeners) {
-      listener({ t: "inbox.opened", generation: this.#generation, echoes });
-    }
+    this.#publish({ t: "inbox.opened", generation: this.#generation, echoes });
   }
   #flushSettlements(): void {
     if (!this.#settlementPending.size || this.o.closed()) return;
@@ -299,6 +361,6 @@ export class InboxPublisher {
       })),
     };
     this.#settlementPending.clear();
-    for (const listener of this.#listeners) listener(structuredClone(frame));
+    this.#publish(frame);
   }
 }

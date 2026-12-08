@@ -50,6 +50,14 @@ const selectedReads: ReadonlySet<string> = new Set<RpcMethod>([
   "session.messages",
 ]);
 
+/** Selected reads need their validated session scope before load refusal. */
+export function needsAdmissionScope(
+  method: string,
+  selected?: string,
+): boolean {
+  return selected !== undefined && selectedReads.has(method);
+}
+
 interface AdmissionTarget {
   method: string;
   sessionID?: string | null;
@@ -93,5 +101,37 @@ export function admitBackgroundRead(
       code: "request.capacity",
       retry: "same-intent",
     });
+  }
+}
+
+interface RequestLoad {
+  active: number;
+  bytes: number;
+}
+
+/** Only resident background entries own this budget. A
+ * completed receipt remains replayable without reserving an active slot. */
+export class RequestAdmission {
+  #loads = new Map<string, RequestLoad>();
+
+  adjust(principal: string, active: number, bytes: number): void {
+    if (!active && !bytes) return;
+    const load = this.#loads.get(principal) ?? { active: 0, bytes: 0 };
+    load.active += active;
+    load.bytes += bytes;
+    if (load.active || load.bytes) this.#loads.set(principal, load);
+    else this.#loads.delete(principal);
+  }
+
+  full(principal: string, limit: number): boolean {
+    return (this.#loads.get(principal)?.active ?? 0) >= limit;
+  }
+
+  fits(principal: string, available: number, replacement: number): boolean {
+    return (this.#loads.get(principal)?.bytes ?? 0) + replacement <= available;
+  }
+
+  clear(): void {
+    this.#loads.clear();
   }
 }

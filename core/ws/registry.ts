@@ -534,6 +534,11 @@ export class RpcRegistry {
   policy(method: string): RpcExecutionPolicy<never, unknown> | undefined {
     return this.#policies.get(method);
   }
+  admissionPolicy(
+    method: string,
+  ): RpcExecutionPolicy<never, unknown> | undefined {
+    return this.#available(method) ? this.policy(method) : undefined;
+  }
   methods(): string[] {
     return [...this.#handlers.keys()].filter((method) =>
       this.#available(method)

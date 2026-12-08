@@ -29,6 +29,8 @@ import type {
 import { ExecutionFailure, publicFailure } from "./failures.ts";
 import {
   admitBackgroundRead,
+  needsAdmissionScope,
+  RequestAdmission,
   type RequestLane,
   requestLane,
 } from "./admission.ts";
@@ -107,6 +109,7 @@ const bytes = (value: unknown) =>
 /** One admission/execution owner, independent of socket and presentation lifetimes. */
 export class RequestCoordinator {
   #entries = new Map<string, Entry>();
+  #load = new RequestAdmission();
   #leases = new Map<
     string,
     Map<
@@ -185,7 +188,7 @@ export class RequestCoordinator {
       const failure = this.options.registry.nativeUnavailable(parked.harnessID);
       if (failure) {
         this.#fail(entry, failure);
-        entry.bytes = 0;
+        this.#retainInput(entry, 0);
         entry.prepared = undefined;
         this.#retire(entry);
         return;
@@ -363,6 +366,9 @@ export class RequestCoordinator {
         waiting: 0,
       };
       this.#entries.set(id, entry);
+      if (lane === "background" && !terminal(record)) {
+        this.#load.adjust(record.principal, 1, 0);
+      }
       // Admission (including startup replay) is in durable receipt order.
       // Keep this claim even when an earlier write lacks input or storage.
       if (
@@ -389,12 +395,43 @@ export class RequestCoordinator {
     return entry;
   }
   #transition(entry: Entry, patch: Partial<RequestRecord>): void {
-    entry.record = this.options.receipts.transition(
-      entry.record,
-      entry.record.seq,
-      { ...patch, updated_at: this.#now() },
+    this.#replaceRecord(
+      entry,
+      this.options.receipts.transition(
+        entry.record,
+        entry.record.seq,
+        { ...patch, updated_at: this.#now() },
+      ),
     );
     this.#observe(entry);
+  }
+  #replaceRecord(entry: Entry, record: RequestRecord): void {
+    if (entry.lane === "background") {
+      this.#load.adjust(
+        record.principal,
+        Number(terminal(entry.record)) - Number(terminal(record)),
+        0,
+      );
+    }
+    entry.record = record;
+  }
+  #retainInput(entry: Entry, bytes: number): void {
+    if (entry.lane === "background") {
+      this.#load.adjust(entry.record.principal, 0, bytes - entry.bytes);
+    }
+    entry.bytes = bytes;
+  }
+  #setLane(entry: Entry, lane: RequestLane): void {
+    if (entry.lane === lane) return;
+    if (entry.lane === "background" || lane === "background") {
+      const direction = lane === "background" ? 1 : -1;
+      this.#load.adjust(
+        entry.record.principal,
+        terminal(entry.record) ? 0 : direction,
+        direction * entry.bytes,
+      );
+    }
+    entry.lane = lane;
   }
   /** Metadata-only writes advance the durable sequence too. Advance the
    * recipient cursor without requiring a replay of the original request. */
@@ -409,7 +446,7 @@ export class RequestCoordinator {
     current = this.options.receipts.get(entry.record),
   ): boolean {
     if (!current || current.seq === entry.record.seq) return false;
-    entry.record = current;
+    this.#replaceRecord(entry, current);
     this.#observe(entry);
     for (const [recipient, ref] of entry.recipients) {
       this.#snapshot(entry, recipient, ref, true);
@@ -618,7 +655,7 @@ export class RequestCoordinator {
               entry.record.state === "succeeded" && !entry.result &&
                 entry.recipients.has(recipient))
           ) {
-            entry.lane = lane;
+            this.#setLane(entry, lane);
             entry.view = view;
             this.#resume(entry);
           }
@@ -630,6 +667,17 @@ export class RequestCoordinator {
     let admission: { ready: Promise<void>; release(): void } | undefined;
     let failureScope: { sessionID?: string; directory?: string } | undefined;
     try {
+      const policy = this.options.registry.admissionPolicy(control.method);
+      const key = keyOf(principal, ref);
+      const limit = this.options.policy.inputbytes;
+      const selected = view?.selected;
+      const target = { method: control.method, selected };
+      const definitivelyBackground = policy &&
+        requestLane(policy, target) === "background" &&
+        !needsAdmissionScope(control.method, selected);
+      if (definitivelyBackground) {
+        this.#checkFreshBackgroundCapacity(key);
+      }
       const prepared = this.options.registry.prepare(
         control.method,
         control.params,
@@ -638,15 +686,18 @@ export class RequestCoordinator {
       if (!prepared.execution) {
         throw new ExecutionFailure({ code: "request.policy", retry: "none" });
       }
+      const lane = requestLane(prepared.execution, {
+        ...target,
+        sessionID: prepared.scope.sessionID,
+      });
+      if (lane === "background" && !definitivelyBackground) {
+        this.#checkFreshBackgroundCapacity(key);
+      }
       const canonical = canonicalRequest(control.params);
       const size = new TextEncoder().encode(canonical).byteLength;
-      const lane = requestLane(prepared.execution, {
-        method: control.method,
-        sessionID: prepared.scope.sessionID,
-        selected: view?.selected,
-      });
       if (lane === "background") {
-        admitBackgroundRead(lane, size > this.options.policy.inputbytes);
+        admitBackgroundRead(lane, size > limit);
+        this.#checkFreshBackgroundCapacity(key, size);
       } else if (size >= MAX_CLIENT_FRAME_BYTES) {
         throw new ExecutionFailure({
           code: "request.payload-too-large",
@@ -661,7 +712,7 @@ export class RequestCoordinator {
       if (this.#stopped) {
         throw new Error("Request coordinator is not admitting");
       }
-      const key = keyOf(principal, ref), old = this.options.receipts.get(key);
+      const old = this.options.receipts.get(key);
       if (
         old &&
         (old.fingerprint !== fingerprint || old.method !== control.method ||
@@ -672,19 +723,15 @@ export class RequestCoordinator {
         lane === "background" &&
         (!old || !terminal(old) && old.dispatched_at === null)
       ) {
-        let retained = 0, active = 0;
-        for (const entry of this.#entries.values()) {
-          if (
-            entry.lane !== "background" || entry.record.principal !== principal
-          ) continue;
-          retained += entry.bytes;
-          if (!terminal(entry.record)) active++;
-        }
-        const previousBytes = this.#entries.get(identity(key))?.bytes ?? 0;
+        // Hashes overlap, including across senders sharing this budget.
+        const previous = this.#entries.get(identity(key));
+        const previousBytes = previous?.lane === "background"
+          ? previous.bytes
+          : 0;
         admitBackgroundRead(
           lane,
-          !old && active >= this.options.policy.maxpending ||
-            retained - previousBytes + size > this.options.policy.inputbytes,
+          !old && this.#load.full(principal, this.options.policy.maxpending) ||
+            !this.#load.fits(principal, limit, size - previousBytes),
         );
       }
       const now = this.#now(),
@@ -731,10 +778,12 @@ export class RequestCoordinator {
         entry.record.dispatched_at === null || entry.policy.kind === "read" ||
         terminal(entry.record)
       ) entry.prepared = prepared;
-      entry.bytes =
+      this.#retainInput(
+        entry,
         terminal(entry.record) || entry.record.dispatched_at !== null
           ? 0
-          : size;
+          : size,
+      );
       entry.recipients.set(recipient, ref);
       this.#snapshot(entry, recipient, ref, !admitted.inserted);
       if (
@@ -743,7 +792,7 @@ export class RequestCoordinator {
           entry.record.state === "succeeded" && !entry.result &&
             entry.recipients.has(recipient))
       ) {
-        entry.lane = lane;
+        this.#setLane(entry, lane);
         entry.view = view;
         this.#schedule(
           entry,
@@ -761,19 +810,29 @@ export class RequestCoordinator {
       admission?.release();
     }
   }
+  #checkFreshBackgroundCapacity(key: ReceiptKey, size = 1): void {
+    const { principal } = key;
+    const { maxpending, inputbytes } = this.options.policy;
+    // The cheapest preflight uses the minimum size of a canonical body.
+    if (
+      this.#load.full(principal, maxpending) ||
+      !this.#load.fits(principal, inputbytes, size)
+    ) {
+      // Known intents still validate the original receipt identity.
+      admitBackgroundRead("background", !this.options.receipts.get(key));
+    }
+  }
   #admission(principal: string, clientID: string, lane: RequestLane) {
     const key = JSON.stringify([principal, clientID, lane]);
     const ready = this.#admissions.get(key) ?? Promise.resolve();
     const released = Promise.withResolvers<void>();
     const tail = ready.then(() => released.promise);
     this.#admissions.set(key, tail);
-    return {
-      ready,
-      release: () => {
-        released.resolve();
-        if (this.#admissions.get(key) === tail) this.#admissions.delete(key);
-      },
-    };
+    // A failed hash may release early; it must not unlink its predecessor.
+    void tail.then(() => {
+      if (this.#admissions.get(key) === tail) this.#admissions.delete(key);
+    });
+    return { ready, release: () => released.resolve() };
   }
   async #acquire(entry: Pick<Entry, "turn">, queue?: string): Promise<void> {
     if (queue && !entry.turn) {
@@ -952,7 +1011,7 @@ export class RequestCoordinator {
           );
           return value;
         });
-        entry.record = next!;
+        this.#replaceRecord(entry, next!);
         this.#observe(entry);
         return result;
       },
@@ -1173,7 +1232,7 @@ export class RequestCoordinator {
           clearTimeout(entry.timer);
           entry.timer = undefined;
           if (terminal(entry.record) || entry.record.dispatched_at !== null) {
-            entry.bytes = 0;
+            this.#retainInput(entry, 0);
             entry.prepared = undefined;
           }
         }
@@ -1280,7 +1339,11 @@ export class RequestCoordinator {
       terminal(entry.record) && !entry.result && !entry.recipients.size &&
       !entry.work
     ) {
-      this.#entries.delete(identity(entry.record));
+      const key = identity(entry.record);
+      if (this.#entries.get(key) === entry) {
+        this.#entries.delete(key);
+        this.#retainInput(entry, 0);
+      }
       this.#observe(entry);
     }
   }
@@ -1433,6 +1496,7 @@ export class RequestCoordinator {
     }
     await this.idle();
     this.#entries.clear();
+    this.#load.clear();
     this.#targets.clear();
     this.#parked.clear();
     this.#ready.clear();

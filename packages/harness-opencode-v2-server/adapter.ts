@@ -38,7 +38,7 @@ import { type V2Event, V2Stream } from "./stream.ts";
 import { type V2Client, V2HttpFailure, V2MissingSession } from "./client.ts";
 import { metadata, millis, session, type SessionFacts } from "./metadata.ts";
 import { V2SessionLists } from "./session-lists.ts";
-import { applyStartupChunks } from "./startup-chunks.ts";
+import { applyStartupChunks, startupHistory } from "./startup-chunks.ts";
 import { V2Catalogs } from "./catalogs.ts";
 import { mapAgents } from "./catalog-readers.ts";
 import { Transcript } from "./transcript.ts";
@@ -1617,12 +1617,17 @@ export class OpencodeV2ServerAdapter implements Harness {
       this.#sink?.projectSeeds?.(projects?.projects ?? []);
       this.#sink?.projectAuthority?.("current");
       this.phase?.("v2-project-seeds-published");
+      const budget = {
+        maxRows: this.config.digest?.publishrows ?? 64,
+        budgetMs: this.config.digest?.slicems ?? 8,
+        cpu: this.config.digest?.cpu ?? 0.25,
+      };
       await applyStartupChunks(
         sessions,
-        this.config.digest?.publishrows ?? 64,
+        budget,
         signal,
         (rows) =>
-          this.#index.publicationPacket(() => {
+          this.#index.startupPacket(() => {
             for (const raw of rows) {
               if (!this.#errors.accepts(ids.encode(raw.id))) continue;
               const previous = this.#running.get(raw.id);
@@ -1652,9 +1657,10 @@ export class OpencodeV2ServerAdapter implements Harness {
             }
           }),
       );
+      const hydratedIDs = new Set(sessions.map((session) => session.id));
       for (const sid of new Set([...this.#running.keys(), ...previousShells])) {
         if (!active[sid]) this.#running.delete(sid);
-        if (sessions.some((raw) => raw.id === sid)) continue;
+        if (hydratedIDs.has(sid)) continue;
         const previous = this.#index.getMetadata(ids.encode(sid));
         if (previous) {
           this.#upsert({
@@ -1666,19 +1672,22 @@ export class OpencodeV2ServerAdapter implements Harness {
           });
         }
       }
-      for (const rows of historical) {
-        this.phase?.("v2-historical-publication-start");
-        signal.throwIfAborted();
-        this.#index.publicationPacket(() => {
-          for (const row of rows) {
-            if (
-              this.#errors.accepts(row.id) &&
-              (!row.activity || historicalTerminals.has(row.id))
-            ) this.#merge(row);
-          }
-        });
-        await new Promise<void>((resolve) => setTimeout(resolve, 0));
-      }
+      await applyStartupChunks(
+        startupHistory(historical),
+        budget,
+        signal,
+        (rows) => {
+          this.phase?.("v2-historical-publication-start");
+          this.#index.startupPacket(() => {
+            for (const row of rows) {
+              if (
+                this.#errors.accepts(row.id) &&
+                (!row.activity || historicalTerminals.has(row.id))
+              ) this.#merge(row);
+            }
+          });
+        },
+      );
       this.phase?.("v2-historical-publication-complete");
       // Request ownership still changes when its session metadata read is
       // unavailable or its native location disappears from the loaded inventory.

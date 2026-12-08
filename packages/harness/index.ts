@@ -32,6 +32,10 @@ export class SessionIndex {
   publicationPacket(apply: () => void): void {
     apply();
   }
+  /** A bounded startup packet may share one durable admission in core. */
+  startupPacket(apply: () => void): void {
+    this.publicationPacket(apply);
+  }
   #topologyListeners = new Set<(id: string, parentID?: string) => void>();
   observeTopology(
     listener: (id: string, parentID?: string) => void,

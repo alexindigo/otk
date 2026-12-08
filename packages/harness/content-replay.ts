@@ -198,16 +198,23 @@ export class ContentReplay {
     };
   }
   reset(id?: string): void {
-    for (const [key, session] of this.#sessions) {
-      if (id !== undefined && key !== id) continue;
-      for (const capture of session.captures) {
-        capture.error = "capture-stale";
-        capture.events = [];
-        capture.bytes = 0;
-      }
-      session.captures.clear();
-      this.#sessions.delete(key);
+    if (id !== undefined) {
+      const session = this.#sessions.get(id);
+      if (session) this.#resetSession(id, session);
+      return;
     }
+    for (const [key, session] of this.#sessions) {
+      this.#resetSession(key, session);
+    }
+  }
+  #resetSession(id: string, session: Session): void {
+    for (const capture of session.captures) {
+      capture.error = "capture-stale";
+      capture.events = [];
+      capture.bytes = 0;
+    }
+    session.captures.clear();
+    this.#sessions.delete(id);
   }
   release(id: string): void {
     this.reset(id);

@@ -716,6 +716,9 @@ export class InboxFeature implements FrameSource {
     );
     this.#stops.push(
       index.batchPublications((apply) => this.states.publicationPacket(apply)),
+      index.batchStartupFinishes((entries) =>
+        this.#prepareCatalogFinishes(entries)
+      ),
       index.observeCatalogAdmission((entries) =>
         this.#admitCatalogFinishes(entries)
       ),
@@ -1037,9 +1040,7 @@ export class InboxFeature implements FrameSource {
       ) => [...this.#listedTasks(read())]),
     );
     return {
-      projects: [...this.#projects.values()].sort((a, b) =>
-        a.directory.localeCompare(b.directory)
-      ).map((p) => ({ ...p })),
+      ...this.#publication.shared(),
       tasks: [
         ...(view
           ? directory ? this.#projectTasks(directory, leased) : []
@@ -1093,10 +1094,6 @@ export class InboxFeature implements FrameSource {
             value.kind !== "task" || taskStates.has(value.id)
           ),
       ),
-      pathTemplates: [...this.#templates],
-      discovered: [...this.#discovered],
-      summaries: Object.fromEntries(this.summaries.values),
-      ...(this.#discoveryError ? { discoveryError: this.#discoveryError } : {}),
     };
   }
   baseline(signal?: AbortSignal): Promise<InboxBaseline> {
@@ -1145,6 +1142,19 @@ export class InboxFeature implements FrameSource {
     }
   }
   #admitCatalogFinishes(entries: readonly IndexMetadata[]): void {
+    const prepare = this.#prepareCatalogFinishes(entries);
+    if (!prepare) return;
+    try {
+      this.stores.finishes.db.write(prepare);
+    } catch (error) {
+      if (!(error instanceof StorageFailure)) throw error;
+      // Leave tokens unchanged. The normal row observer reports the failure
+      // after installing the row, which storage recovery can then replay.
+    }
+  }
+  #prepareCatalogFinishes(
+    entries: readonly IndexMetadata[],
+  ): ((tx: StoreWrite) => void) | undefined {
     const finishes = new Map<string, number>();
     for (const entry of entries) {
       const terminal = this.#newFinish(entry);
@@ -1154,24 +1164,18 @@ export class InboxFeature implements FrameSource {
     }
     if (!finishes.size) return;
     const store = this.stores.finishes;
-    try {
-      store.db.write((tx) => {
-        // Expose the committed packet before calling any per-key listener.
-        store.db.afterCommit(tx, () => {
-          for (const [id, terminal] of finishes) {
-            this.#finishes.set(
-              id,
-              Math.max(terminal, this.#finishes.get(id) ?? 0),
-            );
-          }
-        });
-        for (const [id, terminal] of finishes) store.observe(id, terminal, tx);
+    return (tx) => {
+      // Expose the committed packet before calling any per-key listener.
+      store.db.afterCommit(tx, () => {
+        for (const [id, terminal] of finishes) {
+          this.#finishes.set(
+            id,
+            Math.max(terminal, this.#finishes.get(id) ?? 0),
+          );
+        }
       });
-    } catch (error) {
-      if (!(error instanceof StorageFailure)) throw error;
-      // Leave tokens unchanged. The normal row observer reports the failure
-      // after installing the row, which storage recovery can then replay.
-    }
+      for (const [id, terminal] of finishes) store.observe(id, terminal, tx);
+    };
   }
   #observe(
     entry: IndexMetadata,
