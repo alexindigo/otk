@@ -38,3 +38,6 @@
 .otk-takeover-signal {
   margin-block: calc(2 * var(--otk-unit)) var(--space-1);
 }
+.otk-takeover-end.is-compact {
+  flex-shrink: 0;
+}

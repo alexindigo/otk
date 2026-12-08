@@ -4,14 +4,21 @@ import { type Element, Show } from "solid-js";
 import Surface, { SurfaceResponse } from "./Surface.tsx";
 import ContentSlot from "../ContentSlot.tsx";
 import { BoundDisclosure } from "../Disclosure.tsx";
-import type { DisclosureState } from "@otk/client";
+import type { AttentionRequest, DisclosureState, Feedback } from "@otk/client";
+import ComposerNotice from "../ComposerNotice.tsx";
+import OperationFeedback from "../OperationFeedback.tsx";
+import TakeoverHeader, { type TakeoverHeading } from "../TakeoverHeader.tsx";
 
 /**
  * The composer-area surface for approvals and questions: same box as the
  * composer. Collapsed, it keeps only its title and a one-line body.
  */
 export default function Takeover(props: {
-  title(trigger?: Element): Element;
+  request: AttentionRequest;
+  collapsed?: { label: string; controls: Element };
+  heading: () => TakeoverHeading;
+  /** Interactive heading content has a lifetime independent of heading text. */
+  topic?: Element;
   description?(open: () => boolean): Element;
   peek?: () => Element;
   actions?: () => Element;
@@ -19,7 +26,9 @@ export default function Takeover(props: {
   triggerRef?(element: HTMLButtonElement): void;
   focusHome?(): void;
   notice?: () => Element;
-  children: Element;
+  responseFeedback?: Feedback;
+  responseControl?(control: { focus(): void }): void;
+  children?: Element;
 }): Element {
   const response = () => (
     <SurfaceResponse
@@ -36,18 +45,43 @@ export default function Takeover(props: {
     trigger?: () => Element,
     ref?: (element: HTMLElement) => void,
   ) => {
-    const heading = props.title(trigger?.());
+    const heading = (
+      <TakeoverHeader
+        request={props.request}
+        heading={props.heading()}
+        topic={props.topic}
+        trigger={props.collapsed?.controls ?? trigger?.()}
+        compact={!!props.collapsed}
+      />
+    );
     const description = props.description?.(open);
     return (
       <div
         ref={ref}
-        class={["otk-takeover", { "is-noticed": !!props.notice }]}
+        role={props.collapsed ? "region" : undefined}
+        aria-label={props.collapsed?.label}
+        class={["otk-takeover", {
+          "is-noticed": !!(props.responseFeedback || props.notice),
+          "otk-takeover-hidden": !!props.collapsed,
+        }]}
         data-collapsed={open() ? "false" : "true"}
       >
-        <Show when={!!props.notice}>
+        <Show when={!!(props.responseFeedback || props.notice)}>
           {(_present) => (
             <div class="otk-takeover-notice">
-              <ContentSlot content={props.notice} />
+              <Show
+                when={props.responseFeedback}
+                fallback={<ContentSlot content={props.notice} />}
+              >
+                {(feedback) => (
+                  <ComposerNotice>
+                    <OperationFeedback
+                      feedback={feedback()}
+                      control={props.responseControl}
+                    />
+                  </ComposerNotice>
+                )}
+              </Show>
             </div>
           )}
         </Show>
@@ -92,5 +126,8 @@ export default function Takeover(props: {
         {response}
       </BoundDisclosure>
     )
-    : frame(() => true, response);
+    : frame(
+      () => !props.collapsed,
+      () => props.collapsed ? undefined : response(),
+    );
 }

@@ -110,7 +110,21 @@ export interface TranscriptGapState extends CoverageGap {
 
 export type TranscriptPresence = "unknown" | "empty" | "messages";
 
+export function mergeQuestionTurns(
+  retained: MessagePage["questionTurns"],
+  page: Pick<MessagePage, "questionTurns" | "turns">,
+): MessagePage["questionTurns"] {
+  if (!retained?.length) return page.questionTurns;
+  const updated = new Set(Object.keys(page.turns));
+  const turns = [
+    ...retained?.filter(({ turnID }) => !updated.has(turnID)) ?? [],
+    ...page.questionTurns ?? [],
+  ];
+  return turns.length ? turns : undefined;
+}
+
 export interface TranscriptState {
+  questionTurns?: MessagePage["questionTurns"];
   presence: TranscriptPresence;
   /** Last insertion proven by its producing projection publication. */
   insertion?: TranscriptInsertion;
@@ -419,6 +433,7 @@ export function createTranscript(
       projection.boundaries(
         Object.values(page.turns).map((turn) => turn.boundary),
       );
+      draft.questionTurns = mergeQuestionTurns(draft.questionTurns, page);
       if (!draft.latestPrompt || draft.latestPrompt.id === pending.prompt) {
         draft.latestPrompt = page.prompt ?? draft.latestPrompt;
       }
@@ -1197,6 +1212,7 @@ export function createTranscript(
       projection.boundaries(
         Object.values(page.turns).map((turn) => turn.boundary),
       );
+      draft.questionTurns = mergeQuestionTurns(draft.questionTurns, page);
       draft.insertion = insertion(draft.revision + 1) ?? draft.insertion;
       publishGaps(draft);
       draft.info = info;
@@ -1534,6 +1550,7 @@ export function createTranscript(
       draft.load = undefined;
       draft.clock = undefined;
       draft.version = undefined;
+      draft.questionTurns = undefined;
       draft.latestPrompt = undefined;
       // Window lifetime changes do not turn projected local sends into native
       // input. Replace only the native window; pending entries survive it.
@@ -2490,6 +2507,7 @@ export function createTranscript(
             projection.boundaries(
               Object.values(page.turns).map((turn) => turn.boundary),
             );
+            draft.questionTurns = mergeQuestionTurns(draft.questionTurns, page);
             draft.insertion = insertion(draft.revision + 1) ?? draft.insertion;
             const reread = new Set(messages.map(({ id }) => id));
             draft.content = attach({

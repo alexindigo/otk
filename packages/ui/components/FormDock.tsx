@@ -8,18 +8,16 @@ import {
   onSettled,
   Show,
 } from "solid-js";
-import {
-  createForm,
-  createPrimaryAction,
-  forgetForm,
+import { createPrimaryAction, requestRefusal } from "@otk/client";
+import type {
+  FormController,
   requestDisclosureIdentity,
+  RequestResponse,
 } from "@otk/client";
 import PrimaryAction from "./PrimaryAction.tsx";
 import { bindPrimaryAction } from "../state/primary-action.ts";
 import type { FormAnswer, FormRequest } from "@otk/protocol";
-import { solidState } from "../state/binding.ts";
 import Takeover from "./surface/Takeover.tsx";
-import TakeoverHeader from "./TakeoverHeader.tsx";
 import Disclosure, { useDisclosure } from "./Disclosure.tsx";
 import RequestDismiss from "./RequestDismiss.tsx";
 import { bindDirtyInput } from "../state/dirty-input.ts";
@@ -29,8 +27,30 @@ import { ownedAction, useOperationReporter } from "../keyboard/context.tsx";
 import type { TakeoverPorts } from "../registries/shell.ts";
 import "./QuestionDock.css" with { type: "text" };
 import "./FormDock.css" with { type: "text" };
+
+export interface FormDockInputs {
+  form: Readonly<
+    Pick<
+      FormController,
+      | "state"
+      | "derive"
+      | "review"
+      | "set"
+      | "text"
+      | "pick"
+      | "customText"
+      | "addCustom"
+      | "reveal"
+      | "setDeclineFeedback"
+    >
+  >;
+  identity: ReturnType<typeof requestDisclosureIdentity>;
+  response?: RequestResponse;
+  onSettled(): void;
+}
+
 export default function FormDock(
-  props: {
+  props: FormDockInputs & {
     request: FormRequest;
     entities?: import("@otk/client").EntityStateStore;
     connected?: boolean;
@@ -39,16 +59,19 @@ export default function FormDock(
     onCancel(message?: string): Promise<void>;
     onDirty?(dirty: boolean, text?: string): void;
     onDismiss?(): void;
-    retention?: import("@otk/client").RequestLifetimes;
     opened?: TakeoverPorts["opened"];
   },
 ): SolidElement {
-  const form = createForm(props.request, solidState, props.retention);
-  const identity = () =>
-    requestDisclosureIdentity(props.retention?.server, "form", props.request);
+  const form = props.form;
+  const identity = () => props.identity;
   const fold = useDisclosure("takeover", identity);
-  const [pending, setPending] = createSignal(false),
-    [attempted, attempt] = createSignal(false);
+  const [attempted, attempt] = createSignal(false);
+  const response = () => props.response;
+  const pending = () => response()?.state === "sending";
+  const feedbackPending = {
+    kind: "pending",
+    text: "Sending response...",
+  } as const;
   const message = () => form.state.declineFeedback ?? "";
   let alive = true;
   let trigger: HTMLButtonElement | undefined;
@@ -72,21 +95,17 @@ export default function FormDock(
       form.review(false);
       return;
     }
-    setPending(true);
-    const settled = props.retention?.settlement("form", props.request.id);
     try {
       if (cancel) await props.onCancel(feedback);
       else await props.onReply(derived().answer);
-      settled?.();
-      forgetForm(props.request.id);
+      props.onSettled();
       if (alive) props.onDirty?.(false);
     } catch (cause) {
+      if (response()?.state === "refused") return;
       report(cause, {
         actionLabel: "Sending form response",
         target: props.failureTarget,
       });
-    } finally {
-      if (alive) setPending(false);
     }
   };
   const primary = createPrimaryAction({
@@ -131,6 +150,10 @@ export default function FormDock(
         hasContent={() => !pending()}
         layout={(decline) => (
           <Takeover
+            request={props.request}
+            responseFeedback={pending()
+              ? feedbackPending
+              : requestRefusal(response())}
             triggerRef={(button) => trigger = button}
             fold={{ binding: fold, name: "form" }}
             peek={() => (
@@ -138,18 +161,14 @@ export default function FormDock(
                 {derived().active.length} fields need a response
               </p>
             )}
-            title={(trigger) => (
-              <TakeoverHeader
-                request={props.request}
-                entities={props.entities}
-                entityKey={props.request.owner.kind === "session"
-                  ? `session:${props.request.owner.sessionID}`
-                  : `project:${props.request.owner.directory}`}
-                title={props.request.title}
-                where={props.request.directory}
-                trigger={trigger}
-              />
-            )}
+            heading={() => ({
+              entities: props.entities,
+              entityKey: props.request.owner.kind === "session"
+                ? `session:${props.request.owner.sessionID}`
+                : `project:${props.request.owner.directory}`,
+              title: props.request.title,
+              where: props.request.directory,
+            })}
             actions={() => (
               <div class="otk-question-actions">
                 <PrimaryAction
@@ -160,17 +179,7 @@ export default function FormDock(
                   class="otk-pill"
                   onInvoke={() => void answer()}
                 />
-                <Show
-                  when={!pending()}
-                  fallback={
-                    <FeedbackStatus
-                      feedback={{
-                        kind: "pending",
-                        text: "Sending response...",
-                      }}
-                    />
-                  }
-                >
+                <Show when={!pending()}>
                   <Show when={form.state.review}>
                     <button
                       {...tooltip(

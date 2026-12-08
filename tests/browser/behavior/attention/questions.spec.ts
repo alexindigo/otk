@@ -20,6 +20,44 @@ import {
 } from "../../pages/attention.ts";
 
 test.use({ profile: "contract-attention-native" });
+test("attention.question-dismiss-moves-typed-answer-to-composer", {
+  tag: ["@attention", "@composer", "@isolated"],
+}, async ({ isolatedState: state, page }) => {
+  const asking = await seed(state, "Dismiss with an unsent answer");
+  await openSession(state, page, asking.id);
+  await tool(state, "question", { questions: [questions[0]] });
+  await prompt(page, "Ask for an answer");
+  const dock = page.getByRole("region", {
+    name: "Pending question",
+    exact: true,
+  });
+  await dock.getByRole("button", { name: /Type your own answer/ }).click();
+  await dock.locator("textarea[name=question-answer]").fill(
+    "Keep this unsent answer",
+  );
+  await dock.getByRole("button", { name: "Hide", exact: true }).click();
+  await expect(dock.getByRole("button", { name: "Show", exact: true }))
+    .toBeVisible();
+  await expect(dock.getByRole("heading", { name: "Choose the output" }))
+    .toBeVisible();
+  await expectPrompt(promptBox(page), "");
+  await dock.getByRole("button", { name: "Dismiss", exact: true }).click();
+  await expect(dock).toHaveCount(0);
+  await expectPrompt(promptBox(page), "Keep this unsent answer");
+  await expect.poll(async () => {
+    const active = await state.native<Record<string, { type: string }>>(
+      "/session/status",
+    );
+    return active[asking.nativeID]?.type ?? "idle";
+  }).toBe("idle");
+  await sessionStatus(page, asking.id, "idle");
+  await expect(page.getByRole("button", { name: "Stop", exact: true }))
+    .toBeHidden();
+  await state.queue(["New turn received."]);
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await reply(page, asking.id, "New turn received.");
+});
+
 test("attention.question-answer-survives-session-switch", {
   tag: ["@attention", "@isolated"],
 }, async ({ isolatedState: state, page }, info) => {
@@ -119,10 +157,10 @@ test("attention.question-keyboard-multi-custom-confirm-and-real-rejection", {
   await expect(page.locator(".otk-question-options button").first()).not
     .toContainText("1.");
   await expect(
-    page.getByRole("button", { name: "Skip", exact: true }),
-  ).toHaveAccessibleDescription("Question - skip it without answering.");
+    page.getByRole("button", { name: "Dismiss", exact: true }),
+  ).toHaveAccessibleDescription("Dismiss - ends the agent's run");
   await expect(
-    page.getByRole("button", { name: "Dismiss locally", exact: true }),
+    page.getByRole("button", { name: "Hide", exact: true }),
   )
     .toBeVisible();
   await expect(page.locator(".otk-question-actions")).not.toContainText("j/k");
@@ -136,6 +174,14 @@ test("attention.question-keyboard-multi-custom-confirm-and-real-rejection", {
   );
   await expect(page.locator(".otk-prompt")).toBeHidden();
   await tabs.first().click();
+  // A native session update changes the header text without leaving the question.
+  await state.product("session.rename", {
+    sessionID: session.id,
+    title: "Questions updated",
+  });
+  await expect(page.locator(".otk-question-dock .otk-takeover-where"))
+    .toContainText("Questions updated");
+  await expect(tabs.first()).toBeFocused();
   await page.keyboard.press("1");
   await expect(active.locator("button").first()).toHaveAttribute(
     "aria-pressed",
@@ -212,7 +258,7 @@ test("attention.question-keyboard-multi-custom-confirm-and-real-rejection", {
   await prompt(page, "Ask again, to reject");
   await expect(page.locator(".otk-question-dock")).toBeVisible();
   await expect(tabs).toHaveCount(0);
-  await page.getByRole("button", { name: "Skip", exact: true })
+  await page.getByRole("button", { name: "Dismiss", exact: true })
     .click();
   await expect(page.locator(".otk-question-dock")).toHaveCount(0);
   await openLatestWork(page);
