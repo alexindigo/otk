@@ -110,6 +110,9 @@ export const deliveryReadCodec: ProviderReadCodec<"supervision.deliveries"> = {
   },
 };
 export interface ProviderReadOptions {
+  /** A demanded catalog reserves native capacity independent of background reads. */
+  catalog?: true;
+  onAdmitted?(): void;
   optional?: boolean;
   /** The V1 warm-up latch signals consumer demand, not cancellation. */
   warm?: AbortSignal;
@@ -118,6 +121,8 @@ export interface ProviderReadOptions {
   signal?: AbortSignal;
 }
 export interface ProviderReadPort {
+  /** This port signals the first acquired native permit, not just queue entry. */
+  readonly reportsAdmission?: true;
   read<K extends keyof ProviderReadKinds>(
     kind: K,
     input: ProviderReadKinds[K]["input"],

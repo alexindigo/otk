@@ -32,28 +32,41 @@ export class DirectoryCatalogs extends Catalogs {
       ...options,
       contributions: {
         models: {
-          read: (directory, signal, owner, intent, warm) =>
+          read: (directory, signal, owner, intent, warm, onAdmitted) =>
             reads.read("catalog.models", { directory }, {
               owner,
               signal,
               priority: intent === "warm" ? "background" : "user",
               ...(intent === "warm" ? { optional: true } : {}),
               warm,
+              catalog: true,
+              onAdmitted,
             }),
         },
-        project: (directory, signal, owner, intent) =>
+        project: (directory, signal, owner, intent, _, onAdmitted) =>
           reads.read("catalog.project", { directory }, {
             owner,
             signal,
             priority: intent === "warm" ? "background" : "user",
+            catalog: true,
+            onAdmitted,
           }),
-        repository: (directory, signal, owner, intent) =>
+        repository: (directory, signal, owner, intent, _, onAdmitted) =>
           reads.read("catalog.repository", { directory }, {
             owner,
             signal,
             priority: intent === "warm" ? "background" : "user",
+            catalog: true,
+            onAdmitted,
           }),
-        questions: async (directory, signal, owner) => {
+        questions: async (
+          directory,
+          signal,
+          owner,
+          _intent,
+          _promotion,
+          onAdmitted,
+        ) => {
           for (;;) {
             const capture = options.questions?.capture(directory);
             try {
@@ -63,6 +76,7 @@ export class DirectoryCatalogs extends Catalogs {
                 {
                   owner,
                   priority: "attention",
+                  onAdmitted,
                   signal,
                 },
               );

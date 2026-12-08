@@ -6,8 +6,10 @@ import type { NativeReadLane } from "@otk/harness";
 export function digestReadLane(
   lane: NativeReadLane,
   interactive: boolean,
+  catalog = false,
 ): NativeReadLane {
   if (lane === "isolated") return lane;
+  if (catalog && interactive) return "catalog";
   if (!interactive) return "background";
   return lane === "background" ? "interactive" : lane;
 }

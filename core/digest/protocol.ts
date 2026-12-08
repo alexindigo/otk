@@ -18,6 +18,8 @@ export type ProviderReadCommand = {
     priority: ProviderReadOptions["priority"];
     optional?: boolean;
     promotable?: boolean;
+    catalog?: true;
+    reportAdmission?: true;
   };
 }[keyof ProviderReadKinds];
 export type ProviderReadResult = {
@@ -124,6 +126,7 @@ export type FromWorker =
       last: boolean;
     }
     | { t: "native.granted" }
+    | { t: "read.admitted" }
     | {
       t: "projects.evidence";
       evidence: import("@otk/harness").ProjectEvidence;

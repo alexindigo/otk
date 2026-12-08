@@ -62,6 +62,7 @@ type Command = ToWorker extends infer T
   : never;
 /** Serving-isolate transport only. All native and derived SQLite stays in the worker. */
 export class DigestBridge implements DigestPort {
+  readonly reportsAdmission = true;
   #progress: import("@otk/protocol").ProgressFacts[] = [];
   #progressListeners = new Set<
     (values: import("@otk/protocol").ProgressFacts[]) => void
@@ -698,10 +699,16 @@ export class DigestBridge implements DigestPort {
           input,
           priority: options.warm?.aborted ? "user" : options.priority,
           optional: options.warm?.aborted ? undefined : options.optional,
+          ...(options.catalog ? { catalog: true } : {}),
+          ...(options.onAdmitted ? { reportAdmission: true } : {}),
           ...(promotion ? { promotable: true } : {}),
         } as ProviderReadCommand,
         signal,
         (message) => {
+          if (message.t === "read.admitted") {
+            options.onAdmitted?.();
+            return;
+          }
           if (message.t === "read.failure") {
             throw new OperationFailure(
               message.outcome,

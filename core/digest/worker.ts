@@ -72,6 +72,8 @@ const execution = new AsyncLocalStorage<{
   nativeReads?: Record<string, number>;
   headerRows?: { limit: number; rows: number }[];
   publishing?(): void;
+  catalog?: boolean;
+  admitted?(): void;
 }>();
 function wait<T>(readiness: Promise<T>): Promise<T> {
   return execution.getStore()?.turn.wait(readiness) ?? readiness;
@@ -664,18 +666,20 @@ async function start(
           },
           ioWait: nativeWait,
           retryable: sqliteBusy,
-          admission: (signal, lane) => {
+          admission: async (signal, lane) => {
             const context = execution.getStore();
             const interactive = context?.turn.priority === "interactive";
-            return nativeReadsGate.acquire(
+            const release = await nativeReadsGate.acquire(
               signal,
               interactive,
               () =>
                 scheduler!.interruptIO(signal),
-              digestReadLane(lane, interactive),
+              digestReadLane(lane, interactive, context?.catalog),
               context?.promotion,
-              digestReadLane(lane, true),
+              digestReadLane(lane, true, context?.catalog),
             );
+            if (!signal.aborted) context?.admitted?.();
+            return release;
           },
           work: (ms) => execution.getStore()?.turn.charge(ms),
         },
@@ -1149,12 +1153,25 @@ function handle(message: ToWorker): void {
     return;
   }
   let publishing = false;
+  let admitted = false;
+  function signalReadAdmission() {
+    if (admitted || message.t !== "read" || !message.reportAdmission) return;
+    admitted = true;
+    post({ t: "read.admitted", run: run!, id: message.id });
+  }
   const task = requests.run(
     run!,
     message.id,
     (signal, turn, promotion) =>
       execution.run(
-        { signal, turn, promotion, publishing: () => publishing = true },
+        {
+          signal,
+          turn,
+          promotion,
+          publishing: () => publishing = true,
+          catalog: message.t === "read" && message.catalog,
+          admitted: signalReadAdmission,
+        },
         () =>
           sqliteRetry(
             async () => {

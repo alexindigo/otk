@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals } from "@std/assert";
-import { RequestTracker, Rpc } from "@otk/client";
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import { RequestFailure, RequestTracker, Rpc } from "@otk/client";
 import {
+  ascendingID,
+  type DirectoryCatalogKinds,
   OperationFailure,
+  type QuestionRequest,
   type RequestEvent,
   type RequestPolicy,
 } from "@otk/protocol";
@@ -25,8 +28,15 @@ import {
 import { IndexStore, RequestCoordinator, RpcRegistry } from "../../core/mod.ts";
 import { InboxFeature } from "../../core/features/inbox.ts";
 import { StorageRequests } from "../../core/requests/storage.ts";
+import {
+  browserScenarioPath,
+  BrowserV2Native,
+} from "../support/browser-native.ts";
 import { cfg } from "../support/config.ts";
+import { serve } from "../support/http.ts";
+import { nativeFixture } from "../support/native-fixture.ts";
 import { tempDir, test } from "../support/resources.ts";
+import { WsClient } from "../support/ws-client.ts";
 
 declare module "@otk/protocol" {
   interface RpcMethods {
@@ -54,6 +64,142 @@ const recipient = (events: RequestEvent[]) => ({
     signal: new AbortController().signal,
     defer() {},
   },
+});
+
+test("native saturation gate: answer, Send and catalog publication precede background release", async () => {
+  const f = await nativeFixture();
+  const { oc } = f;
+  const held = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>();
+  const asking = await oc.createSession("Needs answer");
+  const background = await oc.createSession("Background transcript");
+  let armed = false;
+  const proxy = serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    async (request) => {
+      const url = new URL(request.url);
+      if (
+        armed && request.method === "GET" &&
+        browserScenarioPath(oc, url.pathname) ===
+          `/session/${background.nativeID}/message`
+      ) {
+        held.resolve();
+        await release.promise;
+      }
+      return await fetch(
+        new Request(oc.url + url.pathname + url.search, request),
+      );
+    },
+  );
+  const app = await f.sidecar({
+    harness: { url: `http://127.0.0.1:${proxy.addr.port}` },
+    requests: { maxpending: 1 },
+  });
+  const actor = new WsClient(app.url), reader = new WsClient(app.url);
+  let transcript: Promise<unknown> | undefined;
+  try {
+    await actor.connect(oc.directory, asking.id);
+    await reader.connect();
+    await actor.wait((frame) =>
+      frame.t === "harness" && frame.state === "connected"
+    );
+    actor.send({ t: "subscribe", sessionID: asking.id });
+    if (oc instanceof BrowserV2Native) {
+      await oc.native.api.session.form.create({
+        sessionID: asking.nativeID,
+        title: "Choose",
+        metadata: { kind: "question" },
+        fields: [{
+          key: "q0",
+          type: "string",
+          options: [{ label: "Yes", value: "yes" }],
+        }],
+      });
+    } else {
+      f.fake.queue({
+        tool: {
+          name: "question",
+          input: {
+            questions: [{
+              header: "Choose",
+              question: "Proceed?",
+              options: [{ label: "Yes", description: "Proceed" }],
+              multiple: false,
+            }],
+          },
+        },
+      }, { chunks: ["Answered."] });
+      await oc.prompt(asking.id, "Ask the question.");
+    }
+    const asked = await actor.wait((frame) =>
+      frame.t === "content" && frame.sessionID === asking.id &&
+      frame.event.op === "question.upsert"
+    );
+    assert(asked.t === "content" && asked.event.op === "question.upsert");
+    armed = true;
+    transcript = reader.rpc("session.messages", { sessionID: background.id });
+    void transcript.catch(() => {});
+    await Promise.race([
+      held.promise,
+      transcript.then(() => {
+        throw new Error("Background completed before the native barrier");
+      }),
+    ]);
+    const refused = await assertRejects(
+      () => actor.rpc("prefs.get", {}),
+      RequestFailure,
+    );
+    assertEquals(refused.failure.code, "request.capacity");
+    const pending = await actor.rpc<QuestionRequest[]>("question.list", {
+      sessionID: asking.id,
+    });
+    assertEquals(pending.length, 1);
+    await actor.rpc("question.reply", {
+      requestID: pending[0].id,
+      answers: [["Yes"]],
+    });
+    await actor.wait((frame) =>
+      frame.t === "content" && frame.sessionID === asking.id &&
+      frame.event.op === "question.remove"
+    );
+    const messageID = ascendingID("msg");
+    f.fake.queue({ chunks: ["Send admitted."] });
+    assertEquals(
+      await actor.rpc("session.outbox.enqueue", {
+        sessionID: asking.id,
+        messageID,
+        mode: "normal",
+        parts: [{ kind: "text", text: "Send under load." }],
+        model: { provider: "fake", model: "scripted" },
+      }),
+      { messageID, state: { phase: "admitted" } },
+    );
+    const kinds = [
+      "skills",
+      "agents",
+      "models",
+      "commands",
+      "project",
+    ] satisfies (keyof DirectoryCatalogKinds)[];
+    const location = { directory: oc.directory, sessionID: asking.id };
+    await actor.rpc("catalogs.watch", location);
+    await actor.rpc("catalogs.demand", {
+      ...location,
+      kinds,
+      intent: "consumer",
+    });
+    for (const kind of kinds) {
+      await actor.wait((frame) =>
+        frame.t === "catalog.chunk" && frame.kind === kind && frame.last
+      );
+    }
+    assert(!reader.frames.some((frame) => frame.t === "request.result"));
+  } finally {
+    release.resolve();
+    await transcript?.catch(() => {});
+    await Promise.all([actor.close(), reader.close()]);
+    await f.stop();
+  }
 });
 
 test("a durable user intent is accepted while background admission is full", async () => {
