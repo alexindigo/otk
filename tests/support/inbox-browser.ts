@@ -2,7 +2,13 @@
 import { fromFileUrl, join } from "@std/path";
 import type { Capabilities, Harness, HarnessSink } from "@otk/harness";
 import type { ContentSession, IndexEntry, Message } from "@otk/protocol";
-import type { OtkDb } from "@otk/store";
+import {
+  OtkDb,
+  permissionMigrations,
+  programsMigrations,
+  projectsMigrations,
+  tasksMigrations,
+} from "@otk/store";
 import { startApplication } from "../../application.ts";
 import { InstanceRegistry } from "../../core/instances.ts";
 import { cfg } from "./config.ts";
@@ -11,6 +17,26 @@ import { fixturePage } from "./message-pages.ts";
 import { copyTree } from "./snapshots.ts";
 
 type FixtureBackend = (owns?: (entry: IndexEntry) => boolean) => Harness;
+type FixtureInitialize = (store: OtkDb, entries: IndexEntry[]) => void;
+
+/** Seed the disposable fixture DB, never the application's writer. */
+export async function seedInboxBrowserFixture(
+  settings: ReturnType<typeof cfg>,
+  initialize: FixtureInitialize,
+  entries: IndexEntry[],
+): Promise<void> {
+  const store = new OtkDb(settings.state.path, [
+    projectsMigrations,
+    programsMigrations,
+    tasksMigrations,
+    permissionMigrations,
+  ], settings.storage);
+  try {
+    await initialize(store, entries);
+  } finally {
+    store.close();
+  }
+}
 
 /** Deterministic external backend through the real shipped core and inbox stores. */
 export async function inboxBrowserFixture(
@@ -18,7 +44,7 @@ export async function inboxBrowserFixture(
   origins: string[] = [],
   messages: Record<string, Message[]> = {},
   assets?: string,
-  initialize?: (store: OtkDb, entries: IndexEntry[]) => void,
+  initialize?: FixtureInitialize,
   setup?: {
     capabilities: Capabilities;
     seed?(entries: IndexEntry[]): void;
@@ -260,7 +286,8 @@ export async function inboxBrowserFixture(
     );
   };
   const instances = setup?.instances?.(backend) ?? standalone();
-  const { id, kind } = instances.default.descriptor;
+  // The instances factory can prepare fixture state used by initialize.
+  if (initialize) await seedInboxBrowserFixture(settings, initialize, entries);
   const app = await startApplication(
     settings,
     instances,
@@ -268,11 +295,6 @@ export async function inboxBrowserFixture(
     {
       environment: setup?.environment,
       programContainers: setup?.programContainers,
-      upgrades: [{
-        owner: id,
-        kind,
-        run: (store) => initialize?.(store, entries),
-      }],
     },
   );
   const stop = app.stop.bind(app);
