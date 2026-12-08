@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 export interface DockerSigning {
   wrapper: string;
+  wrapperVersion?: number;
   open(
     profile: {
       home: string;

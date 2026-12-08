@@ -93,7 +93,7 @@ export default function ProjectLocation(props: {
                     get picker() {
                       return signing.picker;
                     },
-                    pick(value: string) {
+                    pick(value: import("@otk/client").SigningPickerIntent) {
                       void signing.pick(value)?.catch((cause) =>
                         report(cause, {
                           actionLabel: "Saving signing key",

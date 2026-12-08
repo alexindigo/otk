@@ -6,6 +6,7 @@ import type {
   SigningPeer,
   SigningPoolEntry,
   SigningScope,
+  SigningSelection,
   SigningSet,
   SigningSource,
   SigningVolunteer,
@@ -17,7 +18,7 @@ import { createState, type StateFactory } from "./state.ts";
 export const signingDefaultScope: SigningScope = { kind: "default", id: "" };
 
 type Receipt = { revision: number };
-type Change = { value?: string | boolean };
+type Change = { value?: string | boolean | SigningSelection };
 type Option = {
   value: string;
   label: string;
@@ -28,12 +29,16 @@ type Option = {
 export interface SigningPickerView {
   value: string;
   options: readonly Option[];
+  allowed: readonly string[];
+  defaultOptions: readonly Option[];
   effective: string;
   provenance: string;
   pending: boolean;
   inlineDetail: string;
   readonly: boolean;
 }
+
+export type SigningPickerIntent = string | { key: string; checked: boolean };
 
 function signingPickerDetail(
   effective: string,
@@ -130,7 +135,10 @@ export interface Signing {
   receive(frame: ServerFrame): void;
   refresh(): Promise<void>;
   picker(scope: SigningScope): SigningPickerView | undefined;
-  set(scope: SigningScope, value: string): Promise<boolean> | undefined;
+  set(
+    scope: SigningScope,
+    value: SigningPickerIntent,
+  ): Promise<boolean> | undefined;
   volunteer(
     sourceID: string,
     fingerprint: string,
@@ -225,8 +233,10 @@ export function createSigning(ports: SigningPorts): Signing {
     const entry = frame?.policy.find((item) => scopeValue(item.scope) === id);
     if (!frame || !entry) return;
     const pending = state.changes[id];
-    const value = pending?.value as string | undefined ??
-      keyValue(entry.setting);
+    const setting = pending
+      ? pending.value as SigningSelection | "inherit"
+      : entry.setting;
+    const value = keyValue(setting);
     const options: Option[] = [
       {
         value: "inherit",
@@ -234,29 +244,36 @@ export function createSigning(ports: SigningPorts): Signing {
       },
       ...poolOptions(frame),
     ];
-    if (
-      entry.setting !== "inherit" &&
-      !options.some((key) => key.value === keyValue(entry.setting))
-    ) {
-      options.push({
-        value: keyValue(entry.setting),
-        label: keyLabel(entry.setting, frame),
-        unavailable: "This key is no longer in the pool",
-      });
+    const selected = setting === "inherit" ? [] : setting.allowed ?? [setting];
+    for (const ref of selected) {
+      if (!options.some((key) => key.value === keyValue(ref))) {
+        options.push({
+          value: keyValue(ref),
+          label: keyLabel(ref, frame),
+          unavailable: "This key is no longer in the pool",
+        });
+      }
     }
+    const allowed = selected.map(keyValue);
     const desired = entry.desired;
     const key = desired &&
       frame.pool.find((item) => keyValue(item) === keyValue(desired.key));
     const effect = desired
       ? keyLabel(desired.key, frame)
       : "No OTK signing key";
-    const effective = key && !key.online ? `${effect} (offline)` : effect;
+    const count = desired?.key.allowed?.length ?? 1;
+    const label = key && !key.online ? `${effect} (offline)` : effect;
+    const effective = count > 1 ? `${count} keys, default: ${label}` : label;
     const provenance = desired
       ? `In effect: ${sourceName(desired.source, ports.programLabel)}`
       : "In effect: No signing policy";
     return {
       value,
       options,
+      allowed,
+      defaultOptions: options.filter((option) =>
+        allowed.includes(option.value)
+      ),
       effective,
       provenance,
       pending: !!pending,
@@ -267,17 +284,15 @@ export function createSigning(ports: SigningPorts): Signing {
 
   function set(
     scope: SigningScope,
-    value: string,
+    value: SigningPickerIntent,
   ): Promise<boolean> | undefined {
-    const entry = picker(scope);
-    if (!entry || entry.value === value) return;
-    const found = state.frame?.pool.find((key) => keyValue(key) === value);
-    const key = value === "inherit"
-      ? value
-      : found && { holderID: found.holderID, fingerprint: found.fingerprint };
-    if (key) {
-      return change(scopeValue(scope), value, ports.save, { scope, key });
-    }
+    const id = scopeValue(scope);
+    const frame = state.frame;
+    const entry = frame?.policy.find((item) => scopeValue(item.scope) === id);
+    if (!frame || !entry || state.changes[id]) return;
+    const key = signingPickerSelection(entry.setting, frame.pool, value);
+    if (key === undefined) return;
+    return change(id, key, ports.save, { scope, key });
   }
 
   function volunteerTarget(sourceID: string, fingerprint: string): string {
@@ -396,9 +411,50 @@ export function createSigning(ports: SigningPorts): Signing {
   };
 }
 
+export function signingPickerSelection(
+  setting: SigningSelection | "inherit",
+  pool: readonly SigningKeyRef[],
+  intent: SigningPickerIntent,
+): SigningSelection | "inherit" | undefined {
+  const selected = setting === "inherit" ? [] : setting.allowed ?? [setting];
+  if (intent === "inherit") {
+    return setting === "inherit" ? undefined : "inherit";
+  }
+  const value = typeof intent === "string" ? intent : intent.key;
+  const found = pool.find((ref) => keyValue(ref) === value);
+  const included = selected.find((ref) => keyValue(ref) === value);
+  if (typeof intent === "string") {
+    if (
+      !found || keyValue(setting) === intent || (selected.length && !included)
+    ) return;
+    return signingSelectionOf(found, selected.length ? selected : [found]);
+  }
+  if (intent.checked === !!included || (intent.checked && !found)) return;
+  const allowed = intent.checked && found
+    ? [...selected, found]
+    : selected.filter((ref) => keyValue(ref) !== value);
+  if (!allowed.length) return "inherit";
+  const key = allowed.find((ref) => keyValue(ref) === keyValue(setting)) ??
+    allowed[0];
+  return signingSelectionOf(key, allowed);
+}
+
+function signingSelectionOf(
+  primary: SigningKeyRef,
+  allowed: readonly SigningKeyRef[],
+): SigningSelection {
+  function reference(ref: SigningKeyRef): SigningKeyRef {
+    return { holderID: ref.holderID, fingerprint: ref.fingerprint };
+  }
+  const key = reference(primary);
+  return allowed.length === 1
+    ? key
+    : { ...key, allowed: allowed.map(reference) };
+}
+
 export interface ProjectSigning {
   readonly picker: SigningPickerView | undefined;
-  pick(value: string): Promise<boolean> | undefined;
+  pick(value: SigningPickerIntent): Promise<boolean> | undefined;
   refresh(): Promise<void>;
 }
 
@@ -408,7 +464,7 @@ export function bindProjectSigning(
   liveID: () => string | undefined,
 ): ProjectSigning {
   const scope = { kind: "project", id } as const;
-  function pick(value: string) {
+  function pick(value: SigningPickerIntent) {
     if (liveID() === id) return signing.set(scope, value);
   }
   return {

@@ -358,7 +358,7 @@ export default function Shell(
           get picker() {
             return signing.picker;
           },
-          pick(value: string) {
+          pick(value: import("@otk/client").SigningPickerIntent) {
             void signing.pick(value)?.catch(fail);
           },
         },

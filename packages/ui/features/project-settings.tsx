@@ -5,6 +5,7 @@ import type {
   ExecutionEditor,
   ProjectEditor,
   ProjectSettingConflict,
+  SigningPickerIntent,
   SigningPickerView,
 } from "@otk/client";
 import type { ProjectSettingField as ProjectEditField } from "@otk/client";
@@ -40,7 +41,10 @@ export interface ProjectSettingsInput {
   name: string;
   editor?: ProjectEditor;
   execution?: ExecutionEditor;
-  signing?: { readonly picker?: SigningPickerView; pick(value: string): void };
+  signing?: {
+    readonly picker?: SigningPickerView;
+    pick(value: SigningPickerIntent): void;
+  };
   openPrograms?(): void;
 }
 export function registerProjectSettings(dialogs: DialogRegistry): void {

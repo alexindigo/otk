@@ -47,6 +47,7 @@ import {
   installSigning,
   renderGitSigningWrapper,
   signingProcessOwner,
+  signingWrapperVersion,
 } from "@otk/signing";
 import {
   describeContainer,
@@ -123,6 +124,7 @@ export async function start(
       },
       signing: {
         wrapper: renderGitSigningWrapper("container"),
+        wrapperVersion: signingWrapperVersion,
         async open({ home, ...placement }) {
           return signing.open({
             ...placement,
