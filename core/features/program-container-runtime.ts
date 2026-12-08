@@ -103,9 +103,9 @@ export class ProgramContainerRuntime {
     return latest;
   }
 
-  add(profile: Managed): Managed {
+  add(profile: Managed, recorded = false): Managed {
     this.#profiles.set(profile.instance.descriptor.id, profile);
-    profile.instance.container = { status: "stopped" };
+    profile.instance.container = { status: recorded ? "starting" : "stopped" };
     this.#publishPlacement();
     for (const listener of this.#listeners) listener();
     return profile;
