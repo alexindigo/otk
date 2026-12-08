@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { SHIPPED_TEMPLATE } from "@otk/harness-opencode-docker";
+import {
+  resolveDockerConfig,
+  SHIPPED_TEMPLATE,
+} from "@otk/harness-opencode-docker";
 import { describeInstance } from "../../harness-selection.ts";
 import { cfg } from "../support/config.ts";
 
@@ -93,6 +96,7 @@ Deno.test("Docker Other instance descriptor snapshot", () => {
     home: "/operator",
     data: "/operator/data/otk/instances/other",
     releases: "/operator/data/otk/releases",
+    gitConfig: resolveDockerConfig(SHIPPED_TEMPLATE, "other", env).gitConfig,
   };
   assertEquals(
     describeInstance(

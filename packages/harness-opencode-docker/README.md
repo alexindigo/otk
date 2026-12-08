@@ -71,6 +71,34 @@ both sides. `opencode_config`, if set, must name a file inside a mounted
 directory. `env` accepts `KEY=VALUE` strings except reserved HOME, OpenCode
 paths/password, and XDG keys. Use only trusted images and downloads.
 
+### Git configuration
+
+Use `[git_config]` to set Git configuration for a container. Quote each full Git
+key (the dots are part of the key) and use single-line strings for values:
+
+```toml
+[git_config]
+"gpg.ssh.program" = "/usr/bin/ssh-keygen"
+"gpg.ssh.defaultKeyCommand" = ""
+"fetch.prune" = "true"
+```
+
+New launches default to `gpg.format = ssh`,
+`gpg.ssh.program =
+<HOME>/.local/bin/git-ssh-sign`, and that wrapper's
+`--default-key` command to look up the current OTK pool key. OTK never enables
+commit or tag signing by default; the repository or Git command decides whether
+to sign. A request through the OTK wrapper fails if the checkout has no
+effective OTK signing key.
+
+An empty string removes that entry from OTK's configuration so Git can use its
+normal config files. For example, set `"gpg.ssh.program" = ""` to let a repo use
+its own signer path. Git receives the merged settings in `GIT_CONFIG_*`
+variables, which take precedence over repo and user config without editing
+either file. Use `git_config`, not `env`, for these variables. Changed settings
+appear under **Apply template changes**; existing containers keep the old
+settings until recreated. Keep credentials out of `git_config`.
+
 OTK verifies the HTTPS downloads before caching read-only executables under
 `$XDG_DATA_HOME/otk/releases/<opencode>-<claude>/` (`none` if Claude is
 omitted). Private OpenCode data and logins stay in

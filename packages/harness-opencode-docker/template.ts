@@ -2,6 +2,7 @@
 import { join } from "@std/path";
 import { parse } from "@std/toml";
 import type { DockerEnvironment } from "./config.ts";
+import { type GitConfig, validateGitConfig } from "./git-config.ts";
 import { OPENCODE_VERSION, SHIPPED_TEMPLATE } from "./templates.ts";
 
 export interface ReleaseArtifact {
@@ -22,6 +23,7 @@ export interface ContainerTemplate {
   readonly readonly: readonly string[];
   readonly opencode_config?: string;
   readonly env: readonly string[];
+  readonly git_config?: GitConfig;
 }
 
 export type LoadedContainerTemplate =
@@ -52,6 +54,7 @@ const fields = [
   "readonly",
   "opencode_config",
   "env",
+  "git_config",
 ];
 const namePattern = /^[a-z][a-z0-9-]*$/;
 
@@ -109,6 +112,8 @@ function artifact(
 export function validateContainerTemplate(
   value: unknown,
   filename: string,
+  // Private snapshots created before git_config can contain raw Git env.
+  allowLegacyGitEnv = false,
 ): ContainerTemplate {
   const input = table(value, fields, "template");
   const name = text(input.name, "name", namePattern);
@@ -124,6 +129,9 @@ export function validateContainerTemplate(
   for (const entry of env) {
     const key = /^([a-zA-Z_][a-zA-Z0-9_]*)=/.exec(entry)?.[1];
     if (!key) throw new Error("env: expected single-line KEY=VALUE pairs");
+    if (key.startsWith("GIT_CONFIG_") && !allowLegacyGitEnv) {
+      throw new Error(`env: ${key} is reserved; use git_config`);
+    }
     if (reserved.has(key) || keys.has(key)) {
       throw new Error(`env: reserved or duplicate key ${key}`);
     }
@@ -150,6 +158,9 @@ export function validateContainerTemplate(
         ? undefined
         : text(input.opencode_config, "opencode_config"),
     env,
+    ...(input.git_config === undefined
+      ? {}
+      : { git_config: validateGitConfig(input.git_config) }),
   };
 }
 
