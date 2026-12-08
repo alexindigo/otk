@@ -90,12 +90,13 @@ async function begin(page) {
   await onlyMethod(page);
   await button(dialog(page), "Start sign-in").click();
 }
-async function authorize(page) {
+async function authorize(page, callbackHost) {
   const d = dialog(page);
   const pending = page.waitForEvent("popup");
   await d.getByRole("link", { name: "Open sign-in page" }).click();
   const popup = await pending;
   await expect(popup.getByText("Fixture sign-in accepted")).toBeVisible();
+  assert.equal(new URL(popup.url()).hostname, callbackHost);
   await popup.close();
   await expect(d.getByText("Connected", { exact: true })).toBeVisible();
   await button(d, "Done").click();
@@ -118,9 +119,9 @@ try {
       { exact: false },
     ),
   ).toBeVisible();
-  await authorize(one);
+  await authorize(one, "localhost"); // Container's localhost resolves to IPv6.
   await button(dialog(two), "Start sign-in").click();
-  await authorize(two);
+  await authorize(two, "localhost"); // This provider listens only on IPv4.
 
   await changeOfferedMethod(one, "key");
   await rowAction(one, "Fixture Cloud", "Connect another account");
@@ -174,7 +175,7 @@ try {
   await changeOfferedMethod(two, "browser");
   const host = await load(h);
   await begin(host);
-  await authorize(host);
+  await authorize(host, "127.0.0.1");
 
   // Modal abandonment must release the listening port without completing auth.
   await begin(two);
