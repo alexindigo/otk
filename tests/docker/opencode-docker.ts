@@ -13,6 +13,7 @@ import {
   peerVersion,
   type ProgramContainerStatus,
   type ProgramsFrame,
+  type ServerFrame,
   type SigningFrame,
   type SigningKeyRef,
   type TaskRecord,
@@ -46,8 +47,10 @@ import { WsClient } from "../support/ws-client.ts";
 import type { TerminalInfo } from "@otk/protocol";
 import { verifyProviderRelay } from "./provider-relay.ts";
 import { verifyExternalProvider } from "./external-provider.ts";
-import { SidecarTest } from "../support/sidecar.ts";
+import { SidecarTest, sourceSidecarArgs } from "../support/sidecar.ts";
+import { otkEndpoint } from "../support/bound-endpoint.ts";
 import { OpencodeV2Test } from "../support/opencode-v2.ts";
+import { ownedProcess } from "../support/process.ts";
 import { encodeBase64 } from "@std/encoding/base64";
 import { WebSocketPeerTransport } from "../../core/peers/websocket.ts";
 
@@ -1149,6 +1152,214 @@ async function assertOwner(path: string, uid: number) {
     }
   }
 }
+
+function otherStatus(frame: ServerFrame): ProgramContainerStatus | undefined {
+  if (frame.t === "programs") return frame.containerSettings?.status;
+  if (frame.t === "welcome") {
+    return frame.roster?.instances.find(({ id }) => id === "other")
+      ?.container?.status;
+  }
+  if (frame.t === "harness" && frame.target?.id === "other") {
+    return frame.target.container?.status;
+  }
+}
+
+Deno.test("Docker V2 reattach retries temporary registration failure after OTK restart", () =>
+  withResources("Docker V2 registration across OTK restart", async () => {
+    assertEquals(Deno.env.get("OTK_DOCKER_TEST_DISPOSABLE"), "1");
+    const workspaces = join(Deno.env.get("HOME")!, "Projects");
+    await Deno.mkdir(workspaces, { recursive: true });
+    const project = await Deno.makeTempDir({
+      dir: workspaces,
+      prefix: "otk-registration-",
+    });
+    resources().defer(
+      "remove reattach checkout",
+      () => Deno.remove(project, { recursive: true }),
+    );
+    const { app, db, list, name, privateHome } = await dockerSidecar(
+      new FakeLlm(),
+      project,
+    );
+    const first = new WsClient(app.url);
+    await first.connect(project);
+    await first.wait((frame) => otherStatus(frame) === "running");
+    const session = await first.rpc<ContentSession>("session.create", {
+      directory: project,
+      title: "Before OTK restart",
+    });
+    assertEquals(session.owner, "other");
+    await first.close();
+
+    async function inspect() {
+      const [entry] = JSON.parse(await dockerPodman("inspect", name));
+      return {
+        id: entry.Id as string,
+        startedAt: entry.State.StartedAt as string,
+        running: entry.State.Running as boolean,
+      };
+    }
+    const container = await inspect();
+    const { id, startedAt, running } = container;
+    assert(
+      /^[0-9a-f]{64}$/.test(id) && startedAt && running,
+      JSON.stringify(container),
+    );
+    const control = join(dirname(privateHome), "otk");
+    const recordPath = join(control, "service.json");
+    const activePath = join(control, "active-service.json");
+    const recordText = await Deno.readTextFile(recordPath);
+    const record: { id: string; url: string; pid: number; version: string } =
+      JSON.parse(recordText);
+    assert(Number.isSafeInteger(record.pid) && record.pid > 0);
+    const { containerPort } = JSON.parse(
+      await Deno.readTextFile(join(control, "launch.json")),
+    );
+    assert(Number.isInteger(containerPort) && containerPort > 0);
+    const inactive = () =>
+      assertRejects(() => Deno.stat(activePath), Deno.errors.NotFound);
+    const unchanged = async () => {
+      assertEquals(await list(), id);
+      assertEquals(await inspect(), container);
+    };
+
+    // A recorded PID that contradicts the authenticated peer is not transient.
+    await app.restart(async () => {
+      await inactive();
+      await Deno.writeTextFile(
+        recordPath,
+        JSON.stringify({ ...record, pid: record.pid + 1 }),
+      );
+    });
+    const mismatched = new WsClient(app.url);
+    await mismatched.connect(project);
+    const rejected = await mismatched.wait((frame) => {
+      const status = otherStatus(frame);
+      return status === "needs-recovery" || status === "running";
+    });
+    assertEquals(otherStatus(rejected), "needs-recovery", "Wrong PID");
+    await inactive();
+    await unchanged();
+    await mismatched.close();
+    await app.stop();
+    assertEquals(app.process.exitCode, 0, app.log);
+    await Deno.writeTextFile(recordPath, recordText);
+
+    const root = await tempDir("reattach-restart-");
+    const overlay = join(root, "otk.toml");
+    await Deno.writeTextFile(
+      overlay,
+      stringify({
+        server: { host: "127.0.0.1", port: 0 },
+        auth: { type: "none" },
+        state: { path: app.statePath },
+        harness: { type: "opencode-v1", url: "http://127.0.0.1:1", db: "" },
+        log: { level: "info" },
+      }),
+    );
+    const env = Object.fromEntries(
+      Object.entries(Deno.env.toObject()).filter(([key]) =>
+        !key.startsWith("OTK_")
+      ),
+    );
+    const { child, stop } = ownedProcess(
+      Deno.execPath(),
+      [
+        ...sourceSidecarArgs(true).slice(0, -1),
+        fromFileUrl(new URL("./reattach-restart.ts", import.meta.url)),
+        new URL("/api/info", record.url).href,
+        id,
+        `${containerPort}/tcp`,
+      ],
+      {
+        cwd: fromFileUrl(new URL("../../", import.meta.url)),
+        env: { ...env, OTK_CONFIG: overlay, TMPDIR: root },
+        stdio: ["pipe", "pipe", "pipe"],
+      },
+    );
+    let log = "";
+    function recordLog(chunk: Uint8Array) {
+      const text = new TextDecoder().decode(chunk);
+      log += text;
+      Deno.writeTextFileSync(join(root, "restart.log"), text, { append: true });
+    }
+    child.stdout!.on("data", recordLog);
+    child.stderr!.on("data", recordLog);
+    function releaseProbe() {
+      if (!child.stdin!.writableEnded) child.stdin!.end();
+    }
+    let ws: WsClient | undefined;
+    try {
+      const client = new WsClient((await otkEndpoint(child)).origin);
+      ws = client;
+      await client.connect(project);
+      const statusSeen = (wanted: ProgramContainerStatus) =>
+        client.frames.some((frame) => otherStatus(frame) === wanted);
+      const witness = await waitFor(
+        () => ({
+          held: log.includes("Registration retry held after Podman proof"),
+          starting: statusSeen("starting"),
+          recovery: statusSeen("needs-recovery"),
+          running: statusSeen("running"),
+        }),
+        ({ held, starting, recovery, running }) =>
+          (held && starting) || recovery || running,
+      );
+      assert(log.includes("First registration probe returned HTTP 503"), log);
+      assert(!witness.recovery, "HTTP 503 must not publish Needs recovery");
+      assert(
+        !witness.running,
+        "Must not publish Running before registration proof",
+      );
+      assert(witness.held, "Retry must re-prove Podman publication");
+      await inactive();
+      await unchanged();
+      releaseProbe();
+      await client.wait((frame) =>
+        (frame.t === "welcome" &&
+          frame.roster?.instances.some(({ id, status }) =>
+            id === "other" && status === "connected"
+          )) ||
+        (frame.t === "harness" && frame.target?.id === "other" &&
+          frame.target.status === "connected")
+      );
+      assertEquals(statusSeen("running"), true);
+      const active = JSON.parse(await Deno.readTextFile(activePath));
+      assertEquals(active.id, record.id);
+      assertEquals(active.url, record.url);
+      assertEquals(active.version, record.version);
+      assertEquals(active.pid, record.pid);
+      const { session: retained } = await client.rpc<MessagePage>(
+        "session.messages",
+        { sessionID: session.id },
+      );
+      assertEquals(retained.id, session.id);
+      assertEquals(retained.owner, "other");
+      const title = "Same live session after OTK restart";
+      const renamed = await client.rpc<ContentSession>("session.rename", {
+        sessionID: session.id,
+        title,
+      });
+      assertEquals(renamed.id, session.id);
+      assertEquals(renamed.title, title);
+      using native = new DatabaseSync(db, { readOnly: true });
+      assertEquals(
+        native.prepare("SELECT title FROM session_v2 WHERE id = ?")
+          .get(ids.decode(session.id))?.title,
+        title,
+      );
+      assertEquals(statusSeen("needs-recovery"), false);
+      await unchanged();
+      console.log(`Reattached ${id}; same StartedAt=${startedAt} and session`);
+    } finally {
+      releaseProbe();
+      try {
+        await ws?.close();
+      } finally {
+        await stop();
+      }
+    }
+  }));
 
 Deno.test("Other starts on explicit use with live shared config and private retained history", () =>
   withResources("rootless Docker sidecar", async () => {

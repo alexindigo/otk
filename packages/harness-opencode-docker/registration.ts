@@ -2,6 +2,60 @@
 import { dirname } from "@std/path";
 import { setTimeout as delay } from "node:timers/promises";
 import { OPENCODE_VERSION } from "./templates.ts";
+import { verificationCause, VerificationUnavailable } from "./verification.ts";
+
+export class RegistrationMismatch extends Error {}
+
+type Registration = {
+  id: string;
+  url: string;
+  version: string;
+  password: string;
+  pid: number;
+};
+
+async function recordedRegistration(
+  path: string,
+  url: string,
+  password: string,
+): Promise<Registration> {
+  let previous: Registration | null;
+  try {
+    previous = JSON.parse(await Deno.readTextFile(path));
+  } catch (error) {
+    if (
+      error instanceof Deno.errors.NotFound ||
+      error instanceof Deno.errors.IsADirectory || error instanceof SyntaxError
+    ) {
+      throw new RegistrationMismatch(
+        "Missing or malformed container registration",
+      );
+    }
+    throw new VerificationUnavailable(
+      "Cannot read the recorded container registration",
+    );
+  }
+  if (
+    previous?.url !== url || previous?.password !== password ||
+    previous?.version !== OPENCODE_VERSION ||
+    typeof previous?.id !== "string" || !/^[\da-f-]{36}$/.test(previous.id) ||
+    !Number.isSafeInteger(previous.pid) || previous.pid <= 0
+  ) {
+    throw new RegistrationMismatch(
+      "Container registration does not match its launch",
+    );
+  }
+  return previous;
+}
+
+function validVersion(version: unknown): version is string {
+  return typeof version === "string" &&
+    /^\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/.test(version);
+}
+
+function retryableStatus(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500 && status <= 599;
+}
 
 export async function removeFile(path: string): Promise<void> {
   try {
@@ -37,20 +91,15 @@ export async function register(
   timeout: number,
   fetcher: typeof fetch,
   verifyExisting = false,
+  redact: (text: string) => string = (text) => text,
 ): Promise<string> {
   const previous = verifyExisting
-    ? JSON.parse(await Deno.readTextFile(path))
+    ? await recordedRegistration(path, url, password)
     : undefined;
-  if (
-    verifyExisting && (
-      previous?.url !== url || previous?.password !== password ||
-      previous?.version !== OPENCODE_VERSION ||
-      typeof previous?.id !== "string" || !/^[\da-f-]{36}$/.test(previous.id) ||
-      !Number.isSafeInteger(previous?.pid) || previous.pid <= 0
-    )
-  ) throw new Error("Container registration does not match its launch");
   const deadline = performance.now() + timeout;
   const authorization = `Basic ${btoa(`opencode:${password}`)}`;
+  let reason = "probe deadline expired";
+  let cause: Error | undefined;
   while (performance.now() < deadline) {
     signal.throwIfAborted();
     const request = AbortSignal.any([
@@ -59,26 +108,44 @@ export async function register(
         Math.max(1, Math.min(1000, Math.ceil(deadline - performance.now()))),
       ),
     ]);
-    const response = await fetcher(`${url}/api/info`, {
-      headers: { authorization },
-      signal: request,
-      redirect: "error",
-    }).catch(() => undefined);
-    if (response?.ok) {
+    let response: Response | undefined;
+    cause = undefined;
+    try {
+      response = await fetcher(`${url}/api/info`, {
+        headers: { authorization },
+        signal: request,
+        redirect: "error",
+      });
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!request.aborted) cause = verificationCause(error, redact);
+    }
+    if (signal.aborted) {
+      await response?.body?.cancel().catch(() => {});
+      signal.throwIfAborted();
+    }
+    if (!response) {
+      reason = request.aborted ? "probe timed out" : "probe transport failed";
+    } else if (response.ok) {
       const info = await response.json().catch(() => undefined);
+      signal.throwIfAborted();
+      reason = request.aborted ? "probe timed out" : "invalid probe response";
       if (
-        typeof info?.version === "string" && info.version !== OPENCODE_VERSION
+        !request.aborted && typeof info?.version === "string" &&
+        (!previous || validVersion(info.version)) &&
+        info.version !== OPENCODE_VERSION
       ) {
-        throw new Error(`Container opencode must be ${OPENCODE_VERSION}`);
+        throw new RegistrationMismatch(
+          `Container opencode must be ${OPENCODE_VERSION}`,
+        );
       }
       if (
-        info?.version === OPENCODE_VERSION && Number.isSafeInteger(info.pid) &&
-        info.pid > 0
+        !request.aborted && info?.version === OPENCODE_VERSION &&
+        Number.isSafeInteger(info.pid) && info.pid > 0
       ) {
-        signal.throwIfAborted();
-        if (verifyExisting) {
+        if (previous) {
           if (info.pid !== previous.pid) {
-            throw new Error(
+            throw new RegistrationMismatch(
               "Container registration does not match its process",
             );
           }
@@ -97,11 +164,18 @@ export async function register(
         return record;
       }
     } else {
-      await response?.body?.cancel();
+      await response.body?.cancel().catch(() => {});
+      signal.throwIfAborted();
+      reason = `probe returned HTTP ${response.status}`;
       if (
-        verifyExisting && (response?.status === 401 || response?.status === 403)
+        previous && (response.status === 401 || response.status === 403)
       ) {
-        throw new Error("Container did not authenticate its registration");
+        throw new RegistrationMismatch(
+          "Container did not authenticate its registration",
+        );
+      }
+      if (previous && !retryableStatus(response.status)) {
+        throw new Error(`Container registration ${reason}`);
       }
     }
     await delay(
@@ -110,5 +184,11 @@ export async function register(
       { signal },
     );
   }
-  throw new Error(`Timed out waiting for opencode at ${url}/api/info`);
+  signal.throwIfAborted();
+  throw new VerificationUnavailable(
+    `Timed out waiting for container registration: ${reason}${
+      cause ? ` (${cause.message})` : ""
+    }`,
+    { cause },
+  );
 }
