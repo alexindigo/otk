@@ -9,6 +9,7 @@ import type { SessionActionsRequestReceipts } from "./capabilities/session-actio
 import type { ProjectEditRequestReceipts } from "./project-edit.ts";
 import type { TerminalRequestReceipts } from "./terminals.ts";
 import { isSessionID } from "./session-id.ts";
+import type { ModelRef } from "./content.ts";
 /** Additive request services. Wire composition selects these at activation. */
 export interface RequestWindow {
   id: string;
@@ -54,6 +55,13 @@ export interface FailureTarget {
 }
 /** Producer-selected public facts, never request bodies or raw exception data. */
 export interface FailureFacts {
+  /** A retained helper result reports that native model resolution failed. */
+  helperStart?: {
+    model: ModelRef;
+    agent?: string;
+    /** Optional catalog display label projected at delivery; not model availability. */
+    modelLabel?: string;
+  };
   /** This diagnostic belongs to the harness's terminal run verdict, not a request or read. */
   runVerdict?: true;
   /** Opaque action identity, resolved through the selected description registry. */

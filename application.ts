@@ -88,6 +88,7 @@ import {
 import { PermissionFeature } from "./core/features/approvals.ts";
 import { RequestAttention } from "./core/features/request-attention.ts";
 import { HeldTranscriptWindow } from "./core/features/held-transcripts.ts";
+import { HelperStartLabels } from "./core/features/helper-start-labels.ts";
 import { registerDigests } from "./core/features/digests.ts";
 import { NavigationDefault } from "./core/features/navigation-default.ts";
 import { registerProjectEdit } from "./core/features/project-edit.ts";
@@ -233,6 +234,25 @@ export async function startApplication(
     options.phase?.("reference-upgrades-complete");
     const pluginStorage = new PluginStore(store);
     const catalogSnapshots = new CatalogSnapshots(store);
+    const helperStartLabels = new HelperStartLabels(
+      ({ provider, model }, scope) => {
+        try {
+          const active = [...instances.values()]
+            .filter((instance) => instance.publication().active())
+            .map((instance) => instance.descriptor.id);
+          return catalogSnapshots.modelLabel(
+            active,
+            scope.instance,
+            scope.directory,
+            provider,
+            model,
+          );
+        } catch (error) {
+          // An optional name must not block delivery of the original failure.
+          diagnostic("warn", "helper-start model label", error);
+        }
+      },
+    );
     const installStorage = (owner: typeof instance) => {
       owner.harness.storage?.(pluginStorage.scopeInstance(owner.descriptor));
       const id = owner.descriptor.id;
@@ -440,6 +460,7 @@ export async function startApplication(
       (roots) =>
         index.upsertCatalog(roots.filter(({ id }) => !index.getMetadata(id))),
       heldTranscripts,
+      helperStartLabels,
     );
     registerSessionActions(
       rpc,
@@ -622,6 +643,7 @@ export async function startApplication(
       sources,
       requestHandles,
       heldTranscripts,
+      helperStartLabels,
       bindRequestEffects: (coordinator, principal) =>
         promptLedger.start(coordinator, principal),
       wakeRequestEffects: (harnessID, generation) =>

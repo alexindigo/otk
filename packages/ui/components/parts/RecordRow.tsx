@@ -11,6 +11,7 @@ import Blocks from "../Blocks.tsx";
 import { TreeItem, TreeNode } from "../Tree.tsx";
 import Icon from "../Icon.tsx";
 import {
+  recordRowHeading,
   unknownPartHasPreview,
   unknownPartPreview,
   unknownPartSource,
@@ -26,7 +27,7 @@ import { BoundDisclosure, useDisclosure } from "../Disclosure.tsx";
 export function RecordRow(props: PartProps): import("solid-js").Element {
   const session = useOptionalSessionPorts();
   const identity = useContentIdentity();
-  const failure = () => recordFailure(props.part, identity);
+  const failure = () => recordFailure(props.part, identity, session);
   const activity = () =>
     props.part.kind === "external" ? props.part.activity : undefined;
   const identify = transcriptDisclosureIdentity();
@@ -54,11 +55,13 @@ export function RecordRow(props: PartProps): import("solid-js").Element {
   const preview = createMemo(() =>
     expanded() ? unknownPartPreview(props.part) : undefined
   );
-  const label = () => {
-    const title = props.row?.label ?? activity()?.title ??
-      `Unsupported part: ${name()}`;
-    return title;
-  };
+  const headingFacts = () =>
+    recordRowHeading(
+      props.part,
+      `Unsupported part: ${name()}`,
+      props.row?.label,
+    );
+  const label = () => headingFacts().label;
   // A state already presented by the heading or a parameter is not repeated.
   const state = () => {
     const value = activity()?.state?.label;
@@ -81,13 +84,14 @@ export function RecordRow(props: PartProps): import("solid-js").Element {
         {label()}
       </span>
       <Show
-        when={activity()?.detail && activity()?.detail !== failure()?.reason}
+        when={headingFacts().detail &&
+          headingFacts().detail !== failure()?.reason}
       >
         <span
           class="otk-tool-brief otk-control-label"
-          title={activity()?.detail}
+          title={headingFacts().detail}
         >
-          {activity()?.detail}
+          {headingFacts().detail}
         </span>
       </Show>
     </>
