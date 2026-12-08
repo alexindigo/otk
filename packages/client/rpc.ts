@@ -199,7 +199,7 @@ export class Rpc {
       );
     } catch (cause) {
       const failure = new RequestFailure({
-        code: "request.capacity",
+        code: "request.payload-too-large",
         retry: "new-intent",
         diagnosticID: randomID(),
         facts: this.requests.failureFacts(method, params, options),

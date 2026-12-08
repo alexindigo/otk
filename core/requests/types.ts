@@ -29,6 +29,8 @@ export interface RpcExecutionPolicy<P, R> {
   priority?: "ordinary" | "interrupt";
   // Native-validated metadata still commits locally, but is not offline-local.
   kind: "read" | "local" | "prepared-local" | "native" | "lease";
+  /** A read or lease required for foreground controls, not speculative work. */
+  foreground?: true;
   /** Feature-owned semantic ordering through readiness; independent intents omit it. */
   ordering?: "target";
   /** The feature can resolve a lost effect response by native identity. */

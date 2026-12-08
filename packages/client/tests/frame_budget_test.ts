@@ -7,6 +7,7 @@ import {
   replyRequest,
 } from "../../../tests/support/request-wire.ts";
 import type { PromptPart } from "@otk/protocol";
+import { presentFailure } from "../failure-features.ts";
 
 Deno.test("RPC rejects an oversized total before sending and releases the pending request", async () => {
   let sent = 0;
@@ -35,7 +36,11 @@ Deno.test("RPC rejects an oversized total before sending and releases the pendin
         }),
       RequestFailure,
     );
-    assertEquals(failure.failure.code, "request.capacity");
+    assertEquals(failure.failure.code, "request.payload-too-large");
+    assertEquals(
+      presentFailure(failure.failure).failure?.reason,
+      "This message is too large to send",
+    );
     assertEquals(sent, 0);
     const next = rpc.call("session.prompt", {
       sessionID: "budget",

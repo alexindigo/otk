@@ -138,6 +138,10 @@ export function createFailurePresenter(): FailurePresenter {
     ["request.capacity"],
     "The server is busy. Try again when pending work finishes",
   );
+  contribute(
+    ["request.payload-too-large"],
+    "This message is too large to send",
+  );
   return presenter;
 }
 const shipped = createFailurePresenter();

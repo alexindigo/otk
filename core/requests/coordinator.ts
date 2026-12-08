@@ -3,6 +3,7 @@ import {
   canonicalRequest,
   createRequestMetadata,
   isCancellation,
+  MAX_CLIENT_FRAME_BYTES,
   OperationFailure,
   requestFingerprint,
   requestRef,
@@ -26,6 +27,11 @@ import type {
   RpcExecutionPolicy,
 } from "./types.ts";
 import { ExecutionFailure, publicFailure } from "./failures.ts";
+import {
+  admitBackgroundRead,
+  type RequestLane,
+  requestLane,
+} from "./admission.ts";
 import {
   NativeReadinessPending,
   RoutedHarnessFailure,
@@ -51,6 +57,7 @@ interface Entry {
   record: RequestRecord;
   ref: RequestRef;
   policy: RpcExecutionPolicy<never, unknown>;
+  lane: RequestLane;
   prepared?: PreparedRequest;
   controller: AbortController;
   recipients: Map<RequestRecipient, RequestRef>;
@@ -348,6 +355,7 @@ export class RequestCoordinator {
             | undefined,
         },
         policy,
+        lane: requestLane(policy),
         controller: new AbortController(),
         recipients: new Map(),
         bytes: 0,
@@ -625,13 +633,16 @@ export class RequestCoordinator {
       }
       const canonical = canonicalRequest(control.params);
       const size = new TextEncoder().encode(canonical).byteLength;
-      if (size > this.options.policy.inputbytes) {
+      const lane = requestLane(prepared.execution);
+      if (lane === "background") {
+        admitBackgroundRead(lane, size > this.options.policy.inputbytes);
+      } else if (size >= MAX_CLIENT_FRAME_BYTES) {
         throw new ExecutionFailure({
-          code: "request.capacity",
-          retry: "same-intent",
+          code: "request.payload-too-large",
+          retry: "new-intent",
         });
       }
-      admission = this.#admission(principal, ref.clientID);
+      admission = this.#admission(principal, ref.clientID, lane);
       const [fingerprint] = await Promise.all([
         (this.options.fingerprint ?? requestFingerprint)(canonical),
         admission.ready,
@@ -646,21 +657,24 @@ export class RequestCoordinator {
           old.window_id !== ref.window ||
           (old.origin ?? undefined) !== ref.origin)
       ) throw new ExecutionFailure({ code: "request.conflict", retry: "none" });
-      if (!old || !terminal(old) && old.dispatched_at === null) {
-        const retained = [...this.#entries.values()].filter((entry) =>
-          entry.record.principal === principal
-        ).reduce((total, entry) => total + entry.bytes, 0);
-        const previousBytes = this.#entries.get(identity(key))?.bytes ?? 0;
-        if (
-          !old && this.options.receipts.activeCount(principal) >=
-              this.options.policy.maxpending ||
-          retained - previousBytes + size > this.options.policy.inputbytes
-        ) {
-          throw new ExecutionFailure({
-            code: "request.capacity",
-            retry: "same-intent",
-          });
+      if (
+        lane === "background" &&
+        (!old || !terminal(old) && old.dispatched_at === null)
+      ) {
+        let retained = 0, active = 0;
+        for (const entry of this.#entries.values()) {
+          if (
+            entry.lane !== "background" || entry.record.principal !== principal
+          ) continue;
+          retained += entry.bytes;
+          if (!terminal(entry.record)) active++;
         }
+        const previousBytes = this.#entries.get(identity(key))?.bytes ?? 0;
+        admitBackgroundRead(
+          lane,
+          !old && active >= this.options.policy.maxpending ||
+            retained - previousBytes + size > this.options.policy.inputbytes,
+        );
       }
       const now = this.#now(),
         window = this.options.receipts.windowInfo(ref.window);
@@ -735,8 +749,8 @@ export class RequestCoordinator {
       admission?.release();
     }
   }
-  #admission(principal: string, clientID: string) {
-    const key = JSON.stringify([principal, clientID]);
+  #admission(principal: string, clientID: string, lane: RequestLane) {
+    const key = JSON.stringify([principal, clientID, lane]);
     const ready = this.#admissions.get(key) ?? Promise.resolve();
     const released = Promise.withResolvers<void>();
     const tail = ready.then(() => released.promise);

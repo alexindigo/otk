@@ -655,7 +655,7 @@ export class Connections {
           checkClientFrameSize(event.data);
         } catch (cause) {
           const failure = new ExecutionFailure({
-            code: "request.capacity",
+            code: "request.payload-too-large",
             retry: "new-intent",
           });
           failure.cause = cause;

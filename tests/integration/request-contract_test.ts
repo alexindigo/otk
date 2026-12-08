@@ -24,6 +24,7 @@ import {
 } from "@otk/store";
 import { IndexStore, RequestCoordinator, RpcRegistry } from "../../core/mod.ts";
 import { InboxFeature } from "../../core/features/inbox.ts";
+import { StorageRequests } from "../../core/requests/storage.ts";
 import { cfg } from "../support/config.ts";
 import { tempDir, test } from "../support/resources.ts";
 
@@ -53,6 +54,86 @@ const recipient = (events: RequestEvent[]) => ({
     signal: new AbortController().signal,
     defer() {},
   },
+});
+
+test("a durable user intent is accepted while background admission is full", async () => {
+  const db = new OtkDb(await tempDir("action-lane-"), [requestsMigrations], {
+    busyms: 5000,
+  });
+  const durable = new Requests(db);
+  const registry = new RpcRegistry({} as Harness, db);
+  const held = Promise.withResolvers<string>();
+  const complete = Promise.withResolvers<void>();
+  registry.register("probe.read", {
+    params: (p) => String(p.value),
+    execution: {
+      kind: "read",
+      scope: () => ({}),
+      receipt: () => undefined,
+      recover: () => Promise.resolve({ state: "reload" }),
+    },
+    handler: () => held.promise,
+  });
+  registry.register("probe.native", {
+    params: (p) => String(p.value),
+    execution: {
+      kind: "native",
+      scope: () => ({}),
+      receipt: () => undefined,
+      recover: () => Promise.resolve({ state: "complete", result: null }),
+    },
+    handler: async (ctx) => {
+      await ctx.execution?.beforeEffect();
+      complete.resolve();
+      return null;
+    },
+  });
+  const coordinator = new RequestCoordinator({
+    registry,
+    receipts: new StorageRequests(durable),
+    policy: { ...policy, maxpending: 1, inputbytes: 32 },
+  });
+  await coordinator.start();
+  const events: RequestEvent[] = [], to = recipient(events);
+  const ref = {
+    id: crypto.randomUUID(),
+    clientID: crypto.randomUUID(),
+    key: crypto.randomUUID(),
+    window: coordinator.window().id,
+  };
+  try {
+    await coordinator.accept("u", {
+      t: "request",
+      ref,
+      method: "probe.read",
+      params: { value: "1234567890" },
+    }, to);
+    assertEquals(events[0].t, "request.accepted");
+    const action = { ...ref, key: crypto.randomUUID() };
+    await coordinator.accept("u", {
+      t: "request",
+      ref: action,
+      method: "probe.native",
+      params: { value: "answer" },
+    }, to);
+    assert(
+      events.some((event) =>
+        event.t === "request.accepted" && event.ref.key === action.key
+      ),
+    );
+    assert(
+      durable.get({
+        principal: "u",
+        client_id: action.clientID,
+        intent_key: action.key,
+      }),
+    );
+    await complete.promise;
+  } finally {
+    held.resolve("done");
+    await coordinator.stop();
+    db.close();
+  }
 });
 
 test("fenced native ambiguity survives disconnect and coordinator restart without redispatch", async () => {

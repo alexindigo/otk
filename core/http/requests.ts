@@ -7,12 +7,15 @@ import type {
   RequestRecipient,
 } from "../requests/coordinator.ts";
 import { VolatileRequests } from "../requests/volatile.ts";
+import { admitBackgroundRead, requestLane } from "../requests/admission.ts";
+import { ExecutionFailure } from "../requests/failures.ts";
 
 interface Secret {
   hash: string;
   expires: number;
   principal: string;
   ref: RequestRef;
+  background: boolean;
 }
 export interface HttpRequestOptions
   extends Omit<CoordinatorOptions, "receipts" | "bootstrap" | "fingerprint"> {
@@ -116,16 +119,24 @@ export class HttpRequestAdapter {
     }
     const now = (this.options.clock ?? Date.now)();
     if (!previous) {
+      const policy = this.options.registry.policy(method);
+      const lane = policy ? requestLane(policy) : "background";
+      let retained = 0;
       for (const [key, value] of this.#secrets) {
         if (this.#expired(value, now)) this.#secrets.delete(key);
+        else if (value.background) retained++;
       }
-      if (this.#secrets.size >= this.options.policy.maxpending) {
+      try {
+        if (lane === "background") {
+          admitBackgroundRead(lane, retained >= this.options.policy.maxpending);
+        }
+      } catch (error) {
+        if (!(error instanceof ExecutionFailure)) throw error;
         return Response.json({
           t: "request.rejected",
           ref,
           error: {
-            code: "request.capacity",
-            retry: "same-intent",
+            ...error.failure,
             diagnosticID: crypto.randomUUID(),
           },
         }, { status: 429, headers });
@@ -134,6 +145,7 @@ export class HttpRequestAdapter {
         hash,
         principal: origin,
         ref,
+        background: lane === "background",
         expires: now + this.options.policy.windowms +
           this.options.policy.retentionms,
       });

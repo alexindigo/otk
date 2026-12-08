@@ -27,9 +27,13 @@ export function assertUncontestedRecovery(
 type Scope<P> = RpcExecutionPolicy<P, never>["scope"];
 
 /** Read results are always reacquired from their owner, never persisted. */
-export function readExecution<P, R>(scope: Scope<P>): RpcExecutionPolicy<P, R> {
+export function readExecution<P, R>(
+  scope: Scope<P>,
+  foreground?: true,
+): RpcExecutionPolicy<P, R> {
   return {
     kind: "read",
+    ...(foreground ? { foreground } : {}),
     scope,
     receipt: () => undefined,
     recover: () => Promise.resolve({ state: "reload" }),

@@ -24,7 +24,7 @@ export function register(
     rejected = completionReceipt("question-rejected");
   rpc.register("question.list", {
     legacyCapability: "questions",
-    execution: readExecution((id: string) => ({ sessionID: id })),
+    execution: readExecution((id: string) => ({ sessionID: id }), true),
     params: (p) => sessionID(p)!,
     handler: async (ctx, id) => {
       const target = ctx.sessionTarget(id);
