@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { appendFile } from "node:fs/promises";
+import { basename, join } from "node:path";
+import type { Page } from "@playwright/test";
+import type { RequestRef, ServerFrame } from "@otk/protocol";
 import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
-import { openSession } from "../../fixtures/wire.ts";
+import { openSession, wire } from "../../fixtures/wire.ts";
 import {
   openWork,
   prompt,
@@ -172,4 +176,237 @@ test("sessions.real-task-progress-helper-parent-history-and-draft", {
   );
   await parent.click();
   await expectPrompt(promptBox(page), "Unsent parent work");
+});
+
+function occupyReadBudget(page: Page, sessionID: string, protocol: number) {
+  // A second client of the same sidecar, not a replacement for the app socket.
+  return page.evaluateHandle(({ protocol, sessionID }) => {
+    const socket = new WebSocket(
+      location.origin.replace(/^http/, "ws") + "/api/ws",
+    );
+    const clientID = crypto.randomUUID();
+    let read: RequestRef | undefined;
+    let phase: "opening" | "requested" | "retry" | "running" | "settled" =
+      "opening";
+    const request = (window: string, method: string, params: unknown) => {
+      const ref = {
+        id: crypto.randomUUID(),
+        key: crypto.randomUUID(),
+        clientID,
+        window,
+      };
+      socket.send(JSON.stringify({ t: "request", ref, method, params }));
+      return ref;
+    };
+    function startRead(window: string) {
+      read = request(window, "session.messages", { sessionID });
+      phase = "requested";
+    }
+    socket.addEventListener("open", () => {
+      socket.send(JSON.stringify({ t: "hello", protocol }));
+    });
+    socket.addEventListener("message", ({ data }) => {
+      const frame: ServerFrame = JSON.parse(data);
+      if (frame.t === "welcome") {
+        startRead(frame.requests.window.id);
+      } else if (frame.t === "ping") {
+        socket.send(JSON.stringify({ t: "pong" }));
+      } else if (
+        frame.t === "request.accepted" && frame.ref.key === read?.key
+      ) {
+        phase = "running";
+      } else if (
+        (frame.t === "request.rejected" || frame.t === "request.result") &&
+        frame.ref.key === read?.key
+      ) {
+        phase = frame.t === "request.rejected" &&
+            frame.error.code === "request.capacity"
+          ? "retry"
+          : "settled";
+      }
+    });
+    function probe() {
+      if (
+        !read || phase !== "running" || socket.readyState !== WebSocket.OPEN
+      ) {
+        throw Error("The background read is not in flight");
+      }
+      const ref = request(read.window, "prefs.get", {});
+      return new Promise<string>((resolve, reject) => {
+        function receive({ data }: MessageEvent) {
+          const frame: ServerFrame = JSON.parse(data);
+          if (
+            (frame.t === "request.rejected" || frame.t === "request.result") &&
+            frame.ref.key === ref.key
+          ) {
+            socket.removeEventListener("message", receive);
+            resolve(
+              frame.t === "request.rejected" ? frame.error.code : "admitted",
+            );
+          }
+        }
+        socket.addEventListener("message", receive);
+        socket.addEventListener(
+          "close",
+          () => reject(Error("Read socket closed before capacity probe")),
+          { once: true },
+        );
+      });
+    }
+    function acquire() {
+      // Startup reads can occupy the slot before this test has established
+      // its load. Retry just those refused attempts, never a settled read.
+      if (phase === "retry" && read) startRead(read.window);
+      return phase;
+    }
+    return { acquire, probe, status: () => phase, close: () => socket.close() };
+  }, { protocol, sessionID });
+}
+
+test.describe("helper opening under server admission pressure", () => {
+  test.use({ profile: "held-native-lanes" });
+  test("sessions.open-helper-with-full-read-budget", {
+    tag: ["@sessions", "@isolated", "@load"],
+  }, async ({ isolatedState: state, page }, info) => {
+    test.setTimeout(120_000);
+    const frames = await wire(page);
+    await state.product("prefs.set", { key: "expandDelegation", value: true });
+    const root = await state.native<{ id: string }>("/session", "POST", {
+      title: "Navigation parent",
+    });
+    const background = await state.native<{ id: string; nativeID: string }>(
+      "/session",
+      "POST",
+      { title: "Unrelated transcript" },
+    );
+    await page.setViewportSize({ width: 1280, height: 1000 });
+    await openSession(state, page, root.id);
+    const label = "Inspect under load";
+    await state.controller.call("queueScript", {
+      lease: state.lease.lease,
+      chunks: [],
+      tool: {
+        name: "task",
+        input: {
+          subagent_type: "general",
+          description: label,
+          prompt: "Run the navigation probe",
+        },
+      },
+    });
+    await state.queue(["The exact helper's reply."]);
+    await state.queue(["Delegation finished."]);
+    await prompt(page, "Delegate navigation probe");
+    await expect(page.locator(".otk-messages")).toContainText(
+      "Delegation finished.",
+    );
+    await openWork(
+      page.locator('.otk-messages [data-role="assistant"]').filter({
+        hasText: "Delegation finished.",
+      }),
+    );
+    const open = page.getByRole("button", {
+      name: `Open helper session: ${label}`,
+      exact: true,
+    });
+    await expect(open).toBeVisible();
+    const children = await state.native<{ id: string }[]>(
+      `/session/${root.id}/children`,
+    );
+    expect(children).toHaveLength(1);
+    const helper = state.sessionID(children[0].id);
+
+    const stack = state.controller.info!;
+    const identity = basename(stack.statePath!).replace(/^otk-/, "");
+    // Use the isolated overlay on restart, after the browser has the parent
+    // transcript. The limit of one is for the deliberate contention below.
+    await appendFile(
+      join(stack.root, `sidecar-${identity}.toml`),
+      "\n[requests]\nmaxpending = 1\n",
+    );
+    const welcomes = () =>
+      frames.received.filter((frame) => frame.t === "welcome").length;
+    const previousWelcomes = welcomes();
+    const previousFrames = frames.received.length;
+    await state.controller.call("restart", {
+      lease: state.lease.lease,
+      target: "sidecar",
+    });
+    await expect.poll(welcomes).toBeGreaterThan(previousWelcomes);
+    await expect.poll(() =>
+      frames.received.slice(previousFrames).reverse().find((frame) =>
+        frame.t === "harness"
+      )?.state
+    ).toBe("connected");
+    // Use the public wire version of the just-accepted application connection.
+    const protocol = frames.received.slice(previousFrames).reverse().find(
+      (frame) => frame.t === "welcome",
+    )?.protocol;
+    if (typeof protocol !== "number") throw Error("Missing welcome protocol");
+    await expect(open).toBeVisible();
+    await expect.poll(() =>
+      state.product("prefs.get", {}).then(() => true, () => false)
+    ).toBe(true);
+
+    const control = (action: "hold" | "release") =>
+      state.controller.call("scenario", {
+        lease: state.lease.lease,
+        action,
+        target: "native-digest",
+        sessionID: background.nativeID,
+      });
+    const held = async () =>
+      (await state.observe<{
+        transport: { path: string; pending: boolean } | null;
+      }>()).transport;
+    const failedOpen = page.getByText(/The requested view did not open/);
+    await control("hold");
+    let reader: Awaited<ReturnType<typeof occupyReadBudget>> | undefined;
+    try {
+      reader = await occupyReadBudget(page, background.id, protocol);
+      await expect.poll(() => reader!.evaluate(({ acquire }) => acquire()))
+        .toBe("running");
+      await expect.poll(held).toMatchObject({ pending: true });
+      const refused = await reader.evaluate(({ probe }) => probe());
+      expect(refused).toBe("request.capacity");
+      await info.attach("occupied-read-budget", {
+        body: JSON.stringify({ refused, held: await held() }),
+        contentType: "application/json",
+      });
+      await open.click();
+      const trail = page.getByRole("navigation", { name: "Task sessions" });
+      const current = trail.locator('[aria-current="page"]').filter({
+        hasText: label,
+      });
+      await expect.poll(async () => {
+        if (await failedOpen.isVisible()) return "failed-open notice";
+        return await current.isVisible() ? "exact helper" : "not shown";
+      }).toBe("exact helper");
+      await expect(page).toHaveURL(`${state.url}/#/local/${root.id}/${helper}`);
+      await expect(page.getByRole("region", {
+        name: "Transcript",
+        exact: true,
+      })).toBeVisible();
+      await expect(failedOpen).toHaveCount(0);
+      await expect.poll(() => {
+        const selection = frames.sent.find(({ frame }) =>
+          frame.method === "tasks.destination" &&
+          frame.params?.sessionID === helper
+        );
+        const terminal = selection &&
+          frames.received.find((frame) =>
+            frame.ref?.key === selection.frame.ref?.key &&
+            (frame.t === "request.result" || frame.t === "request.rejected")
+          );
+        return terminal && { t: terminal.t, outcome: terminal.outcome };
+      }).toMatchObject({ t: "request.result", outcome: { ok: true } });
+      expect(await held()).toMatchObject({ pending: true });
+      expect(await reader.evaluate(({ status }) => status())).toBe("running");
+    } finally {
+      await control("release");
+      await reader?.evaluate(({ close }) => close());
+      await reader?.dispose();
+    }
+    await expect(failedOpen).toHaveCount(0);
+  });
 });

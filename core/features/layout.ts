@@ -32,9 +32,10 @@ export function register(
 ): void {
   if (navigation) {
     rpc.register("navigation.default", {
-      execution: readExecution((p: { directory: string }) => ({
-        directory: p.directory,
-      })),
+      execution: readExecution(
+        (p: { directory: string }) => ({ directory: p.directory }),
+        true,
+      ),
       params: (p) => ({
         directory: projectPath(text(p, "directory")!),
         preferred: sessionID(p, "preferred", true),

@@ -65,6 +65,10 @@ import { TerminalHost } from "../../../core/terminals/host.ts";
 import { registerTaskImages } from "../../../core/features/task-images.ts";
 import { SigningPeers } from "../../../core/peers/pool.ts";
 import { WebSocketPeerTransport } from "../../../core/peers/websocket.ts";
+import {
+  admissionClass,
+  requestLane,
+} from "../../../core/requests/admission.ts";
 
 const programMethods = [
   "programs.create",
@@ -586,6 +590,19 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "file.preview",
     "file.images",
   ];
+  // These are speculative/acquisition-only, not the result of a user control.
+  const background = new Set([
+    "tasks.list",
+    "sessions.list",
+    "sessions.identities",
+    "prefs.get",
+    "inbox.get",
+    "projects.list",
+    "providers.watch",
+    "sessions.finishes",
+    "digests.scope",
+  ]);
+  const selectedOnly = new Set(["session.children", "session.messages"]);
   try {
     assertEquals(rows.length, new Set(rows).size);
     assertEquals(rpc.methods().sort(), rows.sort());
@@ -598,6 +615,21 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       assertEquals(typeof policy.recover, "function", method);
       assertEquals(typeof policy.receipt, "function", method);
       assertEquals(typeof policy.scope, "function", method);
+      const target = { method, sessionID: "tstv1-one" };
+      assertEquals(
+        admissionClass(requestLane(policy, target)),
+        background.has(method) || selectedOnly.has(method)
+          ? "background"
+          : "interactive",
+        method,
+      );
+      assertEquals(
+        admissionClass(
+          requestLane(policy, { ...target, selected: "tstv1-one" }),
+        ),
+        background.has(method) ? "background" : "interactive",
+        method,
+      );
       if (method === "tasks.moveSession") {
         // Verify the new receipt policy by name, without changing the count
         // for the existing registry inventory.

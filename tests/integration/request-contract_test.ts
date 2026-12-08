@@ -4,10 +4,15 @@ import { RequestFailure, RequestTracker, Rpc } from "@otk/client";
 import {
   ascendingID,
   type DirectoryCatalogKinds,
+  type FormRequest,
   OperationFailure,
+  type ProjectDefault,
   type QuestionRequest,
   type RequestEvent,
   type RequestPolicy,
+  type RpcResult,
+  type TaskDestination,
+  type TaskRecord,
 } from "@otk/protocol";
 import type { Harness } from "@otk/harness";
 import {
@@ -33,8 +38,10 @@ import {
   BrowserV2Native,
 } from "../support/browser-native.ts";
 import { cfg } from "../support/config.ts";
+import { heldNativeLanes } from "../support/held-native-lanes.ts";
 import { serve } from "../support/http.ts";
 import { nativeFixture } from "../support/native-fixture.ts";
+import { waitFor } from "../support/opencode.ts";
 import { tempDir, test } from "../support/resources.ts";
 import { WsClient } from "../support/ws-client.ts";
 
@@ -67,11 +74,13 @@ const recipient = (events: RequestEvent[]) => ({
 });
 
 test("native saturation gate: answer, Send and catalog publication precede background release", async () => {
-  const f = await nativeFixture();
+  const f = await nativeFixture({ bash: "ask" });
   const { oc } = f;
   const held = Promise.withResolvers<void>(),
     release = Promise.withResolvers<void>();
   const asking = await oc.createSession("Needs answer");
+  const declining = await oc.createSession("Needs a rejection");
+  const permission = await oc.createSession("Needs permission");
   const background = await oc.createSession("Background transcript");
   let armed = false;
   const proxy = serve(
@@ -97,16 +106,22 @@ test("native saturation gate: answer, Send and catalog publication precede backg
   });
   const actor = new WsClient(app.url), reader = new WsClient(app.url);
   let transcript: Promise<unknown> | undefined;
-  try {
-    await actor.connect(oc.directory, asking.id);
-    await reader.connect();
-    await actor.wait((frame) =>
-      frame.t === "harness" && frame.state === "connected"
+  let metadata: Promise<unknown> | undefined;
+  const admitted = (after: number) =>
+    waitFor(
+      () =>
+        actor.frames.slice(after).find((frame) =>
+          frame.t === "request.accepted"
+        ),
+      Boolean,
     );
-    actor.send({ t: "subscribe", sessionID: asking.id });
+  const askQuestion = async (
+    target: typeof asking,
+    disposition: "reply" | "reject",
+  ) => {
     if (oc instanceof BrowserV2Native) {
       await oc.native.api.session.form.create({
-        sessionID: asking.nativeID,
+        sessionID: target.nativeID,
         title: "Choose",
         metadata: { kind: "question" },
         fields: [{
@@ -128,14 +143,27 @@ test("native saturation gate: answer, Send and catalog publication precede backg
             }],
           },
         },
-      }, { chunks: ["Answered."] });
-      await oc.prompt(asking.id, "Ask the question.");
+      });
+      // V1 ends the turn on rejection; only an answer consumes a follow-up.
+      if (disposition === "reply") f.fake.queue({ chunks: ["Answered."] });
+      await oc.prompt(target.id, "Ask the question.");
     }
     const asked = await actor.wait((frame) =>
-      frame.t === "content" && frame.sessionID === asking.id &&
+      frame.t === "content" && frame.sessionID === target.id &&
       frame.event.op === "question.upsert"
     );
     assert(asked.t === "content" && asked.event.op === "question.upsert");
+  };
+  try {
+    await actor.connect(oc.directory, asking.id);
+    await reader.connect();
+    await actor.wait((frame) =>
+      frame.t === "harness" && frame.state === "connected"
+    );
+    actor.send({ t: "subscribe", sessionID: asking.id });
+    actor.send({ t: "subscribe", sessionID: declining.id });
+    actor.send({ t: "subscribe", sessionID: permission.id });
+    await askQuestion(asking, "reply");
     armed = true;
     transcript = reader.rpc("session.messages", { sessionID: background.id });
     void transcript.catch(() => {});
@@ -150,6 +178,22 @@ test("native saturation gate: answer, Send and catalog publication precede backg
       RequestFailure,
     );
     assertEquals(refused.failure.code, "request.capacity");
+    const before = actor.frames.length;
+    metadata = actor.rpc<RpcResult<"session.get">>("session.get", {
+      sessionID: asking.id,
+    }).then((selected) => assertEquals(selected.id, asking.id));
+    void metadata.catch(() => {});
+    await Promise.race([admitted(before), metadata]);
+    assertEquals(
+      await actor.rpc("storage.reconcile", {
+        probes: [{ kind: "session", sessionID: asking.id }],
+      }),
+      [{ state: "current" }],
+    );
+    assertEquals(
+      await actor.rpc("permission.list", { sessionID: asking.id }),
+      [],
+    );
     const pending = await actor.rpc<QuestionRequest[]>("question.list", {
       sessionID: asking.id,
     });
@@ -162,6 +206,136 @@ test("native saturation gate: answer, Send and catalog publication precede backg
       frame.t === "content" && frame.sessionID === asking.id &&
       frame.event.op === "question.remove"
     );
+    await askQuestion(declining, "reject");
+    const rejected = await actor.rpc<QuestionRequest[]>("question.list", {
+      sessionID: declining.id,
+    });
+    assertEquals(rejected.length, 1);
+    await actor.rpc("question.reject", { requestID: rejected[0].id });
+    await actor.wait((frame) =>
+      frame.t === "content" && frame.sessionID === declining.id &&
+      frame.event.op === "question.remove"
+    );
+
+    f.fake.queue({
+      tool: {
+        name: "bash",
+        input: { command: "printf allow-under-load", description: "Ask once" },
+      },
+    }, { chunks: ["Permission applied."] });
+    await oc.prompt(permission.id, "Ask for permission.");
+    const ask = await actor.wait((frame) =>
+      frame.t === "content" && frame.sessionID === permission.id &&
+      frame.event.op === "permission.upsert"
+    );
+    assert(ask.t === "content" && ask.event.op === "permission.upsert");
+    await actor.rpc("permission.reply", {
+      requestID: ask.event.request.id,
+      sessionID: permission.id,
+      reply: "once",
+    });
+    await actor.wait((frame) =>
+      frame.t === "content" && frame.sessionID === permission.id &&
+      frame.event.op === "permission.remove"
+    );
+
+    // V1 questions have only the native question port. V2 also has forms
+    // and independently terminable shell jobs.
+    if (oc instanceof BrowserV2Native) {
+      for (const disposition of ["reply", "cancel"] as const) {
+        const title = `Form to ${disposition}`;
+        await oc.native.api.session.form.create({
+          sessionID: asking.nativeID,
+          title,
+          fields: [{ type: "string", key: "answer", title: "Answer" }],
+        });
+        const forms = () =>
+          actor.rpc<FormRequest[]>("form.list", { sessionID: asking.id });
+        const form = await waitFor(
+          async () => (await forms()).find((form) => form.title === title),
+          Boolean,
+        );
+        assert(form);
+        await actor.rpc(`form.${disposition}`, {
+          requestID: form.id,
+          ...(disposition === "reply" ? { answer: { answer: "Yes" } } : {}),
+        });
+        await waitFor(forms, (rows) => rows.every((row) => row.id !== form.id));
+      }
+
+      const location = { directory: oc.directory };
+      const native = oc.native;
+      const shell = native.nativeApi.session.shell({
+        sessionID: declining.nativeID,
+        command: "exec sleep 90",
+      });
+      void shell.catch(() => {});
+      const owned = await waitFor(
+        async () =>
+          (await native.api.shell.list({ location })).data.find((row) =>
+            row.metadata.sessionID === declining.nativeID &&
+            row.status === "running"
+          ),
+        Boolean,
+      );
+      assert(owned);
+      try {
+        assertEquals(
+          await actor.rpc("shell.terminate", {
+            sessionID: declining.id,
+            shellID: owned.id,
+          }),
+          { state: "stopped" },
+        );
+      } finally {
+        await oc.interrupt(declining.id).catch(() => {});
+        await shell.catch(() => {});
+      }
+    }
+
+    const stopped = await oc.createSession("Stop under load");
+    await waitFor(() => f.fake.active, (n) => n === 0);
+    const heldPrompt = f.fake.queueHeld({ chunks: ["Held by the provider"] });
+    const stoppedInput = ascendingID("msg");
+    try {
+      await actor.rpc("session.prompt", {
+        sessionID: stopped.id,
+        messageID: stoppedInput,
+        mode: "normal",
+        parts: [{ kind: "text", text: "Hold this response" }],
+      });
+      await waitFor(() => f.fake.active, (n) => n > 0);
+      const recalledInput = ascendingID("msg");
+      const recallTarget = {
+        sessionID: stopped.id,
+        messageID: recalledInput,
+      };
+      await actor.rpc("session.outbox.enqueue", {
+        ...recallTarget,
+        mode: "normal",
+        delivery: "queue",
+        parts: [{ kind: "text", text: "Recall this queued input" }],
+      });
+      // The enqueue receipt precedes native handoff. Wait for the owner's
+      // actual Recall affordance, not an arbitrary time after enqueue.
+      await waitFor(
+        () =>
+          actor.rpc<RpcResult<"session.outbox.status">>(
+            "session.outbox.status",
+            recallTarget,
+          ),
+        (row) =>
+          row?.item?.recallable === true &&
+          (!(oc instanceof BrowserV2Native) || row.state.phase === "accepted"),
+      );
+      assertEquals(
+        await actor.rpc("session.outbox.recall", recallTarget),
+        { recalled: true },
+      );
+      await actor.rpc("session.abort", { sessionID: stopped.id });
+    } finally {
+      heldPrompt.release();
+    }
     const messageID = ascendingID("msg");
     f.fake.queue({ chunks: ["Send admitted."] });
     assertEquals(
@@ -194,8 +368,112 @@ test("native saturation gate: answer, Send and catalog publication precede backg
       );
     }
     assert(!reader.frames.some((frame) => frame.t === "request.result"));
+    // V1 withdrawal verifies native history after its interrupt. Prove the
+    // request was admitted while body I/O was still held, then let that proof run.
+    const withdrawBefore = actor.frames.length;
+    const withdrawal = actor.rpc("session.withdraw", {
+      sessionID: stopped.id,
+      messageID: stoppedInput,
+    });
+    await Promise.race([admitted(withdrawBefore), withdrawal]);
+    assert(!reader.frames.some((frame) => frame.t === "request.result"));
+    release.resolve();
+    assertEquals(await withdrawal, { state: "started" });
+    await metadata;
   } finally {
     release.resolve();
+    await transcript?.catch(() => {});
+    await Promise.all([actor.close(), reader.close()]);
+    await f.stop();
+  }
+});
+
+test("navigation saturation gate: exact helper destination survives a full read budget", async () => {
+  const f = await nativeFixture();
+  const { oc } = f;
+  const parent = await oc.createSession("Navigation parent");
+  const helper = await oc.session<{ id: string }>("/session", {
+    method: "POST",
+    body: { title: "Navigation helper", parentID: parent.nativeID },
+  });
+  const background = await oc.createSession("Unrelated transcript");
+  const gate = heldNativeLanes(oc);
+  const app = await f.sidecar({
+    harness: { url: gate.url, ...gate.harness },
+    requests: { maxpending: 1 },
+  });
+  const actor = new WsClient(app.url), reader = new WsClient(app.url);
+  let transcript: Promise<unknown> | undefined;
+  try {
+    await actor.connect(oc.directory, parent.id);
+    await reader.connect();
+    await actor.wait((frame) =>
+      frame.t === "harness" && frame.state === "connected"
+    );
+    const task = await actor.rpc<TaskRecord>("tasks.create", {
+      directory: oc.directory,
+      name: "Navigation task",
+      sessions: [parent.id],
+    });
+    await actor.rpc("sessions.opened", { sessionID: helper.id, opened: true });
+
+    gate.arm("native-digest", background.nativeID);
+    transcript = reader.rpc("session.messages", { sessionID: background.id });
+    void transcript.catch(() => {});
+    await Promise.race([
+      waitFor(gate.observe, (state) => state?.pending === true),
+      transcript.then(() => {
+        throw new Error("Background transcript escaped the native hold");
+      }),
+    ]);
+    const refused = await assertRejects(
+      () => actor.rpc("prefs.get", {}),
+      RequestFailure,
+    );
+    assertEquals(refused.failure.code, "request.capacity");
+
+    const location = { directory: oc.directory, sessionID: parent.id };
+    await actor.rpc("catalogs.watch", location);
+    await actor.rpc("catalogs.demand", {
+      ...location,
+      kinds: ["agents"],
+      intent: "consumer",
+    });
+    await actor.wait((frame) =>
+      frame.t === "catalog.chunk" && frame.kind === "agents" && frame.last
+    );
+
+    const destination = await actor.rpc<TaskDestination | null>(
+      "tasks.destination",
+      { sessionID: helper.id },
+    );
+    assert(destination);
+    assertEquals(destination.directory, oc.directory);
+    assertEquals(destination.hierarchy.membership, {
+      kind: "assigned",
+      rootID: parent.id,
+      taskID: task.id,
+      taskDirectory: oc.directory,
+    });
+    assertEquals(destination.task?.id, task.id);
+    const selected = await actor.rpc<RpcResult<"tasks.select">>(
+      "tasks.select",
+      { id: task.id, preferred: helper.id },
+    );
+    assertEquals(selected?.task.id, task.id);
+    assertEquals(selected?.sessionID, helper.id);
+    assertEquals(selected?.destination?.hierarchy, destination.hierarchy);
+    assertEquals(
+      await actor.rpc<ProjectDefault>("navigation.default", {
+        directory: oc.directory,
+        preferred: helper.id,
+      }),
+      { destination: helper.id, remembered: "selected" },
+    );
+    assert(gate.observe()?.pending);
+    assert(!reader.frames.some((frame) => frame.t === "request.result"));
+  } finally {
+    gate.release();
     await transcript?.catch(() => {});
     await Promise.all([actor.close(), reader.close()]);
     await f.stop();

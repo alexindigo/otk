@@ -37,6 +37,7 @@ import type {
   DigestPolicy,
   DigestPublication,
   DigestSink,
+  NativeReadLane,
 } from "@otk/harness";
 import {
   digestRowFloor,
@@ -800,9 +801,12 @@ export class OpencodeV1DigestSink implements DigestSink {
     unique.forEach(ids.decode);
     if (!unique.length) return [];
     const connection = this.#connection;
+    // Exact identity is control I/O, not a transcript page. The worker
+    // still maps background turns to their own native lane.
+    const lane = "control";
     const health = await this.#client.json<{ healthy: boolean }>(
       "/global/health",
-      { lane: "background", signal },
+      { lane, signal },
     );
     if (!health.healthy) {
       throw new NativeRequestFailure(
@@ -813,7 +817,7 @@ export class OpencodeV1DigestSink implements DigestSink {
     }
     let native: DigestNativeDb | undefined;
     try {
-      native = await this.#metadataSource(signal);
+      native = await this.#metadataSource(signal, lane);
       if (native && native.fileIdentity() !== native.identity) {
         native = undefined;
       }
@@ -857,7 +861,7 @@ export class OpencodeV1DigestSink implements DigestSink {
       (id, signal) =>
         this.#client.json<Session>(
           `/session/${encodeURIComponent(ids.decode(id))}`,
-          { lane: "background", signal },
+          { lane, signal },
         ),
     ).validate(unique, signal);
     signal.throwIfAborted();
@@ -1140,13 +1144,14 @@ export class OpencodeV1DigestSink implements DigestSink {
    * neither waits for inventory exhaustion nor changes the scan cursor domain. */
   async #metadataSource(
     signal: AbortSignal,
+    lane: NativeReadLane = "background",
   ): Promise<DigestNativeDb | undefined> {
     const native = this.#native;
     if (!native) return;
     if (this.#nativeVerified) return native;
     const connection = this.#connection;
     const response = await this.#client.request("/experimental/session", {
-      lane: "background",
+      lane,
       query: { limit: 1 },
       signal,
     });

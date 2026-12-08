@@ -120,7 +120,7 @@ export class HttpRequestAdapter {
     const now = (this.options.clock ?? Date.now)();
     if (!previous) {
       const policy = this.options.registry.policy(method);
-      const lane = policy ? requestLane(policy) : "background";
+      const lane = policy ? requestLane(policy, { method }) : "background";
       let retained = 0;
       for (const [key, value] of this.#secrets) {
         if (this.#expired(value, now)) this.#secrets.delete(key);

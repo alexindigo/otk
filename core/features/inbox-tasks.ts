@@ -146,12 +146,12 @@ export function registerInboxTasks(
     },
   });
   rpc.register("tasks.destination", {
-    execution: readExecution((id: string) => ({ sessionID: id })),
+    execution: readExecution((id: string) => ({ sessionID: id }), true),
     params: (p) => sessionID(p)!,
     handler: (ctx, id) => taskDestination(ctx, id),
   });
   rpc.register("tasks.select", {
-    execution: readExecution((p: { id: string }) => ({ resource: p.id })),
+    execution: readExecution((p: { id: string }) => ({ resource: p.id }), true),
     params: (p) => ({
       id: text(p, "id")!,
       preferred: sessionID(p, "preferred", true),

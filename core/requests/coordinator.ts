@@ -342,6 +342,7 @@ export class RequestCoordinator {
     record: RequestRecord,
     ref: RequestRef,
     policy: Entry["policy"],
+    lane = requestLane(policy, { method: record.method }),
   ): Entry {
     const id = identity(record);
     let entry = this.#entries.get(id);
@@ -355,7 +356,7 @@ export class RequestCoordinator {
             | undefined,
         },
         policy,
-        lane: requestLane(policy),
+        lane,
         controller: new AbortController(),
         recipients: new Map(),
         bytes: 0,
@@ -587,7 +588,12 @@ export class RequestCoordinator {
         }
         const policy = this.options.registry.policy(record.method);
         if (!policy) throw new Error("Missing execution registration");
-        const entry = this.#entry(record, ref, policy);
+        const lane = requestLane(policy, {
+          method: record.method,
+          sessionID: record.scope_session,
+          selected: view?.selected,
+        });
+        const entry = this.#entry(record, ref, policy, lane);
         if (control.t === "request.release") {
           entry.recipients.delete(recipient);
           if (
@@ -612,6 +618,7 @@ export class RequestCoordinator {
               entry.record.state === "succeeded" && !entry.result &&
                 entry.recipients.has(recipient))
           ) {
+            entry.lane = lane;
             entry.view = view;
             this.#resume(entry);
           }
@@ -633,7 +640,11 @@ export class RequestCoordinator {
       }
       const canonical = canonicalRequest(control.params);
       const size = new TextEncoder().encode(canonical).byteLength;
-      const lane = requestLane(prepared.execution);
+      const lane = requestLane(prepared.execution, {
+        method: control.method,
+        sessionID: prepared.scope.sessionID,
+        selected: view?.selected,
+      });
       if (lane === "background") {
         admitBackgroundRead(lane, size > this.options.policy.inputbytes);
       } else if (size >= MAX_CLIENT_FRAME_BYTES) {
@@ -713,7 +724,7 @@ export class RequestCoordinator {
         diagnostic_id: null,
         error_facts: null,
       });
-      const entry = this.#entry(admitted.record, ref, prepared.execution);
+      const entry = this.#entry(admitted.record, ref, prepared.execution, lane);
       if (entry.policy.kind === "native" && !terminal(entry.record)) {
         if (entry.record.dispatched_at === null) entry.prepared ??= prepared;
       } else if (
@@ -732,6 +743,7 @@ export class RequestCoordinator {
           entry.record.state === "succeeded" && !entry.result &&
             entry.recipients.has(recipient))
       ) {
+        entry.lane = lane;
         entry.view = view;
         this.#schedule(
           entry,
