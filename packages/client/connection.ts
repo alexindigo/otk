@@ -950,6 +950,8 @@ export class SidecarConnection {
     this.#publishReached(outdated(this.#continuity, reason, facts));
     this.sink.status("client outdated");
   }
+  /** Reload reads this owner's reachability only: while a check is still
+   * unanswered it checks now; otherwise it reloads, without probing again. */
   async reload(): Promise<void> {
     const { outage } = this.#continuity;
     if (outage && outage.check.kind !== "back") {

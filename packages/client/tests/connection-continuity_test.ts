@@ -9,7 +9,7 @@ import {
   fixtureRequests,
 } from "../../../tests/support/request-wire.ts";
 import { SidecarConnection } from "../connection.ts";
-import { ReloadRefused } from "../reload.ts";
+import { createReload, ReloadRefused } from "../reload.ts";
 import type { ServerContinuity } from "../server-continuity.ts";
 
 Deno.test("target capability and readiness survive a sibling reconnect", async () => {
@@ -232,6 +232,92 @@ Deno.test("one grace timer across refused socket attempts, with welcome and Relo
     } finally {
       connection.stop();
     }
+  }
+});
+
+/** A page whose own server answers its socket with the given build. */
+function answeringPage(options: {
+  reload(): Promise<void>;
+  health?(): void;
+}) {
+  let socket!: {
+    onopen?: () => void;
+    onmessage?: (event: { data: string }) => void;
+    onclose?: () => void;
+    readyState: number;
+    close(): void;
+    send(): void;
+  };
+  const bootstrap = bootstrapFetch();
+  const connection = new SidecarConnection("http://example.test", {
+    status() {},
+    frame() {},
+  }, {
+    page: { build: "a" },
+    policy: fixtureRequestPolicy,
+    fetcher: (url, init) => {
+      if (String(url).endsWith("/health")) {
+        options.health?.();
+        return Promise.resolve(new Response(null, { status: 503 }));
+      }
+      return bootstrap(url, init);
+    },
+    socket() {
+      socket = { close() {}, send() {}, readyState: WebSocket.OPEN };
+      return socket as unknown as WebSocket;
+    },
+    reload: options.reload,
+  });
+  return {
+    connection,
+    async welcome(build: string) {
+      await connection.connect();
+      socket.onopen!();
+      socket.onmessage!({
+        data: JSON.stringify({
+          t: "welcome",
+          protocol: PROTOCOL_VERSION,
+          messages: fixtureMessagePolicy,
+          requests: fixtureRequests(),
+          sidecar: {
+            build,
+            instance: build,
+            version: "test",
+            harness: { kind: "test", version: "test", url: "" },
+          },
+        }),
+      });
+      await Promise.resolve();
+    },
+  };
+}
+
+Deno.test("Reload follows the connection's answer and never probes the server again", async () => {
+  let probes = 0;
+  const steps: string[] = [];
+  let saved: string | null = null;
+  const tab = createReload({
+    storage: {
+      getItem: () => saved,
+      setItem(_key, value) {
+        steps.push("checkpoint");
+        saved = value;
+      },
+    },
+    navigate: () => steps.push("navigate"),
+  });
+  const page = answeringPage({
+    reload: () => tab.run(),
+    health: () => probes++,
+  });
+  try {
+    await page.welcome("b");
+    // The server answered with a new build: the owner says it is reachable.
+    await page.connection.reload();
+    assertEquals(steps, ["checkpoint", "navigate"]);
+    assertEquals(probes, 0);
+  } finally {
+    page.connection.stop();
   }
 });
 

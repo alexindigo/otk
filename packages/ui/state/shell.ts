@@ -47,7 +47,6 @@ import {
   RequestFailure,
   route,
   type Selection,
-  serverReachable,
   type ServerResources,
   SESSION_TREE_DISCLOSURES,
   type SessionActions,
@@ -503,7 +502,6 @@ export function createShellState(
     storage: tabStorage,
     files: drafts.reloadFiles,
     navigate: () => globalThis.location.reload(),
-    reachable: () => serverReachable(o.api),
     owners: {
       drafts,
       ...(drafts.promptReload ? { prompts: drafts.promptReload } : {}),

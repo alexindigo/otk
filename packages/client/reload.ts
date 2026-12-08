@@ -164,12 +164,13 @@ export interface Reload {
   run(): Promise<void>;
 }
 export class ReloadRefused extends Error {}
-/** A tab-local handoff, not a server receipt or permission to resubmit effects. */
+/** A tab-local handoff, not a server receipt or permission to resubmit effects.
+ * Whether the server can be reached is the connection's fact, not Reload's:
+ * Reload saves the tab's work and navigates; it never probes again. */
 export function createReload(options: {
   key?: string;
   storage: InputStorage | null;
   navigate(): void;
-  reachable?(): Promise<boolean>;
   owners?: Record<string, ReloadOwner>;
   files?: ReloadFiles;
   factory?: StateFactory;
@@ -458,9 +459,6 @@ export function createReload(options: {
     await ready;
     await options.files?.flush();
     checkpoint();
-    if (options.reachable && !(await options.reachable())) {
-      throw new ReloadRefused("Still unreachable. Page not reloaded.");
-    }
     options.navigate();
   }
   function run(): Promise<void> {
