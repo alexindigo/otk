@@ -5,7 +5,7 @@ export type CallbackHandle = {
   readonly relayed: boolean;
 };
 export interface CallbacksCapability {
-  open(input: { port: number }): CallbackHandle;
+  open(input: { host: string; port: number }): CallbackHandle;
   close(handle: CallbackHandle): void;
 }
 export interface CallbacksCapabilities {
