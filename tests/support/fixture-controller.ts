@@ -10,6 +10,7 @@ import { browserSessionID, seedBrowserSession } from "./browser-native.ts";
 import { resources, withResources } from "./resources.ts";
 import { WsClient } from "./ws-client.ts";
 import { waitFor } from "./opencode.ts";
+import { v1FirstTurnSetup } from "./v1-first-turn-setup.ts";
 import { seedProviderPackages } from "./provider-cache.ts";
 import { transportScenario } from "./transport-scenario.ts";
 import { nativeMessageScenario } from "./native-message-scenario.ts";
@@ -106,6 +107,7 @@ try {
     let client: WsClient | undefined;
     let baseline: Record<string, Json> = {};
     let lease: TestLease | undefined;
+    let firstTurn: ReturnType<typeof v1FirstTurnSetup> | undefined;
     let privateHome: string | undefined;
     let profile = "ordinary" as Profile;
     let composer: ReturnType<typeof composerProfile> | undefined;
@@ -302,6 +304,7 @@ try {
       f.fake.requests.length = 0;
       client!.frames.splice(0);
       lease = undefined;
+      firstTurn = undefined;
       secondaryDirectory = undefined;
     };
     const dispatch = async (frame: ControlRequest): Promise<unknown> => {
@@ -867,9 +870,14 @@ try {
               await Deno.writeTextFile(target, source);
             }
           }
-          const oc = fixture!.oc;
-          if (profile === "transport-page" && oc.kind === "opencode-v1") {
-            await oc.readyDirectory(directory, "deferred");
+          const { oc, fake } = fixture!;
+          if (oc.kind === "opencode-v1") {
+            // The held-page witness intentionally reaches native cold.
+            const deferred = profile === "transport-page";
+            await oc.readyDirectory(directory, deferred ? "deferred" : "warm");
+            const setup = v1FirstTurnSetup(oc, fake, directory, deferred);
+            await setup("beginTest");
+            firstTurn = setup;
           } else {
             await oc.readyDirectory(directory);
           }
@@ -914,6 +922,7 @@ try {
             ? composer?.selected
             : fixture!.fake;
           if (!provider) throw new Error("Provider target not acquired");
+          if (firstTurn && !frame.params.target) await firstTurn("queueScript");
           const id = crypto.randomUUID();
           const script = {
             chunks: frame.params.chunks,
