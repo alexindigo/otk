@@ -2,12 +2,14 @@
 import type { Harness, HarnessSink } from "@otk/harness";
 import { CapabilityRegistry } from "@otk/harness";
 import { OperationFailure } from "@otk/protocol";
+import { setTimeout as delay } from "node:timers/promises";
 import type { DockerConfig } from "./config.ts";
 import { OPENCODE_VERSION } from "./templates.ts";
 import { DockerInstance, dockerPaths, type InstancePorts } from "./instance.ts";
 import { relayProviders } from "./callbacks.ts";
 import { InstanceTcpRelays } from "./tcp-routes.ts";
 import { NeedsRecovery } from "./snapshot.ts";
+import { VerificationUnavailable } from "./verification.ts";
 import type { LoadedContainerTemplate } from "./template.ts";
 import type { TemplateUpdate } from "./template-changes.ts";
 
@@ -60,7 +62,14 @@ export function createDockerHarness(
   let startup: Promise<void> | undefined;
   let stopping: Promise<void> | undefined;
   let boot: AbortController | undefined;
-  let innerAttempted = false;
+  type InnerBoot = { stopping?: Promise<void> };
+  let innerBoot: InnerBoot | undefined;
+  type AttachRetry = {
+    abort: AbortController;
+    failure: VerificationUnavailable;
+    done: Promise<void>;
+  };
+  let reattach: AttachRetry | undefined;
   let control: Promise<void> | undefined;
   let templateTimer: ReturnType<typeof setInterval> | undefined;
   let refreshing: Promise<void> | undefined;
@@ -103,13 +112,15 @@ export function createDockerHarness(
     });
     options.templateStatus?.(undefined);
   }
+  function retireInner(attempt = innerBoot): Promise<void> {
+    return attempt
+      ? attempt.stopping ??= Promise.resolve().then(() => inner.core.stop())
+      : Promise.resolve();
+  }
   const release = async () => {
     callbacks.stop();
     try {
-      if (innerAttempted) {
-        innerAttempted = false;
-        await inner.core.stop();
-      }
+      await retireInner();
     } finally {
       if (boot) await instance.stop();
     }
@@ -117,19 +128,107 @@ export function createDockerHarness(
   const connect = async (sink: HarnessSink, signal: AbortSignal) => {
     signal.throwIfAborted();
     if (!instance.running) return;
-    if (!innerAttempted) {
-      innerAttempted = true;
+    if (!innerBoot) {
+      const attempt = innerBoot = {};
       try {
         await inner.core.start(sink);
       } catch (error) {
-        innerAttempted = false;
-        await inner.core.stop();
+        try {
+          await retireInner(attempt);
+        } finally {
+          innerBoot = undefined;
+        }
         throw error;
       }
     }
     signal.throwIfAborted();
     instance.watch(signal);
   };
+  async function attachFailed(error: unknown, signal: AbortSignal) {
+    // Keep the outer owner available for explicit controls after failed proof.
+    await instance.stop();
+    if (signal.aborted) return;
+    if (error instanceof NeedsRecovery) {
+      options.log?.(
+        "warn",
+        `${config.instance} needs recovery: ${error.message}`,
+      );
+    }
+    options.status?.(
+      error instanceof NeedsRecovery ? "needs-recovery" : "error",
+      error,
+    );
+  }
+
+  async function retryAttach(
+    owner: AttachRetry,
+    sink: HarnessSink,
+    lifetime: AbortSignal,
+  ) {
+    const signal = AbortSignal.any([lifetime, owner.abort.signal]);
+    const sleep = options.sleep ??
+      ((ms, signal) => delay(ms, undefined, { signal }));
+    try {
+      for (
+        let backoff = 1000;
+        !signal.aborted;
+        backoff = Math.min(backoff * 2, 30_000)
+      ) {
+        options.log?.(
+          "warn",
+          `${config.instance} reattach retry in ${backoff}ms: ${owner.failure.message}`,
+        );
+        await sleep(backoff, signal);
+        signal.throwIfAborted();
+        try {
+          // Every probe window re-establishes ownership and the launch identity.
+          await instance.start(signal, false, true);
+          break;
+        } catch (error) {
+          if (!(error instanceof VerificationUnavailable)) throw error;
+          owner.failure = error;
+        }
+      }
+    } catch (error) {
+      if (!signal.aborted) await attachFailed(error, lifetime);
+      return;
+    }
+    if (lifetime.aborted || !instance.running) return;
+    // Publication commits admission. Even if an explicit control cancelled its
+    // probe signal at that edge, it must join the committed inner bootstrap.
+    try {
+      await connect(sink, lifetime);
+    } catch (error) {
+      if (!lifetime.aborted) await attachFailed(error, lifetime);
+    }
+  }
+
+  function startRetry(
+    failure: VerificationUnavailable,
+    sink: HarnessSink,
+    signal: AbortSignal,
+  ) {
+    if (reattach || signal.aborted) return;
+    const owner: AttachRetry = {
+      abort: new AbortController(),
+      failure,
+      done: Promise.resolve().then(() => retryAttach(owner, sink, signal))
+        .finally(() => reattach = undefined),
+    };
+    reattach = owner;
+    void owner.done.catch((error) => {
+      if (!signal.aborted) options.status?.("error", error);
+    });
+    options.status?.("starting");
+  }
+
+  async function cancelRetry(): Promise<VerificationUnavailable | undefined> {
+    const owner = reattach;
+    owner?.abort.abort();
+    await owner?.done;
+    return owner?.failure;
+  }
+
   const start = async (sink: HarnessSink): Promise<void> => {
     if (startup || stopping) {
       throw new Error("Docker harness has already started or stopped");
@@ -143,13 +242,9 @@ export function createDockerHarness(
         await connect(sink, signal);
       } catch (error) {
         if (options.attachOnly && !signal.aborted) {
-          // The outer lifecycle must still accept an explicit retry. It owns
-          // the watcher and the inner adapter even if initial admission fails.
-          await instance.stop();
-          options.status?.(
-            error instanceof NeedsRecovery ? "needs-recovery" : "error",
-            error,
-          );
+          if (error instanceof VerificationUnavailable) {
+            startRetry(error, sink, signal);
+          } else await attachFailed(error, signal);
           return;
         }
         if (error instanceof NeedsRecovery) {
@@ -180,10 +275,21 @@ export function createDockerHarness(
     stopping ??= (async () => {
       boot?.abort();
       clearInterval(templateTimer);
+      // The inner start can be awaiting its stream. Retire it before joining
+      // any outer operation that might be awaiting that bootstrap.
+      const innerStop = Promise.allSettled([retireInner()]);
+      const retryStop = Promise.allSettled([cancelRetry()]);
       await startup?.catch(() => {});
       await control?.catch(() => {});
       await refreshing;
-      await release();
+      await retryStop;
+      try {
+        const [retired] = await innerStop;
+        if (retired.status === "rejected") throw retired.reason;
+      } finally {
+        callbacks.stop();
+        if (boot) await instance.stop();
+      }
     })();
   function change(action: "start" | "stop" | "apply") {
     if (!boot || !capabilitySink || stopping || control) {
@@ -198,15 +304,19 @@ export function createDockerHarness(
     const signal = boot.signal;
     const sink = capabilitySink;
     templateEpoch++;
+    let paused: VerificationUnavailable | undefined;
     return control = (async () => {
       await startup;
+      signal.throwIfAborted();
+      paused = await cancelRetry();
       signal.throwIfAborted();
       if (action === "stop") {
         await instance.halt(signal);
       } else if (action === "apply") {
         await applyTemplate(signal);
         await connect(sink, signal);
-      } else if (!instance.running || !innerAttempted) {
+        if (paused && !instance.running) startRetry(paused, sink, signal);
+      } else if (!instance.running || !innerBoot) {
         if (!instance.running) {
           await instance.stop(); // join a retired watcher before installing a new one
           await instance.start(signal, true);
@@ -214,6 +324,16 @@ export function createDockerHarness(
         await connect(sink, signal);
       }
     })().catch((error) => {
+      if (error instanceof VerificationUnavailable && options.attachOnly) {
+        if (!instance.running) startRetry(error, sink, signal);
+        throw error;
+      }
+      if (
+        paused && action === "apply" && !instance.running &&
+        !(error instanceof NeedsRecovery)
+      ) {
+        startRetry(paused, sink, signal);
+      }
       if (action === "apply" && !(error instanceof NeedsRecovery)) throw error;
       if (!(error instanceof NeedsRecovery)) {
         if (!signal.aborted) options.status?.("error", error);

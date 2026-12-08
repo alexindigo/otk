@@ -102,7 +102,7 @@ export async function start(
   let instances: InstanceRegistry<InstanceDescriptor>;
   let signing: SigningBroker;
   let signingUid: number;
-  function bindProfile(profile: DockerProfile) {
+  function bindProfile(profile: DockerProfile, recorded = false) {
     const descriptor = describeContainer(cfg.state.path, profile, env);
     const { digest, makeInner, transcript } = v2(descriptor);
     const lifecycle = createDockerHarness({
@@ -144,7 +144,7 @@ export async function start(
       generation: profile.generation,
       template: profile.templateSnapshot.name,
       templateLabel: profile.templateSnapshot.label,
-    });
+    }, recorded);
   }
   const programContainers: ProgramContainerRuntime =
     new ProgramContainerRuntime(
@@ -359,7 +359,7 @@ export async function start(
   }
   for (const profile of recorded) {
     try {
-      bindProfile(profile);
+      bindProfile(profile, true);
     } catch (error) {
       invalid(profile.key, error);
     }

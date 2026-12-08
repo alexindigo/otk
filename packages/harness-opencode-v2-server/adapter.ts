@@ -27,6 +27,7 @@ import {
   OperationFailure,
   type PublicFailure,
   sessionErrorMessage,
+  StoppedError,
   type TerminalEvidence,
 } from "@otk/protocol";
 import { type DiscoveredService, discoverV2 } from "./discovery.ts";
@@ -544,12 +545,19 @@ export class OpencodeV2ServerAdapter implements Harness {
         sink.connection("connecting");
         try {
           await digest?.start();
+          // Stop can already have retired the stream while the worker opened.
+          if (this.#sink !== sink) {
+            throw new StoppedError("Opencode V2 bootstrap stopped");
+          }
           this.phase?.("digest-worker-online");
           await this.stream.start();
         } catch (error) {
-          await this.stream.stop();
-          await digest?.stop();
-          this.#sink = undefined;
+          // Once stop retires the sink, it owns both cleanup paths.
+          if (this.#sink === sink) {
+            await this.stream.stop();
+            await digest?.stop();
+            if (this.#sink === sink) this.#sink = undefined;
+          }
           throw error;
         }
       },

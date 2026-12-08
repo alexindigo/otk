@@ -9,7 +9,12 @@ import { setTimeout as delay } from "node:timers/promises";
 import { type DockerConfig, templateOf, validateMounts } from "./config.ts";
 import { type PodmanRunner, runPodman } from "./podman.ts";
 import { containerSignIn } from "./sign-in.ts";
-import { register, removeFile, writePrivate } from "./registration.ts";
+import {
+  register,
+  RegistrationMismatch,
+  removeFile,
+  writePrivate,
+} from "./registration.ts";
 import { ensureReleases, type ReleaseFiles } from "./releases.ts";
 import { type TemplateUpdate, templateUpdate } from "./template-changes.ts";
 import {
@@ -36,6 +41,7 @@ import {
   saveSnapshot,
   validContainerID,
 } from "./snapshot.ts";
+import { VerificationUnavailable, verifyPodmanRead } from "./verification.ts";
 
 const nativeDb = ".local/share/opencode/opencode.db";
 const nativeTmp = ".cache/opencode/tmp";
@@ -210,12 +216,12 @@ export class DockerInstance {
   ): Promise<void> {
     const snapshot = await loadSnapshot(this.#config);
     if (!snapshot) throw new NeedsRecovery("No recorded container launch");
-    const container = await this.#findContainer(snapshot);
+    const container = await this.#findContainer(snapshot, signal);
     if (container) await this.#identity(container, snapshot);
     const running = container?.State.Status === "running" &&
       container.State.Running;
     if (running) {
-      await this.#verifyRunningLaunch(snapshot, container);
+      await this.#verifyRunningLaunch(snapshot, container, signal);
       await this.#verifyRegistration(snapshot, signal);
       await requireIdle(activeSessions, signal);
     } else if (container && !exited(container)) {
@@ -391,12 +397,12 @@ export class DockerInstance {
     try {
       await this.stop();
       const snapshot = await loadSnapshot(this.#config);
-      const container = await this.#findContainer(snapshot);
+      const container = await this.#findContainer(snapshot, signal);
       if (!snapshot) throw new NeedsRecovery("No recorded container launch");
       if (container) await this.#identity(container, snapshot);
       signal.throwIfAborted();
       if (container?.State.Status === "running" && container.State.Running) {
-        await this.#verifyRunningLaunch(snapshot, container);
+        await this.#verifyRunningLaunch(snapshot, container, signal);
         await this.#verifyRegistration(snapshot, signal);
         signal.throwIfAborted();
         await this.#command(["stop", "-t", "10", container.Id]);
@@ -420,7 +426,7 @@ export class DockerInstance {
       try {
         const result = await this.#run(["wait", id], { signal });
         signal.throwIfAborted();
-        const container = await this.#inspect(id);
+        const container = await this.#inspect(id, signal);
         signal.throwIfAborted();
         if (container && container.Id !== id) {
           throw new NeedsRecovery("Watcher could not verify its container ID");
@@ -476,7 +482,7 @@ export class DockerInstance {
   }
 
   #statusFailure(error: unknown, signal: AbortSignal): void {
-    if (!signal.aborted) {
+    if (!signal.aborted && !(error instanceof VerificationUnavailable)) {
       this.#ports.status?.(
         error instanceof NeedsRecovery ? "needs-recovery" : "error",
         error,
@@ -492,11 +498,11 @@ export class DockerInstance {
     signal.throwIfAborted();
     const snapshot = this.#snapshot = await loadSnapshot(this.#config);
     const cfg = snapshot?.config ?? this.#config;
-    const container = await this.#findContainer(snapshot);
+    const container = await this.#findContainer(snapshot, signal, attachOnly);
     if (container) {
       await this.#identity(container, snapshot);
       if (container.State.Status === "running" && container.State.Running) {
-        await this.#verifyRunningLaunch(snapshot!, container);
+        await this.#verifyRunningLaunch(snapshot!, container, signal);
         await this.#admit(snapshot!, signal, "reattach");
         return;
       }
@@ -543,24 +549,42 @@ export class DockerInstance {
     await this.#admit(started, signal, "launch");
   }
 
-  async #inspect(id: string): Promise<ContainerInspection | undefined> {
-    if (!await this.#exists("container", id)) return undefined;
-    const output = await this.#command(["container", "inspect", id]);
+  async #inspect(
+    id: string,
+    signal: AbortSignal,
+    attachOnly = false,
+  ): Promise<ContainerInspection | undefined> {
+    if (!await this.#exists("container", id, signal, attachOnly)) {
+      return undefined;
+    }
+    const args = ["container", "inspect", id] as const;
+    const output = attachOnly
+      ? (await this.#verifyContainerRead(args, signal)).stdout
+      : await this.#command(args, { signal });
+    signal.throwIfAborted();
     try {
       const [container] = JSON.parse(output) as ContainerInspection[];
       if (!validContainerID(container?.Id)) throw new Error();
       return container;
     } catch {
+      if (attachOnly) {
+        throw new VerificationUnavailable(
+          "Podman container inspect returned no valid container ID",
+        );
+      }
       throw new NeedsRecovery("Cannot verify the inspected container ID");
     }
   }
 
   async #findContainer(
-    snapshot?: LaunchSnapshot,
+    snapshot: LaunchSnapshot | undefined,
+    signal: AbortSignal,
+    attachOnly = false,
   ): Promise<ContainerInspection | undefined> {
-    const container = await this.#inspect(this.#name);
+    const container = await this.#inspect(this.#name, signal, attachOnly);
     if (
-      !container && snapshot?.id && await this.#exists("container", snapshot.id)
+      !container && snapshot?.id &&
+      await this.#exists("container", snapshot.id, signal, attachOnly)
     ) {
       throw new NeedsRecovery(
         "Recorded container exists under a different name",
@@ -621,6 +645,7 @@ export class DockerInstance {
   async #verifyRunningLaunch(
     snapshot: LaunchSnapshot,
     container: ContainerInspection,
+    signal: AbortSignal,
   ): Promise<void> {
     if (!await this.#matches(snapshot, container)) {
       throw new NeedsRecovery(
@@ -628,7 +653,12 @@ export class DockerInstance {
       );
     }
     if (
-      (await readOpenCodePublication(this.#run, snapshot, container.Id))
+      (await readOpenCodePublication(
+        this.#run,
+        snapshot,
+        container.Id,
+        { signal, redact: (text) => this.#redact(text) },
+      ))
         .port !==
         snapshot.port
     ) {
@@ -641,11 +671,12 @@ export class DockerInstance {
   async #verifyRegistration(snapshot: LaunchSnapshot, signal: AbortSignal) {
     try {
       return await this.#register(snapshot, signal, true);
-    } catch {
+    } catch (error) {
       signal.throwIfAborted();
-      throw new NeedsRecovery(
-        "Cannot verify the running container registration",
-      );
+      if (error instanceof RegistrationMismatch) {
+        throw new NeedsRecovery(error.message, { cause: error });
+      }
+      throw error;
     }
   }
 
@@ -690,6 +721,7 @@ export class DockerInstance {
       this.#ports.readyTimeout ?? (verify ? 5_000 : 60_000),
       this.#ports.fetcher ?? fetch,
       verify,
+      (text) => this.#redact(text),
     );
   }
 
@@ -899,10 +931,31 @@ export class DockerInstance {
     }
   }
 
-  async #exists(type: "container", id: string): Promise<boolean> {
-    const result = await this.#run([type, "exists", id]);
+  async #exists(
+    type: "container",
+    id: string,
+    signal: AbortSignal,
+    attachOnly = false,
+  ): Promise<boolean> {
+    const args = [type, "exists", id] as const;
+    const result = attachOnly
+      ? await this.#verifyContainerRead(args, signal)
+      : await this.#run(args, { signal });
+    signal.throwIfAborted();
     if (result.code === 0 || result.code === 1) return result.code === 0;
     throw this.#failed(`${type} exists`, result);
+  }
+
+  #verifyContainerRead(
+    args: readonly ["container", "exists" | "inspect", string],
+    signal: AbortSignal,
+  ) {
+    return verifyPodmanRead(
+      `container ${args[1]}`,
+      () => this.#run(args, { signal }),
+      { signal, redact: (text) => this.#redact(text) },
+      args[1] === "exists",
+    );
   }
 
   async #command(
