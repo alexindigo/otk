@@ -103,10 +103,15 @@ Deno.test("docker restores signing before registering a live named container", (
       choosePort: () => 41414,
       signing: {
         wrapper,
-        hasKey: () => true,
-        async open({ home, required }: { home: string; required: boolean }) {
+        async open(
+          { home, mounts }: { home: string; mounts: readonly string[] },
+        ) {
           assertEquals(home, paths.home);
-          assert(required);
+          assertEquals(mounts, [
+            ...config.mounts,
+            ...config.shared,
+            ...config.readonly,
+          ]);
           await Deno.mkdir(directory, { recursive: true });
           await Deno.mkdir(join(home, ".local/bin"), { recursive: true });
           await Deno.writeTextFile(wrapperPath, wrapper, { mode: 0o700 });

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { basename, dirname, isAbsolute, join, relative } from "@std/path";
 import { encodeBase64 } from "@std/encoding/base64";
-import type { SigningKeyRef, SigningScope } from "@otk/protocol";
+import type { SigningKeyRef } from "@otk/protocol";
 import {
   captureOwnedSocket,
   openRestrictedAgent,
@@ -14,7 +14,6 @@ import type { SigningFeature } from "./signing.ts";
 export interface SigningProfile {
   directory: SigningDirectory;
   mounts?: readonly string[];
-  required: boolean;
 }
 
 export interface SigningBrokerLease {
@@ -185,9 +184,7 @@ export async function answerSigningRequest(
     if (!project) return reply("error", "Unknown signing checkout");
     const ref = policy.desired(project);
     if (!ref) {
-      return profile.required || url.pathname === "/key"
-        ? reply("error", `no OTK signing key selected for ${checkout.root}`)
-        : reply("pass");
+      return reply("error", `no OTK signing key selected for ${checkout.root}`);
     }
     const key = policy.pin(ref);
     if (!key) {
@@ -272,10 +269,6 @@ export class SigningBroker {
   #leases = new Set<SigningBrokerLease>();
   #closed = false;
   constructor(readonly feature: SigningFeature) {}
-
-  hasKey(scope: SigningScope): boolean {
-    return !!this.feature.policy.forScope(this.feature.user(), scope);
-  }
 
   async open(profile: SigningProfile): Promise<SigningBrokerLease> {
     if (this.#closed) throw new Error("Signing broker is stopping");
