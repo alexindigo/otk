@@ -6,13 +6,12 @@ import type {
 } from "@otk/protocol";
 import { OperationFailure } from "@otk/protocol";
 import { setTimeout as delay } from "node:timers/promises";
-import { type DockerConfig, validateMounts } from "./config.ts";
+import { type DockerConfig, templateOf, validateMounts } from "./config.ts";
 import { type PodmanRunner, runPodman } from "./podman.ts";
 import { containerSignIn } from "./sign-in.ts";
 import { register, removeFile, writePrivate } from "./registration.ts";
 import { ensureReleases, type ReleaseFiles } from "./releases.ts";
 import { type TemplateUpdate, templateUpdate } from "./template-changes.ts";
-import type { LoadedContainerTemplate } from "./template.ts";
 import {
   openCodePublishArgs,
   openCodeRouteURL,
@@ -20,11 +19,15 @@ import {
   readOpenCodePublication,
 } from "./tcp-routes.ts";
 import {
-  compatibilitySigningProgram,
+  type LoadedContainerTemplate,
+  validateContainerTemplate,
+} from "./template.ts";
+import {
   type DockerSigning,
   launchSigningProgram,
-  signingLaunchEnvironment,
+  legacySigningEnvironment,
 } from "./signing.ts";
+import { mergeGitConfig, renderGitConfigEnv } from "./git-config.ts";
 import {
   launchFingerprint,
   type LaunchSnapshot,
@@ -370,7 +373,6 @@ export class DockerInstance {
       this.#signing = await signing.open({
         home: this.#paths.home,
         mounts: [...mounts, ...shared, ...readonly],
-        required: snapshot.signing?.compatibility === true,
       });
     } catch (error) {
       this.#warn(error);
@@ -526,7 +528,18 @@ export class DockerInstance {
       // Podman refuses removal. The same-name run never replaces a live ID.
       await this.#command(["rm", container.Id]);
     }
-    const started = await this.#launch(cfg, signal);
+    // A legacy container can keep its old recipe through Podman Start. If
+    // there is no reusable ID, materialize a current recipe, not old mounts.
+    const launch = snapshot?.legacy
+      ? {
+        ...cfg,
+        gitConfig: mergeGitConfig(
+          cfg.home,
+          cfg.git_config,
+        ),
+      }
+      : cfg;
+    const started = await this.#launch(launch, signal);
     await this.#admit(started, signal, "launch");
   }
 
@@ -648,10 +661,12 @@ export class DockerInstance {
     await writePrivate(
       this.#paths.env,
       [
-        ...signingLaunchEnvironment(
-          cfg.env,
-          snapshot.signing?.compatibility === true,
-        ),
+        ...(snapshot.legacy
+          ? legacySigningEnvironment(
+            cfg.env,
+            snapshot.legacy.schema === 2 && snapshot.legacy.compatibility,
+          )
+          : [...cfg.env, ...renderGitConfigEnv(cfg.gitConfig)]),
         `HOME=${home}`,
         `OPENCODE_PASSWORD=${snapshot.password}`,
         `OTK_OPENCODE_SERVER=${openCodeRouteURL(snapshot, "instance")}`,
@@ -754,6 +769,8 @@ export class DockerInstance {
     signal: AbortSignal,
   ): Promise<PreparedLaunch> {
     const paths = this.#paths;
+    // A recorded template can still have legacy raw Git env, but no new launch can.
+    validateContainerTemplate(templateOf(cfg), cfg.name);
     await validateMounts(cfg);
     const releases = await (this.#ports.releases ?? ensureReleases)(
       cfg,
@@ -791,9 +808,6 @@ export class DockerInstance {
       containerPort,
       password,
       stopped: false,
-      ...(this.#ports.signing
-        ? { signing: { compatibility: this.#ports.signing.hasKey() } }
-        : {}),
     };
     const cidDir = await Deno.makeTempDir({
       dir: paths.control,
@@ -840,18 +854,14 @@ export class DockerInstance {
       for (const [path, mode] of binds) mount(path, path, mode);
       mount(releases.opencode, nativeBinary, "ro");
       mount(paths.cli, "/usr/local/bin/opencode", "ro");
-      if (snapshot.signing) {
+      if (this.#ports.signing) {
         const wrapper = join(paths.control, "otk-git-sign");
         await writePrivate(
           wrapper,
-          this.#ports.signing!.wrapper,
+          this.#ports.signing.wrapper,
           0o700,
         );
         mount(wrapper, launchSigningProgram, "ro");
-        // Only opted-in launches may shadow the image's own compatibility signer.
-        if (snapshot.signing.compatibility) {
-          mount(wrapper, compatibilitySigningProgram, "ro");
-        }
       }
       if (releases.claude) {
         mount(releases.claude, "/usr/local/bin/claude", "ro");

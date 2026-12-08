@@ -4,6 +4,8 @@ import {
   resolveDockerConfig,
   validateMounts,
 } from "./config.ts";
+import type { GitConfig } from "./git-config.ts";
+import { legacyCompatibilityMount } from "./signing.ts";
 import type { LaunchSnapshot } from "./snapshot.ts";
 import type { LoadedContainerTemplate, ReleaseArtifact } from "./template.ts";
 
@@ -11,7 +13,7 @@ export type TemplateUpdate =
   | { readonly config: DockerConfig; readonly changes: readonly string[] }
   | { readonly error: string };
 
-/** Compare effective launch settings, never exposing environment values or URLs. */
+/** Compare effective launch settings, keeping plain env values and release URLs private. */
 export function templateChanges(
   before: DockerConfig,
   after: DockerConfig,
@@ -60,6 +62,7 @@ export function templateChanges(
   ) {
     changes.push("Environment changed");
   }
+  changes.push(...gitConfigChanges(before.gitConfig, after.gitConfig));
   function sameRelease(a?: ReleaseArtifact, b?: ReleaseArtifact) {
     return a?.version === b?.version && a?.url === b?.url &&
       a?.sha256 === b?.sha256;
@@ -69,6 +72,25 @@ export function templateChanges(
   }
   if (!sameRelease(before.claude, after.claude)) {
     changes.push("Claude Code release pin changed");
+  }
+  return changes;
+}
+
+function gitConfigChanges(before: GitConfig, after: GitConfig): string[] {
+  const changes: string[] = [];
+  for (
+    const key of new Set([...Object.keys(before), ...Object.keys(after)].sort())
+  ) {
+    if (before[key] === after[key]) continue;
+    // Git config can contain credentials or private endpoints. Show values only
+    // for the two default settings that describe the format and signer path.
+    const details = key === "gpg.format" || key === "gpg.ssh.program";
+    if (Object.hasOwn(before, key)) {
+      changes.push(`- git ${key}${details ? `=${before[key]}` : ""}`);
+    }
+    if (Object.hasOwn(after, key)) {
+      changes.push(`+ git ${key}${details ? `=${after[key]}` : ""}`);
+    }
   }
   return changes;
 }
@@ -91,6 +113,9 @@ export async function templateUpdate(
     };
     await validateMounts(config);
     const changes = templateChanges(snapshot.config, config);
+    if (snapshot.legacy?.schema === 2 && snapshot.legacy.compatibility) {
+      changes.push(`- mount ${legacyCompatibilityMount}`);
+    }
     if (changes.length) return { config, changes };
   } catch (error) {
     return { error: error instanceof Error ? error.message : String(error) };

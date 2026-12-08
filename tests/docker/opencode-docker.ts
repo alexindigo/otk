@@ -142,6 +142,26 @@ async function verifyPoolSigning(
     "-c",
     "user.email=sign@example.test",
   ];
+  const containerID = await dockerPodman(
+    "inspect",
+    "--format",
+    "{{.Id}}",
+    container,
+  );
+  const commit = (path: string, subject: string) =>
+    git("-C", path, ...who, "commit", "--allow-empty", "-m", subject);
+  // Repo-local opt-in, with a signer path from a different machine. OTK must
+  // use the live wrapper, and select a key even with no user.signingKey set.
+  await signingGit(project, "config", "commit.gpgsign", "true");
+  await signingGit(
+    project,
+    "config",
+    "gpg.ssh.program",
+    "/opt/1Password/op-ssh-sign",
+  );
+  await assertRejects(() =>
+    signingGit(project, "config", "--local", "--get", "user.signingKey")
+  );
   await git(
     "-C",
     project,
@@ -172,7 +192,16 @@ async function verifyPoolSigning(
   await git("-C", unknown, "init", "-q");
   await assertRejects(
     () =>
-      git("-C", unknown, ...who, "commit", "--allow-empty", "-m", "unknown"),
+      git(
+        "-C",
+        unknown,
+        ...who,
+        "commit",
+        "-S",
+        "--allow-empty",
+        "-m",
+        "unknown",
+      ),
     Error,
     "Unknown signing checkout",
   );
@@ -210,6 +239,12 @@ async function verifyPoolSigning(
     scope: { kind: "program", id: program },
     key: keys["program-key"],
   });
+  await commit(project, "sign after key is reselected");
+  await check(project, keys["program-key"]);
+  assertEquals(
+    await dockerPodman("inspect", "--format", "{{.Id}}", container),
+    containerID,
+  );
 }
 
 function filePreimage(): string {
@@ -619,10 +654,6 @@ function mixedCheckout(
     }
     await assign(left);
     const keys = await fixtureSigningKeys(ws);
-    await ws.rpc("signing.set", {
-      scope: { kind: "program", id: left },
-      key: keys["program-key"],
-    });
     assertEquals(await containerIDs(), []);
     const [one, parallel] = await Promise.all([
       create("Left root"),
@@ -634,11 +665,29 @@ function mixedCheckout(
     assertEquals(parallel.ownerKind, "container-default");
     assertEquals((await containerIDs()).length, 1);
     const oneName = `otk-oc-${one.owner}`;
-    assertStringIncludes(
+    assertEquals(
       await podman("exec", oneName, "git", "config", "gpg.ssh.program"),
-      "/usr/local/bin/otk-git-sign",
+      join(home, ".local/bin/git-ssh-sign"),
     );
-    await podman("exec", oneName, "test", "-x", "/opt/1Password/op-ssh-sign");
+    await podman(
+      "exec",
+      oneName,
+      "test",
+      "-x",
+      join(home, ".local/bin/git-ssh-sign"),
+    );
+    await assertRejects(() =>
+      podman("exec", oneName, "test", "-e", "/opt/1Password/op-ssh-sign")
+    );
+    for (const key of ["commit.gpgsign", "tag.gpgsign"]) {
+      await assertRejects(() =>
+        podman("exec", oneName, "git", "config", "--get", key)
+      );
+    }
+    await ws.rpc("signing.set", {
+      scope: { kind: "program", id: left },
+      key: keys["program-key"],
+    });
     // Keep signing independently observable if the unrelated browser check fails.
     assert(
       await test.step("Git signing uses live project policy and fails closed", async () => {
@@ -704,6 +753,10 @@ function mixedCheckout(
       podman("exec", twoName, "test", "-e", "/opt/1Password/op-ssh-sign")
     );
     await podman("exec", twoName, "test", "-x", "/usr/local/bin/otk-git-sign");
+    assertEquals(
+      await podman("exec", twoName, "git", "config", "gpg.ssh.program"),
+      join(home, ".local/bin/git-ssh-sign"),
+    );
     await transcript(one.id, "left-finished");
     model.queue({ forPrompt: "right prompt", chunks: ["right-finished"] });
     hostModel.queue({ forPrompt: "host prompt", chunks: ["host-finished"] });
@@ -788,8 +841,9 @@ function mixedCheckout(
     }
     assert(
       await test.step("Right signs with a key selected after container launch", async () => {
-        await assertRejects(() =>
-          rightGit("config", "--get", "gpg.ssh.program")
+        assertEquals(
+          await rightGit("config", "--get", "gpg.ssh.program"),
+          join(home, wrapperPath),
         );
         await ws.rpc("signing.set", { scope: rightScope, key: programKey });
         await signWithLiveWrapper("live wrapper before sidecar restart");
@@ -1282,6 +1336,47 @@ Deno.test("Other starts on explicit use with live shared config and private reta
       );
       const marker = join(added, "mount-witness");
       await Deno.writeTextFile(marker, "new mounted bytes");
+      const overrideSigner = join(added, "override-signer");
+      const localSigner = join(project, "local-signer");
+      const keyFile = join(project, "test-ssh-key");
+      const witness = join(project, "signer-witness");
+      for (const path of [overrideSigner, localSigner]) {
+        await Deno.writeTextFile(
+          path,
+          '#!/bin/sh\nprintf "%s\\n" "$0" > signer-witness\nexec ssh-keygen "$@"\n',
+          { mode: 0o700 },
+        );
+      }
+      const keygen = await new Deno.Command("ssh-keygen", {
+        args: ["-q", "-t", "ed25519", "-N", "", "-f", keyFile],
+      }).output();
+      assert(keygen.success, new TextDecoder().decode(keygen.stderr));
+      await signingGit(project, "init", "-q");
+      await signingGit(project, "config", "gpg.ssh.program", localSigner);
+      await signingGit(project, "config", "user.signingKey", keyFile);
+      async function expectSigner(id: string, signer: string) {
+        await dockerPodman(
+          "exec",
+          id,
+          "git",
+          "-C",
+          project,
+          "-c",
+          "user.name=Template Test",
+          "-c",
+          "user.email=template@example.test",
+          "commit",
+          "-S",
+          "--allow-empty",
+          "-m",
+          "Template signer",
+        );
+        assertEquals(await Deno.readTextFile(witness), `${signer}\n`);
+        assertStringIncludes(
+          await signingGit(project, "cat-file", "commit", "HEAD"),
+          "-----BEGIN SSH SIGNATURE-----",
+        );
+      }
       const login = join(home, ".fixture-login");
       await dockerPodman(
         "exec",
@@ -1316,14 +1411,32 @@ Deno.test("Other starts on explicit use with live shared config and private reta
         row.status === "running" &&
         row.templateChanged?.includes(
             `+ mount ~${added.slice(home.length)}`,
-          ) === true
+          ) === true &&
+        row.templateChanged.includes(`+ git gpg.ssh.program=${overrideSigner}`)
       );
       await Deno.writeTextFile(
         template,
-        stringify({ ...config, mounts: [...config.mounts, added] }),
+        stringify({
+          ...config,
+          mounts: [...config.mounts, added],
+          git_config: { "gpg.ssh.program": overrideSigner },
+        }),
       );
       await changed;
       assertEquals(await a.list(), priorID);
+      assertEquals(
+        await dockerPodman(
+          "exec",
+          priorID,
+          "git",
+          "-C",
+          project,
+          "config",
+          "--get",
+          "gpg.ssh.program",
+        ),
+        join(home, ".local/bin/git-ssh-sign"),
+      );
       const held = fake.queueHeld({ chunks: ["Release after checking apply"] });
       const priorRequests = fake.requests.length;
       try {
@@ -1381,6 +1494,26 @@ Deno.test("Other starts on explicit use with live shared config and private reta
         left.frames.indexOf(frame) >= beforeApply
       );
       await transcript(left, original.id, "dock-test output A");
+      await expectSigner(next, overrideSigner);
+      const removed = profile((row) =>
+        row.status === "running" &&
+        row.templateChanged?.includes(
+            `- git gpg.ssh.program=${overrideSigner}`,
+          ) === true
+      );
+      await Deno.writeTextFile(
+        template,
+        stringify({
+          ...config,
+          mounts: [...config.mounts, added],
+          git_config: { "gpg.ssh.program": "" },
+        }),
+      );
+      await removed;
+      await apply();
+      const fallback = await a.list();
+      assert(fallback && fallback !== next);
+      await expectSigner(fallback, localSigner);
       await Deno.writeTextFile(template, source);
     }
     const shared = join(a.config, `shared-${crypto.randomUUID()}`);
