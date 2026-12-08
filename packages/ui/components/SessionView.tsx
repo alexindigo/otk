@@ -1041,6 +1041,8 @@ export default function SessionView(props: {
                                       openingReady={transcriptOpeningReady({
                                         loading: props.loading,
                                         continuity: props.continuity,
+                                        retainedPreview: props.transcript?.state
+                                          .retainedPreview,
                                         messageIDs: projection().messageIDs,
                                         held: (id) => {
                                           const send = props.transcript
