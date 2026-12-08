@@ -7,6 +7,11 @@ import {
 import type { DockerConfig } from "./config.ts";
 import { type PodmanRunner, spawnPodman } from "./podman.ts";
 import { type LaunchSnapshot, NeedsRecovery } from "./snapshot.ts";
+import {
+  type PodmanVerification,
+  VerificationUnavailable,
+  verifyPodmanRead,
+} from "./verification.ts";
 
 const loopback = ["127.0.0.1", "::1"] as const;
 const [ipv4Loopback] = loopback;
@@ -84,18 +89,35 @@ export async function readOpenCodePublication(
   run: PodmanRunner,
   snapshot: LaunchSnapshot,
   id: string,
+  verification?: PodmanVerification,
 ): Promise<LaunchSnapshot> {
   const binding = publication(snapshot);
   if (!binding) return snapshot;
-  const mapping = await run(["port", id, `${binding.containerPort}/tcp`]);
+  const args = ["port", id, `${binding.containerPort}/tcp`];
+  const mapping = verification
+    ? await verifyPodmanRead(
+      "port",
+      () => run(args, { signal: verification.signal }),
+      verification,
+    )
+    : await run(args);
+  if (mapping.code !== 0) {
+    throw new Error(`Podman port failed (${mapping.code})`);
+  }
   const [host, mappedPort] = mapping.stdout.trim().split(":", 2);
   const port = Number(mappedPort);
   if (
-    mapping.code !== 0 || host !== binding.host || !mappedPort ||
+    !host || !mappedPort ||
     `${host}:${port}` !== mapping.stdout.trim() || !validPort(port)
   ) {
+    const message = "Podman port returned no valid publication";
+    throw verification
+      ? new VerificationUnavailable(message)
+      : new Error(message);
+  }
+  if (host !== binding.host) {
     throw new NeedsRecovery(
-      "Cannot verify the container's published loopback port",
+      "Published address does not match the recorded launch",
     );
   }
   return { ...snapshot, port };
