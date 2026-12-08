@@ -344,13 +344,16 @@ export class FailurePresenter {
     return { kind: "pending", text: text[progress.code] };
   }
   connection(updated = false): Feedback {
-    return {
-      kind: "connection",
-      text: updated
-        ? "OTK was updated. Your pending action is kept."
-        : "Reconnecting. Your pending action is kept.",
-    };
+    return retainedActionConnectionFeedback(updated);
   }
+}
+export function retainedActionConnectionFeedback(updated = false): Feedback {
+  return {
+    kind: "connection",
+    text: updated
+      ? "OTK was updated. Your pending action is kept."
+      : "Reconnecting. Your pending action is kept.",
+  };
 }
 /** Browser exceptions are diagnostics, never display copy. */
 export function localFailure(

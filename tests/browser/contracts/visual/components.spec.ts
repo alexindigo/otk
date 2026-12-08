@@ -83,7 +83,7 @@ test(
       if (operation === "feedback('error')") {
         await expectOtkNotice(page, {
           title: "Sending prompt failed",
-          reason: "Could not finish this action. Try again",
+          summaryOnlyReason: "Could not finish this action. Try again",
           kind: "error",
           lifetime: "sticky",
         });
@@ -572,8 +572,11 @@ test(
     await scene(page, state.url, "lists");
     await page.setViewportSize({ width: 600, height: 800 });
     const tail = "w".repeat(100);
+    const compactRoot = `root ${tail}`;
     await page.evaluate(
-      `styleTest.lists(${JSON.stringify([`root ${tail}`, "leaf"])},'leaf')`,
+      `styleTest.lists(${
+        JSON.stringify([compactRoot, "leaf"])
+      },'leaf',undefined,undefined,${JSON.stringify([compactRoot])})`,
     );
     const trail = taskAncestry(
       page,
@@ -598,7 +601,9 @@ test(
     // An indivisible first word forces paging, rather than folding ancestors.
     const root = `root${tail}`;
     await page.evaluate(
-      `styleTest.lists(${JSON.stringify([root, "leaf"])},'leaf')`,
+      `styleTest.lists(${
+        JSON.stringify([root, "leaf"])
+      },'leaf',undefined,undefined,${JSON.stringify([root])})`,
     );
     await expect(trail.locator("[data-fit-mode]")).toHaveAttribute(
       "data-fit-mode",

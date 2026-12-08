@@ -36,6 +36,7 @@ export default function PrimaryAction(props: {
       help={[
         props.tooltip ?? props.title,
         props.state.reason ? undefined : props.description,
+        props.state.progress,
         props.state.reason,
       ].filter(Boolean).join(" ")}
       onClick={(event) => {

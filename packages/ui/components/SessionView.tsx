@@ -1409,6 +1409,7 @@ export default function SessionView(props: {
                       onSubmit={props.onPrompt}
                       onStop={props.onStop}
                       progress={() => failures().composerProgress}
+                      submitProgress={() => failures().composerSubmitProgress}
                       commandProgress={() =>
                         failures().composerCommandProgress ??
                           commandProgress(sessionPorts?.ledger)}
