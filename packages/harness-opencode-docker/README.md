@@ -56,8 +56,11 @@ sha256 = "604d29a6869409106b6a1110bdadcc8b72e8654a5a865d23258f938a696e348e"
 
 `mounts`, `shared`, and `readonly` bind existing directories at the same paths.
 The shipped `pasta` network gives each container its own IPv4 address in its
-network namespace and publishes only OpenCode's server port on host loopback.
-Host LAN services are reachable by their normal DNS names and addresses; no name
+network namespace and publishes only OpenCode's server port on host IPv4
+loopback. Podman owns this publication for the container's lifetime, including
+when OTK detaches. OpenCode's pasta server is an IPv4 listener; adding an `::1`
+publication to this pasta recipe also prevents startup on Podman 5.4.2. Host LAN
+services are reachable by their normal DNS names and addresses; no name
 overrides are installed. Services bound only to host loopback are not reachable
 in this mode. Pasta can map them to its gateway with `--map-gw`, which OTK does
 not turn on. Existing templates keep their network mode.
@@ -88,10 +91,12 @@ remains visible if its directory is shared, just like other shared files. The
 Claude login command is available on templates with Claude Code.
 
 For browser sign-in, use **Settings > Providers** from a browser on the same
-machine as OTK. In `pasta` mode OTK briefly listens on IPv4 loopback and
-forwards the provider's callback into the selected container's loopback. If
-another sign-in holds that port, finish or cancel it first. `host` mode needs no
-relay. A browser on another machine cannot deliver this loopback callback; use a
+machine as OTK. In `pasta` mode OTK briefly listens on both host loopback
+addresses (`127.0.0.1` and `::1`) and forwards the callback to the redirect's
+address inside the selected container. For `localhost` it tries IPv6 and IPv4 in
+the container's resolution order, within one connect attempt. If another sign-in
+holds that port, finish or cancel it first. `host` mode needs no relay. A
+browser on another machine cannot deliver this loopback callback; use a
 provider's device code or paste option when offered.
 
 ## Bind the legacy Other profile to its OTK installation
