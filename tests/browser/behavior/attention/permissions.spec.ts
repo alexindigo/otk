@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { Commands } from "../../../support/fixture-control.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -18,6 +19,131 @@ import {
 } from "../../pages/transcript.ts";
 
 test.use({ profile: "contract-attention-native" });
+
+test.describe(() => {
+  test.use({ profile: "contract-attention-permission-grace" });
+  test(
+    "attention.taller-permission-handoff-keeps-the-transcript-and-controls-in-place",
+    {
+      tag: ["@attention", "@composer", "@isolated"],
+    },
+    async ({ isolatedState: state, page }, info) => {
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      await state.product("prefs.set", { key: "animationsOff", value: true });
+      const session = await seed(state, "Permission handoff geometry");
+      const step = (
+        action: Extract<
+          Commands["scenario"]["action"],
+          `permission-grace-${string}`
+        >,
+      ) =>
+        state.controller.call("scenario", {
+          lease: state.lease.lease,
+          sessionID: session.nativeID,
+          action,
+        });
+      await openSession(state, page, session.id);
+      const dock = page.locator(".otk-permission-dock");
+      const transcript = page.getByRole("region", {
+        name: "Transcript",
+        exact: true,
+      });
+      const command = Array.from(
+        { length: 80 },
+        (_, i) => `printf 'permission line ${i}'`,
+      ).join("\n");
+      await tool(state, "read", { filePath: `${state.directory}/README.md` });
+      await tool(state, "bash", { command, description: "Tall replacement" });
+      await prompt(page, "Read, then request a separate shell permission");
+      await step("permission-grace-before");
+      await step("permission-grace-persistent");
+      await expect(dock.locator(".otk-takeover-where")).toContainText("read");
+      const before = await transcript.boundingBox();
+      expect(before).not.toBeNull();
+      const slotGeometry = () =>
+        page.evaluate(() =>
+          Object.fromEntries([
+            ".otk-permission-dock",
+            ".otk-takeover",
+            ".otk-composer-dock",
+            ".otk-composer-activity-slot",
+            ".otk-takeover-notice",
+            ".otk-composer-slot",
+            ".otk-composer-feedback",
+            ".otk-session-docks",
+          ].map((name) => {
+            const element = document.querySelector(name);
+            return [
+              name,
+              element &&
+              {
+                height: element.getBoundingClientRect().height,
+                reserved: element.getAttribute("style"),
+                layout: element.getAttribute("data-composer-layout"),
+              },
+            ];
+          }))
+        );
+      const initialSlot = await slotGeometry();
+      const witness = await transcript.evaluateHandle((element) => {
+        const sizes: { x: number; y: number; width: number; height: number }[] =
+          [];
+        const read = () => {
+          const { x, y, width, height } = element.getBoundingClientRect();
+          sizes.push({ x, y, width, height });
+        };
+        const observer = new ResizeObserver(read);
+        observer.observe(element);
+        return { sizes, observer };
+      });
+      await dock.getByRole("button", { name: "Allow once", exact: true })
+        .click();
+      await step("permission-grace-handoff");
+      await expect(dock.locator(".otk-takeover-where")).toContainText("bash");
+      const title = dock.getByText("Run this command?", { exact: true });
+      const details = dock.getByRole("region", { name: "Permission details" });
+      await expect(details).toBeVisible();
+      await expect.poll(() =>
+        details.evaluate((body) => body.scrollHeight > body.clientHeight)
+      ).toBe(true);
+      await details.focus();
+      await expect(details).toBeFocused();
+      await page.keyboard.press("End");
+      await expect.poll(() => details.evaluate((body) => body.scrollTop))
+        .toBeGreaterThan(0);
+      await expect(title).toBeInViewport({ ratio: 1 });
+      for (const name of ["Allow once", "Always allow", "Reject"]) {
+        await expect(dock.getByRole("button", { name, exact: true }))
+          .toBeInViewport({ ratio: 1 });
+      }
+      await info.attach("handoff-layout", {
+        body: JSON.stringify({
+          before: initialSlot,
+          after: await slotGeometry(),
+        }),
+        contentType: "application/json",
+      });
+      expect(await transcript.boundingBox()).toEqual(before);
+      const observed = await witness.evaluate(({ sizes, observer }) => {
+        observer.disconnect();
+        return sizes;
+      });
+      await witness.dispose();
+      expect(observed.length).toBeGreaterThan(0);
+      expect(
+        observed.every((size) =>
+          JSON.stringify(size) === JSON.stringify(before)
+        ),
+      ).toBe(true);
+      await dock.getByRole("button", { name: "Reject", exact: true }).click();
+      await dock.getByRole("button", { name: "Reject request", exact: true })
+        .click();
+      await step("permission-grace-release");
+      await expect(dock).toHaveCount(0);
+    },
+  );
+});
+
 test("attention.permission-typed-read-edit-rejection-keeps-real-file", {
   tag: ["@attention", "@isolated"],
 }, async ({ isolatedState: state, page }, info) => {

@@ -10,6 +10,7 @@ import {
 import { type EntityStateStore, sessionEvidence } from "./entity-state.ts";
 import type { OpenedMark } from "./inbox.ts";
 import type { ProjectSelection } from "./project-navigation.ts";
+import { equalRecordContent, reconcileKeyed } from "./reconcile-keyed.ts";
 import { sessionTitle } from "./session-title.ts";
 import { createState, type StateFactory } from "./state.ts";
 import type { TrailCrumb, TrailModel } from "./task-breadcrumbs.ts";
@@ -185,6 +186,8 @@ export function createTaskNavigation(
       : undefined;
   const selectedWaiting = (pending?: PendingTaskMember) =>
     pending && pending.id === route.state.selectedWaiting ? pending : undefined;
+  let published = emptyTaskNavigation;
+  let publishedParents: [string, string | undefined][] = [];
   const current = (activePath: TrailModel["path"] = []): TaskNavigationView => {
     const location = follow();
     const task = taskAt(location);
@@ -208,7 +211,16 @@ export function createTaskNavigation(
       }]
       : [];
     if (!location || location.kind === "task" && !task) {
-      return { ...emptyTaskNavigation, follow: location };
+      if (
+        published.crumbs.length || published.task ||
+        !equalRecordContent(published.follow, location)
+      ) {
+        publishedParents = [];
+        published = location
+          ? { ...emptyTaskNavigation, follow: location }
+          : emptyTaskNavigation;
+      }
+      return published;
     }
     const entry = (id: string) => sources?.entry(location, id);
     const entities = sources?.entities(location);
@@ -304,7 +316,11 @@ export function createTaskNavigation(
       })),
     ];
     const parentOf = (id: string) => parents.get(id);
-    const crumbs = linkCrumbRow(rows, parentOf);
+    const crumbs = reconcileKeyed(
+      published.crumbs,
+      linkCrumbRow(rows, parentOf),
+      (row) => row.key,
+    );
     // Compatibility for the old renderer until it switches to the flat list.
     const members = task
       ? sessions.flatMap((row): TaskMember[] => {
@@ -323,19 +339,36 @@ export function createTaskNavigation(
         }];
       })
       : [];
-    return {
+    const nextMembers = reconcileKeyed(published.members, [
+      ...members,
+      ...pendingRow,
+    ], (row) => row.id);
+    const selectedID = selected?.id ??
+      (activeRoot && rooted.has(activeRoot) ? pathSlot : undefined);
+    const nextParents = [...parents];
+    if (
+      crumbs === published.crumbs && nextMembers === published.members &&
+      selectedID === published.selected &&
+      equalRecordContent(published.task, task) &&
+      equalRecordContent(published.follow, location) &&
+      equalRecordContent(published.pending, pending) &&
+      equalRecordContent(publishedParents, nextParents)
+    ) return published;
+    publishedParents = nextParents;
+    let visibleRows = crumbs;
+    return published = {
       task,
       crumbs,
       visibleCrumbs(keys) {
         const visible = new Set(keys);
-        return linkCrumbRow(
-          rows.filter((row) => visible.has(row.key)),
-          parentOf,
+        return visibleRows = reconcileKeyed(
+          visibleRows,
+          linkCrumbRow(rows.filter((row) => visible.has(row.key)), parentOf),
+          (row) => row.key,
         );
       },
-      members: [...members, ...pendingRow],
-      selected: selected?.id ??
-        (activeRoot && rooted.has(activeRoot) ? pathSlot : undefined),
+      members: nextMembers,
+      selected: selectedID,
       follow: location,
       pending,
     };

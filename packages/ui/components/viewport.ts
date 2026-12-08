@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { TranscriptInsertion, WindowAnchor } from "@otk/client";
+import {
+  reconcileKeyed,
+  type TranscriptInsertion,
+  type WindowAnchor,
+} from "@otk/client";
 import { isCancellation } from "@otk/protocol";
 import { editableContent } from "../keyboard/ownership.ts";
 
@@ -125,6 +129,8 @@ export interface ViewportGeometry {
   retain?(anchor: WindowAnchor): () => void;
   /** Connected, actual extent, never a virtual estimate. */
   extent?(key: string): number | undefined;
+  /** Layout-transaction demand for rows inserted at the current prompt. */
+  insertionPins?(keys: readonly string[]): void;
   prompt?(): WindowAnchor | undefined;
   /** Optional DOM identity for early compensation under leases, never settlement. */
   trailingRow?(): HTMLElement | undefined;
@@ -197,8 +203,6 @@ export interface ViewportPosition {
     flow: HTMLElement,
     insertion?: () => TranscriptInsertion | undefined,
   ): () => void;
-  /** The live rows needed to measure this revision, not a history read request. */
-  insertionKeys(id: string): readonly string[];
   layout(): void;
   reconcileAfterDOM(): void;
   transaction(change: () => void): void;
@@ -338,6 +342,9 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
   let bridge: Bridge | undefined;
   const track = createRangeTrack(viewport);
   let consumed = 0;
+  let insertionPins:
+    | { window: ViewportGeometry; keys: readonly string[] }
+    | undefined;
   let gesture:
     | { id: number; x: number; y: number; active: boolean }
     | undefined;
@@ -406,6 +413,35 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
   const insertion = () => {
     const value = transcript?.insertion?.();
     return value && value.revision > consumed ? value : undefined;
+  };
+  const publishInsertionPins = () => {
+    const entry = insertion();
+    const source = intent.kind === "Read"
+      ? intent.source
+      : intent.kind === "Follow"
+      ? intent.prompt
+      : undefined;
+    const window = source && entry?.kind === "live-commit" &&
+        source.anchor.key === entry.prompt && entry.rows.length
+      ? geometries.get(source.id)
+      : undefined;
+    const previous = insertionPins;
+    if (!window?.insertionPins || entry?.kind !== "live-commit") {
+      insertionPins = undefined;
+      previous?.window.insertionPins?.([]);
+      return;
+    }
+    const keys = reconcileKeyed(
+      previous?.window === window ? previous.keys : undefined,
+      entry.rows,
+      (key) => key,
+    );
+    if (previous?.window === window && previous.keys === keys) return;
+    insertionPins = { window, keys };
+    if (previous && previous.window !== window) {
+      previous.window.insertionPins?.([]);
+    }
+    window.insertionPins(keys);
   };
   const anchored = () => {
     const state = reading();
@@ -667,6 +703,7 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     if (!facts.height) return;
     applying = true;
     try {
+      publishInsertionPins();
       let restoredTop: number | undefined;
       if (initial) {
         const settled = settleOpening(initial);
@@ -821,6 +858,7 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
         command?.kind === "reveal" && !target?.measured && current === intent
       ) schedule();
     } finally {
+      publishInsertionPins();
       applying = false;
     }
   }
@@ -1158,16 +1196,6 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
         }
       };
     },
-    insertionKeys(id) {
-      const entry = insertion();
-      if (entry?.kind !== "live-commit" || intent.kind === "Navigate") {
-        return [];
-      }
-      const source = intent.kind === "Read" ? intent.source : intent.prompt;
-      return source?.id === id && source.anchor.key === entry.prompt
-        ? entry.rows
-        : [];
-    },
     layout,
     reconcileAfterDOM() {
       if (disposed || postDOM) return;
@@ -1181,6 +1209,7 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
       pending = true;
       revision++;
       try {
+        if (changing === 1) publishInsertionPins();
         change();
       } finally {
         if (!--changing) commit();
@@ -1217,6 +1246,7 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
       layout();
       return () => {
         geometries.delete(geometry.id);
+        if (insertionPins?.window === geometry) insertionPins = undefined;
         if (committedTail?.geometry === geometry) committedTail = undefined;
         if (retained?.id === geometry.id) {
           retained.release?.();
