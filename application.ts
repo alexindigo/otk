@@ -305,6 +305,11 @@ export async function startApplication(
       undefined,
       options.programContainers,
       new Requests(store),
+      digests.projectEvidence && {
+        read: digests.projectEvidence,
+        diagnostic: (error) =>
+          diagnostic("warn", "project Git evidence", error),
+      },
     );
     const containers = options.programContainers;
     const desiredFor = (scope: import("./core/placement.ts").PlacementScope) =>

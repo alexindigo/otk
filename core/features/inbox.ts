@@ -35,6 +35,11 @@ import { ProjectSummaries } from "../index/project-summaries.ts";
 import { SessionSupervision } from "../index/supervision.ts";
 import { EntityStates } from "../index/entity-states.ts";
 import { ProjectIdentity } from "../index/project-identity.ts";
+import {
+  ProjectEvidenceReconciler,
+  type ProjectEvidenceState,
+  type ReadProjectEvidence,
+} from "../index/project-evidence.ts";
 import { ProjectOrder } from "./project-order.ts";
 import { ProjectPrograms } from "./programs.ts";
 import type { ProgramContainerRuntime } from "./program-container-runtime.ts";
@@ -434,6 +439,7 @@ export class InboxFeature implements FrameSource {
     this.#dependencyAbort.abort();
     this.#dependencyOwners.clear();
     await this.#dependencyTask;
+    await this.#evidence?.close();
   }
   /** Project-name defaults only admit open sessions in available tasks. */
   sessionIsOpen(id: string): boolean {
@@ -505,6 +511,8 @@ export class InboxFeature implements FrameSource {
   readonly projectOrder: ProjectOrder;
   readonly programs?: ProjectPrograms;
   readonly signing?: SigningFeature;
+  #evidence?: ProjectEvidenceReconciler;
+  #pendingReactivation = new Set<string>();
   constructor(
     readonly stores: InboxStores,
     readonly index: IndexStore,
@@ -522,6 +530,10 @@ export class InboxFeature implements FrameSource {
     entityClock?: EntityStates["clock"],
     programContainers?: ProgramContainerRuntime,
     requests?: import("@otk/store").Requests,
+    evidence?: {
+      read: ReadProjectEvidence;
+      diagnostic: (error: unknown) => void;
+    },
   ) {
     this.taskCreation = taskCreate(
       stores.tasks,
@@ -646,7 +658,6 @@ export class InboxFeature implements FrameSource {
       undefined,
       (directories, revised) => {
         this.projectOrder.admit(this.user, directories, revised);
-        if (revised) this.programs?.identityChanged(this.user);
       },
     );
     this.index.hierarchy.configure(
@@ -656,6 +667,41 @@ export class InboxFeature implements FrameSource {
         entityRequiresVisibility(this.states.get(entityKey("session", id))),
       this.taskCreation.pending,
     );
+    if (evidence) {
+      this.#evidence = new ProjectEvidenceReconciler(
+        {
+          evidenceRequest: (directory, roster) =>
+            identityOwner.evidenceRequest(directory, roster),
+          reconcileEvidence: (facts) => {
+            const change = identityOwner.reconcileEvidence(facts);
+            for (const entry of this.summaries.evidence(change)) {
+              this.index.hierarchy.entry(entry);
+              this.#observe(entry);
+            }
+            if (change.directories.size) this.index.hierarchy.invalidate();
+            return change;
+          },
+        },
+        evidence.read,
+        evidence.diagnostic,
+        () => this.#reactivateSettled(),
+      );
+      const roster = (retryDegradedWatch: boolean) => {
+        this.#evidence!.roster(
+          this.projectOrder.frame(this.user).projects.flatMap((row) =>
+            row.directories
+          ),
+          retryDegradedWatch,
+        );
+      };
+      this.#stops.push(this.projectOrder.listen((user) => {
+        if (user === this.user) roster(true);
+      }));
+      // Native affiliation can supply fresh recovery hints without changing
+      // rank or aliases. Reconcile the changed inputs, not the route they took.
+      this.#stops.push(identityOwner.listen(() => roster(false)));
+      roster(true);
+    }
     for (const project of this.#projects.values()) {
       this.summaries.ensure(project.directory);
     }
@@ -1079,7 +1125,9 @@ export class InboxFeature implements FrameSource {
     this.#closed = true;
     clearTimeout(this.#rankRetry);
     this.#projectRanks.clear();
+    this.#pendingReactivation.clear();
     this.#dependencyAbort.abort();
+    void this.#evidence?.close();
     this.states.close();
     this.signing?.close();
     this.programs?.close();
@@ -1172,13 +1220,35 @@ export class InboxFeature implements FrameSource {
       if (tx) s.projects.db.afterCommit(tx, promote);
       else promote();
     }
+    this.#savedReactivation(entry, active, tx);
+  }
+  #reactivateSettled(): void {
+    for (const id of [...this.#pendingReactivation]) {
+      const entry = this.index.getMetadata(id);
+      if (!entry) this.#pendingReactivation.delete(id);
+      else {this.#savedReactivation(
+          entry,
+          this.supervision.session(
+            entry,
+            this.#seenTerminal(id, this.user),
+            this.#finishes.get(id),
+          ).nativeActive,
+        );}
+    }
+  }
+  #savedReactivation(
+    entry: IndexMetadata,
+    active: boolean,
+    tx?: StoreWrite,
+  ): void {
     // Joined writes have not published their policy changes yet. Revalidate
     // against that transaction's current rows, using the same activity owner.
     const leaf = this.summaries.sessionLeaf(entry);
     const context = this.summaries.context(leaf);
     // A clone's old root policy remains stored for a later split. Its activity
     // already lifts the group's presentation via the shared entity rollup.
-    if (context && this.summaries.identity.grouped(leaf)) return;
+    const s = this.stores;
+    this.#pendingReactivation.delete(entry.id);
     for (const project of tx ? s.projects.policies() : this.#policies) {
       if (
         !entry.deleted &&
@@ -1187,7 +1257,14 @@ export class InboxFeature implements FrameSource {
         project.inactive &&
         (active || this.#unseen(entry.id, project.user))
       ) {
-        s.projects.reactivate(project.user, project.directory, tx);
+        const action = savedProjectReactivation(
+          this.#evidence?.state(leaf) ?? "known",
+          !!context && this.summaries.identity.grouped(leaf),
+        );
+        if (action === "defer") this.#pendingReactivation.add(entry.id);
+        else if (action === "reactivate") {
+          s.projects.reactivate(project.user, project.directory, tx);
+        }
       }
     }
   }
@@ -1628,4 +1705,13 @@ export class InboxFeature implements FrameSource {
       },
     });
   }
+}
+
+/** Activity is projected immediately; only the saved policy needs proven placement. */
+export function savedProjectReactivation(
+  evidence: ProjectEvidenceState,
+  groupedClone: boolean,
+): "defer" | "keep" | "reactivate" {
+  if (evidence === "pending") return "defer";
+  return evidence === "known" && !groupedClone ? "reactivate" : "keep";
 }

@@ -65,6 +65,10 @@ export type ToWorker =
     | { t: "catalog"; connection: number }
     | { t: "retained.list"; input: import("@otk/protocol").SessionListInput }
     | { t: "projects"; connection: number; directory?: string }
+    | {
+      t: "projects.evidence";
+      input: import("@otk/harness").ProjectEvidenceRequest;
+    }
     | { t: "hydrate"; sessions: string[]; retained?: boolean }
     | ProviderReadCommand
     | { t: "read.cancel" }
@@ -120,6 +124,10 @@ export type FromWorker =
       last: boolean;
     }
     | { t: "native.granted" }
+    | {
+      t: "projects.evidence";
+      evidence: import("@otk/harness").ProjectEvidence;
+    }
     | ProviderReadResult
     | {
       t: "read.failure";
