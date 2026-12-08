@@ -84,7 +84,7 @@ async function fixtureSigningAgent(root: string) {
     Boolean,
     5_000,
   );
-  for (const label of ["program-key", "project-key"]) {
+  for (const label of ["program-key", "project-key", "outside-key"]) {
     const key = join(root, label);
     assert(
       (await new Deno.Command("ssh-keygen", {
@@ -116,7 +116,11 @@ async function fixtureSigningKeys(
     });
     out[label] = { fingerprint, holderID: frame.installation.id };
   }
-  assertEquals(Object.keys(out).sort(), ["program-key", "project-key"]);
+  assertEquals(Object.keys(out).sort(), [
+    "outside-key",
+    "program-key",
+    "project-key",
+  ]);
   return out;
 }
 
@@ -128,6 +132,7 @@ async function verifyPoolSigning(
   projectID: string,
   program: string,
   keys: Record<string, SigningKeyRef>,
+  keyDirectory: string,
 ) {
   const git = (...args: string[]) =>
     dockerPodman("exec", container, "git", ...args);
@@ -175,6 +180,30 @@ async function verifyPoolSigning(
     "program signing key",
   );
   await check(project, keys["program-key"]);
+  const choice = (label: string) =>
+    Deno.readTextFile(join(keyDirectory, `${label}.pub`));
+  await signingGit(
+    project,
+    "config",
+    "user.signingKey",
+    `key::${(await choice("project-key")).trim()}`,
+  );
+  await commit(project, "repo chooses the second allowed key");
+  await check(project, keys["project-key"]);
+  await signingGit(
+    project,
+    "config",
+    "user.signingKey",
+    (await choice("outside-key")).trim(),
+  );
+  await assertRejects(
+    () => commit(project, "outside the allowed set"),
+    Error,
+    `Signing key ${
+      keys["outside-key"].fingerprint
+    } is not allowed by program ${program}`,
+  );
+  await signingGit(project, "config", "--unset", "user.signingKey");
   await ws.rpc("signing.set", { scope, key: keys["project-key"] });
   const worktree = join(extra, "linked");
   await git("-C", project, "worktree", "add", "--detach", worktree);
@@ -689,7 +718,10 @@ function mixedCheckout(
     }
     await ws.rpc("signing.set", {
       scope: { kind: "program", id: left },
-      key: keys["program-key"],
+      key: {
+        ...keys["program-key"],
+        allowed: [keys["program-key"], keys["project-key"]],
+      },
     });
     // Keep signing independently observable if the unrelated browser check fails.
     assert(
@@ -709,6 +741,7 @@ function mixedCheckout(
           projectID,
           left,
           keys,
+          signing,
         );
       }),
     );

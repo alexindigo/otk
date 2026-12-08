@@ -8,6 +8,10 @@ export interface SigningKeyRef {
   holderID: string;
   fingerprint: string;
 }
+/** The absence of additional keys is the existing singleton wire shape. */
+export interface SigningSelection extends SigningKeyRef {
+  allowed?: readonly SigningKeyRef[];
+}
 export interface SigningKey {
   fingerprint: string;
   /** Base64 of the SSH public key blob. */
@@ -38,12 +42,12 @@ export interface SigningPeer {
   online: boolean;
 }
 export interface DesiredSigning {
-  key: SigningKeyRef;
+  key: SigningSelection;
   source: SigningScope;
 }
 export interface SigningPolicyEntry {
   scope: SigningScope;
-  setting: SigningKeyRef | "inherit";
+  setting: SigningSelection | "inherit";
   desired?: DesiredSigning;
 }
 export interface SigningFrame {
@@ -61,12 +65,12 @@ export interface SigningConflict {
   t: "signing.conflict";
   survivor: string;
   retired: string;
-  kept: SigningKeyRef | "inherit";
-  discarded: SigningKeyRef;
+  kept: SigningSelection | "inherit";
+  discarded: SigningSelection;
 }
 export interface SigningSet {
   scope: SigningScope;
-  key: SigningKeyRef | "inherit";
+  key: SigningSelection | "inherit";
 }
 export interface SigningVolunteer {
   sourceID: string;

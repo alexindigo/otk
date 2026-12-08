@@ -673,12 +673,13 @@ authentication. While peer access is enabled, anyone who can reach the peer
 listener can request Git signatures with your volunteered keys. Do not expose
 the OTK port to the public internet.
 
-Pick a **Default key** for this OTK, or leave it unset. A **Signing key** in
-Programs overrides the default; a **Signing key** in Project settings overrides
-both. **Inherit** removes the override. The effective key is for the next
-signature, not just the next session. An offline holder, withdrawn key or denied
-approval stops the signature instead of falling back to a different key. OTK
-accepts only Git SSH signatures, not SSH logins.
+Choose allowed keys and one default for this OTK, a program, or a project. The
+most specific policy wins in full: project, program, then server. Clear the
+allowed keys to inherit. A repository's Git `user.signingKey` selects a key in
+the effective set; without one, OTK uses that set's default. Changes take effect
+on the next signature. An offline holder, withdrawn key or denied approval stops
+the signature instead of falling back to a different key. OTK accepts only Git
+SSH signatures, not SSH logins.
 
 ### Opt in to OTK signing on the host
 
@@ -692,10 +693,10 @@ git config --local gpg.ssh.defaultKeyCommand "\"$HOME/.local/share/otk/signing/g
 git config --local commit.gpgsign true
 ```
 
-The wrapper uses `git`, `curl`, and OpenSSH `ssh-keygen`. Git keeps any existing
-`user.signingKey`, but OTK selects the actual key on each signature. To verify,
-configure `gpg.ssh.allowedSignersFile` as you would for any Git SSH signature.
-An unavailable or withdrawn key does not fall back to a different signer.
+The wrapper uses `git`, `curl`, and OpenSSH `ssh-keygen`. A Git
+`user.signingKey` outside the allowed set is refused. To verify, configure
+`gpg.ssh.allowedSignersFile` as you would for any Git SSH signature. An
+unavailable or withdrawn key does not fall back to a different signer.
 
 ### Move off a 1Password agent tunnel
 
