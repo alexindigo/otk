@@ -65,10 +65,7 @@ Deno.test("linked checkout shares the known canonical project but conflicting ev
   );
 });
 
-Deno.test("a launch that took over the compatibility path never falls through after inherit", async () => {
-  const request = new Request(
-    "http://otk-signing/sign?root=/work/main&common=/work/main/.git",
-  );
+Deno.test("signing and default key requests both refuse a checkout with no effective key", async () => {
   function realPath(path: string) {
     return Promise.resolve(path);
   }
@@ -95,23 +92,17 @@ Deno.test("a launch that took over the compatibility path never falls through af
   const profile = {
     directory: { path: "/broker", async validate() {} },
     mounts: ["/work"],
-    required: true,
   };
-  assertEquals(
-    await (await answerSigningRequest(request, profile, policy, open, {
-      realPath,
-      observedCommon: common,
-    })).text(),
-    "error\nno OTK signing key selected for /work/main\n",
-  );
-  assertEquals(
-    await (await answerSigningRequest(
-      request,
-      { ...profile, required: false },
-      policy,
-      open,
-      { realPath, observedCommon: common },
-    )).text(),
-    "pass\n",
-  );
+  for (const operation of ["sign", "key"]) {
+    const request = new Request(
+      `http://otk-signing/${operation}?root=/work/main&common=/work/main/.git`,
+    );
+    assertEquals(
+      await (await answerSigningRequest(request, profile, policy, open, {
+        realPath,
+        observedCommon: common,
+      })).text(),
+      "error\nno OTK signing key selected for /work/main\n",
+    );
+  }
 });

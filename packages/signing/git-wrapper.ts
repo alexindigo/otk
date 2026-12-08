@@ -55,7 +55,6 @@ sign() {
   done
   [ "$namespace" = git ] && [ "$seen_key" -eq 1 ] || fail 'expected Git SSHSIG signing'
   checkout_request sign
-  [ "$decision" != pass ] || return 2
   [ "$decision" = sign ] || fail 'invalid signing broker response'
   case "$detail" in a-??????????) ;; *) fail 'invalid restricted socket' ;; esac
   case "$detail" in */*|*..*) fail 'invalid restricted socket' ;; esac
@@ -80,10 +79,7 @@ dispatch() {
     -Y:verify|-Y:find-principals|-Y:check-novalidate) unset SSH_AUTH_SOCK; exec ssh-keygen "$@" ;;
     -Y:sign)
       shift 2
-      if sign "$@"; then return; else status=$?; fi
-      [ "$status" -eq 2 ] || exit "$status"
-      unset SSH_AUTH_SOCK
-      exec ssh-keygen -Y sign "$@" ;;
+      sign "$@" ;;
     *) fail 'unsupported ssh-keygen operation' ;;
   esac
 }

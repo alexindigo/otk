@@ -8,6 +8,7 @@ import {
   resolve,
 } from "@std/path";
 import { createHash } from "node:crypto";
+import { type GitConfig, mergeGitConfig } from "./git-config.ts";
 import { type PodmanRunner, runPodman } from "./podman.ts";
 import { writePrivate } from "./registration.ts";
 import {
@@ -25,6 +26,7 @@ export interface DockerConfig extends ContainerTemplate {
   readonly data: string;
   readonly releases: string;
   readonly install?: string;
+  readonly gitConfig: GitConfig;
 }
 
 type ProfileOwner =
@@ -66,6 +68,7 @@ export function templateOf(
     data: _data,
     releases: _releases,
     install: _install,
+    gitConfig: _gitConfig,
     ...template
   }: DockerConfig,
 ): ContainerTemplate {
@@ -176,6 +179,7 @@ export async function loadDockerProfile(
       templateSnapshot: validateContainerTemplate(
         saved.templateSnapshot,
         saved.templateSnapshot.name,
+        true,
       ),
     };
   } catch {
@@ -286,7 +290,11 @@ export function resolveDockerConfig(
   env: DockerEnvironment,
 ): DockerConfig {
   const locations = dockerLocations(instance, env);
-  return { ...resolveTemplatePaths(template, locations.home), ...locations };
+  return {
+    ...resolveTemplatePaths(template, locations.home),
+    ...locations,
+    gitConfig: mergeGitConfig(locations.home, template.git_config),
+  };
 }
 
 function resolveTemplatePaths(

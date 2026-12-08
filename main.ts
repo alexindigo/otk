@@ -41,11 +41,7 @@ import {
   resolveDockerConfig,
   SHIPPED_TEMPLATE,
 } from "@otk/harness-opencode-docker";
-import {
-  type ExecutionScope,
-  OTHER_CONTAINER_PROGRAM,
-  type SigningScope,
-} from "@otk/protocol";
+import { type ExecutionScope, OTHER_CONTAINER_PROGRAM } from "@otk/protocol";
 import type { SigningBroker } from "./core/features/signing-broker.ts";
 import {
   installSigning,
@@ -66,14 +62,6 @@ import {
   startupPhases,
 } from "./core/startup-phases.ts";
 
-export function profileSigningScope(
-  owner: DockerProfile["owner"],
-): SigningScope {
-  return owner.kind === "other"
-    ? { kind: "program", id: OTHER_CONTAINER_PROGRAM }
-    : owner;
-}
-
 async function startHostSigning(
   broker: SigningBroker,
   home: string | undefined,
@@ -84,7 +72,6 @@ async function startHostSigning(
   try {
     await broker.open({
       directory: await installSigning(home, "host", uid),
-      required: true,
     });
   } catch (cause) {
     operationDiagnostic(diagnostic, "signing.host", crypto.randomUUID(), cause);
@@ -136,9 +123,6 @@ export async function start(
       },
       signing: {
         wrapper: renderGitSigningWrapper("container"),
-        hasKey() {
-          return signing.hasKey(profileSigningScope(profile.owner));
-        },
         async open({ home, ...placement }) {
           return signing.open({
             ...placement,
