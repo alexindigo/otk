@@ -68,6 +68,7 @@ export interface TranscriptInput {
   sessionID: string;
   messages: string[];
   cutoff?: string;
+  foreground?: boolean;
 }
 export interface PrefetchInput extends TranscriptInput {
   before: string;
@@ -82,7 +83,7 @@ export interface HelperAggregate {
   toolCount: number;
   current?: { name: string; title?: string; startedAt: number };
 }
-/** Transient JSON fragments use the existing credited worker channel. */
+/** Transient JSON fragments are bounded independently of durable publications. */
 function jsonCodec<
   K extends
     | "opcv2.transcript"
@@ -90,8 +91,9 @@ function jsonCodec<
     | "opcv2.message.prefetch"
     | "opcv2.request.anchor"
     | "opcv2.helper.progress",
->(): ProviderReadCodec<K> {
+>(replyCredit?: true): ProviderReadCodec<K> {
   return {
+    replyCredit,
     *chunks(value) {
       const bytes = new TextEncoder().encode(JSON.stringify(value));
       for (let i = 0; i < bytes.length; i += 32768) {
@@ -121,10 +123,10 @@ function jsonCodec<
 }
 export const transcriptReadCodecs: ProviderReadCodecs = {
   "opcv2.helper.progress": jsonCodec<"opcv2.helper.progress">(),
-  "opcv2.transcript": jsonCodec<"opcv2.transcript">(),
-  "opcv2.transcript.head": jsonCodec<"opcv2.transcript.head">(),
+  "opcv2.transcript": jsonCodec<"opcv2.transcript">(true),
+  "opcv2.transcript.head": jsonCodec<"opcv2.transcript.head">(true),
   "opcv2.message.prefetch": jsonCodec<"opcv2.message.prefetch">(),
-  "opcv2.request.anchor": jsonCodec<"opcv2.request.anchor">(),
+  "opcv2.request.anchor": jsonCodec<"opcv2.request.anchor">(true),
 };
 function questionCalls(
   content: readonly unknown[],
@@ -518,6 +520,7 @@ export class TranscriptReads {
     consume: (
       rows: ScalarMessage[],
     ) => boolean | void | Promise<boolean | void>,
+    foreground = false,
   ): Promise<void> {
     let before: number | undefined, cursor: string | undefined, order = 0;
     do {
@@ -533,6 +536,8 @@ export class TranscriptReads {
           SCAN_ROWS,
           cursor,
           signal,
+          undefined,
+          foreground,
         );
         cursor = page.next;
         rows = [...page.items].reverse().map((raw) =>
@@ -575,7 +580,7 @@ export class TranscriptReads {
         !wanted.size &&
         chunk.some((row) => row.type === "user" && row.seq <= oldest)
       ) return false;
-    });
+    }, input.foreground);
     return {
       ...factsFrom(
         rows.sort((a, b) => a.seq - b.seq),

@@ -13,6 +13,7 @@ import type {
 } from "./durable-repository.ts";
 
 export interface RequestExecution extends OperationContext {
+  readonly admission?: import("./admission.ts").AdmissionClass;
   readonly principal?: string;
   readonly instanceID?: string;
   readonly resourceID?: string;
@@ -36,10 +37,10 @@ export type RequestRecovery<R> =
   | { state: "reload" };
 export interface RpcExecutionPolicy<P, R> {
   priority?: "ordinary" | "interrupt";
+  /** An explicit read serving a control, not background acquisition. */
+  foreground?: boolean;
   // Native-validated metadata still commits locally, but is not offline-local.
   kind: "read" | "local" | "prepared-local" | "native" | "lease";
-  /** A read or lease required for foreground controls, not speculative work. */
-  foreground?: true;
   /** Named worker command for effects that join a local write to completion. */
   durable?: LocalCommandName;
   /** Feature-owned semantic ordering through readiness; independent intents omit it. */
@@ -85,6 +86,8 @@ export type RegisteredRpcExecutionPolicy<P, R> = Readonly<
 export interface PreparedRequest {
   readonly execution?: RegisteredRpcExecutionPolicy<never, unknown>;
   readonly scope: { sessionID?: string; directory?: string; resource?: string };
+  /** Feature-normalized demand key, separate from immutable receipt input. */
+  readonly semanticKey?: string;
   /** Capture feature-owned cancellation before queued execution can be released. */
   cancelled?(request?: RpcContext["request"]): (() => void) | undefined;
   run(

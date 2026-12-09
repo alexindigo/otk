@@ -108,8 +108,7 @@ export interface V2DigestStorage {
   diagnostic(id: string | undefined, error: unknown): void;
 }
 export interface V2DigestReadiness {
-  requestTranscript?(id: string): void;
-  demanded?(metadata: SessionMetadata): void;
+  requestTranscript?(id: string, priority?: "attention" | "background"): void;
   work?(ms: number): void;
   wait?<T>(value: Promise<T>, join?: boolean): Promise<T>;
   ioWait?: import("@otk/harness").WaitForNativeRead;
@@ -1046,6 +1045,7 @@ export class OpencodeV2DigestSink implements DigestSink {
     signal: AbortSignal,
     cutoff?: string,
     boundary?: import("@otk/harness").DigestBoundary,
+    foreground?: boolean,
   ): Promise<TranscriptMetadata> {
     return this.#transcripts.transcriptMetadata(
       id,
@@ -1053,6 +1053,7 @@ export class OpencodeV2DigestSink implements DigestSink {
       signal,
       cutoff,
       boundary,
+      foreground,
     );
   }
   deleted(
@@ -1199,8 +1200,10 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
         };
       },
       "opcv2.transcript": async (input, signal) => {
-        await this.#ensure(input.sessionID, signal, false);
-        return await this.transcript.facts(input, signal);
+        await this.#ensure(input.sessionID, signal, false, input.foreground);
+        const facts = await this.transcript.facts(input, signal);
+        signal.throwIfAborted();
+        return facts;
       },
       "opcv2.request.anchor": async (input, signal) => {
         await this.#ensure(input.sessionID, signal, false);
@@ -1239,28 +1242,7 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
       },
       "opcv2.message.prefetch": async (input, signal) => {
         await this.#ensure(input.sessionID, signal);
-        const value = await this.transcript.prefetch(input, signal);
-        const oldest = value.page.items.reduce<
-          import("./messages.ts").NativeMessage | undefined
-        >(
-          (old, row) =>
-            !old ||
-              (value.facts.contexts[row.id]?.order ?? Infinity) <
-                (value.facts.contexts[old.id]?.order ?? Infinity)
-              ? row
-              : old,
-          undefined,
-        );
-        if (oldest) {
-          value.facts.metadata = await this.transcriptMetadata(
-            input.sessionID,
-            Object.keys(value.facts.contexts),
-            signal,
-            input.cutoff,
-            { messageID: oldest.id, created: millis(oldest.time.created) },
-          );
-        }
-        return value;
+        return await this.transcript.prefetch(input, signal);
       },
     };
   }
@@ -1274,6 +1256,7 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
     id: string,
     signal: AbortSignal,
     activity = true,
+    foreground = false,
   ): Promise<NativeSession> {
     if (this.#closed) throw new Error("V2 transcript digest is stopped");
     const connection = this.#connection;
@@ -1296,7 +1279,7 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
     const raw = await client.read(
       (api) => api.session.get({ sessionID: ids.decode(id) }, { signal }),
       signal,
-      "background",
+      foreground ? "control" : "background",
     );
     this.source.check(signal);
     if (connection !== this.#connection) {
@@ -2064,22 +2047,16 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
     signal: AbortSignal,
     cutoff?: string,
     boundary?: import("@otk/harness").DigestBoundary,
+    foreground = false,
   ): Promise<TranscriptMetadata> {
-    const raw = await this.#ensure(id, signal, false);
-    // Native facts certify the requested page. The rebuildable usage scan's
-    // publication credits and lifetime belong to the digest scheduler, not
-    // to the read that owns the transcript cursor.
+    await this.#ensure(id, signal, false, foreground);
     const { metadata: result } = await this.transcript.facts({
       sessionID: id,
       messages: boundary ? [...turns, boundary.messageID] : [...turns],
       cutoff,
+      foreground,
     }, signal);
     signal.throwIfAborted();
-    if (boundary) {
-      const entry = metadata(raw);
-      this.#seed(entry);
-      this.readiness.demanded?.(entry);
-    }
     return result;
   }
   async #helperStep(

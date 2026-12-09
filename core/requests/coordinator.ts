@@ -2,6 +2,8 @@
 import {
   canonicalRequest,
   createRequestMetadata,
+  FETCH_SLOTS,
+  fetchTier,
   isCancellation,
   MAX_CLIENT_FRAME_BYTES,
   OperationFailure,
@@ -17,6 +19,7 @@ import type {
   RequestProgress,
   RequestRef,
   RequestWindow,
+  ServerFrame,
   ViewLease,
 } from "@otk/protocol";
 import type { ReceiptKey, RequestRecord, Requests } from "@otk/store";
@@ -28,9 +31,8 @@ import type {
 } from "./types.ts";
 import { ExecutionFailure, publicFailure } from "./failures.ts";
 import {
-  admitBackgroundRead,
-  needsAdmissionScope,
-  RequestAdmission,
+  admissionClass,
+  isTranscriptRead,
   type RequestLane,
   requestLane,
 } from "./admission.ts";
@@ -51,6 +53,7 @@ import {
   matchesLocalCommand,
   unknownReceiptWrite,
 } from "./durable-repository.ts";
+import { TranscriptAdmission } from "./transcript-admission.ts";
 
 export type RequestRepository = Pick<
   Requests,
@@ -67,6 +70,11 @@ export interface RequestRecipient {
   send(event: RequestEvent): void;
   lease: RequestLifetime;
 }
+interface Attachment {
+  ref: RequestRef;
+  view?: ViewLease;
+  replayed: boolean;
+}
 interface Entry {
   record: RequestRecord;
   ref: RequestRef;
@@ -74,8 +82,7 @@ interface Entry {
   lane: RequestLane;
   prepared?: PreparedRequest;
   controller: AbortController;
-  recipients: Map<RequestRecipient, RequestRef>;
-  bytes: number;
+  recipients: Map<RequestRecipient, Attachment>;
   result?: {
     outcome: Extract<
       Extract<RequestEvent, { t: "request.result" }>["outcome"],
@@ -89,6 +96,10 @@ interface Entry {
   target?: string;
   waiting: number;
   view?: ViewLease;
+  owner?: RequestRecipient;
+  lastConnection?: string;
+  ownerAbort?: AbortController;
+  readAdmitted?: boolean;
   parked?: { harnessID: string; after: number; native: boolean };
   queue?: string;
   writes?: Promise<void>;
@@ -113,6 +124,16 @@ const keyOf = (principal: string, ref: RequestRef): ReceiptKey => ({
 });
 const terminal = (record: RequestRecord) =>
   ["succeeded", "failed", "released"].includes(record.state);
+const reloadable = (policy: Entry["policy"]) =>
+  policy.kind === "read" || policy.kind === "lease";
+const scheduledRead = (entry: Entry) =>
+  reloadable(entry.policy) &&
+  (entry.lane === "background" || isTranscriptRead(entry.record.method));
+const waitingAdmission = (entry: Entry) =>
+  !!entry.prepared && scheduledRead(entry) && !entry.readAdmitted;
+type LoadChunk = Extract<ServerFrame, { t: "load.chunk" }>;
+type ReadLane = "current" | "attention" | "background" | "legacy";
+
 /** S22: what a received OTK operation means for its target's state. */
 export type OperationAttention = "working" | "blocked";
 export interface OperationTarget {
@@ -131,7 +152,6 @@ type ReceiptPatch =
 /** One admission/execution owner, independent of socket and presentation lifetimes. */
 export class RequestCoordinator {
   #entries = new Map<string, Entry>();
-  #load = new RequestAdmission();
   #leases = new Map<
     string,
     Map<
@@ -164,7 +184,58 @@ export class RequestCoordinator {
     (principal: string, target: OperationTarget) => void
   >();
   #metadata = createRequestMetadata();
+  #shutdown = new AbortController();
+  #transcripts = new TranscriptAdmission<ReadLane>({
+    classify: (demand) => {
+      if (!("sessionID" in demand)) return "background";
+      const view = demand.view?.();
+      const { registry } = this.options;
+      const session = registry.fetchIdentity(demand.sessionID);
+      if (!session) return "legacy";
+      const current = view?.selected === demand.sessionID;
+      return fetchTier({
+        kind: "content",
+        session,
+        attention: !current && registry.attentionKinds(
+              demand.sessionID,
+              view?.attentionWatermark,
+            ).length > 0,
+      }, {
+        currentSession: current ? session : undefined,
+      })?.reservation ?? "legacy";
+    },
+    current: "current",
+    slots: [
+      { lane: "current", capacity: FETCH_SLOTS.current },
+      { lane: "attention", capacity: FETCH_SLOTS.attention, reserved: true },
+      { lane: "background", capacity: FETCH_SLOTS.background },
+      // Explicit older-peer body reads cannot borrow a hydration reservation.
+      { lane: "legacy", capacity: 1 },
+    ],
+  });
   constructor(readonly options: CoordinatorOptions) {}
+  /** Each call owns one background page, never a batch holding a permit. */
+  async scheduleBackground<T>(
+    lease: RequestLifetime,
+    method: string,
+    semanticKey: string,
+    run: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    this.#shutdown.signal.throwIfAborted();
+    return await this.#transcripts.background(
+      {
+        connection: lease.id,
+        method,
+        variant: semanticKey,
+        signal: AbortSignal.any([lease.signal, this.#shutdown.signal]),
+      },
+      () => {},
+      run,
+    ) as T;
+  }
+  transcriptFactsChanged(): void {
+    this.#transcripts.factsChanged();
+  }
   /** Readiness is an edge from a particular harness, not a socket event. */
   wake(harnessID: string, generation: string): void {
     if (
@@ -229,7 +300,6 @@ export class RequestCoordinator {
   #settleParked(entry: Entry, failure: unknown): void {
     if (entry.writes || this.#storagePending.has(entry)) return;
     const finish = () => {
-      this.#retainInput(entry, 0);
       entry.prepared = undefined;
       this.#retire(entry);
     };
@@ -406,13 +476,9 @@ export class RequestCoordinator {
         lane,
         controller: new AbortController(),
         recipients: new Map(),
-        bytes: 0,
         waiting: 0,
       };
       this.#entries.set(id, entry);
-      if (lane === "background" && !terminal(record)) {
-        this.#load.adjust(record.principal, 1, 0);
-      }
       // Admission (including startup replay) is in durable receipt order.
       // Keep this claim even when an earlier write lacks input or storage.
       if (
@@ -468,10 +534,7 @@ export class RequestCoordinator {
       const repo = receipts instanceof DurableStorageRequests
         ? receipts.reads
         : receipts;
-      this.#replaceRecord(
-        entry,
-        repo.transition(entry.record, entry.record.seq, changes),
-      );
+      entry.record = repo.transition(entry.record, entry.record.seq, changes);
       this.#observe(entry);
       committed?.();
     }
@@ -497,7 +560,7 @@ export class RequestCoordinator {
         if (!current || this.#refresh(entry, current)) throw new ReceiptRace();
         const ack = await write(receipts.durable, entry.record);
         if (!ack) return;
-        this.#replaceRecord(entry, ack.record);
+        entry.record = ack.record;
         this.#observe(entry);
         if (!this.#stopped) committed?.();
         return ack.value;
@@ -551,39 +614,11 @@ export class RequestCoordinator {
     }
     return value;
   }
-  #replaceRecord(entry: Entry, record: RequestRecord): void {
-    if (entry.lane === "background") {
-      this.#load.adjust(
-        record.principal,
-        Number(terminal(entry.record)) - Number(terminal(record)),
-        0,
-      );
-    }
-    entry.record = record;
-  }
-  #retainInput(entry: Entry, bytes: number): void {
-    if (entry.lane === "background") {
-      this.#load.adjust(entry.record.principal, 0, bytes - entry.bytes);
-    }
-    entry.bytes = bytes;
-  }
-  #setLane(entry: Entry, lane: RequestLane): void {
-    if (entry.lane === lane) return;
-    if (entry.lane === "background" || lane === "background") {
-      const direction = lane === "background" ? 1 : -1;
-      this.#load.adjust(
-        entry.record.principal,
-        terminal(entry.record) ? 0 : direction,
-        direction * entry.bytes,
-      );
-    }
-    entry.lane = lane;
-  }
   /** Metadata-only writes advance the durable sequence too. Advance the
    * recipient cursor without requiring a replay of the original request. */
   #checkpoint(entry: Entry, patch: ReceiptPatch): void | Promise<void> {
     return this.#transition(entry, patch, () => {
-      for (const [recipient, ref] of entry.recipients) {
+      for (const [recipient, { ref }] of entry.recipients) {
         this.#snapshot(entry, recipient, ref, true);
       }
     });
@@ -593,19 +628,19 @@ export class RequestCoordinator {
     current = this.options.receipts.get(entry.record),
   ): boolean {
     if (!current || current.seq === entry.record.seq) return false;
-    this.#replaceRecord(entry, current);
+    entry.record = current;
     this.#observe(entry);
-    for (const [recipient, ref] of entry.recipients) {
+    for (const [recipient, { ref }] of entry.recipients) {
       this.#snapshot(entry, recipient, ref, true);
     }
     return true;
   }
   #emit(entry: Entry, event: RequestEvent): void {
-    for (const [recipient, ref] of entry.recipients) {
+    for (const [recipient, { ref }] of entry.recipients) {
       try {
         recipient.send({ ...event, ref });
       } catch {
-        entry.recipients.delete(recipient);
+        this.#detachEntry(entry, recipient);
       }
     }
   }
@@ -638,13 +673,15 @@ export class RequestCoordinator {
         progress_completed: progress.completed ?? null,
         progress_total: progress.total ?? null,
       };
-    }, () =>
+    }, () => {
+      if (waitingAdmission(entry)) return;
       this.#emit(entry, {
         t: "request.progress",
         ref: entry.ref,
         seq: entry.record.seq,
         progress,
-      }));
+      });
+    });
   }
   #snapshot(
     entry: Entry,
@@ -704,7 +741,34 @@ export class RequestCoordinator {
         });
       }
     } catch {
-      entry.recipients.delete(recipient);
+      this.#detachEntry(entry, recipient);
+    }
+  }
+  #attach(entry: Entry, recipient: RequestRecipient, attachment: Attachment) {
+    entry.recipients.set(recipient, attachment);
+    if (!entry.work) {
+      entry.lane = requestLane(entry.policy, {
+        method: entry.record.method,
+        sessionID: entry.record.scope_session,
+        selected: attachment.view?.selected,
+      });
+      entry.view = attachment.view;
+    }
+    if (!waitingAdmission(entry) || terminal(entry.record)) {
+      this.#snapshot(entry, recipient, attachment.ref, attachment.replayed);
+    }
+  }
+  #detachEntry(entry: Entry, recipient: RequestRecipient): void {
+    entry.recipients.delete(recipient);
+    if (entry.owner === recipient && recipient.lease.signal.aborted) {
+      entry.ownerAbort?.abort();
+    }
+  }
+  #admitRead(entry: Entry): void {
+    if (entry.readAdmitted) return;
+    entry.readAdmitted = true;
+    for (const [recipient, { ref, replayed }] of entry.recipients) {
+      this.#snapshot(entry, recipient, ref, replayed);
     }
   }
   async accept(
@@ -715,6 +779,7 @@ export class RequestCoordinator {
     if (!this.#started || this.#stopped) {
       throw new Error("Request coordinator is not admitting");
     }
+    if (recipient.lease.signal.aborted) return;
     // Acquisition belongs to the view at ingress, before fingerprinting or
     // queued execution can yield to a newer socket view.
     const view = structuredClone(recipient.lease.view?.());
@@ -804,31 +869,30 @@ export class RequestCoordinator {
         });
         const entry = this.#entry(record, ref, policy, lane);
         if (control.t === "request.release") {
-          entry.recipients.delete(recipient);
+          this.#detachEntry(entry, recipient);
           if (
-            (policy.kind === "read" || policy.kind === "lease") &&
+            reloadable(policy) &&
             !entry.recipients.size && !terminal(record)
           ) {
             entry.controller.abort();
             await this.#transition(entry, { state: "released" });
+            entry.prepared = undefined;
+            this.#retire(entry);
           }
         } else if (control.t === "request.received") {
           if ("seq" in item && item.seq >= record.seq) {
             this.#dropResult(entry);
-            entry.recipients.delete(recipient);
+            this.#detachEntry(entry, recipient);
             this.#retire(entry);
           }
         } else {
-          entry.recipients.set(recipient, ref);
-          this.#snapshot(entry, recipient, ref, true);
+          this.#attach(entry, recipient, { ref, view, replayed: true });
           if (
             !entry.work &&
             (!terminal(entry.record) ||
               entry.record.state === "succeeded" && !entry.result &&
                 entry.recipients.has(recipient))
           ) {
-            this.#setLane(entry, lane);
-            entry.view = view;
             this.#resume(entry);
           }
         }
@@ -848,15 +912,8 @@ export class RequestCoordinator {
       const limit = this.options.policy.inputbytes;
       const selected = view?.selected;
       const target = { method: control.method, selected };
-      const definitivelyBackground = policy &&
-        requestLane(policy, target) === "background" &&
-        !needsAdmissionScope(control.method, selected);
       const intentKey = intentAdmissionKey(intentID);
-      const pendingIntent = workerBacked && this.#admissions.has(intentKey);
       if (workerBacked && policy) intent = this.#admission(intentKey);
-      if (definitivelyBackground && !pendingIntent) {
-        this.#checkFreshBackgroundCapacity(key);
-      }
       const prepared = this.options.registry.prepare(
         control.method,
         control.params,
@@ -869,30 +926,33 @@ export class RequestCoordinator {
         ...target,
         sessionID: prepared.scope.sessionID,
       });
-      if (lane === "background" && !definitivelyBackground && !pendingIntent) {
-        this.#checkFreshBackgroundCapacity(key);
-      }
       const canonical = canonicalRequest(control.params);
       const size = new TextEncoder().encode(canonical).byteLength;
-      if (lane === "background") {
-        admitBackgroundRead(lane, size > limit);
-        if (!pendingIntent) this.#checkFreshBackgroundCapacity(key, size);
-      } else if (size >= MAX_CLIENT_FRAME_BYTES) {
+      if (
+        size >= MAX_CLIENT_FRAME_BYTES ||
+        lane === "background" && !isTranscriptRead(control.method) &&
+          size > limit
+      ) {
         throw new ExecutionFailure({
           code: "request.payload-too-large",
           retry: "new-intent",
+          facts: { reason: "This request's input exceeds the size limit." },
         });
       }
-      // Take both tickets in ingress order. Fingerprints can overlap, but a
-      // duplicate cannot cross lanes before its original admission settles.
-      admission = this.#admission(
-        JSON.stringify([principal, ref.clientID, lane]),
-      );
+      // A duplicate cannot cross lanes while its original intent is admitting.
+      admission = this.#admission(JSON.stringify([
+        principal,
+        reloadable(prepared.execution) ? recipient.lease.id : ref.clientID,
+        lane,
+      ]));
       const [fingerprint] = await Promise.all([
         (this.options.fingerprint ?? requestFingerprint)(canonical),
         admission.ready,
         intent?.ready,
       ]);
+      if (reloadable(prepared.execution) && recipient.lease.signal.aborted) {
+        return;
+      }
       if (this.#stopped) {
         throw new Error("Request coordinator is not admitting");
       }
@@ -910,19 +970,6 @@ export class RequestCoordinator {
         throw new ExecutionFailure({ code: "request.policy", retry: "none" });
       }
       if (this.#unknownWrites.has(intentID)) return;
-      const retainsInput = !old || !terminal(old) && old.dispatched_at === null;
-      const previous = this.#entries.get(intentID);
-      const previousBytes = previous?.lane === "background"
-        ? previous.bytes
-        : 0;
-      const inputDelta = retainsInput ? size - previousBytes : 0;
-      if (lane === "background" && retainsInput) {
-        admitBackgroundRead(
-          lane,
-          !old && this.#load.full(principal, this.options.policy.maxpending) ||
-            !this.#load.fits(principal, limit, inputDelta),
-        );
-      }
       const now = this.#now(),
         window = this.options.receipts.windowInfo(ref.window);
       if (!old && (!window || window.expires_at <= now)) {
@@ -960,22 +1007,10 @@ export class RequestCoordinator {
         diagnostic_id: null,
         error_facts: null,
       };
-      const durableAdmission = lane === "background" && workerBacked &&
-        prepared.execution.durability.kind !== "volatile";
-      // Both fresh admission and replacement input can grow the budget while
-      // another sender awaits its worker acknowledgement.
-      const reserveActive = durableAdmission && !old ? 1 : 0;
-      const reserveBytes = durableAdmission ? Math.max(0, inputDelta) : 0;
-      this.#load.adjust(principal, reserveActive, reserveBytes);
-      let admitted: { inserted: boolean; record: RequestRecord };
-      try {
-        const result = this.options.receipts.admit(record);
-        admitted = result instanceof Promise
-          ? await this.#track(result)
-          : result;
-      } finally {
-        this.#load.adjust(principal, -reserveActive, -reserveBytes);
-      }
+      const result = this.options.receipts.admit(record);
+      const admitted = result instanceof Promise
+        ? await this.#track(result)
+        : result;
       if (this.#stopped) return;
       const entry = this.#entry(admitted.record, ref, prepared.execution, lane);
       if (entry.policy.kind === "native" && !terminal(entry.record)) {
@@ -984,15 +1019,12 @@ export class RequestCoordinator {
         entry.record.dispatched_at === null || entry.policy.kind === "read" ||
         terminal(entry.record)
       ) entry.prepared = prepared;
-      this.#retainInput(
-        entry,
-        terminal(entry.record) || entry.record.dispatched_at !== null
-          ? 0
-          : size,
-      );
       if (!recipient.lease.signal.aborted) {
-        entry.recipients.set(recipient, ref);
-        this.#snapshot(entry, recipient, ref, !admitted.inserted);
+        this.#attach(entry, recipient, {
+          ref,
+          view,
+          replayed: !admitted.inserted,
+        });
       }
       if (
         !entry.work &&
@@ -1000,8 +1032,6 @@ export class RequestCoordinator {
           entry.record.state === "succeeded" && !entry.result &&
             entry.recipients.has(recipient))
       ) {
-        this.#setLane(entry, lane);
-        entry.view = view;
         this.#schedule(
           entry,
           !admitted.inserted &&
@@ -1022,18 +1052,6 @@ export class RequestCoordinator {
     } finally {
       admission?.release();
       intent?.release();
-    }
-  }
-  #checkFreshBackgroundCapacity(key: ReceiptKey, size = 1): void {
-    const { principal } = key;
-    const { maxpending, inputbytes } = this.options.policy;
-    // The cheapest preflight uses the minimum size of a canonical body.
-    if (
-      this.#load.full(principal, maxpending) ||
-      !this.#load.fits(principal, inputbytes, size)
-    ) {
-      // Known intents still validate the original receipt identity.
-      admitBackgroundRead("background", !this.options.receipts.get(key));
     }
   }
   #admission(key: string) {
@@ -1122,6 +1140,7 @@ export class RequestCoordinator {
     const awaitAck = (write: void | Promise<void>) =>
       write && this.#awaitWrite(entry, write);
     return {
+      admission: admissionClass(entry.lane),
       principal: entry.record.principal,
       hasLiveWindow: this.#hasLiveWindow,
       get instanceID() {
@@ -1252,7 +1271,7 @@ export class RequestCoordinator {
               ),
           )
         );
-        this.#replaceRecord(entry, result.record);
+        entry.record = result.record;
         this.#observe(entry);
         return result.value;
       },
@@ -1291,6 +1310,122 @@ export class RequestCoordinator {
   ): Pick<RequestRecord, "receipt_kind" | "receipt_json"> {
     return encodeReceiptFields(receipt);
   }
+  #read(
+    entry: Entry,
+    recipient: RequestRecipient,
+    start: () => void,
+    execution: RequestExecution,
+    ownership: AbortSignal,
+  ): Promise<unknown> {
+    const prepared = entry.prepared!;
+    const view = entry.view;
+    const method = entry.record.method;
+    const demand = {
+      connection: JSON.stringify([entry.record.principal, recipient.lease.id]),
+      signal: AbortSignal.any([entry.controller.signal, ownership]),
+    };
+    const admit = () => {
+      this.#admitRead(entry);
+      start();
+      if (!terminal(entry.record)) {
+        this.#progress(entry, { phase: "running", code: "working" });
+      }
+    };
+    const delivery = {
+      progress: (value: RequestProgress) => this.#progress(entry, value),
+      publish: (frame: LoadChunk) => {
+        // An attached receipt owns its chunks at the captured ingress epoch.
+        // A view change does not detach the receipt or relabel its chunks.
+        if (!entry.recipients.has(recipient)) return;
+        const { clientID, key, window, origin } = entry.ref;
+        recipient.lease.publish?.({
+          ...frame,
+          request: { clientID, key, window, ...(origin && { origin }) },
+        });
+      },
+    };
+    const transcript = isTranscriptRead(method);
+    const run = async (
+      signal: AbortSignal,
+      lane: ReadLane,
+      shared: typeof delivery,
+    ) => {
+      if (this.options.bootstrap) {
+        // The HTTP adapter must finish the acceptance turn before invoking
+        // a deferred read. Socket admission already publishes synchronously.
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        signal.throwIfAborted();
+      }
+      const lifetime = this.#lifetime(entry, recipient, view);
+      let waiting = 0;
+      // A single I/O operation can serve several receipts. Neither progress
+      // nor cancellation can be owned by whichever receipt supplied run().
+      return await prepared.run(
+        {
+          ...execution,
+          signal,
+          progress: shared.progress,
+          admission: lane === "current" || lane === "attention"
+            ? "interactive"
+            : "background",
+          wait: async <T>(ready: Promise<T>): Promise<T> => {
+            if (waiting++ === 0) {
+              shared.progress({ phase: "waiting", code: "working" });
+            }
+            try {
+              return await ready;
+            } finally {
+              if (--waiting === 0 && !signal.aborted) {
+                shared.progress({ phase: "running", code: "working" });
+              }
+            }
+          },
+        },
+        lifetime && {
+          ...lifetime,
+          signal: AbortSignal.any([signal, lifetime.signal]),
+          publish: lifetime.publish && ((frame) => {
+            if (frame.t === "load.chunk") shared.publish(frame);
+            else lifetime.publish!(frame);
+          }),
+        },
+      );
+    };
+    const result = transcript
+      ? this.#transcripts.read(
+        {
+          ...demand,
+          sessionID: entry.record.scope_session!,
+          variant: JSON.stringify([
+            method,
+            entry.record.fingerprint,
+            view?.epoch,
+          ]),
+          view: () => recipient.lease.view?.(),
+        },
+        admit,
+        run,
+        delivery,
+      )
+      : this.#transcripts.background(
+        {
+          ...demand,
+          method,
+          variant: JSON.stringify([
+            prepared.semanticKey ?? entry.record.fingerprint,
+            // An explicitly released watch is a different acquisition per receipt.
+            entry.policy.lifetime === "request" ? identity(entry.record) : null,
+            entry.policy.kind === "read" ? view?.epoch : undefined,
+          ]),
+          ordered: entry.policy.kind === "lease" &&
+            entry.policy.lifetime !== "request",
+        },
+        admit,
+        run,
+        delivery,
+      );
+    return result;
+  }
   #schedule(entry: Entry, recover: boolean, afterWake = false): void {
     if (
       entry.work || this.#stopped || this.#storagePending.has(entry) ||
@@ -1312,6 +1447,35 @@ export class RequestCoordinator {
     }
     this.#unpark(entry);
     const scope = entry.record.scope_session;
+    const owner = [...entry.recipients.keys()].find((recipient) =>
+      !recipient.lease.signal.aborted
+    );
+    if (owner) {
+      entry.view = entry.recipients.get(owner)?.view;
+      entry.lane = requestLane(entry.policy, {
+        method: entry.record.method,
+        sessionID: scope,
+        selected: entry.view?.selected,
+      });
+    }
+    const scheduled = scheduledRead(entry);
+    if (scheduled && !owner && entry.prepared) return;
+    const ownerAbort = scheduled && owner ? new AbortController() : undefined;
+    const ownership = ownerAbort && owner
+      ? AbortSignal.any([ownerAbort.signal, owner.lease.signal])
+      : undefined;
+    if (
+      ownership && entry.lastConnection !== undefined &&
+      entry.lastConnection !== owner?.lease.id &&
+      entry.policy.kind === "lease" && entry.policy.lifetime !== "request"
+    ) {
+      // Replaying an old connection-owned lease must not apply its stale
+      // demand to a new connection. Feature recovery decides its receipt.
+      recover = true;
+    }
+    entry.owner = owner;
+    entry.lastConnection = owner?.lease.id ?? entry.lastConnection;
+    entry.ownerAbort = ownerAbort;
     // Read/lease lifetimes never acquire an effect turn. A readiness wait yields
     // that turn, while native effects retain their independent I/O ordering.
     const queue = scope &&
@@ -1330,12 +1494,13 @@ export class RequestCoordinator {
     // Reserve ready work in admission order, but never reserve a turn while
     // waiting for another effect's semantic ordering permission.
     const admitted = predecessor ? undefined : this.#acquire(entry, queue);
-    const cancelled = entry.prepared?.cancelled?.(this.#lifetime(entry));
+    const cancelled = entry.prepared?.cancelled?.(owner?.lease);
+    const cancelSignal = ownership
+      ? AbortSignal.any([entry.controller.signal, ownership])
+      : entry.controller.signal;
     if (cancelled) {
-      if (entry.controller.signal.aborted) cancelled();
-      else {entry.controller.signal.addEventListener("abort", cancelled, {
-          once: true,
-        });}
+      if (cancelSignal.aborted) cancelled();
+      else cancelSignal.addEventListener("abort", cancelled, { once: true });
     }
     let reconcile = false;
     const work = new Promise<void>((resolve) => setTimeout(resolve, 0)).then(
@@ -1353,34 +1518,38 @@ export class RequestCoordinator {
         }
         const execution = this.#execution(entry, queue, recover);
         const started = this.#edge;
-        entry.timer = setTimeout(() => {
-          try {
-            if (!entry.writes && this.#refresh(entry)) return;
-            if (!terminal(entry.record)) {
-              this.#detachWrite(
-                entry,
-                this.#progress(entry, {
-                  phase: entry.record.dispatched_at === null
-                    ? "waiting"
-                    : "reconciling",
-                  code: entry.record.dispatched_at === null
-                    ? "working"
-                    : "checking-outcome",
-                }),
-              );
+        const startTimer = () =>
+          entry.timer = setTimeout(() => {
+            try {
+              if (!entry.writes && this.#refresh(entry)) return;
+              if (!terminal(entry.record)) {
+                this.#detachWrite(
+                  entry,
+                  this.#progress(entry, {
+                    phase: entry.record.dispatched_at === null
+                      ? "waiting"
+                      : "reconciling",
+                    code: entry.record.dispatched_at === null
+                      ? "working"
+                      : "checking-outcome",
+                  }),
+                );
+              }
+            } catch (error) {
+              if (storageProblem(error)) this.#storagePending.add(entry);
+              else this.options.diagnostic?.(crypto.randomUUID(), error);
             }
-          } catch (error) {
-            if (storageProblem(error)) this.#storagePending.add(entry);
-            else this.options.diagnostic?.(crypto.randomUUID(), error);
-          }
-        }, this.options.policy.livenessms);
+          }, this.options.policy.livenessms);
+        if (!scheduled) startTimer();
         try {
+          ownership?.throwIfAborted();
           if (recover) {
             const recovered = await execution.wait!(entry.policy.recover(
               this.options.registry.context,
               entry.record,
-              execution,
+              ownership ? { ...execution, signal: cancelSignal } : execution,
             ));
+            ownership?.throwIfAborted();
             if (recovered.state === "pending") {
               if (
                 afterWake && entry.policy.kind === "native" &&
@@ -1400,6 +1569,7 @@ export class RequestCoordinator {
               return;
             }
             if (recovered.state === "complete") {
+              if (waitingAdmission(entry)) this.#admitRead(entry);
               await this.#complete(entry, recovered.result);
               return;
             }
@@ -1425,7 +1595,7 @@ export class RequestCoordinator {
             this.#refresh(entry);
             return;
           }
-          if (!terminal(entry.record)) {
+          if (!scheduled && !terminal(entry.record)) {
             const running = this.#progress(entry, {
               phase: "running",
               code: "working",
@@ -1433,13 +1603,13 @@ export class RequestCoordinator {
             if (running) await this.#awaitWrite(entry, running);
             entry.controller.signal.throwIfAborted();
           }
-          const result = await entry.prepared.run(
-            execution,
-            this.#lifetime(entry),
-          );
+          const result = scheduled && owner && ownership
+            ? await this.#read(entry, owner, startTimer, execution, ownership)
+            : await entry.prepared.run(execution, this.#lifetime(entry, owner));
           if (entry.writes) await entry.writes;
           if (entry.writeFailure) throw entry.writeFailure.cause;
           if (this.#stopped || entry.record.state === "released") return;
+          ownership?.throwIfAborted();
           if (
             (entry.policy.kind === "local" ||
               entry.policy.kind === "prepared-local") &&
@@ -1452,6 +1622,13 @@ export class RequestCoordinator {
           if (entry.writes) await entry.writes;
           const cause = entry.writeFailure?.cause ?? error;
           if (cause instanceof ReceiptRace) return;
+          if (ownership?.aborted) {
+            await this.#progress(entry, {
+              phase: "waiting",
+              code: entry.prepared ? "working" : "input-required",
+            });
+            return;
+          }
           const failure = () => this.#executionFailure(entry, cause);
           if (storageProblem(cause)) {
             // The durable state is authoritative. A failed commit is not a
@@ -1529,7 +1706,6 @@ export class RequestCoordinator {
           clearTimeout(entry.timer);
           entry.timer = undefined;
           if (terminal(entry.record) || entry.record.dispatched_at !== null) {
-            this.#retainInput(entry, 0);
             entry.prepared = undefined;
           }
         }
@@ -1549,17 +1725,24 @@ export class RequestCoordinator {
     }
     const finish = () => {
       if (cancelled) {
-        entry.controller.signal.removeEventListener("abort", cancelled);
+        cancelSignal.removeEventListener("abort", cancelled);
       }
       this.#jobs.delete(work);
       entry.work = undefined;
+      entry.owner = undefined;
+      entry.ownerAbort = undefined;
       if (order && this.#nativeEffects.get(order) === work) {
         this.#nativeEffects.delete(order);
       }
       this.#releaseTarget(entry);
       this.#retire(entry);
       if (!terminal(entry.record)) {
-        if (reconcile) this.#resume(entry);
+        if (
+          reconcile || ownership?.aborted &&
+            [...entry.recipients.keys()].some((recipient) =>
+              !recipient.lease.signal.aborted
+            )
+        ) this.#resume(entry);
         else this.#resumeParked(entry);
       }
     };
@@ -1647,16 +1830,17 @@ export class RequestCoordinator {
       const key = identity(entry.record);
       if (this.#entries.get(key) === entry) {
         this.#entries.delete(key);
-        this.#retainInput(entry, 0);
       }
       this.#observe(entry);
     }
   }
-  #lifetime(entry: Entry): RequestLifetime | undefined {
-    const recipient = entry.recipients.keys().next().value;
+  #lifetime(
+    entry: Entry,
+    recipient: RequestRecipient | undefined,
+    view = entry.view,
+  ): RequestLifetime | undefined {
     if (!recipient || entry.policy.lifetime !== "request") {
-      if (recipient && entry.policy.kind === "read" && entry.view) {
-        const view = entry.view;
+      if (recipient && entry.policy.kind === "read" && view) {
         return { ...recipient.lease, view: () => view };
       }
       return recipient?.lease;
@@ -1682,7 +1866,6 @@ export class RequestCoordinator {
       owners.delete(recipient);
       if (!owners.size) this.#leases.delete(key);
     };
-    const view = entry.view;
     const lifetime: RequestLifetime = {
       id: JSON.stringify([
         recipient.lease.id,
@@ -1714,12 +1897,13 @@ export class RequestCoordinator {
   detach(recipient: RequestRecipient): void {
     for (const owners of this.#leases.values()) owners.get(recipient)?.close();
     for (const entry of this.#entries.values()) {
-      entry.recipients.delete(recipient);
+      this.#detachEntry(entry, recipient);
       this.#retire(entry);
     }
   }
   async idle(): Promise<void> {
     while (this.#jobs.size) await Promise.all([...this.#jobs]);
+    await this.#transcripts.idle();
   }
   storageRecovered(): void {
     if (this.#stopped) return;
@@ -1789,6 +1973,7 @@ export class RequestCoordinator {
   }
   async stop(): Promise<void> {
     this.#stopped = true;
+    this.#shutdown.abort();
     for (const owners of this.#leases.values()) {
       for (const lease of owners.values()) {
         lease.close();
@@ -1818,7 +2003,6 @@ export class RequestCoordinator {
       }
     }
     this.#entries.clear();
-    this.#load.clear();
     this.#targets.clear();
     this.#parked.clear();
     this.#ready.clear();

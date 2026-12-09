@@ -109,6 +109,17 @@ export class FormsFeature implements FrameSource {
       requests: [...this.#owners.values()].flatMap((owner) => owner.requests),
     };
   }
+  pendingSession(id: string): boolean {
+    for (const owner of this.#owners.values()) {
+      if (
+        owner.requests.some((request) =>
+          request.fresh !== false && request.owner.kind === "session" &&
+          request.owner.sessionID === id
+        )
+      ) return true;
+    }
+    return false;
+  }
   #publish(): void {
     const frame = this.#snapshot();
     for (const listener of this.#listeners) {

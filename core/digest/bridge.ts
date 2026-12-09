@@ -289,7 +289,11 @@ export class DigestBridge implements DigestPort {
         const workms = performance.now() - start;
         this.#task(() => {
           if (worker === this.#worker) {
-            this.#post({ t: "credit", publications: 1, workms });
+            this.#post(
+              data.t === "read.result" && data.replyCredit
+                ? { t: "read.credit", workms }
+                : { t: "credit", publications: 1, workms },
+            );
           }
         });
       }
@@ -802,15 +806,22 @@ export class DigestBridge implements DigestPort {
     turns: readonly string[],
     signal: AbortSignal,
     cutoff?: string,
-    boundary?: import("@otk/harness").DigestBoundary,
+    _boundary?: import("@otk/harness").DigestBoundary,
+    foreground?: boolean,
   ): Promise<import("@otk/harness").TranscriptMetadata> {
     await this.start();
     return await this.#lease(
-      `transcript:${JSON.stringify([sessionID, turns, cutoff, boundary])}`,
+      `transcript:${JSON.stringify([sessionID, turns, cutoff, foreground])}`,
       signal,
       (owned) =>
         this.#request(
-          { t: "transcript", sessionID, turns: [...turns], cutoff, boundary },
+          {
+            t: "transcript",
+            sessionID,
+            turns: [...turns],
+            cutoff,
+            foreground,
+          },
           owned,
           (message) => {
             if (message.t !== "transcript") return;
@@ -979,6 +990,20 @@ export class DigestBridge implements DigestPort {
       }
     }
     this.#scheduleDirty();
+  }
+  requestTranscriptCoverage(
+    sessionID: string,
+    priority: "attention" | "background",
+    boundary?: import("@otk/harness").DigestBoundary,
+  ): void {
+    if (!this.#worker || this.#stop) return;
+    this.#post({
+      t: "transcript.coverage",
+      connection: this.#connection,
+      sessionID,
+      priority,
+      boundary,
+    });
   }
   attention(sessionID: string): void {
     this.observe(this.#connection, [{

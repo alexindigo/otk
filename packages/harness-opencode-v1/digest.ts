@@ -93,7 +93,7 @@ export interface OpencodeV1DigestStorage {
   diagnostic(id: string | undefined, error: unknown): void;
 }
 export interface OpencodeV1DigestReadiness {
-  requestTranscript?(id: string): void;
+  requestTranscript?(id: string, priority?: "attention" | "background"): void;
   wait?<T>(readiness: Promise<T>, join?: boolean): Promise<T>;
   ioWait?: import("@otk/harness").WaitForNativeRead;
   retryable?(error: unknown): boolean;
@@ -107,7 +107,6 @@ export interface OpencodeV1DigestReadiness {
     input: import("@otk/protocol").SessionListInput,
     read: (signal: AbortSignal) => Promise<void>,
   ): void;
-  demanded?(metadata: SessionMetadata): void;
 }
 const categories = [
   "cost",
@@ -255,7 +254,6 @@ export class OpencodeV1DigestSink implements DigestSink {
     >;
   };
   #lists: SessionLists;
-  #demanded?: (metadata: SessionMetadata) => void;
   #activeDirectories = new Set<string>();
   #excludedDirectories = new Set<string>();
   #discoveryRevision = 0;
@@ -292,7 +290,6 @@ export class OpencodeV1DigestSink implements DigestSink {
   ) {
     this.wait = readiness.wait ?? ((value) => value);
     this.retryable = readiness.retryable ?? (() => false);
-    this.#demanded = readiness.demanded;
     this.#images = new DigestImages(storage.sql, "opcv1_transcript_image");
     this.#client = new Client(
       cfg.harness,
@@ -413,14 +410,11 @@ export class OpencodeV1DigestSink implements DigestSink {
             ),
           ),
         ];
-        const oldest = page.items[0];
         const metadata = await this.transcriptMetadata(
           input.sessionID,
           turns,
           signal,
           input.cutoff,
-          oldest &&
-            { messageID: oldest.info.id, created: oldest.info.time.created },
         );
         return { page, metadata };
       },
@@ -595,48 +589,33 @@ export class OpencodeV1DigestSink implements DigestSink {
     turns: readonly string[],
     signal: AbortSignal,
     cutoff?: string,
-    boundary?: import("@otk/harness").DigestBoundary,
+    _boundary?: import("@otk/harness").DigestBoundary,
+    foreground = false,
   ): Promise<import("@otk/harness").TranscriptMetadata> {
     signal.throwIfAborted();
-    const native = await this.#metadataSource(signal);
-    if (boundary) {
-      if (!this.storage.read(sessionID)) {
-        await this.hydrate([sessionID], signal);
-      }
-      const saved = this.storage.read(sessionID);
-      if (saved && !saved.deleted) {
-        this.#invalidateMissingScan(sessionID, saved.summary.revision);
-        this.storage.sql.prepare(
-          "UPDATE opcv1_scan SET requested_created=?,requested_message=? WHERE session_id=? AND (requested_created IS NULL OR (requested_created,requested_message)>(?,?))",
-        ).run(
-          boundary.created,
-          boundary.messageID,
-          sessionID,
-          boundary.created,
-          boundary.messageID,
-        );
-        while (!this.covered(sessionID, boundary)) {
-          await this.step({
-            provider: this.identity,
-            sessionID,
-            updated: saved.metadata.timeUpdated,
-            revision: saved.summary.revision,
-            boundary,
-          }, {
-            rows: this.policy.batch,
-            until: performance.now() + this.policy.slicems,
-          }, signal);
-          if (this.storage.read(sessionID)?.summary.state === "unavailable") {
-            throw new Error("Session metadata is unavailable");
-          }
-          await this.wait(new Promise((resolve) => setTimeout(resolve, 0)));
-        }
-        this.#demanded?.(saved.metadata);
-      }
-    }
-    if (native && native === this.#native) {
-      return native.transcriptMetadata(sessionID, turns, cutoff);
-    }
+    const native = await this.#metadataSource(
+      signal,
+      foreground ? "control" : "background",
+    );
+    const result = native && native === this.#native
+      ? native.transcriptMetadata(sessionID, turns, cutoff)
+      : await this.#apiTranscriptMetadata(
+        sessionID,
+        turns,
+        signal,
+        cutoff,
+        foreground,
+      );
+    signal.throwIfAborted();
+    return result;
+  }
+  async #apiTranscriptMetadata(
+    sessionID: string,
+    turns: readonly string[],
+    signal: AbortSignal,
+    cutoff: string | undefined,
+    foreground: boolean,
+  ): Promise<import("@otk/harness").TranscriptMetadata> {
     const boundaries = new Map<string, import("@otk/protocol").ReplyBoundary>();
     const steps = new Map<string, QuestionStep[]>();
     const wanted = new Set(turns);
@@ -655,6 +634,7 @@ export class OpencodeV1DigestSink implements DigestSink {
         before,
         undefined,
         signal,
+        foreground,
       );
       const records = page.items.sort((a, b) =>
         newest(a.info.time.created, a.info.id, b.info.time.created, b.info.id)
@@ -767,6 +747,53 @@ export class OpencodeV1DigestSink implements DigestSink {
           (scan.covered_created < boundary.created ||
             scan.covered_created === boundary.created &&
               (scan.covered_message ?? "") <= boundary.messageID));
+  }
+  /** Only the detached digest owner records requested coverage positions. */
+  noteTranscriptCoverage(
+    id: string,
+    boundary: import("@otk/harness").DigestBoundary,
+  ): void {
+    const saved = this.storage.read(id);
+    if (!saved || saved.deleted || this.covered(id, boundary)) return;
+    this.#invalidateMissingScan(id, saved.summary.revision);
+    this.storage.sql.prepare(
+      "UPDATE opcv1_scan SET requested_created=?,requested_message=? WHERE session_id=? AND (requested_created IS NULL OR (requested_created,requested_message)>(?,?))",
+    ).run(
+      boundary.created,
+      boundary.messageID,
+      id,
+      boundary.created,
+      boundary.messageID,
+    );
+  }
+  async coverTranscript(
+    id: string,
+    boundary: import("@otk/harness").DigestBoundary,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (!this.storage.read(id)) await this.hydrate([id], signal);
+    const saved = this.storage.read(id);
+    if (!saved || saved.deleted) return;
+    this.noteTranscriptCoverage(id, boundary);
+    while (!this.covered(id, boundary)) {
+      signal.throwIfAborted();
+      await this.step({
+        provider: this.identity,
+        sessionID: id,
+        updated: saved.metadata.timeUpdated,
+        revision: saved.summary.revision,
+        boundary,
+      }, {
+        rows: this.policy.batch,
+        until: performance.now() + this.policy.slicems,
+      }, signal);
+      const current = this.storage.read(id);
+      if (!current || current.deleted) return;
+      if (current.summary.state === "unavailable") {
+        throw new Error("Session metadata is unavailable");
+      }
+      await this.wait(new Promise((resolve) => setTimeout(resolve, 0)));
+    }
   }
   pending(id: string): boolean {
     const saved = this.storage.read(id);

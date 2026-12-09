@@ -798,6 +798,7 @@ export class OpencodeV2ServerAdapter implements Harness {
             input?.publish
               ? (page) => input.publish!(decorate(page))
               : undefined,
+            input.foreground,
           ),
         );
       },

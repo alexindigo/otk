@@ -310,6 +310,7 @@ export class Messages {
     cursor?: string,
     signal?: AbortSignal,
     type?: NativeMessage["type"],
+    foreground = false,
   ): Promise<NativePage> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > SCAN_ROWS) {
       throw new RangeError("Invalid message page size");
@@ -323,7 +324,7 @@ export class Messages {
           ...(type ? { type } : {}),
         }, { signal }),
       signal,
-      "bulk",
+      foreground ? "interactive" : "bulk",
     );
     return {
       items: [...result.data].reverse(),
@@ -407,11 +408,19 @@ export class Messages {
     id: string,
     cutoff: string,
     signal: AbortSignal,
+    foreground = false,
   ): Promise<NativePage> {
     let cursor: string | undefined;
     do {
       signal.throwIfAborted();
-      const page = await this.page(id, 10, cursor, signal);
+      const page = await this.page(
+        id,
+        10,
+        cursor,
+        signal,
+        undefined,
+        foreground,
+      );
       const boundary = page.items.findIndex((message) => message.id === cutoff);
       if (boundary !== -1) {
         return { items: page.items.slice(0, boundary), next: page.next };

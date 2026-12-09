@@ -29,6 +29,7 @@ export class Messages {
     before?: string,
     directory: string | undefined = this.directory(id),
     signal?: AbortSignal,
+    foreground = false,
   ): Promise<{
     items: NativeMessage[];
     next?: string;
@@ -39,7 +40,11 @@ export class Messages {
     }
     const response = await this.client.request(
       `/session/${encodeURIComponent(ids.decode(id))}/message`,
-      { lane: "interactive", query: { directory, limit, before }, signal },
+      {
+        lane: foreground ? "control" : "interactive",
+        query: { directory, limit, before },
+        signal,
+      },
     );
     const items: NativeMessage[] = await this.client.wait(response.json());
     const next = response.headers.get("x-next-cursor") ?? undefined;

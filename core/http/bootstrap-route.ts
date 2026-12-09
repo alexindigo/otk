@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { requestRef } from "@otk/protocol";
+import type { PathfinderRequest } from "@pathfinder/pathfinder";
 import type { BootstrapRequests } from "./bootstrap.ts";
 import { object } from "../ws/params.ts";
 
@@ -12,19 +13,48 @@ const invalid = () =>
       diagnosticID: crypto.randomUUID(),
     },
   }, { status: 400, headers: { "Cache-Control": "no-store" } });
+
+/** Deno's legacy request signal also aborts after a successful response. */
+export function admissionSignal(
+  raw: AbortSignal,
+  completed?: Promise<void>,
+): AbortSignal {
+  if (!completed) return raw;
+  const lease = new AbortController();
+  let sent = false;
+  const disconnected = () => {
+    // Deno resolves completion before emitting its successful close abort.
+    queueMicrotask(() => {
+      if (!sent) lease.abort(raw.reason);
+    });
+  };
+  void completed.then(() => {
+    sent = true;
+    raw.removeEventListener("abort", disconnected);
+  }, (reason) => {
+    raw.removeEventListener("abort", disconnected);
+    lease.abort(reason);
+  });
+  if (raw.aborted) lease.abort(raw.reason);
+  else raw.addEventListener("abort", disconnected, { once: true });
+  return lease.signal;
+}
+
 /** Envelope parsing only; all lifetime, authorization and outcomes stay at their owners. */
 export async function bootstrapAdmission(
   service: BootstrapRequests,
   method: string,
-  request: Request,
+  request: PathfinderRequest,
 ): Promise<Response> {
+  const raw = request._raw;
+  const signal = admissionSignal(raw.signal, request.completed);
   let ref, input;
   try {
-    if (request.method === "GET") {
-      ref = requestRef(JSON.parse(request.headers.get("X-OTK-Request")!), true);
+    if (raw.method === "GET") {
+      ref = requestRef(JSON.parse(raw.headers.get("X-OTK-Request")!), true);
       input = null;
     } else {
-      const body = object(await request.json());
+      const body = object(await raw.json());
       ref = requestRef(body.ref, true);
       input = body.input;
     }
@@ -33,10 +63,11 @@ export async function bootstrapAdmission(
   }
   return await service.admit(
     method,
-    request,
+    raw,
     ref,
     input,
-    request.headers.get("X-OTK-Receipt") ?? "",
+    raw.headers.get("X-OTK-Receipt") ?? "",
+    signal,
   );
 }
 export async function bootstrapEvents(

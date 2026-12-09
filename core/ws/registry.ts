@@ -10,6 +10,7 @@ import {
 import type {
   CapabilityName,
   ExecutionOwner,
+  FetchIdentity,
   IndexMetadata,
   RpcMethod,
   RpcResult,
@@ -86,12 +87,21 @@ export interface RpcContext {
   sessionTarget(sessionID: string): SessionTarget;
   instanceTargets(): SessionTarget[];
   sessionMetadata?(sessionID: string): IndexMetadata | undefined;
+  /** Submit one metadata page through the serving coordinator. */
+  scheduleBackground?: BackgroundReadSchedule;
   sessionDirectory(sessionID: string): Promise<string>;
   sessionDirectories(
     sessionIDs: readonly string[],
     signal?: AbortSignal,
   ): Promise<Record<string, string>>;
 }
+
+type BackgroundReadSchedule = <T>(
+  lease: RequestLifetime,
+  method: string,
+  semanticKey: string,
+  run: (signal: AbortSignal) => Promise<T>,
+) => Promise<T>;
 /** Socket-owned leases are distinct from a single read's execution signal. */
 export interface RequestLifetime {
   /** Captured view generation: failure/cancellation settles only its own first page. */
@@ -109,6 +119,7 @@ export interface RpcDefinition<P, R> {
   legacyCapability?: CapabilityName;
   // Validation owns P. Policy factories consume it without widening handlers.
   execution?: RpcExecutionPolicy<NoInfer<P>, R>;
+  semanticKey?(params: NoInfer<P>): string;
   cancelled?(
     params: NoInfer<P>,
     request?: RequestLifetime,
@@ -119,6 +130,62 @@ export interface RpcDefinition<P, R> {
 /** Dispatch has no knowledge of feature implementations or method names. */
 export class RpcRegistry {
   readonly capabilities = new Set<CapabilityName>();
+  humanPermission: (sessionID: string) => boolean = () => true;
+  pendingForm: (sessionID: string) => boolean = () => false;
+  transcriptFinish: (sessionID: string, after: number) => number | undefined =
+    () => undefined;
+  observeTranscriptMarks: (changed: () => void) => () => void = () => () => {};
+  /** Classify without opening a provider or manufacturing an owner. */
+  fetchIdentity(
+    id: string,
+  ): FetchIdentity & { instanceID: string } | undefined {
+    if (!this.#sessions) {
+      return { id, instanceID: this.sessionAdmission?.instanceID ?? "default" };
+    }
+    const { instances } = this.#sessions;
+    // The index already published its exact owner. Arbitration must not probe
+    // cold IDs against storage or a native adapter on every queue turn.
+    const owner = this.context.sessionMetadata?.(id)?.owner;
+    const instance = owner === undefined
+      ? instances.size === 1 ? instances.default : undefined
+      : instances.get(owner);
+    if (instance?.publication().active()) {
+      return { id, instanceID: instance.descriptor.id };
+    }
+  }
+  /** Shared keyed facts for server admission and the later attention summary. */
+  attentionKinds(
+    id: string,
+    watermark?: number,
+  ): ("permission" | "question" | "form" | "finished")[] {
+    const entry = this.context.sessionMetadata?.(id);
+    if (entry?.deleted) return [];
+    const kinds: ReturnType<RpcRegistry["attentionKinds"]> = [];
+    if (
+      entry && entry.activityAuthority !== "stale" &&
+      entry.activityAuthority !== "unknown"
+    ) {
+      const { permissions, inputs } = entry.activity ?? {};
+      if (
+        (permissions
+          ? permissions.fresh && permissions.keys.length
+          : entry.attention.permissions) && this.humanPermission(id)
+      ) kinds.push("permission");
+      if (
+        inputs ? inputs.fresh && inputs.keys.length : entry.attention.questions
+      ) {
+        kinds.push("question");
+      }
+    }
+    if (this.pendingForm(id)) kinds.push("form");
+    if (
+      watermark !== undefined &&
+      this.transcriptFinish(id, watermark) !== undefined
+    ) {
+      kinds.push("finished");
+    }
+    return kinds;
+  }
   #handlers = new Map<
     string,
     (p: Record<string, unknown>) => PreparedRequest
@@ -387,12 +454,16 @@ export class RpcRegistry {
         return {
           execution: policy,
           scope,
+          semanticKey: definition.semanticKey?.(params),
           cancelled: (request) => definition.cancelled?.(params, request),
           run: async (execution, request) => {
             const owner = crypto.randomUUID();
             let finished = false, active = false, waiting = 0;
             const observe = (next: boolean) => {
-              if (finished || active === next) return;
+              if (
+                finished || active === next ||
+                execution?.admission === "background"
+              ) return;
               active = next;
               this.observe?.(owner, next);
             };

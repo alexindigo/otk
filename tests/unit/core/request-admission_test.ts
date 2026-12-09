@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertThrows } from "@std/assert";
+import { assertEquals } from "@std/assert";
 import { catalogDeadlineFrom, ReadAdmission } from "@otk/harness";
 import {
-  admitBackgroundRead,
+  isTranscriptRead,
   requestLane,
 } from "../../../core/requests/admission.ts";
-import { ExecutionFailure } from "../../../core/requests/failures.ts";
 import { digestReadLane } from "../../../core/digest/read-gate.ts";
 
 Deno.test("admission class comes from effect policy, not from the wire", () => {
@@ -16,14 +15,6 @@ Deno.test("admission class comes from effect policy, not from the wire", () => {
     assertEquals(requestLane({ kind }), "background");
     assertEquals(requestLane({ kind, foreground: true }), "foreground");
   }
-  admitBackgroundRead("background", false);
-  assertEquals(
-    assertThrows(
-      () => admitBackgroundRead("background", true),
-      ExecutionFailure,
-    ).failure.code,
-    "request.capacity",
-  );
 });
 
 Deno.test("demanded catalogs use a distinct permit, even for source proof", () => {
@@ -68,4 +59,10 @@ Deno.test("catalog deadline arms once on admission, not during queueing or after
   deadline.admit();
   assertEquals(scheduled.length, 1);
   assertEquals(canceled, [1]);
+});
+
+Deno.test("T' message pages and history bodies share admission, not reconciliation", () => {
+  assertEquals(isTranscriptRead("session.messages"), true);
+  assertEquals(isTranscriptRead("history.messages"), true);
+  assertEquals(isTranscriptRead("storage.reconcile"), false);
 });

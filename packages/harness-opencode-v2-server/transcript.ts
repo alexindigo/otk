@@ -673,7 +673,10 @@ export class Transcript {
       client(): V2Client;
       policy: MessagePolicy;
       publication: TranscriptIngress;
-      digest?: DigestPort;
+      digest?: Pick<
+        DigestPort,
+        "read" | "release" | "requestTranscriptCoverage"
+      >;
       requests?: RequestRetention;
       /** Keyed native sequence probe: latest message, or one message's. */
       sequence?(
@@ -1517,13 +1520,14 @@ export class Transcript {
     before?: string,
     signal?: AbortSignal,
     publish?: (page: MessagePage) => void,
+    foreground = false,
   ): Promise<MessagePage> {
     return this.#own(
       readTranscriptPage(this.replay, id, signal, () =>
         this.#withBoundary(
           id,
           signal,
-          (owned) => this.#page(id, before, owned, publish),
+          (owned) => this.#page(id, before, owned, publish, false, foreground),
         )),
     );
   }
@@ -1679,6 +1683,7 @@ export class Transcript {
     signal: AbortSignal,
     publish?: (page: MessagePage) => void,
     snapshot = false,
+    foreground = false,
   ): Promise<MessagePage> {
     ids.decode(id);
     signal.throwIfAborted();
@@ -1761,17 +1766,25 @@ export class Transcript {
       }
       const page = cached?.page ??
         (cutoff && !token && !compatible
-          ? await this.reader.before(id, cutoff, signal)
-          : await this.reader.page(id, MESSAGE_PAGE_SIZE, native, signal));
+          ? await this.reader.before(id, cutoff, signal, foreground)
+          : await this.reader.page(
+            id,
+            MESSAGE_PAGE_SIZE,
+            native,
+            signal,
+            undefined,
+            foreground,
+          ));
       signal.throwIfAborted();
-      let facts = cached?.facts;
       // Source order and real-user anchoring are scalar metadata. Native control
       // rows are not fabricated prompts, even when they consume a page slot.
-      facts ??= await this.#facts({
+      const facts = cached?.facts ?? await this.#facts({
         sessionID: id,
         messages: page.items.map((m) => m.id),
         cutoff,
+        foreground,
       }, signal);
+      signal.throwIfAborted();
       if (snapshot) {
         if (token && token.source !== facts.source) {
           throw new HarnessError(
@@ -1809,7 +1822,7 @@ export class Transcript {
         }
       }
       let items = page.items.flatMap((raw) => {
-        const context = facts!.contexts[raw.id];
+        const context = facts.contexts[raw.id];
         if (!context) {
           throw new HarnessError(
             "capture-stale",
@@ -2135,16 +2148,21 @@ export class Transcript {
           }
         }
       }
+      let latestPrompt = facts.metadata.prompt;
       for (const { event } of catchup) {
         items = overlay(items, event);
         if (event.op === "message.upsert" && isRealPrompt(event.message)) {
-          facts.metadata.prompt = {
+          latestPrompt = {
             id: event.message.id,
             agent: event.message.agent,
             model: event.message.model,
             variant: event.message.variant,
           };
         }
+        if (
+          !cutoff && event.op === "session.selection" &&
+          latestPrompt
+        ) latestPrompt = mergePromptSelection(latestPrompt, event.selection);
       }
       items = items.filter((m) => covered.has(m.id)).map((m) =>
         referenced(m, m.id)
@@ -2182,7 +2200,7 @@ export class Transcript {
         },
         items,
         older,
-        prompt: currentPrompt(owner.raw, facts.metadata.prompt),
+        prompt: currentPrompt(owner.raw, latestPrompt),
         catchup,
         helpers: {},
         recovering,
@@ -2190,7 +2208,7 @@ export class Transcript {
         turns: Object.fromEntries(
           turnIDs.map(
             (turnID) => [turnID, {
-              boundary: facts!.metadata.boundaries.find((b) =>
+              boundary: facts.metadata.boundaries.find((b) =>
                 b.turnID === turnID
               ) ?? { turnID, complete: false },
             }],
@@ -2206,51 +2224,26 @@ export class Transcript {
           }
         }
       }
-      owner.prompt = result.prompt;
+      // Live selection events may update the baseline, never a published page.
+      owner.prompt = result.prompt && { ...result.prompt };
       if (questionTurns?.length) {
         (owner.questionWatch ??= new QuestionTurnWatch()).seed(
           result.prompt?.id,
           questionTurns,
         );
       }
-      publish?.(result);
-      if (!cached && this.options.digest && page.items.length) {
-        const oldest = page.items.reduce((a, b) =>
-          (facts!.contexts[a.id]?.order ?? Infinity) <
-              (facts!.contexts[b.id]?.order ?? Infinity)
-            ? a
-            : b
-        );
-        const coverage = await this.options.digest.transcriptMetadata(
-          id,
-          turnIDs,
-          signal,
-          cutoff,
-          { messageID: oldest.id, created: millis(oldest.time.created) },
-        );
-        signal.throwIfAborted();
-        if (owner !== this.#baselines.get(id)) {
-          throw new HarnessError(
-            "cursor-stale",
-            "Message baseline was replaced",
-          );
-        }
-        result.prompt = currentPrompt(
-          owner.raw,
-          coverage.prompt ?? result.prompt,
-        );
-        owner.prompt = result.prompt;
-        for (const [turnID, turn] of Object.entries(result.turns)) {
-          turn.boundary = coverage.boundaries.find((b) =>
-            b.turnID === turnID
-          ) ?? turn.boundary;
-        }
-      }
       const summaries = this.options.summaries?.(id, turnIDs) ?? {};
       for (const [turnID, turn] of Object.entries(result.turns)) {
         turn.summary = summaries[turnID];
       }
       signal.throwIfAborted();
+      publish?.(result);
+      if (page.items.length && !signal.aborted) {
+        this.options.digest?.requestTranscriptCoverage?.(
+          id,
+          foreground ? "attention" : "background",
+        );
+      }
       if (!snapshot && !token) this.#seedHistory(id, page.items.at(-1)?.id);
       this.#next(id, owner, page.next);
       return result;

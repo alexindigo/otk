@@ -472,6 +472,9 @@ export function register(
         let retention: Promise<void> | undefined;
         const page = await ctx.sessionReads.listMessages(p.sessionID, {
           before: p.before,
+          foreground: ctx.execution?.admission === undefined
+            ? undefined
+            : ctx.execution.admission === "interactive",
           retryRecovery: p.retryRecovery,
           publish: function publishNewestPage(page) {
             requireCurrent();

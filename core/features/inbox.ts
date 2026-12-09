@@ -448,6 +448,7 @@ export class InboxFeature implements FrameSource {
   #seen = new Map<string, Map<string, number>>();
   #opened = new Map<string, Map<string, number | null>>();
   #finishes = new Map<string, number>();
+  #transcriptMarkListeners = new Set<() => void>();
   readonly supervision: SessionSupervision;
   #terminalSource?: Pick<
     TerminalTracking,
@@ -548,6 +549,23 @@ export class InboxFeature implements FrameSource {
     const task = this.index.hierarchy.node(id)?.taskID;
     return !!this.#opened.get(this.user)?.has(id) &&
       (!task || !this.#tasks.get(task)?.closed);
+  }
+  /** The last committed Inbox finish still unseen by this principal. */
+  transcriptFinish(id: string, after: number): number | undefined {
+    const time = this.#finishes.get(id);
+    if (
+      time !== undefined && time > after &&
+      time > this.#seenTerminal(id, this.user)
+    ) {
+      return time;
+    }
+  }
+  observeTranscriptMarks(changed: () => void): () => void {
+    this.#transcriptMarkListeners.add(changed);
+    return () => this.#transcriptMarkListeners.delete(changed);
+  }
+  #notifyTranscriptMarks(): void {
+    for (const changed of this.#transcriptMarkListeners) changed();
   }
   sessionOpenMark(id: string): "open" | "closed" | "notOpened" {
     const task = this.index.hierarchy.node(id)?.taskID;
@@ -967,6 +985,7 @@ export class InboxFeature implements FrameSource {
           sessionID: session,
           time,
         }, { sessionID: session });
+        this.#notifyTranscriptMarks();
       }),
       stores.seen.listen((change) => {
         const { user, session, time, terminal, opened, openedAt, runID } =
@@ -991,6 +1010,7 @@ export class InboxFeature implements FrameSource {
               sessionID: session,
               time,
             }, { sessionID: session });
+            this.#notifyTranscriptMarks();
           }
         }
       }),
@@ -1766,6 +1786,7 @@ export class InboxFeature implements FrameSource {
   close(): void | Promise<void> {
     if (this.#closed) return this.#closedWork;
     this.#closed = true;
+    this.#transcriptMarkListeners.clear();
     clearTimeout(this.#rankRetry);
     this.#projectRanks.clear();
     this.#pendingReactivation.clear();

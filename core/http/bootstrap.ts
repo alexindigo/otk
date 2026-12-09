@@ -243,6 +243,7 @@ export class BootstrapRequests {
     ref: RequestRef,
     input: unknown,
     secret: string,
+    signal = request.signal,
   ): Promise<Response> {
     if (request.method !== "GET" && !allowedOrigin(request, this.options.cfg)) {
       return Promise.resolve(new Response(null, { status: 403 }));
@@ -257,6 +258,7 @@ export class BootstrapRequests {
       { origin, cookie: request.headers.get("cookie"), input: input ?? null },
       secret,
       origin,
+      signal,
     );
   }
   events(
@@ -273,6 +275,7 @@ export class BootstrapRequests {
       after,
       secret,
       request.headers.get("origin")!,
+      request.signal,
     );
   }
 }

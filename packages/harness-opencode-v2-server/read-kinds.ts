@@ -13,7 +13,8 @@ declare module "@otk/harness" {
       chunk: string;
     };
     "opcv2.transcript": {
-      input: TranscriptInput;
+      // Older direct callers supplied a coverage hint; a facts read ignores it.
+      input: TranscriptInput & { demandCoverage?: true };
       result: TranscriptFacts;
       chunk: string;
     };

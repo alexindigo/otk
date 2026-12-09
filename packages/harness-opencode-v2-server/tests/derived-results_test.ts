@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import { derivedValue, type DigestDelta } from "@otk/protocol";
 import {
@@ -10,7 +10,9 @@ import { opencodeV2DigestMigrations } from "../digest-migrations.ts";
 import { V2NativeDb } from "../native-db.ts";
 import type { V2Client } from "../client.ts";
 import { cfg } from "../../../tests/support/config.ts";
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { DigestScheduler } from "@otk/harness";
+import { Transcript } from "../transcript.ts";
 
 const id = "opcv2-ses_one";
 const zero = {
@@ -19,7 +21,15 @@ const zero = {
   reasoning: 0,
   cache: { read: 0, write: 0 },
 };
-async function fixture(disk = false, apiOnly = false) {
+async function fixture(
+  disk = false,
+  apiOnly = false,
+  requestTranscript?: (
+    id: string,
+    priority?: "attention" | "background",
+  ) => void,
+  listBody = false,
+) {
   const root = await Deno.makeTempDir({ prefix: "derived-v2-" });
   const db = new DatabaseSync(root + "/native.db"),
     sql = new DatabaseSync(disk ? root + "/digest.db" : ":memory:");
@@ -45,15 +55,31 @@ async function fixture(disk = false, apiOnly = false) {
     cost: 9,
     tokens: zero,
   };
+  let bodyReads = 0;
   const client = {
-    service: { pid: 1 },
+    service: { pid: 1, ...(listBody ? { version: "2.2.6" } : {}) },
     read: <T>(run: (api: unknown) => Promise<T>) =>
       run({
         session: {
+          inbox: { list: () => Promise.resolve([]) },
           get: ({ sessionID }: { sessionID: string }) =>
             Promise.resolve({ ...raw, id: sessionID }),
         },
-        message: { list: () => Promise.resolve({ data: [], cursor: {} }) },
+        message: {
+          list: () => {
+            bodyReads++;
+            const data = listBody
+              ? db.prepare(
+                "SELECT id,type,data FROM session_message ORDER BY seq DESC",
+              ).all().map((row) => ({
+                id: row.id,
+                type: row.type,
+                ...JSON.parse(String(row.data)),
+              }))
+              : [];
+            return Promise.resolve({ data, cursor: {} });
+          },
+        },
       }),
   } as unknown as V2Client;
   const sink = new OpencodeV2TranscriptDigestSink(
@@ -91,7 +117,7 @@ async function fixture(disk = false, apiOnly = false) {
         throw error;
       },
     },
-    {},
+    { requestTranscript },
     {
       prepare: () =>
         Promise.resolve({ client, native: apiOnly ? undefined : native }),
@@ -161,6 +187,8 @@ async function fixture(disk = false, apiOnly = false) {
     }
   };
   return {
+    client,
+    bodyReads: () => bodyReads,
     sink,
     sql,
     db,
@@ -205,6 +233,78 @@ Deno.test("V2 page metadata does not wait for publication of derived usage", asy
       complete: true,
     }]);
   } finally {
+    await f.close();
+  }
+});
+
+Deno.test("V2 first foreground page returns facts and requests coverage separately", async () => {
+  const demanded: unknown[] = [];
+  const factDemands: unknown[] = [];
+  const f = await fixture(false, false, (id, priority) => {
+    factDemands.push([id, priority]);
+  }, true);
+  const read = f.sink.readers["opcv2.transcript"]!;
+  const transcript = new Transcript({
+    client: () => f.client,
+    policy: cfg().messages,
+    publication: testPublication(),
+    facts: read,
+    digest: {
+      read() {
+        throw new Error("Unexpected digest read");
+      },
+      release() {},
+      requestTranscriptCoverage(id, priority) {
+        demanded.push([id, priority]);
+      },
+    },
+    content() {},
+    invalidated() {},
+    diagnostic() {},
+  });
+  try {
+    f.seed("prompt", 1, "user", { text: "Prompt" });
+    f.seed("reply", 2, "assistant", {
+      cost: 1,
+      tokens: zero,
+      content: [{
+        id: "ask",
+        type: "tool",
+        name: "question",
+        state: { status: "completed", input: {}, content: [] },
+        time: { created: 2, ran: 2, completed: 3 },
+      }],
+    });
+    f.sink.storage.publish = () => {
+      throw new Error("Digest publication is unavailable");
+    };
+    const signal = new AbortController().signal;
+    const page = await transcript.page(id, undefined, signal, () => {
+      assertEquals(demanded, [], "the page seals before it requests coverage");
+      assertEquals(factDemands, [], "the facts read does not request coverage");
+    }, true);
+    assertEquals(page.prompt?.id, "prompt");
+    assertEquals(page.items.map((message) => message.id), ["prompt", "reply"]);
+    const reply = page.items.find((message) => message.id === "reply");
+    assert(reply?.role === "assistant");
+    assertEquals(reply.replyTo, "prompt");
+    assertEquals(page.turns.prompt.boundary, {
+      turnID: "prompt",
+      firstID: "reply",
+      lastID: "reply",
+      complete: true,
+    });
+    assertEquals(page.questionTurns?.map((turn) => turn.calls), [["ask"]]);
+    await read(
+      { sessionID: id, messages: ["reply"], foreground: true },
+      signal,
+    );
+    assertEquals(factDemands, []);
+    assertEquals(f.records.size, 0);
+    assertEquals(f.bodyReads(), 1);
+    assertEquals(demanded, [[id, "attention"]]);
+  } finally {
+    await transcript.stop();
     await f.close();
   }
 });

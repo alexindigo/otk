@@ -707,6 +707,10 @@ export async function startApplication(
       )
       : undefined;
     if (approvals) sources.push(approvals);
+    rpc.transcriptFinish = (id, after) => inbox.transcriptFinish(id, after);
+    rpc.observeTranscriptMarks = (changed) =>
+      inbox.observeTranscriptMarks(changed);
+    rpc.humanPermission = (id) => !approvals?.decision(id).enabled;
     sources.push(
       new RequestAttention(index, (id) => !!approvals?.automatic(id)),
     );
@@ -739,6 +743,7 @@ export async function startApplication(
         requestHandles,
       );
       sources.push(forms);
+      rpc.pendingForm = (id) => forms.pendingSession(id);
       inbox.locationAttention(
         () => forms.locations(),
         (changed) => forms.listen(() => changed()),

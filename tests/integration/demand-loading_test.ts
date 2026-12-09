@@ -457,10 +457,10 @@ test("@load @sessions @messages metadata demand stops newest-first at its bounda
     await bridge.start();
     await bridge.projects(1, new AbortController().signal);
     const signal = new AbortController().signal;
-    await bridge.transcriptMetadata("opcv1-ses_idle0", [], signal, undefined, {
-      messageID: "msg_5",
-      created: 6,
-    });
+    const id = "opcv1-ses_idle0";
+    const newest = { messageID: "msg_5", created: 6 };
+    const older = { messageID: "msg_3", created: 4 };
+    await bridge.transcriptMetadata(id, [], signal, undefined, newest);
     derived = new DatabaseSync(join(statePath, "digest.db"), {
       readOnly: true,
     });
@@ -468,7 +468,14 @@ test("@load @sessions @messages metadata demand stops newest-first at its bounda
       derived!.prepare(
         "SELECT message_id FROM opcv1_messages WHERE session_id='opcv1-ses_idle0' ORDER BY time_created DESC,message_id DESC",
       ).all().map((r) => r.message_id);
-    assertEquals(messages(), ["msg_7", "msg_6", "msg_5"]);
+    const waitForRows = (expected: string[]) =>
+      waitFor(messages, (rows) =>
+        rows.length === expected.length &&
+        rows.every((row, index) => row === expected[index]));
+    assertEquals(messages(), [], "metadata settles before coverage starts");
+    bridge.requestTranscriptCoverage(id, "attention", newest);
+    const firstRows = ["msg_7", "msg_6", "msg_5"];
+    assertEquals(await waitForRows(firstRows), firstRows);
     assertEquals(
       derived.prepare(
         "SELECT state FROM digest_sessions WHERE id='opcv1-ses_idle0'",
@@ -476,11 +483,11 @@ test("@load @sessions @messages metadata demand stops newest-first at its bounda
       "digesting",
     );
     bridge.requested();
-    await bridge.transcriptMetadata("opcv1-ses_idle0", [], signal, undefined, {
-      messageID: "msg_3",
-      created: 4,
-    });
-    assertEquals(messages(), ["msg_7", "msg_6", "msg_5", "msg_4", "msg_3"]);
+    await bridge.transcriptMetadata(id, [], signal, undefined, older);
+    assertEquals(messages(), firstRows, "metadata does not extend coverage");
+    bridge.requestTranscriptCoverage(id, "attention", older);
+    const extendedRows = [...firstRows, "msg_4", "msg_3"];
+    assertEquals(await waitForRows(extendedRows), extendedRows);
     assertEquals(
       derived.prepare(
         "SELECT complete_revision FROM opcv1_scan WHERE session_id='opcv1-ses_idle0'",

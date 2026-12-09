@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertRejects } from "@std/assert";
-import { RequestFailure, RequestTracker, Rpc } from "@otk/client";
+import { assert, assertEquals } from "@std/assert";
+import { RequestTracker, Rpc } from "@otk/client";
 import {
   ascendingID,
   type DirectoryCatalogKinds,
   type FormRequest,
+  type LoadCoverage,
   OperationFailure,
   type ProjectDefault,
   type QuestionRequest,
@@ -71,6 +72,255 @@ const recipient = (events: RequestEvent[]) => ({
     signal: new AbortController().signal,
     defer() {},
   },
+});
+
+test("socket transcript admission shares duplicates and reserves current capacity from explicit legacy reads", async () => {
+  const f = await nativeFixture();
+  const { oc } = f;
+  const [warm, queued, selected] = await Promise.all(
+    ["Held legacy body", "Queued legacy body", "Selected on another socket"]
+      .map(
+        (title) => oc.createSession(title),
+      ),
+  );
+  const gate = heldNativeLanes(oc);
+  const app = await f.sidecar({
+    harness: { url: gate.url, ...gate.harness },
+    requests: { maxpending: 1 },
+  });
+  const old = new WsClient(app.url), current = new WsClient(app.url);
+  const accepted = () =>
+    old.frames.filter((frame) => frame.t === "request.accepted").filter((
+      frame,
+    ) => !frame.replayed);
+  const settled = () =>
+    old.frames.filter((frame) => frame.t === "request.result");
+  const results: Promise<unknown>[] = [];
+  const read = (socket: WsClient, sessionID: string) => {
+    const result = socket.rpc("session.messages", { sessionID });
+    results.push(result);
+    void result.catch(() => {});
+    return result;
+  };
+  try {
+    await old.connect();
+    await current.connect(oc.directory, selected.id);
+    await current.wait((frame) =>
+      frame.t === "harness" && frame.state === "connected"
+    );
+    gate.arm("native-digest", warm.nativeID);
+    const first = read(old, warm.id);
+    await waitFor(gate.observe, (state) => state?.pending === true);
+    const duplicate = read(old, warm.id);
+    await waitFor(
+      () => accepted().length,
+      (count) => count === 2,
+    );
+    const consumers = accepted().map(({ ref }) => ref);
+    assertEquals(new Set(consumers.map(({ id }) => id)).size, 2);
+    assertEquals(new Set(consumers.map(({ key }) => key)).size, 2);
+    const next = read(old, queued.id);
+    await read(current, selected.id);
+    assertEquals(gate.observe()?.pending, true);
+    const health = await fetch(`${app.url}/api/health`);
+    assertEquals(health.ok, true);
+    await health.body?.cancel();
+    assertEquals(
+      old.frames.filter((frame) => frame.t === "request.accepted").length,
+      2,
+    );
+    assertEquals(
+      old.frames.some((frame) => frame.t === "request.rejected"),
+      false,
+    );
+    assertEquals(settled(), []);
+    gate.release();
+    assertEquals(await first, await duplicate);
+    await next;
+    assertEquals(
+      old.frames.filter((frame) => frame.t === "request.accepted").length,
+      3,
+    );
+    assertEquals(accepted().slice(0, 2).map(({ ref }) => ref), consumers);
+    assertEquals(
+      settled().map(({ ref }) => ref),
+      accepted().map(({ ref }) => ref),
+    );
+  } catch (error) {
+    const summarize = (client: WsClient) =>
+      client.frames
+        .filter((frame) => frame.t.startsWith("request."));
+    throw new Error(
+      JSON.stringify({
+        nativeHold: gate.observe(),
+        warm: summarize(old),
+        selected: summarize(current),
+      }),
+      { cause: error },
+    );
+  } finally {
+    gate.release();
+    await Promise.allSettled(results);
+    await Promise.all([old.close(), current.close()]);
+    await f.stop();
+  }
+});
+
+test("a server finish after the lease watermark reserves attention only for the declaring socket", async () => {
+  const f = await nativeFixture();
+  const { oc, fake } = f;
+  const warm = await oc.createSession("Held explicit legacy body");
+  const finished = await oc.createSession("Finished during disconnect");
+  const paths: string[] = [];
+  const gate = heldNativeLanes(oc, (url) => {
+    if (url.href.includes(finished.nativeID)) paths.push(url.pathname);
+  });
+  const app = await f.sidecar({
+    harness: { url: gate.url, ...gate.harness },
+    requests: { maxpending: 1 },
+  });
+  const legacy = new WsClient(app.url), modern = new WsClient(app.url);
+  const results: Promise<unknown>[] = [];
+  let stage = "initialization";
+  const queue = (peer: WsClient, id: string) => {
+    const result = peer.rpc<{ load: LoadCoverage }>("session.messages", {
+      sessionID: id,
+    });
+    results.push(result);
+    void result.catch(() => {});
+    return result;
+  };
+  try {
+    const attentionWatermark = Date.now();
+    modern.lease({
+      directory: oc.directory,
+      rows: [finished.id],
+      crumbs: [],
+      attentionWatermark,
+    });
+    await Promise.all([legacy.connect(), modern.connect()]);
+    await modern.wait((frame) =>
+      frame.t === "harness" && frame.state === "connected"
+    );
+    fake.queue({ chunks: ["Finished while you were away."] });
+    stage = "native finish publication";
+    await oc.prompt(finished.id, "Finish this session.");
+    await waitFor(
+      async () =>
+        (await modern.rpc<Record<string, number>>("sessions.finishes", {}))[
+          finished.id
+        ] ?? 0,
+      (time) => time > attentionWatermark,
+    );
+    gate.arm("native-digest", warm.nativeID);
+    stage = "explicit legacy native read held";
+    const held = queue(legacy, warm.id);
+    await waitFor(gate.observe, (state) => state?.pending === true);
+    const oldFinish = queue(legacy, finished.id);
+    stage = "modern finish admitted and read while the legacy body stays held";
+    const newFinish = await queue(modern, finished.id);
+    assertEquals(gate.observe()?.pending, true);
+    assertEquals(
+      legacy.frames.filter((frame) => frame.t === "request.accepted").length,
+      1,
+    );
+    assertEquals(
+      legacy.frames.filter((frame) => frame.t === "request.result"),
+      [],
+    );
+    gate.release();
+    stage = "legacy settlement";
+    const { load: { id: oldLoadID, ...oldLoad }, ...oldTranscript } =
+      await oldFinish;
+    const { load: { id: newLoadID, ...newLoad }, ...newTranscript } = newFinish;
+    assert(oldLoadID && newLoadID && oldLoadID !== newLoadID);
+    assertEquals(oldLoad, newLoad);
+    assertEquals(oldTranscript, newTranscript);
+    await held;
+    assertEquals(
+      legacy.frames.filter((frame) => frame.t === "request.accepted").length,
+      2,
+    );
+    const keys = legacy.frames.flatMap((frame) =>
+      frame.t === "request.accepted" && !frame.replayed ? [frame.ref.key] : []
+    );
+    assertEquals(new Set(keys).size, 2);
+    assertEquals(
+      legacy.frames.flatMap((frame) =>
+        frame.t === "request.result" ? [frame.ref.key] : []
+      ),
+      keys,
+    );
+    assertEquals(
+      [...legacy.frames, ...modern.frames].filter((frame) =>
+        frame.t === "request.rejected"
+      ),
+      [],
+    );
+  } catch (cause) {
+    const admission = (peer: WsClient) =>
+      peer.frames.filter((frame) =>
+        frame.t === "request.accepted" || frame.t === "request.progress" ||
+        frame.t === "request.rejected"
+      ).slice(-12);
+    throw new Error(
+      JSON.stringify({
+        stage,
+        hold: gate.observe(),
+        paths,
+        modern: admission(modern),
+        legacy: admission(legacy),
+      }),
+      { cause },
+    );
+  } finally {
+    gate.release();
+    await Promise.allSettled(results);
+    await Promise.all([legacy.close(), modern.close()]);
+    await f.stop();
+  }
+});
+
+test("authoritative finish attention compares both the lease watermark and the last seen terminal", async () => {
+  const db = new OtkDb(await tempDir("request-attention-"), [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+  ], { busyms: 5000 });
+  const registry = new RpcRegistry({} as Harness, db);
+  const finishes = new Finishes(db), seen = new Seen(db);
+  const id = "tstv1-finish";
+  finishes.observe(id, 200);
+  seen.acknowledge("local", id, 198);
+  const inbox = new InboxFeature(
+    {
+      projects: new Projects(db),
+      tasks: new Tasks(db),
+      seen,
+      finishes,
+      templates: new ProjectTemplates(db),
+    },
+    new IndexStore(),
+    "local",
+    () => Promise.resolve([]),
+  );
+  registry.transcriptFinish = (id, after) => inbox.transcriptFinish(id, after);
+  try {
+    assertEquals(registry.attentionKinds(id), []);
+    assertEquals(registry.attentionKinds(id, 200), []);
+    assertEquals(registry.attentionKinds(id, 201), []);
+    assertEquals(registry.attentionKinds(id, 199), ["finished"]);
+    assertEquals(registry.attentionKinds(id, 197), ["finished"]);
+    seen.acknowledge("local", id, 200);
+    assertEquals(registry.attentionKinds(id, 199), []);
+    finishes.observe(id, 201);
+    assertEquals(registry.attentionKinds(id, 200), ["finished"]);
+  } finally {
+    inbox.close();
+    db.close();
+  }
 });
 
 test("native saturation gate: answer, Send and catalog publication precede background release", async () => {
@@ -173,11 +423,8 @@ test("native saturation gate: answer, Send and catalog publication precede backg
         throw new Error("Background completed before the native barrier");
       }),
     ]);
-    const refused = await assertRejects(
-      () => actor.rpc("prefs.get", {}),
-      RequestFailure,
-    );
-    assertEquals(refused.failure.code, "request.capacity");
+    const bootstrap = await actor.rpc<RpcResult<"inbox.get">>("inbox.get", {});
+    assert(bootstrap.inbox);
     const before = actor.frames.length;
     metadata = actor.rpc<RpcResult<"session.get">>("session.get", {
       sessionID: asking.id,
@@ -426,11 +673,8 @@ test("navigation saturation gate: exact helper destination survives a full read 
         throw new Error("Background transcript escaped the native hold");
       }),
     ]);
-    const refused = await assertRejects(
-      () => actor.rpc("prefs.get", {}),
-      RequestFailure,
-    );
-    assertEquals(refused.failure.code, "request.capacity");
+    await actor.rpc("prefs.get", {});
+    assertEquals(gate.observe()?.pending, true);
 
     const location = { directory: oc.directory, sessionID: parent.id };
     await actor.rpc("catalogs.watch", location);
@@ -532,6 +776,7 @@ test("a durable user intent is accepted while background admission is full", asy
       method: "probe.read",
       params: { value: "1234567890" },
     }, to);
+    await waitFor(() => events[0], Boolean);
     assertEquals(events[0].t, "request.accepted");
     const action = { ...ref, key: crypto.randomUUID() };
     await coordinator.accept("u", {
@@ -858,8 +1103,9 @@ test("read readiness yields existing interactive pressure and last release cance
       receipt: () => undefined,
       recover: () => Promise.resolve({ state: "reload" }),
     },
-    handler: (ctx) => {
+    handler: (ctx, { value }) => {
       calls++;
+      if (value === "second") return "second completed";
       ctx.execution!.signal.addEventListener("abort", () => {
         aborted = true;
         held.reject(ctx.execution!.signal.reason);
@@ -889,16 +1135,16 @@ test("read readiness yields existing interactive pressure and last release cance
     }, consumer);
     while (!calls) await new Promise((resolve) => setTimeout(resolve, 1));
     assertEquals(active.size, 0);
+    const next = { ...ref, key: crypto.randomUUID() };
     await coordinator.accept("u", {
       t: "request",
-      ref: { ...ref, key: crypto.randomUUID() },
+      ref: next,
       method: "probe.read",
       params: { value: "second" },
     }, consumer);
-    const rejected = events.at(-1);
     assertEquals(
-      rejected?.t === "request.rejected" ? rejected.error.code : undefined,
-      "request.capacity",
+      events.filter((event) => event.ref.key === next.key),
+      [],
     );
     assertEquals(calls, 1);
     await coordinator.accept("u", {
@@ -914,9 +1160,176 @@ test("read readiness yields existing interactive pressure and last release cance
     await coordinator.idle();
     assertEquals(aborted, true);
     assertEquals(active.size, 0);
+    assertEquals(calls, 2);
+    assert(events.some((event) =>
+      event.ref.key === next.key &&
+      event.t === "request.result" && event.outcome.ok
+    ));
   } finally {
     held.resolve("cleanup");
     await coordinator.stop();
+    db.close();
+  }
+});
+
+test("Inbox and visible session list settle beside queued deduplicated background reads", async () => {
+  const db = new OtkDb(await tempDir("request-keyed-"), [requestsMigrations], {
+    busyms: 5000,
+  });
+  const registry = new RpcRegistry({} as Harness, db);
+  const read = {
+    kind: "read" as const,
+    scope: () => ({}),
+    receipt: () => undefined,
+    recover: () => Promise.resolve({ state: "reload" as const }),
+  };
+  const release = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const background: string[] = [];
+  registry.register("probe.read", {
+    params: (p) => ({ value: String(p.value) }),
+    execution: read,
+    handler: async (_ctx, { value }) => {
+      background.push(value);
+      if (value === "held") {
+        entered.resolve();
+        await release.promise;
+      }
+      return value;
+    },
+  });
+  const controls: string[] = [];
+  registry.register("inbox.get", {
+    params: () => ({}),
+    execution: read,
+    handler: () => {
+      controls.push("inbox.get");
+      return {
+        generation: "test",
+        revision: 1,
+        inbox: {
+          projects: [],
+          tasks: [],
+          seen: {},
+          finishes: {},
+          pathTemplates: [],
+        },
+      };
+    },
+  });
+  registry.register("sessions.list", {
+    params: () => ({}),
+    execution: read,
+    handler: () => {
+      controls.push("sessions.list");
+      return {
+        items: [],
+        older: null,
+        load: {
+          id: "test",
+          generation: "test",
+          revision: 1,
+          state: "complete",
+          scope: { kind: "project-sessions", directory: "/fixture" },
+          boundary: { kind: "page", limit: 20 },
+        },
+      };
+    },
+  });
+  const coordinator = new RequestCoordinator({
+    registry,
+    receipts: new Requests(db),
+    policy: { ...policy, maxpending: 1 },
+  });
+  const events: RequestEvent[] = [], consumer = recipient(events);
+  const scopeEdges: string[] = [];
+  const scopeReads: Promise<string>[] = [];
+  await coordinator.start();
+  const clientID = crypto.randomUUID();
+  const request = (method: string, params: unknown) => {
+    const key = crypto.randomUUID();
+    return {
+      key,
+      submitted: coordinator.accept("u", {
+        t: "request",
+        ref: {
+          id: crypto.randomUUID(),
+          key,
+          clientID,
+          window: coordinator.window().id,
+        },
+        method,
+        params,
+      }, consumer),
+    };
+  };
+  try {
+    const held = request("probe.read", { value: "held" });
+    await held.submitted;
+    await waitFor(() => background.length, (count) => count === 1);
+    await entered.promise;
+    const queued = [
+      request("probe.read", { value: "queued" }),
+      request("probe.read", { value: "queued" }),
+    ];
+    await Promise.all(queued.map(({ submitted }) => submitted));
+    for (const key of ["projectTasks:/fixture", "taskSessions:current"]) {
+      const result = coordinator.scheduleBackground(
+        consumer.lease,
+        "fixture.scope",
+        key,
+        (signal) => {
+          signal.throwIfAborted();
+          scopeEdges.push(key);
+          return Promise.resolve(key);
+        },
+      );
+      scopeReads.push(result);
+      void result.catch(() => {});
+    }
+    const interactive = [
+      request("inbox.get", {}),
+      request("sessions.list", {}),
+    ];
+    await Promise.all(interactive.map(({ submitted }) => submitted));
+    await waitFor(() =>
+      events.filter((event) =>
+        event.t === "request.result" &&
+        interactive.some(({ key }) => event.ref.key === key)
+      ).length, (count) => count === 2);
+    assertEquals(new Set(controls), new Set(["inbox.get", "sessions.list"]));
+    assertEquals(background, ["held"]);
+    assertEquals(scopeEdges, []);
+    assertEquals(
+      events.filter((event) => queued.some(({ key }) => event.ref.key === key)),
+      [],
+    );
+    release.resolve();
+    assertEquals(await Promise.all(scopeReads), [
+      "projectTasks:/fixture",
+      "taskSessions:current",
+    ]);
+    assertEquals(scopeEdges, ["projectTasks:/fixture", "taskSessions:current"]);
+    await coordinator.idle();
+    assertEquals(background, ["held", "queued"]);
+    assertEquals(events.filter((event) => event.t === "request.rejected"), []);
+    for (const { key } of [held, ...queued, ...interactive]) {
+      const own = events.filter((event) => event.ref.key === key);
+      assertEquals(
+        own.filter((event) => event.t === "request.accepted").length,
+        1,
+      );
+      assertEquals(
+        own.flatMap((event) =>
+          event.t === "request.result" ? [event.outcome.ok] : []
+        ),
+        [true],
+      );
+    }
+  } finally {
+    release.resolve();
+    await coordinator.stop();
+    await Promise.allSettled(scopeReads);
     db.close();
   }
 });

@@ -29,6 +29,7 @@ export type ProviderReadResult = {
     part: number;
     last: boolean;
     value: ProviderReadKinds[K]["chunk"];
+    replyCredit?: true;
   };
 }[keyof ProviderReadKinds];
 export interface DigestPressure {
@@ -98,6 +99,13 @@ export type ToWorker =
       sessionID: string;
       turns: string[];
       cutoff?: string;
+      foreground?: boolean;
+    }
+    | {
+      t: "transcript.coverage";
+      sessionID: string;
+      connection: number;
+      priority: "attention" | "background";
       boundary?: import("@otk/harness").DigestBoundary;
     }
     | { t: "discovery.project"; directory: string; active: boolean }
@@ -109,6 +117,7 @@ export type ToWorker =
       connection: number;
     }
     | { t: "credit"; publications: number; workms?: number }
+    | { t: "read.credit"; workms?: number }
     | { t: "cancel"; request: number }
     | { t: "native.acquire"; lane: import("@otk/harness").NativeReadLane }
     | { t: "native.release"; request: number }

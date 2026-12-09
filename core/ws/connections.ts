@@ -158,6 +158,7 @@ export class Connections {
         }));
       }
       this.#stops.push(index.listen((frame) => {
+        this.requests.coordinator.transcriptFactsChanged();
         for (const c of this.#connections) {
           if (c.welcomed) c.index.refresh(frame);
         }
@@ -187,8 +188,16 @@ export class Connections {
       for (const source of sources) {
         source.connection?.(this.harnessState);
         if (source.open) continue;
-        this.#stops.push(source.listen((frame) => this.broadcast(frame)));
+        this.#stops.push(source.listen((frame) => {
+          if (frame.t === "forms.pending" || frame.t === "approvals") {
+            this.requests.coordinator.transcriptFactsChanged();
+          }
+          this.broadcast(frame);
+        }));
       }
+      this.#stops.push(rpc.observeTranscriptMarks(() => {
+        this.requests.coordinator.transcriptFactsChanged();
+      }));
     } catch (error) {
       const failures: unknown[] = [error];
       for (const stop of this.#stops.splice(0).reverse()) {
@@ -629,6 +638,7 @@ export class Connections {
           const failure = new ExecutionFailure({
             code: "request.payload-too-large",
             retry: "new-intent",
+            facts: { reason: "This request's input exceeds the size limit." },
           });
           failure.cause = cause;
           throw failure;
@@ -766,6 +776,7 @@ export class Connections {
             pageSettled: next.selected === c.view.selected &&
               c.view.pageSettled,
           };
+          this.requests.coordinator.transcriptFactsChanged();
           changed();
           c.index.refresh();
           await snapshots();

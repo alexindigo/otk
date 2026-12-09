@@ -2,7 +2,12 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { RequestTracker } from "@otk/client";
 import type { Harness } from "@otk/harness";
-import type { RequestControl, RequestEvent } from "@otk/protocol";
+import {
+  canonicalRequest,
+  FETCH_SLOTS,
+  type RequestControl,
+  type RequestEvent,
+} from "@otk/protocol";
 import { OtkDb, Requests, requestsMigrations } from "@otk/store";
 import { RequestCoordinator, RpcRegistry } from "../../../core/mod.ts";
 import { cfg } from "../../support/config.ts";
@@ -15,14 +20,16 @@ declare module "@otk/protocol" {
   }
 }
 
-test("request admission bounds active input and replay while bounded reconnect batches settle every consumer", async () => {
+test("one background slot and bounded reconnect batches settle every read in order", async () => {
   const db = new OtkDb(await tempDir("rq-scale-"), [requestsMigrations], {
     busyms: 5000,
   });
   const registry = new RpcRegistry({} as Harness, db),
     receipts = new Requests(db);
+  const entered = Promise.withResolvers<void>();
   const held = Promise.withResolvers<void>();
-  let calls = 0;
+  const indices = Array.from({ length: 65 }, (_, index) => index);
+  let calls = 0, active = 0, peak = 0;
   registry.register("qualification.read", {
     params: (p) => ({ index: Number(p.index) }),
     execution: {
@@ -33,8 +40,14 @@ test("request admission bounds active input and replay while bounded reconnect b
     },
     handler: async (_ctx, p) => {
       calls++;
-      await held.promise;
-      return `${p.index}:` + "provider-only-body".repeat(128);
+      peak = Math.max(peak, ++active);
+      entered.resolve();
+      try {
+        await held.promise;
+        return `${p.index}:` + "provider-only-body".repeat(128);
+      } finally {
+        active--;
+      }
     },
   });
   const policy = {
@@ -66,32 +79,26 @@ test("request admission bounds active input and replay while bounded reconnect b
   const window = coordinator.window();
   tracker.connect(window, policy.resumebatch);
   try {
-    const operations = Array.from(
-      { length: 64 },
-      (_, index) => tracker.start("qualification.read", { index }),
+    const operations = indices.map((index) =>
+      tracker.start("qualification.read", { index })
     );
     await Promise.all(deliveries);
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    assertEquals(calls, 64);
+    await entered.promise;
+    assertEquals(FETCH_SLOTS.background, 1);
+    assertEquals(calls, 1);
     assert(
       operations.every((operation) =>
         !["failed", "succeeded"].includes(operation.state.phase)
       ),
     );
-    const extra = {
-      ...operations[0].state.ref,
-      key: crypto.randomUUID(),
-      id: crypto.randomUUID(),
-    };
-    await coordinator.accept("scale", {
-      t: "request",
-      ref: extra,
-      method: "qualification.read",
-      params: { index: 65 },
-    }, consumer);
-    const rejected = events.at(-1);
-    assert(rejected?.t === "request.rejected");
-    assertEquals(rejected.error.code, "request.capacity");
+    const keys = operations.map((operation) => operation.state.ref.key);
+    assertEquals(new Set(keys).size, 65);
+    assertEquals(
+      events.filter((event) => event.t === "request.accepted").map((event) =>
+        event.ref.key
+      ),
+      keys.slice(0, 1),
+    );
     coordinator.detach(consumer);
     tracker.disconnect();
     consumer = { ...consumer, lease: { ...consumer.lease, id: "replacement" } };
@@ -103,15 +110,29 @@ test("request admission bounds active input and replay while bounded reconnect b
     const resumes = frames.slice(reconnectStart).filter((frame) =>
       frame.t === "request.resume"
     );
-    assertEquals(resumes.flatMap((frame) => frame.items).length, 64);
+    assertEquals(
+      resumes.flatMap((frame) => frame.items.map(({ ref }) => ref.key)),
+      keys,
+    );
     assert(resumes.every((frame) => frame.items.length <= policy.resumebatch));
+    assertEquals(calls, 1, "Reconnection does not start a second read");
     held.resolve();
     await coordinator.idle();
+    assertEquals(events.filter((event) => event.t === "request.rejected"), []);
+    assertEquals(
+      events.filter((event) => event.t === "request.result" && event.outcome.ok)
+        .map((event) => event.ref.key),
+      keys,
+    );
     const results = await Promise.all(
       operations.map((operation) => operation.result),
     );
-    assertEquals(new Set(results).size, 64);
-    assertEquals(calls, 64, "Reconnection joins the original read generation");
+    assertEquals(
+      results,
+      indices.map((index) => `${index}:` + "provider-only-body".repeat(128)),
+    );
+    assertEquals(peak, FETCH_SLOTS.background);
+    assertEquals(calls, 65, "Reconnection joins the original read generation");
     assert(
       operations.every((operation) => operation.state.phase === "succeeded"),
     );
@@ -137,9 +158,9 @@ test("request admission bounds active input and replay while bounded reconnect b
     const result = replay.at(-1);
     assert(result?.t === "request.result" && result.outcome.ok);
     assertEquals(result.outcome.result, results[0]);
-    assertEquals(calls, 65);
+    assertEquals(calls, 66);
     console.info("Request scale measurements", {
-      requests: 64,
+      requests: 65,
       resumeFrames: resumes.length,
       maxLagMs: Math.max(...probe.samples.map((s) => s.ms)),
       resultBytes: results[0].length,
@@ -153,13 +174,17 @@ test("request admission bounds active input and replay while bounded reconnect b
   }
 });
 
-test("aggregate captured input and oversized resume controls reject before accepting more work", async () => {
+test("distinct valid inputs queue without an aggregate refusal and oversized controls still reject", async () => {
   const db = new OtkDb(await tempDir("rq-bytes-"), [requestsMigrations], {
     busyms: 5000,
   });
   const registry = new RpcRegistry({} as Harness, db);
-  const held = Promise.withResolvers<void>();
-  let calls = 0;
+  const inputs = [0, 1, 2].map((index) => ({ index }));
+  const permits = inputs.map(() => ({
+    entered: Promise.withResolvers<void>(),
+    held: Promise.withResolvers<void>(),
+  }));
+  const calls: number[] = [];
   registry.register("qualification.read", {
     params: (p) => ({ index: Number(p.index) }),
     execution: {
@@ -168,21 +193,24 @@ test("aggregate captured input and oversized resume controls reject before accep
       receipt: () => undefined,
       recover: () => Promise.resolve({ state: "reload" }),
     },
-    handler: async () => {
-      calls++;
-      await held.promise;
+    handler: async (_ctx, { index }) => {
+      const permit = permits[calls.length];
+      calls.push(index);
+      permit.entered.resolve();
+      await permit.held.promise;
       return "complete";
     },
   });
+  const policy = {
+    ...cfg().requests,
+    inputbytes: 25,
+    maxpending: 2,
+    resumebatch: 2,
+  };
   const coordinator = new RequestCoordinator({
     registry,
     receipts: new Requests(db),
-    policy: {
-      ...cfg().requests,
-      inputbytes: 25,
-      maxpending: 64,
-      resumebatch: 2,
-    },
+    policy,
   });
   await coordinator.start();
   const events: RequestEvent[] = [];
@@ -197,21 +225,31 @@ test("aggregate captured input and oversized resume controls reject before accep
     window: coordinator.window().id,
   };
   try {
-    for (let index = 0; index < 3; index++) {
+    const encoder = new TextEncoder();
+    const sizes = inputs.map((params) =>
+      encoder.encode(canonicalRequest(params)).byteLength
+    );
+    assert(sizes.every((size) => size <= policy.inputbytes));
+    assert(sizes.reduce((total, size) => total + size, 0) > policy.inputbytes);
+    const refs = inputs.map(() => ({ ...ref, key: crypto.randomUUID() }));
+    for (const params of inputs) {
       await coordinator.accept("bytes", {
         t: "request",
-        ref: { ...ref, key: crypto.randomUUID() },
+        ref: refs[params.index],
         method: "qualification.read",
-        params: { index },
+        params,
       }, recipient);
+      // Capture both queued inputs while the first read still holds its permit.
+      if (params.index === 0) await permits[0].entered.promise;
     }
+    assertEquals(calls, [0]);
     assertEquals(
-      events.filter((event) => event.t === "request.accepted").length,
-      2,
+      events.filter((event) => event.t === "request.accepted").map((event) =>
+        event.ref.key
+      ),
+      [refs[0].key],
     );
-    const last = events.at(-1);
-    assert(last?.t === "request.rejected");
-    assertEquals(last.error.code, "request.capacity");
+    assertEquals(events.filter((event) => event.t === "request.rejected"), []);
     await coordinator.accept("bytes", {
       t: "request",
       ref,
@@ -220,7 +258,8 @@ test("aggregate captured input and oversized resume controls reject before accep
     }, recipient);
     const oversized = events.at(-1);
     assert(oversized?.t === "request.rejected");
-    assertEquals(oversized.error.code, "request.capacity");
+    assertEquals(oversized.ref, ref);
+    assertEquals(oversized.error.code, "request.payload-too-large");
     await assertRejects(
       () =>
         coordinator.accept("bytes", {
@@ -230,16 +269,30 @@ test("aggregate captured input and oversized resume controls reject before accep
       TypeError,
       "batch too large",
     );
-    held.resolve();
+    for (const [index, permit] of permits.entries()) {
+      await permit.entered.promise;
+      assertEquals(calls, inputs.slice(0, index + 1).map((p) => p.index));
+      assertEquals(
+        events.filter((event) => event.t === "request.accepted").map((event) =>
+          event.ref.key
+        ),
+        refs.slice(0, index + 1).map(({ key }) => key),
+      );
+      permit.held.resolve();
+    }
     await coordinator.idle();
-    assertEquals(calls, 2);
+    assertEquals(calls, [0, 1, 2]);
+    assertEquals(
+      events.filter((event) => event.t === "request.rejected"),
+      [oversized],
+    );
     assertEquals(
       events.filter((event) => event.t === "request.result" && event.outcome.ok)
-        .length,
-      2,
+        .map((event) => event.ref.key),
+      refs.map(({ key }) => key),
     );
   } finally {
-    held.resolve();
+    for (const permit of permits) permit.held.resolve();
     await coordinator.stop();
     db.close();
   }

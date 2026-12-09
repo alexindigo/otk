@@ -236,8 +236,12 @@ test("every body/catalog read has volatile recovery, target scope and caller can
       window: coordinator.window().id,
     };
     const events: RequestEvent[] = [];
+    const accepted = Promise.withResolvers<number>();
     const recipient = {
-      send: (event: RequestEvent) => events.push(event),
+      send(event: RequestEvent) {
+        events.push(event);
+        if (event.t === "request.accepted") accepted.resolve(calls);
+      },
       lease: {
         id: "socket",
         signal: new AbortController().signal,
@@ -253,8 +257,9 @@ test("every body/catalog read has volatile recovery, target scope and caller can
         { t: "request", ref, method, params },
         recipient,
       );
+      const callsAtAdmission = await accepted.promise;
       assertEquals(events[0].t, "request.accepted");
-      assertEquals(calls, 0);
+      assertEquals(callsAtAdmission, 0);
       await coordinator.accept(
         "local",
         { t: "request", ref, method, params },

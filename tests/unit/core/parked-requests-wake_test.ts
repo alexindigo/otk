@@ -36,7 +36,10 @@ import { fixture } from "./support.ts";
 
 declare module "@otk/protocol" {
   interface RpcMethods {
-    "test.parked": { params: { owner: string }; result: string };
+    "test.parked": {
+      params: { owner: string; target?: string };
+      result: string;
+    };
   }
 }
 
@@ -148,8 +151,8 @@ test("wake replays all parked reads only on the failed harness's next generation
   const { registry, coordinator, request, events, close } = await setup();
   let ready = false, attempts = 0;
   registry.register("test.parked", {
-    params: (p) => ({ owner: String(p.owner) }),
-    execution: readExecution(() => ({})),
+    params: (p) => ({ owner: String(p.owner), target: String(p.target) }),
+    execution: readExecution(({ target }) => ({ resource: target })),
     handler: (_ctx, { owner }) =>
       withHarnessFailure(owner, () => {
         attempts++;
@@ -165,8 +168,8 @@ test("wake replays all parked reads only on the failed harness's next generation
   });
   try {
     coordinator.wake("second", "generation-one");
-    await request("test.parked", { owner: "second" });
-    await request("test.parked", { owner: "second" });
+    await request("test.parked", { owner: "second", target: "first-read" });
+    await request("test.parked", { owner: "second", target: "second-read" });
     await coordinator.idle();
     assertEquals(
       events.filter((e) =>

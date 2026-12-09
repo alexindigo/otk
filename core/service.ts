@@ -602,6 +602,9 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       diagnostic: (id, cause, method) =>
         operationDiagnostic(diagnostic, method ?? "request", id, cause),
     });
+    rpc.context.scheduleBackground = coordinator.scheduleBackground.bind(
+      coordinator,
+    );
     sources.push(
       new StorageFeature(
         storage.availability,

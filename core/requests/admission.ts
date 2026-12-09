@@ -1,21 +1,29 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { RpcExecutionPolicy } from "./types.ts";
 import type { RpcMethod } from "@otk/protocol";
-import { ExecutionFailure } from "./failures.ts";
+import type {} from "../http/bootstrap.ts";
 
 export type RequestLane = "action" | "foreground" | "background";
 export type AdmissionClass = "interactive" | "background";
 
-// Reloadable RPCs which serve a control or a causally required follow-up.
-// Other reads are speculative unless their exact target is selected.
+// Explicit controls and causally required reads remain interactive. Body
+// reservations are decided separately at admission from the owned view.
 const interactiveReads: ReadonlySet<string> = new Set<RpcMethod>([
+  "bootstrap.session",
+  "bootstrap.health",
+  "inbox.get",
+  "sessions.list",
   "storage.reconcile",
+  "navigation.default",
+  "tasks.destination",
+  "tasks.select",
   "session.get",
   "session.outbox.check",
   "session.outbox.input",
   "session.outbox.status",
   "session.outbox.stopped",
   "permission.list",
+  "question.list",
   "form.list",
   "permission.project.get",
   "permission.activity",
@@ -27,6 +35,13 @@ const interactiveReads: ReadonlySet<string> = new Set<RpcMethod>([
   "providers.status",
   "providers.tools",
   "providers.tool.refresh",
+  "agents.list",
+  "commands.list",
+  "models.list",
+  "resources.list",
+  "catalogs.watch",
+  "catalogs.demand",
+  "catalogs.refresh",
   "history.list",
   "history.prompt",
   "history.messages",
@@ -49,25 +64,19 @@ const selectedReads: ReadonlySet<string> = new Set<RpcMethod>([
   "session.children",
   "session.messages",
 ]);
+const bodyReads: ReadonlySet<string> = new Set<RpcMethod>([
+  "session.messages",
+  "history.messages",
+]);
 
-/** Selected reads need their validated session scope before load refusal. */
-export function needsAdmissionScope(
-  method: string,
-  selected?: string,
-): boolean {
-  return selected !== undefined && selectedReads.has(method);
+export function isTranscriptRead(method: string): boolean {
+  return bodyReads.has(method);
 }
 
-interface AdmissionTarget {
-  method: string;
-  sessionID?: string | null;
-  selected?: string;
-}
-
-/** Reloadable work may opt into foreground service; effects cannot opt out. */
+/** Effects have their own ingress lane; reads never queue in that lane. */
 export function requestLane(
   policy: Pick<RpcExecutionPolicy<never, unknown>, "kind" | "foreground">,
-  target?: AdmissionTarget,
+  target?: { method: string; sessionID?: string | null; selected?: string },
 ): RequestLane {
   switch (policy.kind) {
     case "local":
@@ -88,50 +97,4 @@ export function requestLane(
 
 export function admissionClass(lane: RequestLane): AdmissionClass {
   return lane === "background" ? lane : "interactive";
-}
-
-/** Only reloadable background work can be refused for contention. */
-export function admitBackgroundRead(
-  lane: "background",
-  overBudget: boolean,
-): void {
-  if (lane !== "background") throw new TypeError("Not background work");
-  if (overBudget) {
-    throw new ExecutionFailure({
-      code: "request.capacity",
-      retry: "same-intent",
-    });
-  }
-}
-
-interface RequestLoad {
-  active: number;
-  bytes: number;
-}
-
-/** Only resident background entries own this budget. A
- * completed receipt remains replayable without reserving an active slot. */
-export class RequestAdmission {
-  #loads = new Map<string, RequestLoad>();
-
-  adjust(principal: string, active: number, bytes: number): void {
-    if (!active && !bytes) return;
-    const load = this.#loads.get(principal) ?? { active: 0, bytes: 0 };
-    load.active += active;
-    load.bytes += bytes;
-    if (load.active || load.bytes) this.#loads.set(principal, load);
-    else this.#loads.delete(principal);
-  }
-
-  full(principal: string, limit: number): boolean {
-    return (this.#loads.get(principal)?.active ?? 0) >= limit;
-  }
-
-  fits(principal: string, available: number, replacement: number): boolean {
-    return (this.#loads.get(principal)?.bytes ?? 0) + replacement <= available;
-  }
-
-  clear(): void {
-    this.#loads.clear();
-  }
 }

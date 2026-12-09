@@ -51,7 +51,7 @@ export function sessions(
     getSession: (id, signal) => transcript.session(id, signal),
     listSessions: lists,
     listMessages: (id, opts, signal) =>
-      transcript.page(id, opts.before, signal, opts.publish),
+      transcript.page(id, opts.before, signal, opts.publish, opts.foreground),
     snapshotMessages: (id, opts, signal) =>
       transcript.snapshot(id, opts.before, signal, opts.scope),
     async listChildren(id, signal): Promise<ContentSession[]> {

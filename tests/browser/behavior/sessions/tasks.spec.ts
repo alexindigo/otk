@@ -2,7 +2,7 @@
 import { appendFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import type { Page } from "@playwright/test";
-import type { RequestRef, ServerFrame } from "@otk/protocol";
+import type { RequestEvent, RequestRef, ServerFrame } from "@otk/protocol";
 import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -186,80 +186,74 @@ function occupyReadBudget(page: Page, sessionID: string, protocol: number) {
     );
     const clientID = crypto.randomUUID();
     let read: RequestRef | undefined;
-    let phase: "opening" | "requested" | "retry" | "running" | "settled" =
-      "opening";
-    const request = (window: string, method: string, params: unknown) => {
+    let queued: RequestRef | undefined;
+    let phase: "opening" | "requested" | "running" | "settled" = "opening";
+    const events: {
+      t: RequestEvent["t"] | "load.chunk";
+      key: string;
+      ok?: boolean;
+    }[] = [];
+    const request = (window: string, sessionID: string) => {
       const ref = {
         id: crypto.randomUUID(),
         key: crypto.randomUUID(),
         clientID,
         window,
       };
-      socket.send(JSON.stringify({ t: "request", ref, method, params }));
+      socket.send(JSON.stringify({
+        t: "request",
+        ref,
+        method: "session.messages",
+        params: { sessionID },
+      }));
       return ref;
     };
-    function startRead(window: string) {
-      read = request(window, "session.messages", { sessionID });
-      phase = "requested";
-    }
     socket.addEventListener("open", () => {
       socket.send(JSON.stringify({ t: "hello", protocol }));
     });
     socket.addEventListener("message", ({ data }) => {
       const frame: ServerFrame = JSON.parse(data);
       if (frame.t === "welcome") {
-        startRead(frame.requests.window.id);
+        read = request(frame.requests.window.id, sessionID);
+        phase = "requested";
       } else if (frame.t === "ping") {
         socket.send(JSON.stringify({ t: "pong" }));
       } else if (
-        frame.t === "request.accepted" && frame.ref.key === read?.key
+        frame.t === "request.accepted" || frame.t === "request.progress" ||
+        frame.t === "request.result" || frame.t === "request.rejected" ||
+        frame.t === "load.chunk"
       ) {
-        phase = "running";
-      } else if (
-        (frame.t === "request.rejected" || frame.t === "request.result") &&
-        frame.ref.key === read?.key
-      ) {
-        phase = frame.t === "request.rejected" &&
-            frame.error.code === "request.capacity"
-          ? "retry"
-          : "settled";
+        const key = frame.t === "load.chunk"
+          ? frame.request?.key
+          : frame.ref.key;
+        if (!key || (key !== read?.key && key !== queued?.key)) return;
+        events.push(
+          frame.t === "request.result"
+            ? { t: frame.t, key, ok: frame.outcome.ok }
+            : { t: frame.t, key },
+        );
+        if (key !== read?.key) return;
+        if (frame.t === "request.accepted") phase = "running";
+        if (frame.t === "request.rejected" || frame.t === "request.result") {
+          phase = "settled";
+        }
       }
     });
-    function probe() {
+    function probe(other: string) {
       if (
         !read || phase !== "running" || socket.readyState !== WebSocket.OPEN
       ) {
         throw Error("The background read is not in flight");
       }
-      const ref = request(read.window, "prefs.get", {});
-      return new Promise<string>((resolve, reject) => {
-        function receive({ data }: MessageEvent) {
-          const frame: ServerFrame = JSON.parse(data);
-          if (
-            (frame.t === "request.rejected" || frame.t === "request.result") &&
-            frame.ref.key === ref.key
-          ) {
-            socket.removeEventListener("message", receive);
-            resolve(
-              frame.t === "request.rejected" ? frame.error.code : "admitted",
-            );
-          }
-        }
-        socket.addEventListener("message", receive);
-        socket.addEventListener(
-          "close",
-          () => reject(Error("Read socket closed before capacity probe")),
-          { once: true },
-        );
-      });
+      queued = request(read.window, other);
+      return { read, queued };
     }
-    function acquire() {
-      // Startup reads can occupy the slot before this test has established
-      // its load. Retry just those refused attempts, never a settled read.
-      if (phase === "retry" && read) startRead(read.window);
-      return phase;
-    }
-    return { acquire, probe, status: () => phase, close: () => socket.close() };
+    return {
+      probe,
+      events: () => events,
+      status: () => phase,
+      close: () => socket.close(),
+    };
   }, { protocol, sessionID });
 }
 
@@ -318,8 +312,8 @@ test.describe("helper opening under server admission pressure", () => {
 
     const stack = state.controller.info!;
     const identity = basename(stack.statePath!).replace(/^otk-/, "");
-    // Use the isolated overlay on restart, after the browser has the parent
-    // transcript. The limit of one is for the deliberate contention below.
+    // Keep the legacy load limit on restart, after the browser has the parent
+    // transcript. A second read now waits instead of being refused.
     await appendFile(
       join(stack.root, `sidecar-${identity}.toml`),
       "\n[requests]\nmaxpending = 1\n",
@@ -362,17 +356,17 @@ test.describe("helper opening under server admission pressure", () => {
     const failedOpen = page.getByText(/The requested view did not open/);
     await control("hold");
     let reader: Awaited<ReturnType<typeof occupyReadBudget>> | undefined;
+    let released = false;
     try {
       reader = await occupyReadBudget(page, background.id, protocol);
-      await expect.poll(() => reader!.evaluate(({ acquire }) => acquire()))
+      await expect.poll(() => reader!.evaluate(({ status }) => status()))
         .toBe("running");
       await expect.poll(held).toMatchObject({ pending: true });
-      const refused = await reader.evaluate(({ probe }) => probe());
-      expect(refused).toBe("request.capacity");
-      await info.attach("occupied-read-budget", {
-        body: JSON.stringify({ refused, held: await held() }),
-        contentType: "application/json",
-      });
+      const { read, queued } = await reader.evaluate(
+        ({ probe }, other) => probe(other),
+        root.id,
+      );
+      expect(queued.key).not.toBe(read.key);
       await open.click();
       const trail = page.getByRole("navigation", { name: "Task sessions" });
       const current = trail.locator('[aria-current="page"]').filter({
@@ -400,10 +394,35 @@ test.describe("helper opening under server admission pressure", () => {
           );
         return terminal && { t: terminal.t, outcome: terminal.outcome };
       }).toMatchObject({ t: "request.result", outcome: { ok: true } });
-      expect(await held()).toMatchObject({ pending: true });
+      const pending = await held();
+      expect(pending).toMatchObject({ pending: true });
       expect(await reader.evaluate(({ status }) => status())).toBe("running");
-    } finally {
+      const before = await reader.evaluate(({ events }) => events());
+      expect(before.filter(({ key }) => key === queued.key)).toEqual([]);
+      await info.attach("occupied-read-budget", {
+        body: JSON.stringify({ read, queued, held: pending, events: before }),
+        contentType: "application/json",
+      });
+
       await control("release");
+      released = true;
+      await expect.poll(async () => {
+        const events = await reader!.evaluate(({ events }) => events());
+        return events.filter(({ t }) =>
+          t === "request.result" || t === "request.rejected"
+        ).length;
+      }).toBe(2);
+      const after = await reader.evaluate(({ events }) => events());
+      expect(after.filter(({ t }) => t === "request.rejected")).toEqual([]);
+      expect(
+        after.filter(({ t }) => t === "request.accepted").map(({ key }) => key),
+      ).toEqual([read.key, queued.key]);
+      expect(after.filter(({ t }) => t === "request.result")).toEqual([
+        { t: "request.result", key: read.key, ok: true },
+        { t: "request.result", key: queued.key, ok: true },
+      ]);
+    } finally {
+      if (!released) await control("release");
       await reader?.evaluate(({ close }) => close());
       await reader?.dispose();
     }

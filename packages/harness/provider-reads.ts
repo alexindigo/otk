@@ -143,6 +143,8 @@ export type ProviderReaders = {
   ) => Promise<ProviderReadKinds[K]["result"]>;
 };
 export interface ProviderReadCodec<K extends keyof ProviderReadKinds> {
+  /** Transcript facts reply to a read; they do not queue behind digest output. */
+  readonly replyCredit?: true;
   chunks(
     value: ProviderReadKinds[K]["result"],
     rows: number,

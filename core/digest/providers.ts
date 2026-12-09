@@ -32,6 +32,7 @@ export type DigestNativeConfig =
   DigestProviderConfigs[keyof DigestProviderConfigs];
 export type WorkerDigestSink =
   & DigestSink
+  & Partial<Pick<OpencodeV1DigestSink, "coverTranscript">>
   & Pick<
     OpencodeV1DigestSink,
     | "readers"

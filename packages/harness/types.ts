@@ -231,6 +231,7 @@ export interface HarnessCore {
     opts: {
       before?: MessageCursor;
       retryRecovery?: boolean;
+      foreground?: boolean;
       publish?(page: MessagePage): void;
     },
     signal?: AbortSignal,

@@ -511,11 +511,11 @@ export class OpencodeV1Adapter implements Harness {
           optional: true,
           signal,
         }),
-      raw: (id, signal) =>
+      raw: (id, signal, foreground) =>
         this.client.json<Session>(
           `/session/${encodeURIComponent(ids.decode(id))}`,
           {
-            lane: "interactive",
+            lane: foreground ? "control" : "interactive",
             query: { directory: this.#directory(id) },
             signal,
           },
@@ -529,9 +529,17 @@ export class OpencodeV1Adapter implements Harness {
       },
       errorState: (id) => this.#errors.snapshot(id),
       metadata: digest
-        ? (id, turns, signal, cutoff, boundary) =>
-          digest.transcriptMetadata(id, turns, signal, cutoff, boundary)
+        ? (id, turns, signal, cutoff, foreground) =>
+          digest.transcriptMetadata(
+            id,
+            turns,
+            signal,
+            cutoff,
+            undefined,
+            foreground,
+          )
         : undefined,
+      requestCoverage: digest?.requestTranscriptCoverage?.bind(digest),
       decorate: (message, raw, directory, snapshot) => {
         if (!snapshot && this.publication.subscribed(message.sessionID)) {
           this.#records.seed(raw);

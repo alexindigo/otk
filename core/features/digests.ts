@@ -28,6 +28,8 @@ export function registerDigests(rpc: RpcRegistry, _harness?: Harness): void {
         : projectPath(text(p, "directory")!);
       return { directory, sessions: p.sessions as string[] };
     },
+    semanticKey: ({ directory, sessions }) =>
+      JSON.stringify([directory ?? null, sessions]),
     handler(ctx, value) {
       const request = ctx.request;
       if (!request || request.signal.aborted) {

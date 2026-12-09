@@ -106,7 +106,14 @@ export interface DigestPort extends ProviderReadPort {
     signal: AbortSignal,
     cutoff?: string,
     boundary?: DigestBoundary,
+    foreground?: boolean,
   ): Promise<TranscriptMetadata>;
+  /** Submit rebuildable work; a read never owns or joins its completion. */
+  requestTranscriptCoverage?(
+    sessionID: string,
+    priority: "attention" | "background",
+    boundary?: DigestBoundary,
+  ): void;
   deleteIntent(
     sessionID: string,
     intent: string,
