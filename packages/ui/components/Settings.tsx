@@ -101,6 +101,17 @@ export default function Settings(props: {
                 />
                 <p>{sidecar().baseUrl || "Serving server · relative /api/"}</p>
                 <ConnectionBadge sidecar={sidecar()} label={false} />
+                <Show when={sidecar().hydrationSettings}>
+                  {(settings) => (
+                    <p>
+                      <strong>Sidebar&nbsp;loading:</strong>{" "}
+                      {settings().recentSessionsPerProject}{" "}
+                      recent sessions per project; {settings().tasksPageSize}
+                      {" "}
+                      tasks per page. Configured on the server.
+                    </p>
+                  )}
+                </Show>
                 <Show when={unavailableHarnesses(sidecar())}>
                   {(notice) => <p>{notice()}</p>}
                 </Show>

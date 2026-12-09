@@ -55,6 +55,7 @@ export const SERVICE_SCHEMA: Schema = {
     retrymax: "int",
   },
   index: { days: "int" },
+  hydration: { recentSessionsPerProject: "int", tasksPageSize: "int" },
   catalogs: { concurrency: "int", statconcurrency: "int", pending: "int" },
   attachments: { concurrency: "int", maxrefs: "int", maxbytes: "int" },
   images: {
@@ -126,6 +127,7 @@ export interface ServiceConfig {
     retrymax: number;
   };
   index: { days: number };
+  hydration: { recentSessionsPerProject: number; tasksPageSize: number };
   catalogs: { concurrency: number; statconcurrency: number; pending: number };
   attachments: AttachmentPolicy;
   images: {

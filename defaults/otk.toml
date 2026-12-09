@@ -67,6 +67,11 @@ concurrency = 4 # OTK_IMAGES_CONCURRENCY: simultaneous image byte reads
 [index]
 days = 30 # OTK_INDEX_DAYS — recent-background priority horizon in days; older sessions remain indexed
 
+# Bounded metadata hydration for other projects; whole numbers from 1 to 500.
+[hydration]
+recentSessionsPerProject = 10 # OTK_HYDRATION_RECENTSESSIONSPERPROJECT - recent sessions per project before remaining tasks load
+tasksPageSize = 50 # OTK_HYDRATION_TASKSPAGESIZE - remaining tasks per background page
+
 # Worker digest scheduling and publication policy.
 [digest]
 idlems = 2000 # OTK_DIGEST_IDLEMS - request-free milliseconds before optional work

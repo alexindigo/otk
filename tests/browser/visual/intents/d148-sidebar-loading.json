@@ -1,0 +1,46 @@
+{
+  "issue": "D148 / Sidebar loading settings",
+  "frames": {
+    "cta-activate-account@1280": {
+      "scrollbar-thumb": {
+        "expect": "The additional Sidebar loading row changes only the Settings scrollbar thumb.",
+        "rects": [[1224, 203, 4, 258]]
+      }
+    },
+    "cta-add-server@1280": {
+      "scrollbar-thumb": {
+        "expect": "The additional Sidebar loading row changes the Settings scrollbar thumb within its existing region."
+      }
+    },
+    "cta-complete-sign-in@1280": {
+      "scrollbar-thumb": {
+        "expect": "The additional Sidebar loading row changes only the Settings scrollbar thumb.",
+        "rects": [[1224, 196, 4, 255]]
+      }
+    },
+    "cta-connect-provider@1280": {
+      "scrollbar-thumb": {
+        "expect": "The additional Sidebar loading row changes only the Settings scrollbar thumb.",
+        "rects": [[1224, 196, 4, 255]]
+      }
+    },
+    "cta-remove-account@1280": {
+      "scrollbar-thumb": {
+        "expect": "The additional Sidebar loading row changes only the Settings scrollbar thumb.",
+        "rects": [[1224, 196, 4, 255]]
+      }
+    },
+    "cta-rename-account@1280": {
+      "scrollbar-thumb": {
+        "expect": "The additional Sidebar loading row changes only the Settings scrollbar thumb.",
+        "rects": [[1224, 196, 4, 255]]
+      }
+    },
+    "cta-start-sign-in@1280": {
+      "scrollbar-thumb": {
+        "expect": "The additional Sidebar loading row changes only the Settings scrollbar thumb.",
+        "rects": [[1224, 196, 4, 255]]
+      }
+    }
+  }
+}

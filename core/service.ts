@@ -649,6 +649,10 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
         policy: clientRequestPolicy(cfg),
         helloms: cfg.connection.helloms,
         attachments: cfg.attachments,
+        hydrationSettings: {
+          recentSessionsPerProject: cfg.hydration.recentSessionsPerProject,
+          tasksPageSize: cfg.hydration.tasksPageSize,
+        },
         requested: options.requested,
         phase: options.phase,
         projectOrder: options.projectOrder,

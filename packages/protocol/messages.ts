@@ -6,6 +6,7 @@ import type { ShellLayoutCommits } from "./preferences/layout.ts";
 import type { InboxBaseline, InboxOp } from "./inbox.ts";
 import type { CatalogChunk, CatalogPublication } from "./catalogs.ts";
 import type { AttachmentPolicy } from "./policies/attachments.ts";
+import type { HydrationSettings } from "./hydration-settings.ts";
 import type { ApprovalSnapshot } from "./approvals.ts";
 import type {
   ContentClock,
@@ -103,6 +104,7 @@ type ServerMessage =
     transcriptResume?: true;
     transcriptReadOutcomes?: true;
     messages: MessagePolicy;
+    hydrationSettings?: HydrationSettings;
     attachments?: AttachmentPolicy & { uploadbytes: number };
     roster?: HarnessRoster;
     requests: {

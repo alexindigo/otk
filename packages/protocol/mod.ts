@@ -27,6 +27,7 @@ export * from "./project-placement.ts";
 export * from "./supervision.ts";
 export * from "./entity-transitions.ts";
 export * from "./messages.ts";
+export * from "./hydration-settings.ts";
 export * from "./transcript-paint.ts";
 export * from "./models.ts";
 export * from "./usage.ts";

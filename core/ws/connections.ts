@@ -21,6 +21,7 @@ import type {
   ContentOp,
   HarnessInstance,
   HarnessState,
+  HydrationSettings,
   IndexEntry,
   MessagePolicy,
   Preferences,
@@ -103,6 +104,7 @@ export interface ConnectionRequests {
   requested?: () => void;
   phase?: StartupPhase;
   attachments?: import("@otk/protocol").AttachmentPolicy;
+  hydrationSettings?: HydrationSettings;
   projectOrder?: {
     readonly revision: number;
     frame(user: string): ProjectOrderFrame;
@@ -680,6 +682,7 @@ export class Connections {
             transcriptReadOutcomes: true,
             ...(c.transcriptResume ? { transcriptResume: true } : {}),
             messages: this.messages,
+            hydrationSettings: this.requests.hydrationSettings,
             ...(registry
               ? {
                 roster: {
