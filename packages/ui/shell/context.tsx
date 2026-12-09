@@ -82,9 +82,12 @@ export interface ShellPorts {
   projectEntries(project: ProjectSelection): MergedEntry[];
   projectLabel: import("@otk/client").ServerResources["projectLabel"];
   projectMetadata: import("@otk/client").ServerResources["projectMetadata"];
-  openProjectEditor: import("@otk/client").ServerResources["openProjectEditor"];
-  projectExecution?: import("@otk/client").ServerResources["projectExecution"];
-  projectSigning?: import("@otk/client").ServerResources["projectSigning"];
+  canOpenProjectSettings:
+    import("@otk/client").ServerResources["canOpenProjectSettings"];
+  openProjectSettings(
+    target: ProjectSelection & { nativeProjectID?: string },
+    ready?: () => void,
+  ): Promise<void>;
   executionOwner?: import("@otk/client").ServerResources["executionOwner"];
   metadataEntry: import("@otk/client").ServerResources["metadataEntry"];
   sessionCollection: import("@otk/client").ServerResources["sessionCollection"];

@@ -18,6 +18,9 @@ export const programsMigrations: FeatureMigrations = {
   }, {
     version: 4,
     sql: new URL("./migrations/programs/004.sql", import.meta.url),
+  }, {
+    version: 5,
+    sql: new URL("./migrations/programs/005.sql", import.meta.url),
   }],
 };
 
@@ -26,6 +29,79 @@ type Setting =
   | { mode: "inherit" }
   | { mode: "host"; template?: string }
   | { mode: "container"; template: string };
+
+export type ContainerPathOverride = Readonly<{
+  field: "mounts" | "shared" | "readonly";
+  path: string;
+  op: "add" | "remove";
+}>;
+export type ContainerPathTarget = { instance: string } | { scope: Scope };
+
+function pathLocation(target: ContainerPathTarget) {
+  return "instance" in target
+    ? {
+      table: "container_paths",
+      columns: "instance",
+      where: "instance=?",
+      keys: [key(target.instance)],
+    }
+    : {
+      table: "container_path_defaults",
+      columns: "scope_kind,scope_id",
+      where: "scope_kind=? AND scope_id=?",
+      keys: [target.scope.kind, key(target.scope.id)],
+    };
+}
+
+/** Paths for one container instance, or defaults waiting for a new instance. */
+export class ContainerPathsStore {
+  constructor(readonly db: OtkDb, readonly clock = Date.now) {}
+
+  list(target: ContainerPathTarget): ContainerPathOverride[] {
+    const { table, where, keys } = pathLocation(target);
+    return this.db.connection.prepare(
+      `SELECT field,path,op FROM ${table} WHERE ${where} ORDER BY rowid`,
+    ).all(...keys).map(({ field, path, op }) =>
+      ({ field, path, op }) as ContainerPathOverride
+    );
+  }
+
+  replace(
+    target: ContainerPathTarget,
+    values: readonly ContainerPathOverride[],
+    tx?: StoreWrite,
+  ): void {
+    this.db.write(() => {
+      const { table, columns, where, keys } = pathLocation(target);
+      this.db.connection.prepare(`DELETE FROM ${table} WHERE ${where}`).run(
+        ...keys,
+      );
+      if (!values.length) return;
+      const insert = this.db.connection.prepare(
+        `INSERT INTO ${table}(${columns},field,path,op,updated) VALUES (${
+          keys.map(() => "?").join(",")
+        },?,?,?,?)`,
+      );
+      const updated = this.clock();
+      for (const value of values) {
+        insert.run(...keys, value.field, value.path, value.op, updated);
+      }
+    }, tx);
+  }
+
+  /** Defaults are consumed only when a new instance takes ownership. */
+  materialize(
+    scope: Scope,
+    instance: string,
+    values: readonly ContainerPathOverride[],
+    tx?: StoreWrite,
+  ): void {
+    this.db.write((write) => {
+      this.replace({ instance }, values, write);
+      this.replace({ scope }, [], write);
+    }, tx);
+  }
+}
 
 /** Server-scoped choices. No membership, templates or running instances. */
 export class ExecutionPolicyStore extends MetadataChanges<void> {
@@ -98,9 +174,11 @@ function nameOf(name: string): string {
 /** Durable choices only; the application owns membership derivation. */
 export class ProgramStore extends MetadataChanges<{ user: string }> {
   readonly policies: ExecutionPolicyStore;
+  readonly paths: ContainerPathsStore;
   constructor(readonly db: OtkDb, private readonly signing?: SigningStore) {
     super(db);
     this.policies = new ExecutionPolicyStore(db);
+    this.paths = new ContainerPathsStore(db);
   }
   container(
     program: string,
