@@ -429,3 +429,243 @@ test.describe("helper opening under server admission pressure", () => {
     await expect(failedOpen).toHaveCount(0);
   });
 });
+
+function backgroundReader(page: Page, protocol: number, ids: string[]) {
+  // A second client of the real sidecar, not a replacement for the app socket.
+  return page.evaluateHandle(({ protocol, ids }) => {
+    const socket = new WebSocket(
+      location.origin.replace(/^http/, "ws") + "/api/ws",
+    );
+    const clientID = crypto.randomUUID();
+    const events: RequestEvent[] = [];
+    let holder: RequestRef | undefined;
+    function request(window: string, method: string, params: unknown) {
+      const ref = {
+        id: crypto.randomUUID(),
+        key: crypto.randomUUID(),
+        clientID,
+        window,
+      };
+      socket.send(JSON.stringify({ t: "request", ref, method, params }));
+      return ref;
+    }
+    socket.addEventListener("open", () => {
+      socket.send(JSON.stringify({ t: "hello", protocol }));
+    });
+    socket.addEventListener("message", ({ data }) => {
+      const frame: ServerFrame = JSON.parse(data);
+      if (frame.t === "welcome") {
+        holder = request(frame.requests.window.id, "sessions.identities", {
+          ids,
+        });
+      } else if (frame.t === "ping") {
+        socket.send(JSON.stringify({ t: "pong" }));
+      } else if (
+        frame.t === "request.accepted" || frame.t === "request.rejected" ||
+        frame.t === "request.result"
+      ) {
+        events.push(frame);
+      }
+    });
+    function probe() {
+      if (!holder || socket.readyState !== WebSocket.OPEN) {
+        throw Error("The background read socket is not ready");
+      }
+      const probe = request(holder.window, "prefs.get", {});
+      // Ingress is FIFO for these background reads on the same socket.
+      // The later request joins the running holder, so its acceptance fences
+      // the probe's ingress without needing a second execution slot.
+      const fence = request(holder.window, "sessions.identities", { ids });
+      return { probe, fence };
+    }
+    return {
+      probe,
+      holderEvents: () =>
+        events.filter((frame) => frame.ref.key === holder?.key),
+      eventsFor: (key: string) =>
+        events.filter((frame) => frame.ref.key === key),
+      close: () => socket.close(),
+    };
+  }, { protocol, ids });
+}
+
+test.describe("helper opening under server admission pressure", () => {
+  test.use({ profile: "transport-deleted-seen" });
+  test("sessions.open-helper-with-full-metadata-read-budget", {
+    tag: ["@sessions", "@isolated", "@load"],
+  }, async ({ isolatedState: state, page }, info) => {
+    test.setTimeout(120_000);
+    const frames = await wire(page);
+    await state.product("prefs.set", { key: "expandDelegation", value: true });
+    const root = await state.native<{ id: string }>("/session", "POST", {
+      title: "Navigation parent",
+    });
+    const background = await state.native<{ id: string }>("/session", "POST", {
+      title: "Unrelated session metadata",
+    });
+    await page.setViewportSize({ width: 1280, height: 1000 });
+    await openSession(state, page, root.id);
+    const label = "Inspect under load";
+    await state.controller.call("queueScript", {
+      lease: state.lease.lease,
+      chunks: [],
+      tool: {
+        name: "task",
+        input: {
+          subagent_type: "general",
+          description: label,
+          prompt: "Run the navigation probe",
+        },
+      },
+    });
+    await state.queue(["The exact helper's reply."]);
+    await state.queue(["Delegation finished."]);
+    await prompt(page, "Delegate navigation probe");
+    await expect(page.locator(".otk-messages")).toContainText(
+      "Delegation finished.",
+    );
+    await openWork(
+      page.locator('.otk-messages [data-role="assistant"]').filter({
+        hasText: "Delegation finished.",
+      }),
+    );
+    const open = page.getByRole("button", {
+      name: `Open helper session: ${label}`,
+      exact: true,
+    });
+    await expect(open).toBeVisible();
+    const children = await state.native<{ id: string }[]>(
+      `/session/${root.id}/children`,
+    );
+    expect(children).toHaveLength(1);
+    const helper = state.sessionID(children[0].id);
+
+    // Fence the click to the replacement sidecar, after the browser has the
+    // parent transcript. S' has one background slot without an overlay.
+    const previousFrames = frames.received.length;
+    const reconnected = () => frames.received.slice(previousFrames);
+    await state.controller.call("restart", {
+      lease: state.lease.lease,
+      target: "sidecar",
+    });
+    await expect.poll(() =>
+      reconnected().some((frame) => frame.t === "welcome")
+    ).toBe(true);
+    await expect.poll(() =>
+      reconnected().reverse().find((frame) => frame.t === "harness")?.state
+    ).toBe("connected");
+    const protocol = reconnected().reverse().find((frame) =>
+      frame.t === "welcome"
+    )?.protocol;
+    if (typeof protocol !== "number") throw Error("Missing welcome protocol");
+    await expect(open).toBeVisible();
+    await expect.poll(() =>
+      state.product("prefs.get", {}).then(() => true, () => false)
+    ).toBe(true);
+
+    // Only this reader knows the missing native key, so no app or inventory
+    // read can claim the one-shot identity GET gate. The batch also reads a
+    // real unrelated session; the native miss is omitted from its result.
+    const missing = `ses_${crypto.randomUUID().replaceAll("-", "")}`;
+    const control = (action: "hold" | "release") =>
+      state.controller.call("scenario", {
+        lease: state.lease.lease,
+        action,
+        sessionID: missing,
+      });
+    const held = async () =>
+      (await state.observe<{
+        transport: { holding: boolean; entered: boolean; reads: number };
+      }>()).transport;
+    const nativeGate = { holding: true, entered: true, reads: 1 };
+    const failedOpen = page.getByText(/The requested view did not open/);
+    let reader: Awaited<ReturnType<typeof backgroundReader>> | undefined;
+    try {
+      await control("hold");
+      reader = await backgroundReader(page, protocol, [
+        state.sessionID(missing),
+        background.id,
+      ]);
+      const holderEvents = () => reader!.evaluate((r) => r.holderEvents());
+      const holderPhases = async () => (await holderEvents()).map(({ t }) => t);
+      await expect.poll(held, { timeout: 30_000 }).toMatchObject(nativeGate);
+      await expect.poll(holderPhases).toEqual([
+        "request.accepted",
+      ]);
+
+      const { probe, fence } = await reader.evaluate((r) => r.probe());
+      const eventsFor = (ref: RequestRef) =>
+        reader!.evaluate((r, key) => r.eventsFor(key), ref.key);
+      const probeEvents = () => eventsFor(probe);
+      await expect.poll(() => eventsFor(fence)).toMatchObject([
+        { t: "request.accepted", replayed: false },
+      ]);
+      expect(await probeEvents()).toEqual([]);
+      expect(await held()).toMatchObject(nativeGate);
+      await info.attach("occupied-read-budget", {
+        body: JSON.stringify({
+          probe,
+          probeEvents: await probeEvents(),
+          fenceEvents: await eventsFor(fence),
+          held: await held(),
+        }),
+        contentType: "application/json",
+      });
+
+      const beforeClick = frames.sent.length;
+      await open.click();
+      const trail = page.getByRole("navigation", { name: "Task sessions" });
+      const current = trail.locator(
+        `[data-crumb="${helper}"][aria-current="page"]`,
+      ).filter({ hasText: label });
+      await expect.poll(async () => {
+        if (await failedOpen.isVisible()) return "failed-open notice";
+        return await current.isVisible() ? "exact helper" : "not shown";
+      }).toBe("exact helper");
+      await expect(page).toHaveURL(`${state.url}/#/local/${root.id}/${helper}`);
+      await expect(page.getByRole("region", {
+        name: "Transcript",
+        exact: true,
+      })).toBeVisible();
+      await expect(failedOpen).toHaveCount(0);
+      await expect.poll(() => {
+        const selection = frames.sent.slice(beforeClick).find(({ frame }) =>
+          frame.method === "tasks.destination" &&
+          frame.params?.sessionID === helper
+        );
+        return selection &&
+          reconnected().find((frame) =>
+            frame.ref?.key === selection.frame.ref?.key &&
+            (frame.t === "request.result" || frame.t === "request.rejected")
+          );
+      }).toMatchObject({
+        t: "request.result",
+        outcome: { ok: true, result: { hierarchy: { rootID: root.id } } },
+      });
+      expect(await held()).toMatchObject(nativeGate);
+      expect(await holderPhases()).toEqual(["request.accepted"]);
+      expect(await probeEvents()).toEqual([]);
+
+      await control("release");
+      await expect.poll(holderEvents).toMatchObject([
+        { t: "request.accepted" },
+        {
+          t: "request.result",
+          outcome: { ok: true, result: [{ id: background.id }] },
+        },
+      ]);
+      await expect.poll(probeEvents).toMatchObject([
+        { t: "request.accepted" },
+        {
+          t: "request.result",
+          outcome: { ok: true, result: { expandDelegation: true } },
+        },
+      ]);
+    } finally {
+      await control("release");
+      await reader?.evaluate(({ close }) => close());
+      await reader?.dispose();
+    }
+    await expect(failedOpen).toHaveCount(0);
+  });
+});
