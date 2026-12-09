@@ -130,7 +130,7 @@ export class IndexStore extends SessionIndex {
   }
   requestID?: (
     session: string,
-    kind: "permission" | "question",
+    kind: "permission" | "question" | "form",
     native: string,
   ) => string;
   #owners?: OwnershipMap;

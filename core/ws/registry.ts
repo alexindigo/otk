@@ -11,6 +11,7 @@ import type {
   CapabilityName,
   ExecutionOwner,
   FetchIdentity,
+  HydrationAttentionKind,
   IndexMetadata,
   RpcMethod,
   RpcResult,
@@ -132,10 +133,10 @@ export interface RpcDefinition<P, R> {
 /** Dispatch has no knowledge of feature implementations or method names. */
 export class RpcRegistry {
   readonly capabilities = new Set<CapabilityName>();
-  humanPermission: (sessionID: string) => boolean = () => true;
-  pendingForm: (sessionID: string) => boolean = () => false;
-  transcriptFinish: (sessionID: string, after: number) => number | undefined =
-    () => undefined;
+  attentionKinds: (
+    sessionID: string,
+    watermark?: number,
+  ) => HydrationAttentionKind[] = () => [];
   observeTranscriptMarks: (changed: () => void) => () => void = () => () => {};
   /** Classify without opening a provider or manufacturing an owner. */
   fetchIdentity(
@@ -154,39 +155,6 @@ export class RpcRegistry {
     if (instance?.publication().active()) {
       return { id, instanceID: instance.descriptor.id };
     }
-  }
-  /** Shared keyed facts for server admission and the later attention summary. */
-  attentionKinds(
-    id: string,
-    watermark?: number,
-  ): ("permission" | "question" | "form" | "finished")[] {
-    const entry = this.context.sessionMetadata?.(id);
-    if (entry?.deleted) return [];
-    const kinds: ReturnType<RpcRegistry["attentionKinds"]> = [];
-    if (
-      entry && entry.activityAuthority !== "stale" &&
-      entry.activityAuthority !== "unknown"
-    ) {
-      const { permissions, inputs } = entry.activity ?? {};
-      if (
-        (permissions
-          ? permissions.fresh && permissions.keys.length
-          : entry.attention.permissions) && this.humanPermission(id)
-      ) kinds.push("permission");
-      if (
-        inputs ? inputs.fresh && inputs.keys.length : entry.attention.questions
-      ) {
-        kinds.push("question");
-      }
-    }
-    if (this.pendingForm(id)) kinds.push("form");
-    if (
-      watermark !== undefined &&
-      this.transcriptFinish(id, watermark) !== undefined
-    ) {
-      kinds.push("finished");
-    }
-    return kinds;
   }
   #handlers = new Map<
     string,

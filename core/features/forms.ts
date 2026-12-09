@@ -29,6 +29,9 @@ type Partition = {
   version: number;
   stop(): void;
 };
+export type SessionFormFact = Pick<FormRequest, "id" | "presentation"> & {
+  sessionID: string;
+};
 /** Pending forms are volatile user-attention state, not a transcript or durable receipt. */
 export class FormsFeature implements FrameSource {
   #owners = new Map<string, Partition>();
@@ -109,17 +112,6 @@ export class FormsFeature implements FrameSource {
       requests: [...this.#owners.values()].flatMap((owner) => owner.requests),
     };
   }
-  pendingSession(id: string): boolean {
-    for (const owner of this.#owners.values()) {
-      if (
-        owner.requests.some((request) =>
-          request.fresh !== false && request.owner.kind === "session" &&
-          request.owner.sessionID === id
-        )
-      ) return true;
-    }
-    return false;
-  }
   #publish(): void {
     const frame = this.#snapshot();
     for (const listener of this.#listeners) {
@@ -137,19 +129,20 @@ export class FormsFeature implements FrameSource {
     }
     return result;
   }
-  /** Borrow only published, fresh session input facts; never refresh on connect. */
-  *sessionAttention(): IterableIterator<{
-    sessionID: string;
-    kind: "question" | "form";
-  }> {
+  /** Borrow only published session input facts; never refresh for a reader. */
+  *sessionForms(sessionID?: string): IterableIterator<SessionFormFact> {
     for (const { requests } of this.#owners.values()) {
       for (const request of requests) {
-        if (request.owner.kind !== "session" || request.fresh === false) {
+        if (
+          request.owner.kind !== "session" || request.fresh === false ||
+          sessionID !== undefined && request.owner.sessionID !== sessionID
+        ) {
           continue;
         }
         yield {
           sessionID: request.owner.sessionID,
-          kind: request.presentation === "question" ? "question" : "form",
+          id: request.id,
+          presentation: request.presentation,
         };
       }
     }

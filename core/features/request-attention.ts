@@ -1,9 +1,21 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { IndexEntry, ServerFrame, ViewLease } from "@otk/protocol";
+import type {
+  HydrationAttentionKind,
+  IndexEntry,
+  ServerFrame,
+  ViewLease,
+} from "@otk/protocol";
 import type { IndexStore } from "../index/store.ts";
 import type { FrameSource } from "../ws/connections.ts";
+import type { SessionFormFact } from "./forms.ts";
 
-/** Pending user requests alone acquire cross-project routing metadata. */
+interface AttentionFacts {
+  approvalEnabled?(id: string): boolean;
+  sessionForms?(id?: string): Iterable<SessionFormFact>;
+  transcriptFinish?(id: string, after: number): number | undefined;
+}
+
+/** Session attention kinds and the separate legacy cross-project route projection. */
 export class RequestAttention implements FrameSource {
   #pending = new Set<string>();
   #routes = new Map<
@@ -19,6 +31,7 @@ export class RequestAttention implements FrameSource {
   constructor(
     readonly index: IndexStore,
     readonly automatic: (id: string) => boolean,
+    readonly facts: AttentionFacts = {},
   ) {
     const observe = (entry: IndexEntry) => {
       if (
@@ -39,6 +52,55 @@ export class RequestAttention implements FrameSource {
   }
   pendingIDs(): Iterable<string> {
     return this.#pending.values();
+  }
+  sessionForms(id?: string): Iterable<SessionFormFact> {
+    return this.facts.sessionForms?.(id) ?? [];
+  }
+  /** M can pass its grouped published rows so the summary reads forms only once. */
+  attentionOf(
+    id: string,
+    watermark?: number,
+    forms = this.sessionForms(id),
+  ): HydrationAttentionKind[] {
+    const entry = this.index.snapshotEntry(id);
+    if (entry?.deleted) return [];
+
+    // Aggregate authority can be unknown while particular requests are fresh
+    // (e.g. a current live ask beside stale inventory from another location).
+    const activity = entry?.activityAuthority === "stale"
+      ? undefined
+      : entry?.activity;
+    const kinds: HydrationAttentionKind[] = [];
+    if (
+      activity?.permissions?.fresh === true &&
+      activity.permissions.keys.length &&
+      !(this.facts.approvalEnabled?.(id) ?? this.automatic(id))
+    ) kinds.push("permission");
+
+    let question = false;
+    const formIDs = new Set<string>();
+    for (const row of forms) {
+      if (row.sessionID !== id) continue;
+      if (row.presentation === "question") question = true;
+      else formIDs.add(row.id);
+    }
+    const inputs = activity?.inputs;
+    if (inputs?.fresh === true && inputs.keys.length) {
+      // A typed row's published ID is in the form namespace, even for a
+      // compatibility question. Only a matching form replaces a generic key.
+      const requestID = this.index.requestID;
+      question ||= !formIDs.size ||
+        inputs.keys.some((key) =>
+          !formIDs.has(requestID?.(id, "form", key) ?? key)
+        );
+    }
+    if (question) kinds.push("question");
+    if (formIDs.size) kinds.push("form");
+    if (
+      watermark !== undefined &&
+      this.facts.transcriptFinish?.(id, watermark) !== undefined
+    ) kinds.push("finished");
+    return kinds;
   }
   keys(): string[] {
     this.#routes.clear();

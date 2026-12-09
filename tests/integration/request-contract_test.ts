@@ -33,6 +33,7 @@ import {
 } from "@otk/store";
 import { IndexStore, RequestCoordinator, RpcRegistry } from "../../core/mod.ts";
 import { InboxFeature } from "../../core/features/inbox.ts";
+import { RequestAttention } from "../../core/features/request-attention.ts";
 import { StorageRequests } from "../../core/requests/storage.ts";
 import {
   browserScenarioPath,
@@ -291,6 +292,7 @@ test("authoritative finish attention compares both the lease watermark and the l
   ], { busyms: 5000 });
   const registry = new RpcRegistry({} as Harness, db);
   const finishes = new Finishes(db), seen = new Seen(db);
+  const index = new IndexStore();
   const id = "tstv1-finish";
   finishes.observe(id, 200);
   seen.acknowledge("local", id, 198);
@@ -302,11 +304,15 @@ test("authoritative finish attention compares both the lease watermark and the l
       finishes,
       templates: new ProjectTemplates(db),
     },
-    new IndexStore(),
+    index,
     "local",
     () => Promise.resolve([]),
   );
-  registry.transcriptFinish = (id, after) => inbox.transcriptFinish(id, after);
+  const attention = new RequestAttention(index, () => false, {
+    transcriptFinish: (id, after) => inbox.transcriptFinish(id, after),
+  });
+  registry.attentionKinds = (id, watermark) =>
+    attention.attentionOf(id, watermark);
   try {
     assertEquals(registry.attentionKinds(id), []);
     assertEquals(registry.attentionKinds(id, 200), []);
@@ -318,6 +324,7 @@ test("authoritative finish attention compares both the lease watermark and the l
     finishes.observe(id, 201);
     assertEquals(registry.attentionKinds(id, 200), ["finished"]);
   } finally {
+    attention.close();
     inbox.close();
     db.close();
   }

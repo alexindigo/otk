@@ -18,6 +18,7 @@ import {
 } from "@otk/store";
 import type { HydrationScope, IndexEntry } from "@otk/protocol";
 import { InboxFeature } from "../../../core/features/inbox.ts";
+import { RequestAttention } from "../../../core/features/request-attention.ts";
 import { IndexStore } from "../../../core/index/store.ts";
 import { fixture } from "../../support/config.ts";
 import { ManualClock } from "../../support/manual-clock.ts";
@@ -62,6 +63,13 @@ test("Scoped Inbox attention joins fresh human asks and committed finish times o
     digest: { state: "digesting", revision: 0, turns: {} },
   });
   const request = { keys: ["input"], fresh: true };
+  const attention = new RequestAttention(index, (id) => id === "auto", {
+    sessionForms: () => [
+      { sessionID: "form", id: "input" },
+      { sessionID: "ask", id: "input", presentation: "question" },
+    ],
+    transcriptFinish: (id, after) => feature.transcriptFinish(id, after),
+  });
   try {
     stores.finishes.observe("tie", 20);
     stores.finishes.observe("seen", 25);
@@ -87,22 +95,14 @@ test("Scoped Inbox attention joins fresh human asks and committed finish times o
       activityAuthority: "stale",
       activity: { inputs: request },
     });
-    const pending = () => ["auto", "stale", "ask", "form"];
     feature.approvalAttention(
       (id, keys) => id === "auto" ? [] : keys,
       () => () => {},
-      pending,
+      () => attention.pendingIDs(),
     );
     feature.configureHydration({
       inventoryComplete: () => false,
-      attention: {
-        pendingIDs: pending,
-        inputsAreForms: (id) => id === "form",
-        forms: () => [
-          { sessionID: "form", kind: "form" },
-          { sessionID: "ask", kind: "question" },
-        ],
-      },
+      attention,
     });
     stores.finishes.observe("updated", 30);
     stores.finishes.observe("ask", 31);
@@ -131,6 +131,7 @@ test("Scoped Inbox attention joins fresh human asks and committed finish times o
       ],
     });
   } finally {
+    attention.close();
     feature.close();
     db.close();
   }

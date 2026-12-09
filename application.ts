@@ -712,13 +712,9 @@ export async function startApplication(
       )
       : undefined;
     if (approvals) sources.push(approvals);
-    rpc.transcriptFinish = (id, after) => inbox.transcriptFinish(id, after);
     rpc.observeTranscriptMarks = (changed) =>
       inbox.observeTranscriptMarks(changed);
-    rpc.humanPermission = (id) => !approvals?.decision(id).enabled;
     const automatic = (id: string) => !!approvals?.automatic(id);
-    const requestAttention = new RequestAttention(index, automatic);
-    sources.push(requestAttention);
     if (approvals) {
       inbox.approvalAttention(
         (id, keys) => approvals.automatic(id) ? [] : keys,
@@ -746,9 +742,18 @@ export async function startApplication(
         requestHandles,
       )
       : undefined;
+    const requestAttention = new RequestAttention(index, automatic, {
+      // Suppress policy-enabled asks even before the auto-replier is ready.
+      // Legacy routing still uses the established readiness-aware projection.
+      approvalEnabled: (id) => !!approvals?.decision(id).enabled,
+      sessionForms: (id) => forms?.sessionForms(id) ?? [],
+      transcriptFinish: (id, after) => inbox.transcriptFinish(id, after),
+    });
+    sources.push(requestAttention);
+    rpc.attentionKinds = (id, watermark) =>
+      requestAttention.attentionOf(id, watermark);
     if (forms) {
       sources.push(forms);
-      rpc.pendingForm = (id) => forms.pendingSession(id);
       inbox.locationAttention(
         () => forms.locations(),
         (changed) => forms.listen(() => changed()),
@@ -771,15 +776,7 @@ export async function startApplication(
           return resolveSessionInstance(instances, ownership, id);
         },
       ),
-      attention: {
-        pendingIDs: () => requestAttention.pendingIDs(),
-        // V2's generic input inventory includes forms; its published form
-        // inventory owns presentation. V1's native input IDs are questions.
-        inputsAreForms: (id) =>
-          instances.get(index.projectInstance(id))?.harness.core.kind ===
-            "opencode-v2-server",
-        forms: () => forms?.sessionAttention() ?? [],
-      },
+      attention: requestAttention,
     });
     registerRevert(rpc);
     options.phase?.("features-configured");

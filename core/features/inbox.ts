@@ -8,7 +8,6 @@ import {
   type EntityState,
   errorMessage,
   type HydrationAttentionFrame,
-  type HydrationAttentionKind,
   type HydrationCheckParams,
   type HydrationCheckResult,
   HydrationParamsError,
@@ -113,6 +112,7 @@ import {
   writeSessionOpened,
 } from "./inbox-seen-writes.ts";
 import { InboxHydrationIndex } from "./inbox-hydration-index.ts";
+import type { RequestAttention } from "./request-attention.ts";
 import {
   coveragePlan,
   type HydrationCoveragePlan,
@@ -189,20 +189,12 @@ interface OperationTarget {
 }
 
 const hydrationRoster = hydrationGroupKey({ kind: "programsAndProjects" });
-const attentionKinds: readonly HydrationAttentionKind[] = [
-  "permission",
-  "question",
-  "form",
-  "finished",
-];
 const finishLeaf = "0".repeat(64);
 
-interface InboxAttentionFacts {
-  pendingIDs(): Iterable<string>;
-  /** Some native indexes summarize typed forms in their generic input slot. */
-  inputsAreForms(id: string): boolean;
-  forms(): Iterable<{ sessionID: string; kind: "question" | "form" }>;
-}
+type InboxAttention = Pick<
+  RequestAttention,
+  "pendingIDs" | "sessionForms" | "attentionOf"
+>;
 
 /** Fixed-width lexical key for source order, including signed numbers. */
 function hydrationOrder(value: number): string {
@@ -238,7 +230,7 @@ export class InboxFeature implements FrameSource {
   #hydrationOrderFrame?: ProjectOrderFrame;
   #hydrationAliases = new Map<string, string>();
   #hydrationInventoryComplete?: () => boolean;
-  #attentionFacts?: InboxAttentionFacts;
+  #requestAttention?: InboxAttention;
   #attentionFinishes?: InboxHydrationIndex;
   openHydration?: NonNullable<FrameSource["openHydration"]>;
 
@@ -250,7 +242,7 @@ export class InboxFeature implements FrameSource {
   }: {
     inventoryComplete: () => boolean;
     coverage?: HydrationCoverageSources;
-    attention?: InboxAttentionFacts;
+    attention?: InboxAttention;
     schedule?: HydrationRebuildSchedule;
   }): void {
     if (this.#closed) {
@@ -267,7 +259,7 @@ export class InboxFeature implements FrameSource {
       this.snapshotRows ?? 128,
     );
     this.#hydrationInventoryComplete = inventoryComplete;
-    this.#attentionFacts = attention;
+    this.#requestAttention = attention;
     if (!this.#attentionFinishes) {
       const finishes = this.#attentionFinishes = new InboxHydrationIndex();
       for (const [id, time] of this.#finishes) {
@@ -328,47 +320,32 @@ export class InboxFeature implements FrameSource {
   }
 
   #attention(watermark: number | undefined): HydrationAttentionFrame {
-    const sessions = new Map<string, Set<HydrationAttentionKind>>();
-    const add = (id: string, kind: HydrationAttentionKind) => {
-      if (this.index.snapshotEntry(id)?.deleted) return;
-      let kinds = sessions.get(id);
-      if (!kinds) sessions.set(id, kinds = new Set());
-      kinds.add(kind);
-    };
-    const facts = this.#attentionFacts;
-    if (facts) {
-      for (const id of facts.pendingIDs()) {
-        const entry = this.index.snapshotEntry(id);
-        if (!entry || entry.deleted) continue;
-        const { permissions, questions } = this.supervision.pendingInputs(
-          entry,
-        );
-        if (permissions.length) add(id, "permission");
-        if (questions && !facts.inputsAreForms(id)) add(id, "question");
-      }
-      for (const { sessionID, kind } of facts.forms()) add(sessionID, kind);
-    }
+    const attention = this.#requestAttention;
+    if (!attention) return { t: "hydration.attention", sessions: [] };
+    const forms = Map.groupBy(attention.sessionForms(), (row) => row.sessionID);
+    const candidates = new Set(attention.pendingIDs());
+    for (const id of forms.keys()) candidates.add(id);
     if (watermark !== undefined && this.#attentionFinishes) {
       const finishes = this.#attentionFinishes;
       // The first key of the next millisecond excludes all ties at the browser mark.
       const start = finishes.rank(hydrationOrder(watermark + 1));
-      const user = this.user;
       for (const key of finishes.keys(start, finishes.size - start)) {
-        const id = key.slice(16);
-        if (this.#finishes.get(id)! > this.#seenTerminal(id, user)) {
-          add(id, "finished");
-        }
+        candidates.add(key.slice(16));
       }
     }
-    return {
-      t: "hydration.attention",
-      sessions: [...sessions.keys()].sort().map((sessionID) => ({
+    const sessions: HydrationAttentionFrame["sessions"] = [];
+    for (const sessionID of candidates) {
+      const kinds = attention.attentionOf(
         sessionID,
-        kinds: attentionKinds.filter((kind) =>
-          sessions.get(sessionID)!.has(kind)
-        ),
-      })),
-    };
+        watermark,
+        forms.get(sessionID) ?? [],
+      );
+      if (kinds.length) sessions.push({ sessionID, kinds });
+    }
+    sessions.sort((a, b) =>
+      a.sessionID < b.sessionID ? -1 : a.sessionID > b.sessionID ? 1 : 0
+    );
+    return { t: "hydration.attention", sessions };
   }
 
   #openHydration(view: () => ViewLease): FrameSource {
