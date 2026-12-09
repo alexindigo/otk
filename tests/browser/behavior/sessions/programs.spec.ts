@@ -396,6 +396,9 @@ test(
       "Notes",
       "Other",
     ]);
+    // The order can paint before Move down settles and closes its menu.
+    await page.getByRole("menu", { name: "Program menu for Atmosphera" })
+      .waitFor({ state: "hidden" });
     await menu();
     await page.getByRole("menuitem", { name: "Rename" }).click();
     const rename = page.getByRole("textbox", { name: "Rename program" });
