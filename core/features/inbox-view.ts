@@ -18,6 +18,42 @@ import type { FrameSource } from "../ws/connections.ts";
 
 import type { InboxPublication } from "./inbox-publication.ts";
 
+type HydrateInboxKeys = (
+  ids: readonly string[],
+  signal?: AbortSignal,
+) => Promise<void>;
+
+/** Acquire genuinely missing lease metadata through the Inbox's keyed owner. */
+export async function hydrateInboxViewMetadata(
+  view: ViewLease,
+  o: {
+    index: Pick<IndexStore, "getMetadata">;
+    hydrate?: HydrateInboxKeys;
+    keys?: Iterable<string>;
+    labels?: Iterable<string>;
+  },
+  signal?: AbortSignal,
+): Promise<void> {
+  const keys = new Set([
+    ...o.keys ?? [],
+    ...view.crumbs,
+    ...view.rows,
+    ...(view.selected ? [view.selected] : []),
+  ]);
+  // A new epoch projects existing rows again; only missing metadata needs I/O.
+  const missing = new Set<string>();
+  for (const key of keys) {
+    const metadata = o.index.getMetadata(key);
+    if (!metadata) missing.add(key);
+    else if (metadata.parentID) keys.add(metadata.parentID);
+  }
+  // Label-only leases don't expand the known family, just like IndexView.
+  for (const key of o.labels ?? []) {
+    if (!keys.has(key) && !o.index.getMetadata(key)) missing.add(key);
+  }
+  if (missing.size) await o.hydrate?.([...missing], signal);
+}
+
 export function openInboxView(
   view: () => ViewLease,
   id: string,
@@ -46,7 +82,7 @@ export function openInboxView(
     get(view: ViewLease, leased: ReadonlySet<string>): InboxSnapshot;
     listen(listener: (frame: ServerFrame) => void): () => void;
     keys(view: ViewLease): string[];
-    hydrate?(ids: readonly string[], signal?: AbortSignal): Promise<void>;
+    hydrate?: HydrateInboxKeys;
   },
 ): FrameSource {
   function sessionForView(
@@ -361,30 +397,17 @@ export function openInboxView(
   // Cached page structures carry task ownership too. Reproject a demanded
   // page after membership changes, through the existing list resource owner.
   const stopTasks = o.tasks.listen(rowsChanged);
-  const hydrate = async (signal?: AbortSignal) => {
-    const scope = view();
-    const keys = new Set([
-      ...o.keys(scope),
-      ...scope.crumbs,
-      ...scope.rows,
-      ...(scope.selected ? [scope.selected] : []),
-    ]);
-    // A new view epoch needs a new projection, not a reread of the live
-    // index. Still acquire genuinely missing members and their ancestry.
-    const missing: string[] = [];
-    for (const key of keys) {
-      const metadata = o.index.getMetadata(key);
-      if (!metadata) missing.push(key);
-      else if (metadata.parentID) keys.add(metadata.parentID);
-    }
-    if (missing.length) await o.hydrate?.(missing, signal);
-  };
   return {
     entriesChanged,
     // A view change re-projects tasks; rows it admits arrive as frames.
     viewChanged: topologyChanged,
     snapshot: async (signal) => {
-      await hydrate(signal);
+      const scope = view();
+      await hydrateInboxViewMetadata(scope, {
+        index: o.index,
+        keys: o.keys(scope),
+        hydrate: o.hydrate,
+      }, signal);
       const value = baseline();
       return { t: "inbox.snapshot", ...value };
     },

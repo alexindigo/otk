@@ -64,6 +64,11 @@ import {
 } from "./core/mod.ts";
 import { InboxFeature } from "./core/features/inbox.ts";
 import {
+  activeProjectInventorySettled,
+  hydrationCoverageSources,
+} from "./core/features/inbox-hydration-coverage.ts";
+import { resolveSessionInstance } from "./core/instances.ts";
+import {
   defaultSigningSources,
   SigningHolder,
 } from "./core/features/signing-holder.ts";
@@ -711,9 +716,9 @@ export async function startApplication(
     rpc.observeTranscriptMarks = (changed) =>
       inbox.observeTranscriptMarks(changed);
     rpc.humanPermission = (id) => !approvals?.decision(id).enabled;
-    sources.push(
-      new RequestAttention(index, (id) => !!approvals?.automatic(id)),
-    );
+    const automatic = (id: string) => !!approvals?.automatic(id);
+    const requestAttention = new RequestAttention(index, automatic);
+    sources.push(requestAttention);
     if (approvals) {
       inbox.approvalAttention(
         (id, keys) => approvals.automatic(id) ? [] : keys,
@@ -733,15 +738,15 @@ export async function startApplication(
     );
     registerQuestions(rpc, backend, requestHandles);
     registerForms(rpc, backend, requestHandles);
-    if (
-      instances.expandable ||
-      runtimes.some((owner) => owner.harness.capabilities.forms)
-    ) {
-      const forms = new FormsFeature(
+    const forms = instances.expandable ||
+        runtimes.some((owner) => owner.harness.capabilities.forms)
+      ? new FormsFeature(
         backend.capabilities.forms,
         options.diagnostic ?? console.error,
         requestHandles,
-      );
+      )
+      : undefined;
+    if (forms) {
       sources.push(forms);
       rpc.pendingForm = (id) => forms.pendingSession(id);
       inbox.locationAttention(
@@ -749,6 +754,33 @@ export async function startApplication(
         (changed) => forms.listen(() => changed()),
       );
     }
+    inbox.configureHydration({
+      inventoryComplete: () => activeProjectInventorySettled(instances),
+      coverage: hydrationCoverageSources(
+        index,
+        ownership,
+        (id) => {
+          const runtime = instances.get(id);
+          if (runtime && !runtime.initialInventoryPending) return runtime;
+        },
+        (id) => {
+          const owner = ownership.get(id);
+          if (
+            owner !== undefined && !instances.get(owner)?.publication().active()
+          ) return;
+          return resolveSessionInstance(instances, ownership, id);
+        },
+      ),
+      attention: {
+        pendingIDs: () => requestAttention.pendingIDs(),
+        // V2's generic input inventory includes forms; its published form
+        // inventory owns presentation. V1's native input IDs are questions.
+        inputsAreForms: (id) =>
+          instances.get(index.projectInstance(id))?.harness.core.kind ===
+            "opencode-v2-server",
+        forms: () => forms?.sessionAttention() ?? [],
+      },
+    });
     registerRevert(rpc);
     options.phase?.("features-configured");
     terminals = await TerminalHost.start({

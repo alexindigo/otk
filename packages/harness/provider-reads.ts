@@ -4,6 +4,7 @@ import type { HistoryReadKinds } from "./history-reads.ts";
 import type { ImageReadKinds } from "./image-reads.ts";
 import type { ClockReadKinds } from "./clock-reads.ts";
 import type { SessionListReadKinds } from "./session-lists.ts";
+import type { SessionMetadataReadKinds } from "./session-metadata.ts";
 import type {
   AgentReadKinds,
   CommandReadKinds,
@@ -27,6 +28,7 @@ export interface ProviderReadKinds
   extends
     IdentityReadKinds,
     SessionListReadKinds,
+    SessionMetadataReadKinds,
     HistoryReadKinds,
     ImageReadKinds,
     ClockReadKinds,

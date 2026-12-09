@@ -4,6 +4,7 @@ import type {
   InboxBaseline,
   InboxOp,
   InboxSnapshot,
+  InboxVersion,
   OpenedEcho,
   ProjectRecord,
   ProjectSummary,
@@ -106,6 +107,9 @@ export class InboxPublisher {
 
   get generation(): string {
     return this.#generation;
+  }
+  version(): InboxVersion {
+    return { generation: this.#generation, revision: this.#revision };
   }
   get summaryRevision(): number {
     return this.#summaryRevision;

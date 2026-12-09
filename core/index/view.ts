@@ -24,6 +24,9 @@ export class IndexView {
   ids(): ReadonlySet<string> {
     return this.#ids;
   }
+  get revision(): number {
+    return this.#rev;
+  }
   constructor(
     readonly index: IndexStore,
     readonly view: () => ViewLease,

@@ -53,13 +53,14 @@ interface Connection {
   ws: WebSocket;
   welcomed: boolean;
   principal: string;
+  hydration?: 1;
   transcriptResume?: true;
   orderRevision?: number;
   programsRevision?: number;
   sessions: Set<string>;
   view: ViewLease;
   index: IndexView;
-  sources: readonly FrameSource[];
+  sources: FrameSource[];
   close(): void;
 }
 export interface FrameSource {
@@ -89,9 +90,15 @@ export interface FrameSource {
     id: string,
     entries: () => ReadonlySet<string>,
   ): FrameSource;
+  /** A configured alternate socket projection, selected only after hello. */
+  openHydration?(view: () => ViewLease): FrameSource;
   keys?(view: ViewLease): readonly string[];
   project?(entry: IndexEntry, view: ViewLease): IndexEntry;
   snapshot?(signal?: AbortSignal): ServerFrame | Promise<ServerFrame>;
+  /** One synchronous frame on negotiated scoped hello, before snapshots. */
+  initialFrame?(): ServerFrame;
+  /** Scoped view demand after its synchronous initial frame; publishes via owners. */
+  prepareView?(signal: AbortSignal): Promise<void>;
   listen(listener: (frame: ServerFrame) => void): () => void;
   close?(): void;
 }
@@ -189,7 +196,7 @@ export class Connections {
       }
       for (const source of sources) {
         source.connection?.(this.harnessState);
-        if (source.open) continue;
+        if (source.open || source.openHydration) continue;
         this.#stops.push(source.listen((frame) => {
           if (frame.t === "forms.pending" || frame.t === "approvals") {
             this.requests.coordinator.transcriptFactsChanged();
@@ -232,14 +239,21 @@ export class Connections {
           cause,
           (id, error) => this.requests.diagnostic?.(operation, id, error),
         );
-        // No send means no revision advance; the next flush can repair it.
+        // A failed read leaves the observed revision intact for the next flush.
       }
     };
+    // Scoped peers read their initial roster via hydration.check. Record the
+    // first observed revisions without treating those projections as live.
+    const scoped = connection.hydration === 1;
     const order = prepare("projects.order", () => {
       const owner = this.requests.projectOrder;
-      return owner && connection.orderRevision !== owner.revision
-        ? owner.frame(connection.principal)
-        : undefined;
+      if (!owner) return;
+      const revision = owner.revision;
+      if (scoped && connection.orderRevision === undefined) {
+        connection.orderRevision = revision;
+      } else if (connection.orderRevision !== revision) {
+        return owner.frame(connection.principal);
+      }
     });
     if (order) this.#send(connection, order);
     const programs = prepare(
@@ -247,7 +261,9 @@ export class Connections {
       () => this.requests.programs?.frame(connection.principal),
     );
     if (programs && programs.revision !== connection.programsRevision) {
-      this.#send(connection, programs);
+      if (scoped && connection.programsRevision === undefined) {
+        connection.programsRevision = programs.revision;
+      } else this.#send(connection, programs);
     }
   }
   #beforeFrame(connection: Connection, frame: ServerFrame): void {
@@ -490,7 +506,11 @@ export class Connections {
     c.index = new IndexView(
       this.index,
       () => c.view,
-      (view) => this.sources.flatMap((source) => source.keys?.(view) ?? []),
+      (view) =>
+        this.sources.flatMap((source, i) =>
+          (source.openHydration && c.hydration === 1 ? c.sources[i] : source)
+            ?.keys?.(view) ?? []
+        ),
       (frame, rows) => {
         this.#send(c, frame);
         for (const source of c.sources) source.entriesChanged?.(rows);
@@ -503,31 +523,59 @@ export class Connections {
     );
     releases.add(() => c.index.close());
     const socketID = crypto.randomUUID();
-    c.sources = this.sources.map((source) =>
-      source.open?.(() => c.view, socketID, () => c.index.ids()) ?? source
-    );
-    for (let n = 0; n < c.sources.length; n++) {
-      if (!this.sources[n].open) continue;
-      const source = c.sources[n];
+    const scopedSources = new Set<FrameSource>();
+    const bindSource = (n: number, source: FrameSource) => {
+      c.sources[n] = source;
       releases.add(source.listen((frame) => {
         if (!c.welcomed) return;
         c.index.refresh();
         this.#send(c, { ...frame, epoch: c.view.epoch });
       }));
       if (source.close) releases.add(() => source.close!());
+    };
+    const leaseView = () => c.view;
+    const entries = () => c.index.ids();
+    for (const [n, source] of this.sources.entries()) {
+      c.sources[n] = source;
+      if (source.openHydration || !source.open) continue;
+      bindSource(n, source.open(leaseView, socketID, entries));
     }
-    const snapshots = async () => {
+    let viewPreparation: AbortController | undefined;
+    const snapshots = async (hello = false) => {
       const epoch = c.view.epoch;
+      const preparation = scopedSources.size
+        ? new AbortController()
+        : undefined;
+      viewPreparation = preparation;
       const current = () =>
-        !controller.signal.aborted && c.view.epoch === epoch;
+        !controller.signal.aborted && !preparation?.signal.aborted &&
+        c.view.epoch === epoch;
       try {
+        if (hello) {
+          for (const source of scopedSources) {
+            if (!source.initialFrame) continue;
+            const frame = source.initialFrame();
+            if (!current()) return;
+            this.#send(c, { ...frame, epoch });
+          }
+        }
         for (const source of c.sources) {
           if (!source.snapshot) continue;
           const frame = await source.snapshot(controller.signal);
           if (!current()) return;
           this.#send(c, { ...frame, epoch });
         }
-        this.#send(c, { t: "view.ready", epoch });
+        if (preparation) {
+          for (const source of scopedSources) {
+            if (!current()) return;
+            if (source.prepareView) {
+              await source.prepareView(preparation.signal);
+            }
+          }
+          if (!current()) return;
+          this.index.flush();
+        }
+        if (current()) this.#send(c, { t: "view.ready", epoch });
       } catch (cause) {
         if (!current()) return;
         publicFailure(
@@ -554,8 +602,9 @@ export class Connections {
     };
     const lease = {
       id: socketID,
-      view: () => c.view,
-      entries: () => c.index.ids(),
+      view: leaseView,
+      entries,
+      indexRevision: () => c.index.revision,
       signal: controller.signal,
       firstPage(sessionID: string) {
         const generation = selectionGeneration;
@@ -602,6 +651,7 @@ export class Connections {
       clearTimeout(silenceDeadline);
       clearInterval(ping);
       controller.abort();
+      viewPreparation?.abort();
       this.requests.coordinator.detach(recipient);
       const errors: unknown[] = [];
       for (const release of releases) {
@@ -660,6 +710,7 @@ export class Connections {
             return;
           }
           if (welcoming) return;
+          if (raw.view !== undefined) c.view = viewLease(object(raw.view));
           welcoming = true;
           socketHeartbeat = controlHeartbeat && frame.socketHeartbeat === true;
           if (socketHeartbeat) clearTimeout(silenceDeadline);
@@ -667,7 +718,17 @@ export class Connections {
           principal = c.principal = this.requests.identity();
           const identity = await requestFingerprint(`principal:${principal}`);
           if (!this.#connections.has(c)) return;
-          if (raw.view) c.view = viewLease(object(raw.view));
+          for (const [n, source] of this.sources.entries()) {
+            if (!source.openHydration) continue;
+            if (frame.hydration === 1) {
+              const scoped = source.openHydration(leaseView);
+              bindSource(n, scoped);
+              scopedSources.add(scoped);
+              c.hydration = 1;
+            } else if (source.open) {
+              bindSource(n, source.open(leaseView, socketID, entries));
+            }
+          }
           this.requests.requested?.();
           selectionGeneration++;
           changed();
@@ -680,6 +741,7 @@ export class Connections {
             protocol: PROTOCOL_VERSION,
             viewAcknowledgements: true,
             transcriptReadOutcomes: true,
+            ...(c.hydration ? { hydration: c.hydration } : {}),
             ...(c.transcriptResume ? { transcriptResume: true } : {}),
             messages: this.messages,
             hydrationSettings: this.requests.hydrationSettings,
@@ -728,7 +790,7 @@ export class Connections {
           this.#send(c, this.#harnessFrame());
           c.index.snapshot();
           this.#send(c, this.#prefsFrame());
-          await snapshots();
+          await snapshots(true);
           return;
         }
         if (frame.t === "pong") return;
@@ -772,6 +834,8 @@ export class Connections {
           const next = viewLease(raw);
           this.requests.requested?.();
           if (next.epoch <= c.view.epoch) return;
+          // The keyed owner may replay startup misses after prepareView settles.
+          viewPreparation?.abort();
           this.index.flush();
           if (next.selected !== c.view.selected) selectionGeneration++;
           c.view = {

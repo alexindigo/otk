@@ -137,6 +137,23 @@ export class FormsFeature implements FrameSource {
     }
     return result;
   }
+  /** Borrow only published, fresh session input facts; never refresh on connect. */
+  *sessionAttention(): IterableIterator<{
+    sessionID: string;
+    kind: "question" | "form";
+  }> {
+    for (const { requests } of this.#owners.values()) {
+      for (const request of requests) {
+        if (request.owner.kind !== "session" || request.fresh === false) {
+          continue;
+        }
+        yield {
+          sessionID: request.owner.sessionID,
+          kind: request.presentation === "question" ? "question" : "form",
+        };
+      }
+    }
+  }
   async snapshot(): Promise<ServerFrame> {
     await Promise.all(
       [...this.#owners.values()].map((owner) => this.#refresh(owner)),

@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { DatabaseSync } from "node:sqlite";
-import { cachedStatements } from "@otk/harness";
+import {
+  cachedStatements,
+  type SessionMetadataScope,
+  sessionMetadataWhere,
+} from "@otk/harness";
 import type { ProjectSeed, SessionIdentity } from "@otk/harness";
 import type {
   SessionListInput,
@@ -379,6 +383,51 @@ export class V2NativeDb {
       } DESC,s.id DESC LIMIT ?`,
     ).all(...values, limit).map((row) => this.#metadata(row));
     this.observe?.("session-list", { limit, rows: rows.length });
+    return rows;
+  }
+  sessionMetadata(
+    scope: SessionMetadataScope,
+    beforeID: string | undefined,
+    limit: number,
+  ): SessionMetadata[] {
+    const { where, values } = sessionMetadataWhere(scope, beforeID, ids.decode);
+    const optional = ["path", "agent", "title", "time_archived"].map((name) =>
+      this.columns.has(name) ? `s.${name}` : `NULL AS ${name}`
+    ).join(",");
+    // The session update clock is not the transcript-derived activity clock.
+    const rows = this.db.prepare(
+      `SELECT s.id,s.parent_id,s.directory,s.project_id,s.time_created,s.time_updated,${optional}
+       FROM session_v2 s ${where} ORDER BY s.id DESC LIMIT ?`,
+    ).all(...values, limit).map((row): SessionMetadata => {
+      const directory = String(row.directory);
+      const checkoutRoot = recordedCheckout(
+        directory,
+        row.path as string | null,
+      );
+      return {
+        id: ids.encode(String(row.id)),
+        directory,
+        projectID: String(row.project_id),
+        ...(checkoutRoot === undefined ? {} : { checkoutRoot }),
+        ...(row.parent_id == null
+          ? {}
+          : { parentID: ids.encode(String(row.parent_id)) }),
+        title: String(row.title ?? "Untitled session"),
+        ...(row.agent == null ? {} : { agent: String(row.agent) }),
+        timeCreated: Number(row.time_created),
+        timeUpdated: Number(row.time_updated),
+        archived: row.time_archived != null,
+        status: "idle",
+        activityAuthority: "unknown",
+        attention: {
+          permissions: 0,
+          questions: 0,
+          childPermissions: 0,
+          childQuestions: 0,
+        },
+      };
+    });
+    this.observe?.("session-metadata", { limit, rows: rows.length });
     return rows;
   }
   close(): void {

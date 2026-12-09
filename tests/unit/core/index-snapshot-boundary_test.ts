@@ -305,6 +305,79 @@ test("a rejected current view baseline retires its connection, but an overtaken 
   }
 });
 
+test("scoped attention precedes preparation and retired preparations cannot acknowledge readiness", async () => {
+  const started = Promise.withResolvers<AbortSignal>();
+  const overtaken = Promise.withResolvers<void>();
+  const closingStarted = Promise.withResolvers<AbortSignal>();
+  const closing = Promise.withResolvers<void>();
+  let attentionBeforePrepare = false;
+  const f = await connectionFixture([{
+    listen: () => () => {},
+    openHydration: (view) => ({
+      listen: () => () => {},
+      initialFrame: () => ({ t: "hydration.attention", sessions: [] }),
+      prepareView: (signal) => {
+        switch (view().epoch) {
+          case 1:
+            attentionBeforePrepare = f.frames.some((frame) =>
+              frame.t === "hydration.attention" && frame.epoch === 1
+            );
+            started.resolve(signal);
+            return overtaken.promise;
+          case 3:
+            closingStarted.resolve(signal);
+            return closing.promise;
+          default:
+            return Promise.resolve();
+        }
+      },
+    }),
+  }]);
+  const replace = (epoch: number) =>
+    f.send({ t: "view", epoch, crumbs: [], rows: [] });
+  const ready = () =>
+    f.frames.flatMap((frame) => frame.t === "view.ready" ? [frame.epoch] : []);
+  try {
+    const hello = f.send({
+      t: "hello",
+      protocol: PROTOCOL_VERSION,
+      hydration: 1,
+    });
+    const initial = await Promise.race([
+      started.promise,
+      hello.then(() => null),
+    ]);
+    assertEquals(attentionBeforePrepare, true);
+    assertEquals(ready(), []);
+    await replace(2);
+    assertEquals(initial?.aborted, true);
+    overtaken.resolve();
+    await hello;
+    assertEquals(ready(), [2]);
+
+    const last = replace(3);
+    const closingSignal = await Promise.race([
+      closingStarted.promise,
+      last.then(() => null),
+    ]);
+    f.connections.close();
+    assertEquals(closingSignal?.aborted, true);
+    closing.resolve();
+    await last;
+    assertEquals(ready(), [2]);
+    assertEquals(
+      f.frames.flatMap((frame) =>
+        frame.t === "hydration.attention" ? [frame.epoch] : []
+      ),
+      [1],
+    );
+  } finally {
+    overtaken.resolve();
+    closing.resolve();
+    await f.close();
+  }
+});
+
 test("unavailable project order cannot interrupt a broadcast and retries the same revision", async () => {
   const error = new Error("order unavailable");
   const diagnostics: unknown[] = [];

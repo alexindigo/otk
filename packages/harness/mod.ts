@@ -23,6 +23,7 @@ export { persistedProjectIdentities } from "./persisted-identities.ts";
 export * from "./image-reads.ts";
 export * from "./digest-images.ts";
 export * from "./session-lists.ts";
+export * from "./session-metadata.ts";
 export * from "./history-reads.ts";
 export * from "./clock-reads.ts";
 export { DigestScheduler } from "./digest-scheduler.ts";

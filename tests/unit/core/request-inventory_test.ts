@@ -240,6 +240,7 @@ test("metadata feature registrations declare local atomic recovery and volatile 
     "signing.state",
     "navigation.default",
     "inbox.get",
+    "hydration.check",
     "projects.list",
     "projects.scan",
     "tasks.list",
@@ -551,6 +552,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "layout.tree",
     "navigation.default",
     "inbox.get",
+    "hydration.check",
     "projects.list",
     "projects.add",
     "project.settings",
@@ -592,6 +594,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
   ];
   // These are speculative/acquisition-only, not the result of a user control.
   const background = new Set([
+    "hydration.check",
     "tasks.list",
     "sessions.identities",
     "prefs.get",
@@ -656,6 +659,10 @@ test("the shipped registry inventory matches all feature conformance rows and ev
           command: method,
         });
       }
+      if (method === "hydration.check") {
+        assertEquals(policy.kind, "read", method);
+        assertEquals(policy.receipt({}), undefined, method);
+      }
       if (method === "tasks.moveSession") {
         // Verify the new receipt policy by name, without changing the count
         // for the existing registry inventory.
@@ -674,7 +681,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     }
     assertEquals(nativeCompletions, createdSession);
     assertEquals(counts, {
-      read: 54,
+      read: 55,
       native: 33,
       local: 39,
       "prepared-local": 13,

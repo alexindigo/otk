@@ -217,6 +217,21 @@ export class SessionSupervision {
   ): void {
     this.#permissions = lookup;
   }
+  /** Fresh, human-owned native input evidence, independent of work details. */
+  pendingInputs(
+    entry: IndexMetadata,
+  ): Pick<SessionInputs, "permissions" | "questions"> {
+    if (!this.#fresh(entry)) return { permissions: [], questions: 0 };
+    const evidence = entry.activity;
+    const keys = evidence?.permissions?.fresh ? evidence.permissions.keys : [];
+    const selected = keys.length && this.#permissions
+      ? new Set(this.#permissions(entry.id, keys))
+      : undefined;
+    return {
+      permissions: selected ? keys.filter((id) => selected.has(id)) : keys,
+      questions: evidence?.inputs?.fresh ? evidence.inputs.keys.length : 0,
+    };
+  }
   session(
     entry: IndexMetadata,
     acknowledged: number,
@@ -316,7 +331,6 @@ export class SessionSupervision {
     entry: IndexMetadata,
     terminals: readonly number[] = [],
   ): SessionInputs {
-    const evidence = entry.activity;
     const ptys = terminals.map((id): PtyRecord => ({
       id,
       kind: "pty",
@@ -325,11 +339,6 @@ export class SessionSupervision {
     if (!this.#fresh(entry)) {
       return { ...sessionWork(ptys), permissions: [], questions: 0 };
     }
-    const keys = evidence?.permissions?.fresh ? evidence.permissions.keys : [];
-    const selected = keys.length && this.#permissions
-      ? new Set(this.#permissions(entry.id, keys))
-      : undefined;
-    const permissions = selected ? keys.filter((id) => selected.has(id)) : keys;
     const projection = sessionWork([...activityRecords(entry), ...ptys]);
     const continuation = projection.items.some(({ kind }) =>
       kind === "continuation"
@@ -337,8 +346,7 @@ export class SessionSupervision {
     return {
       ...projection,
       ...(continuation ? { continuation } : {}),
-      permissions,
-      questions: evidence?.inputs?.fresh ? evidence.inputs.keys.length : 0,
+      ...this.pendingInputs(entry),
     };
   }
 }

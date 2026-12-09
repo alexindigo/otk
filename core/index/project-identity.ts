@@ -1444,6 +1444,19 @@ export class ProjectIdentity {
       ? "unknown"
       : undefined;
   }
+  /** Exact checkout aliases, including contributors whose runtime is offline. */
+  *nativeScopes(
+    directory: string,
+  ): IterableIterator<{ instance: string; directory: string }> {
+    for (const row of this.#leaves.get(directory) ?? []) {
+      if (row.source !== gitSource) {
+        yield {
+          instance: this.#contributor(row.source)[0],
+          directory: row.scope,
+        };
+      }
+    }
+  }
   memberships(directory: string) {
     return (this.#leaves.get(directory) ?? []).filter((r) =>
       r.source !== gitSource

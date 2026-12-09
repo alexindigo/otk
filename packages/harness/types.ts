@@ -228,6 +228,11 @@ export interface HarnessCore {
     input: import("@otk/protocol").SessionListInput,
     signal?: AbortSignal,
   ): Promise<import("./session-lists.ts").SessionListResult>;
+  /** Background scalar coverage, without transcript work or row publication. */
+  listSessionMetadata?(
+    page: import("./session-metadata.ts").SessionMetadataPageRequest,
+    signal?: AbortSignal,
+  ): Promise<import("./session-metadata.ts").SessionMetadataPage>;
   listChildren(id: string, signal?: AbortSignal): Promise<ContentSession[]>;
   listMessages(
     id: string,

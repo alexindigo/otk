@@ -108,6 +108,8 @@ export interface RequestLifetime {
   firstPage?(sessionID: string): () => void;
   view?(): import("@otk/protocol").ViewLease;
   entries?(): ReadonlySet<string>;
+  /** This recipient's emitted index revision, not the population revision. */
+  indexRevision?(): number;
   id: string;
   signal: AbortSignal;
   defer(release: () => void): void | (() => void);

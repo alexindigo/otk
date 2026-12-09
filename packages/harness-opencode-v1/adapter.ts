@@ -27,6 +27,7 @@ import {
   HarnessError,
   type HarnessSink,
   NativeResultHandoff,
+  readSessionMetadata,
   SessionIndex,
   type TranscriptIngress,
 } from "@otk/harness";
@@ -621,6 +622,8 @@ export class OpencodeV1Adapter implements Harness {
       },
       (id, signal) => this.#destinationSession(id, signal),
     );
+    this.core.listSessionMetadata = (page, signal) =>
+      readSessionMetadata(digest, page, signal);
     const listMessages = this.core.listMessages.bind(this.core);
     this.core.listMessages = async (id, input, signal) => {
       if (input.retryRecovery) this.#recovery.retry(id);

@@ -16,6 +16,7 @@ import {
   imageReads,
   NativeResultHandoff,
   type ProviderReadPort,
+  readSessionMetadata,
   SessionErrors,
   SessionIndex,
   StartupTerminalOrder,
@@ -751,6 +752,8 @@ export class OpencodeV2ServerAdapter implements Harness {
           ),
         };
       },
+      listSessionMetadata: (page, signal) =>
+        readSessionMetadata(digest, page, signal),
       listChildren: async (id, signal) => {
         const client = this.stream.client;
         const handoff = this.#nativeResult(client.signal, undefined, signal);

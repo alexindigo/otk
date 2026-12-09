@@ -2,6 +2,7 @@
 import { RequestMetadataRegistry } from "./request-metadata.ts";
 import { coreRequestMetadata } from "./rpc.ts";
 import { inboxRequestMetadata } from "./inbox.ts";
+import { hydrationRequestMetadata } from "./hydration.ts";
 import { sessionActionsRequestMetadata } from "./capabilities/session-actions.ts";
 import { restoreRequestMetadata } from "./capabilities/restore.ts";
 import { modelsRequestMetadata } from "./models.ts";
@@ -22,6 +23,7 @@ export function createRequestMetadata(): RequestMetadataRegistry {
     const feature of [
       coreRequestMetadata,
       inboxRequestMetadata,
+      hydrationRequestMetadata,
       sessionActionsRequestMetadata,
       restoreRequestMetadata,
       modelsRequestMetadata,

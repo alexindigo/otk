@@ -16,11 +16,267 @@ import {
   Tasks,
   tasksMigrations,
 } from "@otk/store";
-import type { IndexEntry } from "@otk/protocol";
+import type { HydrationScope, IndexEntry } from "@otk/protocol";
 import { InboxFeature } from "../../../core/features/inbox.ts";
 import { IndexStore } from "../../../core/index/store.ts";
 import { fixture } from "../../support/config.ts";
 import { ManualClock } from "../../support/manual-clock.ts";
+
+test("Scoped Inbox attention joins fresh human asks and committed finish times once", async () => {
+  const db = new OtkDb(await fixture(), [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+  ], { busyms: 5000 });
+  const stores = {
+    projects: new Projects(db),
+    tasks: new Tasks(db),
+    seen: new Seen(db),
+    finishes: new Finishes(db),
+    templates: new ProjectTemplates(db),
+  };
+  const index = new IndexStore();
+  const feature = new InboxFeature(
+    stores,
+    index,
+    "alice",
+    () => Promise.resolve([]),
+  );
+  const metadata = (id: string): IndexEntry => ({
+    id,
+    projectID: "native",
+    directory: "/p",
+    title: id,
+    timeCreated: 1,
+    timeUpdated: 1_000,
+    archived: false,
+    status: "idle",
+    attention: {
+      permissions: 1,
+      questions: 1,
+      childPermissions: 0,
+      childQuestions: 0,
+    },
+    digest: { state: "digesting", revision: 0, turns: {} },
+  });
+  const request = { keys: ["input"], fresh: true };
+  try {
+    stores.finishes.observe("tie", 20);
+    stores.finishes.observe("seen", 25);
+    stores.finishes.observe("deleted", 26);
+    stores.finishes.observe("updated", 19);
+    stores.seen.acknowledge("alice", "seen", 25);
+    index.upsert(metadata("deleted"));
+    index.applyDigest({
+      id: "deleted",
+      revision: 1,
+      summary: { state: "ready", revision: 1 },
+      turns: { upsert: {}, remove: [] },
+      deleted: { at: 27, how: "provider" },
+    });
+    index.upsert({
+      ...metadata("ask"),
+      activity: { permissions: request, inputs: request },
+    });
+    index.upsert({ ...metadata("auto"), activity: { permissions: request } });
+    index.upsert({ ...metadata("form"), activity: { inputs: request } });
+    index.upsert({
+      ...metadata("stale"),
+      activityAuthority: "stale",
+      activity: { inputs: request },
+    });
+    const pending = () => ["auto", "stale", "ask", "form"];
+    feature.approvalAttention(
+      (id, keys) => id === "auto" ? [] : keys,
+      () => () => {},
+      pending,
+    );
+    feature.configureHydration({
+      inventoryComplete: () => false,
+      attention: {
+        pendingIDs: pending,
+        inputsAreForms: (id) => id === "form",
+        forms: () => [
+          { sessionID: "form", kind: "form" },
+          { sessionID: "ask", kind: "question" },
+        ],
+      },
+    });
+    stores.finishes.observe("updated", 30);
+    stores.finishes.observe("ask", 31);
+    const view = (attentionWatermark?: number) => ({
+      epoch: 7,
+      crumbs: [],
+      rows: [],
+      attentionWatermark,
+    });
+    const read = (mark?: number) => feature.openHydration!(() => view(mark));
+    const first = read();
+    assertEquals(first.initialFrame!(), {
+      t: "hydration.attention",
+      sessions: [
+        { sessionID: "ask", kinds: ["permission", "question"] },
+        { sessionID: "form", kinds: ["form"] },
+      ],
+    });
+    assertEquals(first.snapshot, undefined);
+    assertEquals(read(20).initialFrame!(), {
+      t: "hydration.attention",
+      sessions: [
+        { sessionID: "ask", kinds: ["permission", "question", "finished"] },
+        { sessionID: "form", kinds: ["form"] },
+        { sessionID: "updated", kinds: ["finished"] },
+      ],
+    });
+  } finally {
+    feature.close();
+    db.close();
+  }
+});
+
+test("Inbox hydration projects owner metadata and fences incomplete inventory", async () => {
+  const db = new OtkDb(await fixture(), [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+    programsMigrations,
+  ], { busyms: 5000 });
+  const stores = {
+    projects: new Projects(db),
+    tasks: new Tasks(db),
+    seen: new Seen(db),
+    finishes: new Finishes(db),
+    templates: new ProjectTemplates(db),
+    programs: new ProgramStore(db),
+  };
+  const index = new IndexStore();
+  const feature = new InboxFeature(
+    stores,
+    index,
+    "alice",
+    () => Promise.resolve(["/discovered"]),
+  );
+  let complete = false;
+  const turns = new Set<() => void>();
+  feature.configureHydration({
+    inventoryComplete: () => complete,
+    schedule: (step) => {
+      turns.add(step);
+      return () => {
+        turns.delete(step);
+      };
+    },
+  });
+  const runTurns = () => {
+    for (const step of turns) {
+      turns.delete(step);
+      step();
+    }
+  };
+  const read = (scopes: { scope: HydrationScope; validator?: string }[]) => {
+    const result = feature.checkHydration({ scopes }, undefined, () => 42);
+    runTurns();
+    return result;
+  };
+  try {
+    await Promise.resolve();
+    stores.projects.add("alice", "/p");
+    const projectID = feature.projectOrder.store.alias("alice", "/p")!;
+    const program = feature.programs!.create("alice", {
+      name: "Workspace",
+      projects: [projectID],
+    });
+    const task = stores.tasks.create("/p", "Task", ["root"]);
+    const metadata = {
+      id: "root",
+      projectID: "native",
+      directory: "/p",
+      title: "Root",
+      timeCreated: 1,
+      timeUpdated: 2,
+      archived: false,
+      status: "idle" as const,
+      attention: {
+        permissions: 0,
+        questions: 0,
+        childPermissions: 0,
+        childQuestions: 0,
+      },
+    };
+    index.upsertMetadata(metadata);
+    index.upsertMetadata({
+      ...metadata,
+      id: "child",
+      parentID: "root",
+      directory: "/discovered",
+      timeUpdated: 3,
+    });
+    const scopes: HydrationScope[] = [
+      { kind: "programsAndProjects" },
+      { kind: "projectTasks", project: "/p" },
+      { kind: "tasksPage", project: "/p", size: 1 },
+      { kind: "taskSessions", task: task.id },
+      { kind: "recentSessions", project: "/discovered", n: 1 },
+    ];
+    const missing = {
+      scope: { kind: "projectTasks", project: "/missing" },
+    } as const;
+    assertEquals((await read([missing])).results[0].kind, "unconfirmed");
+    complete = true;
+    const requests = scopes.map((scope) => ({ scope }));
+    assertEquals(
+      (await read(requests)).results.map(({ kind }) => kind),
+      scopes.map(() => "unconfirmed"),
+    );
+    const results = (await read(requests)).results;
+    const pages = results.flatMap((result) =>
+      result.kind === "changed" ? [result.page] : []
+    );
+    assertEquals(pages.map((page) => page.rows.map(({ id }) => id)), [
+      [program, "/discovered", "/p"],
+      [task.id],
+      [task.id],
+      ["child", "root"],
+      ["child", task.id],
+    ]);
+    const project = pages[0].rows.find((row) => row.id === "/p");
+    if (project?.kind !== "project") throw new Error("Expected project");
+    assertEquals(project.value.membership?.program, program);
+    assertEquals(pages[4].asOf.indexRevision, 42);
+    const session = pages[4].rows[0];
+    if (session.kind !== "session") {
+      throw new Error("Expected body-free session");
+    }
+    assertEquals(session.value.session.hierarchy?.taskID, task.id);
+    assertEquals("digest" in session.value.session, false);
+    assertEquals((await read([missing])).results[0].kind, "gone");
+    const verified = pages.map(({ scope, validator }) => ({
+      scope,
+      validator,
+    }));
+    assertEquals(
+      (await read(verified)).results.map(({ kind }) => kind),
+      scopes.map(() => "unchanged"),
+    );
+    stores.tasks.sessions(task.id, []);
+    const changed = (await read([verified[3], verified[4]])).results;
+    assertEquals(
+      changed.map((result) =>
+        result.kind === "changed"
+          ? result.page.rows.map(({ id }) => id)
+          : result.kind
+      ),
+      [[], ["child"]],
+    );
+  } finally {
+    feature.close();
+    db.close();
+  }
+});
 
 test("Programs counts explicit Host roots by canonical project across inventory changes", async () => {
   const db = new OtkDb(await fixture(), [

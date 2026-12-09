@@ -7,12 +7,21 @@ import {
   entityRetainsVisibility,
   type EntityState,
   errorMessage,
+  type HydrationAttentionFrame,
+  type HydrationAttentionKind,
+  type HydrationCheckParams,
+  type HydrationCheckResult,
+  HydrationParamsError,
+  type HydrationScope,
   type InboxBaseline,
   type InboxSnapshot,
   type IndexEntry,
   type IndexMetadata,
   type OpenedEcho,
+  parseHydrationCheck,
+  type ProgramsFrame,
   type ProjectMove,
+  type ProjectOrderFrame,
   type ProjectRecord,
   type ServerFrame,
   taskEntityID,
@@ -94,7 +103,7 @@ import {
   visitReceipt,
 } from "./inbox-receipts.ts";
 import { receiptTarget } from "./placed-target.ts";
-import { openInboxView } from "./inbox-view.ts";
+import { hydrateInboxViewMetadata, openInboxView } from "./inbox-view.ts";
 import { type InboxMaps, InboxPublisher } from "./inbox-publication.ts";
 import { prepareTaskHierarchy, registerInboxTasks } from "./inbox-tasks.ts";
 import {
@@ -103,6 +112,23 @@ import {
   type SeenEntry,
   writeSessionOpened,
 } from "./inbox-seen-writes.ts";
+import { InboxHydrationIndex } from "./inbox-hydration-index.ts";
+import {
+  coveragePlan,
+  type HydrationCoveragePlan,
+  type HydrationCoverageQuery,
+  type HydrationCoverageSources,
+  InboxHydrationCoverage,
+  type NativeHydrationScope,
+} from "./inbox-hydration-coverage.ts";
+import {
+  type HydrationAuthority,
+  hydrationGroupKey,
+  type HydrationRebuildSchedule,
+  type HydrationRecord,
+  type HydrationRecordKey,
+  InboxHydration,
+} from "./inbox-hydration.ts";
 import { taskCreate } from "./task-create.ts";
 import { acknowledgedCreatedSession } from "./created-session-commands.ts";
 import {
@@ -161,9 +187,531 @@ interface OperationTarget {
   kind: "session" | "directory";
   id: string;
 }
+
+const hydrationRoster = hydrationGroupKey({ kind: "programsAndProjects" });
+const attentionKinds: readonly HydrationAttentionKind[] = [
+  "permission",
+  "question",
+  "form",
+  "finished",
+];
+const finishLeaf = "0".repeat(64);
+
+interface InboxAttentionFacts {
+  pendingIDs(): Iterable<string>;
+  /** Some native indexes summarize typed forms in their generic input slot. */
+  inputsAreForms(id: string): boolean;
+  forms(): Iterable<{ sessionID: string; kind: "question" | "form" }>;
+}
+
+/** Fixed-width lexical key for source order, including signed numbers. */
+function hydrationOrder(value: number): string {
+  const bytes = new DataView(new ArrayBuffer(8));
+  bytes.setFloat64(0, value === 0 ? 0 : value);
+  const bits = bytes.getBigInt64(0);
+  return (bits < 0n ? BigInt.asUintN(64, ~bits) : bits + (1n << 63n))
+    .toString(16).padStart(16, "0");
+}
+
+function scheduleHydration(step: () => void): () => void {
+  const turn = new AbortController();
+  void runServingTurn(step, turn.signal).catch((error) => {
+    if (!turn.signal.aborted) throw error;
+  });
+  return () => turn.abort();
+}
+
+function hydrationParamsError(error: unknown): never {
+  if (error instanceof HydrationParamsError) {
+    throw new HarnessError("params", error.message);
+  }
+  throw error;
+}
+
 /** Application-owned metadata only; the index remains the sole session owner. */
 export class InboxFeature implements FrameSource {
   readonly taskCreation: ReturnType<typeof taskCreate>;
+  #hydration?: InboxHydration;
+  #hydrationCoverage?: InboxHydrationCoverage;
+  #coverageSources?: HydrationCoverageSources;
+  #hydrationPrograms?: ProgramsFrame;
+  #hydrationOrderFrame?: ProjectOrderFrame;
+  #hydrationAliases = new Map<string, string>();
+  #hydrationInventoryComplete?: () => boolean;
+  #attentionFacts?: InboxAttentionFacts;
+  #attentionFinishes?: InboxHydrationIndex;
+  openHydration?: NonNullable<FrameSource["openHydration"]>;
+
+  configureHydration({
+    inventoryComplete,
+    coverage,
+    attention,
+    schedule = scheduleHydration,
+  }: {
+    inventoryComplete: () => boolean;
+    coverage?: HydrationCoverageSources;
+    attention?: InboxAttentionFacts;
+    schedule?: HydrationRebuildSchedule;
+  }): void {
+    if (this.#closed) {
+      coverage?.close();
+      return;
+    }
+    this.#hydration?.close();
+    this.#hydrationCoverage?.close();
+    this.#coverageSources?.close();
+    this.#coverageSources = coverage;
+    this.#hydrationCoverage = coverage && new InboxHydrationCoverage(
+      (scope) => this.#coveragePlan(scope, coverage),
+      schedule,
+      this.snapshotRows ?? 128,
+    );
+    this.#hydrationInventoryComplete = inventoryComplete;
+    this.#attentionFacts = attention;
+    if (!this.#attentionFinishes) {
+      const finishes = this.#attentionFinishes = new InboxHydrationIndex();
+      for (const [id, time] of this.#finishes) {
+        finishes.set(hydrationOrder(time) + id, finishLeaf);
+      }
+    }
+    this.#syncHydrationPrograms();
+    this.#hydration = new InboxHydration({
+      rows: () => this.#hydrationRows(),
+      record: (key) => this.#hydrationRecord(key),
+      authority: (scope) => this.#hydrationAuthority(scope),
+      demand: (scope) => {
+        if (scope.kind === "taskSessions" || scope.kind === "recentSessions") {
+          return this.#hydrationCoverage?.demand(scope);
+        }
+      },
+      cut: () => this.#hydrationCut(),
+      schedule,
+      sliceRows: this.snapshotRows ?? 128,
+    });
+    this.openHydration = (view) => this.#openHydration(view);
+  }
+
+  async checkHydration(
+    params: HydrationCheckParams,
+    signal?: AbortSignal,
+    indexRevision?: () => number,
+  ): Promise<HydrationCheckResult> {
+    signal?.throwIfAborted();
+    if (!this.#closed) {
+      if (this.durable) await this.ready();
+      else this.#identity();
+    }
+    try {
+      return await this.#hydration?.check(
+        params,
+        signal,
+        {
+          cut: indexRevision && (() => this.#hydrationCut(indexRevision)),
+          defer: true,
+        },
+      ) ?? {
+        results: params.scopes.map(({ scope }) => ({
+          scope,
+          kind: "unconfirmed",
+        })),
+      };
+    } catch (error) {
+      hydrationParamsError(error);
+    }
+  }
+
+  #hydrationCut(indexRevision = () => this.index.rev) {
+    return {
+      inbox: this.#publication.version(),
+      indexRevision: indexRevision(),
+    };
+  }
+
+  #attention(watermark: number | undefined): HydrationAttentionFrame {
+    const sessions = new Map<string, Set<HydrationAttentionKind>>();
+    const add = (id: string, kind: HydrationAttentionKind) => {
+      if (this.index.snapshotEntry(id)?.deleted) return;
+      let kinds = sessions.get(id);
+      if (!kinds) sessions.set(id, kinds = new Set());
+      kinds.add(kind);
+    };
+    const facts = this.#attentionFacts;
+    if (facts) {
+      for (const id of facts.pendingIDs()) {
+        const entry = this.index.snapshotEntry(id);
+        if (!entry || entry.deleted) continue;
+        const { permissions, questions } = this.supervision.pendingInputs(
+          entry,
+        );
+        if (permissions.length) add(id, "permission");
+        if (questions && !facts.inputsAreForms(id)) add(id, "question");
+      }
+      for (const { sessionID, kind } of facts.forms()) add(sessionID, kind);
+    }
+    if (watermark !== undefined && this.#attentionFinishes) {
+      const finishes = this.#attentionFinishes;
+      // The first key of the next millisecond excludes all ties at the browser mark.
+      const start = finishes.rank(hydrationOrder(watermark + 1));
+      const user = this.user;
+      for (const key of finishes.keys(start, finishes.size - start)) {
+        const id = key.slice(16);
+        if (this.#finishes.get(id)! > this.#seenTerminal(id, user)) {
+          add(id, "finished");
+        }
+      }
+    }
+    return {
+      t: "hydration.attention",
+      sessions: [...sessions.keys()].sort().map((sessionID) => ({
+        sessionID,
+        kinds: attentionKinds.filter((kind) =>
+          sessions.get(sessionID)!.has(kind)
+        ),
+      })),
+    };
+  }
+
+  #openHydration(view: () => ViewLease): FrameSource {
+    let initial = true;
+    return {
+      keys: (lease) => this.#viewKeys(lease, false),
+      initialFrame: () => {
+        initial = false;
+        return this.#attention(view().attentionWatermark);
+      },
+      prepareView: (signal) => {
+        const lease = view();
+        return hydrateInboxViewMetadata(lease, {
+          index: this.index,
+          hydrate: this.hydrate &&
+            ((ids, signal) => this.hydrate!(ids, signal)),
+          labels: [...lease.historyNeighbors ?? [], ...lease.references ?? []],
+        }, signal);
+      },
+      listen: (listener) =>
+        this.listen((frame) => {
+          if (!initial) listener(frame);
+        }),
+    };
+  }
+
+  #hydrationAuthority(scope: HydrationScope): HydrationAuthority {
+    // Production native scopes have an independent, pinned coverage proof.
+    // The optional standalone composition retains its supplied authority gate.
+    if (!this.#hydrationCoverage && !this.#hydrationInventoryComplete?.()) {
+      return "unconfirmed";
+    }
+    if (scope.kind === "taskSessions") {
+      return this.#tasks.has(scope.task) ? "current" : "gone";
+    }
+    const discoveryIncomplete = this.#discoveryPending ||
+      !!this.#discoveryError;
+    if (scope.kind === "programsAndProjects") {
+      return discoveryIncomplete || !this.#hydrationInventoryComplete?.()
+        ? "unconfirmed"
+        : "current";
+    }
+    if (
+      this.summaries.values.has(scope.project) ||
+      this.#projects.has(scope.project) &&
+        this.summaries.leaf(scope.project) === scope.project
+    ) return "current";
+    return discoveryIncomplete || !this.#hydrationInventoryComplete?.()
+      ? "unconfirmed"
+      : "gone";
+  }
+
+  #coveragePlan(
+    scope: NativeHydrationScope,
+    sources: HydrationCoverageSources,
+  ): HydrationCoveragePlan | undefined {
+    const queries: HydrationCoverageQuery[] = [];
+    if (scope.kind === "taskSessions") {
+      const task = this.#tasks.get(scope.task);
+      for (const root of [...new Set(task?.sessions ?? [])].sort()) {
+        const source = sources.session(root);
+        if (!source) return;
+        queries.push(
+          { source, selector: { kind: "session", sessionID: root } },
+          { source, selector: { kind: "children", parentID: root } },
+        );
+      }
+      return coveragePlan(task?.directory ?? "", queries);
+    }
+
+    if (!this.#hydrationInventoryComplete?.()) return;
+    // These are the same checkout-local memberships used by recent rows.
+    // Do not read all runtimes, or walk repository siblings/descendant paths.
+    const targets = new Map<string, { instance: string; directory: string }>();
+    for (const target of this.summaries.sessionScopes(scope.project)) {
+      targets.set(JSON.stringify([target.instance, target.directory]), target);
+    }
+    if (!targets.size) {
+      targets.set("", {
+        instance: this.index.defaultInstance,
+        directory: scope.project,
+      });
+    }
+    for (const key of [...targets.keys()].sort()) {
+      const { instance, directory } = targets.get(key)!;
+      const source = sources.directory(instance);
+      if (!source) return;
+      queries.push({ source, selector: { kind: "directory", directory } });
+    }
+    return coveragePlan(this.summaries.leaf(scope.project), queries);
+  }
+
+  *#hydrationRows(): IterableIterator<HydrationRecordKey> {
+    for (const { id } of this.#hydrationPrograms?.programs ?? []) {
+      yield { kind: "program", id };
+    }
+    for (const id of this.#projects.keys()) {
+      if (this.summaries.leaf(id) === id && !this.summaries.values.has(id)) {
+        yield { kind: "project", id };
+      }
+    }
+    for (const id of this.summaries.values.keys()) {
+      yield { kind: "project", id };
+    }
+    for (const id of this.#tasks.keys()) yield { kind: "task", id };
+    for (const id of this.index.metadataIDs()) yield { kind: "session", id };
+  }
+
+  #hydrationProject(directory: string): ProjectRecord | undefined {
+    const summary = this.summaries.values.get(directory);
+    if (this.summaries.leaf(directory) !== directory && !summary) return;
+    const record = this.#projects.get(directory);
+    if (record) return record;
+    if (!summary) return;
+    for (const scope of summary.scopes ?? []) {
+      const saved = this.#projects.get(scope);
+      if (saved && this.summaries.leaf(scope) === directory) {
+        return { ...saved, directory };
+      }
+    }
+    return { directory, added: false, inactive: false, lastVisit: 0 };
+  }
+
+  #hydrationEntity(
+    kind: EntityState["kind"],
+    id: string,
+  ): EntityState | undefined {
+    const entity = this.states.get(entityKey(kind, id));
+    // Previous is a transition witness, not part of the shown row.
+    return entity && { ...entity, previous: entity.state };
+  }
+
+  #hydrationRecord(
+    { kind, id }: HydrationRecordKey,
+  ): HydrationRecord | undefined {
+    switch (kind) {
+      case "program": {
+        const programs = this.#hydrationPrograms?.programs;
+        const position = programs?.findIndex((program) => program.id === id) ??
+          -1;
+        if (position < 0) return;
+        const program = programs![position];
+        return {
+          kind,
+          id,
+          instance: null,
+          updatedAt: 0,
+          value: { program, entity: this.#hydrationEntity("program", id) },
+          memberships: [{
+            group: hydrationRoster,
+            orderKey: `0${hydrationOrder(position)}`,
+          }],
+        };
+      }
+      case "project": {
+        const project = this.#hydrationProject(id);
+        if (!project) return;
+        const summary = this.summaries.values.get(id);
+        const alias = this.#hydrationAliases.get(id);
+        const membership = alias === undefined
+          ? undefined
+          : this.#hydrationPrograms?.members[alias];
+        return {
+          kind,
+          id,
+          instance: null,
+          updatedAt: Math.max(
+            project.lastVisit,
+            project.inactiveAt ?? 0,
+            summary?.lastActivity ?? 0,
+          ),
+          value: {
+            project,
+            summary,
+            membership,
+            entity: this.#hydrationEntity("project", id),
+          },
+          memberships: [{ group: hydrationRoster, orderKey: `1${id}` }],
+        };
+      }
+      case "task": {
+        const task = this.#tasks.get(id);
+        if (!task) return;
+        const project = this.summaries.leaf(task.directory);
+        return {
+          kind,
+          id,
+          instance: null,
+          updatedAt: 0,
+          value: {
+            task,
+            entity: this.#hydrationEntity("task", taskEntityID("task", id)),
+          },
+          memberships: [{
+            group: hydrationGroupKey({ kind: "projectTasks", project }),
+            orderKey: hydrationOrder(task.order),
+          }],
+        };
+      }
+      case "session": {
+        const metadata = this.index.getMetadata(id);
+        if (!metadata) return;
+        const {
+          hierarchyRevision: _revision,
+          taskCreateMarker: _marker,
+          ...session
+        } = metadata;
+        const hierarchy = this.index.hierarchy.node(id);
+        session.hierarchy = hierarchy;
+        const member = hierarchy?.membership;
+        const task = member?.kind === "assigned" ? member.taskID : undefined;
+        const orderKey = hydrationOrder(-session.timeUpdated);
+        const memberships: HydrationRecord["memberships"] = [];
+        if (task !== undefined) {
+          memberships.push({
+            group: hydrationGroupKey({ kind: "taskSessions", task }),
+            orderKey,
+          });
+        }
+        if (!session.deleted) {
+          const project = this.summaries.sessionLeaf(session);
+          memberships.push({
+            group: hydrationGroupKey({ kind: "recentSessions", project }),
+            orderKey,
+          });
+        }
+        return {
+          kind,
+          id,
+          instance: this.index.projectInstance(id),
+          updatedAt: session.timeUpdated,
+          value: { session, entity: this.#hydrationEntity("session", id) },
+          memberships,
+          referencedTask: task,
+        };
+      }
+    }
+  }
+
+  #hydrationChanged(kind: HydrationRecordKey["kind"], id: string): void {
+    this.#hydration?.enqueue({ kind, id });
+  }
+
+  #hydrationProjectChanged(directory: string): void {
+    if (!this.#hydration) return;
+    this.#hydrationChanged("project", directory);
+    const leaf = this.summaries.leaf(directory);
+    if (leaf !== directory) this.#hydrationChanged("project", leaf);
+  }
+
+  #hydrationFamilyChanged(root: string): void {
+    if (!this.#hydration) return;
+    for (const id of this.index.descendants(root)) {
+      this.#hydrationChanged("session", id);
+    }
+  }
+
+  #hydrationIndexChanged(entry: IndexMetadata, previous?: IndexMetadata): void {
+    if (
+      !previous || entry.parentID !== previous.parentID ||
+      entry.directory !== previous.directory ||
+      entry.owner !== previous.owner ||
+      entry.projectID !== previous.projectID ||
+      entry.checkoutRoot !== previous.checkoutRoot ||
+      entry.taskCreateMarker !== previous.taskCreateMarker
+    ) {
+      this.#hydrationFamilyChanged(entry.id);
+    } else this.#hydrationChanged("session", entry.id);
+  }
+
+  #hydrationEntityChanged(key: string): void {
+    if (!this.#hydration) return;
+    if (key.startsWith("session:")) {
+      this.#hydrationChanged("session", key.slice(8));
+    } else if (key.startsWith("task:task/")) {
+      this.#hydrationChanged("task", key.slice(10));
+    } else if (key.startsWith("project:")) {
+      this.#hydrationChanged("project", key.slice(8));
+    } else if (key.startsWith("program:")) {
+      this.#hydrationChanged("program", key.slice(8));
+    }
+  }
+
+  #syncHydrationPrograms(): void {
+    if (!this.#hydrationInventoryComplete || !this.programs) return;
+    const before = this.#hydrationPrograms;
+    const frame = this.programs.frame(this.#user);
+    const order = this.projectOrder.frame(this.#user);
+    if (before === frame && order === this.#hydrationOrderFrame) return;
+    this.#hydrationPrograms = frame;
+    const aliases = this.#hydrationAliases;
+    const changed = new Set<string>();
+    if (order !== this.#hydrationOrderFrame) {
+      this.#hydrationOrderFrame = order;
+      this.#hydrationAliases = new Map(
+        order.projects.flatMap(({ id, directories }) =>
+          directories.map((directory) => [directory, id] as const)
+        ),
+      );
+      for (const [directory, id] of aliases) {
+        if (this.#hydrationAliases.get(directory) !== id) {
+          changed.add(directory);
+        }
+      }
+      for (const [directory, id] of this.#hydrationAliases) {
+        if (aliases.get(directory) !== id) changed.add(directory);
+      }
+    }
+    const oldPositions = new Map(
+      before?.programs.map((p, i) => [p.id, i] as const),
+    );
+    for (const [position, program] of frame.programs.entries()) {
+      const old = oldPositions.get(program.id);
+      oldPositions.delete(program.id);
+      if (
+        old !== position ||
+        JSON.stringify(before?.programs[old]) !== JSON.stringify(program)
+      ) {
+        this.#hydrationChanged("program", program.id);
+      }
+    }
+    for (const id of oldPositions.keys()) this.#hydrationChanged("program", id);
+    const changedMemberships = new Set<string>();
+    for (
+      const id of new Set([
+        ...Object.keys(before?.members ?? {}),
+        ...Object.keys(frame.members),
+      ])
+    ) {
+      const prior = before?.members[id], member = frame.members[id];
+      if (prior?.program !== member?.program || prior?.by !== member?.by) {
+        changedMemberships.add(id);
+      }
+    }
+    if (changedMemberships.size) {
+      for (const { id, directories } of order.projects) {
+        if (changedMemberships.has(id)) {
+          for (const directory of directories) changed.add(directory);
+        }
+      }
+    }
+    for (const directory of changed) this.#hydrationProjectChanged(directory);
+  }
   #taskScopes = new Map<string, () => ViewLease>();
   #taskProjects = new Map<string, readonly TaskRecord[]>();
   *#listedTasks(view: ViewLease): Iterable<string> {
@@ -314,6 +862,9 @@ export class InboxFeature implements FrameSource {
         : undefined);
   }
   keys(view: ViewLease): string[] {
+    return this.#viewKeys(view, true);
+  }
+  #viewKeys(view: ViewLease, legacy: boolean): string[] {
     const directory = this.#directory(view);
     if (!directory) return [];
     const ids = new Set<string>();
@@ -328,34 +879,42 @@ export class InboxFeature implements FrameSource {
         ) ids.add(id);
       }
     }
-    for (
-      const task of this.#projectTasks(
-        directory,
-        view.selected ? [view.selected] : [],
-      )
-    ) {
-      for (const id of task.sessions) ids.add(id);
-      if (task.reopenSession && !task.closed) ids.add(task.reopenSession);
+    if (legacy) {
+      for (
+        const task of this.#projectTasks(
+          directory,
+          view.selected ? [view.selected] : [],
+        )
+      ) {
+        for (const id of task.sessions) ids.add(id);
+        if (task.reopenSession && !task.closed) ids.add(task.reopenSession);
+      }
     }
-    for (
-      const scope of this.summaries.values.get(directory)?.scopes ?? [directory]
-    ) {
+    const scopes = this.summaries.values.get(directory)?.scopes ?? [directory];
+    for (const scope of scopes) {
       for (const id of this.#terminalSource?.owners(scope) ?? []) {
         if (!this.index.getMetadata(id)?.deleted) ids.add(id);
       }
     }
-    for (
-      const entry
-        of (this.summaries.values.get(directory)?.scopes ?? [directory])
-          .flatMap((scope) => this.index.catalog(scope))
-    ) {
-      if (entry.deleted) continue;
-      if (
-        entityRetainsVisibility(
-          this.states.get(entityKey("session", entry.id)),
-        )
+    if (legacy) {
+      for (
+        const entry of scopes.flatMap((scope) => this.index.catalog(scope))
       ) {
-        ids.add(entry.id);
+        if (entry.deleted) continue;
+        if (
+          entityRetainsVisibility(
+            this.states.get(entityKey("session", entry.id)),
+          )
+        ) {
+          ids.add(entry.id);
+        }
+      }
+    } else {
+      for (const id of this.#visibleSessions) {
+        const entry = this.index.snapshotEntry(id);
+        if (entry && !entry.deleted && scopes.includes(entry.directory)) {
+          ids.add(id);
+        }
       }
     }
     return [...ids];
@@ -413,6 +972,20 @@ export class InboxFeature implements FrameSource {
   #rankRetry: ReturnType<typeof setTimeout> | undefined;
   #rankRetryQueued = false;
   #tasks = new Map<string, TaskRecord>();
+  #taskDirectories = new Map<string, Set<string>>();
+  #taskDirectory(id: string, before?: string, next?: string): void {
+    if (before === next) return;
+    if (before !== undefined) {
+      const ids = this.#taskDirectories.get(before);
+      ids?.delete(id);
+      if (!ids?.size) this.#taskDirectories.delete(before);
+    }
+    if (next !== undefined) {
+      const ids = this.#taskDirectories.get(next) ?? new Set<string>();
+      ids.add(id);
+      this.#taskDirectories.set(next, ids);
+    }
+  }
   #taskProjection(
     ids: readonly string[],
     roots: readonly string[],
@@ -443,12 +1016,23 @@ export class InboxFeature implements FrameSource {
   #closed = false;
   #discovered: string[] = [];
   #discoveryError = "";
+  #discoveryPending = true;
   #scanVersion = 0;
   #policies: ReturnType<Projects["policies"]> = [];
   #seen = new Map<string, Map<string, number>>();
   #opened = new Map<string, Map<string, number | null>>();
   #finishes = new Map<string, number>();
   #transcriptMarkListeners = new Set<() => void>();
+  #recordFinish(id: string, time: number): void {
+    const previous = this.#finishes.get(id);
+    if (previous !== undefined && previous >= time) return;
+    const range = this.#attentionFinishes;
+    if (range) {
+      if (previous !== undefined) range.delete(hydrationOrder(previous) + id);
+      range.set(hydrationOrder(time) + id, finishLeaf);
+    }
+    this.#finishes.set(id, time);
+  }
   readonly supervision: SessionSupervision;
   #terminalSource?: Pick<
     TerminalTracking,
@@ -585,6 +1169,7 @@ export class InboxFeature implements FrameSource {
       : "none";
   }
   #entityPublication = new Set<string>();
+  #visibleSessions = new Set<string>();
   /** Session rows follow the view lease. Its scalar settlement edge also
    * drives connection-wide notification channels without acquiring a row. */
   #entities(
@@ -602,6 +1187,8 @@ export class InboxFeature implements FrameSource {
         this.#entityPublication.add(key);
       } else this.#entityPublication.delete(key);
       if (value.kind === "session") {
+        if (entityRetainsVisibility(value)) this.#visibleSessions.add(value.id);
+        else this.#visibleSessions.delete(value.id);
         this.#publication.settlement(value.id, value.evidence?.settlement);
       }
       this.#publication.capture("entities", key);
@@ -610,12 +1197,15 @@ export class InboxFeature implements FrameSource {
         { op: "entity.upsert", value },
         value.kind === "session" ? { sessionID: value.id } : {},
       );
+      this.#hydrationEntityChanged(key);
     }
     const session = entityKey("session", "");
     for (const key of removals) {
       this.#entityPublication.delete(key);
       if (key.startsWith(session)) {
-        this.#publication.settlement(key.slice(session.length));
+        const id = key.slice(session.length);
+        this.#visibleSessions.delete(id);
+        this.#publication.settlement(id);
       }
       this.#publication.capture("entities", key);
       this.#publication.queue(
@@ -623,6 +1213,7 @@ export class InboxFeature implements FrameSource {
         { op: "entity.remove", key },
         key.startsWith(session) ? { sessionID: key.slice(session.length) } : {},
       );
+      this.#hydrationEntityChanged(key);
     }
   }
   #user = "";
@@ -755,11 +1346,20 @@ export class InboxFeature implements FrameSource {
         index.observeInventory(() => programs.inventoryChanged()),
       );
       this.#stops.push(programs.listen((user) => {
-        if (user === this.#user) this.states.programs(programs.groups(user));
+        if (user === this.#user) {
+          this.states.programs(programs.groups(user));
+          this.#syncHydrationPrograms();
+        }
+      }));
+      this.#stops.push(this.projectOrder.listen((user) => {
+        if (user === this.#user) this.#syncHydrationPrograms();
       }));
     }
     if (!durable) this.#identity();
     this.#tasks = new Map(stores.tasks.list().map((task) => [task.id, task]));
+    for (const task of this.#tasks.values()) {
+      this.#taskDirectory(task.id, undefined, task.directory);
+    }
     this.#templates = stores.templates.list();
     this.#policies = stores.projects.policies();
     this.#finishes = new Map(Object.entries(stores.finishes.tokens()));
@@ -780,9 +1380,11 @@ export class InboxFeature implements FrameSource {
         this.#taskProjects.delete(summary.directory);
         this.#discoveryProject(summary.directory, summary);
         this.#publication.summary(summary.directory, summary);
+        this.#hydrationProjectChanged(summary.directory);
       },
       (directory) => {
         this.#publication.summary(directory, null);
+        this.#hydrationProjectChanged(directory);
       },
       this.supervision,
       identityOwner,
@@ -826,6 +1428,7 @@ export class InboxFeature implements FrameSource {
             for (const entry of this.summaries.evidence(change)) {
               this.index.hierarchy.entry(entry);
               this.#observe(entry);
+              this.#hydrationFamilyChanged(entry.id);
             }
             if (change.directories.size) this.index.hierarchy.invalidate();
             return change;
@@ -868,6 +1471,16 @@ export class InboxFeature implements FrameSource {
       );
     }
     this.#stops.push(
+      identityOwner.listen((directories) => {
+        if (!this.#hydration) return;
+        this.#hydrationCoverage?.reconcile();
+        for (const directory of directories) {
+          this.#hydrationProjectChanged(directory);
+          for (const id of this.#taskDirectories.get(directory) ?? []) {
+            this.#hydrationChanged("task", id);
+          }
+        }
+      }),
       index.batchPublications((apply) => this.states.publicationPacket(apply)),
       index.batchStartupFinishes((entries) =>
         durable ? undefined : this.#prepareCatalogFinishes(entries)
@@ -888,6 +1501,7 @@ export class InboxFeature implements FrameSource {
         this.#observe(entry, previous);
         const { digest: _digest, ...metadata } = entry;
         if (durable) {
+          this.#hydrationIndexChanged(entry, previous);
           this.#background(
             this.#topology(() => this.#durableEntry(metadata, previous)),
           );
@@ -896,7 +1510,9 @@ export class InboxFeature implements FrameSource {
         for (const affected of this.summaries.entry(metadata)) {
           // The same activity now belongs to its revised checkout projection.
           this.#observe(affected, affected);
+          this.#hydrationFamilyChanged(affected.id);
         }
+        this.#hydrationIndexChanged(entry, previous);
         if (previous && entry.parentID !== previous.parentID) {
           this.summaries.refresh();
         }
@@ -904,9 +1520,17 @@ export class InboxFeature implements FrameSource {
       index.observeRemoval((id) => {
         this.supervision.forget(id);
         this.summaries.remove(id);
+        this.#hydrationFamilyChanged(id);
+      }),
+      index.listen((frame) => {
+        if (frame.t === "index.snapshot") {
+          this.#hydration?.reset();
+          this.#hydrationCoverage?.reset();
+        }
       }),
       index.observeAuthority((value, instance) => {
         this.summaries.authority(value, instance);
+        this.#hydrationCoverage?.reconcile();
       }),
       index.observeSeeds((values, instance, current) => {
         if (durable) {
@@ -948,6 +1572,7 @@ export class InboxFeature implements FrameSource {
             this.#projects.set(project.directory, project);
             this.#discoveryProject(project.directory);
             this.#publication.capture("projects", project.directory);
+            this.#hydrationProjectChanged(project.directory);
           }
         }
         for (const directory of change.remove) {
@@ -962,6 +1587,7 @@ export class InboxFeature implements FrameSource {
               op: "project.remove",
               directory,
             });
+            this.#hydrationProjectChanged(directory);
           }
         }
         if (pending.size) {
@@ -976,7 +1602,7 @@ export class InboxFeature implements FrameSource {
         ) {
           return;
         }
-        this.#finishes.set(session, time);
+        this.#recordFinish(session, time);
         if (durable) this.#projectObservedActivity(session, true);
         else this.summaries.mark(session);
         this.#publication.capture("finishes", session);
@@ -1018,8 +1644,26 @@ export class InboxFeature implements FrameSource {
         this.#publication.taskRevision++;
         this.index.hierarchy.invalidate();
         const changedRoots = new Set<string>();
+        const renamedRoots = new Set<string>();
         for (const task of change.upsert) {
-          const before = this.#tasks.get(task.id)?.sessions ?? [];
+          const oldTask = this.#tasks.get(task.id);
+          const before = oldTask?.sessions ?? [];
+          if (
+            oldTask?.directory !== task.directory ||
+            before.some((id) => !task.sessions.includes(id)) ||
+            task.sessions.some((id) => !before.includes(id))
+          ) {
+            this.#hydrationCoverage?.invalidate({
+              kind: "taskSessions",
+              task: task.id,
+            });
+          }
+          if (
+            oldTask &&
+            (oldTask.name !== task.name || oldTask.directory !== task.directory)
+          ) {
+            for (const id of before) renamedRoots.add(id);
+          }
           for (const id of before) {
             if (!task.sessions.includes(id)) changedRoots.add(id);
           }
@@ -1027,7 +1671,9 @@ export class InboxFeature implements FrameSource {
             if (!before.includes(id)) changedRoots.add(id);
           }
           this.#invalidateTasks(task.directory);
+          this.#taskDirectory(task.id, oldTask?.directory, task.directory);
           this.#tasks.set(task.id, task);
+          this.#hydrationChanged("task", task.id);
           this.#publication.capture("tasks", task.id);
           this.#publication.queue(`task:${task.id}`, {
             op: "task.upsert",
@@ -1038,10 +1684,16 @@ export class InboxFeature implements FrameSource {
           });
         }
         for (const id of change.remove) {
+          this.#hydrationCoverage?.invalidate({
+            kind: "taskSessions",
+            task: id,
+          });
           const task = this.#tasks.get(id);
           for (const root of task?.sessions ?? []) changedRoots.add(root);
           if (task) this.#invalidateTasks(task.directory);
+          this.#taskDirectory(id, task?.directory);
           this.#tasks.delete(id);
+          this.#hydrationChanged("task", id);
           this.#publication.capture("tasks", id);
           this.#publication.queue(`task:${id}`, { op: "task.remove", id }, {
             directory: task?.directory ?? "",
@@ -1049,6 +1701,8 @@ export class InboxFeature implements FrameSource {
           });
         }
         this.states.membershipChanged(changedRoots);
+        for (const root of renamedRoots) changedRoots.add(root);
+        for (const root of changedRoots) this.#hydrationFamilyChanged(root);
       }),
       stores.templates.listen(({ templates }) => {
         this.#templates = templates;
@@ -1281,7 +1935,9 @@ export class InboxFeature implements FrameSource {
         const { digest: _digest, ...metadata } = live;
         for (const affected of this.summaries.entry(metadata, change)) {
           this.#observe(affected, affected);
+          this.#hydrationFamilyChanged(affected.id);
         }
+        this.#hydrationIndexChanged(metadata, previous);
         if (previous && metadata.parentID !== previous.parentID) {
           this.summaries
             .refresh();
@@ -1385,10 +2041,12 @@ export class InboxFeature implements FrameSource {
       if (current) {
         this.index.hierarchy.entry(current);
         this.#observe(current);
+        this.#hydrationFamilyChanged(current.id);
       }
       yield;
     }
     this.index.hierarchy.invalidate();
+    this.#hydrationCoverage?.reconcile();
   }
   #discoveryProject(
     directory: string,
@@ -1665,12 +2323,16 @@ export class InboxFeature implements FrameSource {
       ) => [project.directory, project]),
     );
     this.#publication.reset();
+    this.#hydration?.reset();
+    this.#hydrationCoverage?.reset();
     this.#entityPublication.clear();
+    this.#visibleSessions.clear();
     this.states.reset();
   }
   #refreshPrincipal(user: string): void {
     if (this.programs) {
       this.states.programs(this.programs.groups(user));
+      this.#syncHydrationPrograms();
     }
     for (const target of this.#operation?.targets() ?? []) {
       this.#operationInput(target);
@@ -1787,6 +2449,9 @@ export class InboxFeature implements FrameSource {
     if (this.#closed) return this.#closedWork;
     this.#closed = true;
     this.#transcriptMarkListeners.clear();
+    this.#hydration?.close();
+    this.#hydrationCoverage?.close();
+    this.#coverageSources?.close();
     clearTimeout(this.#rankRetry);
     this.#projectRanks.clear();
     this.#pendingReactivation.clear();
@@ -1818,8 +2483,10 @@ export class InboxFeature implements FrameSource {
     for (const entry of entries) {
       this.index.hierarchy.entry(entry);
       this.#observe(entry);
+      this.#hydrationFamilyChanged(entry.id);
     }
     this.index.hierarchy.invalidate();
+    this.#hydrationCoverage?.reconcile();
   }
   #admitCatalogFinishes(entries: readonly IndexMetadata[]): void {
     const prepare = this.#prepareCatalogFinishes(entries);
@@ -1848,10 +2515,7 @@ export class InboxFeature implements FrameSource {
       // Expose the committed packet before calling any per-key listener.
       store.db.afterCommit(tx, () => {
         for (const [id, terminal] of finishes) {
-          this.#finishes.set(
-            id,
-            Math.max(terminal, this.#finishes.get(id) ?? 0),
-          );
+          this.#recordFinish(id, terminal);
         }
       });
       for (const [id, terminal] of finishes) store.observe(id, terminal, tx);
@@ -2124,6 +2788,7 @@ export class InboxFeature implements FrameSource {
   }
   async #scan(): Promise<void> {
     const version = ++this.#scanVersion;
+    this.#discoveryPending = true;
     // Retired template results must not survive a new configuration.
     this.#discovered = [];
     this.#discoveryError = "";
@@ -2147,6 +2812,7 @@ export class InboxFeature implements FrameSource {
       if (this.#closed || version !== this.#scanVersion) return;
       this.#discoveryError = errorMessage(error);
     }
+    this.#discoveryPending = false;
     this.#publication.queue("discovery", {
       op: "discovery",
       directories: [...this.#discovered],
@@ -2228,6 +2894,22 @@ export class InboxFeature implements FrameSource {
       handler: (ctx) =>
         this.#views.get(ctx.request?.id ?? "")?.() ??
           this.baseline(ctx.execution?.signal),
+    });
+    rpc.register("hydration.check", {
+      execution: readExecution(() => ({ resource: "inbox-hydration" })),
+      params: (raw) => {
+        try {
+          return parseHydrationCheck(raw);
+        } catch (error) {
+          hydrationParamsError(error);
+        }
+      },
+      handler: (ctx, params) =>
+        this.checkHydration(
+          params,
+          ctx.execution?.signal ?? ctx.request?.signal,
+          ctx.request?.indexRevision,
+        ),
     });
     rpc.register("projects.list", {
       execution: readExecution(() => ({ resource: "projects" })),

@@ -99,7 +99,10 @@ export class IndexStore extends SessionIndex {
   readonly hierarchy = new SessionHierarchy((id) => this.projectInstance(id));
 
   /** A port, not another index. All writes reuse the aggregate publication hooks. */
-  scoped(admission: SessionAdmission): SessionIndexView {
+  scoped(
+    admission: SessionAdmission,
+    acceptCatalog?: (entry: SessionMetadata) => boolean,
+  ): SessionIndexView {
     const { active, owns, claim, allows, instanceID } = admission;
     let startup: {
       rows: SessionMetadata[];
@@ -209,7 +212,9 @@ export class IndexStore extends SessionIndex {
       this.publishCatalog(
         entries.map(tag),
         merge && ((entry, previous) => tag(merge(entry, previous))),
-        (entry) => current() && admit(entry),
+        (entry) =>
+          current() && (!acceptCatalog || acceptCatalog(entry)) &&
+          admit(entry) && (!acceptCatalog || acceptCatalog(entry)),
         () => active() && current(),
       );
     const snapshotEntries = () =>
@@ -228,6 +233,7 @@ export class IndexStore extends SessionIndex {
             admission,
             current,
             writer,
+            acceptCatalog,
           ),
       }),
       startupPacket,
@@ -299,7 +305,9 @@ export class IndexStore extends SessionIndex {
     admission: SessionAdmission,
     current: () => boolean,
     writer: StartupHistoryPort,
+    acceptCatalog?: (entry: SessionMetadata) => boolean,
   ): Promise<void> {
+    if (acceptCatalog) entries = entries.filter(acceptCatalog);
     if (!entries.length) return;
     const active = () =>
       admission.active() && current() && this.#historyWriter === writer;
@@ -328,7 +336,8 @@ export class IndexStore extends SessionIndex {
           merge,
           (entry) =>
             active() && admission.owns(entry.id) &&
-            (!entry.parentID || admission.owns(entry.parentID)),
+            (!entry.parentID || admission.owns(entry.parentID)) &&
+            (!acceptCatalog || acceptCatalog(entry)),
           active,
         );
       },

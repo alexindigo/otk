@@ -37,6 +37,9 @@ export class RequestAttention implements FrameSource {
       }),
     ];
   }
+  pendingIDs(): Iterable<string> {
+    return this.#pending.values();
+  }
   keys(): string[] {
     this.#routes.clear();
     const ensure = (id: string) => {

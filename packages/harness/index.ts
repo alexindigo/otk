@@ -46,7 +46,7 @@ export type NativeIndexWitness = {
 
 /** The adapter's index port excludes aggregate turn-loader and lease ownership. */
 export type SessionIndexView =
-  & Omit<SessionIndex, "turnLoader" | "retainTurns">
+  & Omit<SessionIndex, "turnLoader" | "retainTurns" | "metadataIDs">
   & {
     /** Worker composition only. Join before publishing a native fact or its
      * dependent events. The unchanged/owned path returns synchronously. */
@@ -201,6 +201,10 @@ export class SessionIndex {
     if (!entry) return;
     const { digest: _digest, ...metadata } = entry;
     return structuredClone(metadata);
+  }
+  /** Lazy owner-side walk; does not materialize or clone index entries. */
+  metadataIDs(): IterableIterator<string> {
+    return this.#entries.keys();
   }
   *values(): IterableIterator<IndexEntry> {
     for (const entry of this.#entries.values()) yield structuredClone(entry);
