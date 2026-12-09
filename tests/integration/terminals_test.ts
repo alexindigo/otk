@@ -173,7 +173,10 @@ async function application(
     fromFileUrl(new URL("../../web/dist/", import.meta.url)),
     { environment },
   );
-  if (second) assert(app.ownership.scope(second.publication()).claim(B));
+  if (second) {
+    const placement = app.ownership.scope(second.publication());
+    assert(await placement.claimProven!(B));
+  }
   const remove = (id: string) => {
     removed.add(id);
     app.index.applyDigest({
@@ -781,11 +784,17 @@ test("checkout dependency publication observes owner counts, orphan-only project
     conn: SidecarConnection,
     directory: string,
     count: number,
+    owners: readonly string[] = [],
   ) {
     const end = Date.now() + 8000;
     for (;;) {
       const inbox = (await conn.rpc.call("inbox.get", {})).inbox;
-      if ((inbox.summaries?.[directory]?.dependencies ?? 0) === count) {
+      if (
+        (inbox.summaries?.[directory]?.dependencies ?? 0) === count &&
+        owners.every((id) =>
+          inbox.entities?.[entityKey("session", id)]?.dependencies === 1
+        )
+      ) {
         return inbox;
       }
       assert(
@@ -798,7 +807,7 @@ test("checkout dependency publication observes owner counts, orphan-only project
     }
   }
   await socket.stop();
-  const active = await summary(client.conn, app.root, 2);
+  const active = await summary(client.conn, app.root, 2, [A, B]);
   assertEquals(active.summaries?.[app.root]?.status, "dependencies");
   // D62/D65: terminal dependencies and native activity come from the same
   // session entity; the former does not make an idle native session working.

@@ -7,7 +7,7 @@ import {
   entityKey,
   type SessionMetadata,
 } from "@otk/protocol";
-import { HeldTranscripts, OtkDb, prefsMigrations } from "@otk/store";
+import { HeldTranscripts, OtkDb, prefsMigrations, WalReader } from "@otk/store";
 import { startApplication } from "../../../application.ts";
 import { InboxFeature } from "../../../core/features/inbox.ts";
 import { ProjectIdentity } from "../../../core/index/project-identity.ts";
@@ -119,13 +119,21 @@ async function settings() {
   return config;
 }
 
+/** A producer can enqueue several callbacks; no consumer reads their result
+ * before the callback tail has joined the writer. */
+async function acknowledged(sink: HarnessSink): Promise<void> {
+  assert(sink.joinPublication);
+  await sink.joinPublication(() => true);
+}
+
 test("admitted transcript content is durable before fanout, even without recipients", async () => {
   const host = publisher("host");
   const config = await settings();
   const app = await startApplication(config, host.instances, config.state.path);
+  const reader = new WalReader(config.state.path, config.storage.busyms);
   try {
     const key = { instanceID: "host", sessionID: hostID };
-    const held = new HeldTranscripts(app.connections.rpc.context.store);
+    const held = new HeldTranscripts(reader.queries);
     const message = {
       id: "prompt",
       sessionID: hostID,
@@ -143,8 +151,10 @@ test("admitted transcript content is durable before fanout, even without recipie
       fanout(...args);
     };
     host.sink.content(hostID, { op: "message.upsert", message });
+    await acknowledged(host.sink);
     assertEquals(writes, 1);
   } finally {
+    reader.close();
     await app.stop();
   }
 });
@@ -153,9 +163,10 @@ test("offscreen native transcript mutations update only held content without fan
   const host = publisher("host");
   const config = await settings();
   const app = await startApplication(config, host.instances, config.state.path);
+  const reader = new WalReader(config.state.path, config.storage.busyms);
   try {
     const key = { instanceID: "host", sessionID: hostID };
-    const held = new HeldTranscripts(app.connections.rpc.context.store);
+    const held = new HeldTranscripts(reader.queries);
     const bodies = () => held.read(key).map(({ body }) => JSON.parse(body));
     const record = {
       id: "held",
@@ -165,23 +176,28 @@ test("offscreen native transcript mutations update only held content without fan
       parts: [],
     };
     host.sink.content(hostID, { op: "message.upsert", message: record });
+    await acknowledged(host.sink);
     app.connections.content = () => {
       throw new Error("Storage-only mutation was fanned out");
     };
     const edit = { ...record, time: { created: 124 } };
     host.sink.heldContent?.(hostID, { op: "message.upsert", message: edit });
+    await acknowledged(host.sink);
     assertEquals(bodies(), [edit]);
     host.sink.heldContent?.(hostID, {
       op: "message.upsert",
       message: { ...record, id: "unheld" },
     });
+    await acknowledged(host.sink);
     assertEquals(bodies(), [edit]);
     host.sink.heldContent?.(hostID, {
       op: "message.remove",
       messageID: edit.id,
     });
+    await acknowledged(host.sink);
     assertEquals(bodies(), []);
   } finally {
+    reader.close();
     await app.stop();
   }
 });
@@ -190,9 +206,10 @@ test("native transcript repair invalidates only the affected held records", asyn
   const host = publisher("host");
   const config = await settings();
   const app = await startApplication(config, host.instances, config.state.path);
+  const reader = new WalReader(config.state.path, config.storage.busyms);
   try {
     const key = { instanceID: "host", sessionID: hostID };
-    const held = new HeldTranscripts(app.connections.rpc.context.store);
+    const held = new HeldTranscripts(reader.queries);
     const ids = () => held.read(key).map(({ id }) => id);
     for (const [created, id] of ["one", "two", "three"].entries()) {
       host.sink.content(hostID, {
@@ -207,12 +224,16 @@ test("native transcript repair invalidates only the affected held records", asyn
       });
     }
     host.sink.heldRepair?.(hostID, { kind: "message", messageID: "two" });
+    await acknowledged(host.sink);
     assertEquals(ids(), ["one", "three"]);
     host.sink.heldRepair?.(hostID, { kind: "revert", boundaryID: "three" });
+    await acknowledged(host.sink);
     assertEquals(ids(), ["one"]);
     host.sink.heldRepair?.(hostID, { kind: "revert", boundaryID: "missing" });
+    await acknowledged(host.sink);
     assertEquals(ids(), []);
   } finally {
+    reader.close();
     await app.stop();
   }
 });
@@ -241,7 +262,7 @@ function projectSeed(
 
 function projectPair(
   name: string,
-  run: (a: HarnessSink, b: HarnessSink, inbox: InboxFeature) => void,
+  run: (a: HarnessSink, b: HarnessSink, inbox: InboxFeature) => Promise<void>,
 ) {
   test(name, async () => {
     const cfg = await settings(), index = new IndexStore();
@@ -259,7 +280,7 @@ function projectPair(
       const inbox = app.connections.sources.find((s): s is InboxFeature =>
         s instanceof InboxFeature
       )!;
-      run(host.sink, other.sink, inbox);
+      await run(host.sink, other.sink, inbox);
     } finally {
       await other.instances.default.stop();
       await app.stop();
@@ -269,11 +290,13 @@ function projectPair(
 
 projectPair(
   "instance project metadata and checkout boundaries do not follow a colliding native ID",
-  (host, other, inbox) => {
-    host.projectSeeds!([projectSeed("/project", "Host")]);
-    other.projectSeeds!([projectSeed("/project/nested", "Other")]);
+  async (host, other, inbox) => {
+    await host.projectSeeds!([projectSeed("/project", "Host")]);
+    await other.projectSeeds!([projectSeed("/project/nested", "Other")]);
     host.indexUpsert({ ...row(hostID), directory: "/project/nested/host" });
     other.indexUpsert({ ...row(otherID), directory: "/project/nested/other" });
+    await Promise.all([acknowledged(host), acknowledged(other)]);
+    await inbox.joinAcknowledgedObservations();
     assertEquals(
       host.projectMetadata!({
         presentation: { id: "project", name: "Updated" },
@@ -316,12 +339,14 @@ projectPair(
 
 projectPair(
   "shared checkout aggregates counts and survives a single contributor disconnect",
-  (host, other, inbox) => {
+  async (host, other, inbox) => {
     host.projectAuthority!("current");
     other.projectAuthority!("current");
-    host.projectSeeds!([projectSeed("/project", "Host", "retired-db")]);
-    other.projectSeeds!([projectSeed("/project", "Other")]);
-    host.projectSeeds!([projectSeed("/project", "Host", "replacement-db")]);
+    await host.projectSeeds!([projectSeed("/project", "Host", "retired-db")]);
+    await other.projectSeeds!([projectSeed("/project", "Other")]);
+    await host.projectSeeds!([
+      projectSeed("/project", "Host", "replacement-db"),
+    ]);
     const get = () => inbox.summaries.values.get("/project")!;
     assertEquals(get().memberships?.map(({ source }) => source).sort(), [
       "native-db",
@@ -334,7 +359,7 @@ projectPair(
       ["native-db", "replacement-db"],
     );
     const seed = projectSeed("/project", "Other");
-    other.projectSeeds!([{
+    await other.projectSeeds!([{
       ...seed,
       identities: [{
         ...seed.identities![0],
@@ -356,6 +381,8 @@ projectPair(
       ...row(otherID),
       activity: { inputs: { fresh: true, keys: ["input"] } },
     });
+    await Promise.all([acknowledged(host), acknowledged(other)]);
+    await inbox.joinAcknowledgedObservations();
     assertEquals(get().status, "blocked");
     other.connection("reconnecting");
     assertEquals(get().authority, "current");
@@ -377,7 +404,7 @@ projectPair(
 
 projectPair(
   "a disconnected checkout does not stale another instance at the same remote project",
-  (host, other, inbox) => {
+  async (host, other, inbox) => {
     const remote = {
       key: "remote:https://github.com/otk/project",
       owner: "otk",
@@ -400,8 +427,8 @@ projectPair(
     };
     host.projectAuthority!("current");
     other.projectAuthority!("current");
-    host.projectSeeds!([clone("/one")]);
-    other.projectSeeds!([clone("/two")]);
+    await host.projectSeeds!([clone("/one")]);
+    await other.projectSeeds!([clone("/two")]);
     assertEquals(
       inbox.summaries.values.get("/two")?.topology?.canonicalRoot,
       "/one",
@@ -414,11 +441,11 @@ projectPair(
 
 projectPair(
   "removed worktrees with equal native IDs have distinct archives",
-  (host, other, inbox) => {
-    const archived = (sink: HarnessSink, root: string, id: string) => {
+  async (host, other, inbox) => {
+    const archived = async (sink: HarnessSink, root: string, id: string) => {
       const directory = `${root}.old`;
       const seed = projectSeed(root, root);
-      sink.projectSeeds!([seed, {
+      await sink.projectSeeds!([seed, {
         ...seed,
         directory,
         identities: [{
@@ -437,9 +464,11 @@ projectPair(
         directory,
         activity: { terminal: 7, outcome: "succeeded" },
       });
+      await acknowledged(sink);
+      await inbox.joinAcknowledgedObservations();
     };
-    archived(host, "/first", hostID);
-    archived(other, "/second", otherID);
+    await archived(host, "/first", hostID);
+    await archived(other, "/second", otherID);
     const first = inbox.summaries.values.get("/first.old")!;
     const second = inbox.summaries.values.get("/second.old")!;
     assertEquals(first.archived, true);
@@ -464,8 +493,10 @@ test("one-owner snapshot patch and retention trace", async () => {
     index.listen((frame) => trace.push(frame));
     index.turnLoader = (id) => trace.push({ load: id });
     host.sink.indexReset([row(hostID), row(childID, hostID)]);
+    await acknowledged(host.sink);
     trace.push(index.snapshot());
     host.sink.indexReset([row(childID, hostID)]);
+    await acknowledged(host.sink);
     assert(index.get(hostID));
     const release = index.retainTurns(childID);
     const delta = digest(childID);
@@ -478,6 +509,7 @@ test("one-owner snapshot patch and retention trace", async () => {
     release();
     assertEquals(index.get(childID)!.digest.turns, {});
     host.sink.indexRemove(childID);
+    await acknowledged(host.sink);
     trace.push(index.snapshot());
     host.sink.index!.reset([row(hostID)]);
     trace.push(index.snapshot());
@@ -501,6 +533,7 @@ test("catalog packets admit owned rows before publishing and fence retired write
       transport(),
     );
     host.sink.indexUpsert(row(hostID));
+    await acknowledged(host.sink);
     const admitted: string[][] = [], published: string[] = [];
     index.observeCatalogAdmission((rows) => {
       assertEquals(index.get(childID), undefined);
@@ -511,12 +544,16 @@ test("catalog packets admit owned rows before publishing and fence retired write
       assertEquals(admitted, [[childID, parentID]]);
       other.instances.default.retirePublications();
     });
-    other.sink.index!.upsertCatalog([
-      { ...row(hostID), title: "collision" },
-      row(otherID, hostID),
-      row(childID, parentID),
-      row(parentID),
-    ]);
+    await other.sink.index!.publishAcknowledgedCatalog!(
+      [
+        { ...row(hostID), title: "collision" },
+        row(otherID, hostID),
+        row(childID, parentID),
+        row(parentID),
+      ],
+      undefined,
+      () => true,
+    );
     assertEquals(admitted, [[childID, parentID]]);
     assertEquals(published, [childID]);
     assertEquals(index.get(hostID)?.title, hostID);
@@ -544,6 +581,7 @@ test("duplicate publisher cannot write metadata, digest, removal, content or a c
   try {
     await startInstance(other.instances.default, index, app.ownership, wire);
     host.sink.indexUpsert(row(hostID));
+    await acknowledged(host.sink);
     const observed: string[] = [];
     index.observe((entry) => observed.push(entry.id));
     index.observeRemoval((id) => observed.push(id));
@@ -559,6 +597,7 @@ test("duplicate publisher cannot write metadata, digest, removal, content or a c
     other.sink.indexRemove(hostID);
     scoped.remove(hostID);
     other.sink.indexUpsert(row(childID, hostID));
+    await acknowledged(other.sink);
     assertEquals(JSON.stringify(index.snapshot()), before);
     assertEquals(index.descendants(hostID), new Set([hostID]));
     assertEquals(scoped.getMetadata(hostID), undefined);
@@ -571,9 +610,12 @@ test("duplicate publisher cannot write metadata, digest, removal, content or a c
     // A child can arrive before its genuine parent, but the reserved edge
     // cannot later resolve against the wrong publisher's row.
     other.sink.indexUpsert(row(childID, parentID));
+    await acknowledged(other.sink);
     host.sink.indexUpsert(row(parentID));
+    await acknowledged(host.sink);
     assertEquals(index.get(parentID), undefined);
     other.sink.indexUpsert(row(parentID));
+    await acknowledged(other.sink);
     assertEquals(index.ancestors(childID), [parentID]);
   } finally {
     await other.instances.default.stop();
@@ -593,6 +635,7 @@ test("scoped replacement, iteration, stale updates and retired callbacks leave t
     await startInstance(other.instances.default, index, app.ownership, wire);
     host.sink.indexUpsert(row(hostID));
     other.sink.indexUpsert(row(otherID));
+    await Promise.all([acknowledged(host.sink), acknowledged(other.sink)]);
     const scoped = other.sink.index!;
     assertEquals([...scoped.values()].map(({ id }) => id), [otherID]);
     const stale = (id: string) => {
@@ -606,10 +649,12 @@ test("scoped replacement, iteration, stale updates and retired callbacks leave t
     assertEquals(stale(hostID), false);
     assertEquals(index.get(otherID)?.digest.stale, true);
     other.sink.indexReset([]);
+    await acknowledged(other.sink);
     assert(index.get(otherID), "metadata reset retains absent IDs");
     scoped.reset([]);
     assertEquals(index.snapshotEntries().map(({ id }) => id), [hostID]);
     other.sink.indexUpsert(row(otherID));
+    await acknowledged(other.sink);
     const notices: string[] = [];
     scoped.observeTopology((id) => notices.push(id));
     await other.instances.default.stop();
@@ -640,6 +685,8 @@ test("scoped replacement, iteration, stale updates and retired callbacks leave t
       );
       replacement.sink.indexUpsert(row(childID));
       other.sink.indexRemove(childID);
+      await acknowledged(replacement.sink);
+      await acknowledged(other.sink);
       assert(index.get(childID));
     } finally {
       await replacement.instances.default.stop();
@@ -660,8 +707,10 @@ test("upgraded user DB restores ownership after tombstone, eviction and restart"
   const app = await startApplication(cfg, host.instances, cfg.state.path);
   try {
     host.sink.indexUpsert(row(hostID));
+    await acknowledged(host.sink);
     assertEquals(host.sink.index!.applyDigest(digest(hostID, true)), true);
     host.sink.indexRemove(hostID);
+    await acknowledged(host.sink);
   } finally {
     await app.stop();
   }
@@ -669,18 +718,19 @@ test("upgraded user DB restores ownership after tombstone, eviction and restart"
   const reopened = await startApplication(cfg, next.instances, cfg.state.path);
   try {
     next.sink.indexUpsert(row(hostID));
+    await acknowledged(next.sink);
     assertEquals(reopened.index.get(hostID), undefined);
-    const db = new OtkDb(cfg.state.path, [prefsMigrations], cfg.storage);
+    const db = new WalReader(cfg.state.path, cfg.storage.busyms);
     try {
       assertEquals(
-        db.connection.prepare(
+        db.queries.all(
           "SELECT * FROM otk_migrations WHERE feature = 'prefs'",
-        ).all(),
+        ),
         before,
       );
-      const owners = db.connection.prepare(
+      const owners = db.queries.all(
         "SELECT session_id, instance_id, first_seen > 0 AS has_clock FROM session_owners",
-      ).all();
+      );
       assertEquals(owners.map((item) => ({ ...item })), [{
         session_id: hostID,
         instance_id: "host",
@@ -700,6 +750,7 @@ test("create and fork RPCs cannot publish a duplicate result or use a foreign pa
   // Reserve a persisted ID without any retained index row in the successor.
   const app = await startApplication(cfg, initial.instances, cfg.state.path);
   initial.sink.indexUpsert(row(hostID));
+  await acknowledged(initial.sink);
   await app.stop();
   const next = await startApplication(cfg, rogue.instances, cfg.state.path);
   try {

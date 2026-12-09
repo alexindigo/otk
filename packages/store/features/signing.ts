@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { OtkDb, StoreWrite } from "../db.ts";
+import { OtkDb, type StoreWrite } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
+import type { StoreQueries } from "../wal-reader.ts";
 import { key, MetadataChanges } from "./metadata.ts";
+import { connectionReadQueries } from "./read-projections.ts";
 
 export const signingMigrations: FeatureMigrations = {
   feature: "signing",
@@ -77,28 +79,57 @@ function peerRecord(row: Record<string, unknown>): SigningPeerRecord {
 
 /** Durable local key custody and choices; never stores sign requests or signatures. */
 export class SigningStore extends MetadataChanges {
-  constructor(readonly db: OtkDb, readonly clock = Date.now) {
-    super(db);
+  readonly #writer?: OtkDb;
+  readonly #queries: StoreQueries;
+  constructor(source: OtkDb | StoreQueries, readonly clock = Date.now) {
+    const writer = source instanceof OtkDb ? source : undefined;
+    super(writer);
+    this.#writer = writer;
+    this.#queries = source instanceof OtkDb
+      ? connectionReadQueries(source.connection)
+      : source;
   }
 
-  installation(): string {
-    const current = this.db.connection.prepare(
-      "SELECT id FROM signing_installation",
-    ).get();
-    if (current) return String(current.id);
+  get db(): OtkDb {
+    if (!this.#writer) {
+      throw new Error("Use the durable worker to write signing state");
+    }
+    return this.#writer;
+  }
+
+  pendingChanges(tx: StoreWrite): boolean {
+    return this.pendingMetadata(tx).length !== 0;
+  }
+
+  publishCommitted(): void {
+    if (this.#writer) {
+      throw new Error("Direct signing publishes in its transaction");
+    }
+    this.changed(undefined);
+  }
+
+  installationID(): string | undefined {
+    const current = this.#queries.get("SELECT id FROM signing_installation");
+    return current && String(current.id);
+  }
+
+  installation(tx?: StoreWrite): string {
+    const db = this.db;
+    const current = this.installationID();
+    if (current) return current;
     const id = crypto.randomUUID();
-    return this.db.write(() => {
-      this.db.connection.prepare(
+    return db.write(() => {
+      db.connection.prepare(
         "INSERT INTO signing_installation(id) VALUES(?)",
       ).run(id);
       return id;
-    });
+    }, tx);
   }
 
   acceptsPeers(): boolean {
-    return this.db.connection.prepare(
+    return this.#queries.get(
       "SELECT accept_peers FROM signing_installation",
-    ).get()?.accept_peers === 1;
+    )?.accept_peers === 1;
   }
 
   setAcceptsPeers(accept: boolean, tx?: StoreWrite): void {
@@ -112,9 +143,9 @@ export class SigningStore extends MetadataChanges {
   }
 
   peers(): SigningPeerRecord[] {
-    return this.db.connection.prepare(
+    return this.#queries.all(
       "SELECT * FROM signing_peers ORDER BY id",
-    ).all().map(peerRecord);
+    ).map(peerRecord);
   }
 
   addPeer(address: string, tx?: StoreWrite): void {
@@ -127,7 +158,12 @@ export class SigningStore extends MetadataChanges {
     }, tx);
   }
 
-  seePeer(id: string, label: string, address: string | undefined): boolean {
+  seePeer(
+    id: string,
+    label: string,
+    address: string | undefined,
+    tx?: StoreWrite,
+  ): boolean {
     return this.db.write((write) => {
       if (address) {
         const enrolled = this.db.connection.prepare(
@@ -152,7 +188,7 @@ export class SigningStore extends MetadataChanges {
       ).run(key(id), address ?? null, key(label), now);
       this.changed(undefined, write);
       return true;
-    });
+    }, tx);
   }
 
   removePeer(id: string, tx?: StoreWrite): void {
@@ -165,9 +201,9 @@ export class SigningStore extends MetadataChanges {
   }
 
   sources(): SigningSourceRecord[] {
-    return this.db.connection.prepare(
+    return this.#queries.all(
       "SELECT * FROM signing_sources ORDER BY id",
-    ).all().map(sourceRecord);
+    ).map(sourceRecord);
   }
 
   putSource(source: SigningSourceRecord, tx?: StoreWrite): void {
@@ -182,15 +218,16 @@ export class SigningStore extends MetadataChanges {
   }
 
   keys(): SigningKeyRecord[] {
-    return this.db.connection.prepare(
+    return this.#queries.all(
       "SELECT * FROM signing_keys ORDER BY fingerprint",
-    ).all().map(keyRecord);
+    ).map(keyRecord);
   }
 
   key(fingerprint: string): SigningKeyRecord | undefined {
-    const row = this.db.connection.prepare(
+    const row = this.#queries.get(
       "SELECT * FROM signing_keys WHERE fingerprint=?",
-    ).get(key(fingerprint));
+      key(fingerprint),
+    );
     return row && keyRecord(row);
   }
 
@@ -219,9 +256,11 @@ export class SigningStore extends MetadataChanges {
   }
 
   policy(scope: Scope): Selection | undefined {
-    const row = this.db.connection.prepare(
+    const row = this.#queries.get(
       "SELECT holder_id,fingerprint,allowed FROM signing_policy WHERE scope_kind=? AND scope_id=?",
-    ).get(scope.kind, scopeID(scope));
+      scope.kind,
+      scopeID(scope),
+    );
     return row &&
       {
         holderID: String(row.holder_id),

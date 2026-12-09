@@ -7,11 +7,24 @@ import type {
   SessionMetadata,
 } from "@otk/protocol";
 import type { ServerFrame } from "@otk/protocol";
-import { SessionIndex, type SessionIndexView } from "@otk/harness";
+import { enrichHistoricalTerminal, latestTerminal } from "@otk/protocol";
+import {
+  assertServingTurn,
+  type IndexPublicationDependency,
+  SessionIndex,
+  type SessionIndexView,
+} from "@otk/harness";
 import type { StoreWrite } from "@otk/store";
 import { SessionHierarchy } from "./session-hierarchy.ts";
 import type { SectionObserver } from "../diagnostics.ts";
 import type { OwnershipMap, SessionAdmission } from "./ownership.ts";
+import {
+  planStartupHistory,
+  publishAcknowledgedStartupHistory,
+  type StartupHistoryCommit,
+  type StartupHistoryResult,
+} from "../storage/startup-history-plan.ts";
+import type { StartupHistoryCommand } from "@otk/store";
 type ProjectMetadataListener = (
   project: import("@otk/harness").ProjectMetadata,
   source: "event" | "reply",
@@ -20,7 +33,37 @@ type ProjectMetadataListener = (
 type StartupFinishes = (
   rows: readonly SessionMetadata[],
 ) => ((tx: StoreWrite) => void) | undefined;
+type StartupHistoryPort = {
+  owner(id: string): string | undefined;
+  terminal(id: string): number;
+  write(
+    command: StartupHistoryCommand,
+    lane: "interactive" | "catchup",
+  ): Promise<StartupHistoryCommit>;
+  apply(result: StartupHistoryResult, instance: string): void;
+  observeCommit?(timing: StartupHistoryCommit["timing"]): void;
+};
 export class IndexStore extends SessionIndex {
+  #directoryAdmission?: () => IndexPublicationDependency;
+  bindDirectoryAdmission(port: () => IndexPublicationDependency): () => void {
+    this.#directoryAdmission = port;
+    return () => {
+      if (this.#directoryAdmission === port) {
+        this.#directoryAdmission = undefined;
+      }
+    };
+  }
+  protected override publicationDependency():
+    | IndexPublicationDependency
+    | undefined {
+    const port = this.#directoryAdmission;
+    if (!port) return;
+    const dependency = port();
+    return {
+      ...dependency,
+      current: () => this.#directoryAdmission === port && dependency.current(),
+    };
+  }
   requestID?: (
     session: string,
     kind: "permission" | "question",
@@ -72,7 +115,8 @@ export class IndexStore extends SessionIndex {
         ...(value ? { ownerKind: value.kind, ownerSource: value.source } : {}),
       };
     };
-    const upsert = (entry: SessionMetadata) => {
+    const upsert = (entry: SessionMetadata, current = () => true) => {
+      if (!current()) return;
       if (startup) {
         if (!allows(entry.id) || entry.parentID && !allows(entry.parentID)) {
           return;
@@ -82,14 +126,33 @@ export class IndexStore extends SessionIndex {
         startup.latest.set(entry.id, next);
         return;
       }
-      if (admit(entry)) this.upsertMetadata(tag(entry));
+      if (admit(entry)) {
+        return this.upsertMetadata(
+          tag(entry),
+          () =>
+            active() && current() && (!this.#directoryAdmission ||
+              owns(entry.id) && (!entry.parentID || owns(entry.parentID))),
+        );
+      }
     };
-    const startupPacket = (apply: () => void) => {
-      if (!active()) return;
+    const startupPacket = (
+      apply: () => void,
+      historyBudgetMs?: number,
+      current = () => true,
+    ) => {
+      assertServingTurn();
+      const live = () => active() && current();
+      if (!live()) return;
       if (startup) return apply();
-      if (!admission.claimPacket) return this.publicationPacket(apply);
+      const writer = this.#historyWriter;
+      if (!writer && !admission.claimPacket) {
+        return this.publicationPacket(apply);
+      }
       const started = performance.now();
       this.diagnostics?.("index:startup-packet-start", 0);
+      if (historyBudgetMs !== undefined) {
+        this.diagnostics?.("index:history-slice-start", 0);
+      }
       const packet = startup = { rows: [], latest: new Map() };
       try {
         apply();
@@ -97,7 +160,17 @@ export class IndexStore extends SessionIndex {
         startup = undefined;
       }
       const staged = performance.now();
-      const rows = admission.claimPacket(
+      if (writer) {
+        return this.#publishWorkerHistory(
+          packet.rows,
+          instanceID,
+          live,
+          writer,
+          started,
+          historyBudgetMs,
+        );
+      }
+      const rows = admission.claimPacket!(
         packet.rows,
         (rows) =>
           this.#startupFinishes?.(
@@ -105,10 +178,12 @@ export class IndexStore extends SessionIndex {
           ),
       );
       const committed = performance.now();
+      let publishedRows = 0;
       this.publicationPacket(() => {
         for (const row of rows) {
           if (!active()) break;
           this.upsertMetadata(row);
+          publishedRows++;
         }
       });
       const published = performance.now();
@@ -116,21 +191,45 @@ export class IndexStore extends SessionIndex {
       this.diagnostics?.("index:startup-transaction", committed - staged);
       this.diagnostics?.("index:startup-publication", published - committed);
       this.diagnostics?.("index:startup-packet", published - started);
+      if (historyBudgetMs !== undefined) {
+        this.diagnostics?.("index:history-slice-end", published - started, {
+          rows: publishedRows,
+          budgetUs: Math.round(historyBudgetMs * 1000),
+          assemblyUs: Math.round((staged - started) * 1000),
+          transactionUs: Math.round((committed - staged) * 1000),
+          publicationUs: Math.round((published - committed) * 1000),
+        });
+      }
     };
     const catalog = (
       entries: readonly SessionMetadata[],
       merge?: Parameters<SessionIndexView["upsertCatalog"]>[1],
+      current = () => true,
     ) =>
       this.publishCatalog(
         entries.map(tag),
         merge && ((entry, previous) => tag(merge(entry, previous))),
-        admit,
+        (entry) => current() && admit(entry),
+        () => active() && current(),
       );
     const snapshotEntries = () =>
       active()
         ? Object.freeze(this.snapshotEntries().filter(({ id }) => owns(id)))
         : [];
+    const writer = this.#historyWriter;
     return {
+      ...(writer && {
+        admitLive: (witness, current) =>
+          this.#admitLive(witness, admission, current, writer),
+        publishAcknowledgedCatalog: (entries, merge, current) =>
+          this.#publishWorkerCatalog(
+            entries.map(tag),
+            merge,
+            admission,
+            current,
+            writer,
+          ),
+      }),
       startupPacket,
       publicationPacket: (apply) => {
         if (active()) this.publicationPacket(apply);
@@ -166,7 +265,7 @@ export class IndexStore extends SessionIndex {
       upsert,
       upsertMetadata: upsert,
       upsertCatalog: catalog,
-      resetMetadata: catalog,
+      resetMetadata: (entries, current) => catalog(entries, undefined, current),
       remove: (id) => {
         if (claim(id)) this.remove(id);
       },
@@ -175,21 +274,65 @@ export class IndexStore extends SessionIndex {
         const accepted = entries.filter(admit).map(tag);
         // A partial/conflicting inventory is not evidence to evict anything.
         if (accepted.length !== entries.length) {
-          this.resetMetadata(accepted);
-          return;
+          return catalog(accepted);
         }
         const current = this.snapshotEntries();
         if (current.every(({ id }) => owns(id))) {
-          this.reset(accepted);
-          return;
+          return this.reset(accepted, () =>
+            active() &&
+            accepted.every(({ id, parentID }) =>
+              owns(id) && (!parentID || owns(parentID))
+            ));
         }
         const retained = new Set(accepted.map(({ id }) => id));
         for (const { id } of current) {
           if (owns(id) && !retained.has(id)) this.remove(id);
         }
-        this.resetMetadata(accepted);
+        return catalog(accepted);
       },
     };
+  }
+
+  async #publishWorkerCatalog(
+    entries: readonly SessionMetadata[],
+    merge: Parameters<SessionIndexView["upsertCatalog"]>[1],
+    admission: SessionAdmission,
+    current: () => boolean,
+    writer: StartupHistoryPort,
+  ): Promise<void> {
+    if (!entries.length) return;
+    const active = () =>
+      admission.active() && current() && this.#historyWriter === writer;
+    const before = entries.map(({ id }) => this.snapshotEntry(id));
+    const command: StartupHistoryCommand = {
+      instance: admission.instanceID,
+      firstSeen: Date.now(),
+      // Digest data is only supplementary terminal evidence. The merge below
+      // determines the published row; do not persist its raw terminal here.
+      rows: entries.map(({ id, parentID }) => ({ id, parentID })),
+    };
+    await publishAcknowledgedStartupHistory(command, {
+      owner: writer.owner,
+      terminal: writer.terminal,
+      write: (command) => writer.write(command, "catchup"),
+      active,
+      publish: (result) => {
+        writer.apply(result, admission.instanceID);
+        for (const { id } of result.conflicts) admission.allows(id);
+        const admitted = result.accepted.flatMap((i) => {
+          const live = this.snapshotEntry(entries[i].id);
+          return live?.deleted || !live && before[i] ? [] : [entries[i]];
+        });
+        return this.publishCatalog(
+          admitted,
+          merge,
+          (entry) =>
+            active() && admission.owns(entry.id) &&
+            (!entry.parentID || admission.owns(entry.parentID)),
+          active,
+        );
+      },
+    });
   }
   #catalogs = new Map<string, readonly IndexMetadata[]>();
   /** Project-local structural inputs; never copy digests or retained turns. */
@@ -231,13 +374,15 @@ export class IndexStore extends SessionIndex {
     (
       values: readonly import("@otk/harness").ProjectSeed[],
       instance: string,
-    ) => void
+      current?: () => boolean,
+    ) => void | Promise<void>
   >();
   observeSeeds(
     listener: (
       values: readonly import("@otk/harness").ProjectSeed[],
       instance: string,
-    ) => void,
+      current?: () => boolean,
+    ) => void | Promise<void>,
   ): () => void {
     this.#seeds.add(listener);
     return () => {
@@ -247,8 +392,19 @@ export class IndexStore extends SessionIndex {
   projectSeeds(
     values: readonly import("@otk/harness").ProjectSeed[],
     instance = this.defaultInstance,
-  ): void {
-    for (const listener of this.#seeds) listener(values, instance);
+    current?: () => boolean,
+  ): void | Promise<void> {
+    let pending: Promise<void> | undefined;
+    for (const listener of this.#seeds) {
+      const deliver = () => {
+        if ((current?.() ?? true) && this.#seeds.has(listener)) {
+          return listener(values, instance, current);
+        }
+      };
+      const result = pending ? pending.then(deliver) : deliver();
+      if (result) pending = result;
+    }
+    return pending;
   }
   #projectMetadata?: ProjectMetadataListener;
   observeProjectMetadata(
@@ -272,6 +428,248 @@ export class IndexStore extends SessionIndex {
   #catalogAdmission = new Set<(entries: readonly IndexEntry[]) => void>();
   #runPacket?: (apply: () => void) => void;
   #startupFinishes?: StartupFinishes;
+  #historyWriter?: StartupHistoryPort;
+  #workerHistoryPacket = 0;
+  batchAcknowledgedHistory(port: StartupHistoryPort): () => void {
+    this.#historyWriter = port;
+    return () => {
+      if (this.#historyWriter === port) this.#historyWriter = undefined;
+    };
+  }
+
+  #admitLive(
+    witness: Parameters<NonNullable<SessionIndexView["admitLive"]>>[0],
+    admission: SessionAdmission,
+    current: () => boolean,
+    writer: StartupHistoryPort,
+  ): boolean | Promise<boolean> {
+    const active = () =>
+      current() && admission.active() && this.#historyWriter === writer;
+    if (
+      !active() || !admission.allows(witness.id) ||
+      witness.parentID && !admission.allows(witness.parentID)
+    ) return false;
+    const { directory, ...ownershipWitness } = witness;
+    const rank = directory === undefined
+      ? undefined
+      : this.publicationDependency();
+    const admitRank = (): boolean | Promise<boolean> => {
+      if (!active()) return false;
+      if (directory === undefined || !rank) return true;
+      const live = () =>
+        active() && rank.current() &&
+        admission.owns(witness.id) &&
+        (!witness.parentID || admission.owns(witness.parentID));
+      if (!live()) return false;
+      if (rank.committed(directory)) return true;
+      return rank.admit(new Set([directory]), live).then((accepted) =>
+        accepted && live() && rank.committed(directory)
+      );
+    };
+    const command = {
+      instance: admission.instanceID,
+      firstSeen: Date.now(),
+      rows: [ownershipWitness],
+    };
+    const plan = planStartupHistory(
+      command,
+      (id) => writer.owner(id),
+      (id) => writer.terminal(id),
+    );
+    if (plan.type === "unchanged") {
+      return plan.value.accepted.length > 0 ? admitRank() : false;
+    }
+    return writer.write(plan.command, "interactive").then(
+      ({ value, timing }) => {
+        if (!active()) return false;
+        for (const { id } of value.conflicts) admission.allows(id);
+        writer.apply(value, admission.instanceID);
+        writer.observeCommit?.(timing);
+        return value.accepted.length > 0 ? admitRank() : false;
+      },
+    );
+  }
+
+  async #publishWorkerHistory(
+    rows: readonly SessionMetadata[],
+    instance: string,
+    active: () => boolean,
+    writer: StartupHistoryPort,
+    started: number,
+    budgetMs: number | undefined,
+  ): Promise<number> {
+    const historical = budgetMs !== undefined;
+    const packet = historical ? ++this.#workerHistoryPacket : 0;
+    const snapshots = rows.map((row) => this.snapshotEntry(row.id));
+    const command: StartupHistoryCommand = {
+      instance,
+      firstSeen: Date.now(),
+      rows: rows.map((row, index) => ({
+        id: row.id,
+        parentID: row.parentID,
+        terminal: historical && snapshots[index]?.deleted
+          ? undefined
+          : row.activity?.terminal,
+      })),
+    };
+    const details = (rows: number, assembly: number, publication: number) => ({
+      rows,
+      packet,
+      budgetUs: Math.round((budgetMs ?? 0) * 1000),
+      assemblyUs: Math.round(assembly * 1000),
+      transactionUs: 0,
+      publicationUs: Math.round(publication * 1000),
+    });
+    const beforePlanning = performance.now() - started;
+    let initialSliceOpen = true;
+    let delayedPublication = 0;
+    let publicationEnd: Promise<void> | undefined;
+    const current = () => active() && this.#historyWriter === writer;
+    const finishSlice = (
+      start: number,
+      installationAt?: number,
+      published = 0,
+      claimedOwners = 0,
+      observedFinishes = 0,
+    ): number => {
+      const end = performance.now();
+      const elapsed = end - start;
+      if (historical) {
+        this.diagnostics?.("index:history-slice-end", elapsed, {
+          ...details(
+            published,
+            (installationAt ?? end) - start,
+            installationAt === undefined ? 0 : end - installationAt,
+          ),
+          claimedOwners,
+          observedFinishes,
+        });
+      }
+      return elapsed;
+    };
+    let elapsed: number;
+    try {
+      elapsed = await publishAcknowledgedStartupHistory(command, {
+        owner: (id) => writer.owner(id),
+        terminal: (id) => writer.terminal(id),
+        write: (command) =>
+          writer.write(command, historical ? "catchup" : "interactive"),
+        active: current,
+        observeCommit: (timing) => {
+          if (historical) {
+            this.diagnostics?.("index:history-worker-commit", timing.commitMs, {
+              ...details(0, 0, 0),
+              workerUs: Math.round(timing.workerMs * 1000),
+              commitUs: Math.round(timing.commitMs * 1000),
+            });
+          }
+          writer.observeCommit?.(timing);
+        },
+        finishPlanning: () => {
+          initialSliceOpen = false;
+          finishSlice(started);
+        },
+        publish: (result) => {
+          assertServingTurn();
+          const sliceStarted = initialSliceOpen ? started : performance.now();
+          const separate = !initialSliceOpen;
+          initialSliceOpen = false;
+          let installationAt: number | undefined;
+          let published = 0;
+          let delayed = false;
+          try {
+            if (historical && separate) {
+              this.diagnostics?.("index:history-slice-start", 0);
+            }
+            writer.apply(result, instance);
+            const before = new Map<string, IndexEntry | undefined>();
+            const admitted = result.accepted.flatMap((i) => {
+              const row = rows[i];
+              const live = this.snapshotEntry(row.id);
+              if (
+                (!live && snapshots[i]) ||
+                (live?.deleted && (historical || live !== snapshots[i]))
+              ) return [];
+              before.set(row.id, snapshots[i]);
+              return [row];
+            });
+            const pending = this.publishCatalog(
+              admitted,
+              (row, metadata) => {
+                if (
+                  !metadata || this.snapshotEntry(row.id) === before.get(row.id)
+                ) {
+                  return row;
+                }
+                // Preserve live overlays across both acknowledgements.
+                return {
+                  ...metadata,
+                  activity: {
+                    ...metadata.activity,
+                    ...(historical ? enrichHistoricalTerminal : latestTerminal)(
+                      metadata.activity,
+                      row.activity,
+                    ),
+                  },
+                };
+              },
+              ({ id, parentID }) => {
+                const live = this.snapshotEntry(id);
+                return current() && writer.owner(id) === instance &&
+                  (!parentID || writer.owner(parentID) === instance) &&
+                  (!live?.deleted || (!historical && live === before.get(id)));
+              },
+              current,
+              (publish) => {
+                assertServingTurn();
+                const installStarted = performance.now();
+                if (!delayed) installationAt = installStarted;
+                else if (historical) {
+                  this.diagnostics?.("index:history-slice-start", 0);
+                }
+                try {
+                  this.publicationPacket(() => published += publish());
+                } finally {
+                  if (delayed) {
+                    // Close after the packet's existing index flush microtask.
+                    publicationEnd = Promise.resolve().then(() => {
+                      delayedPublication = finishSlice(
+                        installStarted,
+                        installStarted,
+                        published,
+                      );
+                    });
+                  }
+                }
+              },
+            );
+            delayed = !!pending;
+            return pending;
+          } finally {
+            const finishPublication = () => {
+              finishSlice(
+                sliceStarted,
+                installationAt,
+                published,
+                result.claimed.length,
+                result.terminals.length,
+              );
+            };
+            if (historical && installationAt !== undefined) {
+              publicationEnd = Promise.resolve().then(finishPublication);
+            } else if (historical) {
+              // Assembly ends in this turn even if rank admission is pending.
+              finishPublication();
+            }
+          }
+        },
+      });
+    } finally {
+      if (initialSliceOpen && historical) finishSlice(started);
+      if (publicationEnd) await publicationEnd;
+    }
+    return beforePlanning + elapsed + delayedPublication;
+  }
   batchStartupFinishes(prepare: StartupFinishes): () => void {
     this.#startupFinishes = prepare;
     return () => {

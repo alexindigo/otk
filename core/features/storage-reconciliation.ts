@@ -189,8 +189,8 @@ export function registerStorageReconciliation(
   outbox: Pick<EvidenceSources, "outbox"> & {
     prompt(id: OutboxID, signal?: AbortSignal): Promise<PromptEvidence>;
   },
+  receipts: Pick<Requests, "get"> = new Requests(rpc.context.directStore()),
 ) {
-  const receipts = new Requests(rpc.context.store);
   rpc.register("storage.reconcile", {
     params: storageProbes,
     execution: readExecution(() => ({})),

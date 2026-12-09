@@ -1,21 +1,24 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { Harness } from "@otk/harness";
+import type { Harness, HarnessSink } from "@otk/harness";
 import {
   type OtkDb,
   type Prefs,
   Requests,
   SessionOwners,
+  type StorageAvailability,
   StorageFailure,
 } from "@otk/store";
 import {
   type DiagnosticSink,
   type Preferences,
+  type SessionMetadata,
   StoppedError,
 } from "@otk/protocol";
 import { AuthState } from "./auth/state.ts";
 import type { ServiceConfig } from "./config/schema.ts";
 import { IndexStore } from "./index/store.ts";
-import { OwnershipMap } from "./index/ownership.ts";
+import { claimProvenSession, OwnershipMap } from "./index/ownership.ts";
+import type { DirectoryWrites } from "./index/session-reads.ts";
 import { Connections } from "./ws/connections.ts";
 import type { ConnectionRequests, FrameSource } from "./ws/connections.ts";
 import type { RpcRegistry } from "./ws/registry.ts";
@@ -28,7 +31,10 @@ import { RequestCoordinator } from "./requests/coordinator.ts";
 import { BootstrapRequests } from "./http/bootstrap.ts";
 import { clientRequestPolicy } from "./config/schema.ts";
 import { StorageFeature } from "./features/storage.ts";
-import { StorageRequests } from "./requests/storage.ts";
+import {
+  type DurableStorageRequests,
+  StorageRequests,
+} from "./requests/storage.ts";
 import type { TerminalSockets } from "./terminals/mux.ts";
 import type { InlineImages } from "./files/inline-images.ts";
 import type { InstanceRegistry, InstanceRuntime } from "./instances.ts";
@@ -39,20 +45,20 @@ import type { HelperStartLabels } from "./features/helper-start-labels.ts";
 import type { WebSocketPeerTransport } from "./peers/websocket.ts";
 import type { StartupPhase } from "./startup-phases.ts";
 import { heldOperation, rawHeldContent } from "./held-transcript-input.ts";
+import { HeldPublicationWork } from "./storage/held-transcript-runtime.ts";
 
-export interface CoreOptions {
+interface CoreFeatures {
   cfg: ServiceConfig;
   instances: InstanceRegistry;
-  store: OtkDb;
   prefs: Prefs<Preferences>;
   rpc: RpcRegistry;
   staticRoot: string;
   pageSeed?: PageSeed;
   index?: IndexStore;
-  ownership?: OwnershipMap;
   sources?: readonly FrameSource[];
   requestHandles?: RequestHandles;
   heldTranscripts?: HeldTranscriptWindow;
+  directoryWrites?: DirectoryWrites;
   helperStartLabels?: HelperStartLabels;
   bindRequestEffects?(coordinator: RequestCoordinator, principal: string): void;
   wakeRequestEffects?(harnessID: string, generation: string): void;
@@ -64,6 +70,7 @@ export interface CoreOptions {
   signal?: AbortSignal;
   requested?: () => void;
   phase?: StartupPhase;
+  prepareInstance?(instance: InstanceRuntime): Promise<void>;
   terminals?: TerminalSockets;
   inlineImages?: InlineImages;
   peerTransport?: WebSocketPeerTransport;
@@ -73,6 +80,23 @@ export interface CoreOptions {
   }): void;
   stopInstanceAdmission?(): Promise<void>;
 }
+export type CoreOptions =
+  & CoreFeatures
+  & (
+    | { store: OtkDb; ownership?: OwnershipMap; durable?: never }
+    | {
+      store?: never;
+      ownership?: never;
+      durable: {
+        availability: StorageAvailability;
+        ownership: OwnershipMap;
+        receipts: DurableStorageRequests;
+        /** Enable ordered synchronous callbacks for a custom, non-native registry. */
+        standaloneCallbacks?: boolean;
+        close(): Promise<void>;
+      };
+    }
+  );
 export interface CoreServer {
   server: Deno.HttpServer<Deno.NetAddr>;
   instances: InstanceRegistry;
@@ -105,10 +129,19 @@ export function startInstance(
   requests?: Pick<RequestCoordinator, "wake">,
   held?: HeldTranscriptWindow,
   phase?: StartupPhase,
+  publication?: {
+    held?: HeldPublicationWork;
+    standalone?: boolean;
+    diagnostic?: DiagnosticSink;
+    joinOnClose?(join: () => Promise<void>): void;
+  },
 ): Promise<void> {
   const admission = ownership.scope(instance.publication());
   const view = index.scoped(admission);
   const { active, allows, claim, instanceID } = admission;
+  const heldWork = publication?.held ??
+    (held?.writes || view.admitLive ? new HeldPublicationWork() : undefined);
+  const trackHeld = (work: void | Promise<void>) => heldWork?.track(work);
   const allowRelated = (event: import("@otk/protocol").ContentOp) => {
     const related = event.op === "task.progress"
       ? event.childSessionID
@@ -127,7 +160,9 @@ export function startInstance(
       try {
         if (!allowRelated(heldOperation(input))) return;
         if (existing ? admission.owns(id) : claim(id)) {
-          held.content({ instanceID, sessionID: id }, input, existing);
+          trackHeld(
+            held.content({ instanceID, sessionID: id }, input, existing),
+          );
         }
       } catch (error) {
         // The store has already reported loss of durable availability. It
@@ -142,20 +177,61 @@ export function startInstance(
         admission.owns(id) ||
         allowUnownedRetained && ownership.get(id) === undefined,
     );
+  let unseenRestored = false;
+  async function restoreUnseen(current: () => boolean): Promise<void> {
+    const digest = instance.digest?.bridge;
+    if (unseenRestored || !digest) return;
+    const owners = sources.filter((source) => source.restoreUnseenProjects);
+    if (!owners.length) return;
+    const ids = retained(
+      owners.flatMap((source) => source.retainedTerminals?.() ?? []),
+    ).filter((id) => !index.getMetadata(id));
+    if (!ids.length) return;
+    const signal = instance.publicationSignal;
+    const rows = await digest.read("identity.batch", {
+      ids,
+      persistedFirst: true,
+    }, {
+      owner: `unseen-projects:${instanceID}`,
+      priority: "user",
+      signal,
+    });
+    for (const source of owners) {
+      if (!current() || signal.aborted) return;
+      await source.restoreUnseenProjects!(instanceID, rows, current);
+    }
+    unseenRestored = current();
+  }
   let authoritySupplied = false;
   const wakeWhenReady = () => {
     if (instance.nativeReady) {
       requests?.wake(instanceID, instance.providerGeneration);
     }
   };
-  return instance.start({
-    index: view,
-    get retainedSessions() {
-      return retained(sources.flatMap((source) => source.retained?.() ?? []));
+  const emitContent: HarnessSink["content"] = (id, event, clock) => {
+    for (const source of sources) source.content?.(id, event);
+    connections.content(
+      id,
+      requestHandles?.content(admission, event) ?? event,
+      clock,
+    );
+  };
+  function retainStandalone(
+    id: string,
+    event: Parameters<HarnessSink["content"]>[1],
+  ) {
+    if (!held || instance.transcript || event.op === "part.blocks") return;
+    const input = rawHeldContent(event);
+    if (input) trackHeld(held.content({ instanceID, sessionID: id }, input));
+  }
+  const sink: Omit<HarnessSink, "index" | "retainedSessions"> = {
+    retainedTerminalSessions(candidates) {
+      return retained(
+        sources.flatMap((source) =>
+          source.retainedTerminals?.(candidates) ?? []
+        ),
+      );
     },
-    retainedTerminalSessions: retained(
-      sources.flatMap((source) => source.retainedTerminals?.() ?? []),
-    ),
     error: (value) => {
       if (active()) connections.broadcast({ t: "error", ...value });
     },
@@ -164,6 +240,7 @@ export function startInstance(
     },
     connection: (state) => {
       if (!active()) return;
+      if (state !== "connected") unseenRestored = false;
       instance.connectionState = state;
       connections.instanceConnection?.(instanceID, state);
       if (state !== "connected") index.projectAuthority("stale", instanceID);
@@ -178,29 +255,31 @@ export function startInstance(
       authoritySupplied = true;
       index.projectAuthority(value, instanceID);
     },
-    projectSeeds: (values) => {
-      if (active()) index.projectSeeds(values, instanceID);
+    projectSeeds: (values, current = () => true) => {
+      return index.projectSeeds(
+        values,
+        instanceID,
+        () => active() && current(),
+      );
     },
     projectMetadata: (project, source) =>
       active() && index.projectMetadata(project, source, instanceID),
-    indexReset: view.resetMetadata,
-    indexUpsert: view.upsertMetadata,
-    indexRemove: view.remove,
+    indexReset: (rows) => trackHeld(view.resetMetadata(rows)),
+    indexUpsert: (row, current) => trackHeld(view.upsertMetadata(row, current)),
+    indexRemove: (id) => {
+      if (held?.writes && admission.owns(id)) {
+        instance.observeSessionTerminal(id, "deleted");
+        trackHeld(held.lifetime({ instanceID, sessionID: id }, true));
+      }
+      view.remove(id);
+    },
     content: (id, event, clock) => {
       if (!active()) return;
       if (allowRelated(event) && claim(id)) {
         // Standalone producers can supply full native records directly. Even
         // there, neither a numbered suffix nor its projected part is a body.
-        if (held && !instance.transcript && event.op !== "part.blocks") {
-          const input = rawHeldContent(event);
-          if (input) held.content({ instanceID, sessionID: id }, input);
-        }
-        for (const source of sources) source.content?.(id, event);
-        connections.content(
-          id,
-          requestHandles?.content(admission, event) ?? event,
-          clock,
-        );
+        retainStandalone(id, event);
+        emitContent(id, event, clock);
       }
     },
     heldContent: (id, event) => {
@@ -210,14 +289,24 @@ export function startInstance(
       if (instance.transcript) instance.transcript.retain(id, event);
       else {
         const input = rawHeldContent(event);
-        if (input) held.content({ instanceID, sessionID: id }, input, true);
+        if (input) {
+          trackHeld(held.content({ instanceID, sessionID: id }, input, true));
+        }
       }
     },
     heldRepair: (id, target) => {
       if (active() && admission.owns(id)) {
-        held?.invalidate({ instanceID, sessionID: id }, target);
+        trackHeld(held?.invalidate({ instanceID, sessionID: id }, target));
       }
     },
+    ...((heldWork || instance.digest) && {
+      async joinPublication(current: () => boolean, ready = false) {
+        if (!active() || !current()) return;
+        if (ready) instance.transcript?.flushRetention();
+        await heldWork?.join();
+        if (ready) await restoreUnseen(() => active() && current());
+      },
+    }),
     historyStarted: () => {
       if (active()) instance.historyStarted();
     },
@@ -235,20 +324,162 @@ export function startInstance(
     invalidate: (value) => {
       if (active()) connections.transcriptInvalidated(admission, value);
     },
-  }).then(wakeWhenReady);
+  };
+  const orderedCallbacks = publication?.standalone ??
+    (!!ownership.writes && !instance.harness.acknowledgedPublication);
+
+  // Legacy standalone producers have no awaitable parser dispatch. Keep the
+  // order in which they called their sink, using the same scoped writer as
+  // native adapters. No callback after a failed write certifies readiness.
+  let tail = Promise.resolve();
+  let generation = 0;
+  let failedGeneration: number | undefined;
+  let starting = true;
+  let startupFailed: { error: unknown } | undefined;
+  if (orderedCallbacks) publication?.joinOnClose?.(() => tail);
+  function enqueue(apply: (current: () => boolean) => void | Promise<void>) {
+    if (!active()) return;
+    const submitted = generation;
+    const current = () => active() && submitted === generation;
+    tail = tail.then(async () => {
+      if (!current() || failedGeneration === submitted) return;
+      await apply(current);
+    }).catch((error) => {
+      if (!current()) return;
+      failedGeneration = submitted;
+      if (starting) startupFailed = { error };
+      else publication?.diagnostic?.("warn", "standalone publication", error);
+    });
+  }
+  function prove(id: string, current: () => boolean, row?: SessionMetadata) {
+    return view.admitLive?.({
+      id,
+      parentID: row?.parentID,
+      terminal: row?.activity?.terminal,
+    }, current) ?? claimProvenSession(admission, id, row?.parentID);
+  }
+  async function startupJoin() {
+    let last: Promise<void>;
+    do {
+      last = tail;
+      await last;
+    } while (tail !== last);
+    starting = false;
+    if (startupFailed) throw startupFailed.error;
+    wakeWhenReady();
+  }
+  const standalone: Partial<typeof sink> = {
+    async joinPublication(current, ready) {
+      await tail;
+      if (current()) await sink.joinPublication?.(current, ready);
+    },
+    connection(state) {
+      if (state !== "connected") {
+        generation++;
+        sink.connection(state);
+      } else {enqueue(async (current) => {
+          await sink.joinPublication?.(current, true);
+          if (current()) sink.connection(state);
+        });}
+    },
+    indexUpsert(row) {
+      row = structuredClone(row);
+      enqueue(async (current) => {
+        if (await prove(row.id, current, row) && current()) {
+          await view.upsertMetadata(row, current);
+          await sink.joinPublication?.(current);
+        }
+      });
+    },
+    indexReset(rows) {
+      rows = structuredClone(rows);
+      enqueue(async (current) => {
+        const accepted: SessionMetadata[] = [];
+        for (const row of rows) {
+          if (!current()) return;
+          if (await prove(row.id, current, row)) accepted.push(row);
+        }
+        if (!current()) return;
+        await view.resetMetadata(accepted, current);
+        await sink.joinPublication?.(current);
+      });
+    },
+    indexRemove(id) {
+      enqueue(async (current) => {
+        if (await prove(id, current) && current()) {
+          sink.indexRemove(id);
+          await sink.joinPublication?.(current);
+        }
+      });
+    },
+    content(id, op, clock) {
+      op = structuredClone(op);
+      clock = clock && structuredClone(clock);
+      enqueue(async (current) => {
+        if (!allowRelated(op) || !await prove(id, current) || !current()) {
+          return;
+        }
+        retainStandalone(id, op);
+        await sink.joinPublication?.(current);
+        if (current()) emitContent(id, op, clock);
+      });
+    },
+    heldContent(id, op) {
+      op = structuredClone(op);
+      enqueue(async (current) => {
+        sink.heldContent?.(id, op);
+        await sink.joinPublication?.(current);
+      });
+    },
+    heldRepair(id, repair) {
+      repair = structuredClone(repair);
+      enqueue(async (current) => {
+        sink.heldRepair?.(id, repair);
+        await sink.joinPublication?.(current);
+      });
+    },
+    historyStarted() {
+      enqueue(() => sink.historyStarted?.());
+    },
+    bootstrapComplete() {
+      enqueue(() => sink.bootstrapComplete());
+    },
+    invalidate(value) {
+      value = structuredClone(value);
+      enqueue(() => sink.invalidate(value));
+    },
+  };
+  return instance.start({
+    index: view,
+    get retainedSessions() {
+      return retained(sources.flatMap((source) => source.retained?.() ?? []));
+    },
+    ...sink,
+    ...(orderedCallbacks ? standalone : {}),
+  }).then(orderedCallbacks ? startupJoin : wakeWhenReady);
 }
 /** Takes ownership of the instance resources, sources and store on entry, even if startup fails. */
 export async function startCore(options: CoreOptions): Promise<CoreServer> {
   const { cfg, instances, store, prefs, rpc, staticRoot } = options;
+  const storage = options.durable ?? store!;
   const instance = instances.default;
   const sources = [...options.sources ?? []];
   let requests: RequestCoordinator | undefined;
   let bootstrap: BootstrapRequests | undefined;
   let maintenance: ReturnType<typeof setInterval> | undefined;
+  let maintenanceWork: Promise<void> | undefined;
   let connections: Connections | undefined,
     server: Deno.HttpServer<Deno.NetAddr> | undefined;
   let stopping: Promise<void> | undefined;
   const starts = new Map<InstanceRuntime, Promise<void>>();
+  const standaloneJoins: (() => Promise<void>)[] = [];
+  const heldPublications = new Map<string, HeldPublicationWork>();
+  function heldPublication(id: string): HeldPublicationWork | undefined {
+    if (!options.heldTranscripts?.writes) return;
+    let work = heldPublications.get(id);
+    if (!work) heldPublications.set(id, work = new HeldPublicationWork());
+    return work;
+  }
   const stop = (): Promise<void> => {
     for (const owner of instances.values()) owner.retirePublications();
     return stopping ??= Promise.resolve().then(async () => {
@@ -270,13 +501,18 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       // Cancel and join in-flight profile materialization before taking the
       // final registry snapshot. Registered native lifetimes detach below.
       await attempt(() => options.stopInstanceAdmission?.());
+      await attempt(() => maintenanceWork);
       await attempt(() => requests?.stop());
       if (bootstrap) await attempt(() => bootstrap!.stop());
       for (const owner of instances.values()) await attempt(() => owner.stop());
       // Retire the adapters first so a bootstrap waiting on native I/O can return.
       await Promise.allSettled(starts.values());
+      await Promise.all(standaloneJoins.map((join) => join()));
+      for (const work of heldPublications.values()) {
+        await attempt(() => work.join());
+      }
       if (server) await attempt(() => server!.shutdown());
-      await attempt(() => store.close());
+      await attempt(() => storage.close());
       if (errors.length) {
         throw new AggregateError(errors, "Service cleanup failed");
       }
@@ -294,9 +530,18 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
   try {
     const backend = instance.harness;
     const diagnostic = options.diagnostic ?? diagnosticsLog(cfg.log.level);
+    const publicationOptions = (owner: InstanceRuntime) => ({
+      held: heldPublication(owner.descriptor.id),
+      standalone: !!options.durable && (options.durable.standaloneCallbacks ??
+        !owner.harness.acknowledgedPublication),
+      diagnostic,
+      joinOnClose(join: () => Promise<void>) {
+        standaloneJoins.push(join);
+      },
+    });
     const index = options.index ?? new IndexStore();
-    const ownership = options.ownership ??
-      new OwnershipMap(new SessionOwners(store), diagnostic);
+    const ownership = options.durable?.ownership ?? options.ownership ??
+      new OwnershipMap(new SessionOwners(store!), diagnostic);
     index.bindProjectOwners(ownership, instance.descriptor.id);
     // The index's accepted lifetime change opens or closes a held generation:
     // a deletion fences old reads and writes, an authoritative resurrection
@@ -317,11 +562,14 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
           : undefined;
         // An accepted live row is also native evidence that the session
         // exists: it reopens a session native had called missing.
-        const reopened = !!held && !deleted && !deletionChanged &&
-          held.directory.isMissing(entry.id);
-        if (!terminal && (!held || !deletionChanged) && !reopened) return;
+        const missing = !!held && !deleted && !deletionChanged &&
+          !held.writes && held.directory.isMissing(entry.id);
+        if (
+          !terminal && (!held || !deletionChanged) && !missing && !held?.writes
+        ) return;
         const instanceID = ownership.get(entry.id);
         if (instanceID === undefined) return;
+        const key = { instanceID, sessionID: entry.id };
         // Number the last trusted text before deleting the held copy or
         // allowing the index to enqueue the accepted terminal change.
         if (
@@ -329,30 +577,34 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
         ) {
           instances.get(instanceID)?.observeSessionTerminal(entry.id, terminal);
         }
-        if (held && deletionChanged) {
-          const key = { instanceID, sessionID: entry.id };
-          if (deleted) held.store.purge(key);
-          else held.directory.accept(key, false);
-        } else if (held && reopened) {
-          held.directory.found({ instanceID, sessionID: entry.id });
+        if (!held) return;
+        const reopen = !deleted && (missing || held.writes &&
+            held.directory.generation(key) === undefined);
+        if (deletionChanged || reopen) {
+          const work = held.lifetime(key, deleted);
+          heldPublication(instanceID)?.track(work);
         }
       },
     );
     sources.push({ listen: () => () => {}, close: stopTranscriptObservation });
     rpc.bindSessions(instances, ownership);
     if (options.heldTranscripts) {
-      rpc.bindDirectory(options.heldTranscripts.directory);
+      rpc.bindDirectory(
+        options.heldTranscripts.directory,
+        options.directoryWrites,
+      );
     }
     const coordinator = requests = new RequestCoordinator({
       registry: rpc,
-      receipts: new StorageRequests(new Requests(store)),
+      receipts: options.durable?.receipts ??
+        new StorageRequests(new Requests(store!)),
       policy: cfg.requests,
       diagnostic: (id, cause, method) =>
         operationDiagnostic(diagnostic, method ?? "request", id, cause),
     });
     sources.push(
       new StorageFeature(
-        store.availability,
+        storage.availability,
         cfg.requests.livenessms,
         () => {
           // These facts reached the index before a store-backed observer failed.
@@ -416,7 +668,9 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
         return Promise.reject(new StoppedError("Instance admission stopped"));
       }
       const id = owner.descriptor.id;
-      const starting = Promise.resolve().then(() => {
+      const starting = Promise.resolve().then(async () => {
+        if (stopping) throw new StoppedError("Instance admission stopped");
+        await options.prepareInstance?.(owner);
         if (stopping) throw new StoppedError("Instance admission stopped");
         transport.instanceConnection(id, "connecting");
         return startInstance(
@@ -430,6 +684,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
           readiness,
           options.heldTranscripts,
           options.phase,
+          publicationOptions(owner),
         );
       }).catch(async (cause) => {
         if (stopping) return;
@@ -477,6 +732,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       auth,
       backend,
       store,
+      availability: storage.availability,
       window: () => coordinator.window(),
       diagnostic: (id, cause, method) =>
         operationDiagnostic(diagnostic, method ?? "bootstrap", id, cause),
@@ -484,16 +740,19 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
     await bootstrap.start();
     options.phase?.("auth-bootstrap-complete");
     check();
-    maintenance = setInterval(
-      () => {
-        try {
-          coordinator.maintenance();
-        } catch (error) {
-          diagnostic("warn", "request maintenance", error);
-        }
-      },
-      cfg.requests.livenessms,
-    );
+    const sweepReceipts = async function sweepReceipts(): Promise<void> {
+      try {
+        await coordinator.maintenance();
+      } catch (error) {
+        diagnostic("warn", "request maintenance", error);
+      }
+    };
+    maintenance = setInterval(function maintainReceipts() {
+      if (maintenanceWork) return;
+      maintenanceWork = sweepReceipts().finally(() => {
+        maintenanceWork = undefined;
+      });
+    }, cfg.requests.livenessms);
     await listener.handle({
       cfg,
       auth,
@@ -533,6 +792,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       readiness,
       options.heldTranscripts,
       options.phase,
+      publicationOptions(instance),
     );
     check();
     options.phase?.("default-adapter-started");

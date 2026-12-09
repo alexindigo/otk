@@ -310,9 +310,14 @@ for reflective HTTP route composition.
 
 `RpcRegistry.prepare(method, params)` validates a feature's input without
 running its handler. A registration can contribute `execution`: kind, target
-scope, explicit metadata receipt encoder and recovery. Generic
-registry/coordinator machinery imports no feature list. Existing in-process
-`dispatch` remains usable.
+scope, explicit metadata receipt encoder and recovery. The registry resolves
+durability once at registration: reads and leases are volatile, native effects
+use the receipt fence, and a matching named command joins the worker's atomic
+completion for local effects or created sessions. Local effects without such a
+command are unsupported by the worker; in-process `dispatch` remains usable.
+This policy does not select the repository: HTTP bootstrap still uses only
+volatile storage. Generic registry/coordinator machinery imports no feature
+list.
 
 `RequestCoordinator` composes a prepared registry, `Requests` repository and
 injected `RequestPolicy`. Call `start()` before admission and join `stop()`

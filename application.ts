@@ -3,45 +3,27 @@ import { RequestHandles } from "./core/features/request-handles.ts";
 import { registerTaskImages } from "./core/features/task-images.ts";
 import {
   CatalogSnapshots,
-  catalogSnapshotsMigrations,
   Checkouts,
-  checkoutsMigrations,
   Finishes,
-  finishesMigrations,
   Frecency,
-  frecencyMigrations,
   HeldTranscripts,
-  heldTranscriptsMigrations,
-  OtkDb,
-  permissionMigrations,
   PermissionStore,
-  pluginStorageMigrations,
+  pluginStorageNamespace,
   PluginStore,
   Prefs,
-  prefsMigrations,
-  programsMigrations,
+  processStorage,
   ProgramStore,
+  ProjectOrderStore,
   Projects,
-  projectsMigrations,
   ProjectTemplates,
-  projectTemplatesMigrations,
-  promptLedgerMigrations,
-  ProviderSignIns,
-  providerSignInsMigrations,
+  readProviderSignIns,
   readRetiredPreference,
-  Requests,
-  requestsMigrations,
+  requestReadProjections,
   SavedBranches,
-  savedBranchesMigrations,
   Seen,
-  seenMigrations,
-  SessionOwners,
-  sessionOwnersMigrations,
-  sessionReferenceMigrations,
-  signingMigrations,
   SigningStore,
   Tasks,
-  tasksMigrations,
+  type WriterPublication,
 } from "@otk/store";
 import {
   type CoreServer,
@@ -115,22 +97,47 @@ import {
   terminalTransportFailure,
 } from "./core/features/terminals.ts";
 import { operationDiagnostic } from "./core/requests/failures.ts";
-import type { SessionReferenceUpgrade } from "./core/features/session-ids.ts";
-import { OwnershipMap } from "./core/index/ownership.ts";
+import {
+  referenceUpgradeAuthority,
+  type SessionReferenceUpgrade,
+} from "./core/features/session-ids.ts";
 import { bindInstanceDigests } from "./core/digest/runtime.ts";
 import { digestProgressSource } from "./core/features/digest-progress.ts";
 import { PlacementResolver } from "./core/placement.ts";
 import { unavailableContainer } from "./core/features/program-container-runtime.ts";
 import type { StartupPhase } from "./core/startup-phases.ts";
+import {
+  openApplicationDurableStore,
+  readStartupProgramContainer,
+} from "./core/storage/durable-store.ts";
+import { DurableRequestRepository } from "./core/requests/durable-repository.ts";
+import { DurableStorageRequests } from "./core/requests/storage.ts";
+import {
+  sessionOwnershipReads,
+  workerOwnership,
+} from "./core/storage/ownership-runtime.ts";
+import { bindWorkerHistory } from "./core/storage/history-runtime.ts";
+import {
+  workerHeldWindow,
+  workerSessionDirectory,
+} from "./core/storage/held-transcript-runtime.ts";
+import { projectPreferenceAcks } from "./core/storage/preference-acks.ts";
+import { projectInboxAcks } from "./core/storage/inbox-acks.ts";
+import { inboxObserverAcks } from "./core/storage/inbox-observer-commands.ts";
+import { projectCreatedSessionAcks } from "./core/features/created-session-commands.ts";
+import { projectMetadataAcks } from "./core/storage/project-metadata-commands.ts";
+import { projectSigningAcks } from "./core/storage/signing-commands.ts";
+import { projectProgramAcks } from "./core/storage/program-acks.ts";
+import { projectApprovalAcks } from "./core/features/approval-writes.ts";
+import type { ApplicationWrite } from "./core/storage/durable-commands.ts";
 
 /** Read startup policy before selecting a backend; release before serving opens storage. */
 export function readProgramContainer(cfg: ServiceConfig, program: string) {
-  const store = new OtkDb(cfg.state.path, [programsMigrations], cfg.storage);
-  try {
-    return new ProgramStore(store).container(program);
-  } finally {
-    store.close();
-  }
+  return readStartupProgramContainer(
+    cfg.state.path,
+    cfg.storage.busyms,
+    program,
+  );
 }
 
 /** Shipped application features, independent of the selected native backend. */
@@ -157,7 +164,7 @@ export async function startApplication(
   });
   const instance = instances.default;
   const sources: FrameSource[] = [...options.sources ?? []];
-  let preparedStore: OtkDb | undefined;
+  let closePreparedStorage: (() => Promise<void>) | undefined;
   let terminals: TerminalHost | undefined;
   let terminalSockets: TerminalMux | undefined;
   let core: CoreServer | undefined;
@@ -169,39 +176,85 @@ export async function startApplication(
         await attempt(() => source.close?.());
       }
       for (const owner of instances.values()) await attempt(() => owner.stop());
-      await attempt(() => preparedStore?.close());
+      await attempt(() => closePreparedStorage?.());
     };
   try {
-    const store = preparedStore = new OtkDb(cfg.state.path, [
-      prefsMigrations,
-      frecencyMigrations,
-      projectsMigrations,
-      programsMigrations,
-      checkoutsMigrations,
-      signingMigrations,
-      tasksMigrations,
-      seenMigrations,
-      finishesMigrations,
-      projectTemplatesMigrations,
-      providerSignInsMigrations,
-      permissionMigrations,
-      sessionReferenceMigrations,
-      sessionOwnersMigrations,
-      requestsMigrations,
-      promptLedgerMigrations,
-      pluginStorageMigrations,
-      savedBranchesMigrations,
-      catalogSnapshotsMigrations,
-      heldTranscriptsMigrations,
-    ], {
-      ...cfg.storage,
-      diagnostic: (message) => diagnostic("info", message),
+    const layoutEpoch = crypto.randomUUID();
+    const acks: ((publication: WriterPublication<ApplicationWrite>) => void)[] =
+      [];
+    const upgradeOwner = instances.get("host");
+    const referenceAuthority = upgradeOwner &&
+      referenceUpgradeAuthority(upgradeOwner);
+    const writer = await openApplicationDurableStore({
+      statePath: cfg.state.path,
+      busyms: cfg.storage.busyms,
+      layoutEpoch,
+      referenceAuthority,
+      reads(queries) {
+        const prefs = new Prefs(queries, prefsOptions);
+        const frecency = new Frecency(queries, frecencyOptions);
+        acks.push(projectPreferenceAcks({ layoutEpoch }, prefs, frecency));
+        return {
+          queries,
+          prefs,
+          frecency,
+          ownership: sessionOwnershipReads(queries),
+          requests: requestReadProjections(queries),
+          held: new HeldTranscripts(queries),
+          tasks: new Tasks(queries),
+          seen: new Seen(queries),
+          projects: new Projects(queries),
+          finishes: new Finishes(queries),
+          programs: new ProgramStore(queries),
+          order: new ProjectOrderStore(queries),
+          signing: new SigningStore(queries),
+          templates: new ProjectTemplates(queries),
+          checkouts: new Checkouts(queries),
+          pluginStorage: new PluginStore(queries),
+          catalogSnapshots: new CatalogSnapshots(queries),
+          savedBranches: new SavedBranches(queries),
+          approvals: new PermissionStore(queries),
+          promptLedger: PromptLedger.readProjection(queries, cfg.state.path),
+        };
+      },
+      apply(publication) {
+        for (const ack of acks) ack(publication);
+        return undefined;
+      },
     });
+    closePreparedStorage = () => writer.close();
+    const {
+      queries,
+      prefs,
+      frecency,
+      tasks,
+      seen,
+      projects,
+      finishes,
+      programs,
+      order,
+      signing,
+      templates,
+      checkouts,
+      pluginStorage,
+      catalogSnapshots,
+    } = writer.read;
     options.phase?.("otk-store-open-migrated");
     const index = options.index ?? new IndexStore();
-    const ownership = new OwnershipMap(new SessionOwners(store), diagnostic);
+    const ownership = workerOwnership(writer, diagnostic);
+    const releaseHistory = bindWorkerHistory(
+      index,
+      writer,
+      ownership,
+      finishes,
+    );
+    closePreparedStorage = () => {
+      releaseHistory();
+      return writer.close();
+    };
     const heldTranscripts = new HeldTranscriptWindow(
-      new HeldTranscripts(store),
+      writer.read.held,
+      workerHeldWindow(writer),
     );
     const stopPlacement = ownership.observePlacement((id) =>
       index.refreshPlacement(id)
@@ -228,12 +281,18 @@ export async function startApplication(
         owner?.descriptor.upgradeOwner !== upgrade.owner ||
         owner.descriptor.kind !== upgrade.kind
       ) continue;
-      await upgrade.run(store, owner);
+      if (!upgrade.runDurable || !referenceAuthority) {
+        throw new Error(`Missing worker reference upgrade for ${upgrade.kind}`);
+      }
+      await upgrade.runDurable({
+        queries,
+        authority: referenceAuthority,
+        write: (input) =>
+          writer.execute({ name: "sessionReferenceUpgrade", input }),
+      }, owner);
       options.signal?.throwIfAborted();
     }
     options.phase?.("reference-upgrades-complete");
-    const pluginStorage = new PluginStore(store);
-    const catalogSnapshots = new CatalogSnapshots(store);
     const helperStartLabels = new HelperStartLabels(
       ({ provider, model }, scope) => {
         try {
@@ -253,38 +312,66 @@ export async function startApplication(
         }
       },
     );
-    const installStorage = (owner: typeof instance) => {
-      owner.harness.storage?.(pluginStorage.scopeInstance(owner.descriptor));
+    const installStorage = async (owner: typeof instance): Promise<void> => {
+      if (owner.harness.storage && !owner.harness.durableStorage) {
+        throw new Error(
+          `Missing durable plugin storage for ${owner.descriptor.id}`,
+        );
+      }
       const id = owner.descriptor.id;
+      const namespace = pluginStorageNamespace(owner.descriptor);
+      const read = pluginStorage.scope(namespace);
+      await owner.harness.durableStorage?.({
+        get: read.get,
+        scan: read.scan,
+        async batch(operations) {
+          await writer.execute({
+            name: "pluginStorage.batch",
+            input: {
+              namespace,
+              operations: operations.map((op) =>
+                op.op === "put"
+                  ? { kind: "put", key: op.key, value: op.value }
+                  : { kind: "remove", key: op.key }
+              ),
+            },
+          });
+        },
+      });
       owner.harness.catalogSnapshots?.({
         read(directory, kind) {
           const saved = catalogSnapshots.read(id, directory, kind);
           return saved === undefined ? undefined : JSON.parse(saved);
         },
-        save(directory, kind, value) {
-          catalogSnapshots.save(id, directory, kind, JSON.stringify(value));
+        async save(directory, kind, value) {
+          await writer.execute({
+            name: "catalogSnapshots.save",
+            input: {
+              instance: id,
+              directory,
+              kind,
+              payload: JSON.stringify(value),
+            },
+          });
         },
       });
     };
-    for (const owner of instances.values()) installStorage(owner);
-    const stopStorage = instances.onAdd(installStorage);
-    sources.push({ listen: () => () => {}, close: stopStorage });
+    await installStorage(instance);
     options.signal?.throwIfAborted();
-    const prefs = new Prefs(store, prefsOptions);
     const rpc = new RpcRegistry(
       () => instances.default.harness,
-      store,
+      undefined,
       digests.interactive,
       (id) => index.getMetadata(id),
+      processStorage,
+      writer.read.requests,
     );
     const principal = () => cfg.auth.username.toLowerCase() || "local";
-    const tasks = new Tasks(store);
-    const seen = new Seen(store);
-    seen.upgradeOpened(
-      principal(),
-      () => tasks.list().flatMap((task) => task.sessions),
-    );
-    const signing = new SigningStore(store);
+    await writer.execute({
+      name: "seen.upgradeOpened",
+      input: { user: principal() },
+    });
+    await writer.execute({ name: "signing.installation", input: undefined });
     const holder = new SigningHolder(
       signing,
       function suggestedSigningSources() {
@@ -304,18 +391,30 @@ export async function startApplication(
       },
       refresh: () => holder.refresh(),
       sign: (key, data, flags) => holder.sign(key, data, flags),
+    }, {
+      async enroll(input) {
+        return (await writer.execute({ name: "signing.peers.enroll", input }))
+          .value.accepted;
+      },
+      async disconnect(id) {
+        await writer.execute({
+          name: "signing.peers.disconnect",
+          input: { id },
+        });
+      },
     });
     const inbox = new InboxFeature(
       {
-        projects: new Projects(store),
-        programs: new ProgramStore(store, signing),
+        projects,
+        programs,
+        order,
         signing: holder,
         signingPeers,
         tasks,
         seen,
-        finishes: new Finishes(store),
-        templates: new ProjectTemplates(store),
-        checkouts: new Checkouts(store),
+        finishes,
+        templates,
+        checkouts,
       },
       index,
       principal,
@@ -327,11 +426,78 @@ export async function startApplication(
       digests.discoveryProject,
       undefined,
       options.programContainers,
-      new Requests(store),
+      writer.read.requests,
       digests.projectEvidence && {
         read: digests.projectEvidence,
         diagnostic: (error) =>
           diagnostic("warn", "project Git evidence", error),
+      },
+      {
+        execute: (command, lane) => writer.execute(command, lane),
+        diagnostic: (error) => diagnostic("warn", "Inbox storage", error),
+      },
+    );
+    const metadataAck = projectMetadataAcks(projects);
+    const observerAck = inboxObserverAcks(projects, tasks, finishes);
+    const programAck = projectProgramAcks(programs, order, signing);
+    const signingAck = projectSigningAcks(signing);
+    const approvalAck = projectApprovalAcks(writer.read.approvals);
+    acks.push(
+      projectInboxAcks(
+        tasks,
+        seen,
+        (user, echo) => inbox.publishOpened(user, echo),
+      ),
+      projectCreatedSessionAcks(tasks, seen, projects),
+      function applyApplicationAck(publication) {
+        switch (publication.name) {
+          case "permission.auto":
+          case "permission.project.set":
+          case "permission.clear":
+          case "permission.activity.start":
+          case "permission.activity.finish":
+            return approvalAck(publication);
+          case "projectOrderAdmission":
+            return inbox.applyProjectOrder(publication.value);
+          case "projects.inactive":
+          case "inbox.observeActivity":
+            return observerAck(publication);
+          case "projects.visit":
+          case "projects.discover":
+          case "projects.reactivate":
+          case "projects.materialize":
+            return metadataAck(publication);
+          case "projects.move":
+            for (const change of publication.value.order) {
+              order.publishCommitted(change);
+            }
+            break;
+          case "projects.templates":
+            for (const change of publication.value.changes) {
+              templates.publishCommitted(change);
+            }
+            break;
+          case "execution.set":
+          case "execution.paths.edit":
+          case "programs.create":
+          case "programs.rename":
+          case "programs.move":
+          case "programs.container":
+          case "programs.delete":
+          case "programs.assign":
+          case "programs.auto":
+          case "programs.unassign":
+          case "programs.reconcile":
+            return programAck(publication);
+          case "signing.set":
+          case "signing.volunteer":
+          case "signing.peers.add":
+          case "signing.peers.remove":
+          case "signing.peers.accept":
+          case "signing.peers.enroll":
+          case "signing.peers.disconnect":
+            return signingAck(publication);
+        }
       },
     );
     const containers = options.programContainers;
@@ -381,7 +547,7 @@ export async function startApplication(
                 (id) => execution?.pinInstance?.(id),
               );
             }
-            if (!pinned) execution?.pinInstance?.(instance.descriptor.id);
+            if (!pinned) await execution?.pinInstance?.(instance.descriptor.id);
             return instance.descriptor.id;
           },
           resume: async (id) => {
@@ -449,7 +615,7 @@ export async function startApplication(
       }),
     );
     sources.push(
-      registerFrecency(rpc, backend, new Frecency(store, frecencyOptions)),
+      registerFrecency(rpc, backend, frecency),
     );
     registerSessions(
       rpc,
@@ -470,21 +636,27 @@ export async function startApplication(
       (target, sessionID) => {
         const scope = target.sessionAdmission;
         if (scope?.active() && scope.owns(sessionID)) {
-          heldTranscripts.store.purge({
+          return heldTranscripts.lifetime({
             instanceID: scope.instanceID,
             sessionID,
-          });
+          }, true);
         }
       },
     );
     const preservePromptBranch = registerSavedBranches(
       rpc,
       backend,
-      new SavedBranches(store),
+      writer.read.savedBranches,
+      writer,
     );
-    const promptLedger = new PromptLedger(
+    const promptLedger = await PromptLedger.openDurable(
       rpc,
       index,
+      {
+        read: writer.read,
+        execute: (command, lane) => writer.execute(command, lane),
+        statePath: cfg.state.path,
+      },
       (cause) =>
         operationDiagnostic(
           diagnostic,
@@ -494,8 +666,13 @@ export async function startApplication(
         ),
       preservePromptBranch,
     );
+    acks.push((publication) => promptLedger.applyAcknowledged(publication));
     registerPrompt(rpc, undefined, (id) => promptLedger.stopPending(id));
-    registerStorageReconciliation(rpc, promptLedger.storageEvidence);
+    registerStorageReconciliation(
+      rpc,
+      promptLedger.storageEvidence,
+      writer.read.requests,
+    );
     sources.push(promptLedger);
     registerProjectEdit(rpc, backend);
     registerShell(rpc);
@@ -522,10 +699,11 @@ export async function startApplication(
         owner.harness.capabilities.permissions
       )
       ? new PermissionFeature(
-        new PermissionStore(store),
+        writer.read.approvals,
         index,
         backend.capabilities.permissions,
         instances,
+        writer,
       )
       : undefined;
     if (approvals) sources.push(approvals);
@@ -578,7 +756,16 @@ export async function startApplication(
     options.phase?.("pty-handoff-complete");
     registerTerminals(rpc, terminals);
     sources.push(
-      registerProviders(rpc, backend, terminals, new ProviderSignIns(store)),
+      registerProviders(rpc, backend, terminals, {
+        methods: (instance, provider) =>
+          readProviderSignIns(queries, instance, provider),
+        async record(instance, provider, method) {
+          await writer.execute({
+            name: "providerSignIns.record",
+            input: { instance, provider, method },
+          });
+        },
+      }),
     );
     const home = environment.HOME ?? "";
     const files = new LocalFiles({
@@ -625,11 +812,27 @@ export async function startApplication(
             operationDiagnostic(diagnostic, "terminal.attach", id, error),
         ),
     );
-    const legacyTextSize = readRetiredPreference(store.connection, "textSize");
+    const legacyTextSize = readRetiredPreference(queries, "textSize");
+    // An injected index can already hold retained rows. Materialize their rank
+    // before binding the server; live rows use the index dependency instead.
+    if (index.snapshotEntries().length) await inbox.ready();
     const starting = startCore({
       cfg,
       instances,
-      store,
+      durable: {
+        ownership,
+        availability: processStorage,
+        receipts: new DurableStorageRequests(
+          new DurableRequestRepository(writer),
+        ),
+        async close() {
+          try {
+            await inbox.close();
+          } finally {
+            await closePreparedStorage!();
+          }
+        },
+      },
       prefs,
       rpc,
       staticRoot,
@@ -639,10 +842,10 @@ export async function startApplication(
           ? { legacyTextSize }
           : undefined,
       index,
-      ownership,
       sources,
       requestHandles,
       heldTranscripts,
+      directoryWrites: workerSessionDirectory(writer),
       helperStartLabels,
       bindRequestEffects: (coordinator, principal) =>
         promptLedger.start(coordinator, principal),
@@ -662,9 +865,15 @@ export async function startApplication(
       bindInstanceLifecycle: containers?.configured()
         ? (lifecycle) => containers.bind(lifecycle)
         : undefined,
-      stopInstanceAdmission: containers?.configured()
-        ? () => containers.closeAdmission()
-        : undefined,
+      prepareInstance: installStorage,
+      async stopInstanceAdmission() {
+        const peerClose = signingPeers.close();
+        try {
+          if (containers?.configured()) await containers.closeAdmission();
+        } finally {
+          await peerClose;
+        }
+      },
     });
     rollbackPrepared = undefined;
     const serving = core = await starting;

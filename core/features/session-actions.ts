@@ -7,6 +7,7 @@ import type { ContentSession } from "@otk/protocol";
 import { MAX_SESSION_TITLE } from "@otk/protocol";
 import type { RpcContext, SessionTarget } from "../ws/registry.ts";
 import type { taskCreate } from "./task-create.ts";
+import { acknowledgedCreatedSession } from "./created-session-commands.ts";
 import {
   capability,
   recoveryTarget,
@@ -32,7 +33,10 @@ export function register(
   standalone?: Harness,
   created?: (directory: string, tx?: StoreWrite) => void,
   prepareFork?: ReturnType<typeof taskCreate>["prepareFork"],
-  ownedDelete?: (target: SessionTarget, sessionID: string) => void,
+  ownedDelete?: (
+    target: SessionTarget,
+    sessionID: string,
+  ) => void | Promise<void>,
 ): void {
   if (!standalone || standalone.capabilities.sessionArchive) {
     rpc.register("session.archive", {
@@ -66,20 +70,29 @@ export function register(
   if (standalone && !standalone.capabilities.sessionActions) return;
   const compacted = completionReceipt("session-compacted"),
     deleted = completionReceipt("session-deleted");
-  const finish = (
+  async function finish(
     ctx: RpcContext,
     value: ContentSession,
-    place?: (session: ContentSession, tx: StoreWrite) => ContentSession,
-  ): ContentSession =>
-    ctx.execution
+    prepare?: Awaited<ReturnType<NonNullable<typeof prepareFork>>>,
+  ): Promise<ContentSession> {
+    const placement = prepare?.(value);
+    if (ctx.execution?.localCommand) {
+      await acknowledgedCreatedSession(ctx.execution.localCommand({
+        name: "session.fork",
+        input: { placement: placement?.placement },
+      }));
+      return value;
+    }
+    return ctx.execution
       ? ctx.execution.local((tx) => {
-        if (place) return place(value, tx);
+        if (placement) return placement.place(tx);
         created?.(value.directory, tx);
         return value;
       }, createdReceipt.encode)
-      : place
-      ? ctx.store.write((tx) => place(value, tx))
+      : placement
+      ? ctx.directStore().write(placement.place)
       : (created?.(value.directory), value);
+  }
   rpc.register("session.compact", {
     legacyCapability: "sessionActions",
     execution: {
@@ -118,6 +131,7 @@ export function register(
         (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
         createdReceipt,
       ),
+      durable: "session.fork",
       recover: async (ctx, record, execution) => {
         if (record.receipt_kind !== createdReceipt.kind) {
           return Promise.resolve({
@@ -131,7 +145,7 @@ export function register(
         const resumed = { ...ctx, execution };
         return Promise.resolve({
           state: "complete",
-          result: record.state === "succeeded" ? value : finish(
+          result: record.state === "succeeded" ? value : await finish(
             resumed,
             value,
             await prepareFork?.(resumed, record.scope_session!),
@@ -189,7 +203,7 @@ export function register(
       const actions = capability(target, "sessionActions");
       return sessionEffect(ctx, target, id, async (operation) => {
         await actions.remove(id, operation);
-        ownedDelete?.(target, id);
+        await ownedDelete?.(target, id);
         return null;
       }, deleted);
     },

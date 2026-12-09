@@ -31,7 +31,10 @@ export interface DigestBridgeOptions {
   publish(value: DigestPublication): void;
   diagnostic?(error: Error): void;
   unready?(sessionIDs: readonly string[]): void;
-  metadata?(entries: readonly SessionMetadata[]): void;
+  metadata?(
+    entries: readonly SessionMetadata[],
+    current: () => boolean,
+  ): void | Promise<void>;
   section?: SectionObserver;
   pressure?(value: DigestPressure): void;
   admission?(): void;
@@ -82,6 +85,7 @@ export class DigestBridge implements DigestPort {
   #run = "";
   #id = 0;
   #pending = new Map<number, Pending>();
+  #catalogPublications = Promise.resolve();
   #shared = new Map<string, Shared>();
   #sequences = new Map<
     string,
@@ -204,6 +208,10 @@ export class DigestBridge implements DigestPort {
     worker.onmessage = ({ data }: MessageEvent<FromWorker>) => {
       if (worker !== this.#worker || data.run !== this.#run) return;
       const start = performance.now();
+      if (data.t === "catalog" && this.options.metadata) {
+        this.#joinCatalog(worker, data);
+        return;
+      }
       const values: FromWorker[] = data.t === "digests"
         ? data.values.map((value) => ({
           ...value,
@@ -272,8 +280,6 @@ export class DigestBridge implements DigestPort {
             this.#pending.delete(data.id);
             pending.reject(error);
           } else this.options.diagnostic?.(error);
-        } else if (data.t === "catalog" && data.id === 0) {
-          this.options.metadata?.(data.entries);
         } else this.#pending.get(data.id)?.receive(data);
       }
       if (
@@ -366,6 +372,40 @@ export class DigestBridge implements DigestPort {
       reject: gate.reject,
     });
     return gate.promise;
+  }
+  #joinCatalog(
+    worker: Worker,
+    data: Extract<FromWorker, { t: "catalog" }>,
+  ): void {
+    const pending = this.#pending.get(data.id);
+    const current = () =>
+      !this.#stop && worker === this.#worker &&
+      (data.id === 0 || !!pending && this.#pending.get(data.id) === pending);
+    this.#catalogPublications = this.#catalogPublications.then(async () => {
+      if (!current()) return;
+      const before = performance.now();
+      const ack = this.options.metadata!(data.entries, current);
+      const workms = performance.now() - before;
+      try {
+        await ack;
+        if (current()) pending?.receive(data);
+      } finally {
+        this.options.section?.("worker:catalog", workms);
+      }
+    }).catch((error) => {
+      if (!current()) return;
+      if (pending) {
+        this.#pending.delete(data.id);
+        this.#post({ t: "cancel", request: data.id });
+        pending.reject(error);
+      } else {this.options.diagnostic?.(
+          error instanceof Error ? error : new Error(String(error)),
+        );}
+    }).finally(() => {
+      if (worker === this.#worker && !this.#stop) {
+        this.#post({ t: "credit", publications: 1, workms: 0 });
+      }
+    });
   }
   async #lease<T>(
     key: string,
@@ -515,7 +555,9 @@ export class DigestBridge implements DigestPort {
   async projects(
     connection: number,
     signal: AbortSignal,
-    publish?: (projects: readonly import("@otk/harness").ProjectSeed[]) => void,
+    publish?: (
+      projects: readonly import("@otk/harness").ProjectSeed[],
+    ) => void | Promise<void>,
     directory?: string,
   ): Promise<
     { projects: import("@otk/harness").ProjectSeed[]; hints?: string[] }
@@ -525,10 +567,11 @@ export class DigestBridge implements DigestPort {
     return await this.#lease(
       `projects:${connection}:${directory ?? ""}`,
       signal,
-      (owned) => {
+      async (owned) => {
         const projects: import("@otk/harness").ProjectSeed[] = [];
         let part = 0;
-        return this.#request(
+        let delivered: Promise<void> | undefined;
+        const result = this.#request(
           { t: "projects", connection, directory },
           owned,
           (message) => {
@@ -539,12 +582,33 @@ export class DigestBridge implements DigestPort {
               );
             }
             projects.push(...message.projects);
-            publish?.(message.projects);
+            if (publish) {
+              const publishPage = () => {
+                owned.throwIfAborted();
+                return publish(message.projects);
+              };
+              const next = delivered
+                ? delivered.then(publishPage)
+                : publishPage();
+              if (next) {
+                delivered = next;
+                // The IPC request may still have more pages to drain.
+                void next.catch(() => {});
+              }
+            }
             return message.last
               ? { value: { projects, hints: message.hints } }
               : undefined;
           },
         );
+        try {
+          const value = await result;
+          await delivered;
+          return value;
+        } catch (error) {
+          await delivered?.catch(() => {});
+          throw error;
+        }
       },
     );
   }
@@ -565,7 +629,6 @@ export class DigestBridge implements DigestPort {
         if (message.connection !== connection || message.part !== part++) {
           throw new Error("Out-of-order digest catalog");
         }
-        this.options.metadata?.(message.entries);
         entries.push(...message.entries);
         if (message.hints) {
           hasHints = true;
@@ -1092,6 +1155,7 @@ export class DigestBridge implements DigestPort {
       this.#sequences.clear();
       this.#scopes.clear();
       this.#interactive.clear();
+      await this.#catalogPublications;
     }
   }
 }

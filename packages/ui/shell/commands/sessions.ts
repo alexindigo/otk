@@ -4,6 +4,7 @@ import type {
   CommandHub,
   PendingCreationTarget,
   Selection,
+  SessionOpenResult,
 } from "@otk/client";
 import type { SessionContextTarget } from "../../features/session-context.ts";
 import type { Keymap } from "../../keyboard/keys.ts";
@@ -24,13 +25,15 @@ export function registerSessionCommands(commands: CommandHub, actions: {
   open(
     input: Selection,
     published?: () => void,
-  ): void | boolean | Promise<boolean>;
+  ): void | SessionOpenResult | Promise<SessionOpenResult>;
   pending?: {
     canOpen(target?: PendingCreationTarget): boolean;
     open(target: PendingCreationTarget): boolean;
   };
-  /** False when guarded navigation refused the transition. */
-  child(id: string, published?: () => void): boolean | Promise<boolean>;
+  child(
+    id: string,
+    published?: () => void,
+  ): SessionOpenResult | Promise<SessionOpenResult>;
   older(): Promise<void>;
   retry(): Promise<void>;
 }): () => void {
@@ -134,7 +137,10 @@ export function registerSessionTargetCommands(commands: CommandHub, actions: {
   current(): Selection | undefined;
   exists(target: Selection): boolean;
   connected(target: Selection): boolean;
-  open(target: Selection, published?: () => void): boolean | Promise<boolean>;
+  open(
+    target: Selection,
+    published?: () => void,
+  ): SessionOpenResult | Promise<SessionOpenResult>;
   close(target?: Selection): Promise<boolean>;
   closeNested(target: Selection): Promise<boolean>;
   hasNested(target: Selection): boolean;

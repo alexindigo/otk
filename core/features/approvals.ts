@@ -6,7 +6,6 @@ import {
   type ApprovalSnapshot,
   canAutoApprove,
   type HarnessState,
-  isSessionID,
   type OperationContext,
   type PermissionActivityPage,
   type PermissionReply,
@@ -25,33 +24,19 @@ import type { InstanceRegistry } from "../instances.ts";
 import { sessionID, text } from "../ws/params.ts";
 import {
   localWrite,
-  metadataReceipt,
   preparedLocalExecution,
   readExecution,
 } from "../requests/policies.ts";
-import { object } from "../ws/params.ts";
 import { projectPath } from "./project-scan.ts";
-
-const policyReceipt = metadataReceipt("approval-policy", (value) => {
-  const snapshot = object(value);
-  if (
-    !Array.isArray(snapshot.enabled) || !snapshot.enabled.every(isSessionID) ||
-    !Number.isSafeInteger(snapshot.revision) || Number(snapshot.revision) < 0
-  ) {
-    throw new TypeError("Invalid approval policy receipt");
-  }
-  return {
-    enabled: [...snapshot.enabled] as string[],
-    revision: Number(snapshot.revision),
-  };
-});
-const projectReceipt = metadataReceipt("approval-project-policy", (value) => {
-  const { enabled } = object(value);
-  if (typeof enabled !== "boolean") {
-    throw new TypeError("Invalid project approval policy receipt");
-  }
-  return { enabled };
-});
+import {
+  acknowledgedApprovalValue,
+  type ApprovalWritePort,
+  beginApprovalActivity,
+  policyReceipt,
+  projectReceipt,
+  writeProjectChoice,
+  writeSessionChoice,
+} from "./approval-writes.ts";
 
 const defaultDecision: ApprovalDecision = { scope: "default", enabled: false };
 const projectKey = (id?: string) => !!id && id !== "global";
@@ -63,6 +48,14 @@ function rejectedReply(message: string, operation?: OperationContext): Error {
   return operation
     ? new OperationFailure("rejected", cause.code, cause)
     : cause;
+}
+
+function unconfirmedReply(): OperationFailure {
+  return new OperationFailure(
+    "unknown",
+    "permission.unconfirmed",
+    new Error("A previous reply has no confirmed outcome"),
+  );
 }
 
 /** Server-owned approvals, independent of browser connections/subscriptions. */
@@ -182,11 +175,13 @@ export class PermissionFeature implements FrameSource {
   #controller = new AbortController();
   #requestIdentity = crypto.randomUUID();
   #stops: (() => void)[];
+  #retirements = new Map<string, { epoch: number; pending: boolean }>();
   constructor(
     readonly store: PermissionStore,
     readonly index: IndexStore,
     capability: PermissionsCapability | undefined,
     readonly instances?: InstanceRegistry,
+    private readonly writes?: ApprovalWritePort,
   ) {
     this.#default = instances?.default.descriptor.id ?? "host";
     let stopAdding: (() => void) | undefined;
@@ -227,7 +222,9 @@ export class PermissionFeature implements FrameSource {
           !!entry.deleted !== !!previous.deleted;
         if (delta && !topology) return;
         observe(entry);
-        if (entry.deleted) this.store.setAuto(entry.id, null);
+        if (entry.deleted && (topology || !this.writes)) {
+          this.#retirePolicy(entry.id);
+        }
         const attention = !previous ||
           entry.attention.permissions !== previous.attention.permissions ||
           entry.attention.childPermissions !==
@@ -260,7 +257,7 @@ export class PermissionFeature implements FrameSource {
       }),
       index.observeRemoval((id) => {
         this.#asking.delete(id);
-        this.store.setAuto(id, null);
+        this.#retirePolicy(id);
         for (const child of index.descendants(id)) {
           if (this.#asking.has(child)) this.#queueSession(child);
         }
@@ -336,9 +333,28 @@ export class PermissionFeature implements FrameSource {
     queueMicrotask(() => {
       this.#policyScheduled = false;
       if (this.#closed) return;
-      this.#revision++;
+      // Worker receipts name the exact committed-policy revision. Topology
+      // frames still repaint at the same revision; they do not settle writes.
+      if (!this.writes) this.#revision++;
       const frame = this.snapshot();
       for (const listener of this.#listeners) listener(frame);
+    });
+  }
+  #retirePolicy(sessionID: string): void {
+    if (!this.writes) {
+      this.store.setAuto(sessionID, null);
+      return;
+    }
+    const previous = this.#retirements.get(sessionID);
+    const retirement = { epoch: (previous?.epoch ?? 0) + 1, pending: true };
+    this.#retirements.set(sessionID, retirement);
+    void this.writes.execute({
+      name: "permission.clear",
+      input: { sessionID, retirement: retirement.epoch },
+    }).then(function acknowledgedRetirement() {
+      retirement.pending = false;
+    }, function failedRetirement(error) {
+      console.error("permission policy retirement:", error);
     });
   }
   /** Native allow/block never enter the request inventory. Resolve only asks.
@@ -584,7 +600,7 @@ export class PermissionFeature implements FrameSource {
         operation,
       );
     }
-    this.#checkNative(input.sessionID, epoch);
+    this.#checkNative(input.sessionID, epoch, native);
     await this.#answer(request, input, undefined, operation);
   }
   async #answer(
@@ -609,20 +625,34 @@ export class PermissionFeature implements FrameSource {
       );
     }
     if (this.store.unconfirmed(request.sessionID, request.id)) {
-      throw new OperationFailure(
-        "unknown",
-        "permission.unconfirmed",
-        new Error("A previous reply has no confirmed outcome"),
-      );
+      throw unconfirmedReply();
     }
-    // There is no await between this final policy check and dispatch.
     const stillAllowed = () => {
       const current = this.decision(request.sessionID);
       return current.enabled && current.scope === rule?.scope &&
-        current.id === rule?.id;
+        current.id === rule?.id &&
+        !this.#retirements.get(request.sessionID)?.pending &&
+        !this.#retirements.get(current.id ?? "")?.pending;
     };
     if (rule && !stillAllowed()) return;
     this.#flights.add(key);
+    const recheckDispatch = () => {
+      if (this.#closed) throw rejectedReply("Server is stopping", operation);
+      this.#checkNative(request.sessionID, epoch, native);
+      if (rule && !stillAllowed()) {
+        this.#attempted.delete(key);
+        this.#queueSession(request.sessionID);
+        throw new OperationFailure(
+          "rejected",
+          "permission.policy-off",
+          new Error("Automatic policy changed before dispatch"),
+          {
+            reason:
+              "Automatic approval was disabled before the reply was sent.",
+          },
+        );
+      }
+    };
     const context = operation ?? (rule
       ? {
         key: {
@@ -633,103 +663,128 @@ export class PermissionFeature implements FrameSource {
         signal: this.#controller.signal,
         progress() {},
         beforeEffect: () => {
-          this.#checkNative(request.sessionID, epoch);
-          if (this.#closed || !stillAllowed()) {
-            this.#attempted.delete(key);
-            this.#queueSession(request.sessionID);
-            throw new OperationFailure(
-              "rejected",
-              "permission.policy-off",
-              new Error("Automatic policy changed before dispatch"),
-              {
-                reason:
-                  "Automatic approval was disabled before the reply was sent.",
-              },
-            );
-          }
+          recheckDispatch();
           return Promise.resolve();
         },
         checkpoint: () => Promise.resolve(),
       } satisfies OperationContext
       : undefined);
-    let journal: number | undefined;
-    try {
-      journal = this.store.start({
-        session: request.sessionID,
-        requestID: request.id,
-        request: JSON.stringify(request),
-        reply: input.reply,
-        source: rule ? "auto" : "manual",
-        owner: rule?.scope === "session" ? rule.id : undefined,
-        rule: rule && JSON.stringify(rule),
-        message: input.message,
-      }, this.index.hierarchy.ancestors(request.sessionID));
-      await context?.beforeEffect();
-      this.#checkNative(request.sessionID, epoch);
-      await native.capability.replyPermission(input, context);
-      if (!this.#closed) this.store.finish(journal, { outcome: "confirmed" });
-    } catch (error) {
-      if (
-        !this.#closed && journal !== undefined &&
-        (!context ||
-          error instanceof OperationFailure && error.outcome !== "unknown")
-      ) {
-        this.store.finish(journal, {
-          outcome: "failed",
-          failure: JSON.stringify(
-            {
-              code: error instanceof OperationFailure
-                ? error.code
-                : "permission.reply",
-              retry: error instanceof OperationFailure &&
-                  error.outcome === "unavailable"
-                ? "same-intent"
-                : "new-intent",
-              diagnosticID: error instanceof OperationFailure
-                ? error.diagnosticID
-                : crypto.randomUUID(),
-              facts: {
-                ...(error instanceof OperationFailure ? error.facts : {}),
-                action: "permission.reply",
-                actionLabel: rule
-                  ? "Automatic permission reply"
-                  : "Permission reply",
-                target: {
-                  label: this.index.getMetadata(request.sessionID)?.title,
-                },
-                reason: error instanceof OperationFailure
-                  ? error.facts?.reason ??
-                    (error.outcome === "unavailable"
-                      ? "The native connection is not ready. The reply was not sent."
-                      : "The native refused this reply.")
-                  : "The permission reply failed.",
-                recovery: rule && error instanceof OperationFailure &&
-                    error.outcome === "unavailable"
-                  ? "OTK will retry when the native connection is ready."
-                  : "Review this request before trying again.",
-              },
-            } satisfies PublicFailure,
-          ),
-          error: error instanceof OperationFailure
-            ? error.facts?.reason ??
-              (error.outcome === "unavailable"
-                ? "The native connection is not ready. The reply was not sent."
-                : "The native refused this reply.")
-            : error instanceof Error
-            ? error.message
-            : typeof error === "string"
-            ? error
-            : "Permission reply failed",
-        });
+    const activity = {
+      session: request.sessionID,
+      requestID: request.id,
+      request: JSON.stringify(request),
+      reply: input.reply,
+      source: rule ? "auto" as const : "manual" as const,
+      owner: rule?.scope === "session" ? rule.id : undefined,
+      rule: rule && JSON.stringify(rule),
+      message: input.message,
+    };
+    const ancestors = this.index.hierarchy.ancestors(request.sessionID);
+    const finish = async (
+      id: number,
+      result: Parameters<PermissionStore["finish"]>[1],
+    ) => {
+      if (!this.writes) {
+        this.store.finish(id, result);
+        return;
       }
-      throw error;
+      const ack = this.writes.execute({
+        name: "permission.activity.finish",
+        input: { id, result },
+      });
+      await (context?.wait?.(ack) ?? ack);
+    };
+    try {
+      const ack = this.writes?.execute({
+        name: "permission.activity.start",
+        input: { activity, ancestors },
+      });
+      const started = ack
+        ? (await (context?.wait?.(ack) ?? ack)).value
+        : beginApprovalActivity(this.store, activity, ancestors);
+      if (started.state === "confirmed") {
+        throw rejectedReply(
+          "Permission request is already being answered",
+          operation,
+        );
+      }
+      if (started.state !== "started") throw unconfirmedReply();
+      try {
+        await context?.beforeEffect();
+        recheckDispatch();
+        await native.capability.replyPermission(input, context);
+      } catch (error) {
+        if (
+          !this.#closed && (!context ||
+            error instanceof OperationFailure && error.outcome !== "unknown")
+        ) {
+          await finish(started.id, {
+            outcome: "failed",
+            failure: JSON.stringify(
+              {
+                code: error instanceof OperationFailure
+                  ? error.code
+                  : "permission.reply",
+                retry: error instanceof OperationFailure &&
+                    error.outcome === "unavailable"
+                  ? "same-intent"
+                  : "new-intent",
+                diagnosticID: error instanceof OperationFailure
+                  ? error.diagnosticID
+                  : crypto.randomUUID(),
+                facts: {
+                  ...(error instanceof OperationFailure ? error.facts : {}),
+                  action: "permission.reply",
+                  actionLabel: rule
+                    ? "Automatic permission reply"
+                    : "Permission reply",
+                  target: {
+                    label: this.index.getMetadata(request.sessionID)?.title,
+                  },
+                  reason: error instanceof OperationFailure
+                    ? error.facts?.reason ??
+                      (error.outcome === "unavailable"
+                        ? "The native connection is not ready. The reply was not sent."
+                        : "The native refused this reply.")
+                    : "The permission reply failed.",
+                  recovery: rule && error instanceof OperationFailure &&
+                      error.outcome === "unavailable"
+                    ? "OTK will retry when the native connection is ready."
+                    : "Review this request before trying again.",
+                },
+              } satisfies PublicFailure,
+            ),
+            error: error instanceof OperationFailure
+              ? error.facts?.reason ??
+                (error.outcome === "unavailable"
+                  ? "The native connection is not ready. The reply was not sent."
+                  : "The native refused this reply.")
+              : error instanceof Error
+              ? error.message
+              : typeof error === "string"
+              ? error
+              : "Permission reply failed",
+          });
+        }
+        throw error;
+      }
+      // A failed or lost commit acknowledgement is not evidence of a failed
+      // native reply. Leave the started record as the no-resend fence.
+      if (!this.#closed) await finish(started.id, { outcome: "confirmed" });
     } finally {
       this.#flights.delete(key);
     }
   }
-  #checkNative(sessionID: string, epoch?: number) {
+  #checkNative(
+    sessionID: string,
+    epoch?: number,
+    previous?: { capability: PermissionsCapability },
+  ) {
     const native = this.#native(sessionID);
-    if (!native?.ready || epoch !== undefined && epoch !== native.epoch) {
+    if (
+      !native?.ready || epoch !== undefined && epoch !== native.epoch ||
+      previous && native !== previous
+    ) {
       throw new OperationFailure(
         "unavailable",
         "native.unavailable",
@@ -748,6 +803,7 @@ export class PermissionFeature implements FrameSource {
           (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
           policyReceipt,
         ),
+        durable: "permission.auto",
         ordering: "target",
       },
       params(p) {
@@ -762,6 +818,7 @@ export class PermissionFeature implements FrameSource {
       handler: async (ctx, input) => {
         let identity = this.index.hierarchy.identity(input.sessionID);
         const deleted = () => this.index.getMetadata(input.sessionID)?.deleted;
+        const retirement = this.#retirements.get(input.sessionID)?.epoch ?? 0;
         if (input.enabled && deleted()) {
           throw new HarnessError(
             "permission",
@@ -800,39 +857,32 @@ export class PermissionFeature implements FrameSource {
         if (this.#closed) {
           throw new HarnessError("permission", "Server is stopping");
         }
-        const result = localWrite(ctx, (tx) => {
-          if (
-            this.#closed || input.enabled === true && deleted()
-          ) {
-            throw new HarnessError(
-              "permission",
-              "Session is no longer available",
-            );
-          }
-          const current = this.index.hierarchy.identity(input.sessionID) ??
-            identity;
-          const root = current
-            ? canAutoApprove(current)
-            : this.#policies.session.has(input.sessionID);
-          // Legacy callers can clear a helper's stale row, but not set one.
-          const enabled = input.enabled === false && (deleted() || !root)
-            ? null
-            : input.enabled;
-          const before = this.get();
-          const changed =
-            (this.#policies.session.get(input.sessionID) ?? null) !== enabled;
-          this.store.setAuto(input.sessionID, enabled, tx);
+        const current = this.index.hierarchy.identity(input.sessionID) ??
+          identity;
+        const choice = {
+          ...input,
+          root: current ? canAutoApprove(current) : undefined,
+          deleted: !!deleted(),
+          retirement,
+        };
+        if (ctx.execution?.localCommand) {
+          return acknowledgedApprovalValue(ctx.execution.localCommand({
+            name: "permission.auto",
+            input: choice,
+          }));
+        }
+        return localWrite(ctx, (tx) => {
+          const changed = writeSessionChoice(
+            this.store,
+            choice,
+            retirement,
+            tx,
+          );
           return {
-            enabled: [
-              ...new Set(
-                before.enabled.filter((id) => id !== input.sessionID)
-                  .concat(enabled ? [input.sessionID] : []),
-              ),
-            ].sort(),
+            enabled: this.store.enabled(),
             revision: this.#revision + (changed ? 1 : 0),
           };
         }, policyReceipt);
-        return result;
       },
     });
     const target = (
@@ -864,6 +914,7 @@ export class PermissionFeature implements FrameSource {
           }),
           projectReceipt,
         ),
+        durable: "permission.project.set",
         ordering: "target",
       },
       params(p) {
@@ -896,29 +947,23 @@ export class PermissionFeature implements FrameSource {
             "The native project changed. Reopen project settings.",
           );
         }
-        return localWrite(ctx, (tx) => {
-          if (this.#closed || witness && !witness.active()) {
-            throw new HarnessError("permission", "Server is stopping");
-          }
-          if (
-            (this.#policies.project.get(input.instance)?.get(
-              input.projectID,
-            ) === true) !==
-              input.expected
-          ) {
-            throw new HarnessError(
-              "project.conflict",
-              "The project approval setting changed elsewhere",
-            );
-          }
-          this.store.setProject(
-            input.instance,
-            input.projectID,
-            input.enabled,
-            tx,
-          );
-          return { enabled: input.enabled };
-        }, projectReceipt);
+        if (this.#closed || witness && !witness.active()) {
+          throw new HarnessError("permission", "Server is stopping");
+        }
+        const { instance, projectID, enabled, expected } = input;
+        const choice = { instance, projectID, enabled, expected };
+        if (ctx.execution?.localCommand) {
+          return acknowledgedApprovalValue(ctx.execution.localCommand({
+            name: "permission.project.set",
+            input: choice,
+          }));
+        }
+        return localWrite(
+          ctx,
+          (tx) =>
+            writeProjectChoice(this.store, choice, tx),
+          projectReceipt,
+        );
       },
     });
     rpc.register("permission.activity", {

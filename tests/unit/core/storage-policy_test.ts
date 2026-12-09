@@ -6,7 +6,13 @@ import {
   assertThrows,
 } from "@std/assert";
 import type { Harness } from "@otk/harness";
-import { OtkDb, SessionOwners, sessionOwnersMigrations } from "@otk/store";
+import {
+  OtkDb,
+  readSessionOwner,
+  SessionOwners,
+  sessionOwnersMigrations,
+  type StoreQueries,
+} from "@otk/store";
 import { startApplication } from "../../../application.ts";
 import {
   ConfigError,
@@ -16,11 +22,20 @@ import {
 import { defaultsPath, fixture } from "./support.ts";
 import { test } from "../../support/resources.ts";
 
-const kind = "storage-control";
-const descriptor = { id: kind, kind, upgradeOwner: kind };
+const kind = "opencode-v1";
+const descriptor = { id: "host", kind, upgradeOwner: "host" };
 const startup = (
-  run: (db: OtkDb) => void | Promise<void>,
-) => [{ owner: kind, kind, run }];
+  inspect: (queries: StoreQueries) => void | Promise<void>,
+) => [{
+  owner: descriptor.id,
+  kind,
+  run() {
+    throw new Error("Expected worker-backed startup");
+  },
+  runDurable({ queries }: { queries: StoreQueries }) {
+    return inspect(queries);
+  },
+}];
 
 test("startup upgrades the existing sidecar with empty held transcript tables", async () => {
   const { config } = loadServiceConfig({
@@ -45,18 +60,14 @@ test("startup upgrades the existing sidecar with empty held transcript tables", 
         new InstanceRegistry(descriptor, {} as Harness),
         "unused",
         {
-          upgrades: startup((db) => {
-            assertEquals(new SessionOwners(db).get("existing"), "host");
+          upgrades: startup((queries) => {
+            assertEquals(readSessionOwner(queries, "existing"), "host");
             assertEquals(
-              db.connection.prepare("SELECT * FROM held_transcript_messages")
-                .all(),
+              queries.all("SELECT * FROM held_transcript_messages"),
               [],
             );
             assertEquals(
-              db.connection.prepare(
-                "SELECT * FROM session_directory_generations",
-              )
-                .all(),
+              queries.all("SELECT * FROM session_directory_generations"),
               [],
             );
             throw inspected;
@@ -84,9 +95,9 @@ test("storage busy policy layers leaf overrides and reaches the user-data connec
         new InstanceRegistry(descriptor, {} as Harness),
         "unused",
         {
-          upgrades: startup((db) => {
+          upgrades: startup((queries) => {
             assertEquals(
-              db.connection.prepare("PRAGMA busy_timeout").get()!.timeout,
+              queries.get("SELECT timeout FROM pragma_busy_timeout")!.timeout,
               7,
             );
             throw inspected;
@@ -124,11 +135,12 @@ for (const phase of ["before upgrade", "during upgrade"] as const) {
     const canceled = new DOMException("Canceled storage startup", "AbortError");
     const entered = Promise.withResolvers<void>(),
       release = Promise.withResolvers<void>();
-    let database: OtkDb | undefined, acquired = 0;
+    let database: StoreQueries | undefined, acquired = 0;
     const backend = {
       core: { kind },
-      storage() {
+      durableStorage() {
         acquired++;
+        return Promise.resolve();
       },
     } as unknown as Harness;
     if (phase === "before upgrade") controller.abort(canceled);
@@ -158,7 +170,7 @@ for (const phase of ["before upgrade", "during upgrade"] as const) {
       "cancellation fences every post-upgrade storage acquisition",
     );
     if (phase === "during upgrade") {
-      assertThrows(() => database!.connection.prepare("SELECT 1"));
+      assertThrows(() => database!.get("SELECT 1"));
     } else {
       assertEquals(
         database,
@@ -177,10 +189,10 @@ test("a completed live upgrade admits storage, while failed upgrade never does",
     });
     const upgradeFailure = new Error("Upgrade rejected"),
       inspected = new Error("Storage admitted");
-    let upgraded = false, acquired = 0, database: OtkDb | undefined;
+    let upgraded = false, acquired = 0, database: StoreQueries | undefined;
     const backend = {
       core: { kind },
-      storage() {
+      durableStorage() {
         assertEquals(upgraded, true);
         acquired++;
         throw inspected;
@@ -204,7 +216,7 @@ test("a completed live upgrade admits storage, while failed upgrade never does",
       fails ? upgradeFailure : inspected,
     );
     assertEquals(acquired, fails ? 0 : 1);
-    assertThrows(() => database!.connection.prepare("SELECT 1"));
+    assertThrows(() => database!.get("SELECT 1"));
   }
 });
 
@@ -215,12 +227,13 @@ test("storage callback cancellation still fences feature composition", async () 
   });
   const controller = new AbortController(),
     canceled = new DOMException("Canceled from storage", "AbortError");
-  let database: OtkDb | undefined, acquired = 0;
+  let database: StoreQueries | undefined, acquired = 0;
   const backend = {
     core: { kind },
-    storage() {
+    durableStorage() {
       acquired++;
       controller.abort(canceled);
+      return Promise.resolve();
     },
   } as unknown as Harness;
   const pending = startApplication(
@@ -239,5 +252,5 @@ test("storage callback cancellation still fences feature composition", async () 
     canceled,
   );
   assertEquals(acquired, 1);
-  assertThrows(() => database!.connection.prepare("SELECT 1"));
+  assertThrows(() => database!.get("SELECT 1"));
 });

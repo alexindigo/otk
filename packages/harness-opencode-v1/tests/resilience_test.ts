@@ -4,7 +4,11 @@ import { opencodeV1SessionID as ids } from "../ids.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
-import { requireCapability, SessionIndex } from "@otk/harness";
+import {
+  NativeResultHandoff,
+  requireCapability,
+  SessionIndex,
+} from "@otk/harness";
 import type { ContentOp } from "@otk/protocol";
 import { emptyContent, reduce } from "@otk/client";
 import { IndexStore } from "../../../core/index/store.ts";
@@ -552,6 +556,49 @@ test("attention changes only the affected ancestor path and handles duplicates, 
   assertEquals(index.get("opcv1-a")!.attention.childQuestions, 1);
   attention.change("opcv1-leaf", "permissions", -1);
   assertEquals(index.get("opcv1-a")!.attention.childPermissions, 0);
+});
+
+test("V1 reparenting preserves attention across rank admission", async function reparentAfterRankAdmission() {
+  for (const accepted of [false, true]) {
+    const held = Promise.withResolvers<boolean>();
+    const index = Object.assign(new SessionIndex(), {
+      admitLive: () => held.promise,
+    });
+    const previous = mapIndex(session("old-parent"));
+    const next = mapIndex(session("new-parent"));
+    const child = mapIndex(session("child", "old-parent"));
+    const moved = { ...child, directory: "/held", parentID: next.id };
+    index.reset([previous, next, child]);
+    const attention = new Attention(
+      (id) => index.getMetadata(id),
+      (row) => {
+        assertEquals(index.upsertMetadata(row), undefined);
+      },
+      (id) => index.remove(id),
+      (id) => index.descendants(id),
+    );
+    attention.change(child.id, "permissions", 1);
+    const ancestorPermissions = () => [
+      index.getMetadata(previous.id)?.attention.childPermissions,
+      index.getMetadata(next.id)?.attention.childPermissions,
+    ];
+    const handoff = new NativeResultHandoff(index, undefined, () => true);
+    const publication = handoff.publish(moved, () => {
+      attention.upsert({
+        ...moved,
+        attention: index.getMetadata(child.id)!.attention,
+      });
+    });
+
+    assertEquals(index.getMetadata(child.id)?.parentID, previous.id);
+    assertEquals(ancestorPermissions(), [1, 0]);
+    held.resolve(accepted);
+    assertEquals(await publication, accepted);
+    const expected = accepted ? moved : child;
+    assertEquals(index.getMetadata(child.id)?.parentID, expected.parentID);
+    assertEquals(index.getMetadata(child.id)?.directory, expected.directory);
+    assertEquals(ancestorPermissions(), accepted ? [0, 1] : [1, 0]);
+  }
 });
 
 test("attention request replay is idempotent and moving owners updates only their families", async () => {

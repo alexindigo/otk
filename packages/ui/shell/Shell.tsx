@@ -648,6 +648,13 @@ export default function Shell(
     }),
   );
   const local = createMemo(() => resources.server(LOCAL_SIDECAR)!);
+  function sessionPane() {
+    if (settings()) return;
+    const status = local().status;
+    if (status === "setup required" || status === "login required") return;
+    return pane().session;
+  }
+  createEffect(sessionPane, navigation.observePane);
   const selectedSidecar = createMemo(() =>
     resources.server(session.state.selection?.sidecarId ?? "")
   );
@@ -1381,7 +1388,7 @@ export default function Shell(
                             )}
                           </Show>
                           <Show
-                            when={pane().session}
+                            when={sessionPane()}
                             keyed
                             fallback={
                               <ProjectPaneScope
@@ -1932,10 +1939,11 @@ export default function Shell(
                 regionID={paneTarget.panel}
                 presentation={presentation.mode()}
                 collapseToggle={
-                  <Show when={toggles.state.ready}>
+                  <Show when={toggles.state.controlsReady}>
                     <SurfaceDisclosure
                       ref={(el) => panelToggle = el}
                       mode="pane"
+                      disabled={!toggles.state.ready}
                       face={sheet() ? "back" : "right"}
                       port={panePort("panel")}
                       class={`otk-corner otk-corner-right otk-panel-collapse ${
@@ -1952,6 +1960,7 @@ export default function Shell(
                 }
                 layout={layout()}
                 ready={toggles.state.ready}
+                controlsReady={toggles.state.controlsReady}
                 supports={(capability) =>
                   resources.advertised(project()?.sidecarId ?? "", capability)}
                 onLayout={saveLayout}

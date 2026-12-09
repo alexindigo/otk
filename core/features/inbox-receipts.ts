@@ -131,6 +131,14 @@ export const visitReceipt = metadataReceipt(
   (value) => value === null ? null : project(value),
 );
 export const templatesReceipt = metadataReceipt("project-templates", strings);
+
+export const orderMoveReceipt = metadataReceipt(
+  "project-order-move",
+  function parseOrderMove(value) {
+    if (value !== true) throw new TypeError("Invalid project move receipt");
+    return true;
+  },
+);
 export const seenReceipt = metadataReceipt("session-seen", number);
 export const openedReceipt = metadataReceipt("session-opened", (value) => {
   if (typeof value !== "boolean") throw new TypeError("Invalid open receipt");

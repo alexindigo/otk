@@ -32,6 +32,7 @@ export function sessions(
       lifecycle.subscriptions(id, count, resumed);
     },
     resumeTranscript: lifecycle.resumeTranscript,
+    completeIdentityLookup: true,
     identities: (ids, signal) => directory.validate(ids, signal),
     async findTaskCreateMarker(directory, marker, signal) {
       // A receipt witness is not a UI page: do not borrow its cache, cursor

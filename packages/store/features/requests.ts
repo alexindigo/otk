@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { OtkDb, StoreWrite } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
+import type { StoreQueries } from "../wal-reader.ts";
 import { key } from "./metadata.ts";
+import { connectionReadQueries } from "./read-projections.ts";
 
 export const requestsMigrations: FeatureMigrations = {
   feature: "requests",
@@ -91,6 +93,9 @@ const mutable = [
   "diagnostic_id",
   "error_facts",
 ] as const;
+export type RequestTransitionPatch = Partial<
+  Pick<RequestRecord, Exclude<typeof mutable[number], "seq">>
+>;
 const columns = [...admission, ...mutable];
 const predicate = "principal=? AND client_id=? AND intent_key=?";
 const active = "state IN ('queued','running','waiting','reconciling')";
@@ -193,14 +198,102 @@ function validate(record: RequestRecord): void {
   if (record.receipt_json !== null) JSON.parse(record.receipt_json);
 }
 
+/** Named receipt projections over either the acknowledged WAL reader or the
+ * current writer transaction. No connection or transaction capability escapes. */
+export function requestReadProjections(queries: StoreQueries): {
+  windowInfo(id: string): { id: string; expires_at: number } | undefined;
+  get(input: ReceiptKey): RequestRecord | undefined;
+  inFlight(after: ReceiptKey | undefined, limit: number): RequestRecord[];
+  taskCreateReservations(): string[];
+  pendingTaskCreate(
+    instance: string,
+    directory: string,
+    kind: string,
+    key: string,
+  ): boolean;
+  activeCount(principal: string, durableOnly?: boolean): number;
+  superseded(record: RequestRecord): boolean;
+} {
+  return {
+    /** Durable admission order, including equal millisecond clocks. */
+    superseded(record: RequestRecord): boolean {
+      return !!queries.get(
+        `SELECT 1 FROM request_receipts r WHERE principal=? AND scope_session IS ? AND scope_resource IS ? AND (? IS NULL OR scope_instance IS ?) AND (${active} OR ${witness}) AND rowid>(SELECT rowid FROM request_receipts WHERE ${predicate}) LIMIT 1`,
+        record.principal,
+        record.scope_session,
+        record.scope_resource,
+        record.scope_instance ?? null,
+        record.scope_instance ?? null,
+        ...keys(record),
+      );
+    },
+    windowInfo(id: string): { id: string; expires_at: number } | undefined {
+      return queries.get(
+        "SELECT id,expires_at FROM request_windows WHERE id=?",
+        key(id),
+      ) as { id: string; expires_at: number } | undefined;
+    },
+    get(input: ReceiptKey): RequestRecord | undefined {
+      return queries.get(
+        `SELECT ${columns.join(",")} FROM request_receipts WHERE ${predicate}`,
+        ...keys(input),
+      ) as RequestRecord | undefined;
+    },
+    inFlight(after: ReceiptKey | undefined, limit: number): RequestRecord[] {
+      integer(limit, 1);
+      return queries.all(
+        `SELECT ${columns.join(",")} FROM request_receipts WHERE ${active}${
+          after
+            ? ` AND rowid>(SELECT rowid FROM request_receipts WHERE ${predicate})`
+            : ""
+        } ORDER BY rowid LIMIT ?`,
+        ...(after ? keys(after) : []),
+        limit,
+      ) as unknown as RequestRecord[];
+    },
+    /** Restart rebuilds only reservations that might still have a native outcome. */
+    taskCreateReservations(): string[] {
+      return queries.all(
+        `SELECT json_extract(receipt_json,'$.key') AS key FROM request_receipts WHERE method='tasks.createSession' AND receipt_kind='task-create-pending' AND dispatched_at IS NOT NULL AND ${active}`,
+      ).flatMap(({ key }) => typeof key === "string" ? [key] : []);
+    },
+    /** Only exact, dispatched creation evidence can hold a native root pending. */
+    pendingTaskCreate(
+      instance: string,
+      directory: string,
+      kind: string,
+      key: string,
+    ): boolean {
+      return !!queries.get(
+        `SELECT 1 FROM request_receipts WHERE method='tasks.createSession' AND scope_instance=? AND receipt_kind='task-create-pending' AND dispatched_at IS NOT NULL AND ${active} AND json_extract(receipt_json,'$.directory')=? AND json_extract(receipt_json,'$.kind')=? AND json_extract(receipt_json,'$.key')=? LIMIT 1`,
+        instance,
+        directory,
+        kind,
+        key,
+      );
+    },
+    activeCount(principal: string, durableOnly = false): number {
+      const row = queries.get(
+        `SELECT COUNT(*) AS count FROM request_receipts WHERE principal=? AND ${active}${
+          durableOnly ? " AND execution IN ('local','native')" : ""
+        }`,
+        key(principal),
+      ) as { count: number };
+      return row.count;
+    },
+  };
+}
+
 /** Metadata-only duplicate fences. Feature encoders own safe receipt JSON shapes. */
 export class Requests {
-  constructor(readonly db: OtkDb) {}
+  readonly #reads: ReturnType<typeof requestReadProjections>;
+
+  constructor(readonly db: OtkDb) {
+    this.#reads = requestReadProjections(connectionReadQueries(db.connection));
+  }
   /** Restart rebuilds only reservations that might still have a native outcome. */
   taskCreateReservations(): string[] {
-    return this.db.connection.prepare(
-      `SELECT json_extract(receipt_json,'$.key') AS key FROM request_receipts WHERE method='tasks.createSession' AND receipt_kind='task-create-pending' AND dispatched_at IS NOT NULL AND ${active}`,
-    ).all().flatMap(({ key }) => typeof key === "string" ? [key] : []);
+    return this.#reads.taskCreateReservations();
   }
   /** Only exact, dispatched creation evidence can hold a native root pending. */
   pendingTaskCreate(
@@ -209,40 +302,20 @@ export class Requests {
     kind: string,
     key: string,
   ): boolean {
-    return !!this.db.connection.prepare(
-      `SELECT 1 FROM request_receipts WHERE method='tasks.createSession' AND scope_instance=? AND receipt_kind='task-create-pending' AND dispatched_at IS NOT NULL AND ${active} AND json_extract(receipt_json,'$.directory')=? AND json_extract(receipt_json,'$.kind')=? AND json_extract(receipt_json,'$.key')=? LIMIT 1`,
-    ).get(instance, directory, kind, key);
+    return this.#reads.pendingTaskCreate(instance, directory, kind, key);
   }
   /** Durable admission order, including equal millisecond clocks. Features name conflict resources. */
   superseded(record: RequestRecord): boolean {
-    return !!this.db.connection.prepare(
-      `SELECT 1 FROM request_receipts r WHERE principal=? AND scope_session IS ? AND scope_resource IS ? AND (? IS NULL OR scope_instance IS ?) AND (${active} OR ${witness}) AND rowid>(SELECT rowid FROM request_receipts WHERE ${predicate}) LIMIT 1`,
-    ).get(
-      record.principal,
-      record.scope_session,
-      record.scope_resource,
-      record.scope_instance ?? null,
-      record.scope_instance ?? null,
-      ...keys(record),
-    );
+    return this.#reads.superseded(record);
   }
   windowInfo(id: string): { id: string; expires_at: number } | undefined {
-    return this.db.connection.prepare(
-      "SELECT id,expires_at FROM request_windows WHERE id=?",
-    ).get(key(id)) as { id: string; expires_at: number } | undefined;
+    return this.#reads.windowInfo(id);
   }
   activeCount(principal: string, durableOnly = false): number {
-    const row = this.db.connection.prepare(
-      `SELECT COUNT(*) AS count FROM request_receipts WHERE principal=? AND ${active}${
-        durableOnly ? " AND execution IN ('local','native')" : ""
-      }`,
-    ).get(key(principal)) as { count: number };
-    return row.count;
+    return this.#reads.activeCount(principal, durableOnly);
   }
   get(input: ReceiptKey): RequestRecord | undefined {
-    return this.db.connection.prepare(
-      `SELECT ${columns.join(",")} FROM request_receipts WHERE ${predicate}`,
-    ).get(...keys(input)) as RequestRecord | undefined;
+    return this.#reads.get(input);
   }
   admit(
     input: RequestRecord,
@@ -360,16 +433,9 @@ export class Requests {
     }, tx);
   }
   inFlight(after: ReceiptKey | undefined, limit: number): RequestRecord[] {
-    integer(limit, 1);
-    return this.db.connection.prepare(
-      `SELECT ${columns.join(",")} FROM request_receipts WHERE ${active}${
-        after
-          ? ` AND rowid>(SELECT rowid FROM request_receipts WHERE ${predicate})`
-          : ""
-      } ORDER BY rowid LIMIT ?`,
-    ).all(...(after ? keys(after) : []), limit) as unknown as RequestRecord[];
+    return this.#reads.inFlight(after, limit);
   }
-  sweep(now: number, limit: number): number {
+  sweep(now: number, limit: number, tx?: StoreWrite): number {
     integer(now);
     integer(limit, 1);
     return this.db.write(() => {
@@ -380,9 +446,13 @@ export class Requests {
         "DELETE FROM request_windows WHERE id IN (SELECT id FROM request_windows w WHERE expires_at<=? AND NOT EXISTS (SELECT 1 FROM request_receipts r WHERE r.window_id=w.id) ORDER BY expires_at LIMIT ?)",
       ).run(now, limit);
       return Number(result.changes);
-    });
+    }, tx);
   }
-  window(now: number, durationMs: number): { id: string; expires_at: number } {
+  window(
+    now: number,
+    durationMs: number,
+    tx?: StoreWrite,
+  ): { id: string; expires_at: number } {
     integer(now);
     integer(durationMs, 1);
     integer(now + durationMs);
@@ -391,6 +461,6 @@ export class Requests {
       this.db.connection.prepare("INSERT INTO request_windows VALUES(?,?,?)")
         .run(value.id, now, value.expires_at);
       return value;
-    });
+    }, tx);
   }
 }

@@ -1,24 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { setImmediate, setTimeout } from "node:timers/promises";
+import { runServingTurn, waitServingDuty } from "./serving-turn.ts";
 
 /** Input page boundaries don't determine the serving-isolate write budget. */
 export function* startupHistory<T>(pages: Iterable<readonly T[]>): Iterable<T> {
   for (const page of pages) yield* page;
-}
-
-/** Timers run before polling I/O. Resume catch-up on the check phase, after
- * the I/O wake, rather than letting a resolved timer resume the next write. */
-export async function yieldStartupTurn(
-  idleMs = 0,
-  signal?: AbortSignal,
-): Promise<void> {
-  try {
-    await setTimeout(idleMs, undefined, { signal });
-    await setImmediate(undefined, { signal });
-  } catch (cause) {
-    signal?.throwIfAborted();
-    throw cause;
-  }
 }
 
 interface StartupBudget {
@@ -27,43 +12,65 @@ interface StartupBudget {
   cpu: number;
 }
 
-/** Each apply commits and publishes one slice; nothing stays open across I/O. */
+/** The legacy synchronous path measures staging, transaction and publication
+ * together. Async owners supply measured serving work at both sides of the
+ * worker acknowledgement; the thread waiting for it is not executing a slice. */
 export async function applyStartupChunks<T>(
   rows: Iterable<T>,
   budget: StartupBudget,
   signal: AbortSignal,
-  apply: (rows: readonly T[]) => void,
-  yieldTurn: (idleMs: number, signal: AbortSignal) => Promise<void> =
-    yieldStartupTurn,
+  apply: (rows: readonly T[]) => void | Promise<number>,
+  waitDuty: (idleMs: number, signal: AbortSignal) => Promise<void> =
+    waitServingDuty,
   now: () => number = () => performance.now(),
 ): Promise<void> {
   let limit = 1;
-  let batch: T[] = [];
-  let started = now();
-  const finish = async () => {
-    apply(batch);
-    // Include publication observers queued by apply in the work sample. This
-    // is accounting, not the yield: the timer and I/O check below do that.
-    await Promise.resolve();
-    const work = now() - started;
-    const measured = work > 0
-      ? Math.floor(batch.length * budget.budgetMs / work)
-      : budget.maxRows;
-    // Grow gradually, but shrink immediately when the work gets more costly.
-    limit = Math.max(1, Math.min(limit * 2, budget.maxRows, measured));
-    batch = [];
-    // This is background work: pay the same duty budget as digest work and
-    // leave socket polling and response delivery ahead of the next slice.
-    await yieldTurn(work * (1 / budget.cpu - 1), signal);
-    signal.throwIfAborted();
-    started = now();
-  };
-  for (const row of rows) {
-    signal.throwIfAborted();
-    batch.push(row);
-    if (batch.length !== limit) continue;
-    await finish();
+  const input = rows[Symbol.iterator]();
+  let done = false;
+  try {
+    while (!done) {
+      const { batch, started, assembly, applied } = await runServingTurn(
+        function applyStartupSlice() {
+          const started = now();
+          const batch: T[] = [];
+          while (batch.length < limit) {
+            signal.throwIfAborted();
+            const row = input.next();
+            if (row.done) {
+              done = true;
+              break;
+            }
+            batch.push(row.value);
+          }
+          const assembly = now() - started;
+          return {
+            batch,
+            started,
+            assembly,
+            applied: batch.length ? apply(batch) : undefined,
+          };
+        },
+        signal,
+      );
+      if (!batch.length) break;
+      const measuredServing = applied instanceof Promise
+        ? await applied
+        : undefined;
+      // Observer microtasks queued by apply run before this sample. Suspending
+      // for the worker is excluded because it returns its own serving sample.
+      const work = measuredServing === undefined
+        ? now() - started
+        : assembly + measuredServing;
+      const measured = work > 0
+        ? Math.floor(batch.length * budget.budgetMs / work)
+        : budget.maxRows;
+      // Grow gradually, but shrink immediately when work gets more costly.
+      limit = Math.max(1, Math.min(limit * 2, budget.maxRows, measured));
+      // Preserve the duty budget. The owner, not this wait, admits each slice.
+      await waitDuty(work * (1 / budget.cpu - 1), signal);
+      signal.throwIfAborted();
+    }
+  } finally {
+    if (!done) input.return?.();
   }
-  signal.throwIfAborted();
-  if (batch.length) await finish();
 }

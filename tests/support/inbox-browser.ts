@@ -171,11 +171,11 @@ export async function inboxBrowserFixture(
     core: {
       kind: "external",
       version: "1",
-      start(value) {
+      async start(value) {
         publishers.push({ owns, sink: value });
         value.connection("connected");
         value.indexReset(entries.filter(owns));
-        if (projectSeeds) value.projectSeeds?.(projectSeeds);
+        if (projectSeeds) await value.projectSeeds?.(projectSeeds);
         return Promise.resolve();
       },
       stop: () => Promise.resolve(),

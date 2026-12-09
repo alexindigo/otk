@@ -75,7 +75,9 @@ export interface DigestPort extends ProviderReadPort {
   projects?(
     connection: number,
     signal: AbortSignal,
-    publish?: (projects: readonly import("./types.ts").ProjectSeed[]) => void,
+    publish?: (
+      projects: readonly import("./types.ts").ProjectSeed[],
+    ) => void | Promise<void>,
     directory?: string,
   ): Promise<
     { projects: import("./types.ts").ProjectSeed[]; hints?: string[] }

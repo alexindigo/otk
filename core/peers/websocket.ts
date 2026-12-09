@@ -13,6 +13,7 @@ function webSocketStream(socket: WebSocket): PeerStream {
   let bytes = 0;
   let reader: ((value: string | undefined) => void) | undefined;
   let finished = false;
+  const lifetime = new AbortController();
 
   function end() {
     finished = true;
@@ -20,6 +21,7 @@ function webSocketStream(socket: WebSocket): PeerStream {
     bytes = 0;
     reader?.(undefined);
     reader = undefined;
+    lifetime.abort();
   }
 
   function close() {
@@ -46,6 +48,7 @@ function webSocketStream(socket: WebSocket): PeerStream {
   socket.addEventListener("close", end, { once: true });
   socket.addEventListener("error", close, { once: true });
   return {
+    closed: lifetime.signal,
     receive() {
       if (finished) return Promise.resolve(undefined);
       if (waiting.length) {

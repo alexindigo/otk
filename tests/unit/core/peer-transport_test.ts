@@ -54,7 +54,12 @@ Deno.test("WebSocket transport supplies duplex streams and refuses unsolicited i
     assertEquals(await outbound.receive(), "from holder");
     outbound.send("from dialer");
     assertEquals(await incoming?.receive(), "from dialer");
+    const remoteClosed = Promise.withResolvers<void>();
+    incoming?.closed.addEventListener("abort", () => remoteClosed.resolve(), {
+      once: true,
+    });
     outbound.close();
+    await remoteClosed.promise;
     assertEquals(await incoming?.receive(), undefined);
     revoke();
     const disabled = await fetch(`http://${address}/api/peer`);

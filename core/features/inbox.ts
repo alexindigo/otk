@@ -11,14 +11,22 @@ import {
   type InboxSnapshot,
   type IndexEntry,
   type IndexMetadata,
+  type OpenedEcho,
   type ProjectMove,
   type ProjectRecord,
   type ServerFrame,
   taskEntityID,
+  type TaskOpenWitness,
   type TaskRecord,
   type ViewLease,
 } from "@otk/protocol";
-import { HarnessError } from "@otk/harness";
+import {
+  applyStartupChunks,
+  HarnessError,
+  type ProjectSeed,
+  runServingTurn,
+  type SessionIdentity,
+} from "@otk/harness";
 import type {
   Checkouts,
   Finishes,
@@ -28,30 +36,48 @@ import type {
   Seen,
   StoreWrite,
   Tasks,
+  WriterLane,
 } from "@otk/store";
 import { ProjectOrderStore, StorageFailure } from "@otk/store";
 import type { IndexStore } from "../index/store.ts";
-import { ProjectSummaries } from "../index/project-summaries.ts";
+import {
+  ProjectSummaries,
+  publishProjectSlices,
+} from "../index/project-summaries.ts";
 import { SessionSupervision } from "../index/supervision.ts";
 import { EntityStates } from "../index/entity-states.ts";
-import { ProjectIdentity } from "../index/project-identity.ts";
+import {
+  type IdentityChange,
+  ProjectIdentity,
+  seedPreparationBudgetMs,
+} from "../index/project-identity.ts";
 import {
   ProjectEvidenceReconciler,
   type ProjectEvidenceState,
   type ReadProjectEvidence,
 } from "../index/project-evidence.ts";
 import { ProjectOrder } from "./project-order.ts";
+import {
+  prepareProjectOrderEvidence,
+  type ProjectOrderAdmissionOrder,
+} from "./project-order-admission.ts";
 import { ProjectPrograms } from "./programs.ts";
+import type {
+  ApplicationWrite,
+  ProjectOrderChanges,
+} from "../storage/durable-commands.ts";
+import type { InboxObserverCommands } from "../storage/inbox-observer-commands.ts";
+import { projectProgramAcks } from "../storage/program-acks.ts";
+import { beginSeedSlice } from "../startup-phases.ts";
 import type { ProgramContainerRuntime } from "./program-container-runtime.ts";
 import type { FrameSource } from "../ws/connections.ts";
-import type { RpcRegistry } from "../ws/registry.ts";
-import { sessionID, text } from "../ws/params.ts";
+import type { RpcContext, RpcRegistry } from "../ws/registry.ts";
+import { object, sessionID, text } from "../ws/params.ts";
 import { pathTemplate, projectPath, scanProjects } from "./project-scan.ts";
 import {
   localExecution,
   localResultExecution,
   localWrite,
-  metadataReceipt,
   nativeEffect,
   nativeExecution,
   preparedLocalExecution,
@@ -60,6 +86,7 @@ import {
 import {
   acknowledgeReceipt,
   openedReceipt,
+  orderMoveReceipt,
   projectReceipt,
   projectSessionReceipt,
   seenReceipt,
@@ -69,8 +96,15 @@ import {
 import { receiptTarget } from "./placed-target.ts";
 import { openInboxView } from "./inbox-view.ts";
 import { type InboxMaps, InboxPublisher } from "./inbox-publication.ts";
-import { registerInboxTasks } from "./inbox-tasks.ts";
+import { prepareTaskHierarchy, registerInboxTasks } from "./inbox-tasks.ts";
+import {
+  acknowledgeSessions,
+  type OpenedWrite,
+  type SeenEntry,
+  writeSessionOpened,
+} from "./inbox-seen-writes.ts";
 import { taskCreate } from "./task-create.ts";
+import { acknowledgedCreatedSession } from "./created-session-commands.ts";
 import {
   admitCreated,
   createdReceipt,
@@ -78,16 +112,27 @@ import {
 } from "./session-receipts.ts";
 import type { ContentSession } from "@otk/protocol";
 import { SigningFeature } from "./signing.ts";
+
+function parseTaskOpenWitness(value: unknown): TaskOpenWitness | undefined {
+  if (value === undefined) return;
+  const task = object(value);
+  if (
+    !Number.isSafeInteger(task.closeRevision) || Number(task.closeRevision) < 0
+  ) {
+    throw new HarnessError("params", "Expected task close revision");
+  }
+  return { id: text(task, "id")!, closeRevision: Number(task.closeRevision) };
+}
 import type { SigningHolder } from "./signing-holder.ts";
 import type { SigningPeers } from "../peers/pool.ts";
 import { SigningPolicy } from "./signing-policy.ts";
-import type { RpcContext } from "../ws/registry.ts";
 import type {
   TerminalChange,
   TerminalTracking,
 } from "../terminals/tracking.ts";
 export interface InboxStores {
   projects: Projects;
+  order?: ProjectOrderStore;
   tasks: Tasks;
   seen: Seen;
   finishes: Finishes;
@@ -97,10 +142,20 @@ export interface InboxStores {
   signing?: SigningHolder;
   signingPeers?: SigningPeers;
 }
-const orderMoveReceipt = metadataReceipt("project-order-move", (value) => {
-  if (value !== true) throw new TypeError("Invalid project move receipt");
-  return true;
-});
+export interface InboxDurable {
+  execute<
+    C extends {
+      [K in keyof ApplicationWrite]: {
+        name: K;
+        input: ApplicationWrite[K]["input"];
+      };
+    }[keyof ApplicationWrite],
+  >(
+    command: C,
+    lane?: WriterLane,
+  ): Promise<{ value: ApplicationWrite[C["name"]]["result"] }>;
+  diagnostic(error: unknown): void;
+}
 /** A received operation's target: its session, or its project directory. */
 interface OperationTarget {
   kind: "session" | "directory";
@@ -169,15 +224,51 @@ export class InboxFeature implements FrameSource {
     const user = this.user;
     return [
       ...new Set([
-        ...this.retainedTerminals(),
         ...this.#opened.get(user)?.keys() ?? [],
         ...this.#terminalSource?.counts.sessions.keys() ?? [],
       ]),
     ];
   }
-  retainedTerminals(): readonly string[] {
+  retainedTerminals(
+    candidates: readonly string[] = [...this.#finishes.keys()],
+  ): readonly string[] {
     const user = this.user;
-    return [...this.#finishes.keys()].filter((id) => this.#unseen(id, user));
+    return candidates.filter((id) =>
+      this.#finishes.has(id) && this.#unseen(id, user)
+    );
+  }
+  async restoreUnseenProjects(
+    instance: string,
+    identities: readonly SessionIdentity[],
+    current: () => boolean,
+  ): Promise<void> {
+    const user = this.user;
+    this.#identity();
+    await applyStartupChunks(
+      identities,
+      {
+        maxRows: this.snapshotRows ?? 128,
+        budgetMs: seedPreparationBudgetMs,
+        cpu: 1,
+      },
+      this.#dependencyAbort.signal,
+      (rows) => {
+        if (!current() || this.user !== user) return;
+        const placements: [string, string][] = [];
+        for (const { id, directory, projectID } of rows) {
+          if (
+            this.#finishes.has(id) && !this.index.getMetadata(id) &&
+            this.#unseen(id, user)
+          ) {
+            placements.push([
+              id,
+              this.summaries.leaf(directory, projectID, instance),
+            ]);
+          }
+        }
+        this.summaries.restoreFinishes(placements);
+      },
+    );
   }
   #unseen(id: string, user: string): boolean {
     const entry = this.index.getMetadata(id);
@@ -207,7 +298,11 @@ export class InboxFeature implements FrameSource {
     ).unseen === true;
   }
   #seenTerminal(id: string, user: string): number {
-    const runID = this.index.getMetadata(id)?.activity?.runID;
+    const entry = this.index.getMetadata(id);
+    const runID = entry && this.supervision.terminalRun(entry);
+    return this.#seenForRun(id, user, runID);
+  }
+  #seenForRun(id: string, user: string, runID?: string): number {
     return runID
       ? this.stores.seen.runTerminal(user, id, runID)
       : this.#seen.get(user)?.get(id) ?? 0;
@@ -381,14 +476,24 @@ export class InboxFeature implements FrameSource {
         while (
           this.#dependencyOwners.size && !this.#closed && !signal.aborted
         ) {
-          const ids = [...this.#dependencyOwners].slice(
-            0,
-            this.snapshotRows ?? 128,
-          );
-          for (const id of ids) this.#dependencyOwners.delete(id);
-          const missing = ids.filter((id) =>
-            !this.index.getMetadata(id) && source.counts.sessions.has(id)
-          );
+          const batch = await runServingTurn(() => {
+            if (this.#closed) return;
+            const ids: string[] = [];
+            const missing: string[] = [];
+            for (const id of this.#dependencyOwners) {
+              this.#dependencyOwners.delete(id);
+              ids.push(id);
+              if (
+                !this.index.getMetadata(id) && source.counts.sessions.has(id)
+              ) {
+                missing.push(id);
+              }
+              if (ids.length >= (this.snapshotRows ?? 128)) break;
+            }
+            return { ids, missing };
+          }, signal);
+          if (!batch) return;
+          const { ids, missing } = batch;
           if (missing.length) {
             try {
               await this.hydrate?.(missing, signal);
@@ -398,17 +503,14 @@ export class InboxFeature implements FrameSource {
               }
             }
           }
-          if (this.#closed || signal.aborted) {
-            return;
-          }
-          for (const id of ids) {
-            const entry = this.index.getMetadata(id);
-            if (entry) this.#observe(entry, entry);
-            this.summaries.mark(id);
-          }
-          if (this.#dependencyOwners.size) {
-            await new Promise<void>((resolve) => setTimeout(resolve, 0));
-          }
+          await runServingTurn(() => {
+            if (this.#closed) return;
+            for (const id of ids) {
+              const entry = this.index.getMetadata(id);
+              if (entry) this.#observe(entry, entry);
+              this.summaries.mark(id);
+            }
+          }, signal);
         }
       }).catch((cause) => {
         if (!this.#dependencyAbort.signal.aborted) {
@@ -513,6 +615,13 @@ export class InboxFeature implements FrameSource {
   readonly signing?: SigningFeature;
   #evidence?: ProjectEvidenceReconciler;
   #pendingReactivation = new Set<string>();
+  #topologyTail = Promise.resolve();
+  #jobs = new Set<Promise<unknown>>();
+  #principalWork?: { user: string; pending: Promise<void> };
+  #materializedUser?: string;
+  #principalGeneration = 0;
+  #rankInstall?: (facts: ProjectOrderChanges) => void;
+  #notices = new Set<(frame: ServerFrame) => void>();
   constructor(
     readonly stores: InboxStores,
     readonly index: IndexStore,
@@ -529,11 +638,12 @@ export class InboxFeature implements FrameSource {
     readonly discoveryProject?: (directory: string, active: boolean) => void,
     entityClock?: EntityStates["clock"],
     programContainers?: ProgramContainerRuntime,
-    requests?: import("@otk/store").Requests,
+    requests?: Parameters<typeof taskCreate>[5],
     evidence?: {
       read: ReadProjectEvidence;
       diagnostic: (error: unknown) => void;
     },
+    readonly durable?: InboxDurable,
   ) {
     this.taskCreation = taskCreate(
       stores.tasks,
@@ -544,8 +654,9 @@ export class InboxFeature implements FrameSource {
       requests,
       (ids, roots) => this.#taskProjection(ids, roots),
     );
-    this.supervision = new SessionSupervision((id) =>
-      index.projectInstance(id)
+    this.supervision = new SessionSupervision(
+      (id) => index.projectInstance(id),
+      durable ? (id) => this.#finishes.get(id) ?? 0 : undefined,
     );
     this.states = new EntityStates(
       this.supervision,
@@ -566,7 +677,10 @@ export class InboxFeature implements FrameSource {
       stores.checkouts,
       index.defaultInstance,
     );
-    const order = new ProjectOrderStore(
+    if (durable && !stores.order) {
+      throw new Error("Durable Inbox requires an acknowledged order reader");
+    }
+    const order = stores.order ?? new ProjectOrderStore(
       stores.projects.db,
       (user, retired, survivor, tx) => {
         this.programs?.mergeExecution(user, retired, survivor, tx);
@@ -609,6 +723,7 @@ export class InboxFeature implements FrameSource {
           }
           return roots;
         },
+        durable && ((command) => this.#track(durable.execute(command))),
       );
       if (stores.signing) {
         this.signing = new SigningFeature(
@@ -625,7 +740,7 @@ export class InboxFeature implements FrameSource {
         if (user === this.#user) this.states.programs(programs.groups(user));
       }));
     }
-    this.#identity();
+    if (!durable) this.#identity();
     this.#tasks = new Map(stores.tasks.list().map((task) => [task.id, task]));
     this.#templates = stores.templates.list();
     this.#policies = stores.projects.policies();
@@ -656,7 +771,7 @@ export class InboxFeature implements FrameSource {
       (id) => index.projectInstance(id),
       this.states,
       undefined,
-      (directories, revised) => {
+      durable ? undefined : (directories, revised) => {
         this.projectOrder.admit(this.user, directories, revised);
       },
     );
@@ -672,7 +787,23 @@ export class InboxFeature implements FrameSource {
         {
           evidenceRequest: (directory, roster) =>
             identityOwner.evidenceRequest(directory, roster),
-          reconcileEvidence: (facts) => {
+          reconcileEvidence: (facts, current) => {
+            if (durable) {
+              return this.#topology(async () => {
+                const plan = identityOwner.prepareReconcileEvidence(facts);
+                return await this.#writeRank(
+                  this.user,
+                  [],
+                  plan,
+                  current,
+                  (accept) => {
+                    const change = accept();
+                    this.#installSeedHierarchy(this.summaries.evidence(change));
+                    return change;
+                  },
+                );
+              });
+            }
             const change = identityOwner.reconcileEvidence(facts);
             for (const entry of this.summaries.evidence(change)) {
               this.index.hierarchy.entry(entry);
@@ -705,26 +836,32 @@ export class InboxFeature implements FrameSource {
     for (const project of this.#projects.values()) {
       this.summaries.ensure(project.directory);
     }
-    for (const entry of index.snapshotEntries()) {
-      const { digest: _digest, ...metadata } = entry;
-      this.#bindLegacyTerminal(metadata);
-      this.summaries.entry(metadata);
+    if (!durable) {
+      for (const entry of index.snapshotEntries()) {
+        const { digest: _digest, ...metadata } = entry;
+        this.#bindLegacyTerminal(metadata);
+        this.summaries.entry(metadata);
+      }
     }
-    this.projectOrder.admit(
-      this.user,
-      [...index.snapshotEntries()].map((entry) => entry.directory),
-    );
+    if (!durable) {
+      this.projectOrder.admit(
+        this.user,
+        [...index.snapshotEntries()].map((entry) => entry.directory),
+      );
+    }
     this.#stops.push(
       index.batchPublications((apply) => this.states.publicationPacket(apply)),
       index.batchStartupFinishes((entries) =>
-        this.#prepareCatalogFinishes(entries)
+        durable ? undefined : this.#prepareCatalogFinishes(entries)
       ),
       index.observeCatalogAdmission((entries) =>
-        this.#admitCatalogFinishes(entries)
+        durable ? undefined : this.#admitCatalogFinishes(entries)
       ),
-      index.observeDirectories((directories) =>
-        this.projectOrder.admit(this.user, directories)
-      ),
+      durable
+        ? index.bindDirectoryAdmission(() => this.#indexRankDependency())
+        : index.observeDirectories((directories) =>
+          this.projectOrder.admit(this.user, directories)
+        ),
       index.observe((entry, previous, delta) => {
         if (
           delta &&
@@ -732,6 +869,12 @@ export class InboxFeature implements FrameSource {
         ) return;
         this.#observe(entry, previous);
         const { digest: _digest, ...metadata } = entry;
+        if (durable) {
+          this.#background(
+            this.#topology(() => this.#durableEntry(metadata, previous)),
+          );
+          return;
+        }
         for (const affected of this.summaries.entry(metadata)) {
           // The same activity now belongs to its revised checkout projection.
           this.#observe(affected, affected);
@@ -741,17 +884,28 @@ export class InboxFeature implements FrameSource {
         }
       }),
       index.observeRemoval((id) => {
+        this.supervision.forget(id);
         this.summaries.remove(id);
       }),
       index.observeAuthority((value, instance) => {
         this.summaries.authority(value, instance);
       }),
-      index.observeSeeds((values, instance) => {
-        for (const entry of this.summaries.seed(values, instance)) {
-          this.index.hierarchy.entry(entry);
-          this.#observe(entry);
+      index.observeSeeds((values, instance, current) => {
+        if (durable) {
+          return this.#topology(() =>
+            this.#durableSeed(values, instance, current)
+          );
         }
-        this.index.hierarchy.invalidate();
+        if (current) {
+          return this.summaries.seedNative(
+            values,
+            instance,
+            current,
+            (affected) => this.#installSeedHierarchy(affected),
+            index.diagnostics,
+          );
+        }
+        this.#installSeedHierarchy(this.summaries.seed(values, instance));
       }),
       index.observeProjectMetadata((project, source, instance) =>
         this.summaries.metadata(project, source, instance)
@@ -805,7 +959,8 @@ export class InboxFeature implements FrameSource {
           return;
         }
         this.#finishes.set(session, time);
-        this.summaries.mark(session);
+        if (durable) this.#projectObservedActivity(session, true);
+        else this.summaries.mark(session);
         this.#publication.capture("finishes", session);
         this.#publication.queue(`finish:${session}`, {
           op: "finish",
@@ -826,6 +981,9 @@ export class InboxFeature implements FrameSource {
         }
         if (user === this.user) {
           this.summaries.mark(session);
+          if (!this.#unseen(session, user)) {
+            this.summaries.restoredFinish(session);
+          }
           if (!runID) {
             this.#publication.capture("seen", session);
             this.#publication.queue(`seen:${session}`, {
@@ -881,8 +1039,336 @@ export class InboxFeature implements FrameSource {
         void this.#scan();
       }),
     );
+    if (durable) {
+      this.#identity();
+      for (const entry of index.snapshotEntries()) {
+        this.#background(this.#topology(() => this.#durableEntry(entry)));
+      }
+    }
     for (const entry of index.snapshotEntries()) this.#observe(entry);
     void this.#scan();
+  }
+  #track<T>(work: Promise<T>): Promise<T> {
+    this.#jobs.add(work);
+    const done = () => this.#jobs.delete(work);
+    void work.then(done, done);
+    return work;
+  }
+  #background(work: Promise<unknown>): void {
+    void work.catch((error) => {
+      if (!this.#closed) this.durable?.diagnostic(error);
+    });
+  }
+  #topology<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.#topologyTail.then(() => {
+      if (this.#closed) throw new DOMException("Inbox closed", "AbortError");
+      return operation();
+    });
+    this.#topologyTail = result.then(() => {}, () => {});
+    return this.#track(result);
+  }
+
+  /** Called only by the application writer's synchronous acknowledgement arm. */
+  applyProjectOrder(facts: ProjectOrderChanges): undefined {
+    const install = this.#rankInstall;
+    if (!install) throw new Error("Unowned project rank acknowledgement");
+    this.#rankInstall = undefined;
+    install(facts);
+    return undefined;
+  }
+
+  async #writeRank(
+    user: string,
+    directories: Iterable<string>,
+    plan = this.summaries.identity.prepareCurrent(),
+    current: () => boolean = () => true,
+    install: (accept: () => IdentityChange) => IdentityChange = (accept) =>
+      accept(),
+    { force, order: admissionOrder }: {
+      force?: boolean;
+      order?: ProjectOrderAdmissionOrder;
+    } = {},
+  ): Promise<IdentityChange> {
+    const identity = this.summaries.identity;
+    const preview = identity.previewPreparedLearn(plan);
+    const valid = () => !this.#closed && current();
+    const unchanged = () => ({
+      directories: new Set<string>(),
+      repos: new Set<string>(),
+    });
+    if (!preview || !valid()) return unchanged();
+    const checkout = identity.preparedWrite(plan);
+    if (
+      !checkout && !force &&
+      !this.projectOrder.needsAdmission(user, directories)
+    ) {
+      return install(() => identity.acknowledgePreparedLearn(plan));
+    }
+    const step = this.index.diagnostics;
+    const evidence = await prepareProjectOrderEvidence(
+      preview,
+      valid,
+      undefined,
+      step &&
+        (() => beginSeedSlice(step, "prepare", seedPreparationBudgetMs)),
+    );
+    if (!evidence || !valid() || !preview.current()) return unchanged();
+    const programs = this.programs, order = this.projectOrder.store;
+    const labels = new Map(
+      programs?.frame(user).execution?.flatMap(({ scope, label }) =>
+        scope.kind === "project" ? [[scope.id, label] as const] : []
+      ),
+    );
+    let change: IdentityChange = unchanged();
+    let applied = false;
+    this.#rankInstall = (facts) => {
+      applied = true;
+      const accept = () => identity.acknowledgePreparedLearn(plan);
+      // The commit already happened. Even a producer which disconnected during
+      // the write must leave the durable topology installed for the next one.
+      change = this.#closed ? accept() : install(accept);
+      this.projectOrder.accepted(user);
+      if (programs && this.stores.signing) {
+        projectProgramAcks(programs.store, order, this.stores.signing.store)({
+          value: facts.programChanges,
+        });
+      } else {
+        for (const rank of facts.programChanges.order) {
+          order.publishCommitted(rank);
+        }
+        if (programs) {
+          if (facts.programChanges.execution) {
+            programs.store.policies.publishCommitted();
+          }
+          for (const program of facts.programChanges.programs) {
+            programs.store.publishCommitted(program);
+          }
+          if (!facts.programChanges.programs.some((p) => p.user === user)) {
+            programs.store.publishCommitted({ user });
+          }
+        }
+      }
+      if (this.#closed) return;
+      for (const conflict of facts.execution) {
+        const frame = {
+          t: "execution.conflict" as const,
+          directory: order.root(user, conflict.survivor)!,
+          survivorName: labels.get(conflict.survivor),
+          retiredName: labels.get(conflict.retired),
+          ...conflict,
+        };
+        for (const listen of this.#notices) listen(frame);
+      }
+      for (const conflict of facts.signing) {
+        for (const listen of this.#notices) {
+          listen({ t: "signing.conflict", ...conflict });
+        }
+      }
+    };
+    try {
+      await this.durable!.execute({
+        name: "projectOrderAdmission",
+        input: {
+          user,
+          replay: this.projectOrder.replay(user),
+          directories: [...directories],
+          ...(admissionOrder && { order: admissionOrder }),
+          revised: [...preview.change.directories],
+          evidence,
+          checkout,
+        },
+      }, "catchup");
+      if (!applied) {
+        throw new Error(
+          "Inbox did not receive the committed project rank facts",
+        );
+      }
+      return change;
+    } finally {
+      this.#rankInstall = undefined;
+    }
+  }
+
+  #indexRankDependency() {
+    this.#identity();
+    const user = this.user;
+    const generation = this.#principalGeneration;
+    const current = () =>
+      !this.#closed && this.user === user &&
+      this.#principalGeneration === generation;
+    const committed = (directory: string) =>
+      this.projectOrder.committedDirectory(user, directory);
+    return {
+      current,
+      committed,
+      track: (work: Promise<void>) => this.#background(this.#track(work)),
+      admit: (directories: ReadonlySet<string>, live: () => boolean) => {
+        const active = () => current() && live();
+        const firstObserved = [...directories];
+        const work = this.#topology(async () => {
+          if (!active()) return false;
+          if (firstObserved.every(committed)) return true;
+          await this.#writeRank(
+            user,
+            firstObserved,
+            undefined,
+            active,
+            undefined,
+            { order: { firstObserved } },
+          );
+          if (!active()) return false;
+          if (!firstObserved.every(committed)) {
+            throw new Error(
+              "Index directories missing from committed project order",
+            );
+          }
+          return true;
+        });
+        return work;
+      },
+    };
+  }
+
+  async #durableEntry(
+    requested: IndexMetadata,
+    previous?: IndexMetadata,
+  ): Promise<void> {
+    const identity = this.summaries.identity;
+    const entry = this.index.snapshotEntry(requested.id);
+    if (!entry) return;
+    const instance = this.index.projectInstance(entry.id);
+    const current = () => this.#entryWitness(entry, instance) !== undefined;
+    const plan = identity.prepareRemember(
+      entry.directory,
+      entry.projectID,
+      entry.checkoutRoot,
+      instance,
+    );
+    await this.#writeRank(
+      this.user,
+      [entry.directory],
+      plan,
+      current,
+      (accept) => {
+        const change = accept();
+        const live = this.#entryWitness(entry, instance);
+        // The committed checkout is still current authority, but an intervening
+        // removal or move owns the session row. Do not replay the submitted row.
+        if (!live) {
+          this.#installSeedHierarchy(this.summaries.evidence(change));
+          return change;
+        }
+        const { digest: _digest, ...metadata } = live;
+        for (const affected of this.summaries.entry(metadata, change)) {
+          this.#observe(affected, affected);
+        }
+        if (previous && metadata.parentID !== previous.parentID) {
+          this.summaries
+            .refresh();
+        }
+        return change;
+      },
+    );
+  }
+
+  #entryWitness(entry: IndexMetadata, instance: string) {
+    const live = this.index.snapshotEntry(entry.id);
+    if (
+      live && this.index.projectInstance(entry.id) === instance &&
+      live.directory === entry.directory &&
+      live.projectID === entry.projectID &&
+      live.checkoutRoot === entry.checkoutRoot
+    ) return live;
+  }
+
+  async #durableSeed(
+    values: readonly ProjectSeed[],
+    instance: string,
+    current: () => boolean = () => true,
+  ): Promise<void> {
+    const identity = this.summaries.identity;
+    const valid = () => !this.#closed && current();
+    const section = this.index.diagnostics;
+    const start = (work: "prepare" | "install") =>
+      section && beginSeedSlice(section, work, seedPreparationBudgetMs);
+    const plan = await identity.prepareLearn(values, instance, {
+      current: valid,
+      startSlice: () => start("prepare") ?? (() => {}),
+    });
+    if (!plan || !valid()) return;
+    const prepared = await runServingTurn(() => {
+      if (!valid()) return;
+      const preview = identity.previewPreparedLearn(plan);
+      if (preview) {
+        return { preview, paths: new Set(preview.change.directories) };
+      }
+    });
+    if (!prepared) return;
+    const { preview, paths } = prepared;
+    for (let startRow = 0; startRow < values.length && valid();) {
+      const advanced = await runServingTurn(() => {
+        if (!valid() || !preview.current()) return false;
+        const end = start("prepare"),
+          deadline = performance.now() + seedPreparationBudgetMs;
+        try {
+          for (let rows = 0; startRow < values.length && rows < 128; rows++) {
+            const { directory } = values[startRow++];
+            paths.add(identity.leaf(directory, undefined, instance));
+            paths.add(preview.topology.leaf(directory, undefined, instance));
+            if (performance.now() >= deadline) break;
+          }
+        } finally {
+          end?.();
+        }
+        return true;
+      });
+      if (!advanced) return;
+    }
+    let accepted = false;
+    const change = await this.#writeRank(
+      this.user,
+      paths,
+      plan,
+      valid,
+      (accept) => {
+        accepted = true;
+        return accept();
+      },
+    );
+    if (!accepted || this.#closed) return;
+    const inventoryCurrent = valid();
+    const entries = await publishProjectSlices(
+      this.summaries.installAcknowledgedSeeds(
+        inventoryCurrent ? values : [],
+        instance,
+        change,
+        paths,
+        inventoryCurrent,
+      ),
+      () => !this.#closed,
+      section,
+    );
+    if (entries) {
+      await publishProjectSlices(
+        this.#seedHierarchySteps(entries),
+        () => !this.#closed,
+        section,
+      );
+    }
+  }
+
+  *#seedHierarchySteps(
+    entries: readonly IndexMetadata[],
+  ): Generator<void, void, void> {
+    for (const entry of entries) {
+      const current = this.index.getMetadata(entry.id);
+      if (current) {
+        this.index.hierarchy.entry(current);
+        this.#observe(current);
+      }
+      yield;
+    }
+    this.index.hierarchy.invalidate();
   }
   #discoveryProject(
     directory: string,
@@ -954,6 +1440,39 @@ export class InboxFeature implements FrameSource {
   /** Committed rows are current immediately, but their ordered publications wait. */
   #admitProjectRanks(): void {
     if (this.#closed) return;
+    if (this.durable) {
+      if (this.#rankRetryQueued) return;
+      this.#rankRetryQueued = true;
+      this.#background(this.#topology(async () => {
+        try {
+          for (const [user, directories] of this.#projectRanks) {
+            this.#projectRanks.delete(user);
+            try {
+              await this.#writeRank(user, directories);
+            } catch (error) {
+              const pending = this.#projectRanks.get(user) ?? new Set<string>();
+              for (const directory of directories) pending.add(directory);
+              this.#projectRanks.set(user, pending);
+              throw error;
+            }
+            this.#publishRankedProjects(user, directories);
+          }
+          this.#summaryDirectories();
+        } finally {
+          this.#rankRetryQueued = false;
+          if (
+            !this.#closed && this.#projectRanks.size &&
+            this.#rankRetry === undefined
+          ) {
+            this.#rankRetry = setTimeout(() => {
+              this.#rankRetry = undefined;
+              this.#admitProjectRanks();
+            }, 1000);
+          }
+        }
+      }));
+      return;
+    }
     for (const [user, directories] of this.#projectRanks) {
       try {
         this.projectOrder.admit(user, directories);
@@ -967,16 +1486,7 @@ export class InboxFeature implements FrameSource {
         continue;
       }
       this.#projectRanks.delete(user);
-      for (const directory of directories) {
-        const project = user === this.#user && this.#projects.get(directory);
-        if (project) {
-          this.#publication.queue(`project:${directory}`, {
-            op: "project.upsert",
-            project,
-          });
-        }
-        this.summaries.ensure(directory);
-      }
+      this.#publishRankedProjects(user, directories);
     }
     if (!this.#projectRanks.size) this.#summaryDirectories();
     else if (!this.#rankRetryQueued && this.#rankRetry === undefined) {
@@ -992,6 +1502,66 @@ export class InboxFeature implements FrameSource {
       });
     }
   }
+  #publishRankedProjects(user: string, directories: Iterable<string>): void {
+    for (const directory of directories) {
+      const project = user === this.#user && this.#projects.get(directory);
+      if (project) {
+        this.#publication.queue(`project:${directory}`, {
+          op: "project.upsert",
+          project,
+        });
+      }
+      this.summaries.ensure(directory);
+    }
+  }
+  async #prepareOpenedWrite(
+    ctx: RpcContext,
+    sessionID: string,
+    opened: boolean,
+    task?: TaskOpenWitness,
+  ): Promise<OpenedWrite> {
+    const hierarchy = this.index.hierarchy;
+    const input: OpenedWrite = { sessionID, opened };
+    const before = opened ? hierarchy.node(sessionID)?.membership : undefined;
+    const taskRevision = this.#publication.taskRevision;
+    const legacy = !task && before?.kind === "assigned"
+      ? this.#tasks.get(before.taskID)
+      : undefined;
+    // Old peers cannot send the interaction's witness. Capture the known task
+    // before giving up the serving turn, never from a later visibility epoch.
+    const captured = task ?? (legacy && {
+      id: legacy.id,
+      closeRevision: legacy.closeRevision ?? 0,
+    });
+    await ctx.sessionDirectory(sessionID);
+    if (!opened) return input;
+    if (hierarchy.node(sessionID)?.ancestry !== "complete") {
+      await prepareTaskHierarchy(ctx, this.index, sessionID);
+    }
+    const member = hierarchy.node(sessionID)?.membership;
+    if (member?.kind === "assigned") {
+      // If only ancestry was missing for an old peer, the resolution can use
+      // the unchanged task projection, not one revised while it waited.
+      const unchanged = !captured && (!before || before.kind === "pending") &&
+          taskRevision === this.#publication.taskRevision
+        ? this.#tasks.get(member.taskID)
+        : undefined;
+      const witness = captured ?? (unchanged && {
+        id: unchanged.id,
+        closeRevision: unchanged.closeRevision ?? 0,
+      });
+      if (witness?.id === member.taskID) {
+        input.proof = { root: member.rootID, task: witness };
+      }
+    } else if (
+      member?.kind === "unassigned" && !captured &&
+      before?.kind !== "assigned"
+    ) {
+      input.proof = { root: member.rootID };
+    }
+    return input;
+  }
+
   #recordOpened(
     user: string,
     session: string,
@@ -1005,30 +1575,99 @@ export class InboxFeature implements FrameSource {
   }
   #identity(): void {
     const user = this.user;
+    if (this.durable) {
+      if (
+        this.#materializedUser === user && this.#user === user ||
+        this.#principalWork?.user === user || this.#closed
+      ) return;
+      const pending = this.#topology(async () => {
+        if (this.user !== user) return;
+        await this.durable!.execute({
+          name: "projects.materialize",
+          input: { user },
+        });
+        if (this.#closed || this.user !== user) return;
+        this.#selectPrincipal(user);
+        // Keep principal paths planned; only retained index additions have
+        // observation precedence, as with the post-bind index dependency.
+        const directories = new Set(this.#principalDirectories());
+        const firstObserved: string[] = [];
+        for (const { directory } of this.index.snapshotEntries()) {
+          if (directories.has(directory)) continue;
+          directories.add(directory);
+          firstObserved.push(directory);
+        }
+        await this.#writeRank(
+          user,
+          directories,
+          undefined,
+          () => this.user === user,
+          undefined,
+          { force: true, order: { firstObserved } },
+        );
+        if (!this.#closed && this.user === user) {
+          this.#materializedUser = user;
+          this.#summaryDirectories();
+          this.#refreshPrincipal(user);
+        }
+      });
+      const work = this.#principalWork = { user, pending };
+      // A synchronous view must never retain another principal's rows while
+      // its own materialization is queued. Read only this user's WAL state.
+      if (this.#user !== user) this.#selectPrincipal(user);
+      const done = () => {
+        if (this.#principalWork === work) this.#principalWork = undefined;
+      };
+      void pending.then(done, done);
+      this.#background(pending);
+      return;
+    }
     if (user === this.#user) return;
     this.stores.projects.materialize(user);
+    this.#selectPrincipal(user);
+    this.projectOrder.admit(user, this.#principalDirectories());
+    this.programs?.identityChanged(user);
+    this.#refreshPrincipal(user);
+  }
+  #principalDirectories(): string[] {
+    return [
+      ...this.#projects.keys(),
+      ...this.#discovered,
+      ...this.summaries?.values.keys() ?? [],
+    ];
+  }
+  #selectPrincipal(user: string): void {
+    if (this.#user !== user) this.#principalGeneration++;
     this.#user = user;
     this.#projects = new Map(
       this.stores.projects.list(user).map((
         project,
       ) => [project.directory, project]),
     );
-    this.projectOrder.admit(user, [
-      ...this.#projects.keys(),
-      ...this.#discovered,
-      ...this.summaries?.values.keys() ?? [],
-    ]);
     this.#publication.reset();
     this.#entityPublication.clear();
     this.states.reset();
+  }
+  #refreshPrincipal(user: string): void {
     if (this.programs) {
-      this.programs.identityChanged(user);
       this.states.programs(this.programs.groups(user));
     }
     for (const target of this.#operation?.targets() ?? []) {
       this.#operationInput(target);
     }
     this.summaries?.refresh();
+  }
+  /** Join principal materialization before publishing a new user's baseline. */
+  async ready(): Promise<void> {
+    if (!this.durable) return;
+    do {
+      this.#identity();
+      await this.#principalWork?.pending;
+    } while (!this.#closed && this.user !== this.#materializedUser);
+  }
+  /** Join observations already admitted to the writer and their projections. */
+  async joinAcknowledgedObservations(): Promise<void> {
+    while (this.#jobs.size) await Promise.all([...this.#jobs]);
   }
   get(view?: ViewLease, leased?: ReadonlySet<string>): InboxSnapshot {
     this.#identity();
@@ -1096,8 +1735,9 @@ export class InboxFeature implements FrameSource {
       ),
     };
   }
-  baseline(signal?: AbortSignal): Promise<InboxBaseline> {
-    return this.#publication.baseline(signal);
+  async baseline(signal?: AbortSignal): Promise<InboxBaseline> {
+    if (this.durable) await this.ready();
+    return await this.#publication.baseline(signal);
   }
   #maps(): InboxMaps {
     return {
@@ -1116,22 +1756,34 @@ export class InboxFeature implements FrameSource {
     return { t: "inbox.snapshot", ...await this.baseline(signal) };
   }
   listen(listener: (frame: ServerFrame) => void): () => void {
-    return this.#publication.listen(listener);
+    const stop = this.#publication.listen(listener);
+    this.#notices.add(listener);
+    return () => {
+      stop();
+      this.#notices.delete(listener);
+    };
   }
-  close(): void {
+  close(): void | Promise<void> {
+    if (this.#closed) return this.#closedWork;
     this.#closed = true;
     clearTimeout(this.#rankRetry);
     this.#projectRanks.clear();
     this.#pendingReactivation.clear();
     this.#dependencyAbort.abort();
-    void this.#evidence?.close();
+    const evidence = this.#evidence?.close();
     this.states.close();
     this.signing?.close();
     this.programs?.close();
     this.projectOrder.close();
     for (const stop of this.#stops.splice(0)) stop();
     this.#publication.clearListeners();
+    this.#notices.clear();
+    if (this.durable) {
+      return this.#closedWork = Promise.allSettled([...this.#jobs, evidence])
+        .then(() => {});
+    }
   }
+  #closedWork?: Promise<void>;
   #newFinish(entry: IndexMetadata): number | undefined {
     const terminal = entry.activity?.terminal;
     if (
@@ -1140,6 +1792,13 @@ export class InboxFeature implements FrameSource {
     ) {
       return terminal;
     }
+  }
+  #installSeedHierarchy(entries: readonly IndexMetadata[]): void {
+    for (const entry of entries) {
+      this.index.hierarchy.entry(entry);
+      this.#observe(entry);
+    }
+    this.index.hierarchy.invalidate();
   }
   #admitCatalogFinishes(entries: readonly IndexMetadata[]): void {
     const prepare = this.#prepareCatalogFinishes(entries);
@@ -1183,20 +1842,57 @@ export class InboxFeature implements FrameSource {
     tx?: StoreWrite,
   ): void {
     const s = this.stores;
-    this.#bindLegacyTerminal(entry, tx);
+    const durable = this.durable;
+    this.summaries.restoredFinish(entry.id);
+    if (!durable) this.#bindLegacyTerminal(entry, tx);
     const terminal = this.#newFinish(entry);
-    if (terminal !== undefined) s.finishes.observe(entry.id, terminal, tx);
+    if (!durable && terminal !== undefined) {
+      s.finishes.observe(entry.id, terminal, tx);
+    }
+    const observe: InboxObserverCommands["inbox.observeActivity"]["input"] = {
+      session: entry.id,
+      terminal,
+      legacy: durable ? this.#unboundLegacyTerminal(entry) : undefined,
+      reactivate: [],
+    };
+    let nativeAttention = false;
     const supervision = this.states.session(
       entry,
       this.#seenTerminal(entry.id, this.user),
       this.#finishes.get(entry.id),
+      durable && terminal !== undefined && previous
+        ? {
+          acknowledged: this.#seenForRun(
+            entry.id,
+            this.user,
+            entry.activity?.runID,
+          ),
+          receive: (candidate) => {
+            nativeAttention = this.supervision.newAttention(
+              entry,
+              previous,
+              candidate,
+            );
+          },
+        }
+        : undefined,
     );
     if (
-      previous && this.supervision.newAttention(entry, previous, supervision)
+      previous && (nativeAttention ||
+        this.supervision.newAttention(entry, previous, supervision))
     ) {
-      const id = this.index.hierarchy.node(entry.id)?.taskID;
+      const node = this.index.hierarchy.node(entry.id);
+      const id = node?.taskID;
       const task = id ? this.#tasks.get(id) : undefined;
-      if (task?.closed) {
+      if (task?.closed && durable) {
+        if (node?.rootID) {
+          observe.reopen = {
+            id: task.id,
+            closeRevision: task.closeRevision ?? 0,
+            root: node.rootID,
+          };
+        }
+      } else if (task?.closed) {
         const reopen = () => {
           if (
             this.#tasks.get(task.id) === task &&
@@ -1224,7 +1920,43 @@ export class InboxFeature implements FrameSource {
       if (tx) s.projects.db.afterCommit(tx, promote);
       else promote();
     }
-    this.#savedReactivation(entry, active, tx);
+    if (!durable) this.#savedReactivation(entry, active, tx);
+    else {
+      observe.reactivate = this.#reactivationTargets(
+        entry,
+        active,
+        this.#policies,
+        terminal,
+      );
+      if (
+        observe.terminal !== undefined || observe.legacy || observe.reopen ||
+        observe.reactivate.length
+      ) {
+        this.#background(
+          this.#track(
+            durable.execute({ name: "inbox.observeActivity", input: observe }),
+          ).then(() => {
+            // Finishes owns its own commit notification. Binding a legacy
+            // acknowledgement may commit without changing that watermark.
+            if (observe.legacy) this.#projectObservedActivity(entry.id);
+          }),
+        );
+      }
+    }
+  }
+  #projectObservedActivity(id: string, advanced = false): void {
+    if (this.#closed) return;
+    const entry = this.index.getMetadata(id);
+    if (entry) {
+      this.states.session(entry, this.#seenTerminal(id, this.user));
+      if (
+        advanced && !entry.deleted &&
+        [...new Set([...this.#seen.keys(), this.user])].some((user) =>
+          this.#unseen(id, user)
+        )
+      ) this.promote?.(id);
+    }
+    this.summaries.attentionChanged(id);
   }
   #reactivateSettled(): void {
     for (const id of [...this.#pendingReactivation]) {
@@ -1245,21 +1977,49 @@ export class InboxFeature implements FrameSource {
     active: boolean,
     tx?: StoreWrite,
   ): void {
+    const targets = this.#reactivationTargets(
+      entry,
+      active,
+      tx ? this.stores.projects.policies() : this.#policies,
+    );
+    if (this.durable) {
+      if (targets.length) {
+        this.#background(this.#track(this.durable.execute({
+          name: "inbox.observeActivity",
+          input: { session: entry.id, reactivate: targets },
+        })));
+      }
+    } else {for (const { user, directory } of targets) {
+        this.stores.projects.reactivate(user, directory, tx);
+      }}
+  }
+  #reactivationTargets(
+    entry: IndexMetadata,
+    active: boolean,
+    policies: readonly { user: string; directory: string; inactive: boolean }[],
+    terminal?: number,
+  ): { user: string; directory: string }[] {
     // Joined writes have not published their policy changes yet. Revalidate
     // against that transaction's current rows, using the same activity owner.
     const leaf = this.summaries.sessionLeaf(entry);
     const context = this.summaries.context(leaf);
     // A clone's old root policy remains stored for a later split. Its activity
     // already lifts the group's presentation via the shared entity rollup.
-    const s = this.stores;
+    const targets: { user: string; directory: string }[] = [];
     this.#pendingReactivation.delete(entry.id);
-    for (const project of tx ? s.projects.policies() : this.#policies) {
+    for (const project of policies) {
       if (
         !entry.deleted &&
         (project.directory === leaf || project.directory === context ||
           project.directory === entry.directory) &&
         project.inactive &&
-        (active || this.#unseen(entry.id, project.user))
+        (active ||
+          (terminal === undefined
+            ? this.#unseen(entry.id, project.user)
+            : this.supervision.observeNative(
+              entry,
+              this.#seenForRun(entry.id, project.user, entry.activity?.runID),
+            ).unseen === true))
       ) {
         const action = savedProjectReactivation(
           this.#evidence?.state(leaf) ?? "known",
@@ -1267,17 +2027,37 @@ export class InboxFeature implements FrameSource {
         );
         if (action === "defer") this.#pendingReactivation.add(entry.id);
         else if (action === "reactivate") {
-          s.projects.reactivate(project.user, project.directory, tx);
+          targets.push({ user: project.user, directory: project.directory });
         }
       }
     }
+    return targets;
   }
-  #bindLegacyTerminal(entry: IndexMetadata, tx?: StoreWrite): void {
+  #legacyTerminal(
+    entry: IndexMetadata,
+  ): { terminal: number; runID: string } | undefined {
     const evidence = entry.activity, proof = evidence?.legacyAcknowledgement;
     if (
-      entry.deleted || !proof || evidence?.terminalOrigin !== "historical" ||
-      proof.terminal !== evidence.terminal || proof.runID !== evidence.runID
-    ) return;
+      !entry.deleted && proof && evidence?.terminalOrigin === "historical" &&
+      proof.terminal === evidence.terminal && proof.runID === evidence.runID
+    ) return proof;
+  }
+  #unboundLegacyTerminal(
+    entry: IndexMetadata,
+  ): { terminal: number; runID: string } | undefined {
+    const proof = this.#legacyTerminal(entry);
+    if (!proof) return;
+    for (const [user, marks] of this.#seen) {
+      if (
+        marks.get(entry.id) === proof.terminal &&
+        this.stores.seen.runTerminal(user, entry.id, proof.runID) !==
+          proof.terminal
+      ) return proof;
+    }
+  }
+  #bindLegacyTerminal(entry: IndexMetadata, tx?: StoreWrite): void {
+    const proof = this.#legacyTerminal(entry);
+    if (!proof) return;
     if (
       tx ||
       [...this.#seen.values()].some((marks) =>
@@ -1294,11 +2074,32 @@ export class InboxFeature implements FrameSource {
   }
   /** Creation and successful action bookkeeping share the persisted project owner. */
   activate(directory: string, tx?: StoreWrite): void {
-    const project = this.stores.projects.find(this.user, directory);
-    if (!project) this.stores.projects.add(this.user, directory, tx);
-    else if (project.inactive) {
-      this.stores.projects.inactive(this.user, directory, false, tx);
+    this.stores.projects.activate(this.user, directory, tx);
+  }
+  #inactiveWitness(principal: string, directory: string, inactive: boolean) {
+    const policies = this.#policies.filter((p) =>
+      p.user !== principal || p.directory !== directory
+    );
+    policies.push({ user: principal, directory, inactive });
+    const reactivate = new Map<string, { user: string; directory: string }>();
+    for (const entry of this.index.snapshotEntries()) {
+      const leaf = this.summaries.sessionLeaf(entry);
+      if (
+        entry.directory !== directory && leaf !== directory &&
+        this.summaries.context(leaf) !== directory
+      ) continue;
+      const { nativeActive } = this.supervision.session(
+        entry,
+        this.#seenTerminal(entry.id, principal),
+        this.#finishes.get(entry.id),
+      );
+      for (
+        const p of this.#reactivationTargets(entry, nativeActive, policies)
+      ) {
+        reactivate.set(JSON.stringify([p.user, p.directory]), p);
+      }
     }
+    return [...reactivate.values()];
   }
   async #scan(): Promise<void> {
     const version = ++this.#scanVersion;
@@ -1308,7 +2109,17 @@ export class InboxFeature implements FrameSource {
     try {
       const paths = await this.scan(this.#templates);
       if (this.#closed || version !== this.#scanVersion) return;
-      this.projectOrder.admit(this.user, paths);
+      if (this.durable) {
+        await this.#topology(() =>
+          this.#writeRank(
+            this.user,
+            paths,
+            undefined,
+            () => version === this.#scanVersion,
+          )
+        );
+        if (this.#closed || version !== this.#scanVersion) return;
+      } else this.projectOrder.admit(this.user, paths);
       this.#discovered = paths;
       this.#summaryDirectories();
     } catch (error) {
@@ -1331,27 +2142,24 @@ export class InboxFeature implements FrameSource {
   }
   async #validateAcknowledgement(
     ctx: RpcContext,
-    entries: readonly { session: string; terminal: number; runID?: string }[],
+    entries: readonly SeenEntry[],
   ): Promise<void> {
     await ctx.sessionDirectories(
-      entries.flatMap(({ session }) =>
-        this.index.getMetadata(session)?.deleted ? [] : [session]
+      entries.flatMap(({ sessionID }) =>
+        this.index.getMetadata(sessionID)?.deleted ? [] : [sessionID]
       ),
     );
     if (
-      entries.some(({ session, terminal, runID }) =>
-        terminal > (this.#finishes.get(session) ?? 0) ||
+      entries.some(({ sessionID, terminal, runID }) =>
+        terminal > (this.#finishes.get(sessionID) ?? 0) ||
         (!!runID && terminal <= 0)
       )
     ) throw new HarnessError("params", "Terminal token was not published");
   }
 
-  #acknowledge(
-    principal: string,
-    entries: readonly { session: string; terminal: number; runID?: string }[],
-    tx: StoreWrite,
-  ): number[] {
-    return this.stores.seen.acknowledgeMany(principal, entries, tx);
+  /** The originating view gets an echo only after its open mark is installed. */
+  publishOpened(principal: string, echo: OpenedEcho): void {
+    if (principal === this.user) this.#publication.opened(echo);
   }
 
   #requireAcknowledgementProjection(principal: string): void {
@@ -1365,6 +2173,12 @@ export class InboxFeature implements FrameSource {
     this.signing?.register(rpc);
     const s = this.stores, user = () => this.user;
     const added = (ctx: RpcContext, session: ContentSession) => {
+      if (ctx.execution?.localCommand) {
+        return acknowledgedCreatedSession(ctx.execution.localCommand({
+          name: "projects.add",
+          input: {},
+        }));
+      }
       const run = (tx: StoreWrite) => {
         this.taskCreation.placeSession(ctx, session, {
           directory: session.directory,
@@ -1376,7 +2190,7 @@ export class InboxFeature implements FrameSource {
       };
       return ctx.execution
         ? ctx.execution.local(run, projectSessionReceipt.encode)
-        : ctx.store.write(run);
+        : ctx.directStore().write(run);
     };
     const strings = (p: Record<string, unknown>, name: string): string[] => {
       const values = p[name];
@@ -1397,7 +2211,10 @@ export class InboxFeature implements FrameSource {
     rpc.register("projects.list", {
       execution: readExecution(() => ({ resource: "projects" })),
       params: () => undefined,
-      handler: () => s.projects.list(user()),
+      handler: () =>
+        this.durable
+          ? this.ready().then(() => s.projects.list(user()))
+          : s.projects.list(user()),
     });
     const savedOrder = () => {
       const order = this.projectOrder.frame(user());
@@ -1410,11 +2227,14 @@ export class InboxFeature implements FrameSource {
       () => this.projectOrder.frame(user()),
     );
     rpc.register("projects.move", {
-      execution: localResultExecution(
-        (p: ProjectMove) => ({ resource: `project-order:${p.id}` }),
-        orderMoveReceipt,
-        savedOrder,
-      ),
+      execution: {
+        ...localResultExecution(
+          (p: ProjectMove) => ({ resource: `project-order:${p.id}` }),
+          orderMoveReceipt,
+          savedOrder,
+        ),
+        durable: "projects.move",
+      },
       params(p): ProjectMove {
         const id = text(p, "id")!;
         const before = text(p, "before", true), after = text(p, "after", true);
@@ -1430,6 +2250,12 @@ export class InboxFeature implements FrameSource {
         return before !== undefined ? { id, before } : { id, after: after! };
       },
       handler: (ctx, p) => {
+        if (ctx.execution?.localCommand) {
+          const command = ctx.execution.localCommand;
+          return this.ready().then(() =>
+            command({ name: "projects.move", input: p })
+          ).then(savedOrder);
+        }
         localWrite(ctx, (tx) => {
           this.projectOrder.move(user(), p, tx);
           return true as const;
@@ -1443,11 +2269,12 @@ export class InboxFeature implements FrameSource {
           (directory: string) => ({ directory }),
           projectSessionReceipt,
         ),
+        durable: "projects.add",
         checkpoint: (receipt) =>
           receipt.kind === createdReceipt.kind
             ? createdReceipt.validate(receipt)
             : projectSessionReceipt.validate(receipt),
-        recover: (ctx, record, execution) => {
+        recover: async (ctx, record, execution) => {
           if (record.receipt_kind === projectSessionReceipt.kind) {
             const value = projectSessionReceipt.restore(record);
             requireSessionSource(receiptTarget(ctx, record), value.sessionID);
@@ -1465,7 +2292,7 @@ export class InboxFeature implements FrameSource {
             );
             return Promise.resolve({
               state: "complete",
-              result: added(
+              result: await added(
                 { ...ctx, execution },
                 value,
               ),
@@ -1499,10 +2326,13 @@ export class InboxFeature implements FrameSource {
       },
     });
     rpc.register("projects.inactive", {
-      execution: localExecution(
-        (p: { directory: string }) => ({ directory: p.directory }),
-        projectReceipt,
-      ),
+      execution: {
+        ...localExecution(
+          (p: { directory: string }) => ({ directory: p.directory }),
+          projectReceipt,
+        ),
+        durable: "projects.inactive",
+      },
       params(p) {
         if (typeof p.inactive !== "boolean") {
           throw new HarnessError("params", "Expected inactive boolean");
@@ -1512,8 +2342,29 @@ export class InboxFeature implements FrameSource {
           inactive: p.inactive,
         };
       },
-      handler: (ctx, p) =>
-        localWrite(ctx, (tx) => {
+      handler: (ctx, p) => {
+        const command = ctx.execution?.localCommand;
+        if (command) {
+          const principal = user();
+          return this.ready().then(async () => {
+            if (principal !== user()) {
+              throw new HarnessError("params", "Project view changed");
+            }
+            const result = await command({
+              name: "projects.inactive",
+              input: {
+                ...p,
+                reactivate: this.#inactiveWitness(
+                  principal,
+                  p.directory,
+                  p.inactive,
+                ),
+              },
+            });
+            return result.value;
+          });
+        }
+        return localWrite(ctx, (tx) => {
           if (!s.projects.find(user(), p.directory)) {
             s.projects.discover(p.directory, tx);
             s.projects.materialize(user(), tx);
@@ -1529,13 +2380,17 @@ export class InboxFeature implements FrameSource {
             }
           }
           return s.projects.get(user(), p.directory);
-        }, projectReceipt),
+        }, projectReceipt);
+      },
     });
     rpc.register("projects.visit", {
-      execution: localExecution(
-        (p: { directory: string }) => ({ directory: p.directory }),
-        visitReceipt,
-      ),
+      execution: {
+        ...localExecution(
+          (p: { directory: string }) => ({ directory: p.directory }),
+          visitReceipt,
+        ),
+        durable: "projects.visit",
+      },
       params(p) {
         if (p.active !== undefined && typeof p.active !== "boolean") {
           throw new HarnessError("params", "Expected active boolean");
@@ -1546,12 +2401,15 @@ export class InboxFeature implements FrameSource {
         };
       },
       handler: (ctx, p) =>
-        localWrite(ctx, (tx) => {
-          if (p.active) this.activate(p.directory, tx);
-          return s.projects.find(user(), p.directory)
-            ? s.projects.visit(user(), p.directory, tx)
-            : null;
-        }, visitReceipt),
+        ctx.execution?.localCommand
+          ? ctx.execution.localCommand({ name: "projects.visit", input: p })
+            .then(({ value }) => value)
+          : localWrite(ctx, (tx) => {
+            if (p.active) this.activate(p.directory, tx);
+            return s.projects.find(user(), p.directory)
+              ? s.projects.visit(user(), p.directory, tx)
+              : null;
+          }, visitReceipt),
     });
     rpc.register("projects.scan", {
       execution: readExecution(() => ({ resource: "project-discovery" })),
@@ -1559,17 +2417,25 @@ export class InboxFeature implements FrameSource {
       handler: (ctx) => scanProjects(s.templates.list(), ctx.execution?.signal),
     });
     rpc.register("projects.templates", {
-      execution: localExecution(
-        () => ({ resource: "project-templates" }),
-        templatesReceipt,
-      ),
-      params: (p) => strings(p, "templates").map(pathTemplate),
-      handler: (ctx, templates) =>
-        localWrite(
-          ctx,
-          (tx) => s.templates.set(templates, tx),
+      execution: {
+        ...localExecution(
+          () => ({ resource: "project-templates" }),
           templatesReceipt,
         ),
+        durable: "projects.templates",
+      },
+      params: (p) => strings(p, "templates").map(pathTemplate),
+      handler: (ctx, templates) =>
+        ctx.execution?.localCommand
+          ? ctx.execution.localCommand({
+            name: "projects.templates",
+            input: { templates },
+          }).then(({ value }) => value)
+          : localWrite(
+            ctx,
+            (tx) => s.templates.set(templates, tx),
+            templatesReceipt,
+          ),
     });
     registerInboxTasks(rpc, s, user, strings, {
       index: this.index,
@@ -1579,12 +2445,15 @@ export class InboxFeature implements FrameSource {
       directory: (view) => this.#directory(view),
     });
     rpc.register("sessions.seen", {
-      execution: preparedLocalExecution(
-        (p: { sessionID: string; terminal: number }) => ({
-          sessionID: p.sessionID,
-        }),
-        seenReceipt,
-      ),
+      execution: {
+        ...preparedLocalExecution(
+          (p: { sessionID: string; terminal: number }) => ({
+            sessionID: p.sessionID,
+          }),
+          seenReceipt,
+        ),
+        durable: "sessions.seen",
+      },
       params: (p) => {
         if (!Number.isSafeInteger(p.terminal) || Number(p.terminal) < 0) {
           throw new HarnessError("params", "Expected terminal token");
@@ -1605,12 +2474,18 @@ export class InboxFeature implements FrameSource {
         const matching = value?.terminal === terminal && value?.runID === runID;
         const entries = (runID || value?.runID) && !matching
           ? []
-          : [{ session: id, terminal, runID }];
+          : [{ sessionID: id, terminal, runID }];
         if (!entries.length) await ctx.sessionDirectory(id);
         await this.#validateAcknowledgement(ctx, entries);
+        if (ctx.execution?.localCommand) {
+          return (await ctx.execution.localCommand({
+            name: "sessions.seen",
+            input: { entries },
+          })).value;
+        }
         return localWrite(
           ctx,
-          (tx) => this.#acknowledge(principal, entries, tx)[0] ?? 0,
+          (tx) => acknowledgeSessions(s.seen, principal, entries, tx)[0] ?? 0,
           seenReceipt,
         );
       },
@@ -1622,40 +2497,64 @@ export class InboxFeature implements FrameSource {
           openedReceipt,
         ),
         ordering: "target",
+        durable: "sessions.opened",
       },
       params: (p) => {
         if (typeof p.opened !== "boolean") {
           throw new HarnessError("params", "Expected opened boolean");
         }
-        return { sessionID: sessionID(p)!, opened: p.opened };
+        return {
+          sessionID: sessionID(p)!,
+          opened: p.opened,
+          task: parseTaskOpenWitness(p.task),
+        };
       },
-      handler: async (ctx, { sessionID, opened }) => {
+      handler: async (ctx, { sessionID, opened, task }) => {
         const principal = ctx.execution?.principal ?? user();
-        await ctx.sessionDirectory(sessionID);
+        const input = await this.#prepareOpenedWrite(
+          ctx,
+          sessionID,
+          opened,
+          task,
+        );
+        if (ctx.execution?.localCommand) {
+          return (await ctx.execution.localCommand({
+            name: "sessions.opened",
+            input,
+          })).value;
+        }
         return localWrite(ctx, (tx) => {
-          s.seen.setOpened(principal, sessionID, opened, tx);
+          const result = writeSessionOpened(
+            s.tasks,
+            s.seen,
+            tx,
+            input,
+            principal,
+          );
           const request = ctx.execution?.key;
-          if (request) {
+          if (request && result === opened) {
             s.seen.db.afterCommit(tx, () => {
-              if (principal !== this.user) return;
-              this.#publication.opened({
+              this.publishOpened(principal, {
                 sessionID,
                 request: { clientID: request.clientID, key: request.key },
               });
             });
           }
-          return opened;
+          return result;
         }, openedReceipt);
       },
     });
     rpc.register("sessions.acknowledge", {
-      execution: preparedLocalExecution(
-        (p: AcknowledgeScope) =>
-          p.scope === "helpers"
-            ? { resource: p.task }
-            : { sessionID: p.sessionID },
-        acknowledgeReceipt,
-      ),
+      execution: {
+        ...preparedLocalExecution(
+          (p: AcknowledgeScope) =>
+            p.scope === "helpers"
+              ? { resource: p.task }
+              : { sessionID: p.sessionID },
+          acknowledgeReceipt,
+        ),
+        durable: "sessions.acknowledge",
+      },
       params: (p): AcknowledgeScope => {
         if (p.scope === "helpers") {
           return { scope: "helpers", task: text(p, "task")! };
@@ -1683,14 +2582,15 @@ export class InboxFeature implements FrameSource {
             }]
             : [];
         });
-        const entries = sessions.map(({ sessionID, terminal, runID }) => ({
-          session: sessionID,
-          terminal,
-          runID,
-        }));
-        await this.#validateAcknowledgement(ctx, entries);
+        await this.#validateAcknowledgement(ctx, sessions);
+        if (ctx.execution?.localCommand) {
+          return (await ctx.execution.localCommand({
+            name: "sessions.acknowledge",
+            input: { sessions },
+          })).value;
+        }
         return localWrite(ctx, (tx) => {
-          this.#acknowledge(principal, entries, tx);
+          acknowledgeSessions(s.seen, principal, sessions, tx);
           // D91: acknowledging a run is not closing the session.
           return { sessions };
         }, acknowledgeReceipt);

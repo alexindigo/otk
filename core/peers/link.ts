@@ -34,7 +34,7 @@ async function readOffers(offers: PeerOffer[]): Promise<Map<string, Key>> {
 
 interface LinkPorts {
   local: PeerHello;
-  hello(peer: PeerHello): boolean;
+  hello(peer: PeerHello): boolean | Promise<boolean>;
   offered(): void;
   lost(): void;
   sign(
@@ -60,6 +60,10 @@ export class PeerLink {
   #pong?: string;
 
   constructor(readonly stream: PeerStream, readonly ports: LinkPorts) {}
+
+  get closed(): boolean {
+    return this.#closed || this.stream.closed.aborted;
+  }
 
   offers(): Iterable<Key> {
     return this.#keys.values();
@@ -157,7 +161,7 @@ export class PeerLink {
         throw new Error("Expected hello from another signing installation");
       }
       this.#remote = message;
-      if (!this.ports.hello(message)) this.close();
+      if (!await this.ports.hello(message)) this.close();
       return;
     }
     switch (message.t) {

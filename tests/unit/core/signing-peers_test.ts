@@ -8,17 +8,28 @@ import {
 import { decodeBase64 } from "@std/encoding/base64";
 import { decodePeerMessage, peerVersion } from "@otk/protocol";
 import { fingerprint } from "@otk/signing";
-import { OtkDb, signingMigrations, SigningStore } from "@otk/store";
+import {
+  OtkDb,
+  requestReadProjections,
+  signingMigrations,
+  SigningStore,
+} from "@otk/store";
 import { SigningPeers } from "../../../core/peers/pool.ts";
 import type {
   PeerStream,
   PeerTransport,
 } from "../../../core/peers/transport.ts";
+import { openApplicationDurableStore } from "../../../core/storage/durable-store.ts";
+import { projectSigningAcks } from "../../../core/storage/signing-commands.ts";
+import { DurableRequestRepository } from "../../../core/requests/durable-repository.ts";
+import { admitSigningChange } from "./fixtures/signing-receipt.ts";
+import { bounded, tempDir, test } from "../../support/resources.ts";
 
 function pair() {
   let left!: ReadableStreamDefaultController<string>;
   let right!: ReadableStreamDefaultController<string>;
   let closed = false;
+  const lifetime = new AbortController();
   const first = new ReadableStream<string>({
     start(controller) {
       left = controller;
@@ -34,6 +45,7 @@ function pair() {
     closed = true;
     left.close();
     right.close();
+    lifetime.abort();
   }
   function endpoint(
     source: ReadableStream<string>,
@@ -41,6 +53,7 @@ function pair() {
   ): PeerStream {
     const reader = source.getReader();
     return {
+      closed: lifetime.signal,
       async receive() {
         return (await reader.read()).value;
       },
@@ -238,5 +251,190 @@ Deno.test("direct pool survives a dialer's disconnect without replaying its sign
     dbA.close();
     dbB.close();
     await Deno.remove(root, { recursive: true });
+  }
+});
+
+test("worker-backed peers wait for enrollment, fence stale hello and join disconnect on close", async function workerPeerLifetime() {
+  let publish: ReturnType<typeof projectSigningAcks>;
+  const writer = await openApplicationDurableStore({
+    statePath: await tempDir("signing-peer-worker-"),
+    busyms: 0,
+    reads(queries) {
+      const signing = new SigningStore(queries);
+      publish = projectSigningAcks(signing);
+      return { signing, requests: requestReadProjections(queries) };
+    },
+    apply(ack) {
+      if (
+        ack.name === "signing.peers.accept" ||
+        ack.name === "signing.peers.remove" ||
+        ack.name === "signing.peers.enroll" ||
+        ack.name === "signing.peers.disconnect"
+      ) return publish(ack);
+      return undefined;
+    },
+  });
+  const { signing } = writer.read;
+  const requests = new DurableRequestRepository(writer);
+  let incoming: ((stream: PeerStream) => void) | undefined;
+  const enrollmentEntered = Promise.withResolvers<void>();
+  const enrollmentRelease = Promise.withResolvers<void>();
+  const disconnected = Promise.withResolvers<string>();
+  const disconnectRelease = Promise.withResolvers<void>();
+  const disconnectResult = Promise.withResolvers<boolean>();
+  const secondEntered = Promise.withResolvers<void>();
+  const secondRelease = Promise.withResolvers<void>();
+  const shutdownEntered = Promise.withResolvers<void>();
+  const shutdownRelease = Promise.withResolvers<void>();
+  const activeID = crypto.randomUUID();
+  const staleID = crypto.randomUUID();
+  const shutdownID = crypto.randomUUID();
+  const disconnects: string[] = [];
+  let peers: SigningPeers | undefined;
+  function connect(id: string): PeerStream {
+    const [remote, stream] = pair();
+    incoming!(stream);
+    remote.send(
+      JSON.stringify({ t: "hello", version: peerVersion, id, label: id }),
+    );
+    return remote;
+  }
+  try {
+    const { value: id } = await writer.execute({
+      name: "signing.installation",
+      input: undefined,
+    });
+    const denied = await writer.execute({
+      name: "signing.peers.enroll",
+      input: { id: activeID, label: "denied" },
+    });
+    assertEquals(denied.value, { accepted: false, changed: false });
+    const accept = await admitSigningChange(requests, "signing.peers.accept");
+    await requests.complete(
+      { name: "signing.peers.accept", input: { accept: true } },
+      accept,
+      accept.seq,
+    );
+    peers = new SigningPeers(signing, {
+      dial: () => Promise.reject(new Error("No outbound route")),
+      accept(handler) {
+        incoming = handler;
+        return function revoke() {
+          incoming = undefined;
+        };
+      },
+    }, {
+      id,
+      label: "local",
+      offers: () => [],
+      refresh: () => Promise.resolve(),
+      sign: () => Promise.reject(new Error("No holder")),
+    }, {
+      async enroll(input) {
+        const { value } = await writer.execute({
+          name: "signing.peers.enroll",
+          input,
+        });
+        if (input.id === activeID) {
+          enrollmentEntered.resolve();
+          await enrollmentRelease.promise;
+        } else if (input.id === staleID) {
+          secondEntered.resolve();
+          await secondRelease.promise;
+        } else {
+          shutdownEntered.resolve();
+          await shutdownRelease.promise;
+        }
+        return value.accepted;
+      },
+      async disconnect(id) {
+        disconnects.push(id);
+        disconnected.resolve(id);
+        await disconnectRelease.promise;
+        const { value } = await writer.execute({
+          name: "signing.peers.disconnect",
+          input: { id },
+        });
+        disconnectResult.resolve(value.changed);
+      },
+    });
+    peers.start();
+    const observedOnline: string[] = [];
+    peers.listen(() => {
+      for (const row of peers!.peers()) {
+        if (row.online) observedOnline.push(row.id);
+      }
+    });
+    const active = connect(activeID);
+    assertEquals(decodePeerMessage((await active.receive())!).t, "hello");
+    await bounded(
+      "enrollment waiting for acknowledgement",
+      enrollmentEntered.promise,
+    );
+    assertEquals(peers.peers().map(({ online }) => online), [false]);
+    assertEquals(observedOnline, []);
+    enrollmentRelease.resolve();
+    assertEquals(decodePeerMessage((await active.receive())!).t, "offers");
+    assertEquals(peers.peers().map(({ online }) => online), [true]);
+
+    const stale = connect(staleID);
+    assertEquals(decodePeerMessage((await stale.receive())!).t, "hello");
+    await bounded(
+      "stale enrollment waiting for acknowledgement",
+      secondEntered.promise,
+    );
+    stale.close();
+    secondRelease.resolve();
+    active.close();
+    assertEquals(
+      await bounded(
+        "disconnect waiting for acknowledgement",
+        disconnected.promise,
+      ),
+      activeID,
+    );
+    assertEquals(peers.peers().some(({ online }) => online), false);
+    assertEquals(observedOnline.includes(staleID), false);
+    const remove = await admitSigningChange(requests, "signing.peers.remove");
+    await requests.complete(
+      { name: "signing.peers.remove", input: { id: activeID } },
+      remove,
+      remove.seq,
+    );
+    const shutdown = connect(shutdownID);
+    assertEquals(decodePeerMessage((await shutdown.receive())!).t, "hello");
+    await bounded(
+      "shutdown enrollment waiting for acknowledgement",
+      shutdownEntered.promise,
+    );
+    let stopped = false;
+    const closed = peers.close().then(() => {
+      stopped = true;
+    });
+    await Promise.resolve();
+    assertEquals(incoming, undefined);
+    assertEquals(stopped, false);
+    disconnectRelease.resolve();
+    assertEquals(
+      await bounded("removed peer touch result", disconnectResult.promise),
+      false,
+    );
+    assertEquals(stopped, false);
+    shutdownRelease.resolve();
+    await closed;
+    assertEquals(disconnects, [activeID]);
+    assertEquals(await shutdown.receive(), undefined);
+    assertEquals(observedOnline.includes(shutdownID), false);
+    assertEquals(
+      signing.peers().map(({ id }) => id),
+      [staleID, shutdownID].sort(),
+    );
+  } finally {
+    enrollmentRelease.resolve();
+    secondRelease.resolve();
+    disconnectRelease.resolve();
+    shutdownRelease.resolve();
+    await peers?.close();
+    await writer.close();
   }
 });

@@ -23,8 +23,8 @@ import type { ReceiptKey, RequestRecord, Requests } from "@otk/store";
 import type { RequestLifetime, RpcRegistry } from "../ws/registry.ts";
 import type {
   PreparedRequest,
+  RegisteredRpcExecutionPolicy,
   RequestExecution,
-  RpcExecutionPolicy,
 } from "./types.ts";
 import { ExecutionFailure, publicFailure } from "./failures.ts";
 import {
@@ -39,6 +39,18 @@ import {
   RoutedHarnessFailure,
 } from "./harness-failure.ts";
 import { storageProblem } from "@otk/store";
+import {
+  completeLocalTransaction,
+  encodeReceiptFields,
+} from "./local-completion.ts";
+import { DurableStorageRequests, volatileReceipt } from "./storage.ts";
+import {
+  type DurableRequestRepository,
+  type LocalCommand,
+  type LocalCommandResult,
+  matchesLocalCommand,
+  unknownReceiptWrite,
+} from "./durable-repository.ts";
 
 export type RequestRepository = Pick<
   Requests,
@@ -58,7 +70,7 @@ export interface RequestRecipient {
 interface Entry {
   record: RequestRecord;
   ref: RequestRef;
-  policy: RpcExecutionPolicy<never, unknown>;
+  policy: RegisteredRpcExecutionPolicy<never, unknown>;
   lane: RequestLane;
   prepared?: PreparedRequest;
   controller: AbortController;
@@ -78,10 +90,13 @@ interface Entry {
   waiting: number;
   view?: ViewLease;
   parked?: { harnessID: string; after: number; native: boolean };
+  queue?: string;
+  writes?: Promise<void>;
+  writeFailure?: { cause: unknown };
 }
 export interface CoordinatorOptions {
   registry: RpcRegistry;
-  receipts: RequestRepository;
+  receipts: RequestRepository | DurableStorageRequests;
   policy: RequestPolicy;
   clock?: () => number;
   diagnostic?: (id: string, cause: unknown, operation?: string) => void;
@@ -90,6 +105,7 @@ export interface CoordinatorOptions {
 }
 const identity = (key: ReceiptKey) =>
   JSON.stringify([key.principal, key.client_id, key.intent_key]);
+const intentAdmissionKey = (id: string) => `intent:${id}`;
 const keyOf = (principal: string, ref: RequestRef): ReceiptKey => ({
   principal,
   client_id: ref.clientID,
@@ -105,6 +121,12 @@ export interface OperationTarget {
 }
 const bytes = (value: unknown) =>
   new TextEncoder().encode(JSON.stringify(value) ?? "null").byteLength;
+
+/** This continuation lost authority; a fresh attempt may only use the new row. */
+class ReceiptRace extends Error {}
+type ReceiptPatch =
+  | Partial<RequestRecord>
+  | ((record: RequestRecord) => Partial<RequestRecord> | undefined);
 
 /** One admission/execution owner, independent of socket and presentation lifetimes. */
 export class RequestCoordinator {
@@ -134,6 +156,8 @@ export class RequestCoordinator {
   #resultBytes = 0;
   #maintenance?: MapIterator<Entry>;
   #storagePending = new Set<Entry>();
+  #unknownWrites = new Set<string>();
+  #sweep?: Promise<number>;
   /** Received user operations by [principal, kind, target], then by receipt. */
   #operations = new Map<string, Map<string, OperationAttention>>();
   #operationListeners = new Set<
@@ -153,23 +177,31 @@ export class RequestCoordinator {
       this.#resumeParked(entry);
     }
   }
-  #park(entry: Entry, harnessID: string, after: number, native = false): void {
+  #park(
+    entry: Entry,
+    harnessID: string,
+    after: number,
+    native = false,
+  ): void | Promise<void> {
     const entries = this.#parked.get(harnessID) ?? new Set<Entry>();
     this.#parked.set(harnessID, entries);
     entries.add(entry);
     entry.parked = { harnessID, after, native };
-    this.#progress(entry, { phase: "waiting", code: "backend-unavailable" });
+    return this.#progress(entry, {
+      phase: "waiting",
+      code: "backend-unavailable",
+    });
   }
   #waitUnavailable(
     entry: Entry,
     cause: OperationFailure,
     started: number,
-  ): void {
+  ): void | Promise<void> {
     if (cause instanceof RoutedHarnessFailure) {
-      this.#park(entry, cause.harnessID, started);
+      return this.#park(entry, cause.harnessID, started);
     } else {
       // Without a harness readiness edge to wait for, leave the read resumable.
-      this.#progress(entry, { phase: "waiting", code: "working" });
+      return this.#progress(entry, { phase: "waiting", code: "working" });
     }
   }
   #unpark(entry: Entry): void {
@@ -187,15 +219,26 @@ export class RequestCoordinator {
     if (parked.native) {
       const failure = this.options.registry.nativeUnavailable(parked.harnessID);
       if (failure) {
-        this.#fail(entry, failure);
-        this.#retainInput(entry, 0);
-        entry.prepared = undefined;
-        this.#retire(entry);
+        this.#settleParked(entry, failure);
         return;
       }
     }
     const ready = this.#ready.get(parked.harnessID);
     if ((ready?.edge ?? 0) > parked.after) this.#resume(entry, true);
+  }
+  #settleParked(entry: Entry, failure: unknown): void {
+    if (entry.writes || this.#storagePending.has(entry)) return;
+    const finish = () => {
+      this.#retainInput(entry, 0);
+      entry.prepared = undefined;
+      this.#retire(entry);
+    };
+    const settled = this.#fail(entry, failure);
+    if (settled) {
+      this.#track(
+        settled.then(finish, (error) => this.#writeProblem(entry, error)),
+      );
+    } else finish();
   }
   /** Publish a definite no-dispatch result before the failed owner is retired. */
   settleNativeUnavailable(harnessID: string): void {
@@ -313,6 +356,7 @@ export class RequestCoordinator {
         this.options.policy.resumebatch,
       );
       for (const record of rows) {
+        if (this.#stopped) return;
         const policy = this.options.registry.policy(record.method);
         if (!policy) throw new Error("Missing recovery registration");
         const ref = {
@@ -323,12 +367,12 @@ export class RequestCoordinator {
         };
         const entry = this.#entry(record, ref, policy);
         if (record.execution === "lease") {
-          this.#transition(entry, { state: "released" });
+          await this.#transition(entry, { state: "released" });
         } else if (
           record.dispatched_at !== null || policy.recoverOnStart?.(record)
         ) this.#schedule(entry, true);
         else {
-          this.#transition(entry, {
+          await this.#transition(entry, {
             owner_run: null,
             state: "waiting",
             progress_code: "input-required",
@@ -394,16 +438,118 @@ export class RequestCoordinator {
     this.#observe(entry);
     return entry;
   }
-  #transition(entry: Entry, patch: Partial<RequestRecord>): void {
-    this.#replaceRecord(
-      entry,
-      this.options.receipts.transition(
-        entry.record,
-        entry.record.seq,
-        { ...patch, updated_at: this.#now() },
-      ),
-    );
-    this.#observe(entry);
+  #transition(
+    entry: Entry,
+    patch: ReceiptPatch,
+    committed?: () => void,
+  ): void | Promise<void> {
+    const next = (record: RequestRecord) => {
+      const values = typeof patch === "function" ? patch(record) : patch;
+      if (values) return { ...values, updated_at: this.#now() };
+    };
+    const receipts = this.options.receipts;
+    if (
+      receipts instanceof DurableStorageRequests &&
+      !volatileReceipt(entry.record.execution)
+    ) {
+      return this.#writeReceipt(
+        entry,
+        async function transitionReceipt(durable, record) {
+          const changes = next(record);
+          if (!changes) return;
+          const stored = await durable.transition(record, record.seq, changes);
+          return { record: stored, value: undefined };
+        },
+        committed,
+      );
+    }
+    const changes = next(entry.record);
+    if (changes) {
+      const repo = receipts instanceof DurableStorageRequests
+        ? receipts.reads
+        : receipts;
+      this.#replaceRecord(
+        entry,
+        repo.transition(entry.record, entry.record.seq, changes),
+      );
+      this.#observe(entry);
+      committed?.();
+    }
+  }
+  /** One write tail per intent, independent of execution and native-order turns. */
+  #writeReceipt<T>(
+    entry: Entry,
+    write: (
+      durable: DurableRequestRepository,
+      record: RequestRecord,
+    ) => Promise<{ record: RequestRecord; value: T } | undefined>,
+    committed?: () => void,
+  ): Promise<T | undefined> {
+    const receipts = this.options.receipts;
+    if (!(receipts instanceof DurableStorageRequests)) {
+      throw new Error("Durable writer required");
+    }
+    const predecessor = entry.writes;
+    const result = Promise.resolve(predecessor).then(async () => {
+      try {
+        if (entry.writeFailure) throw entry.writeFailure.cause;
+        const current = receipts.get(entry.record);
+        if (!current || this.#refresh(entry, current)) throw new ReceiptRace();
+        const ack = await write(receipts.durable, entry.record);
+        if (!ack) return;
+        this.#replaceRecord(entry, ack.record);
+        this.#observe(entry);
+        if (!this.#stopped) committed?.();
+        return ack.value;
+      } catch (error) {
+        if (unknownReceiptWrite(error)) {
+          this.#unknownWrites.add(identity(entry.record));
+          entry.writeFailure ??= { cause: error };
+        } else if (
+          error instanceof ReceiptRace ||
+          !storageProblem(error) && this.#refresh(entry)
+        ) {
+          const race = new ReceiptRace();
+          entry.writeFailure ??= { cause: race };
+          throw race;
+        }
+        throw error;
+      }
+    });
+    const tail = result.then(() => {}, () => {});
+    entry.writes = tail;
+    this.#track(tail);
+    void tail.then(() => {
+      if (entry.writes === tail) entry.writes = undefined;
+    });
+    return result;
+  }
+  #track<T>(job: Promise<T>): Promise<T> {
+    const tracked = job.then(() => {}, () => {});
+    this.#jobs.add(tracked);
+    void tracked.then(() => this.#jobs.delete(tracked));
+    return job;
+  }
+  #writeProblem(entry: Entry, error: unknown): void {
+    if (error instanceof ReceiptRace) return;
+    if (storageProblem(error)) this.#storagePending.add(entry);
+    this.#executionFailure(entry, error);
+  }
+  #detachWrite(entry: Entry, write: void | Promise<void>): void {
+    if (write) {
+      this.#track(write.catch((cause) => {
+        entry.writeFailure ??= { cause };
+        this.#writeProblem(entry, cause);
+      }));
+    }
+  }
+  async #awaitWrite<T>(entry: Entry, write: Promise<T>): Promise<T> {
+    this.#yield(entry);
+    const value = await write;
+    if (!entry.waiting && !this.#stopped && !entry.controller.signal.aborted) {
+      await this.#acquire(entry, entry.queue);
+    }
+    return value;
   }
   #replaceRecord(entry: Entry, record: RequestRecord): void {
     if (entry.lane === "background") {
@@ -435,11 +581,12 @@ export class RequestCoordinator {
   }
   /** Metadata-only writes advance the durable sequence too. Advance the
    * recipient cursor without requiring a replay of the original request. */
-  #checkpoint(entry: Entry, patch: Partial<RequestRecord>): void {
-    this.#transition(entry, patch);
-    for (const [recipient, ref] of entry.recipients) {
-      this.#snapshot(entry, recipient, ref, true);
-    }
+  #checkpoint(entry: Entry, patch: ReceiptPatch): void | Promise<void> {
+    return this.#transition(entry, patch, () => {
+      for (const [recipient, ref] of entry.recipients) {
+        this.#snapshot(entry, recipient, ref, true);
+      }
+    });
   }
   #refresh(
     entry: Entry,
@@ -462,15 +609,9 @@ export class RequestCoordinator {
       }
     }
   }
-  #progress(entry: Entry, progress: RequestProgress): void {
+  #progress(entry: Entry, progress: RequestProgress): void | Promise<void> {
     // Keep the exact prompt POST witness in resumable metadata when the
     // generic coordinator later yields or reacquires its working turn.
-    if (
-      progress.code === "working" &&
-      entry.record.progress_code === "prompt-attempted"
-    ) {
-      progress = { ...progress, code: "prompt-attempted" };
-    }
     if (terminal(entry.record)) {
       if (entry.record.state === "succeeded" && entry.policy.kind === "read") {
         this.#emit(entry, {
@@ -482,19 +623,28 @@ export class RequestCoordinator {
       }
       return;
     }
-    this.#transition(entry, {
-      state: progress.phase,
-      ...(progress.phase === "running" ? { owner_run: this.#run } : {}),
-      progress_code: progress.code,
-      progress_completed: progress.completed ?? null,
-      progress_total: progress.total ?? null,
-    });
-    this.#emit(entry, {
-      t: "request.progress",
-      ref: entry.ref,
-      seq: entry.record.seq,
-      progress,
-    });
+    return this.#transition(entry, (record) => {
+      if (terminal(record)) return;
+      if (
+        progress.code === "working" &&
+        record.progress_code === "prompt-attempted"
+      ) {
+        progress = { ...progress, code: "prompt-attempted" };
+      }
+      return {
+        state: progress.phase,
+        ...(progress.phase === "running" ? { owner_run: this.#run } : {}),
+        progress_code: progress.code,
+        progress_completed: progress.completed ?? null,
+        progress_total: progress.total ?? null,
+      };
+    }, () =>
+      this.#emit(entry, {
+        t: "request.progress",
+        ref: entry.ref,
+        seq: entry.record.seq,
+        progress,
+      }));
   }
   #snapshot(
     entry: Entry,
@@ -580,7 +730,29 @@ export class RequestCoordinator {
           "ref" in item ? item.ref : item,
           this.options.bootstrap,
         );
-        const record = this.options.receipts.get(keyOf(principal, ref));
+        const key = keyOf(principal, ref);
+        const id = identity(key);
+        if (this.#unknownWrites.has(id)) continue;
+        const record = this.options.receipts.get(key);
+        if (
+          !record && control.t === "request.resume" &&
+          this.options.receipts instanceof DurableStorageRequests
+        ) {
+          const admitting = this.#admissions.get(intentAdmissionKey(id));
+          if (admitting) {
+            // Don't send input-required while this exact intent may be about
+            // to become durable. Other items in this resume batch can proceed.
+            this.#track(admitting.then(async () => {
+              if (!this.#stopped && !recipient.lease.signal.aborted) {
+                await this.accept(principal, {
+                  t: "request.resume",
+                  items: [item as { ref: RequestRef; after: number }],
+                }, recipient);
+              }
+            }));
+            continue;
+          }
+        }
         const lease = control.t === "request.release"
           ? this.#leases.get(identity(keyOf(principal, ref)))?.get(recipient)
           : undefined;
@@ -638,7 +810,7 @@ export class RequestCoordinator {
             !entry.recipients.size && !terminal(record)
           ) {
             entry.controller.abort();
-            this.#transition(entry, { state: "released" });
+            await this.#transition(entry, { state: "released" });
           }
         } else if (control.t === "request.received") {
           if ("seq" in item && item.seq >= record.seq) {
@@ -664,18 +836,25 @@ export class RequestCoordinator {
       return;
     }
     const ref = requestRef(control.ref, this.options.bootstrap);
+    const key = keyOf(principal, ref);
+    const intentID = identity(key);
+    const workerBacked = this.options.receipts instanceof
+      DurableStorageRequests;
     let admission: { ready: Promise<void>; release(): void } | undefined;
+    let intent: typeof admission;
     let failureScope: { sessionID?: string; directory?: string } | undefined;
     try {
       const policy = this.options.registry.admissionPolicy(control.method);
-      const key = keyOf(principal, ref);
       const limit = this.options.policy.inputbytes;
       const selected = view?.selected;
       const target = { method: control.method, selected };
       const definitivelyBackground = policy &&
         requestLane(policy, target) === "background" &&
         !needsAdmissionScope(control.method, selected);
-      if (definitivelyBackground) {
+      const intentKey = intentAdmissionKey(intentID);
+      const pendingIntent = workerBacked && this.#admissions.has(intentKey);
+      if (workerBacked && policy) intent = this.#admission(intentKey);
+      if (definitivelyBackground && !pendingIntent) {
         this.#checkFreshBackgroundCapacity(key);
       }
       const prepared = this.options.registry.prepare(
@@ -690,24 +869,29 @@ export class RequestCoordinator {
         ...target,
         sessionID: prepared.scope.sessionID,
       });
-      if (lane === "background" && !definitivelyBackground) {
+      if (lane === "background" && !definitivelyBackground && !pendingIntent) {
         this.#checkFreshBackgroundCapacity(key);
       }
       const canonical = canonicalRequest(control.params);
       const size = new TextEncoder().encode(canonical).byteLength;
       if (lane === "background") {
         admitBackgroundRead(lane, size > limit);
-        this.#checkFreshBackgroundCapacity(key, size);
+        if (!pendingIntent) this.#checkFreshBackgroundCapacity(key, size);
       } else if (size >= MAX_CLIENT_FRAME_BYTES) {
         throw new ExecutionFailure({
           code: "request.payload-too-large",
           retry: "new-intent",
         });
       }
-      admission = this.#admission(principal, ref.clientID, lane);
+      // Take both tickets in ingress order. Fingerprints can overlap, but a
+      // duplicate cannot cross lanes before its original admission settles.
+      admission = this.#admission(
+        JSON.stringify([principal, ref.clientID, lane]),
+      );
       const [fingerprint] = await Promise.all([
         (this.options.fingerprint ?? requestFingerprint)(canonical),
         admission.ready,
+        intent?.ready,
       ]);
       if (this.#stopped) {
         throw new Error("Request coordinator is not admitting");
@@ -720,18 +904,23 @@ export class RequestCoordinator {
           (old.origin ?? undefined) !== ref.origin)
       ) throw new ExecutionFailure({ code: "request.conflict", retry: "none" });
       if (
-        lane === "background" &&
-        (!old || !terminal(old) && old.dispatched_at === null)
+        workerBacked && (!old || !terminal(old)) &&
+        prepared.execution.durability.kind === "unsupported"
       ) {
-        // Hashes overlap, including across senders sharing this budget.
-        const previous = this.#entries.get(identity(key));
-        const previousBytes = previous?.lane === "background"
-          ? previous.bytes
-          : 0;
+        throw new ExecutionFailure({ code: "request.policy", retry: "none" });
+      }
+      if (this.#unknownWrites.has(intentID)) return;
+      const retainsInput = !old || !terminal(old) && old.dispatched_at === null;
+      const previous = this.#entries.get(intentID);
+      const previousBytes = previous?.lane === "background"
+        ? previous.bytes
+        : 0;
+      const inputDelta = retainsInput ? size - previousBytes : 0;
+      if (lane === "background" && retainsInput) {
         admitBackgroundRead(
           lane,
           !old && this.#load.full(principal, this.options.policy.maxpending) ||
-            !this.#load.fits(principal, limit, size - previousBytes),
+            !this.#load.fits(principal, limit, inputDelta),
         );
       }
       const now = this.#now(),
@@ -740,7 +929,7 @@ export class RequestCoordinator {
         throw new ExecutionFailure({ code: "request.expired", retry: "none" });
       }
       const scope = prepared.scope;
-      const admitted = this.options.receipts.admit({
+      const record: RequestRecord = {
         ...key,
         window_id: ref.window,
         method: control.method,
@@ -770,7 +959,24 @@ export class RequestCoordinator {
         error_field: null,
         diagnostic_id: null,
         error_facts: null,
-      });
+      };
+      const durableAdmission = lane === "background" && workerBacked &&
+        prepared.execution.durability.kind !== "volatile";
+      // Both fresh admission and replacement input can grow the budget while
+      // another sender awaits its worker acknowledgement.
+      const reserveActive = durableAdmission && !old ? 1 : 0;
+      const reserveBytes = durableAdmission ? Math.max(0, inputDelta) : 0;
+      this.#load.adjust(principal, reserveActive, reserveBytes);
+      let admitted: { inserted: boolean; record: RequestRecord };
+      try {
+        const result = this.options.receipts.admit(record);
+        admitted = result instanceof Promise
+          ? await this.#track(result)
+          : result;
+      } finally {
+        this.#load.adjust(principal, -reserveActive, -reserveBytes);
+      }
+      if (this.#stopped) return;
       const entry = this.#entry(admitted.record, ref, prepared.execution, lane);
       if (entry.policy.kind === "native" && !terminal(entry.record)) {
         if (entry.record.dispatched_at === null) entry.prepared ??= prepared;
@@ -784,8 +990,10 @@ export class RequestCoordinator {
           ? 0
           : size,
       );
-      entry.recipients.set(recipient, ref);
-      this.#snapshot(entry, recipient, ref, !admitted.inserted);
+      if (!recipient.lease.signal.aborted) {
+        entry.recipients.set(recipient, ref);
+        this.#snapshot(entry, recipient, ref, !admitted.inserted);
+      }
       if (
         !entry.work &&
         (!terminal(entry.record) ||
@@ -801,6 +1009,11 @@ export class RequestCoordinator {
         );
       }
     } catch (cause) {
+      if (workerBacked && unknownReceiptWrite(cause)) {
+        this.#unknownWrites.add(intentID);
+        this.#failure(cause, control.method, failureScope, ref.origin);
+        return;
+      }
       recipient.send({
         t: "request.rejected",
         ref,
@@ -808,6 +1021,7 @@ export class RequestCoordinator {
       });
     } finally {
       admission?.release();
+      intent?.release();
     }
   }
   #checkFreshBackgroundCapacity(key: ReceiptKey, size = 1): void {
@@ -822,13 +1036,13 @@ export class RequestCoordinator {
       admitBackgroundRead("background", !this.options.receipts.get(key));
     }
   }
-  #admission(principal: string, clientID: string, lane: RequestLane) {
-    const key = JSON.stringify([principal, clientID, lane]);
+  #admission(key: string) {
     const ready = this.#admissions.get(key) ?? Promise.resolve();
     const released = Promise.withResolvers<void>();
     const tail = ready.then(() => released.promise);
     this.#admissions.set(key, tail);
-    // A failed hash may release early; it must not unlink its predecessor.
+    // Preflight or hashing can fail before the previous admission finishes. Don't
+    // let that early release unlink the predecessor from future requests.
     void tail.then(() => {
       if (this.#admissions.get(key) === tail) this.#admissions.delete(key);
     });
@@ -898,7 +1112,15 @@ export class RequestCoordinator {
     });
     return result;
   }
-  #execution(entry: Entry, queue?: string): RequestExecution {
+  #execution(
+    entry: Entry,
+    queue?: string,
+    recovering = false,
+  ): RequestExecution {
+    const workerBacked = this.options.receipts instanceof
+      DurableStorageRequests;
+    const awaitAck = (write: void | Promise<void>) =>
+      write && this.#awaitWrite(entry, write);
     return {
       principal: entry.record.principal,
       hasLiveWindow: this.#hasLiveWindow,
@@ -910,12 +1132,18 @@ export class RequestCoordinator {
       },
       pinInstance: (instanceID) => {
         entry.controller.signal.throwIfAborted();
-        if (entry.record.scope_instance === instanceID) return;
-        if (
-          entry.policy.kind !== "native" || entry.record.scope_instance ||
-          entry.record.dispatched_at !== null
-        ) throw new Error("Cannot change a native receipt's instance");
-        this.#checkpoint(entry, { scope_instance: instanceID });
+        const pinned = awaitAck(this.#checkpoint(entry, (record) => {
+          if (record.scope_instance === instanceID) return;
+          if (
+            entry.policy.kind !== "native" || record.scope_instance ||
+            record.dispatched_at !== null || terminal(record)
+          ) throw new Error("Cannot change a native receipt's instance");
+          return { scope_instance: instanceID };
+        }));
+        // Direct callers receive void. The durable port must be awaited before
+        // native preparation. The fence also sees a failed pin if one is ignored.
+        this.#detachWrite(entry, pinned);
+        return pinned;
       },
       key: {
         clientID: entry.ref.clientID,
@@ -929,16 +1157,20 @@ export class RequestCoordinator {
           : {}),
       },
       signal: entry.controller.signal,
-      progress: (value) => this.#progress(entry, value),
+      progress: (value) =>
+        this.#detachWrite(entry, this.#progress(entry, value)),
       wait: async <T>(ready: Promise<T>): Promise<T> => {
         if (entry.waiting++ === 0) {
           this.#yield(entry);
-          this.#progress(entry, {
-            phase: "waiting",
-            // Yielding I/O is not evidence that the backend is unavailable.
-            // Keep action-specific pending copy until actual liveness evidence.
-            code: "working",
-          });
+          this.#detachWrite(
+            entry,
+            this.#progress(entry, {
+              phase: "waiting",
+              // Yielding I/O is not evidence that the backend is unavailable.
+              // Keep action-specific pending copy until actual liveness evidence.
+              code: "working",
+            }),
+          );
         }
         try {
           return await ready;
@@ -949,21 +1181,29 @@ export class RequestCoordinator {
           ) {
             await this.#acquire(entry, queue);
             entry.controller.signal.throwIfAborted();
-            this.#progress(entry, { phase: "running", code: "working" });
+            await awaitAck(
+              this.#progress(entry, { phase: "running", code: "working" }),
+            );
           }
         }
       },
-      beforeEffect: () => {
+      beforeEffect: async () => {
         entry.controller.signal.throwIfAborted();
-        if (entry.record.dispatched_at === null) {
-          this.#checkpoint(entry, {
+        if (workerBacked && (recovering || entry.policy.kind !== "native")) {
+          throw new ExecutionFailure({ code: "request.policy", retry: "none" });
+        }
+        await awaitAck(this.#checkpoint(entry, (record) => {
+          entry.controller.signal.throwIfAborted();
+          if (terminal(record)) throw new ReceiptRace();
+          if (record.dispatched_at !== null) return;
+          return {
             dispatched_at: this.#now(),
             owner_run: this.#run,
-          });
-        }
-        return Promise.resolve();
+          };
+        }));
+        entry.controller.signal.throwIfAborted();
       },
-      checkpoint: (kind, receipt) => {
+      checkpoint: async (kind, receipt) => {
         if (!entry.policy.checkpoint) {
           throw new Error("Checkpoint encoder not registered");
         }
@@ -971,13 +1211,20 @@ export class RequestCoordinator {
         if (kind !== encoded.kind) {
           throw new TypeError("Checkpoint kind mismatch");
         }
-        this.#checkpoint(
+        await awaitAck(this.#checkpoint(
           entry,
-          this.#receipt(entry.policy.checkpoint(receipt)),
-        );
-        return Promise.resolve();
+          (record) =>
+            terminal(record)
+              ? undefined
+              : this.#receipt(entry.policy.checkpoint!(receipt)),
+        ));
+        entry.controller.signal.throwIfAborted();
       },
       local: (run, encode) => {
+        const receipts = this.options.receipts;
+        if (receipts instanceof DurableStorageRequests) {
+          throw new ExecutionFailure({ code: "request.policy", retry: "none" });
+        }
         if (
           entry.policy.kind !== "local" &&
           entry.policy.kind !== "prepared-local" &&
@@ -987,48 +1234,73 @@ export class RequestCoordinator {
         ) {
           throw new Error("Not a local execution");
         }
-        let next: RequestRecord | undefined;
-        const result = this.options.registry.context.store.write((tx) => {
-          const value = run(tx);
-          const receipt = encode(value);
-          if (
-            canonicalRequest(receipt) !==
-              canonicalRequest(
-                entry.policy.completion
-                  ? entry.policy.completion(receipt)
-                  : entry.policy.receipt(value, entry.record),
-              )
-          ) throw new Error("Receipt encoder mismatch");
-          next = this.options.receipts.transition(
-            entry.record,
-            entry.record.seq,
-            {
-              state: "succeeded",
-              ...this.#receipt(receipt),
-              updated_at: this.#now(),
-            },
+        const result = this.options.registry.context.directStore().write((tx) =>
+          completeLocalTransaction(
             tx,
-          );
-          return value;
-        });
-        this.#replaceRecord(entry, next!);
+            run,
+            encode,
+            (receipt, value) =>
+              entry.policy.completion
+                ? entry.policy.completion(receipt)
+                : entry.policy.receipt(value, entry.record),
+            (patch, scope) =>
+              receipts.transition(
+                entry.record,
+                entry.record.seq,
+                { ...patch, updated_at: this.#now() },
+                scope,
+              ),
+          )
+        );
+        this.#replaceRecord(entry, result.record);
         this.#observe(entry);
-        return result;
+        return result.value;
       },
+      ...(workerBacked && {
+        localCommand: <C extends LocalCommand>(command: C) =>
+          this.#completeCommand(entry, command),
+      }),
     };
+  }
+  async #completeCommand<C extends LocalCommand>(
+    entry: Entry,
+    command: C,
+  ): Promise<LocalCommandResult<C>> {
+    const durability = entry.policy.durability;
+    if (
+      durability.kind !== "named-completion" ||
+      durability.command !== command.name ||
+      !matchesLocalCommand(entry.record.method, command.name)
+    ) {
+      throw new ExecutionFailure({ code: "request.policy", retry: "none" });
+    }
+    const result = await this.#awaitWrite(
+      entry,
+      this.#writeReceipt(entry, async function completeEffect(durable, record) {
+        entry.controller.signal.throwIfAborted();
+        if (terminal(record)) throw new ReceiptRace();
+        const ack = await durable.complete(command, record, record.seq);
+        return { record: ack.record, value: ack };
+      }),
+    );
+    entry.controller.signal.throwIfAborted();
+    return result!;
   }
   #receipt(
     receipt: ReceiptData,
   ): Pick<RequestRecord, "receipt_kind" | "receipt_json"> {
-    // ReceiptData is feature-contributed. Runtime encoders are the registration's boundary.
-    const encoded: { kind: string; value: unknown } = receipt;
-    return {
-      receipt_kind: encoded.kind,
-      receipt_json: canonicalRequest(encoded.value),
-    };
+    return encodeReceiptFields(receipt);
   }
   #schedule(entry: Entry, recover: boolean, afterWake = false): void {
-    if (entry.work || this.#stopped || this.#storagePending.has(entry)) return;
+    if (
+      entry.work || this.#stopped || this.#storagePending.has(entry) ||
+      this.#unknownWrites.has(identity(entry.record))
+    ) return;
+    if (
+      this.options.receipts instanceof DurableStorageRequests &&
+      entry.policy.durability.kind === "unsupported"
+    ) return;
+    entry.writeFailure = undefined;
     if (entry.parked?.native && !afterWake) return;
     if (entry.target && !terminal(entry.record)) {
       if (
@@ -1053,6 +1325,7 @@ export class RequestCoordinator {
         entry.policy.priority !== "interrupt"
       ? JSON.stringify([entry.record.principal, scope])
       : undefined;
+    entry.queue = queue;
     const predecessor = order ? this.#nativeEffects.get(order) : undefined;
     // Reserve ready work in admission order, but never reserve a turn while
     // waiting for another effect's semantic ordering permission.
@@ -1078,20 +1351,23 @@ export class RequestCoordinator {
           this.#yield(entry);
           return;
         }
-        const execution = this.#execution(entry, queue);
+        const execution = this.#execution(entry, queue, recover);
         const started = this.#edge;
         entry.timer = setTimeout(() => {
           try {
-            if (this.#refresh(entry)) return;
+            if (!entry.writes && this.#refresh(entry)) return;
             if (!terminal(entry.record)) {
-              this.#progress(entry, {
-                phase: entry.record.dispatched_at === null
-                  ? "waiting"
-                  : "reconciling",
-                code: entry.record.dispatched_at === null
-                  ? "working"
-                  : "checking-outcome",
-              });
+              this.#detachWrite(
+                entry,
+                this.#progress(entry, {
+                  phase: entry.record.dispatched_at === null
+                    ? "waiting"
+                    : "reconciling",
+                  code: entry.record.dispatched_at === null
+                    ? "working"
+                    : "checking-outcome",
+                }),
+              );
             }
           } catch (error) {
             if (storageProblem(error)) this.#storagePending.add(entry);
@@ -1120,15 +1396,15 @@ export class RequestCoordinator {
                   },
                 });
               }
-              this.#progress(entry, recovered.progress);
+              await this.#progress(entry, recovered.progress);
               return;
             }
             if (recovered.state === "complete") {
-              this.#complete(entry, recovered.result);
+              await this.#complete(entry, recovered.result);
               return;
             }
             if (entry.policy.kind !== "read") {
-              this.#progress(entry, {
+              await this.#progress(entry, {
                 phase: "reconciling",
                 code: "checking-outcome",
               });
@@ -1136,7 +1412,10 @@ export class RequestCoordinator {
             }
           }
           if (!entry.prepared) {
-            this.#progress(entry, { phase: "waiting", code: "input-required" });
+            await this.#progress(entry, {
+              phase: "waiting",
+              code: "input-required",
+            });
             return;
           }
           if (
@@ -1147,21 +1426,32 @@ export class RequestCoordinator {
             return;
           }
           if (!terminal(entry.record)) {
-            this.#progress(entry, { phase: "running", code: "working" });
+            const running = this.#progress(entry, {
+              phase: "running",
+              code: "working",
+            });
+            if (running) await this.#awaitWrite(entry, running);
+            entry.controller.signal.throwIfAborted();
           }
           const result = await entry.prepared.run(
             execution,
             this.#lifetime(entry),
           );
+          if (entry.writes) await entry.writes;
+          if (entry.writeFailure) throw entry.writeFailure.cause;
           if (this.#stopped || entry.record.state === "released") return;
           if (
             (entry.policy.kind === "local" ||
               entry.policy.kind === "prepared-local") &&
             entry.record.state !== "succeeded"
           ) throw new Error("Local handler omitted atomic completion");
-          this.#complete(entry, result);
-        } catch (cause) {
+          await this.#complete(entry, result);
+        } catch (error) {
           if (this.#stopped || entry.record.state === "released") return;
+          this.#yield(entry);
+          if (entry.writes) await entry.writes;
+          const cause = entry.writeFailure?.cause ?? error;
+          if (cause instanceof ReceiptRace) return;
           const failure = () => this.#executionFailure(entry, cause);
           if (storageProblem(cause)) {
             // The durable state is authoritative. A failed commit is not a
@@ -1170,11 +1460,18 @@ export class RequestCoordinator {
             failure();
             return;
           }
+          if (unknownReceiptWrite(cause)) {
+            failure();
+            return;
+          }
           // A losing CAS is ownership evidence, never a failed user action.
           if (this.#refresh(entry)) return;
           if (entry.record.state === "succeeded") {
             if (!isCancellation(cause)) failure();
-            this.#progress(entry, { phase: "waiting", code: "publishing" });
+            await this.#progress(entry, {
+              phase: "waiting",
+              code: "publishing",
+            });
             return;
           }
           if (
@@ -1185,8 +1482,8 @@ export class RequestCoordinator {
             const unavailable = this.options.registry.nativeUnavailable(
               cause.harnessID,
             );
-            if (unavailable) this.#fail(entry, unavailable);
-            else this.#park(entry, cause.harnessID, started, true);
+            if (unavailable) await this.#fail(entry, unavailable);
+            else await this.#park(entry, cause.harnessID, started, true);
           } else if (
             cause instanceof OperationFailure &&
             cause.outcome === "unavailable" &&
@@ -1194,7 +1491,7 @@ export class RequestCoordinator {
               entry.policy.kind === "read")
           ) {
             failure();
-            this.#waitUnavailable(entry, cause, started);
+            await this.#waitUnavailable(entry, cause, started);
           } else if (
             entry.record.dispatched_at !== null && !recover &&
             entry.policy.reconcileUnknown &&
@@ -1206,9 +1503,9 @@ export class RequestCoordinator {
               cause instanceof RoutedHarnessFailure &&
               !this.options.registry.harnessConnected(cause.harnessID)
             ) {
-              this.#park(entry, cause.harnessID, started);
+              await this.#park(entry, cause.harnessID, started);
             } else {
-              this.#progress(entry, {
+              await this.#progress(entry, {
                 phase: "reconciling",
                 code: "checking-outcome",
               });
@@ -1220,12 +1517,12 @@ export class RequestCoordinator {
             !(cause instanceof OperationFailure && cause.outcome === "rejected")
           ) {
             if (!isCancellation(cause)) failure();
-            this.#progress(entry, {
+            await this.#progress(entry, {
               phase: "reconciling",
               code: "checking-outcome",
             });
           } else {
-            this.#fail(entry, cause);
+            await this.#fail(entry, cause);
           }
         } finally {
           this.#yield(entry);
@@ -1238,8 +1535,12 @@ export class RequestCoordinator {
         }
       },
     ).catch((error) => {
-      if (storageProblem(error)) this.#storagePending.add(entry);
-      else throw error;
+      if (
+        storageProblem(error) || unknownReceiptWrite(error) ||
+        error instanceof ReceiptRace
+      ) {
+        this.#writeProblem(entry, error);
+      } else throw error;
     });
     entry.work = work;
     this.#jobs.add(work);
@@ -1270,22 +1571,22 @@ export class RequestCoordinator {
       directory: entry.record.scope_directory ?? undefined,
     }, entry.ref.origin);
   }
-  #fail(entry: Entry, cause: unknown): void {
+  #fail(entry: Entry, cause: unknown): void | Promise<void> {
     const published = this.#executionFailure(entry, cause);
-    this.#transition(entry, {
+    return this.#transition(entry, {
       state: "failed",
       error_code: published.code,
       error_retry: published.retry,
       error_field: published.field ?? null,
       diagnostic_id: published.diagnosticID,
       error_facts: JSON.stringify(published.facts),
-    });
-    this.#emit(entry, {
-      t: "request.result",
-      ref: entry.ref,
-      seq: entry.record.seq,
-      outcome: { ok: false, error: published },
-    });
+    }, () =>
+      this.#emit(entry, {
+        t: "request.result",
+        ref: entry.ref,
+        seq: entry.record.seq,
+        outcome: { ok: false, error: published },
+      }));
   }
   #targetHead(target: string): Entry | undefined {
     return this.#targets.get(target)?.values().next().value;
@@ -1301,14 +1602,18 @@ export class RequestCoordinator {
     const next = wasFirst ? this.#targetHead(target) : undefined;
     if (next) this.#schedule(next, false);
   }
-  #complete(entry: Entry, result: unknown): void {
+  async #complete(entry: Entry, result: unknown): Promise<void> {
     if (!terminal(entry.record)) {
-      const receipt = entry.policy.receipt(result, entry.record);
-      this.#transition(entry, {
-        state: "succeeded",
-        ...(receipt ? this.#receipt(receipt) : {}),
+      const completed = this.#transition(entry, (record) => {
+        const receipt = entry.policy.receipt(result, record);
+        return {
+          state: "succeeded",
+          ...(receipt ? this.#receipt(receipt) : {}),
+        };
       });
+      if (completed) await this.#awaitWrite(entry, completed);
     }
+    if (entry.record.state !== "succeeded" || this.#stopped) return;
     const taskProjection = entry.policy.taskProjection?.(entry.record);
     const outcome = {
       ok: true as const,
@@ -1419,7 +1724,10 @@ export class RequestCoordinator {
   storageRecovered(): void {
     if (this.#stopped) return;
     for (const entry of [...this.#storagePending]) {
-      if (entry.work) continue;
+      if (
+        entry.work || entry.writes ||
+        this.#unknownWrites.has(identity(entry.record))
+      ) continue;
       try {
         const current = this.options.receipts.get(entry.record);
         if (!current) {
@@ -1449,10 +1757,12 @@ export class RequestCoordinator {
       this.#retire(entry);
     }
   }
-  maintenance(): number {
+  maintenance(): number | Promise<number> {
+    if (this.#stopped) return 0;
+    if (this.#sweep) return this.#sweep;
     // The recovery edge may arrive while a job is still unwinding, or a
     // receipt read can fail without producing another availability edge.
-    if (!this.options.registry.context.store.availability.status().degraded) {
+    if (!this.options.registry.availability.status().degraded) {
       this.storageRecovered();
     }
     const now = this.#now(), limit = this.options.policy.sweepbatch;
@@ -1470,7 +1780,12 @@ export class RequestCoordinator {
         this.#retire(entry);
       }
     }
-    return this.options.receipts.sweep(now, limit);
+    const swept = this.options.receipts.sweep(now, limit);
+    if (!(swept instanceof Promise)) return swept;
+    this.#sweep = this.#track(swept.finally(() => {
+      this.#sweep = undefined;
+    }));
+    return this.#sweep;
   }
   async stop(): Promise<void> {
     this.#stopped = true;
@@ -1482,19 +1797,26 @@ export class RequestCoordinator {
     for (const entry of this.#entries.values()) {
       clearTimeout(entry.timer);
       entry.recipients.clear();
+      entry.controller.abort();
+    }
+    await this.idle();
+    for (const entry of this.#entries.values()) {
       if (!terminal(entry.record) && entry.record.dispatched_at !== null) {
+        if (this.#unknownWrites.has(identity(entry.record))) continue;
         try {
-          this.#transition(entry, {
+          entry.writeFailure = undefined;
+          await this.#transition(entry, {
             state: "reconciling",
             progress_code: "checking-outcome",
           });
         } catch (error) {
-          if (!storageProblem(error)) throw error;
+          if (
+            !storageProblem(error) && !unknownReceiptWrite(error) &&
+            !(error instanceof ReceiptRace)
+          ) throw error;
         }
       }
-      entry.controller.abort();
     }
-    await this.idle();
     this.#entries.clear();
     this.#load.clear();
     this.#targets.clear();
@@ -1502,6 +1824,7 @@ export class RequestCoordinator {
     this.#ready.clear();
     this.#operations.clear();
     this.#storagePending.clear();
+    this.#unknownWrites.clear();
     this.#resultBytes = 0;
   }
 }

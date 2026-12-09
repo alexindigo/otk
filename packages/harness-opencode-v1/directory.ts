@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { ContentSession } from "@otk/protocol";
-import type { SessionIdentity } from "@otk/harness";
+import { isSessionNotFound, type SessionIdentity } from "@otk/harness";
 import { opencodeV1SessionID as ids } from "./ids.ts";
-import { HttpFailure, NativeRequestFailure } from "./client.ts";
 
 /** One directory resolution contract for every native capability. */
 export interface Directory {
@@ -49,11 +48,7 @@ export function sessionDirectory(
           });
         } catch (error) {
           signal?.throwIfAborted();
-          if (
-            !(error instanceof NativeRequestFailure &&
-              error.original instanceof HttpFailure &&
-              error.original.status === 404)
-          ) throw error;
+          if (!isSessionNotFound(error)) throw error;
         }
       }
       return result;

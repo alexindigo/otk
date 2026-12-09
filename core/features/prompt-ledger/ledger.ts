@@ -35,16 +35,21 @@ import {
 } from "@otk/protocol";
 import {
   type BranchScope,
+  type DurableStore,
   type LedgerRow,
+  PromptLedgerFiles,
+  PromptLedgerReads,
   PromptLedgerStore,
+  type StoreQueries,
   type StoreWrite,
+  type WriterPublication,
 } from "@otk/store";
 import type { IndexStore } from "../../index/store.ts";
+import { claimProvenSession } from "../../index/ownership.ts";
 import type { RequestCoordinator } from "../../requests/coordinator.ts";
 import {
   localExecution,
   localWrite,
-  metadataReceipt,
   readExecution,
 } from "../../requests/policies.ts";
 import type { FrameSource } from "../../ws/connections.ts";
@@ -76,9 +81,28 @@ import {
   type ProjectionFacts,
   stoppedBeforeStart,
 } from "./projection.ts";
+import { enqueued, recalled, retried } from "./receipts.ts";
+import {
+  promptAdmission,
+  type PromptChange,
+  type PromptFact,
+  promptIdentityConflict,
+  recalledAlready,
+  samePromptGeneration,
+} from "./writes.ts";
+import type { ApplicationWrite } from "../../storage/durable-commands.ts";
 
 type Row = LedgerRow<LedgerState>;
 type LedgerChanges = Pick<OutboxFrame, "settled" | "rejection">;
+type PromptLedgerDurable =
+  & Pick<
+    DurableStore<
+      ApplicationWrite,
+      { promptLedger: PromptLedgerReads<LedgerState> }
+    >,
+    "read" | "execute"
+  >
+  & { statePath: string };
 
 export function retainedOutboxRejection(
   failure: OperationFailure,
@@ -93,42 +117,6 @@ export function retainedOutboxRejection(
   };
 }
 
-const phases = new Set<unknown>([
-  "admitted",
-  "waiting",
-  "handed",
-  "accepted",
-  "started",
-  "settled",
-  "withdrawn",
-  "unknown",
-]);
-const enqueued = metadataReceipt("prompt-outbox-enqueued", (value) => {
-  const row = object(value);
-  const state = object(row.state);
-  if (!phases.has(state.phase)) throw new TypeError("Invalid ledger receipt");
-  return {
-    messageID: text(row, "messageID")!,
-    state: state as unknown as LedgerState,
-  };
-});
-const recalled = metadataReceipt("prompt-outbox-recalled", (value) => {
-  const row = object(value);
-  if (typeof row.recalled !== "boolean") {
-    throw new TypeError("Invalid recall receipt");
-  }
-  return { recalled: row.recalled };
-});
-const retried = metadataReceipt("prompt-outbox-retried", (value) => {
-  const row = object(value);
-  if (typeof row.queued !== "boolean") {
-    throw new TypeError("Invalid resend receipt");
-  }
-  const messageID = text(row, "messageID", true);
-  return messageID === undefined
-    ? { queued: row.queued }
-    : { queued: row.queued, messageID };
-});
 function identity(p: Record<string, unknown>): OutboxID {
   const messageID = text(p, "messageID")!;
   if (!/^msg_[a-zA-Z0-9]{20,40}$/.test(messageID)) {
@@ -364,7 +352,13 @@ export function failureFact(
  * holds custody; the scheduler decides; adapters only report facts. The sets
  * below track work in flight, never the prompt or its state. */
 export class PromptLedger implements FrameSource {
-  readonly #store: PromptLedgerStore<LedgerState>;
+  static readProjection(queries: StoreQueries, statePath: string) {
+    return new PromptLedgerReads<LedgerState>(queries, statePath);
+  }
+
+  readonly #store: PromptLedgerReads<LedgerState>;
+  readonly #legacy?: PromptLedgerStore<LedgerState>;
+  readonly #files?: PromptLedgerFiles;
   readonly #stop = new AbortController();
   readonly #sessions = new Set<string>();
   readonly #listeners = new Set<
@@ -385,15 +379,35 @@ export class PromptLedger implements FrameSource {
   readonly #unlisten: (() => void)[] = [];
   #lane?: RequestCoordinator;
   #principal = "local";
+  #writeSuspended = false;
+
+  static async openDurable(
+    rpc: RpcRegistry,
+    index: IndexStore,
+    durable: PromptLedgerDurable,
+    diagnostic: (cause: unknown) => void,
+    preserveBranch?: PreservePromptBranch,
+  ): Promise<PromptLedger> {
+    await durable.execute({ name: "promptLedger.recover", input: undefined });
+    return new PromptLedger(rpc, index, diagnostic, preserveBranch, durable);
+  }
 
   constructor(
     readonly rpc: RpcRegistry,
     readonly index: IndexStore,
     readonly diagnostic: (cause: unknown) => void = console.error,
     readonly preserveBranch?: PreservePromptBranch,
+    private readonly durable?: PromptLedgerDurable,
   ) {
-    this.#store = new PromptLedgerStore<LedgerState>(rpc.context.store);
-    this.#store.recoverInterrupted();
+    if (durable) {
+      this.#store = durable.read.promptLedger;
+      this.#files = new PromptLedgerFiles(durable.statePath);
+    } else {
+      this.#store = this.#legacy = new PromptLedgerStore<LedgerState>(
+        rpc.context.directStore(),
+      );
+      this.#legacy.recoverInterrupted();
+    }
     for (const id of this.#store.sessions()) this.#sessions.add(id);
     // Level-triggered: every session fact re-runs the decision.
     this.#unlisten.push(index.observe((entry, previous, delta) => {
@@ -467,6 +481,7 @@ export class PromptLedger implements FrameSource {
     for (const id of this.#sessions) this.#pulse(id);
   }
   storageRecovered(): void {
+    this.#writeSuspended = false;
     for (const id of this.#sessions) this.#pulse(id);
   }
   close(): void {
@@ -483,7 +498,10 @@ export class PromptLedger implements FrameSource {
     const delivery = this.#delivery(sessionID);
     const found = contentFact(event, delivery);
     const row = found && this.#store.get(sessionID, found.messageID);
-    if (found && row) this.#apply(row, found.fact);
+    if (found && row) {
+      const writing = this.#apply(row, found.fact, undefined, undefined, true);
+      if (typeof writing !== "boolean") void writing.catch(this.diagnostic);
+    }
     const inboxChanged = event.op === "message.remove" ||
       event.op === "message.upsert" && event.message.role === "user";
     // Only a native inbox can hold work ahead of a selection change.
@@ -596,10 +614,13 @@ export class PromptLedger implements FrameSource {
   }
 
   register(): void {
-    const rpc = this.rpc, db = this.#store.db;
+    const rpc = this.rpc;
     rpc.register("session.outbox.enqueue", {
       legacyCapability: "prompt",
-      execution: localExecution(scope, enqueued),
+      execution: {
+        ...localExecution(scope, enqueued),
+        durable: "session.outbox.enqueue",
+      },
       params: ledgerInput,
       handler: async (ctx, input) => {
         const target = ctx.sessionTarget(input.sessionID);
@@ -623,11 +644,17 @@ export class PromptLedger implements FrameSource {
             ctx.execution?.signal,
           );
           const rows = await (ctx.execution?.wait?.(reading) ?? reading);
+          const witness = rows.find((row) => row.id === input.sessionID);
+          const claim = witness &&
+            claimProvenSession(
+              target.sessionAdmission,
+              witness.id,
+              witness.parentID,
+            );
           if (
-            !rows.some((row) =>
-              row.id === input.sessionID &&
-              target.sessionAdmission!.claim(row.id, row.parentID)
-            )
+            !(typeof claim === "object"
+              ? await (ctx.execution?.wait?.(claim) ?? claim)
+              : claim)
           ) {
             throw new HarnessError("session", "That session is not available.");
           }
@@ -641,26 +668,46 @@ export class PromptLedger implements FrameSource {
           principal: ctx.execution?.principal ?? this.#principal,
           profile: await sha256(branchScope.profile),
         };
+        const admission = {
+          ...scope(input),
+          messageID: input.messageID,
+          intent:
+            kind === "prompt" && (input as OutboxPrompt).delivery === "steer"
+              ? "steer" as const
+              : "queue" as const,
+          kind,
+          createdAt: Date.now(),
+          payload,
+          fingerprint,
+          branchScope: owner,
+          consentBoundary: branchConsent,
+          afterRecall,
+        };
+        if (this.durable) {
+          try {
+            return (await ctx.execution!.localCommand!({
+              name: "session.outbox.enqueue",
+              input: admission,
+            })).value;
+          } catch (cause) {
+            if (
+              cause instanceof Error && cause.name === "WriterRejected" &&
+              cause.message === promptIdentityConflict
+            ) {
+              throw new HarnessError(
+                "request.conflict",
+                promptIdentityConflict,
+              );
+            }
+            throw cause;
+          }
+        }
         return localWrite(ctx, (tx) => {
-          const state = this.#store.admit({
-            ...scope(input),
-            messageID: input.messageID,
-            intent:
-              kind === "prompt" && (input as OutboxPrompt).delivery === "steer"
-                ? "steer"
-                : "queue",
-            kind,
-            createdAt: Date.now(),
-            payload,
-            fingerprint,
-            branchScope: owner,
-            consentBoundary: branchConsent,
-            afterRecall,
-          }, tx);
+          const state = this.#legacy!.admit(admission, tx);
           if (!state) {
             throw new HarnessError(
               "request.conflict",
-              "That prompt identity already has different input.",
+              promptIdentityConflict,
             );
           }
           this.#after(tx, input.sessionID);
@@ -673,18 +720,26 @@ export class PromptLedger implements FrameSource {
       params(p) {
         return { ...identity(p), boundary: text(p, "boundary")! };
       },
-      execution: localExecution(scope, retried),
+      execution: {
+        ...localExecution(scope, retried),
+        durable: "session.outbox.consent",
+      },
       handler: (ctx, target) =>
-        localWrite(ctx, (tx) => {
-          const row = this.#store.get(target.sessionID, target.messageID);
-          const queued = !!row &&
-            row.blockedBoundary === target.boundary &&
-            this.#write(row, { type: "requeue" }, tx, {
-              expect: target.boundary,
-            });
-          if (queued) this.#after(tx, target.sessionID);
-          return { queued };
-        }, retried),
+        this.durable
+          ? ctx.execution!.localCommand!({
+            name: "session.outbox.consent",
+            input: target,
+          }).then(({ value }) => value)
+          : localWrite(ctx, (tx) => {
+            const row = this.#store.get(target.sessionID, target.messageID);
+            const queued = !!row &&
+              row.blockedBoundary === target.boundary &&
+              this.#write(row, { type: "requeue" }, tx, {
+                expect: target.boundary,
+              });
+            if (queued) this.#after(tx, target.sessionID);
+            return { queued };
+          }, retried),
     });
     rpc.register("session.outbox.input", {
       legacyCapability: "prompt",
@@ -738,16 +793,45 @@ export class PromptLedger implements FrameSource {
           messages: [...new Set([target.messageID, ...additional])],
         };
       },
-      execution: localExecution(scope, recalled),
+      execution: {
+        ...localExecution(scope, recalled),
+        durable: "session.outbox.recall",
+      },
       handler: async (ctx, target) => {
         const rows = () =>
           target.messages.flatMap((messageID) => {
             const row = this.#store.get(target.sessionID, messageID);
             return row ? [row] : [];
           });
-        const recalledAlready = (row: Row) =>
-          row.state.phase === "withdrawn" && row.state.by !== "discard";
         let current = rows();
+        if (this.durable) {
+          const pending =
+            current.length === 1 && target.messages.length === 1 &&
+              current[0].state.phase === "accepted" &&
+              this.#recallable(current[0])
+              ? current[0]
+              : undefined;
+          const read = pending && this.#nativeWithdrawal(pending);
+          const fact = read
+            ? await (ctx.execution?.wait?.(read) ?? read)
+            : undefined;
+          return (await ctx.execution!.localCommand!({
+            name: "session.outbox.recall",
+            input: {
+              sessionID: target.sessionID,
+              messages: target.messages,
+              idle: this.#idle(target.sessionID),
+              ...(pending && fact &&
+                {
+                  native: {
+                    expected: promptAdmission(pending),
+                    fact,
+                    generationOnly: true,
+                  },
+                }),
+            },
+          })).value;
+        }
         if (current.length !== target.messages.length) {
           return { recalled: false };
         }
@@ -794,7 +878,10 @@ export class PromptLedger implements FrameSource {
     rpc.register("session.outbox.retry", {
       legacyCapability: "prompt",
       params: identity,
-      execution: localExecution(scope, retried),
+      execution: {
+        ...localExecution(scope, retried),
+        durable: "session.outbox.retry",
+      },
       handler: async (ctx, target) => {
         const row = this.#store.get(target.sessionID, target.messageID);
         if (!row?.payloadRef || !this.#resendable(row)) {
@@ -806,25 +893,41 @@ export class PromptLedger implements FrameSource {
         const input = { ...this.#unpack(row), messageID };
         const payload = canonicalRequest(input);
         const fingerprint = await requestFingerprint(payload);
+        const admission = {
+          sessionID: target.sessionID,
+          messageID,
+          intent: row.intent,
+          kind: row.kind,
+          createdAt: Date.now(),
+          payload,
+          fingerprint,
+          linkedTo: row.messageID,
+        };
+        if (this.durable) {
+          return (await ctx.execution!.localCommand!({
+            name: "session.outbox.retry",
+            input: {
+              expected: promptAdmission(row),
+              input: admission,
+              facts: {
+                idle: this.#idle(target.sessionID),
+                checkable: this.#supportsExactCheck(target.sessionID),
+              },
+            },
+          })).value;
+        }
         return localWrite(ctx, (tx) => {
           const current = this.#store.get(target.sessionID, target.messageID);
           if (!current || !this.#resendable(current)) return { queued: false };
-          this.#store.admit({
-            sessionID: target.sessionID,
-            messageID,
-            intent: row.intent,
-            kind: row.kind,
-            createdAt: Date.now(),
-            payload,
-            fingerprint,
-            linkedTo: row.messageID,
-          }, tx);
+          this.#legacy!.admit(admission, tx);
           this.#after(tx, target.sessionID);
           return { queued: true, messageID };
         }, retried);
       },
     });
-    if (db.availability.status().degraded) this.storageRecovered();
+    if (this.#legacy?.db.availability.status().degraded) {
+      this.storageRecovered();
+    }
   }
 
   /** Retire dispatch eligibility before the native abort can publish idle,
@@ -833,12 +936,17 @@ export class PromptLedger implements FrameSource {
    * session's own native effect, so it does not take the ledger lane. */
   async stopPending(id: string): Promise<void> {
     const stop = { type: "stopped", reason: stoppedBeforeStart } as const;
-    this.#store.db.write((tx) => {
-      for (const row of this.#store.live(id)) {
-        if (ledgerLocal(row.state)) this.#write(row, stop, tx);
-      }
-      this.#after(tx, id);
-    });
+    if (this.durable) {
+      await this.durable.execute({
+        name: "promptLedger.stop",
+        input: { sessionID: id },
+      });
+    } else {this.#legacy!.db.write((tx) => {
+        for (const row of this.#store.live(id)) {
+          if (ledgerLocal(row.state)) this.#write(row, stop, tx);
+        }
+        this.#after(tx, id);
+      });}
     for (const row of this.#store.live(id)) {
       if (row.state.phase === "accepted" && this.#recallable(row)) {
         await this.#withdrawNative(row, stop, false);
@@ -869,6 +977,22 @@ export class PromptLedger implements FrameSource {
     cancelled: LedgerFact = { type: "withdrawn", by: "native-cancel" },
     lane = true,
   ): Promise<void> {
+    const fact = await this.#nativeWithdrawal(row, cancelled, lane);
+    if (!fact) return;
+    const latest = this.#store.get(row.sessionID, row.messageID);
+    if (
+      latest &&
+      (!this.durable || samePromptGeneration(promptAdmission(row), latest))
+    ) {
+      await this.#apply(latest, fact, undefined, undefined, true);
+    }
+  }
+
+  async #nativeWithdrawal(
+    row: Row,
+    cancelled: LedgerFact = { type: "withdrawn", by: "native-cancel" },
+    lane = true,
+  ): Promise<LedgerFact | undefined> {
     const target = this.rpc.context.sessionTarget(row.sessionID);
     const port = capability(target, "prompt");
     if (!port.withdraw) return;
@@ -881,14 +1005,12 @@ export class PromptLedger implements FrameSource {
         withdraw,
       )
       : await withdraw();
-    const latest = this.#store.get(row.sessionID, row.messageID);
-    if (!latest) return;
     if (receipt.state === "withdrawn" || receipt.state === "absent") {
       // Absent after a definite native admission is the same cancellation:
       // the input is neither pending nor in history.
-      this.#apply(latest, cancelled);
+      return cancelled;
     } else if (receipt.state === "started") {
-      this.#apply(latest, { type: "started", evidence: "native-promotion" });
+      return { type: "started", evidence: "native-promotion" };
     }
   }
   #idle(id: string): boolean {
@@ -896,7 +1018,7 @@ export class PromptLedger implements FrameSource {
       nativeIdle(this.index.getMetadata(id));
   }
   #after(tx: StoreWrite, id: string, settled?: OutboxFrame["settled"]): void {
-    this.#store.db.afterCommit(tx, () => {
+    this.#legacy!.db.afterCommit(tx, () => {
       this.#publish(id, settled ? { settled } : undefined);
       this.#pulse(id);
     });
@@ -920,7 +1042,7 @@ export class PromptLedger implements FrameSource {
   ): boolean {
     const next = ledgerTransition(row.state, fact);
     if (same(next, row.state) && !boundary?.bind) return false;
-    return this.#store.apply(row, next, {
+    return this.#legacy!.apply(row, next, {
       release: ledgerFinal(next),
       ...boundary,
     }, tx);
@@ -932,8 +1054,33 @@ export class PromptLedger implements FrameSource {
     fact: LedgerFact,
     rejection?: PublicFailure,
     boundary?: { bind: string },
-  ): boolean {
+    generationOnly?: boolean,
+  ): boolean | Promise<boolean> {
     const next = ledgerTransition(row.state, fact);
+    if (this.durable) {
+      if (this.#writeSuspended) return false;
+      if (!generationOnly && same(next, row.state) && !boundary?.bind) {
+        return false;
+      }
+      const input: PromptFact = {
+        expected: promptAdmission(row),
+        fact,
+        bind: boundary?.bind,
+        generationOnly,
+        rejection,
+      };
+      return this.durable.execute({ name: "promptLedger.fact", input }).then(
+        ({ value }) => !!value,
+        (cause: unknown) => {
+          // A missing ack fences this writer generation. Do not spin the
+          // level-triggered scheduler against the pinned older view.
+          if (cause instanceof Error && cause.name === "WriterUnavailable") {
+            this.#writeSuspended = true;
+          }
+          throw cause;
+        },
+      );
+    }
     if (!this.#write(row, fact, undefined, boundary)) return false;
     // A record moving forward can release the next one; a hold cannot.
     if (fact.type !== "hold" && fact.type !== "deferred") {
@@ -957,6 +1104,47 @@ export class PromptLedger implements FrameSource {
         : undefined,
     );
     return true;
+  }
+
+  /** Called by DurableStore.apply on the read-visibility edge, even if the
+   * originating request was cancelled after dispatch. */
+  applyAcknowledged(publication: WriterPublication<ApplicationWrite>): void {
+    let change: PromptChange | undefined;
+    switch (publication.name) {
+      case "session.outbox.enqueue":
+      case "session.outbox.consent":
+      case "session.outbox.recall":
+      case "session.outbox.retry":
+        change = publication.value.change;
+        break;
+      case "promptLedger.fact":
+      case "promptLedger.stop":
+        change = publication.value;
+        break;
+      default:
+        return;
+    }
+    if (!change) return;
+    const { sessionID, released, states = [], rejection, pulse } = change;
+    for (const ref of released ?? []) {
+      void this.#files!.removeAcknowledged(ref).catch(this.diagnostic);
+    }
+    if (this.#stop.signal.aborted) return;
+    for (const { messageID, state } of states) {
+      if (state.phase !== "started") continue;
+      const shown = this.#started.get(sessionID) ?? new Set<string>();
+      shown.add(messageID);
+      this.#started.set(sessionID, shown);
+    }
+    const settled = states.filter(({ state }) =>
+      state.phase === "withdrawn" ||
+      state.phase === "settled" && state.result === "ok"
+    );
+    this.#publish(
+      sessionID,
+      settled.length ? { settled } : rejection ? { rejection } : undefined,
+    );
+    if (pulse) this.#pulse(sessionID);
   }
 
   #sameObservation(row: Row): boolean {
@@ -987,7 +1175,7 @@ export class PromptLedger implements FrameSource {
     current.throwIfAborted();
     if (row) {
       if (!this.#sameObservation(row)) return { state: "unavailable" };
-      this.#observed(row, evidence);
+      await this.#observed(row, evidence);
     } else if (this.#store.get(id.sessionID, id.messageID)) {
       return { state: "unavailable" };
     }
@@ -996,12 +1184,15 @@ export class PromptLedger implements FrameSource {
 
   /** Exact native evidence for one record. Unsupported or unavailable reads
    * never count as absence. */
-  #observed(row: Row, evidence: PromptEvidence): void {
+  #observed(
+    row: Row,
+    evidence: PromptEvidence,
+  ): boolean | Promise<boolean> | undefined {
     if (evidence.state === "absent") {
-      this.#apply(row, { type: "refused", reason: nativePromptAbsent });
+      return this.#apply(row, { type: "refused", reason: nativePromptAbsent });
     } else if (evidence.state === "present") {
       const { receipt } = evidence;
-      this.#apply(
+      return this.#apply(
         row,
         receipt.state === "started"
           ? { type: "started", evidence: "native-promotion" }
@@ -1080,7 +1271,7 @@ export class PromptLedger implements FrameSource {
     // land, and an admitted item can be racing promotion. Only an explicit
     // Check send concludes it.
     if (evidence.state === "absent") return;
-    this.#observed(row, evidence);
+    await this.#observed(row, evidence);
   }
 
   async #observeLegacyHistory(row: Row, target: SessionTarget) {
@@ -1105,13 +1296,15 @@ export class PromptLedger implements FrameSource {
     } while (!found && before);
     if (!this.#sameObservation(row)) return;
     if (replied) {
-      this.#apply(row, { type: "started", evidence: "native-reply" });
+      await this.#apply(row, { type: "started", evidence: "native-reply" });
     } else if (found) {
-      if (this.#apply(row, { type: "admitted", evidence: "native-history" })) {
+      if (
+        await this.#apply(row, { type: "admitted", evidence: "native-history" })
+      ) {
         this.#pulse(id);
       }
     } else if (row.state.phase === "unknown" && wasIdle && this.#idle(id)) {
-      this.#apply(row, { type: "lost", evidence: "not-in-history" });
+      await this.#apply(row, { type: "lost", evidence: "not-in-history" });
     }
   }
 
@@ -1157,7 +1350,7 @@ export class PromptLedger implements FrameSource {
     }
     if (verdict.kind === "retired") {
       if (
-        this.#apply(current!, {
+        await this.#apply(current!, {
           type: "refused",
           reason: "The staged conversation is no longer active.",
         })
@@ -1165,14 +1358,22 @@ export class PromptLedger implements FrameSource {
       return;
     }
     if (current!.blockedBoundary !== verdict.boundary) {
-      this.#apply(current!, { type: "hold", reason: "consent" }, undefined, {
-        bind: verdict.boundary,
-      });
+      await this.#apply(
+        current!,
+        { type: "hold", reason: "consent" },
+        undefined,
+        {
+          bind: verdict.boundary,
+        },
+      );
     }
   }
 
   #pulse(id: string): void {
-    if (!this.#lane || !this.#sessions.has(id) || this.#stop.signal.aborted) {
+    if (
+      !this.#lane || this.#writeSuspended || !this.#sessions.has(id) ||
+      this.#stop.signal.aborted
+    ) {
       return;
     }
     if (this.#runs.has(id)) {
@@ -1240,7 +1441,11 @@ export class PromptLedger implements FrameSource {
         !!target && target.available !== false,
       );
       if (decision.kind === "hold") {
-        this.#apply(row, { type: "hold", reason: decision.reason });
+        const writing = this.#apply(row, {
+          type: "hold",
+          reason: decision.reason,
+        });
+        if (typeof writing !== "boolean") await writing;
       } else if (decision.kind === "hand" && target) {
         // Waiting is not work: behind the session's operation in flight (a
         // compaction, a revert) hold with that reason; the next session fact
@@ -1250,7 +1455,11 @@ export class PromptLedger implements FrameSource {
         // running shell names that reason instead of looking received.
         if (this.#handing.has(id)) continue;
         if (this.#lane?.sessionEffectPending(this.#principal, id)) {
-          this.#apply(row, { type: "hold", reason: "session-operation" });
+          const writing = this.#apply(row, {
+            type: "hold",
+            reason: "session-operation",
+          });
+          if (typeof writing !== "boolean") await writing;
           continue;
         }
         this.#handing.add(id);
@@ -1274,11 +1483,18 @@ export class PromptLedger implements FrameSource {
     delivery: PromptDeliveryCapability,
   ): Promise<void> {
     const signal = this.#stop.signal, id = row.sessionID;
+    const instance = this.index.projectInstance(id);
+    const generation = this.#generations.get(instance);
+    const sameTarget = () =>
+      this.index.projectInstance(id) === instance &&
+      this.#generations.get(instance) === generation &&
+      target.sessionAdmission?.active() !== false;
     const reads = this.rpc.context.sessionReads.for(target);
-    const decide = () => {
+    const decide = (replace?: Row) => {
       const rows = this.#store.live(id);
       const position = rows.findIndex((r) => r.messageID === row.messageID);
       if (position < 0) return { kind: "none" } as const;
+      if (replace) rows[position] = replace;
       return this.#decide(id, rows, position, target.available !== false);
     };
     await this.#lane!.sessionEffect(
@@ -1286,7 +1502,7 @@ export class PromptLedger implements FrameSource {
       id,
       signal,
       async (wait) => {
-        if (decide().kind !== "hand") return;
+        if (decide().kind !== "hand" || this.durable && !sameTarget()) return;
         const before = this.#store.get(id, row.messageID);
         if (!before || !sameBranchAdmission(row, before)) return;
         // Only a prompt continues a staged conversation; commands and shell
@@ -1294,13 +1510,45 @@ export class PromptLedger implements FrameSource {
         const checked = before.kind === "prompt"
           ? await this.#checkBranch(before, target, wait, signal)
           : { boundary: null };
-        if (!checked || decide().kind !== "hand") return;
+        if (
+          !checked || decide().kind !== "hand" || this.durable && !sameTarget()
+        ) return;
         const current = this.#store.get(id, row.messageID)!;
         if (!sameBranchAdmission(before, current)) return;
-        if (!this.#apply(current, { type: "handoff" })) return;
+        const writing = this.#apply(current, { type: "handoff" });
+        if (!(typeof writing === "boolean" ? writing : await wait(writing))) {
+          return;
+        }
+        signal.throwIfAborted();
+        const handed = this.#store.get(id, row.messageID);
+        if (this.durable) {
+          if (
+            !samePromptGeneration(promptAdmission(current), handed) ||
+            handed.state.phase !== "handed" ||
+            handed.state.evidence !== "in-flight"
+          ) return;
+          const decision = decide(current);
+          if (
+            !sameTarget() || decision.kind !== "hand" || decision.mode !== mode
+          ) {
+            // Known no native attempt: requeue only after acknowledged deferral.
+            await wait(
+              Promise.resolve(
+                this.#apply(handed, {
+                  type: "deferred",
+                  reason: !sameTarget()
+                    ? "disconnected"
+                    : decision.kind === "hold"
+                    ? decision.reason
+                    : "session-operation",
+                }),
+              ),
+            );
+            return;
+          }
+        }
         // Cleared by fresh evidence: a new deferral records a new blocker.
         this.#blockers.delete(blockKey(id, row.messageID));
-        const handed = this.#store.get(id, row.messageID)!;
         let attempted = false;
         function observePrompt(progress: { code?: string }): void {
           if (progress.code === "prompt-attempted") attempted = true;
@@ -1316,7 +1564,7 @@ export class PromptLedger implements FrameSource {
         let rejection: PublicFailure | undefined;
         try {
           const receipt = await wait(
-            handOver(target, this.#unpack(handed), mode, {
+            handOver(target, this.#unpack(handed!), mode, {
               signal,
               key: {
                 key: row.messageID,
@@ -1340,13 +1588,20 @@ export class PromptLedger implements FrameSource {
           }
         }
         const latest = this.#store.get(id, row.messageID);
+        if (
+          this.durable &&
+          !samePromptGeneration(promptAdmission(current), latest)
+        ) return;
         if (remembersBlocker(fact)) {
           this.#blockers.set(blockKey(id, row.messageID), {
             reason: fact.reason,
             since: this.#activity.get(id) ?? 0,
           });
         }
-        if (latest) this.#apply(latest, fact, rejection);
+        if (latest) {
+          const writing = this.#apply(latest, fact, rejection, undefined, true);
+          if (typeof writing !== "boolean") await wait(writing);
+        }
         if (fact.type === "lost" || fact.type === "deferred") this.#pulse(id);
       },
     );

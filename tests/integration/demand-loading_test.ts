@@ -5,13 +5,14 @@ import { join } from "@std/path";
 import { start } from "../../main.ts";
 import { cfg } from "../support/config.ts";
 import { waitFor } from "../support/opencode.ts";
-import { resources, tempDir, test } from "../support/resources.ts";
+import { bounded, resources, tempDir, test } from "../support/resources.ts";
 import { WsClient } from "../support/ws-client.ts";
 import { assertIdentityFields } from "../support/identity-assertions.ts";
 import { DatabaseSync } from "node:sqlite";
 import type { SessionListPage } from "@otk/protocol";
 import type { DigestPressure } from "../../core/digest/protocol.ts";
 import { DigestBridge } from "../../core/digest/bridge.ts";
+import { InboxFeature } from "../../core/features/inbox.ts";
 import { sessionListReadCodec } from "@otk/harness";
 import { coreBackendFixture } from "../support/core-backend.ts";
 import { startWithManualWorkerClock } from "../fixtures/core/manual-worker-clock.ts";
@@ -641,20 +642,60 @@ test("@load @sessions @attention project-only cold and warm startup seeds an unt
     await app.stop();
     native.requests.clear();
     samples = [];
-    app = await start(native.settings, {
-      section() {},
-      pressure: (value) => samples.push(value),
-    });
+    // The native fixture persists what its earlier live terminal event conveyed.
+    native.db!.prepare("INSERT INTO message(id,session_id,data) VALUES(?,?,?)")
+      .run(
+        "msg_finish",
+        "ses_idle0",
+        JSON.stringify({
+          role: "assistant",
+          time: { created: 10, completed: 20 },
+        }),
+      );
+    let restart: Awaited<ReturnType<typeof start>> | undefined;
+    const history = Promise.withResolvers<void>();
+    let atReady: {
+      status?: string | null;
+      unseen?: number | null;
+      indexed: number;
+    } | undefined;
+    app = restart = await start(
+      native.settings,
+      {
+        section() {},
+        pressure: (value) => samples.push(value),
+      },
+      undefined,
+      undefined,
+      (phase) => {
+        if (phase === "native-ready") {
+          const inbox = restart?.connections.sources.find((s) =>
+            s instanceof InboxFeature
+          );
+          const summary = inbox?.get().summaries?.[idle];
+          atReady = {
+            status: summary?.status,
+            unseen: summary?.unseenCount,
+            indexed: restart ? [...restart.index.values()].length : -1,
+          };
+        } else if (phase === "history-complete") history.resolve();
+      },
+    );
     client = new WsClient(`http://127.0.0.1:${app.server.addr.port}`);
     await client.connect();
     await waitFor(
       () => app.connections.harnessState,
       (value) => value === "connected",
     );
+    assertEquals(atReady, { status: "finished", unseen: 1, indexed: 0 });
     assertEquals(
       (await snapshot()).summaries?.[idle]?.status,
       "finished",
       "never-demanded unseen work survives restart",
+    );
+    await bounded(
+      "terminal-only row joins post-ready history",
+      history.promise,
     );
     assertEquals(
       [...app.index.values()].length,
@@ -679,10 +720,22 @@ test("@load @sessions @attention project-only cold and warm startup seeds an unt
     await app.stop();
     native.requests.clear();
     samples = [];
-    app = await start(native.settings, {
-      section() {},
-      pressure: (value) => samples.push(value),
-    });
+    const warmReady = Promise.withResolvers<number>();
+    let warm: Awaited<ReturnType<typeof start>> | undefined;
+    app = warm = await start(
+      native.settings,
+      {
+        section() {},
+        pressure: (value) => samples.push(value),
+      },
+      undefined,
+      undefined,
+      (phase) => {
+        if (phase === "native-ready") {
+          warmReady.resolve(warm ? [...warm.index.values()].length : -1);
+        }
+      },
+    );
     client = new WsClient(`http://127.0.0.1:${app.server.addr.port}`);
     await client.connect();
     await waitFor(
@@ -690,7 +743,7 @@ test("@load @sessions @attention project-only cold and warm startup seeds an unt
       (value) => value === "connected",
     );
     assertEquals(
-      [...app.index.values()].length,
+      await bounded("warm native readiness sample", warmReady.promise),
       0,
       "warm startup does not replay retained catalog",
     );
@@ -821,6 +874,10 @@ test("@load @transport @attention real client ingress postpones idle batches, pa
   const client = new WsClient(url);
   const sessionID = "opcv1-ses_idle0";
   try {
+    await waitFor(
+      () => app.connections.harnessState,
+      (state) => state === "connected",
+    );
     // Q1 removes startup admission; demand one unfinished entry to retain this proof's single-chunk fence.
     await app.backend.core.listSessions({ directory: idle, limit: 1 });
     await waitFor(() => [...app.index.values()].length, (n) => n === 1);
@@ -930,6 +987,10 @@ for (const background of [false, true]) {
     native.settings.digest.background = background;
     const app = await start(native.settings);
     try {
+      await waitFor(
+        () => app.connections.harnessState,
+        (state) => state === "connected",
+      );
       // Q1 removes startup admission; seed this Q2 scheduling proof through explicit list demand.
       await app.backend.core.listSessions({ directory: idle, limit: 6 });
       await waitFor(() => [...app.index.values()].length, (n) => n === 6);

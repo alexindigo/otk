@@ -1911,7 +1911,7 @@ export class Transcript {
           "timeline",
         );
       if (!snapshot && sequence && facts.cutoffOrder !== undefined) {
-        this.requests.cutoff(id, facts.cutoffOrder);
+        await this.#setCutoff(id, facts.cutoffOrder);
       }
       signal.throwIfAborted();
       const nativeItems = items;
@@ -2713,7 +2713,7 @@ export class Transcript {
     type: string,
     messageID: string | undefined,
   ): Promise<void> {
-    if (type === "session.revert.cleared") this.requests.cutoff(id, null);
+    if (type === "session.revert.cleared") await this.#setCutoff(id, null);
     if (type === "session.revert.staged" && messageID) {
       let seq: number | undefined;
       try {
@@ -2723,13 +2723,17 @@ export class Transcript {
         this.options.diagnostic(error);
       }
       this.#lifetime.signal.throwIfAborted();
-      this.requests.cutoff(id, seq ?? null);
+      await this.#setCutoff(id, seq ?? null);
     }
     if (type === "session.revert.committed") {
       const from = this.requests.cutoff(id);
       if (from !== undefined) await this.requests.retire(id, from);
-      this.requests.cutoff(id, null);
+      await this.#setCutoff(id, null);
     }
+  }
+  #setCutoff(id: string, value: number | null): void | Promise<void> {
+    if (this.requests.setCutoff) return this.requests.setCutoff(id, value);
+    this.requests.cutoff(id, value);
   }
   #confirmRevert(id: string, event: V2Event): void {
     const boundaryID = text(event.data.to), at = event.created;
@@ -2774,13 +2778,17 @@ export class Transcript {
         : { ...outcome, sourceOrder: order },
     });
   }
-  async deleted(id: string): Promise<void> {
+  async deleted(
+    id: string,
+    current: () => boolean = () => true,
+  ): Promise<void> {
     this.publication.sessionEnded(id, "deleted");
     this.#revertCommits.delete(id);
     this.#anchors.delete(id);
     this.#watermarks.delete(id);
-    this.helperEdges.retire(id);
+    await this.helperEdges.retire(id);
     await this.requests.remove(id);
+    if (!current()) return;
     this.release(id);
     this.publication.invalidate(id);
   }
@@ -2939,22 +2947,22 @@ export class Transcript {
     const assistant = text(d.assistantMessageID), call = text(d.id);
     if (assistant) {
       if (event.type === "session.tool.progress" && call) {
-        this.helperEdges.observe(id, assistant, call, d.metadata);
+        await this.helperEdges.observe(id, assistant, call, d.metadata);
       } else if (
         (event.type === "session.tool.success" ||
           event.type === "session.tool.failed") && call
-      ) this.helperEdges.retire(id, assistant, call);
+      ) await this.helperEdges.retire(id, assistant, call);
       else if (
         event.type === "session.step.ended" ||
         event.type === "session.step.failed"
-      ) this.helperEdges.retire(id, assistant);
+      ) await this.helperEdges.retire(id, assistant);
     }
     if (
       event.type === "session.execution.succeeded" ||
       event.type === "session.execution.failed" ||
       event.type === "session.execution.interrupted"
     ) {
-      this.helperEdges.retire(id);
+      await this.helperEdges.retire(id);
     }
     const coveredSeq = this.#history.get(id)?.coveredSeq;
     const covered = coveredSeq !== undefined &&

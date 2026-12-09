@@ -34,7 +34,7 @@ Deno.test("V2 shell completion belongs to the shell exchange, not a nonexistent 
   };
   await sessionActions({
     client: () => client,
-    observed() {},
+    observeResult: () => () => Promise.resolve(),
     removed: () => Promise.resolve(),
   }).shell!.shell({ sessionID: "opcv2-ses_shell", command: "true" }, operation);
   assertEquals(paths, ["/api/session/ses_shell/shell"]);

@@ -140,8 +140,17 @@ Deno.test("terminal dependency facts reach the scoped entity owner without chang
   const leased = new Set([id]);
   const projection = feature.open(() => view, "dependency-view", () => leased);
   const frames: ServerFrame[] = [];
-  projection.listen((frame) => frames.push(frame));
+  let published: (() => void) | undefined;
+  projection.listen((frame) => {
+    frames.push(frame);
+    if (
+      frame.t === "inbox.patch" &&
+      frame.ops.some((op) => op.op === "entity.upsert" && op.value.id === id)
+    ) published?.();
+  });
   const publish = async (running: number, count = running) => {
+    const receipt = Promise.withResolvers<void>();
+    published = receipt.resolve;
     const changedCheckouts =
       (source.counts.checkouts.get("/p") ?? 0) === running ? [] : ["/p"];
     source.counts = {
@@ -154,7 +163,8 @@ Deno.test("terminal dependency facts reach the scoped entity owner without chang
       changedSessions: [id],
       changedCheckouts,
     });
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await receipt.promise;
+    published = undefined;
   };
   try {
     await projection.snapshot!();

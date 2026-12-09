@@ -1398,6 +1398,7 @@ export default function SharedControls(
           <RightPanel
             layout={{ ...prefs().shellLayout, rightCollapsed: false }}
             ready={ready()}
+            controlsReady
             supports={() => true}
             onLayout={onLayout}
           />

@@ -609,6 +609,13 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     const descriptions = createRequestMetadata();
     assertEquals(descriptions.methods().sort(), rows.sort());
     const counts: Record<string, number> = {};
+    const createdSession = new Set([
+      "session.create",
+      "session.fork",
+      "tasks.createSession",
+      "projects.add",
+    ]);
+    const nativeCompletions = new Set<string>();
     for (const method of rpc.methods()) {
       const policy = rpc.policy(method);
       assert(policy, method);
@@ -630,6 +637,27 @@ test("the shipped registry inventory matches all feature conformance rows and ev
         background.has(method) ? "background" : "interactive",
         method,
       );
+      if (policy.kind === "native") {
+        assertEquals(
+          policy.durability,
+          createdSession.has(method)
+            ? { kind: "named-completion", command: method }
+            : { kind: "receipt-fenced" },
+          method,
+        );
+        if (policy.durability.kind === "named-completion") {
+          nativeCompletions.add(policy.durability.command);
+        }
+      } else if (policy.kind === "read" || policy.kind === "lease") {
+        assertEquals(policy.durability, { kind: "volatile" }, method);
+      }
+      if (method === "execution.paths.edit") {
+        assertEquals(policy.kind, "local");
+        assertEquals(policy.durability, {
+          kind: "named-completion",
+          command: method,
+        });
+      }
       if (method === "tasks.moveSession") {
         // Verify the new receipt policy by name, without changing the count
         // for the existing registry inventory.
@@ -646,6 +674,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
         method,
       );
     }
+    assertEquals(nativeCompletions, createdSession);
     assertEquals(counts, {
       read: 54,
       native: 33,

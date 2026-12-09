@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { OtkDb, StoreWrite } from "../db.ts";
+import { OtkDb, type StoreWrite } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
+import type { StoreQueries } from "../wal-reader.ts";
 import { key, MetadataChanges } from "./metadata.ts";
+import { connectionReadQueries } from "./read-projections.ts";
 export const finishesMigrations: FeatureMigrations = {
   feature: "finishes",
   migrations: [{
@@ -18,25 +20,84 @@ export interface FinishChange {
   time: number;
   terminal?: number;
 }
+
+export function readFinishTime(
+  queries: Pick<StoreQueries, "get">,
+  session: string,
+): number {
+  return Number(
+    queries.get(
+      "SELECT time FROM session_finishes WHERE session=?",
+      key(session),
+    )
+      ?.time ?? 0,
+  );
+}
+
+export function readFinishTimes(
+  queries: Pick<StoreQueries, "all">,
+): Record<string, number> {
+  return Object.fromEntries(
+    queries.all("SELECT session,time FROM session_finishes")
+      .map((row) => [String(row.session), Number(row.time)]),
+  );
+}
+
+/** A legacy observation clock is not evidence of a provider terminal. */
+export function readFinishTokens(
+  queries: Pick<StoreQueries, "all">,
+): Record<string, number> {
+  return Object.fromEntries(
+    queries.all(
+      "SELECT session,terminal FROM session_finishes WHERE terminal>0",
+    )
+      .map((row) => [String(row.session), Number(row.terminal)]),
+  );
+}
+
 export class Finishes extends MetadataChanges<FinishChange> {
+  readonly #queries: StoreQueries;
+  readonly #writer?: OtkDb;
+
   protected override changeKey(value: FinishChange): string {
     return value.session;
   }
-  constructor(readonly db: OtkDb, readonly now: () => number = Date.now) {
+  constructor(
+    source: OtkDb | StoreQueries,
+    readonly now: () => number = Date.now,
+  ) {
+    const db = source instanceof OtkDb ? source : undefined;
     super(db);
+    this.#writer = db;
+    this.#queries = source instanceof OtkDb
+      ? connectionReadQueries(source.connection)
+      : source;
+  }
+  get db(): OtkDb {
+    if (!this.#writer) {
+      throw new Error("Use the durable worker to write terminal tokens");
+    }
+    return this.#writer;
+  }
+  token(session: string): number {
+    return Number(
+      this.#queries.get(
+        "SELECT terminal FROM session_finishes WHERE session=?",
+        key(session),
+      )?.terminal ?? 0,
+    );
+  }
+  publishCommitted(session: string, terminal: number): void {
+    if (this.#writer) {
+      throw new Error("Direct finishes publish in their transaction");
+    }
+    this.changed({ session, time: terminal, terminal });
   }
   time(session: string): number {
-    return Number(
-      this.db.connection.prepare(
-        "SELECT time FROM session_finishes WHERE session=?",
-      ).get(key(session))?.time ?? 0,
-    );
+    return readFinishTime(this.#queries, session);
   }
   list(): Record<string, number> {
-    return Object.fromEntries(
-      this.db.connection.prepare("SELECT session,time FROM session_finishes")
-        .all().map((r) => [String(r.session), Number(r.time)]),
-    );
+    return readFinishTimes(this.#queries);
   }
   record(session: string, tx?: StoreWrite): number {
     return this.db.write((scope) => {
@@ -68,10 +129,6 @@ export class Finishes extends MetadataChanges<FinishChange> {
     }, tx);
   }
   tokens(): Record<string, number> {
-    return Object.fromEntries(
-      this.db.connection.prepare(
-        "SELECT session,terminal FROM session_finishes WHERE terminal>0",
-      ).all().map((row) => [String(row.session), Number(row.terminal)]),
-    );
+    return readFinishTokens(this.#queries);
   }
 }

@@ -10,7 +10,7 @@ export class Attention {
     readonly get: (
       id: string,
     ) => (IndexEntry & { deleted?: unknown }) | undefined,
-    readonly publish: (entry: IndexEntry) => void,
+    readonly publish: (entry: IndexEntry, current?: () => boolean) => void,
     readonly erase: (id: string) => void,
     readonly descendants: (id: string) => Iterable<string>,
   ) {}
@@ -147,14 +147,14 @@ export class Attention {
       if (changed) this.publish(entry);
     }
   }
-  upsert(entry: IndexEntry): void {
+  upsert(entry: IndexEntry, current?: () => boolean): void {
     const old = this.get(entry.id);
     if (old?.parentID === entry.parentID && old) {
-      this.publish(entry);
+      this.publish(entry, current);
       return;
     }
     this.#move(entry.id, () => {
-      this.publish(entry);
+      this.publish(entry, current);
     });
   }
   remove(id: string): void {

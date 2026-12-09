@@ -6,6 +6,11 @@ import type {
 } from "@otk/protocol";
 import type { RequestRecord, StoreWrite } from "@otk/store";
 import type { RpcContext, SessionTarget } from "../ws/registry.ts";
+import type {
+  LocalCommand,
+  LocalCommandName,
+  LocalCommandResult,
+} from "./durable-repository.ts";
 
 export interface RequestExecution extends OperationContext {
   readonly principal?: string;
@@ -14,12 +19,16 @@ export interface RequestExecution extends OperationContext {
   /** Whether the original admission window still accepts missing input. */
   hasLiveWindow?(id: string): boolean;
   /** Persist the selected owner before native preparation or dispatch. */
-  pinInstance?(instanceID: string): void;
+  pinInstance?(instanceID: string): void | Promise<void>;
   /** Same readiness boundary as beforeEffect, for native preflight without fencing. */
-  requireNativeReady?(target?: SessionTarget): void;
+  requireNativeReady?(target?: SessionTarget): void | Promise<void>;
   /** Fence work owned outside the adapter (for example, container lifecycle). */
   beforeExternalEffect?(): Promise<void>;
   local<T>(run: (tx: StoreWrite) => T, receipt: (result: T) => ReceiptData): T;
+  /** The worker commits the named effect and its terminal receipt together. */
+  localCommand?<C extends LocalCommand>(
+    command: C,
+  ): Promise<LocalCommandResult<C>>;
 }
 export type RequestRecovery<R> =
   | { state: "complete"; result: R }
@@ -31,6 +40,8 @@ export interface RpcExecutionPolicy<P, R> {
   kind: "read" | "local" | "prepared-local" | "native" | "lease";
   /** A read or lease required for foreground controls, not speculative work. */
   foreground?: true;
+  /** Named worker command for effects that join a local write to completion. */
+  durable?: LocalCommandName;
   /** Feature-owned semantic ordering through readiness; independent intents omit it. */
   ordering?: "target";
   /** The feature can resolve a lost effect response by native identity. */
@@ -57,8 +68,22 @@ export interface RpcExecutionPolicy<P, R> {
     execution: RequestExecution,
   ): Promise<RequestRecovery<R>>;
 }
+
+export type ExecutionDurability =
+  | { kind: "volatile" }
+  | { kind: "receipt-fenced" }
+  | { kind: "named-completion"; command: LocalCommandName }
+  | { kind: "unsupported" };
+
+/** Normalized once at registration; the raw command declaration is not retained. */
+export type RegisteredRpcExecutionPolicy<P, R> = Readonly<
+  Omit<RpcExecutionPolicy<P, R>, "durable"> & {
+    durability: Readonly<ExecutionDurability>;
+  }
+>;
+
 export interface PreparedRequest {
-  readonly execution?: RpcExecutionPolicy<never, unknown>;
+  readonly execution?: RegisteredRpcExecutionPolicy<never, unknown>;
   readonly scope: { sessionID?: string; directory?: string; resource?: string };
   /** Capture feature-owned cancellation before queued execution can be released. */
   cancelled?(request?: RpcContext["request"]): (() => void) | undefined;

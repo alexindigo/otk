@@ -6,7 +6,11 @@ import {
   MESSAGE_WINDOW_SIZE,
   reduceMessage,
 } from "@otk/protocol";
-import type { HeldTranscriptKey, HeldTranscripts } from "@otk/store";
+import type {
+  HeldTranscriptKey,
+  HeldTranscripts,
+  StoreWrite,
+} from "@otk/store";
 import type { HeldRepair } from "@otk/harness";
 import {
   heldOperation,
@@ -14,6 +18,21 @@ import {
   type RawHeldContent,
   type RawHeldPage,
 } from "../held-transcript-input.ts";
+
+export type HeldWindowWrites = {
+  newest(
+    key: HeldTranscriptKey,
+    page: RawHeldPage,
+    generation: number,
+  ): Promise<void>;
+  content(
+    key: HeldTranscriptKey,
+    input: RawHeldContent,
+    existing: boolean,
+  ): Promise<void>;
+  invalidate(key: HeldTranscriptKey, target: HeldRepair): Promise<void>;
+  lifetime(key: HeldTranscriptKey, deleted: boolean): Promise<void>;
+};
 
 function decodeHeld(body: string): Message {
   const message = JSON.parse(body) as Message;
@@ -31,7 +50,10 @@ function decodeHeld(body: string): Message {
 
 /** Compose the protocol codec with the sidecar's one durable window owner. */
 export class HeldTranscriptWindow {
-  constructor(readonly store: HeldTranscripts) {}
+  constructor(
+    readonly store: HeldTranscripts,
+    readonly writes?: HeldWindowWrites,
+  ) {}
 
   get directory() {
     return this.store.directory;
@@ -45,6 +67,7 @@ export class HeldTranscriptWindow {
     key: HeldTranscriptKey,
     messages: Message[],
     generation = this.directory.generation(key),
+    tx?: StoreWrite,
   ): void {
     if (generation === undefined) return;
     const pending = new Set(
@@ -67,10 +90,17 @@ export class HeldTranscriptWindow {
       })),
       MESSAGE_WINDOW_SIZE,
       generation,
+      tx,
     );
   }
 
-  newest(key: HeldTranscriptKey, page: RawHeldPage, generation: number): void {
+  newest(
+    key: HeldTranscriptKey,
+    page: RawHeldPage,
+    generation: number,
+    tx?: StoreWrite,
+  ): void | Promise<void> {
+    if (this.writes) return this.writes.newest(key, page, generation);
     if (!this.directory.current(key, generation)) return;
     const previous = this.messages(key);
     const items = heldPageItems(page, previous);
@@ -81,21 +111,23 @@ export class HeldTranscriptWindow {
       : previous.filter((row) =>
         !ids.has(row.id) && (!first || compareMessages(row, first) < 0)
       );
-    this.#save(key, [...older, ...items], generation);
+    this.#save(key, [...older, ...items], generation, tx);
   }
 
   content(
     key: HeldTranscriptKey,
     input: RawHeldContent,
     existing = false,
-  ): void {
+    tx?: StoreWrite,
+  ): void | Promise<void> {
+    if (this.writes) return this.writes.content(key, input, existing);
     const op = heldOperation(input);
     if (op.op !== "message.upsert" && op.op !== "message.remove") {
       this.store.update(key, op.messageID, (body) => {
         const previous = decodeHeld(body);
         const next = reduceMessage(previous, op);
         return next === previous ? body : JSON.stringify(next);
-      });
+      }, tx);
       return;
     }
     const id = op.op === "message.upsert" ? op.message.id : op.messageID;
@@ -108,10 +140,15 @@ export class HeldTranscriptWindow {
     if (at < 0 && next) messages.push(next);
     else if (at >= 0 && next) messages[at] = next;
     else if (at >= 0) messages.splice(at, 1);
-    this.#save(key, messages);
+    this.#save(key, messages, undefined, tx);
   }
 
-  invalidate(key: HeldTranscriptKey, target: HeldRepair): void {
+  invalidate(
+    key: HeldTranscriptKey,
+    target: HeldRepair,
+    tx?: StoreWrite,
+  ): void | Promise<void> {
+    if (this.writes) return this.writes.invalidate(key, target);
     const messages = this.messages(key);
     if (!messages.length) return;
     let remaining: Message[];
@@ -129,6 +166,14 @@ export class HeldTranscriptWindow {
       const at = messages.findIndex(({ id }) => id === target.boundaryID);
       remaining = at < 0 ? [] : messages.slice(0, at);
     }
-    if (remaining.length !== messages.length) this.#save(key, remaining);
+    if (remaining.length !== messages.length) {
+      this.#save(key, remaining, undefined, tx);
+    }
+  }
+
+  lifetime(key: HeldTranscriptKey, deleted: boolean): void | Promise<void> {
+    if (this.writes) return this.writes.lifetime(key, deleted);
+    if (deleted) this.store.purge(key);
+    else this.directory.accept(key, false);
   }
 }

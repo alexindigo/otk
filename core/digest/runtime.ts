@@ -45,8 +45,12 @@ export class InstanceDigest {
         (() => diagnostics.admission!(instance)),
       diagnostic: (error) =>
         diagnostic("warn", `session digest (${instance})`, error),
-      metadata: (entries) => {
-        this.#index?.upsertCatalog(entries, (entry, current) => {
+      metadata: (entries, currentPublication) => {
+        const index = this.#index;
+        if (!index || !currentPublication()) return;
+        const merge: NonNullable<
+          Parameters<SessionIndexView["upsertCatalog"]>[1]
+        > = (entry, current) => {
           if (!current) return entry;
           if (
             options.keepNewerMetadata && current.timeUpdated > entry.timeUpdated
@@ -72,7 +76,15 @@ export class InstanceDigest {
               delivered: entry.activity?.delivered,
             },
           };
-        });
+        };
+        if (index.publishAcknowledgedCatalog) {
+          return index.publishAcknowledgedCatalog(
+            entries,
+            merge,
+            currentPublication,
+          );
+        }
+        return index.upsertCatalog(entries, merge, currentPublication);
       },
       publish: ({ sessionID, revision, delta }) => {
         const index = this.#index;

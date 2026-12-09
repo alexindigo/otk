@@ -95,6 +95,44 @@ Deno.test("a combined Open update settles both Close and Open by exact request t
   model.stop();
 });
 
+Deno.test("a non-applied Open receipt retires only that choice without a publication", async () => {
+  const stale = Promise.withResolvers<boolean>();
+  const fresh = Promise.withResolvers<boolean>();
+  const calls: unknown[] = [];
+  const keys = ["old", "fresh"];
+  const model = createInbox({
+    call: ((_: unknown, params: unknown) => {
+      calls.push(params);
+      return (calls.length === 1 ? stale : fresh).promise;
+    }) as InboxRpc["call"],
+    intent: () => ({ clientID: "ui", key: keys.shift()! }),
+  });
+  try {
+    const sessionID = "tstv1-helper";
+    const old = model.setOpened(sessionID, true, undefined, {
+      id: "t",
+      closeRevision: 0,
+    });
+    assertEquals(model.openedMarks().get(sessionID), { pendingOrder: 1 });
+    const newer = model.setOpened(sessionID, true, undefined, {
+      id: "t",
+      closeRevision: 1,
+    });
+    stale.resolve(false);
+    assertEquals(await old, false);
+    assertEquals(model.openedMarks().get(sessionID), { pendingOrder: 2 });
+    fresh.resolve(false);
+    assertEquals(await newer, false);
+    assertEquals(model.openedMarks().has(sessionID), false);
+    assertEquals(calls, [
+      { sessionID, opened: true, task: { id: "t", closeRevision: 0 } },
+      { sessionID, opened: true, task: { id: "t", closeRevision: 1 } },
+    ]);
+  } finally {
+    model.stop();
+  }
+});
+
 for (const recoveredFirst of [true, false]) {
   Deno.test(`a lost Close echo cannot mask a server reopen (receipt ${recoveredFirst ? "before" : "after"} baseline)`, async () => {
     const result = Promise.withResolvers<boolean>();

@@ -66,10 +66,17 @@ export interface FrameSource {
   connection?(state: HarnessState): void;
   /** Native lifecycle of one instance, for owner-scoped source leases. */
   instanceConnection?(instance: string, state: HarnessState): void;
+  /** Keyed native startup demand. A durable finish alone is not demand. */
   retained?(): readonly string[];
   /** Native content of a session this instance streams, as facts. */
   content?(sessionID: string, event: ContentOp): void;
-  retainedTerminals?(): readonly string[];
+  /** Select durable unseen finishes from already-bounded history candidates. */
+  retainedTerminals?(candidates?: readonly string[]): readonly string[];
+  restoreUnseenProjects?(
+    instance: string,
+    rows: readonly import("@otk/harness").SessionIdentity[],
+    current: () => boolean,
+  ): Promise<void>;
   /** Refresh connection-owned demand before admitting work for a changed view. */
   viewChanged?(): void;
   /** Lease membership changed: `rows` names the admitted or retired

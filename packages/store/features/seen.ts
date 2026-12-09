@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { OtkDb, StoreWrite } from "../db.ts";
+import { OtkDb, type StoreWrite } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
+import type { StoreQueries } from "../wal-reader.ts";
 import { key, MetadataChanges } from "./metadata.ts";
+import { connectionReadQueries } from "./read-projections.ts";
 export const seenMigrations: FeatureMigrations = {
   feature: "seen",
   migrations: [{
@@ -45,11 +47,38 @@ export class Seen extends MetadataChanges<SeenChange> {
   protected override changeKey(value: SeenChange): string {
     return JSON.stringify([value.user, value.session]);
   }
-  constructor(readonly db: OtkDb, readonly now: () => number = Date.now) {
-    super(db);
+  readonly #writer?: OtkDb;
+  readonly #queries: StoreQueries;
+  constructor(
+    source: OtkDb | StoreQueries,
+    readonly now: () => number = Date.now,
+  ) {
+    const writer = source instanceof OtkDb ? source : undefined;
+    super(writer);
+    this.#writer = writer;
+    this.#queries = writer
+      ? connectionReadQueries(writer.connection)
+      : source as StoreQueries;
+  }
+  get db(): OtkDb {
+    if (!this.#writer) throw new Error("Use the durable worker to write Seen");
+    return this.#writer;
+  }
+  pendingChanges(tx: StoreWrite): SeenChange[] {
+    return this.pendingMetadata(tx);
+  }
+  publishCommitted(change: SeenChange): void {
+    if (this.#writer) {
+      throw new Error("Direct Seen publishes in its transaction");
+    }
+    this.changed(change);
   }
   /** D103 startup upgrade, before the inbox reads its initial marks. */
-  upgradeOpened(user: string, anchors: () => readonly string[]): void {
+  upgradeOpened(
+    user: string,
+    anchors: () => readonly string[],
+    tx?: StoreWrite,
+  ): void {
     if (
       this.db.connection.prepare("SELECT 1 FROM session_open_upgrade").get()
     ) {
@@ -66,20 +95,23 @@ export class Seen extends MetadataChanges<SeenChange> {
          ON CONFLICT(user,session) DO UPDATE SET opened=1
          WHERE opened=0 AND open_generation=0`,
       ).run(key(user), JSON.stringify(anchors()));
-    });
+    }, tx);
   }
   time(user: string, session: string): number {
     return Number(
-      this.db.connection.prepare(
+      this.#queries.get(
         "SELECT time FROM session_seen WHERE user=? AND session=?",
-      ).get(key(user), key(session))?.time ?? 0,
+        key(user),
+        key(session),
+      )?.time ?? 0,
     );
   }
   list(user: string): Record<string, number> {
     return Object.fromEntries(
-      this.db.connection.prepare(
+      this.#queries.all(
         "SELECT session,time FROM session_seen WHERE user=?",
-      ).all(key(user)).map((r) => [String(r.session), Number(r.time)]),
+        key(user),
+      ).map((r) => [String(r.session), Number(r.time)]),
     );
   }
   mark(user: string, session: string, tx?: StoreWrite): number {
@@ -162,15 +194,27 @@ export class Seen extends MetadataChanges<SeenChange> {
    * at generation zero remain real opens. An explicit re-open advances the
    * generation even if the flag was already set. */
   openGeneration(user: string, session: string): number | undefined {
-    const row = this.db.connection.prepare(
+    const row = this.#queries.get(
       "SELECT open_generation FROM session_seen WHERE user=? AND session=? AND opened=1",
-    ).get(key(user), key(session));
+      key(user),
+      key(session),
+    );
     return row ? Number(row.open_generation) : undefined;
   }
   explicitlyClosed(user: string, session: string): boolean {
-    return !!this.db.connection.prepare(
+    return !!this.#queries.get(
       "SELECT 1 FROM session_seen WHERE user=? AND session=? AND opened=0 AND open_generation>0",
-    ).get(key(user), key(session));
+      key(user),
+      key(session),
+    );
+  }
+  openedAmong(user: string, sessions: readonly string[]): string[] {
+    if (!sessions.length) return [];
+    return this.#queries.all(
+      "SELECT session FROM session_seen WHERE user=? AND opened=1 AND session IN (SELECT value FROM json_each(?))",
+      key(user),
+      JSON.stringify(sessions.map(key)),
+    ).map((r) => String(r.session));
   }
   acknowledgeMany(
     user: string,
@@ -216,15 +260,18 @@ export class Seen extends MetadataChanges<SeenChange> {
   }
   runTerminal(user: string, session: string, runID: string): number {
     return Number(
-      this.db.connection.prepare(
+      this.#queries.get(
         "SELECT terminal FROM session_run_seen WHERE user=? AND session=? AND run=?",
-      ).get(key(user), key(session), key(runID))?.terminal ?? 0,
+        key(user),
+        key(session),
+        key(runID),
+      )?.terminal ?? 0,
     );
   }
   tokens(): SeenChange[] {
-    return this.db.connection.prepare(
+    return this.#queries.all(
       "SELECT user,session,terminal,opened,opened_at FROM session_seen",
-    ).all().map((row) => ({
+    ).map((row) => ({
       user: String(row.user),
       session: String(row.session),
       time: Number(row.terminal),
@@ -233,9 +280,9 @@ export class Seen extends MetadataChanges<SeenChange> {
     }));
   }
   all(): { user: string; session: string; time: number }[] {
-    return this.db.connection.prepare(
+    return this.#queries.all(
       "SELECT user,session,time FROM session_seen",
-    ).all().map((row) => ({
+    ).map((row) => ({
       user: String(row.user),
       session: String(row.session),
       time: Number(row.time),

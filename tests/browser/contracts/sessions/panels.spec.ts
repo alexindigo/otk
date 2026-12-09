@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { ServerFrame } from "@otk/protocol";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { type Frame, openSession, wire } from "../../fixtures/wire.ts";
@@ -158,6 +159,286 @@ for (const competing of [false, true]) {
         await expectCollapsedRightRail(page);
       }
       expect(attempts).toHaveLength(2);
+    },
+  );
+}
+
+function prefsFrame(frame: Frame) {
+  return frame.t === "prefs"
+    ? frame as unknown as Extract<ServerFrame, { t: "prefs" }>
+    : undefined;
+}
+
+type PanelRestartObservation = {
+  selections: (string | null)[];
+  panelStayedMounted: boolean;
+  originalViewUnmounted: boolean;
+  noticedFailure: boolean;
+};
+type PanelRestartWindow = Window & { panelRestart?: PanelRestartObservation };
+
+test.describe(() => {
+  test.use({ profile: "transport-restart" });
+  for (const competing of [false, true]) registerPanelRestartCase(competing);
+});
+
+function registerPanelRestartCase(competing: boolean) {
+  test(
+    competing
+      ? "sessions.panel-restart-adopts-another-tabs-new-epoch-save"
+      : "sessions.panel-restart-rebases-unchanged-saved-choice-without-blink",
+    { tag: ["@sessions", "@contracts", "@isolated"] },
+    async ({ isolatedState: state, page }) => {
+      const session = await state.native<{ id: string }>("/session", "POST", {
+        title: "Panel restart",
+      });
+      // The restart profile joins completed native replies before serving.
+      const prompt = "Keep the Timeline open across restart";
+      await state.queue(["Timeline seed reply"]);
+      await state.native(`/session/${session.id}/message`, "POST", {
+        agent: "build",
+        model: { providerID: "fake", modelID: "scripted" },
+        parts: [{ type: "text", text: prompt }],
+      });
+      await state.product("tasks.create", {
+        name: "Panel restart task",
+        directory: state.directory,
+        sessions: [session.id],
+      });
+
+      let gateReplacement = false;
+      let releaseRebased: (() => void) | undefined;
+      const attempts: Frame[] = [];
+      const railSaves: Frame[] = [];
+      const received: Frame[] = [];
+      const held: { frame: Frame; deliver(): void }[] = [];
+      await page.routeWebSocket("**/ws", (socket) => {
+        const server = socket.connectToServer();
+        let gated = false;
+        let browserClosed = false;
+        socket.onMessage((message) => {
+          const frame = JSON.parse(message.toString()) as Frame;
+          if (
+            frame.t === "request" && frame.method === "layout.patch" &&
+            frame.params?.rightView !== undefined
+          ) {
+            attempts.push(frame);
+            // Never forward the old attempt. Hold the fresh save as well until
+            // the original page has visibly processed the new preference frame.
+            if (attempts.length === 2 && !competing) {
+              releaseRebased = () => server.send(message);
+            }
+            return;
+          }
+          if (
+            frame.t === "request" && frame.method === "layout.patch" &&
+            frame.params?.rightCollapsed !== undefined
+          ) railSaves.push(frame);
+          server.send(message);
+        });
+        server.onMessage((message) => {
+          const frame = JSON.parse(message.toString()) as Frame;
+          received.push(frame);
+          if (gateReplacement && (gated ||= frame.t === "welcome")) {
+            held.push({ frame, deliver: () => socket.send(message) });
+          } else socket.send(message);
+        });
+        socket.onClose(() => {
+          browserClosed = true;
+          server.close();
+        });
+        server.onClose(() => {
+          if (!browserClosed) socket.close();
+        });
+      });
+
+      await openSession(state, page, session.id);
+      const initial = received.map(prefsFrame).find((frame) => frame);
+      expect(initial?.prefs.shellLayout.rightView).toBe("sessions");
+      const originalEpoch = initial?.layoutCommits?.epoch;
+      expect(originalEpoch).toEqual(expect.any(String));
+      const panel = page.locator(".otk-right-panel");
+      const timeline = panel.getByRole("tab", {
+        name: "Timeline",
+        exact: true,
+      });
+      const timelineContent = panel.locator(".otk-timeline");
+      await timeline.click();
+      await expect(timeline).toHaveAttribute("aria-selected", "true");
+      await expect(timelineContent).toBeVisible();
+      await expect(timelineContent.locator(".otk-timeline-preview"))
+        .toHaveText(prompt);
+      await expect.poll(() => attempts.length).toBe(1);
+      expect(attempts[0].params?.expectedLayout).toEqual({
+        epoch: originalEpoch,
+        order: initial?.layoutCommits?.fields.rightView?.order ?? 0,
+      });
+      // Choosing a view also writes rightCollapsed=false. Join that independent
+      // field's own preference publication before cutting the rightView flight.
+      await expect.poll(() =>
+        received.map(prefsFrame).some((frame) =>
+          railSaves[0] &&
+          frame?.layoutCommits?.fields.rightCollapsed?.request?.key ===
+            railSaves[0].ref?.key
+        )
+      ).toBe(true);
+      expect((await state.product("prefs.get", {})).shellLayout.rightView)
+        .toBe("sessions");
+
+      await panel.evaluate((element) => {
+        const view = element.querySelector(".otk-timeline")!;
+        const observation: PanelRestartObservation = {
+          selections: [],
+          panelStayedMounted: true,
+          originalViewUnmounted: false,
+          noticedFailure: false,
+        };
+        function sample(records: MutationRecord[] = []) {
+          const selected = element.querySelector(
+            '[aria-selected="true"][data-panel-view]',
+          )?.getAttribute("data-panel-view") ?? null;
+          if (observation.selections.at(-1) !== selected) {
+            observation.selections.push(selected);
+          }
+          const removed = records.flatMap((record) =>
+            Array.from(record.removedNodes)
+          );
+          observation.panelStayedMounted &&= element.isConnected &&
+            element.getClientRects().length > 0 &&
+            !removed.some((node) => node.contains(element));
+          observation.originalViewUnmounted ||= !view.isConnected ||
+            !view.getClientRects().length || removed.some((node) =>
+              node.contains(view)
+            );
+          observation.noticedFailure ||=
+            document.body.textContent?.includes("Layout not saved") === true;
+        }
+        (window as PanelRestartWindow).panelRestart = observation;
+        sample();
+        new MutationObserver(sample).observe(document.body, {
+          subtree: true,
+          childList: true,
+          attributes: true,
+          attributeFilter: ["aria-selected", "hidden", "style"],
+          characterData: true,
+        });
+      });
+      let documents = 0;
+      page.on("request", (request) => {
+        if (request.resourceType() === "document") documents++;
+      });
+      gateReplacement = true;
+      await state.controller.call("restart", {
+        lease: state.lease.lease,
+        target: "sidecar",
+      });
+      const replacementPrefs = () => held.map(({ frame }) => prefsFrame(frame));
+      await expect.poll(() => replacementPrefs().some(Boolean)).toBe(true);
+      const restarted = replacementPrefs().find((frame) => frame)!;
+      const newEpoch = restarted.layoutCommits?.epoch;
+      expect(newEpoch).toEqual(expect.any(String));
+      expect(newEpoch).not.toBe(originalEpoch);
+      expect(restarted.layoutCommits?.fields.rightView).toBeUndefined();
+      expect(restarted.prefs.shellLayout.rightView).toBe("sessions");
+      await expect(timelineContent).toBeVisible();
+      expect(attempts).toHaveLength(1);
+
+      const deliverReplacement = (skipPreferencesBefore?: Frame) => {
+        gateReplacement = false;
+        for (const { frame, deliver } of held.splice(0)) {
+          if (frame === skipPreferencesBefore) {
+            skipPreferencesBefore = undefined;
+          }
+          if (skipPreferencesBefore && frame.t === "prefs") continue;
+          deliver();
+        }
+      };
+      if (competing) {
+        const other = await page.context().newPage();
+        try {
+          const otherWire = await wire(other);
+          await other.goto(page.url());
+          await expect(other.locator('[data-panel-view="sessions"]'))
+            .toHaveAttribute(
+              "aria-selected",
+              "true",
+            );
+          await other.getByRole("tab", { name: "Images", exact: true }).click();
+          await expect(other.locator(".otk-task-images")).toBeVisible();
+          const competingAttempt = () =>
+            otherWire.sent.find(({ frame }) =>
+              frame.t === "request" && frame.method === "layout.patch" &&
+              frame.params?.rightView === "images"
+            )?.frame;
+          const winningFrame = () =>
+            held.find(({ frame }) => {
+              const live = prefsFrame(frame);
+              const key = competingAttempt()?.ref?.key;
+              return key && live && live.layoutCommits?.epoch === newEpoch &&
+                live.prefs.shellLayout.rightView === "images" &&
+                live.layoutCommits?.fields.rightView?.request?.key === key;
+            })?.frame;
+          await expect.poll(() => winningFrame() !== undefined).toBe(true);
+          expect(competingAttempt()?.params?.expectedLayout).toEqual({
+            epoch: newEpoch,
+            order: 0,
+          });
+          expect((await state.product("prefs.get", {})).shellLayout.rightView)
+            .toBe("images");
+          await expect(timelineContent).toBeVisible();
+          // The original page first consumes the authoritative live winner, not
+          // the boot snapshot taken before the authenticated tab saved.
+          deliverReplacement(winningFrame());
+          await expect(panel.locator('[data-panel-view="images"]'))
+            .toHaveAttribute(
+              "aria-selected",
+              "true",
+            );
+          await expect(panel.locator(".otk-task-images")).toBeVisible();
+        } finally {
+          await other.close();
+        }
+      } else {
+        deliverReplacement();
+        await expect.poll(() => attempts.length).toBe(2);
+        expect(attempts[1].ref?.key).not.toBe(attempts[0].ref?.key);
+        expect(attempts[1].params).toEqual({
+          rightView: "timeline",
+          expectedLayout: { epoch: newEpoch, order: 0 },
+        });
+        await expect(timelineContent).toBeVisible();
+        expect((await state.product("prefs.get", {})).shellLayout.rightView)
+          .toBe("sessions");
+        releaseRebased!();
+        await expect.poll(() =>
+          received.find((frame) =>
+            frame.t === "request.result" &&
+            frame.ref?.key === attempts[1].ref?.key
+          )?.outcome
+        ).toMatchObject({ ok: true });
+        expect((await state.product("prefs.get", {})).shellLayout.rightView)
+          .toBe("timeline");
+      }
+
+      await expect(page.locator(".otk-server-status[data-connection=local]"))
+        .toHaveAttribute("aria-label", /: connected;/);
+      await expect(panel).toBeVisible();
+      await expect(page.getByText("Layout not saved", { exact: true }))
+        .toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Retry", exact: true }))
+        .toHaveCount(0);
+      expect(
+        await page.evaluate(() => (window as PanelRestartWindow).panelRestart),
+      )
+        .toEqual({
+          selections: competing ? ["timeline", "images"] : ["timeline"],
+          panelStayedMounted: true,
+          originalViewUnmounted: competing,
+          noticedFailure: false,
+        });
+      expect(attempts).toHaveLength(competing ? 1 : 2);
+      expect(railSaves).toHaveLength(1);
+      expect(documents).toBe(0);
     },
   );
 }

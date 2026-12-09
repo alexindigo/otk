@@ -65,7 +65,15 @@ export interface StreamPorts {
     client: V2Client,
     signal: AbortSignal,
     generation: number,
+    replay?: boolean,
   ): void | Promise<void>;
+  /** Worker composition joins the parser-held overflow before ready too. */
+  joinReplayTail?(): boolean;
+  joinPublication?(
+    signal: AbortSignal,
+    generation: number,
+    ready?: boolean,
+  ): Promise<void> | undefined;
   connected(client: V2Client, generation: number): void;
   disconnected(generation: number): void;
   diagnostic(error: unknown): void;
@@ -263,7 +271,8 @@ export class V2Stream {
     const reporting = this.ports.dispatch
       ? setInterval(report, 1000)
       : undefined;
-    const process = async (event: V2Event) => {
+    let replayTail: V2Event | undefined;
+    const process = async (event: V2Event, replay: boolean) => {
       signal.throwIfAborted();
       if (event.id && seen.has(event.id)) return;
       const aggregate = event.durable?.aggregateID;
@@ -273,7 +282,7 @@ export class V2Stream {
       ) return;
       // Any failed projection needs canonical resync. Logging and continuing
       // would leave a permanently absent fact under an apparently healthy clock.
-      await this.ports.event(event, client, signal, generation);
+      await this.ports.event(event, client, signal, generation, replay);
       signal.throwIfAborted();
       if (typeof aggregate === "string") {
         sequences.set(aggregate, event.durable!.seq);
@@ -287,7 +296,7 @@ export class V2Stream {
         if (seen.size > 4096) seen.delete(seen.values().next().value!);
       }
     };
-    const apply = async (event: V2Event, at = Date.now()) => {
+    const apply = async (event: V2Event, at = Date.now(), replay = false) => {
       const started = performance.now();
       active = { event, at, started };
       if (event.created !== undefined) {
@@ -295,7 +304,10 @@ export class V2Stream {
         maxNativeLagMs = Math.max(maxNativeLagMs, nativeLagMs);
       }
       try {
-        await process(event);
+        await process(event, replay);
+        const retention = this.ports.joinPublication?.(signal, generation);
+        if (retention) await retention;
+        signal.throwIfAborted();
         handled++;
       } finally {
         handlerMs = performance.now() - started;
@@ -374,12 +386,23 @@ export class V2Stream {
           const commit = await this.ports.resync(client, signal, generation);
           signal.throwIfAborted();
           await commit();
-          while (queue.length) {
-            const pending = queue.shift()!;
-            queuedBytes -=
-              new TextEncoder().encode(JSON.stringify(pending)).byteLength;
-            await apply(pending);
-          }
+          do {
+            while (queue.length || replayTail) {
+              const pending = queue.shift() ?? replayTail!;
+              if (pending === replayTail) replayTail = undefined;
+              else {
+                queuedBytes -= new TextEncoder().encode(JSON.stringify(pending))
+                  .byteLength;
+              }
+              await apply(pending, Date.now(), true);
+            }
+            const retention = this.ports.joinPublication?.(
+              signal,
+              generation,
+              true,
+            );
+            if (retention) await retention;
+          } while (queue.length || replayTail);
           signal.throwIfAborted();
           booted = true;
           ready();
@@ -405,8 +428,13 @@ export class V2Stream {
       ) {
         pause();
         try {
-          await bootstrap;
-          await apply(event);
+          if (this.ports.joinReplayTail?.()) {
+            replayTail = event;
+            await bootstrap;
+          } else {
+            await bootstrap;
+            await apply(event);
+          }
         } finally {
           touch();
         }

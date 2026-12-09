@@ -22,7 +22,21 @@ import {
   sha256,
   unpackBranch,
 } from "@otk/protocol";
-import { type BranchScope, SavedBranches } from "@otk/store";
+import type {
+  BranchScope,
+  DurableStore,
+  SavedBranches,
+  StoreWrite,
+} from "@otk/store";
+import { unknownReceiptWrite } from "../requests/durable-repository.ts";
+import type { ApplicationWrite } from "../storage/durable-commands.ts";
+import {
+  acknowledgedBranchValue,
+  invalidSavedBranch as invalid,
+  type SavedBranchCompletionCommands,
+  savedBranchEffects,
+  type SavedBranchStandaloneCommands,
+} from "../storage/saved-branch-commands.ts";
 import {
   localExecution,
   localWrite,
@@ -30,6 +44,7 @@ import {
   preparedLocalExecution,
   readExecution,
 } from "../requests/policies.ts";
+import type { MetadataReceipt } from "../requests/policies.ts";
 import { object, sessionID, text } from "../ws/params.ts";
 import type { RpcContext, RpcRegistry, SessionTarget } from "../ws/registry.ts";
 
@@ -41,8 +56,6 @@ declare module "@otk/protocol" {
   }
 }
 
-const invalid = () =>
-  new HarnessError("params", "Invalid saved branch parameters");
 const stale = () =>
   new HarnessError(
     "conflict",
@@ -160,6 +173,12 @@ const importReceipt = metadataReceipt(
   },
 );
 
+export const savedBranchReceipts = {
+  written,
+  summary,
+  imported: importReceipt,
+};
+
 const importIdentity = (p: Record<string, unknown>) => {
   const legacyKey = key(p, "legacyKey"), digest = text(p, "digest")!;
   if (!/^[0-9a-f]{64}$/.test(digest)) throw invalid();
@@ -172,8 +191,52 @@ export function registerSavedBranches(
   rpc: RpcRegistry,
   harness: Harness,
   store: SavedBranches,
+  writer?: Pick<DurableStore<ApplicationWrite, unknown>, "execute">,
 ): PreservePromptBranch {
   const captures = createBranchCaptureFlights();
+  const effects = savedBranchEffects(store);
+  type LocalName = keyof SavedBranchCompletionCommands;
+  type StandaloneName = keyof SavedBranchStandaloneCommands;
+  type Local = {
+    [K in LocalName]: {
+      name: K;
+      input: Omit<
+        SavedBranchCompletionCommands[K]["input"],
+        "key" | "expectedSeq"
+      >;
+    };
+  }[LocalName];
+  type Standalone = {
+    [K in StandaloneName]: {
+      name: K;
+      input: SavedBranchStandaloneCommands[K]["input"];
+    };
+  }[StandaloneName];
+  function complete<R>(
+    ctx: RpcContext,
+    command: Local,
+    effect: (tx: StoreWrite) => R,
+    receipt: MetadataReceipt<R>,
+  ): R | Promise<R> {
+    if (ctx.execution?.localCommand) {
+      return acknowledgedBranchValue(
+        ctx.execution.localCommand(command),
+      ) as Promise<R>;
+    }
+    if (writer) {
+      throw new Error("Saved branch receipt requires durable execution");
+    }
+    return localWrite(ctx, effect, receipt);
+  }
+  function standalone<C extends Standalone>(
+    work: Pick<BranchCaptureWork, "wait">,
+    command: C,
+    direct: () => SavedBranchStandaloneCommands[C["name"]]["result"],
+  ) {
+    return writer
+      ? work.wait(acknowledgedBranchValue(writer.execute(command)))
+      : direct();
+  }
   if (harness.capabilities.history && harness.core.snapshotMessages) {
     rpc.capabilities.add("savedBranches");
   }
@@ -192,9 +255,24 @@ export function registerSavedBranches(
     }
     return { principal, profile: await wait(ctx, sha256(profile)) };
   };
-  const reclaim = async (ctx: RpcContext, owner: BranchScope, id: string) => {
-    while (store.reclaim(owner, id)) await wait(ctx, yieldWork());
-  };
+  async function reclaim(
+    work: Pick<BranchCaptureWork, "wait" | "signal">,
+    owner: BranchScope,
+    id: string,
+  ) {
+    const input = { owner, id };
+    for (;;) {
+      work.signal?.throwIfAborted();
+      if (
+        !await standalone(
+          work,
+          { name: "savedBranches.reclaim", input },
+          () => effects.reclaim(input),
+        )
+      ) return;
+      await work.wait(yieldWork());
+    }
+  }
   register("savedBranches.importStatus", {
     params: importIdentity,
     execution: readExecution(globalScope),
@@ -220,20 +298,34 @@ export function registerSavedBranches(
           : integer(p.committedAt),
       };
     },
-    execution: localExecution(globalScope, importReceipt),
+    execution: {
+      ...localExecution(globalScope, importReceipt),
+      durable: "savedBranches.importBegin",
+    },
     async handler(ctx, p) {
       const owner = await scope(ctx, p.profile);
-      return localWrite(ctx, (tx) => {
-        const existing = store.legacy(owner, p.legacyKey, p.digest);
-        if (existing) return existing;
-        store.begin(owner, {
-          ...p,
+      const { legacyKey, digest, id, boundary, created, pending, committedAt } =
+        p;
+      const input = {
+        owner,
+        legacyKey,
+        digest,
+        branch: {
+          id,
           session: p.identity.session,
+          boundary,
+          created,
+          pending,
+          committedAt,
           witness: "legacy",
-          legacy: { key: p.legacyKey, digest: p.digest },
-        }, tx);
-        return { id: p.id, state: "staging" };
-      }, importReceipt);
+        },
+      };
+      return complete(
+        ctx,
+        { name: "savedBranches.importBegin", input },
+        (tx) => effects.importBegin(input, tx),
+        importReceipt,
+      );
     },
   });
   register("savedBranches.importChunk", {
@@ -254,41 +346,47 @@ export function registerSavedBranches(
         payload,
       };
     },
-    execution: localExecution(globalScope, written),
+    execution: {
+      ...localExecution(globalScope, written),
+      durable: "savedBranches.importChunk",
+    },
     async handler(ctx, p) {
       const owner = await scope(ctx, p.profile);
-      return localWrite(ctx, (tx) => {
-        const receipt = store.legacy(owner, p.legacyKey, p.digest);
-        if (!receipt) throw invalid();
-        if (
-          receipt.state === "staging" &&
-          !store.sameChunk(owner, receipt.id, 0, p.offset, p.payload)
-        ) {
-          store.append(
-            owner,
-            receipt.id,
-            0,
-            "legacy",
-            p.offset,
-            p.payload,
-            p.last,
-            tx,
-          );
-        }
-        return null;
-      }, written);
+      const { legacyKey, digest, offset, payload, last } = p;
+      const input = { owner, legacyKey, digest, offset, payload, last };
+      return complete(
+        ctx,
+        { name: "savedBranches.importChunk", input },
+        (tx) => effects.importChunk(input, tx),
+        written,
+      );
     },
   });
   register("savedBranches.importFinish", {
     params: importIdentity,
-    execution: localExecution(globalScope, importReceipt),
+    execution: {
+      ...localExecution(globalScope, importReceipt),
+      durable: "savedBranches.importFinish",
+    },
     async handler(ctx, p) {
       const owner = await scope(ctx, p.profile);
       const receipt = store.legacy(owner, p.legacyKey, p.digest);
       if (!receipt) throw invalid();
-      if (receipt.state !== "staging") {
-        return localWrite(ctx, () => receipt, importReceipt);
+      function finish(validated?: string) {
+        const input = {
+          owner,
+          legacyKey: p.legacyKey,
+          digest: p.digest,
+          validated,
+        };
+        return complete(
+          ctx,
+          { name: "savedBranches.importFinish", input },
+          (tx) => effects.importFinish(input, tx),
+          importReceipt,
+        );
       }
+      if (receipt.state !== "staging") return finish();
       const provisional = store.provisional(owner, receipt.id);
       if (provisional?.records !== 1) throw invalid();
       const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -324,13 +422,7 @@ export function registerSavedBranches(
             row.sessionID === provisional.session && Array.isArray(row.parts);
         })
       ) throw invalid();
-      return localWrite(ctx, (tx) => {
-        const current = store.legacy(owner, p.legacyKey, p.digest);
-        if (!current) throw invalid();
-        if (current.state !== "staging") return current;
-        store.finalize(owner, receipt.id, 1, tx);
-        return { id: receipt.id, state: "published" };
-      }, importReceipt);
+      return finish(receipt.id);
     },
   });
   register("savedBranches.list", {
@@ -404,7 +496,10 @@ export function registerSavedBranches(
         stage: text(p, "stage", true),
       };
     },
-    execution: preparedLocalExecution(globalScope, written),
+    execution: {
+      ...preparedLocalExecution(globalScope, written),
+      durable: "savedBranches.begin",
+    },
     async handler(ctx, p) {
       const owner = await scope(ctx, p.profile);
       const target = ctx.sessionTarget(p.sessionID);
@@ -417,18 +512,25 @@ export function registerSavedBranches(
         core.getSession(p.sessionID, ctx.execution?.signal),
       );
       const pending = !p.restoredIDs;
+      function begin(witness: string) {
+        const input = {
+          owner,
+          branch: {
+            id: p.id,
+            session: p.sessionID,
+            boundary: p.boundary,
+            created: p.created,
+            pending,
+            witness,
+          },
+        };
+        return complete(ctx, { name: "savedBranches.begin", input }, (tx) =>
+          effects.begin(input, tx), written);
+      }
       const alreadySaved = pending && p.stage &&
         store.stageWitness(owner, p.sessionID, p.boundary, p.stage);
       if (alreadySaved) {
-        return localWrite(ctx, (tx) => {
-          store.begin(owner, {
-            ...p,
-            session: p.sessionID,
-            pending,
-            witness: alreadySaved,
-          }, tx);
-          return null;
-        }, written);
+        return begin(alreadySaved);
       }
       if (
         pending ? current.revert?.boundaryID !== p.boundary : !!current.revert
@@ -457,14 +559,7 @@ export function registerSavedBranches(
         ids,
         revisions: capture.revisions ?? {},
       });
-      return localWrite(ctx, (tx) => {
-        store.begin(
-          owner,
-          { ...p, session: p.sessionID, pending, witness },
-          tx,
-        );
-        return null;
-      }, written);
+      return begin(witness);
     },
   });
   register("savedBranches.draftChunk", {
@@ -487,28 +582,28 @@ export function registerSavedBranches(
         edit: p.edit === undefined ? undefined : uuid(p, "edit"),
       };
     },
-    execution: localExecution(globalScope, written),
+    execution: {
+      ...localExecution(globalScope, written),
+      durable: "savedBranches.draftChunk",
+    },
     async handler(ctx, p) {
       const owner = await scope(ctx, p.profile);
-      return localWrite(ctx, (tx) => {
-        store.append(
-          owner,
-          p.id,
-          p.ordinal,
-          "draft",
-          p.offset,
-          p.payload,
-          p.last,
-          tx,
-          p.edit,
-        );
-        return null;
-      }, written);
+      const { id, ordinal, offset, payload, last, edit } = p;
+      const input = { owner, id, ordinal, offset, payload, last, edit };
+      return complete(
+        ctx,
+        { name: "savedBranches.draftChunk", input },
+        (tx) => effects.append({ ...input, type: "draft" }, tx),
+        written,
+      );
     },
   });
   register("savedBranches.settle", {
     params: reference,
-    execution: preparedLocalExecution(globalScope, written),
+    execution: {
+      ...preparedLocalExecution(globalScope, written),
+      durable: "savedBranches.settle",
+    },
     async handler(ctx, p) {
       const owner = await scope(ctx, p.profile);
       const branch = store.get(owner, p.id);
@@ -529,15 +624,16 @@ export function registerSavedBranches(
       const committed = target.harness.capabilities.revertCommit?.latest(
         branch.session,
       );
-      return localWrite(ctx, (tx) => {
-        store.settle(
-          owner,
-          p.id,
-          committed?.boundaryID === branch.boundary ? committed.at : undefined,
-          tx,
-        );
-        return null;
-      }, written);
+      const committedAt = committed?.boundaryID === branch.boundary
+        ? committed.at
+        : undefined;
+      const input = { owner, id: p.id, committedAt };
+      return complete(
+        ctx,
+        { name: "savedBranches.settle", input },
+        (tx) => effects.settle(input, tx),
+        written,
+      );
     },
   });
 
@@ -579,7 +675,9 @@ export function registerSavedBranches(
     owner: BranchScope,
     p: { id: string; sessionID: string; drafts: number },
     work: BranchCaptureWork,
-    publish: (ordinal: number) => SavedBranchSummary,
+    publish: (
+      ordinal: number,
+    ) => SavedBranchSummary | Promise<SavedBranchSummary>,
   ): Promise<SavedBranchSummary> {
     const staged = store.provisional(owner, p.id);
     if (
@@ -608,26 +706,31 @@ export function registerSavedBranches(
       ) {
         signal?.throwIfAborted();
         const end = Math.min(offset + SAVED_BRANCH_CHUNK, bytes.length);
-        store.append(
+        const input = {
           owner,
-          p.id,
+          id: p.id,
           ordinal,
           type,
           offset,
-          bytes.subarray(offset, end),
-          end === bytes.length,
+          payload: bytes.subarray(offset, end),
+          last: end === bytes.length,
+        };
+        await standalone(
+          work,
+          { name: "savedBranches.appendCapture", input },
+          () => effects.append(input),
         );
         await work.wait(yieldWork());
       }
       ordinal++;
     };
     const turnIDs = new Set<string>();
+    let published = false;
     async function finish() {
       signal?.throwIfAborted();
-      const saved = publish(ordinal);
-      if (saved.id !== p.id) {
-        while (store.reclaim(owner, p.id)) await work.wait(yieldWork());
-      }
+      const saved = await publish(ordinal);
+      published = true;
+      if (saved.id !== p.id) await reclaim(work, owner, p.id);
       return saved;
     }
     try {
@@ -706,15 +809,24 @@ export function registerSavedBranches(
             !sameIDs(witness.ids, current.revert?.messageIDs)
           : !!current.revert
       ) throw stale();
-      signal?.throwIfAborted();
       return await finish();
     } catch (cause) {
       signal?.throwIfAborted();
+      // The worker may have committed. Do not publish, retry, or clean up
+      // against an indeterminate generation.
+      if (published || unknownReceiptWrite(cause)) throw cause;
       if (staged.pending && store.exactCopy(owner, p.sessionID, witness)) {
         return await finish();
       }
-      if (store.retire(owner, p.id, false)) {
-        while (store.reclaim(owner, p.id)) await work.wait(yieldWork());
+      const input = { owner, id: p.id };
+      if (
+        await standalone(
+          work,
+          { name: "savedBranches.retireCapture", input },
+          () => effects.retire(input, false),
+        )
+      ) {
+        await reclaim(work, owner, p.id);
       }
       throw cause;
     }
@@ -726,7 +838,10 @@ export function registerSavedBranches(
       sessionID: sessionID(p)!,
       drafts: integer(p.drafts),
     }),
-    execution: preparedLocalExecution(globalScope, summary),
+    execution: {
+      ...preparedLocalExecution(globalScope, summary),
+      durable: "savedBranches.capture",
+    },
     async handler(ctx, p) {
       const owner = await scope(ctx, p.profile);
       const staged = store.provisional(owner, p.id);
@@ -736,12 +851,15 @@ export function registerSavedBranches(
           target: ctx.sessionTarget(p.sessionID),
           signal: ctx.execution?.signal,
           wait: (result) => wait(ctx, result),
-        }, (ordinal) =>
-          localWrite(
+        }, (count) => {
+          const input = { owner, id: p.id, count, drafts: p.drafts };
+          return complete(
             ctx,
-            (tx) => store.finishCapture(owner, p.id, ordinal, p.drafts, tx),
+            { name: "savedBranches.capture", input },
+            (tx) => effects.finish(input, tx),
             summary,
-          ));
+          );
+        });
       }
       return await (staged.pending
         ? captures.track(owner, p.sessionID, staged.boundary, capture)
@@ -756,14 +874,22 @@ export function registerSavedBranches(
   ) {
     register(method, {
       params: reference,
-      execution: localExecution(globalScope, written),
+      execution: { ...localExecution(globalScope, written), durable: method },
       async handler(ctx, p) {
         const owner = await scope(ctx, p.profile);
-        const result = localWrite(ctx, (tx) => {
-          store.retire(owner, p.id, published, tx);
+        const input = { owner, id: p.id };
+        const result = await complete(ctx, { name: method, input }, (tx) => {
+          effects.retire(input, published, tx);
           return null;
         }, written);
-        await reclaim(ctx, owner, p.id);
+        await reclaim(
+          {
+            signal: ctx.execution?.signal,
+            wait: (result) => wait(ctx, result),
+          },
+          owner,
+          p.id,
+        );
         return result;
       },
     });
@@ -794,19 +920,34 @@ export function registerSavedBranches(
     if (store.exactCopy(owner, sessionID, witness)) return true;
     signal?.throwIfAborted();
     const id = crypto.randomUUID();
-    store.begin(owner, {
-      id,
-      session: sessionID,
-      boundary: revert.boundaryID,
-      created: Date.now(),
-      pending: true,
-      witness: JSON.stringify(witness),
-    });
+    const input = {
+      owner,
+      branch: {
+        id,
+        session: sessionID,
+        boundary: revert.boundaryID,
+        created: Date.now(),
+        pending: true,
+        witness: JSON.stringify(witness),
+      },
+    };
+    await standalone(
+      work,
+      { name: "savedBranches.stagePrompt", input },
+      () => effects.begin(input),
+    );
     await capturePrepared(
       owner,
       { id, sessionID, drafts: 0 },
       work,
-      (ordinal) => store.finishCapture(owner, id, ordinal, 0),
+      (count) => {
+        const input = { owner, id, count, drafts: 0 };
+        return standalone(
+          work,
+          { name: "savedBranches.finishPrompt", input },
+          () => effects.finish(input),
+        );
+      },
     );
     return true;
   };

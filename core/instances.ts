@@ -69,6 +69,7 @@ type ContainerState = ContainerTemplateStatus & {
 type TranscriptPort = Pick<
   TranscriptPublication,
   | "bindRetention"
+  | "flushRetention"
   | "retain"
   | "rawPage"
   | "heldPreview"

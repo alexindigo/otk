@@ -1,15 +1,28 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertNotEquals } from "@std/assert";
+import { assertEquals, assertNotEquals, assertThrows } from "@std/assert";
 import {
   Checkouts,
   checkoutsMigrations,
   OtkDb,
+  programsMigrations,
+  ProgramStore,
   ProjectOrderStore,
   projectsMigrations,
+  signingMigrations,
+  SigningStore,
+  type WriterRegistry,
 } from "@otk/store";
 import type { ProjectSeed } from "@otk/harness";
 import { ProjectIdentity } from "../../../core/index/project-identity.ts";
 import { ProjectOrder } from "../../../core/features/project-order.ts";
+import {
+  gatherProjectOrderEvidence,
+  prepareProjectOrderEvidence,
+  type ProjectOrderAdmission,
+  writeProjectOrderAdmission,
+} from "../../../core/features/project-order-admission.ts";
+import { ProjectPrograms } from "../../../core/features/programs.ts";
+import { SigningPolicy } from "../../../core/features/signing-policy.ts";
 import { tempDir, test } from "../../support/resources.ts";
 
 const oldRemote = "github.com/org/old";
@@ -35,6 +48,51 @@ const checkout = (
       remote: { key: two.remote ?? oldRemote },
     },
   }],
+});
+
+test("prepared rank evidence yields and does not require pairwise path witnesses", async function prepareRankSnapshot() {
+  const identity = new ProjectIdentity();
+  const seeds = Array.from({ length: 130 }, (_, i) => checkout(`/source-${i}`));
+  const plan = (await identity.prepareLearn(seeds))!;
+  const preview = identity.previewPreparedLearn(plan)!;
+  let turns = 0;
+  const evidence = await prepareProjectOrderEvidence(
+    preview,
+    () => true,
+    () => {
+      turns++;
+      return Promise.resolve();
+    },
+  );
+  assertEquals(
+    evidence && "completeIdentity" in evidence &&
+      evidence.completeIdentity.length,
+    130,
+  );
+  assertEquals(turns > 0, true);
+  assertEquals(identity.topology("/source-0"), undefined);
+  const db = new OtkDb(await tempDir("rank-snapshot-"), [projectsMigrations], {
+    busyms: 0,
+  });
+  try {
+    const store = new ProjectOrderStore(db);
+    db.write((tx) =>
+      writeProjectOrderAdmission(store, tx, {
+        user: "local",
+        replay: true,
+        directories: ["/source-0", "/source-1"],
+        revised: [],
+        evidence: evidence!,
+      })
+    );
+    assertEquals(
+      store.alias("local", "/source-0"),
+      store.alias("local", "/source-1"),
+    );
+    assertNotEquals(store.alias("local", "/source-0"), undefined);
+  } finally {
+    db.close();
+  }
 });
 
 test("only the current original remote anchor can inherit a departing slot", async () => {
@@ -434,5 +492,190 @@ test("project order upgrade repairs a stranded root without moving its saved slo
     ]);
   } finally {
     upgraded.close();
+  }
+});
+
+function finishEvidence(work: ReturnType<typeof gatherProjectOrderEvidence>) {
+  let step = work.next();
+  while (!step.done) step = work.next();
+  return step.value;
+}
+
+test("detached rank admission follows collected roots and reads current retirement candidates in the write", async () => {
+  const db = new OtkDb(await tempDir("order-command-continuity-"), [
+    projectsMigrations,
+  ], { busyms: 0 });
+  try {
+    const store = new ProjectOrderStore(db);
+    const repoID = "native";
+    const nativeGroup = "instance:checkout";
+    const next = {
+      repoID,
+      nativeGroup,
+      canonicalRoot: "/next",
+      leafDirectory: "/next",
+    };
+    const topologyCalls: string[] = [];
+    const work = gatherProjectOrderEvidence(
+      {
+        topology(directory) {
+          topologyCalls.push(directory);
+          if (directory === "/next") return next;
+          if (directory === "/child") {
+            return { ...next, leafDirectory: directory };
+          }
+        },
+        retired: (directory) => directory.startsWith("/old"),
+        compatibleRemote: (_directory, root) => root !== "/old-clone",
+      },
+      ["/old", "/old-clone", "/child"],
+      [
+        ["/next", "/old"],
+        ["/next", "/old-clone"],
+      ],
+    );
+    assertEquals(work.next().done, false);
+    assertEquals(topologyCalls, []);
+    const evidence = finishEvidence(work);
+    assertEquals(topologyCalls, ["/old", "/old-clone", "/child", "/next"]);
+    next.canonicalRoot = "/not-in-the-snapshot";
+    const command = structuredClone(
+      {
+        user: "u",
+        replay: false,
+        directories: ["/child", "/child"],
+        revised: [],
+        evidence,
+      } satisfies ProjectOrderAdmission,
+    );
+    const registry = {
+      projectOrderAdmission: (input, tx) =>
+        writeProjectOrderAdmission(store, tx, input),
+    } satisfies WriterRegistry<{
+      projectOrderAdmission: {
+        input: ProjectOrderAdmission;
+        result: undefined;
+      };
+    }>;
+    const [old, clone] = db.write((tx) => {
+      const old = store.create("u", "/old", nativeGroup, tx);
+      const clone = store.create("u", "/old-clone", nativeGroup, tx);
+      registry.projectOrderAdmission(command, tx);
+      return [old, clone];
+    });
+    assertEquals(store.list("u"), [
+      {
+        id: old,
+        root: "/next",
+        repo: nativeGroup,
+        directories: ["/next", "/old", "/child"],
+      },
+      {
+        id: clone,
+        root: "/old-clone",
+        repo: nativeGroup,
+        directories: ["/old-clone"],
+      },
+    ]);
+  } finally {
+    db.close();
+  }
+});
+
+test("rank replay and both policy merges commit together or roll back on missing evidence", async () => {
+  const db = new OtkDb(await tempDir("order-command-merge-"), [
+    projectsMigrations,
+    programsMigrations,
+    signingMigrations,
+  ], { busyms: 0 });
+  const signing = new SigningStore(db);
+  const programStore = new ProgramStore(db, signing);
+  const store = new ProjectOrderStore(db, (user, retired, survivor, tx) => {
+    programs.mergeExecution(user, retired, survivor, tx);
+    signingPolicy.merge(retired, survivor, tx);
+  });
+  const programs = new ProjectPrograms(programStore, store, {
+    owner: () => undefined,
+  });
+  const signingPolicy = new SigningPolicy(signing, programs);
+  try {
+    const survivor = store.create("u", "/keep");
+    const retired = store.create("u", "/retired");
+    store.attach("u", "/alias-z", retired);
+    store.attach("u", "/alias-a", retired);
+    const keepScope = { kind: "project", id: survivor } as const;
+    const dropScope = { kind: "project", id: retired } as const;
+    const keepExec = { mode: "host" } as const;
+    const dropExec = { mode: "container", template: "old" } as const;
+    const keepKey = { holderID: "keep", fingerprint: "keep-key" };
+    const dropKey = { holderID: "drop", fingerprint: "drop-key" };
+    programStore.policies.setExecution(keepScope, keepExec);
+    programStore.policies.setExecution(dropScope, dropExec);
+    signing.setPolicy(keepScope, keepKey);
+    signing.setPolicy(dropScope, dropKey);
+    db.connection.exec(
+      "INSERT INTO project_order_legacy VALUES ('u','/legacy-z',0),('u','/legacy-a',1)",
+    );
+    const before = store.list("u");
+    const legacy = store.legacy("u");
+    const notices: unknown[] = [];
+    const changes: unknown[] = [];
+    programs.executionNotices.listen((notice) => notices.push(notice));
+    store.listen((change) => changes.push(change));
+    const evidence = finishEvidence(gatherProjectOrderEvidence({
+      topology: (directory) =>
+        directory === "/retired"
+          ? { canonicalRoot: "/keep", leafDirectory: directory, repoID: "repo" }
+          : undefined,
+      grouped: (directory) => directory === "/retired",
+      retired: () => false,
+    }, [
+      ...before.flatMap((row) => row.directories),
+      ...legacy.map((row) => row.directory),
+    ]));
+    const command = structuredClone(
+      {
+        user: "u",
+        replay: true,
+        directories: [],
+        revised: [],
+        evidence,
+      } satisfies ProjectOrderAdmission,
+    );
+    assertThrows(
+      () =>
+        db.write((tx) => {
+          writeProjectOrderAdmission(store, tx, {
+            ...command,
+            directories: ["/missing"],
+          });
+        }),
+      Error,
+      "Missing project order directory evidence",
+    );
+    assertEquals(store.list("u"), before);
+    assertEquals(store.legacy("u"), legacy);
+    assertEquals(programStore.policies.execution(dropScope), dropExec);
+    assertEquals(signing.policy(dropScope), dropKey);
+    assertEquals(changes, []);
+    assertEquals(notices, []);
+
+    db.write((tx) => writeProjectOrderAdmission(store, tx, command));
+    assertEquals(store.list("u").map((row) => row.directories), [
+      ["/keep", "/retired", "/alias-z", "/alias-a"],
+      ["/legacy-z"],
+      ["/legacy-a"],
+    ]);
+    assertEquals(store.alias("u", "/retired"), survivor);
+    assertEquals(store.legacy("u"), []);
+    assertEquals(programStore.policies.execution(keepScope), keepExec);
+    assertEquals(programStore.policies.execution(dropScope), undefined);
+    assertEquals(signing.policy(keepScope), keepKey);
+    assertEquals(signing.policy(dropScope), undefined);
+    assertEquals(changes, [{ user: "u", removed: [retired] }]);
+    assertEquals(notices.length, 1);
+  } finally {
+    programs.close();
+    db.close();
   }
 });

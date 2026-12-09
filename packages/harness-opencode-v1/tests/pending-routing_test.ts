@@ -142,7 +142,76 @@ test("digest child deletion publishes retirement to the parent's pending project
     await f.adapter.core.stop();
   }
 });
-async function routedAdapter(unavailable: boolean) {
+test("known pending input routes publish before a held hydration", async () => {
+  const held = Promise.withResolvers<void>();
+  const first = Promise.withResolvers<"published" | "hydration">();
+  let published = 0, hydrations = 0;
+  const f = await routedAdapter(false, {
+    beforeHydrate() {
+      hydrations++;
+      first.resolve("hydration");
+      return held.promise;
+    },
+    onContent(op) {
+      if (op.op === "permission.upsert" || op.op === "question.upsert") {
+        if (++published === 2) first.resolve("published");
+      }
+    },
+  });
+  try {
+    // These native rows already establish the route, including cross-checkout ancestry.
+    f.index.upsertMetadata({ ...f.parent, directory: "/root-checkout" });
+    f.index.upsertMetadata(f.child);
+    f.emit("permission.asked", {
+      id: "permission",
+      sessionID: "child",
+      permission: "bash",
+      patterns: ["printf probe"],
+      always: [],
+      metadata: {},
+    });
+    f.emit("question.asked", {
+      id: "question",
+      sessionID: "child",
+      questions: [{ question: "Continue?", options: [{ label: "Yes" }] }],
+    });
+    assertEquals(
+      await first.promise,
+      "published",
+      "both native requests must publish without entering held hydration",
+    );
+    assertEquals(hydrations, 0);
+    assertEquals(
+      f.ops.flatMap((op) =>
+        op.op === "permission.upsert" || op.op === "question.upsert"
+          ? [[op.op, op.request.id, op.request.sessionID]]
+          : []
+      ),
+      [
+        ["permission.upsert", "permission", f.child.id],
+        ["question.upsert", "question", f.child.id],
+      ],
+    );
+    const child = f.index.getMetadata(f.child.id)!.attention;
+    const parent = f.index.getMetadata(f.parent.id)!.attention;
+    assertEquals([child.permissions, child.questions], [1, 1]);
+    assertEquals([parent.childPermissions, parent.childQuestions], [1, 1]);
+  } finally {
+    held.resolve();
+    await f.adapter.core.stop();
+  }
+});
+
+async function routedAdapter(
+  unavailable: boolean,
+  {
+    beforeHydrate,
+    onContent,
+  }: {
+    beforeHydrate?: () => Promise<void>;
+    onContent?: (op: ContentOp) => void;
+  } = {},
+) {
   const index = new SessionIndex();
   const parent: SessionMetadata = {
     id: "opcv1-parent",
@@ -174,15 +243,15 @@ async function routedAdapter(unavailable: boolean) {
     stop: () => Promise.resolve(),
     projects: () => Promise.resolve({ projects: [], hints: [] }),
     catalog: () => Promise.reject(new Error("No population catalog")),
-    hydrate(ids) {
+    async hydrate(ids) {
       if (unavailable) {
-        return Promise.reject(new Error("Metadata unavailable"));
+        throw new Error("Metadata unavailable");
       }
+      if (beforeHydrate) await beforeHydrate();
       for (const id of ids) {
         hydrated.push(id);
         index.upsertMetadata(id === child.id ? child : parent);
       }
-      return Promise.resolve();
     },
     read: ((kind) => {
       if (kind === "supervision.terminals") return Promise.resolve([]);
@@ -263,7 +332,10 @@ async function routedAdapter(unavailable: boolean) {
       indexReset: (rows) => index.reset(rows),
       indexUpsert: (row) => index.upsertMetadata(row),
       indexRemove: (id) => index.remove(id),
-      content: (_id, op) => ops.push(op),
+      content: (_id, op) => {
+        ops.push(op);
+        onContent?.(op);
+      },
       bootstrapComplete() {},
       invalidate() {},
     });

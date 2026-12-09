@@ -68,6 +68,8 @@ test("V2 inventory resyncs keep durable delivery; only the store can change it",
           }],
         );
       }
+      // The requested parent exists, but has no proven terminal to publish.
+      if (kind === "supervision.terminalsByID") return Promise.resolve([]);
       if (kind === "opcv2.sessions") {
         return Promise.resolve(
           (input as { ids: string[] }).ids.flatMap((id) => {

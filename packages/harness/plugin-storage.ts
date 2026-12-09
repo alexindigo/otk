@@ -10,3 +10,14 @@ export interface PluginStorage {
   ): { key: string; value: string }[];
   transaction<T>(run: () => T): T;
 }
+
+export type PluginMutation =
+  | { op: "put"; key: string; value: string }
+  | { op: "delete"; key: string };
+
+/** Read only acknowledged values. Mutations cross the host ownership boundary
+ * as detached batches, and settle at the acknowledged commit. */
+export interface DurablePluginStorage
+  extends Pick<PluginStorage, "get" | "scan"> {
+  batch(operations: readonly PluginMutation[]): Promise<void>;
+}

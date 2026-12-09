@@ -3,7 +3,7 @@ import { tooltip } from "./tooltip.ts";
 import { choicePaint, unsettled } from "./Unsettled.tsx";
 import "./PreferenceControls.css" with { type: "text" };
 import { type Element, For, onCleanup, Show } from "solid-js";
-import type { ActionControl, ActionOutcome } from "@otk/client";
+import type { ActionControl, ActionFeedback } from "@otk/client";
 import {
   type PreferenceKey,
   type PreferenceRegistry,
@@ -36,7 +36,7 @@ export function ExclusiveSegment(props: {
   tooltip?: string;
   themeChoice?: string;
   action?: ActionControl;
-  onActionFeedback?(outcome: Exclude<ActionOutcome, { kind: "shown" }>): void;
+  onActionFeedback?(outcome: ActionFeedback): void;
   onChoose?(): void;
   children: Element;
 }): Element {

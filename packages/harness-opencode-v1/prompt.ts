@@ -70,7 +70,7 @@ export function prompt(
     sessionID: string,
     messageID: string,
     origin?: import("@otk/protocol").RequestOrigin,
-  ) => void,
+  ) => void | Promise<void>,
   reader: Messages = new Messages(client, directory.cached),
   dispatched: (sessionID: string, messageID: string) => boolean = () => false,
 ): PromptCapability {
@@ -124,7 +124,8 @@ export function prompt(
       }
       const origin = operation?.key.origin;
       const messageID = input.messageID ?? submissionID();
-      submitted?.(input.sessionID, messageID, origin);
+      const retained = submitted?.(input.sessionID, messageID, origin);
+      if (retained) await (operation?.wait?.(retained) ?? retained);
       const key = `${input.sessionID}/${messageID}`;
       const request = client.request(
         `/session/${encodeURIComponent(native)}/prompt_async`,

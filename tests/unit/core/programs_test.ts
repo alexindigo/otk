@@ -367,7 +367,10 @@ test("path edits publish one programs revision and recompute just the affected c
       instance: "A",
       field: "mounts",
       add: ["/one"],
-    }, (target, rows) => programs.store.paths.replace(target, rows));
+    }, (target, rows) => {
+      programs.store.paths.replace(target, rows);
+      return Promise.resolve();
+    });
     const after = programs.frame("u");
     assertEquals(after.revision, before + 1);
     assertEquals(updates, ["A"]);
@@ -585,6 +588,39 @@ test("project retirement keeps the survivor's execution and reports the discarde
       kept: { mode: "host" },
       discarded: { mode: "container", template: "work" },
     }]);
+    const paths = programs.store.paths;
+    const target = {
+      scope: { kind: "project", id: order.create("u", "/paths") },
+    } as const;
+    const kept = { scope: { kind: "project", id: a } } as const;
+    const defaults = [{ field: "shared", path: "/shared", op: "add" }] as const;
+    paths.replace(target, defaults);
+    assertThrows(
+      () =>
+        db.write((tx) => {
+          order.attach("u", "/paths", a, tx);
+          assertEquals(paths.list(target), []);
+          throw new Error("rollback path retirement");
+        }),
+      Error,
+      "rollback path retirement",
+    );
+    assertEquals(notices.length, 1);
+    assertEquals(paths.list(target), [...defaults]);
+    order.attach("u", "/paths", a);
+    assertEquals(paths.list(target), []);
+    assertEquals(paths.list(kept), []);
+    assertEquals(notices[1], {
+      t: "execution.conflict",
+      survivor: a,
+      retired: target.scope.id,
+      survivorName: "a",
+      retiredName: "paths",
+      directory: "/a",
+      kept: { mode: "host" },
+      discarded: { mode: "inherit" },
+      pathsConflict: true,
+    });
     stop();
   } finally {
     close();

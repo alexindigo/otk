@@ -9,6 +9,10 @@ import {
 import { HarnessError } from "@otk/harness";
 import type { RequestRecord, Seen, Tasks } from "@otk/store";
 import type { IndexStore } from "../index/store.ts";
+import type {
+  LocalCommand,
+  LocalCommandResult,
+} from "../requests/durable-repository.ts";
 import {
   localExecution,
   localResultExecution,
@@ -19,12 +23,48 @@ import {
 import { object, sessionID, text } from "../ws/params.ts";
 import type { RpcContext, RpcRegistry } from "../ws/registry.ts";
 import {
+  acknowledgedInboxValue,
+  inboxWriterRejection,
+} from "../storage/inbox-acks.ts";
+import {
   closedReceipt,
   movedTaskReceipt,
   taskReceipt,
   tasksReceipt,
 } from "./inbox-receipts.ts";
 import { projectPath } from "./project-scan.ts";
+import {
+  closeTask,
+  editableTask,
+  moveTaskRoot,
+  promoteTaskRoot,
+  reopenTask,
+  TASK_CLOSE_REFRESH,
+  TASK_MEMBERSHIP_CHANGED,
+  TASK_OPEN_NOT_MEMBER,
+  TASK_SESSION_UNAVAILABLE,
+  type TaskMove,
+} from "./inbox-task-writes.ts";
+
+export async function prepareTaskHierarchy(
+  ctx: RpcContext,
+  index: IndexStore,
+  id: string,
+): Promise<void> {
+  const hierarchy = index.hierarchy;
+  const { identities } = ctx.sessionReads;
+  const signal = ctx.execution?.signal ?? ctx.request?.signal;
+  if (
+    !index.getMetadata(id)?.deleted &&
+    hierarchy.node(id)?.ancestry !== "complete"
+  ) {
+    const ready = identities([id], signal).then((rows) =>
+      hierarchy.prepare(rows, identities, signal)
+    );
+    await (ctx.execution?.wait?.(ready) ?? ready);
+  }
+  signal?.throwIfAborted();
+}
 
 export function registerInboxTasks(
   rpc: RpcRegistry,
@@ -51,22 +91,7 @@ export function registerInboxTasks(
     ctx: RpcContext,
     id: string,
   ): Promise<TaskDestination | null> {
-    const hierarchy = o.index.hierarchy;
-    const { identities } = ctx.sessionReads;
-    const signal = ctx.execution?.signal ?? ctx.request?.signal;
-    const deleted = !!o.index.getMetadata(id)?.deleted;
-    const current = hierarchy.node(id);
-    if (!deleted && current?.ancestry !== "complete") {
-      const ready = identities([id], signal).then((rows) =>
-        hierarchy.prepare(
-          rows,
-          identities,
-          signal,
-        )
-      );
-      await (ctx.execution?.wait?.(ready) ?? ready);
-    }
-    signal?.throwIfAborted();
+    await prepareTaskHierarchy(ctx, o.index, id);
     return publishedTaskDestination(id);
   }
 
@@ -98,7 +123,7 @@ export function registerInboxTasks(
     ) {
       throw new HarnessError(
         "params",
-        "Task membership changed or is unavailable",
+        TASK_SESSION_UNAVAILABLE,
       );
     }
     const source = hierarchy.directory(root);
@@ -110,18 +135,18 @@ export function registerInboxTasks(
     }
   }
 
-  function taskMembershipEdit(id: string): () => TaskRecord {
-    const tasks = s.tasks, before = tasks.get(id);
-    const unavailable = () =>
-      new HarnessError("params", "The task closed before membership was saved");
-    if (before.closed) throw unavailable();
-    return () => {
-      const task = tasks.get(id);
-      if (task.closed || task.closeRevision !== before.closeRevision) {
-        throw unavailable();
-      }
-      return task;
-    };
+  function taskMembershipRevision(id: string): number {
+    return editableTask(s.tasks, id).closeRevision ?? 0;
+  }
+
+  function writeCommand<C extends LocalCommand>(
+    ctx: RpcContext,
+    command: C,
+    direct: () => LocalCommandResult<C>["value"],
+  ): LocalCommandResult<C>["value"] | Promise<LocalCommandResult<C>["value"]> {
+    return ctx.execution?.localCommand
+      ? acknowledgedInboxValue(ctx.execution.localCommand(command))
+      : direct();
   }
 
   const sessions = (p: Record<string, unknown>) => {
@@ -196,10 +221,13 @@ export function registerInboxTasks(
     },
   });
   rpc.register("tasks.open", {
-    execution: localExecution(
-      (p: { id: string }) => ({ resource: p.id }),
-      taskReceipt,
-    ),
+    execution: {
+      ...localExecution(
+        (p: { id: string }) => ({ resource: p.id }),
+        taskReceipt,
+      ),
+      durable: "tasks.open",
+    },
     params(p) {
       if (
         !Number.isSafeInteger(p.closeRevision) || Number(p.closeRevision) < 0
@@ -213,23 +241,38 @@ export function registerInboxTasks(
         explicit: p.explicit === true,
       };
     },
-    handler: (ctx, p) =>
-      localWrite(ctx, (tx) => {
-        if (o.index.hierarchy.node(p.sessionID)?.taskID !== p.id) {
-          throw new HarnessError("params", "Session is not in this task");
-        }
-        const task = s.tasks.reopen(p.id, p.closeRevision, p.sessionID, tx);
-        if (p.explicit && !o.index.getMetadata(p.sessionID)?.deleted) {
-          s.seen.setOpened(user(), p.sessionID, true, tx);
-        }
-        return task;
-      }, taskReceipt),
+    handler: (ctx, { id, sessionID, closeRevision, explicit }) => {
+      const node = o.index.hierarchy.node(sessionID);
+      if (node?.taskID !== id || !node.rootID) {
+        throw new HarnessError("params", TASK_OPEN_NOT_MEMBER);
+      }
+      const input = {
+        id,
+        sessionID,
+        root: node.rootID,
+        closeRevision,
+        retain: explicit && !o.index.getMetadata(sessionID)?.deleted,
+      };
+      return writeCommand(
+        ctx,
+        { name: "tasks.open", input },
+        () =>
+          localWrite(
+            ctx,
+            (tx) => reopenTask(s.tasks, s.seen, tx, input, user()),
+            taskReceipt,
+          ),
+      );
+    },
   });
   rpc.register("tasks.create", {
-    execution: preparedLocalExecution(
-      (p: { directory: string }) => ({ directory: p.directory }),
-      taskReceipt,
-    ),
+    execution: {
+      ...preparedLocalExecution(
+        (p: { directory: string }) => ({ directory: p.directory }),
+        taskReceipt,
+      ),
+      durable: "tasks.create",
+    },
     params: (p) => ({
       directory: projectPath(text(p, "directory")!),
       name: text(p, "name")!,
@@ -237,13 +280,16 @@ export function registerInboxTasks(
     }),
     handler: async (ctx, p) => {
       for (const id of p.sessions) await taskDestination(ctx, id);
-      return localWrite(
+      for (const id of p.sessions) checkTaskRoot(id, p.directory);
+      return writeCommand(
         ctx,
-        (tx) => {
-          for (const id of p.sessions) checkTaskRoot(id, p.directory);
-          return s.tasks.create(p.directory, p.name, p.sessions, tx);
-        },
-        taskReceipt,
+        { name: "tasks.create", input: p },
+        () =>
+          localWrite(
+            ctx,
+            (tx) => s.tasks.create(p.directory, p.name, p.sessions, tx),
+            taskReceipt,
+          ),
       );
     },
   });
@@ -254,6 +300,7 @@ export function registerInboxTasks(
         taskReceipt,
       ),
       taskProjection: projectTask,
+      durable: "tasks.promote",
     },
     params: (p) => ({
       sessionID: sessionID(p)!,
@@ -266,21 +313,39 @@ export function registerInboxTasks(
         throw new HarnessError("params", "Session ancestry is unavailable");
       }
       if (member.kind === "assigned") {
-        return localWrite(ctx, () => s.tasks.get(member.taskID), taskReceipt);
+        return writeCommand(
+          ctx,
+          { name: "tasks.promote", input: { root: member.rootID } },
+          () => localWrite(ctx, () => s.tasks.get(member.taskID), taskReceipt),
+        );
       }
       const root = member.rootID;
       const directory = o.index.hierarchy.directory(root)!;
       const name = p.name ?? o.index.getMetadata(root)?.title ??
         (await ctx.sessionReads.getSession(root, ctx.execution?.signal))
           .title;
-      return localWrite(ctx, (tx) => {
-        const current = o.index.hierarchy.node(p.sessionID)?.membership;
-        if (current?.kind === "assigned") return s.tasks.get(current.taskID);
-        if (current?.kind !== "unassigned" || current.rootID !== root) {
-          throw new HarnessError("params", "Task membership changed");
-        }
-        return s.tasks.create(directory, name, [root], tx);
-      }, taskReceipt);
+      const current = o.index.hierarchy.node(p.sessionID)?.membership;
+      if (current?.kind === "assigned") {
+        return writeCommand(
+          ctx,
+          { name: "tasks.promote", input: { root: current.rootID } },
+          () => localWrite(ctx, () => s.tasks.get(current.taskID), taskReceipt),
+        );
+      }
+      if (current?.kind !== "unassigned" || current.rootID !== root) {
+        throw new HarnessError("params", TASK_MEMBERSHIP_CHANGED);
+      }
+      const create = { directory, name };
+      return writeCommand(
+        ctx,
+        { name: "tasks.promote", input: { root, create } },
+        () =>
+          localWrite(
+            ctx,
+            (tx) => promoteTaskRoot(s.tasks, tx, root, create),
+            taskReceipt,
+          ),
+      );
     },
   });
   rpc.register("tasks.rename", {
@@ -290,26 +355,40 @@ export function registerInboxTasks(
         taskReceipt,
       ),
       taskProjection: projectTask,
+      durable: "tasks.rename",
     },
     params: (p) => ({ id: text(p, "id")!, name: text(p, "name")! }),
     handler: (ctx, p) =>
-      localWrite(ctx, (tx) => s.tasks.rename(p.id, p.name, tx), taskReceipt),
+      writeCommand(
+        ctx,
+        { name: "tasks.rename", input: p },
+        () =>
+          localWrite(
+            ctx,
+            (tx) => s.tasks.rename(p.id, p.name, tx),
+            taskReceipt,
+          ),
+      ),
   });
   rpc.register("tasks.reorder", {
-    execution: localExecution(
-      (p: { directory: string }) => ({ directory: p.directory }),
-      tasksReceipt,
-    ),
+    execution: {
+      ...localExecution(
+        (p: { directory: string }) => ({ directory: p.directory }),
+        tasksReceipt,
+      ),
+      durable: "tasks.reorder",
+    },
     params: (p) => ({
       directory: projectPath(text(p, "directory")!),
       ids: strings(p, "ids"),
     }),
     handler: (ctx, p) =>
-      localWrite(
-        ctx,
-        (tx) => s.tasks.reorder(p.directory, p.ids, tx),
-        tasksReceipt,
-      ),
+      writeCommand(ctx, { name: "tasks.reorder", input: p }, () =>
+        localWrite(
+          ctx,
+          (tx) => s.tasks.reorder(p.directory, p.ids, tx),
+          tasksReceipt,
+        )),
   });
   rpc.register("tasks.close", {
     execution: {
@@ -318,6 +397,7 @@ export function registerInboxTasks(
         closedReceipt,
         () => null,
       ),
+      durable: "tasks.close",
       taskProjection(record) {
         const id = record.scope_resource;
         return id
@@ -326,20 +406,37 @@ export function registerInboxTasks(
       },
     },
     params: (p) => text(p, "id")!,
-    handler: (ctx, id) => {
-      localWrite(ctx, (tx) => {
-        const owner = user();
-        const opened = o.opened.get(owner);
-        if (opened?.size) {
-          for (const member of o.index.hierarchy.members(id)) {
-            if (opened.has(member)) {
-              s.seen.setOpened(owner, member, false, tx);
-            }
+    handler: async (ctx, id) => {
+      const execution = ctx.execution;
+      if (execution?.localCommand) {
+        // Native families are held only by the index. Retry a confirmed
+        // rollback if a queued membership edit changed the anchor set; never
+        // replay an unknown commit or silently omit the newly attached family.
+        for (;;) {
+          execution.signal.throwIfAborted();
+          const anchors = s.tasks.get(id).sessions;
+          const members = anchors.length ? o.index.hierarchy.members(id) : [];
+          try {
+            await execution.localCommand({
+              name: "tasks.close",
+              input: { id, anchors, members },
+            });
+            return null;
+          } catch (error) {
+            if (inboxWriterRejection(error) !== TASK_CLOSE_REFRESH) throw error;
+            await execution.wait?.(Promise.resolve());
           }
         }
-        s.tasks.close(id, tx);
-        return { taskID: id, closed: true as const };
-      }, closedReceipt);
+      }
+      const owner = user();
+      const members = o.opened.get(owner)?.size
+        ? o.index.hierarchy.members(id)
+        : [];
+      localWrite(
+        ctx,
+        (tx) => closeTask(s.tasks, s.seen, tx, id, owner, members),
+        closedReceipt,
+      );
       return null;
     },
   });
@@ -358,10 +455,11 @@ export function registerInboxTasks(
       ),
       ordering: "target",
       taskProjection: projectTask,
+      durable: "tasks.addSession",
     },
     params: member,
     handler: async (ctx, p) => {
-      const current = taskMembershipEdit(p.id);
+      const revision = taskMembershipRevision(p.id);
       const target = await taskDestination(ctx, p.sessionID);
       const root = target?.hierarchy.rootID;
       if (!root || target.deleted) {
@@ -370,10 +468,22 @@ export function registerInboxTasks(
           "Session ancestry is unavailable",
         );
       }
-      return localWrite(ctx, (tx) => {
-        checkTaskRoot(root, current().directory, p.sessionID, p.id);
-        return s.tasks.addSession(p.id, root, tx);
-      }, taskReceipt);
+      checkTaskRoot(
+        root,
+        editableTask(s.tasks, p.id, revision).directory,
+        p.sessionID,
+        p.id,
+      );
+      return writeCommand(
+        ctx,
+        { name: "tasks.addSession", input: { id: p.id, root, revision } },
+        () =>
+          localWrite(
+            ctx,
+            (tx) => s.tasks.addSession(p.id, root, tx),
+            taskReceipt,
+          ),
+      );
     },
   });
   rpc.register("tasks.removeSession", {
@@ -386,23 +496,29 @@ export function registerInboxTasks(
         taskReceipt,
       ),
       ordering: "target",
+      durable: "tasks.removeSession",
     },
     params: member,
     handler: (ctx, p) =>
-      localWrite(
+      writeCommand(
         ctx,
-        (tx) => s.tasks.removeSession(p.id, p.sessionID, tx),
-        taskReceipt,
+        { name: "tasks.removeSession", input: p },
+        () =>
+          localWrite(
+            ctx,
+            (tx) => s.tasks.removeSession(p.id, p.sessionID, tx),
+            taskReceipt,
+          ),
       ),
   });
-  type Move = import("@otk/protocol").RpcParams<"tasks.moveSession">;
   rpc.register("tasks.moveSession", {
     execution: {
       ...preparedLocalExecution(
-        (p: Move) => ({ sessionID: p.sessionID, resource: p.id }),
+        (p: TaskMove) => ({ sessionID: p.sessionID, resource: p.id }),
         movedTaskReceipt,
       ),
       ordering: "target",
+      durable: "tasks.moveSession",
       taskProjection(record) {
         const id = record.scope_resource, root = record.scope_session;
         if (!id || !root) return;
@@ -413,7 +529,7 @@ export function registerInboxTasks(
         );
       },
     },
-    params(p): Move {
+    params(p): TaskMove {
       const target = object(p.destination);
       const kind = target.kind;
       if (kind !== "task" && kind !== "discovered" && kind !== "new") {
@@ -428,36 +544,34 @@ export function registerInboxTasks(
           : { kind },
       };
     },
-    handler: async (ctx, { id, sessionID, destination }) => {
-      const source = taskMembershipEdit(id);
-      const target = destination.kind === "task"
-        ? taskMembershipEdit(destination.id)
+    handler: async (ctx, p) => {
+      const { id, sessionID, destination } = p;
+      const fromRevision = taskMembershipRevision(id);
+      const toRevision = destination.kind === "task"
+        ? taskMembershipRevision(destination.id)
         : undefined;
       await taskDestination(ctx, sessionID);
-      return localWrite(ctx, (tx) => {
-        const from = source(), to = target?.();
-        if (s.tasks.owner(sessionID) !== id) {
-          throw new HarnessError("params", "Task membership changed");
-        }
-        checkTaskRoot(
-          sessionID,
-          to?.directory ?? from.directory,
-          sessionID,
-          id,
-        );
-        if (to?.id === id) return from;
-        s.tasks.removeSession(id, sessionID, tx);
-        if (to) return s.tasks.addSession(to.id, sessionID, tx);
-        if (destination.kind === "new") {
-          return s.tasks.create(
-            from.directory,
-            destination.name,
-            [sessionID],
-            tx,
-          );
-        }
-        return null;
-      }, movedTaskReceipt);
+      const from = editableTask(s.tasks, id, fromRevision);
+      const to = destination.kind === "task"
+        ? editableTask(s.tasks, destination.id, toRevision)
+        : undefined;
+      if (s.tasks.owner(sessionID) !== id) {
+        throw new HarnessError("params", TASK_MEMBERSHIP_CHANGED);
+      }
+      checkTaskRoot(sessionID, to?.directory ?? from.directory, sessionID, id);
+      return writeCommand(
+        ctx,
+        {
+          name: "tasks.moveSession",
+          input: { ...p, fromRevision, toRevision },
+        },
+        () =>
+          localWrite(
+            ctx,
+            (tx) => moveTaskRoot(s.tasks, tx, p, fromRevision, toRevision),
+            movedTaskReceipt,
+          ),
+      );
     },
   });
   rpc.register("tasks.sessions", {
@@ -467,18 +581,24 @@ export function registerInboxTasks(
         taskReceipt,
       ),
       ordering: "target",
+      durable: "tasks.sessions",
     },
     params: (p) => ({ id: text(p, "id")!, sessions: sessions(p) }),
     handler: async (ctx, p) => {
-      const current = taskMembershipEdit(p.id);
+      const revision = taskMembershipRevision(p.id);
       for (const id of p.sessions) await taskDestination(ctx, id);
-      return localWrite(ctx, (tx) => {
-        const task = current();
-        for (const id of p.sessions) {
-          checkTaskRoot(id, task.directory, id, p.id);
-        }
-        return s.tasks.sessions(p.id, p.sessions, tx);
-      }, taskReceipt);
+      const task = editableTask(s.tasks, p.id, revision);
+      for (const id of p.sessions) checkTaskRoot(id, task.directory, id, p.id);
+      return writeCommand(
+        ctx,
+        { name: "tasks.sessions", input: { ...p, revision } },
+        () =>
+          localWrite(
+            ctx,
+            (tx) => s.tasks.sessions(p.id, p.sessions, tx),
+            taskReceipt,
+          ),
+      );
     },
   });
 }

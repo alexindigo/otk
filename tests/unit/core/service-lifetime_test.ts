@@ -13,7 +13,9 @@ import {
   Prefs,
   prefsMigrations,
   requestsMigrations,
+  seenMigrations,
   sessionOwnersMigrations,
+  type StoreQueries,
 } from "@otk/store";
 import {
   IndexStore,
@@ -95,13 +97,15 @@ test("current plugin schema reopens in the legacy scope and isolates new same-ki
     ] as const
   ) {
     const backend = harness({ kind });
-    backend.storage = (storage) => {
+    backend.durableStorage = async (storage) => {
       assertEquals(storage.get("same/key"), expected, id);
       assertEquals(
         storage.scan({ prefix: "", limit: 10 }),
         expected === undefined ? [] : [{ key: "same/key", value: expected }],
       );
-      if (write !== undefined) storage.set("same/key", write);
+      if (write !== undefined) {
+        await storage.batch([{ op: "put", key: "same/key", value: write }]);
+      }
     };
     const app = await startApplication(
       settings,
@@ -130,7 +134,10 @@ test("application awaits upgrades in order only for the registered transition ow
       return Promise.resolve();
     },
   });
-  backend.storage = () => events.push("storage");
+  backend.durableStorage = () => {
+    events.push("storage");
+    return Promise.resolve();
+  };
   const instances = new InstanceRegistry({
     id: "host",
     kind,
@@ -142,7 +149,10 @@ test("application awaits upgrades in order only for the registered transition ow
       {
         owner: "host",
         kind,
-        async run(_store: OtkDb, owner: InstanceRuntime) {
+        run() {
+          throw new Error("Expected worker-backed startup");
+        },
+        async runDurable(_ports: unknown, owner: InstanceRuntime) {
           assertStrictEquals(owner, instances.default);
           await Promise.resolve();
           events.push("first");
@@ -166,6 +176,9 @@ test("application awaits upgrades in order only for the registered transition ow
         owner: "host",
         kind,
         run() {
+          throw new Error("Expected worker-backed startup");
+        },
+        runDurable() {
           events.push("second");
         },
       },
@@ -197,7 +210,7 @@ for (
     const events: string[] = [];
     const lifetime = new AbortController();
     const failure = new Error(`${phase} failed`);
-    let db: OtkDb | undefined;
+    let db: StoreQueries | undefined;
     let workerStop: Promise<void> | undefined;
     const digest = {
       start() {
@@ -213,7 +226,7 @@ for (
       stop() {
         return workerStop ??= Promise.resolve().then(() => {
           assert(
-            db?.connection.isOpen,
+            db?.get("SELECT 1 AS open")?.open === 1,
             "shared store closed before worker join",
           );
           events.push("worker:stopped");
@@ -244,32 +257,40 @@ for (
       upgradeOwner: "host",
     }, backend);
     const runtime = instances.default;
-    backend.storage = () => {
+    backend.durableStorage = () => {
       assertEquals(
-        db?.connection.prepare("SELECT session FROM session_seen").get()
-          ?.session,
+        db?.get("SELECT session FROM session_seen")?.session,
         "opcv2-ses_one",
       );
       events.push("composition:storage");
       if (phase === "composition") throw failure;
       if (phase === "abort") lifetime.abort(failure);
+      return Promise.resolve();
     };
     const occupied = phase === "bind"
       ? Deno.listen({ hostname: "127.0.0.1", port: 0 })
       : undefined;
     if (occupied) settings.server.port = (occupied.addr as Deno.NetAddr).port;
     try {
+      const previous = new OtkDb(root, [seenMigrations], settings.storage);
+      try {
+        previous.connection.exec(
+          "INSERT INTO session_seen(user, session, time) VALUES('local','opcv1-ses_one',1)",
+        );
+      } finally {
+        previous.close();
+      }
       const starting = startApplication(settings, instances, root, {
         signal: lifetime.signal,
         upgrades: [
           {
             owner: "host",
             kind: "opencode-v2-server",
-            run(store) {
-              db = store;
-              db.connection.exec(
-                "INSERT INTO session_seen(user, session, time) VALUES('local','opcv1-ses_one',1)",
-              );
+            run() {
+              throw new Error("Expected worker-backed startup");
+            },
+            runDurable({ queries }) {
+              db = queries;
             },
           },
           createOpencodeV2Upgrade({
@@ -309,7 +330,7 @@ for (
     } finally {
       occupied?.close();
     }
-    assert(!db?.connection.isOpen);
+    assertThrows(() => db!.get("SELECT 1"));
     const backendAttempted = phase === "backend" || phase === "stop";
     assertEquals(runtime.generation, backendAttempted ? 1 : 0);
     assertEquals(runtime.status, "stopped");

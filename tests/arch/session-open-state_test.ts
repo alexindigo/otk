@@ -11,6 +11,7 @@ const inbox = "core/features/inbox.ts";
 const inboxTasks = "core/features/inbox-tasks.ts";
 const creation = "core/features/task-create.ts";
 const taskWrites = "core/features/inbox-task-writes.ts";
+const seenWrites = "core/features/inbox-seen-writes.ts";
 const creationWrites = "core/features/created-session-commands.ts";
 const inboxCommands = "core/storage/inbox-commands.ts";
 const durableWorker = "core/storage/durable-worker.ts";
@@ -139,8 +140,116 @@ function parameterField(pattern: t.Node | undefined, key: string) {
   )?.value;
 }
 
+/** Prove the shared implementation, not just a caller with the right spelling. */
+function sessionOpenWrite(source: Source): Call | undefined {
+  if (source.path !== seenWrites) return;
+  return source.calls("setOpened").find((call) => {
+    const owner = source.function(call);
+    return owner?.type === "FunctionDeclaration" && !owner.async &&
+      owner.id?.name === "writeSessionOpened" &&
+      source.parent.get(owner)?.type === "ExportNamedDeclaration" &&
+      reads(source, call.callee, owner.params[1], "setOpened") &&
+      reads(source, call.arguments[0], owner.params[4]) &&
+      reads(
+        source,
+        call.arguments[1],
+        parameterField(owner.params[3], "sessionID"),
+        "sessionID",
+      ) &&
+      reads(
+        source,
+        call.arguments[2],
+        parameterField(owner.params[3], "opened"),
+        "opened",
+      ) &&
+      reads(source, call.arguments[3], owner.params[2]);
+  });
+}
+
+function usesSessionOpenWriter(
+  source: Source,
+  call: Call,
+  module: string,
+  shared: Source | undefined,
+): boolean {
+  return from(source, call, module, "writeSessionOpened") &&
+    !!shared && !!sessionOpenWrite(shared);
+}
+
+/** Preparation can add a proof, but receives the original validated Open. */
+function preparedOpenInput(
+  source: Source,
+  input: t.Node,
+  ctx: t.Node,
+  sessionID: t.Node | undefined,
+  opened: t.Node | undefined,
+): boolean {
+  const prepared = source.value(input);
+  if (prepared?.type !== "AwaitExpression") return false;
+  const call = prepared.argument;
+  if (
+    call.type !== "CallExpression" ||
+    call.callee.type !== "MemberExpression" || call.callee.computed ||
+    call.callee.object.type !== "ThisExpression" ||
+    call.callee.property.type !== "PrivateName" ||
+    call.callee.property.id.name !== "prepareOpenedWrite" ||
+    !reads(source, call.arguments[0], ctx) ||
+    !reads(source, call.arguments[1], sessionID, "sessionID") ||
+    !reads(source, call.arguments[2], opened, "opened")
+  ) return false;
+  let body: t.Node | undefined = source.parent.get(call);
+  while (body && body.type !== "ClassBody") body = source.parent.get(body);
+  const prepare = body?.type === "ClassBody"
+    ? body.body.find((node): node is t.ClassPrivateMethod =>
+      node.type === "ClassPrivateMethod" &&
+      node.key.id.name === "prepareOpenedWrite"
+    )
+    : undefined;
+  if (!prepare?.async) return false;
+  const result = returned(prepare.body);
+  // The proof is populated in place, so value() correctly refuses to treat the
+  // whole object as immutable. Its original scalar fields still need proving.
+  const binding = result?.type === "Identifier"
+    ? source.binding(result.name, result)
+    : undefined;
+  if (binding) {
+    if (binding.mutable || binding.scope !== prepare.body) return false;
+    for (const node of nodes(prepare.body)) {
+      const target = node.type === "AssignmentExpression"
+        ? node.left
+        : node.type === "UpdateExpression"
+        ? node.argument
+        : undefined;
+      if (!target) continue;
+      let root: t.Node = target;
+      while (
+        root.type === "MemberExpression" ||
+        root.type === "OptionalMemberExpression"
+      ) root = root.object;
+      if (
+        root.type !== "Identifier" ||
+        source.binding(root.name, root) !== binding
+      ) continue;
+      if (
+        node.type !== "AssignmentExpression" || node.operator !== "=" ||
+        target.type !== "MemberExpression" || target.object !== root ||
+        (target.computed
+            ? source.string(target.property)
+            : property(target.property)) !==
+          "proof"
+      ) return false;
+    }
+  }
+  const value = binding && !binding.mutable
+    ? binding.value
+    : source.value(result);
+  return !!value &&
+    reads(source, ownField(source, value, "sessionID"), prepare.params[1]) &&
+    reads(source, ownField(source, value, "opened"), prepare.params[2]);
+}
+
 /** The named, validated command must return before the direct fixture fallback. */
-function fixtureOpenWrite(source: Source): Call | undefined {
+function fixtureOpenWrite(source: Source, shared?: Source): Call | undefined {
   const options = rpcOptions(source, openedMethod);
   if (!options) return;
   const execution = ownField(source, options, "execution");
@@ -201,8 +310,13 @@ function fixtureOpenWrite(source: Source): Call | undefined {
   if (
     source.string(ownField(source, command, "name")) !== openedMethod ||
     !input ||
-    !reads(source, ownField(source, input, "opened"), opened, "opened") ||
-    !reads(source, ownField(source, input, "sessionID"), sessionID, "sessionID")
+    !(reads(source, ownField(source, input, "opened"), opened, "opened") &&
+        reads(
+          source,
+          ownField(source, input, "sessionID"),
+          sessionID,
+          "sessionID",
+        ) || preparedOpenInput(source, input, ctx, sessionID, opened))
   ) return;
 
   const direct = returned(handler.body);
@@ -213,6 +327,18 @@ function fixtureOpenWrite(source: Source): Call | undefined {
   ) return;
   const effect = direct.arguments[1];
   if (effect?.type !== "ArrowFunctionExpression" || effect.async) return;
+  const write = source.value(returned(effect.body));
+  const stores = write?.type === "CallExpression"
+    ? source.access(write.arguments[0])?.binding.declaration
+    : undefined;
+  if (
+    write?.type === "CallExpression" &&
+    usesSessionOpenWriter(source, write, "./inbox-seen-writes.ts", shared) &&
+    reads(source, write.arguments[0], stores, "tasks") &&
+    reads(source, write.arguments[1], stores, "seen") &&
+    reads(source, write.arguments[2], effect.params[0]) &&
+    source.value(write.arguments[3]) === source.value(input)
+  ) return write;
   return source.calls("setOpened").find((call) =>
     source.function(call) === effect &&
     reads(source, call.arguments[1], sessionID, "sessionID") &&
@@ -221,7 +347,7 @@ function fixtureOpenWrite(source: Source): Call | undefined {
   );
 }
 
-function workerOpenWrite(source: Source): Call | undefined {
+function workerOpenWrite(source: Source, shared?: Source): Call | undefined {
   const registry = named(source, "inboxCompletionRegistry");
   if (registry.type !== "FunctionDeclaration") return;
   const table = returned(registry.body);
@@ -232,9 +358,9 @@ function workerOpenWrite(source: Source): Call | undefined {
   if (result?.type !== "ObjectExpression") return;
   const spread = result.properties[0];
   if (spread?.type !== "SpreadElement") return;
-  const command = spread.argument;
+  const command = source.value(spread.argument);
   if (
-    command.type !== "CallExpression" ||
+    command?.type !== "CallExpression" ||
     source.string(command.arguments[0]) !== openedMethod ||
     !reads(source, command.arguments[1], completion.params[0]) ||
     !reads(source, command.arguments[2], completion.params[1])
@@ -257,6 +383,23 @@ function workerOpenWrite(source: Source): Call | undefined {
     )
   ) return;
   const [input] = completion.params;
+  const write = source.value(
+    effect.body.type === "BlockStatement" ? returned(effect.body) : effect.body,
+  );
+  if (
+    write?.type === "CallExpression" &&
+    usesSessionOpenWriter(
+      source,
+      write,
+      "../features/inbox-seen-writes.ts",
+      shared,
+    ) &&
+    reads(source, write.arguments[0], registry.params[0]) &&
+    reads(source, write.arguments[1], registry.params[1]) &&
+    reads(source, write.arguments[2], effect.params[0]) &&
+    reads(source, write.arguments[3], input) &&
+    reads(source, write.arguments[4], input, "key", "principal")
+  ) return write;
   return source.calls("setOpened").find((call) =>
     source.function(call) === effect &&
     reads(source, call.callee, registry.params[1], "setOpened") &&
@@ -296,6 +439,7 @@ function workerCallsInboxRegistry(source: Source): boolean {
 }
 
 function sharedOpenWriter(source: Source, call: Call): boolean {
+  if (source.path === seenWrites) return sessionOpenWrite(source) === call;
   const owner = source.function(call);
   const opened = call.arguments[2];
   if (
@@ -345,13 +489,17 @@ function taskRetainRequiresExplicit(source: Source): boolean {
     );
 }
 
-function writerViolations(source: Source, worker = false): string[] {
+function writerViolations(
+  source: Source,
+  worker = false,
+  shared?: Source,
+): string[] {
   const { path } = source;
   const errors: string[] = [];
   const owned = worker && path === inboxCommands
-    ? workerOpenWrite(source)
+    ? workerOpenWrite(source, shared)
     : worker && path === inbox
-    ? fixtureOpenWrite(source)
+    ? fixtureOpenWrite(source, shared)
     : undefined;
   if (worker && (path === inboxCommands || path === inbox) && !owned) {
     errors.push(
@@ -397,6 +545,13 @@ function writerViolations(source: Source, worker = false): string[] {
             )))
     ) continue;
     errors.push("setOpened outside explicit Open, Close or creation");
+  }
+  if (worker) {
+    for (const call of source.calls("writeSessionOpened")) {
+      if (call !== owned) {
+        errors.push("writeSessionOpened outside the owned Open transaction");
+      }
+    }
   }
   for (const call of source.calls("call")) {
     const method = source.string(call.arguments[0]);
@@ -515,6 +670,10 @@ Deno.test("D85/D103: Open writes are owned by explicit session Open and creation
   const sources = await productionSources();
   const worker = sources.get(durableWorker);
   const workerMode = worker !== undefined;
+  const sharedText = sources.get(seenWrites);
+  const shared = sharedText === undefined
+    ? undefined
+    : new Source(sharedText, seenWrites);
   if (worker !== undefined) {
     assert(sources.has(inboxCommands), "missing inbox completion registry");
     assert(
@@ -524,15 +683,16 @@ Deno.test("D85/D103: Open writes are owned by explicit session Open and creation
   }
   const candidates = [...sources].filter(([path, text]) =>
     !path.endsWith(".css") &&
-    (/setOpened|sessions\.opened|tasks\.open|inboxCompletionRegistry/.test(
-      text,
-    ) ||
+    (/setOpened|writeSessionOpened|sessions\.opened|tasks\.open|inboxCompletionRegistry/
+      .test(
+        text,
+      ) ||
       workerMode && [inbox, inboxCommands, inboxTasks].includes(path)) &&
     path !== "packages/ui/components/DialogHost.tsx"
   );
   for (const [path, text] of candidates) {
     assertEquals(
-      writerViolations(new Source(text, path), workerMode),
+      writerViolations(new Source(text, path), workerMode, shared),
       [],
       path,
     );
@@ -753,5 +913,212 @@ Deno.test("D85/D103 worker Open requires the exact command input and transaction
   ) {
     const source = new Source(worker.replace(before, after), inboxCommands);
     assert(writerViolations(source, true).length > 0, after);
+  }
+});
+
+Deno.test("D85/D103 shared Open follows the returned completion and the real Seen writer", function requiresSharedWorkerScope() {
+  const sharedWriter = `
+    export function writeSessionOpened(tasks, seen, tx, { sessionID, opened }, user) {
+      seen.setOpened(user, sessionID, opened, tx);
+      return opened;
+    }`;
+  const shared = new Source(sharedWriter, seenWrites);
+  const worker = `
+    import { completeLocalTransaction } from "../requests/local-completion.ts";
+    import { writeSessionOpened } from "../features/inbox-seen-writes.ts";
+    export function inboxCompletionRegistry(tasks, seen, requests) {
+      function complete(method, input, tx, effect, receipt) {
+        return completeLocalTransaction(tx, effect, receipt.encode, receipt.validate, finish);
+      }
+      return {
+        "sessions.opened": function completeSessionOpened(input, tx) {
+          const result = complete("sessions.opened", input, tx,
+            (scope) => writeSessionOpened(tasks, seen, scope, input, input.key.principal),
+            openedReceipt);
+          return {
+            ...result,
+            ...(result.value === input.opened && { openedSession: input.sessionID }),
+          };
+        },
+      };
+    }`;
+  assertEquals(writerViolations(shared, true), []);
+  assertEquals(
+    writerViolations(new Source(worker, inboxCommands), true, shared),
+    [],
+  );
+  const aliased = worker.replace(
+    "import { writeSessionOpened }",
+    "import { writeSessionOpened as persistOpened }",
+  ).replace(
+    "(scope) => writeSessionOpened(tasks, seen, scope, input, input.key.principal)",
+    "(scope) => { return persistOpened(tasks, seen, scope, input, input.key.principal); }",
+  );
+  assertEquals(
+    writerViolations(new Source(aliased, inboxCommands), true, shared),
+    [],
+  );
+  for (
+    const [before, after] of [
+      ['"sessions.opened":', '"sessions.seen":'],
+      ['complete("sessions.opened"', 'complete("sessions.seen"'],
+      [
+        'complete("sessions.opened", input, tx',
+        'complete("sessions.opened", other, tx',
+      ],
+      [
+        'complete("sessions.opened", input, tx',
+        'complete("sessions.opened", input, other',
+      ],
+      ["...result,", "...other,"],
+      ["../features/inbox-seen-writes.ts", "../features/other-writes.ts"],
+      [
+        "import { writeSessionOpened }",
+        "import { other as writeSessionOpened }",
+      ],
+      ["import { writeSessionOpened }", "import writeSessionOpened"],
+      [
+        "writeSessionOpened(tasks, seen, scope",
+        "writeSessionOpened(other, seen, scope",
+      ],
+      [
+        "writeSessionOpened(tasks, seen, scope",
+        "writeSessionOpened(tasks, other, scope",
+      ],
+      ["seen, scope, input", "seen, tx, input"],
+      [
+        "scope, input, input.key.principal",
+        "scope, other, input.key.principal",
+      ],
+      ["input.key.principal)", "other.key.principal)"],
+      ["completeLocalTransaction(tx,", "completeLocalTransaction(other,"],
+      [
+        "completeLocalTransaction(tx, effect,",
+        "completeLocalTransaction(tx, other,",
+      ],
+      [
+        "(scope) => writeSessionOpened(tasks, seen, scope, input, input.key.principal)",
+        "(scope) => { writeSessionOpened(tasks, seen, scope, input, input.key.principal); return true; }",
+      ],
+      [
+        "(scope) => writeSessionOpened(tasks, seen, scope, input, input.key.principal)",
+        "(scope) => { const writeSessionOpened = other; return writeSessionOpened(tasks, seen, scope, input, input.key.principal); }",
+      ],
+    ]
+  ) {
+    assert(
+      writerViolations(
+        new Source(worker.replace(before, after), inboxCommands),
+        true,
+        shared,
+      ).length > 0,
+      after,
+    );
+  }
+  for (
+    const [before, after] of [
+      ["seen.setOpened", "other.setOpened"],
+      ["setOpened(user,", "setOpened(other,"],
+      ["user, sessionID,", "user, other,"],
+      ["sessionID, opened, tx", "sessionID, true, tx"],
+      ["sessionID, opened, tx", "sessionID, opened, other"],
+      ["seen.setOpened(user, sessionID, opened, tx);", ""],
+      [
+        "seen.setOpened(user, sessionID, opened, tx);",
+        "if (false) seen.setOpened(user, sessionID, opened, tx);",
+      ],
+      ["function writeSessionOpened(", "function other("],
+    ]
+  ) {
+    const wrong = new Source(sharedWriter.replace(before, after), seenWrites);
+    assert(
+      writerViolations(new Source(worker, inboxCommands), true, wrong).length >
+        0,
+      after,
+    );
+  }
+});
+
+Deno.test("D85/D103 prepared fixture Open shares the worker writer without changing input or transaction", function requiresPreparedFixtureScope() {
+  const shared = new Source(
+    `
+    export function writeSessionOpened(tasks, seen, tx, { sessionID, opened }, user) {
+      seen.setOpened(user, sessionID, opened, tx);
+      return opened;
+    }`,
+    seenWrites,
+  );
+  const serving = `
+    import { localWrite } from "../requests/policies.ts";
+    import { writeSessionOpened } from "./inbox-seen-writes.ts";
+    class Fixture {
+      async #prepareOpenedWrite(ctx, sessionID, opened) {
+        const input = { sessionID, opened };
+        input.proof = proof;
+        return input;
+      }
+      register(rpc, s) {
+        rpc.register("sessions.opened", {
+          execution: { durable: "sessions.opened" },
+          params: (p) => {
+            if (typeof p.opened !== "boolean") throw new Error("Expected boolean");
+            return { sessionID: p.sessionID, opened: p.opened };
+          },
+          handler: async (ctx, { sessionID, opened }) => {
+            const principal = ctx.execution?.principal ?? user();
+            const input = await this.#prepareOpenedWrite(ctx, sessionID, opened);
+            if (ctx.execution?.localCommand) {
+              return (await ctx.execution.localCommand({
+                name: "sessions.opened", input,
+              })).value;
+            }
+            return localWrite(ctx, (tx) => {
+              const result = writeSessionOpened(s.tasks, s.seen, tx, input, principal);
+              return result;
+            }, openedReceipt);
+          },
+        });
+      }
+    }`;
+  assertEquals(
+    writerViolations(new Source(serving, inbox), true, shared),
+    [],
+  );
+  for (
+    const [before, after] of [
+      [
+        "#prepareOpenedWrite(ctx, sessionID, opened);",
+        "#prepareOpenedWrite(ctx, sessionID, true);",
+      ],
+      [
+        "#prepareOpenedWrite(ctx, sessionID, opened);",
+        "#prepareOpenedWrite(other, sessionID, opened);",
+      ],
+      [
+        "#prepareOpenedWrite(ctx, sessionID, opened);",
+        "#prepareOpenedWrite(ctx, other, opened);",
+      ],
+      [
+        "const input = { sessionID, opened };",
+        "const input = { sessionID, opened: true };",
+      ],
+      ["input.proof = proof;", "input.opened = true;"],
+      ["input.proof = proof;", "input.sessionID = other;"],
+      ["./inbox-seen-writes.ts", "./other-writes.ts"],
+      ["s.tasks, s.seen, tx", "other.tasks, s.seen, tx"],
+      ["s.tasks, s.seen, tx", "s.tasks, other.seen, tx"],
+      ["s.seen, tx, input", "s.seen, other, input"],
+      ["tx, input, principal", "tx, other, principal"],
+      ["return result;", "return opened;"],
+    ]
+  ) {
+    assert(
+      writerViolations(
+        new Source(serving.replace(before, after), inbox),
+        true,
+        shared,
+      ).length > 0,
+      after,
+    );
   }
 });

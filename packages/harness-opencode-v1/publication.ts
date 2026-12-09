@@ -9,12 +9,18 @@ export function connectionPublication(
   return {
     index: sink.index,
     retainedSessions: sink.retainedSessions,
-    retainedTerminalSessions: sink.retainedTerminalSessions,
+    ...(sink.retainedTerminalSessions && {
+      retainedTerminalSessions(candidates: readonly string[]) {
+        return signal.aborted ? [] : sink.retainedTerminalSessions!(candidates);
+      },
+    }),
     error: (value) => {
       if (!signal.aborted) sink.error?.(value);
     },
-    projectSeeds: (values) => {
-      if (!signal.aborted) sink.projectSeeds?.(values);
+    projectSeeds: (values, current = () => true) => {
+      if (!signal.aborted && current()) {
+        return sink.projectSeeds?.(values, () => !signal.aborted && current());
+      }
     },
     projectMetadata: (project, source) =>
       !signal.aborted && (sink.projectMetadata?.(project, source) ?? false),
@@ -27,8 +33,10 @@ export function connectionPublication(
     indexReset: (entries) => {
       if (!signal.aborted) sink.indexReset(entries);
     },
-    indexUpsert: (entry) => {
-      if (!signal.aborted) sink.indexUpsert(entry);
+    indexUpsert: (entry, current = () => true) => {
+      if (!signal.aborted) {
+        sink.indexUpsert(entry, () => !signal.aborted && current());
+      }
     },
     indexRemove: (id) => {
       if (!signal.aborted) sink.indexRemove(id);
@@ -42,6 +50,10 @@ export function connectionPublication(
     heldRepair: (id, target) => {
       if (!signal.aborted) sink.heldRepair?.(id, target);
     },
+    ...(sink.joinPublication && {
+      joinPublication: (current: () => boolean, ready?: boolean) =>
+        sink.joinPublication!(() => !signal.aborted && current(), ready),
+    }),
     historyStarted: () => {
       if (!signal.aborted) sink.historyStarted?.();
     },

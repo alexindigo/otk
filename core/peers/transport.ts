@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 export interface PeerStream {
+  /** Carrier EOF, even when the protocol reader is awaiting enrollment. */
+  readonly closed: AbortSignal;
   /** One reader per stream. EOF means the link is no longer usable. */
   receive(): Promise<string | undefined>;
   send(message: string): void;

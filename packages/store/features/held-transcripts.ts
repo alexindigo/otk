@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { OtkDb } from "../db.ts";
+import { OtkDb, type StoreWrite } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
+import type { StoreQueries } from "../wal-reader.ts";
+import { connectionReadQueries } from "./read-projections.ts";
 import {
   SessionDirectory,
   type SessionDirectoryKey,
@@ -36,10 +38,24 @@ export interface HeldTranscriptEntry extends HeldTranscriptBody {
 
 /** Persistence owns window bounds and order; callers supply encoded bodies in source order. */
 export class HeldTranscripts {
+  readonly #writer?: OtkDb;
+  readonly #queries: StoreQueries;
   constructor(
-    readonly db: OtkDb,
-    readonly directory: SessionDirectory = new SessionDirectory(db),
-  ) {}
+    source: OtkDb | StoreQueries,
+    readonly directory: SessionDirectory = new SessionDirectory(source),
+  ) {
+    this.#writer = source instanceof OtkDb ? source : undefined;
+    this.#queries = source instanceof OtkDb
+      ? connectionReadQueries(source.connection)
+      : source;
+  }
+
+  get db(): OtkDb {
+    if (!this.#writer) {
+      throw new Error("Use the durable worker to retain transcripts");
+    }
+    return this.#writer;
+  }
 
   generation(key: HeldTranscriptKey): number | undefined {
     return this.directory.generation(key);
@@ -49,21 +65,23 @@ export class HeldTranscripts {
     return this.directory.current(key, generation);
   }
 
-  purge({ instanceID, sessionID }: HeldTranscriptKey): void {
-    this.db.write((tx) => {
-      this.directory.accept({ instanceID, sessionID }, true, tx);
+  purge({ instanceID, sessionID }: HeldTranscriptKey, tx?: StoreWrite): void {
+    this.db.write((scope) => {
+      this.directory.accept({ instanceID, sessionID }, true, scope);
       this.db.connection.prepare(
         `DELETE FROM held_transcript_messages
          WHERE instance_id = ? AND session_id = ?`,
       ).run(instanceID, sessionID);
-    });
+    }, tx);
   }
 
   read({ instanceID, sessionID }: HeldTranscriptKey): HeldTranscriptBody[] {
-    return this.db.connection.prepare(
+    return this.#queries.all(
       `SELECT message_id AS id, body FROM held_transcript_messages
        WHERE instance_id = ? AND session_id = ? ORDER BY ordinal`,
-    ).all(instanceID, sessionID) as unknown as HeldTranscriptBody[];
+      instanceID,
+      sessionID,
+    ).map(({ id, body }) => ({ id: String(id), body: String(body) }));
   }
 
   /** A part mutation cannot change window membership or ordering. */
@@ -71,6 +89,7 @@ export class HeldTranscripts {
     key: HeldTranscriptKey,
     id: string,
     change: (body: string) => string,
+    tx?: StoreWrite,
   ): void {
     const { instanceID, sessionID } = key;
     const table = this.db.connection;
@@ -87,7 +106,7 @@ export class HeldTranscripts {
         `UPDATE held_transcript_messages SET body = ?
          WHERE instance_id = ? AND session_id = ? AND message_id = ?`,
       ).run(next, instanceID, sessionID, id);
-    });
+    }, tx);
   }
 
   replace(
@@ -95,6 +114,7 @@ export class HeldTranscripts {
     entries: readonly HeldTranscriptEntry[],
     limit: number,
     generation = 0,
+    tx?: StoreWrite,
   ): void {
     if (!Number.isSafeInteger(limit) || limit < 1) {
       throw new TypeError("Invalid held transcript window size");
@@ -129,6 +149,6 @@ export class HeldTranscripts {
           entry.body,
         );
       }
-    });
+    }, tx);
   }
 }

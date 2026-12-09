@@ -2,12 +2,31 @@
 /** SQLite storage and caller-composed feature migrations, without app policy. */
 export { OtkDb, type StoreWrite } from "./db.ts";
 export {
+  DurableStore,
+  type WriterLane,
+  type WriterPublication,
+} from "./durable-store.ts";
+export { type StoreQueries, WalReader } from "./wal-reader.ts";
+export { readProgramContainerSetting } from "./features/programs.ts";
+export type { CheckoutWrite } from "./features/checkouts.ts";
+export {
+  type RequestWriteCommands,
+  requestWriteRegistry,
+} from "./features/request-commands.ts";
+export { runWriterWorker, type WriterRegistry } from "./writer-runner.ts";
+export {
+  type StartupHistoryCommand,
+  writeStartupHistory,
+} from "./features/startup-history.ts";
+export {
   type LedgerInput,
   type LedgerRow,
   promptLedgerMigrations,
+  PromptLedgerReads,
   PromptLedgerStore,
   type StoredLedgerState,
 } from "./features/prompt-ledger.ts";
+export { PromptLedgerFiles } from "./features/prompt-ledger-files.ts";
 export {
   type BranchScope,
   type BranchSummary,
@@ -23,8 +42,14 @@ export {
 export type { StorageProblem, StorageStatus } from "./availability.ts";
 export {
   pluginStorageMigrations,
+  type PluginStorageMutation,
+  pluginStorageNamespace,
   PluginStore,
 } from "./features/plugin-storage.ts";
+export {
+  type PluginCatalogWriteCommands,
+  pluginCatalogWriteRegistry,
+} from "./features/plugin-catalog-commands.ts";
 export {
   type KeyPolicy,
   MAX_METADATA_KEY,
@@ -32,6 +57,7 @@ export {
 } from "./features/metadata.ts";
 export {
   type ReceiptKey,
+  requestReadProjections,
   type RequestRecord,
   Requests,
   requestsMigrations,
@@ -49,6 +75,8 @@ export type {
 } from "./digest.ts";
 export { sessionReferenceMigrations } from "./features/session-references.ts";
 export {
+  readSessionOwner,
+  readSessionPlacement,
   SessionOwners,
   sessionOwnersMigrations,
 } from "./features/session-owners.ts";
@@ -78,6 +106,9 @@ export {
   type FinishChange,
   Finishes,
   finishesMigrations,
+  readFinishTime,
+  readFinishTimes,
+  readFinishTokens,
 } from "./features/finishes.ts";
 export {
   type PermissionChange,

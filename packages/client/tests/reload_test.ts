@@ -361,6 +361,35 @@ Deno.test("D85 generic request checkpoints never replay feature-owned guarded la
   restored.stop();
 });
 
+Deno.test("D85 retired chrome attempt cannot resend input requested by a replacement socket", async () => {
+  const frames: RequestControl[] = [];
+  const tracker = new RequestTracker({ send: (frame) => frames.push(frame) });
+  const { window } = fixtureRequests();
+  tracker.connect(window, 10);
+  let current = true;
+  const old = tracker.capture("layout.patch", {
+    rightView: "images",
+    expectedLayout: { epoch: "old", order: 0 },
+  }, { choice: { isCurrent: () => current, dispatched() {} } });
+  tracker.disconnect();
+  tracker.connect({ ...window, id: "new-window" }, 10);
+  assertEquals(frames.map(({ t }) => t), ["request", "request.resume"]);
+  current = false;
+  tracker.receive({
+    t: "request.rejected",
+    ref: old.state.ref,
+    error: {
+      code: "request.input-required",
+      retry: "same-intent",
+      diagnosticID: "old-choice",
+    },
+  });
+  await assertRejects(() => old.result);
+  assertEquals(frames.map(({ t }) => t), ["request", "request.resume"]);
+  assertEquals(tracker.operations(), []);
+  tracker.stop();
+});
+
 Deno.test("opaque checkpoints preserve exact bytes without blocking new saves or readable sibling input", async () => {
   const key = "reload";
   const opaque = ' \r\n["unsaved α\u0000';

@@ -17,7 +17,7 @@ import type {
 } from "./catalog-reads.ts";
 export interface IdentityReadKinds {
   "identity.batch": {
-    input: { ids: string[] };
+    input: { ids: string[]; persistedFirst?: true };
     result: SessionIdentity[];
     chunk: SessionIdentity[];
   };
@@ -42,6 +42,12 @@ export interface ProviderReadKinds
   /** Bounded native terminal metadata, independent of body/list/digest demand. */
   "supervision.terminals": {
     input: { after: string };
+    result: import("@otk/protocol").SessionMetadata[];
+    chunk: import("@otk/protocol").SessionMetadata[];
+  };
+  /** Exact keys, same positive terminal evidence and source proof as the scan. */
+  "supervision.terminalsByID": {
+    input: { ids: string[] };
     result: import("@otk/protocol").SessionMetadata[];
     chunk: import("@otk/protocol").SessionMetadata[];
   };

@@ -10,7 +10,7 @@ import {
 import { mappedReceipt, metadataReceipt } from "../requests/policies.ts";
 import { object, sessionID, text } from "../ws/params.ts";
 import type { SessionTarget } from "../ws/registry.ts";
-import { foreignSession } from "../index/ownership.ts";
+import { claimProvenSession, foreignSession } from "../index/ownership.ts";
 
 /** Existing targets and legacy receipts aren't new ownership witnesses. */
 export function requireSessionSource(
@@ -24,20 +24,20 @@ export function requireSessionSource(
 }
 
 /** Admit the native result before any receipt or activation can publish it. */
-export function admitCreated(
-  ctx: SessionTarget,
+export async function admitCreated(
+  ctx: Pick<SessionTarget, "sessionAdmission" | "executionOwner">,
   session: ContentSession,
-): ContentSession {
+): Promise<ContentSession> {
+  const scope = ctx.sessionAdmission;
   if (
-    ctx.sessionAdmission &&
-    !ctx.sessionAdmission.claim(session.id, session.parentID)
+    scope && !await claimProvenSession(scope, session.id, session.parentID)
   ) {
     foreignSession();
   }
-  const scope = ctx.sessionAdmission;
   if (ctx.executionOwner) {
-    scope?.recordPlacement?.(session.id, ctx.executionOwner);
+    await scope?.recordPlacement?.(session.id, ctx.executionOwner);
   }
+  if (scope && !scope.active()) foreignSession();
   const placement = scope?.placement?.(session.id);
   return scope && placement
     ? {

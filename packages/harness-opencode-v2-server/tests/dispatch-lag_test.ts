@@ -253,6 +253,61 @@ test("V2 resync never publishes older legacy proof over newer explicit ambiguity
   }
 });
 
+test("V2 terminal history publishes eligible ancestors before the child across scan pages", async () => {
+  const row = (id: string, parentID?: string) =>
+    metadata({
+      id: `ses_${id}`,
+      parentID: parentID && `ses_${parentID}`,
+      projectID: "project",
+      location: { directory: "/repo" },
+      time: { created: 1, updated: 2, idle: 2 },
+      outcome: "succeeded",
+    });
+  const child = row("b", "z"), parent = row("z", "a"), root = row("a");
+  const cursor: string[] = [], published: string[] = [];
+  const f = await fixture({
+    digest: {
+      start: () => Promise.resolve(),
+      stop: () => Promise.resolve(),
+      release() {},
+      read(kind: string, input: { after?: string; ids?: string[] }) {
+        if (kind === "supervision.terminals") {
+          cursor.push(input.after!);
+          return Promise.resolve(
+            !input.after
+              ? [root, child]
+              : input.after === child.id
+              ? [parent]
+              : [],
+          );
+        }
+        if (kind === "supervision.terminalsByID") {
+          assertEquals(input.ids, [parent.id]);
+          return Promise.resolve([parent]);
+        }
+        if (kind === "supervision.deliveries") {
+          return Promise.resolve({ updates: [] });
+        }
+        if (kind === "supervision.delivered") return Promise.resolve([]);
+        throw new Error(`Unexpected digest read: ${kind}`);
+      },
+    } as unknown as DigestPort,
+    retainedSessions: [],
+    publish(entry) {
+      if ([root.id, parent.id, child.id].includes(entry.id)) {
+        published.push(entry.id);
+      }
+    },
+  });
+  try {
+    await bounded("historical catch-up", f.historyComplete);
+    assertEquals(published, [root.id, parent.id, child.id]);
+    assertEquals(cursor, ["", child.id, parent.id]);
+  } finally {
+    await f.close();
+  }
+});
+
 async function until(check: () => boolean) {
   const end = performance.now() + 5000;
   while (!check()) {

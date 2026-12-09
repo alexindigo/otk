@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { OperationFailure, type SessionMetadata } from "@otk/protocol";
+import type { NativeIndexWitness, SessionIndexView } from "./index.ts";
+import type { HarnessSink } from "./types.ts";
+
+/** Captured before acquisition. A positive native result can outlive its right
+ * to publish, but no live index mutation can bypass the acknowledgement. */
+export class NativeResultHandoff {
+  constructor(
+    readonly index: SessionIndexView,
+    readonly sink: HarnessSink | undefined,
+    readonly current: () => boolean,
+    readonly wait: <T>(value: Promise<T>) => Promise<T> = (value) => value,
+  ) {}
+
+  requireCurrent(): void {
+    if (!this.current()) {
+      throw new OperationFailure(
+        "unavailable",
+        "native.unavailable",
+        undefined,
+      );
+    }
+  }
+
+  async admit(witness: NativeIndexWitness): Promise<boolean> {
+    if (!this.current()) return false;
+    const ack = this.index.admitLive?.(witness, this.current) ?? true;
+    return (typeof ack === "boolean" ? ack : await this.wait(ack)) &&
+      this.current();
+  }
+
+  admitMetadata(row: SessionMetadata): Promise<boolean> {
+    return this.admit({
+      id: row.id,
+      parentID: row.parentID,
+      terminal: row.activity?.terminal,
+      directory: row.directory,
+    });
+  }
+
+  async publish(row: SessionMetadata, apply: () => void): Promise<boolean> {
+    if (!await this.admitMetadata(row) || !this.current()) return false;
+    apply();
+    return true;
+  }
+
+  async joinPublication(): Promise<void> {
+    if (!this.current()) return;
+    const retained = this.sink?.joinPublication?.(this.current);
+    if (retained) await this.wait(retained);
+  }
+}

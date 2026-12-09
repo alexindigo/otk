@@ -109,7 +109,7 @@ export function register(
         : ctx.sessionTarget(input.sessionID);
       const port = capability(target, "prompt");
       const owner = target.sessionAdmission?.instanceID;
-      if (owner) ctx.execution?.pinInstance?.(owner);
+      if (owner) await ctx.execution?.pinInstance?.(owner);
       const messageID = ctx.execution?.resourceID ?? input.messageID;
       return sessionEffect(ctx, target, input.sessionID, async (operation) => {
         return directReceipt(

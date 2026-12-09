@@ -128,7 +128,7 @@ test("existing state upgrades to programs; atomic moves publish before rows and 
         ],
       });
     }
-    app.app.index.projectSeeds([root, extra].map((directory, i) => ({
+    await app.app.index.projectSeeds([root, extra].map((directory, i) => ({
       directory,
       authority: "current" as const,
       sessionCount: 0,

@@ -230,3 +230,93 @@ test("replaying a selected read moves its count and retained bytes between lanes
     }
   }
 });
+
+for (const budget of ["active", "bytes"] as const) {
+  test(`cross-tab admission rechecks the shared ${budget} budget after concurrent fingerprints`, async () => {
+    const db = new OtkDb(await tempDir("ad-race-"), [requestsMigrations], {
+      busyms: 0,
+    });
+    const receipts = new StorageRequests(new Requests(db));
+    const registry = new RpcRegistry({} as Harness, db);
+    const handler = Promise.withResolvers<string>();
+    registry.register("startup.admission", {
+      params: (p) => ({ value: String(p.value) }),
+      execution: readExecution(() => ({})),
+      handler: () => handler.promise,
+    });
+    const hashing = Promise.withResolvers<void>();
+    const hashes = [
+      Promise.withResolvers<void>(),
+      Promise.withResolvers<void>(),
+    ];
+    let entered = 0;
+    const coordinator = new RequestCoordinator({
+      registry,
+      receipts,
+      policy: {
+        ...cfg().requests,
+        maxpending: budget === "active" ? 1 : 2,
+        inputbytes: budget === "bytes" ? 20 : 100,
+      },
+      async fingerprint(canonical) {
+        const hash = hashes[entered++];
+        if (entered === hashes.length) hashing.resolve();
+        await hash.promise;
+        return canonical;
+      },
+    });
+    const events: RequestEvent[] = [];
+    const recipient = {
+      send: (event: RequestEvent) => events.push(event),
+      lease: { id: "tabs", signal: new AbortController().signal, defer() {} },
+    };
+    const window = coordinator.window().id;
+    const makeRef = () => ({
+      id: crypto.randomUUID(),
+      clientID: crypto.randomUUID(),
+      key: crypto.randomUUID(),
+      window,
+    });
+    const submit = (ref: ReturnType<typeof makeRef>) =>
+      coordinator.accept("u", {
+        t: "request",
+        method: "startup.admission",
+        ref,
+        params: { value: "held" },
+      }, recipient);
+    const first = makeRef(), second = makeRef();
+    const pending: Promise<void>[] = [];
+    try {
+      await coordinator.start();
+      const earlier = submit(first), later = submit(second);
+      pending.push(earlier, later);
+      await hashing.promise;
+      hashes[1].resolve();
+      await later;
+      assert(
+        events.some((event) =>
+          event.ref.key === second.key && event.t === "request.accepted"
+        ),
+      );
+      hashes[0].resolve();
+      await earlier;
+      const rejected = events.find((event) => event.ref.key === first.key);
+      assert(rejected?.t === "request.rejected");
+      assertEquals(rejected.error.code, "request.capacity");
+      assertEquals(
+        receipts.get({
+          principal: "u",
+          client_id: first.clientID,
+          intent_key: first.key,
+        }),
+        undefined,
+      );
+    } finally {
+      hashes.forEach((hash) => hash.resolve());
+      handler.resolve("done");
+      await Promise.allSettled(pending);
+      await coordinator.stop();
+      db.close();
+    }
+  });
+}

@@ -60,7 +60,7 @@ import { isPrompt } from "./records.ts";
 import { reportedNumber } from "./usage-values.ts";
 import { NativeReadiness } from "./readiness.ts";
 import { SessionLists } from "./session-lists.ts";
-import { DeliveryIndex } from "@otk/harness";
+import { DeliveryIndex, persistedProjectIdentities } from "@otk/harness";
 import { scanDeliveries } from "./delivery.ts";
 
 export interface DigestSnapshot {
@@ -392,15 +392,10 @@ export class OpencodeV1DigestSink implements DigestSink {
           ),
         );
       },
-      "supervision.terminals": ({ after }, signal) => {
-        signal.throwIfAborted();
-        const native = this.#native;
-        if (
-          !native || !(this.#nativeVerified || this.#projectVerified) ||
-          native.fileIdentity() !== native.identity
-        ) return Promise.resolve([]);
-        return Promise.resolve(native.terminals(after, policy.publishrows));
-      },
+      "supervision.terminals": ({ after }, signal) =>
+        this.#readTerminals(after, signal),
+      "supervision.terminalsByID": ({ ids }, signal) =>
+        this.#readTerminals(ids, signal),
       "opcv1.message.prefetch": async (input, signal) => {
         const page = await this.#messages.page(
           input.sessionID,
@@ -500,7 +495,15 @@ export class OpencodeV1DigestSink implements DigestSink {
             .parts,
         );
       },
-      "identity.batch": (input, signal) => this.identities(input.ids, signal),
+      "identity.batch": ({ ids, persistedFirst }, signal) =>
+        persistedFirst
+          ? persistedProjectIdentities(
+            this.storage.sql,
+            ids,
+            this.policy.batch,
+            (missing) => this.identities(missing, signal),
+          )
+          : this.identities(ids, signal),
       "history.list": (input, signal) =>
         this.#historyRead(
           signal,
@@ -535,6 +538,25 @@ export class OpencodeV1DigestSink implements DigestSink {
       this.#native = this.openNative(harnessDb(this.cfg));
     } catch (error) {
       this.storage.diagnostic(undefined, error);
+    }
+  }
+  #readTerminals(after: string | string[], signal: AbortSignal) {
+    signal.throwIfAborted();
+    const native = this.#native;
+    try {
+      if (
+        !native || !(this.#nativeVerified || this.#projectVerified) ||
+        native.fileIdentity() !== native.identity
+      ) throw new Error("V1 terminal inventory source identity is unavailable");
+      return Promise.resolve(
+        typeof after === "string"
+          ? native.terminals(after, this.policy.publishrows)
+          : native.terminalsByID(after),
+      );
+    } catch (error) {
+      return Promise.reject(
+        new NativeRequestFailure("unavailable", error, "native.unavailable"),
+      );
     }
   }
   delivered(

@@ -37,6 +37,25 @@ export function resolveSigningPolicy(
   }
 }
 
+import { mergeProjectSigningPolicy } from "./project-policy-merge.ts";
+
+export function requireSigningScope(
+  user: string,
+  scope: SigningScope,
+  programs: Pick<ProjectPrograms["store"], "hasActive">,
+  order: Pick<ProjectPrograms["order"], "root">,
+): void {
+  if (
+    scope.kind === "program" && scope.id !== other.id &&
+    !programs.hasActive(user, scope.id)
+  ) {
+    throw new HarnessError("params", "Unknown program");
+  }
+  if (scope.kind === "project" && !order.root(user, scope.id)) {
+    throw new HarnessError("params", "Unknown project");
+  }
+}
+
 export class SigningPolicy {
   constructor(
     readonly store: SigningStore,
@@ -44,15 +63,7 @@ export class SigningPolicy {
   ) {}
 
   requireScope(user: string, scope: SigningScope): void {
-    if (
-      scope.kind === "program" && scope.id !== other.id &&
-      !this.programs.store.hasActive(user, scope.id)
-    ) {
-      throw new HarnessError("params", "Unknown program");
-    }
-    if (scope.kind === "project" && !this.programs.order.root(user, scope.id)) {
-      throw new HarnessError("params", "Unknown project");
-    }
+    requireSigningScope(user, scope, this.programs.store, this.programs.order);
   }
 
   #resolve(user: string, scope: SigningScope): DesiredSigning | undefined {
@@ -108,22 +119,6 @@ export class SigningPolicy {
     survivor: string,
     tx: StoreWrite,
   ): SigningConflict | undefined {
-    const scope = { kind: "project", id: retired } as const;
-    const discarded = this.store.policy(scope);
-    if (!discarded) return;
-    const kept = this.store.policy({ kind: "project", id: survivor });
-    this.store.setPolicy(scope, undefined, tx);
-    if (
-      kept?.fingerprint === discarded.fingerprint &&
-      kept.holderID === discarded.holderID &&
-      JSON.stringify(kept.allowed) === JSON.stringify(discarded.allowed)
-    ) return;
-    return {
-      t: "signing.conflict",
-      survivor,
-      retired,
-      kept: kept ?? "inherit",
-      discarded,
-    };
+    return mergeProjectSigningPolicy(this.store, retired, survivor, tx);
   }
 }

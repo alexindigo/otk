@@ -11,7 +11,9 @@ export function assertUncontestedRecovery(
   ctx: RpcContext,
   record: RequestRecord,
 ): void {
-  if (new Requests(ctx.store).superseded(record)) {
+  const superseded = ctx.receiptSuperseded?.(record) ??
+    new Requests(ctx.directStore()).superseded(record);
+  if (superseded) {
     throw new ExecutionFailure({
       code: "request.superseded",
       retry: "none",
@@ -184,5 +186,5 @@ export function localWrite<R>(
 ): R {
   return ctx.execution
     ? ctx.execution.local(run, receipt.encode)
-    : ctx.store.write(run);
+    : ctx.directStore().write(run);
 }

@@ -13,12 +13,17 @@ import type { StoreWrite } from "@otk/store";
 import {
   localResultExecution,
   localWrite,
-  metadataReceipt,
   readExecution,
 } from "../requests/policies.ts";
 import type { FrameSource } from "../ws/connections.ts";
 import { object, text } from "../ws/params.ts";
 import type { RpcContext, RpcRegistry } from "../ws/registry.ts";
+import type { LocalCommand } from "../requests/durable-repository.ts";
+import {
+  signingChangedReceipt as changed,
+  type SigningPeerCompletionCommands,
+  signingWriterRejection,
+} from "../storage/signing-commands.ts";
 import type { SigningHolder } from "./signing-holder.ts";
 import { defaultSigningScope, type SigningPolicy } from "./signing-policy.ts";
 import { offlineHolder } from "../peers/link.ts";
@@ -94,12 +99,6 @@ function volunteerParams(p: Record<string, unknown>): SigningVolunteer {
     volunteered: p.volunteered,
   };
 }
-
-function receiptValue(value: unknown): true {
-  if (value !== true) throw new TypeError("Invalid signing change receipt");
-  return true;
-}
-const changed = metadataReceipt("signing-changed", receiptValue);
 
 function signingResource() {
   return { resource: "signing" };
@@ -254,22 +253,55 @@ export class SigningFeature implements FrameSource {
 
   #registerPeers(rpc: RpcRegistry, saved: () => { revision: number }): void {
     const store = this.policy.store;
+    const save = (
+      ctx: RpcContext,
+      command: Extract<
+        LocalCommand,
+        { name: keyof SigningPeerCompletionCommands }
+      >,
+      write: (tx: StoreWrite) => void,
+    ) =>
+      ctx.execution?.localCommand
+        ? ctx.execution.localCommand(command).then(saved)
+        : this.#save(ctx, write);
     rpc.register("signing.peers.add", {
-      execution: localResultExecution(signingResource, changed, saved),
+      execution: {
+        ...localResultExecution(signingResource, changed, saved),
+        durable: "signing.peers.add",
+      },
       params: peerAddressParams,
       handler: (ctx, address) =>
-        this.#save(ctx, (tx) => store.addPeer(address, tx)),
+        save(
+          ctx,
+          { name: "signing.peers.add", input: { address } },
+          (tx) => store.addPeer(address, tx),
+        ),
     });
     rpc.register("signing.peers.remove", {
-      execution: localResultExecution(signingResource, changed, saved),
+      execution: {
+        ...localResultExecution(signingResource, changed, saved),
+        durable: "signing.peers.remove",
+      },
       params: (p) => text(p, "id")!,
-      handler: (ctx, id) => this.#save(ctx, (tx) => store.removePeer(id, tx)),
+      handler: (ctx, id) =>
+        save(
+          ctx,
+          { name: "signing.peers.remove", input: { id } },
+          (tx) => store.removePeer(id, tx),
+        ),
     });
     rpc.register("signing.peers.accept", {
-      execution: localResultExecution(signingResource, changed, saved),
+      execution: {
+        ...localResultExecution(signingResource, changed, saved),
+        durable: "signing.peers.accept",
+      },
       params: acceptParams,
       handler: (ctx, accept) =>
-        this.#save(ctx, (tx) => store.setAcceptsPeers(accept, tx)),
+        save(
+          ctx,
+          { name: "signing.peers.accept", input: { accept } },
+          (tx) => store.setAcceptsPeers(accept, tx),
+        ),
     });
   }
 
@@ -287,15 +319,46 @@ export class SigningFeature implements FrameSource {
       },
     });
     rpc.register("signing.set", {
-      execution: localResultExecution(signingResource, changed, saved),
+      execution: {
+        ...localResultExecution(signingResource, changed, saved),
+        durable: "signing.set",
+      },
       params: setParams,
-      handler: (ctx, input) => this.#save(ctx, (tx) => this.#set(input, tx)),
+      handler: (ctx, input) => {
+        if (!ctx.execution?.localCommand) {
+          return this.#save(ctx, (tx) => this.#set(input, tx));
+        }
+        const key = input.key === "inherit" ? undefined : input.key;
+        const copy = ({ holderID, fingerprint }: SigningKeyRef) => ({
+          holderID,
+          fingerprint,
+        });
+        const selection = key &&
+          { ...copy(key), allowed: key.allowed?.map(copy) };
+        const offered = key
+          ? (key.allowed ?? [key]).filter((ref) =>
+            ref.holderID !== this.holder.id && this.#hasKey(ref)
+          ).map(copy)
+          : [];
+        return ctx.execution.localCommand({
+          name: "signing.set",
+          input: { scope: input.scope, selection, offered },
+        }).then(saved, signingWriterRejection);
+      },
     });
     rpc.register("signing.volunteer", {
-      execution: localResultExecution(signingResource, changed, saved),
+      execution: {
+        ...localResultExecution(signingResource, changed, saved),
+        durable: "signing.volunteer",
+      },
       params: volunteerParams,
       handler: (ctx, input) =>
-        this.#save(ctx, (tx) => this.holder.volunteer(input, tx)),
+        ctx.execution?.localCommand
+          ? ctx.execution.localCommand({
+            name: "signing.volunteer",
+            input: this.holder.volunteerFacts(input),
+          }).then(saved, signingWriterRejection)
+          : this.#save(ctx, (tx) => this.holder.volunteer(input, tx)),
     });
   }
 }

@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { PluginStorage } from "@otk/harness";
+import type {
+  DurablePluginStorage,
+  PluginMutation,
+  PluginStorage,
+} from "@otk/harness";
 import type { ContextMessage } from "@otk/protocol";
 
 interface SavedRecord {
@@ -19,6 +23,41 @@ const reverseID = (id: string): string =>
 export class V1RecordRetention {
   #memory = new Map<string, string>();
   #storage?: PluginStorage;
+  #durable?: DurablePluginStorage;
+  #writing?: Promise<void>;
+
+  async bindDurable(storage: DurablePluginStorage): Promise<void> {
+    const version = storage.get("records/schema");
+    if (version !== undefined && version !== "1") {
+      throw new Error("Unsupported V1 retained record schema");
+    }
+    await storage.batch([
+      { op: "put", key: "records/schema", value: "1" },
+      ...[...this.#memory].map(([key, value]) => ({
+        op: "put" as const,
+        key,
+        value,
+      })),
+    ]);
+    this.#memory.clear();
+    this.#durable = storage;
+  }
+
+  #joinWrite(
+    write: (storage: DurablePluginStorage) => Promise<void>,
+  ): Promise<void> {
+    const storage = this.#durable!;
+    const pending = this.#writing
+      ? this.#writing.then(() => write(storage))
+      : write(storage);
+    this.#writing = pending;
+    void pending.then(() => {
+      if (this.#writing === pending) this.#writing = undefined;
+    }, () => {
+      if (this.#writing === pending) this.#writing = undefined;
+    });
+    return pending;
+  }
   bind(storage: PluginStorage): void {
     const version = storage.get("records/schema");
     if (version !== undefined && version !== "1") {
@@ -46,7 +85,7 @@ export class V1RecordRetention {
       reverseID(row.id);
   }
   #get(key: string): string | undefined {
-    return this.#storage?.get(key) ?? this.#memory.get(key);
+    return (this.#durable ?? this.#storage)?.get(key) ?? this.#memory.get(key);
   }
   #set(key: string, value: string): void {
     if (this.#storage) this.#storage.set(key, value);
@@ -68,7 +107,22 @@ export class V1RecordRetention {
     request: Record<string, unknown>,
     created: number,
     nativeRequest = false,
-  ): void {
+  ): void | Promise<void> {
+    if (this.#durable) {
+      return this.#joinWrite(async (storage) => {
+        const previous = this.get(sessionID, id);
+        if (previous?.message || previous?.nativeRequest && !nativeRequest) {
+          return;
+        }
+        await this.#putDurable(storage, {
+          id,
+          sessionID,
+          created: previous?.created ?? created,
+          request,
+          nativeRequest,
+        });
+      });
+    }
     const previous = this.get(sessionID, id);
     // A late inventory/ask cannot overwrite a terminal outcome or downgrade raw
     // native evidence to the normalized inventory representation.
@@ -83,7 +137,30 @@ export class V1RecordRetention {
       nativeRequest,
     });
   }
-  put(row: Omit<SavedRecord, "version">): void {
+  #putDurable(
+    storage: DurablePluginStorage,
+    row: Omit<SavedRecord, "version">,
+  ): Promise<void> {
+    const saved: SavedRecord = { ...row, version: 1 };
+    const operations: PluginMutation[] = [{
+      op: "put",
+      key: this.#key(saved),
+      value: JSON.stringify(saved),
+    }];
+    if (saved.message) {
+      operations.push({
+        op: "put",
+        key: this.#order(saved),
+        value: JSON.stringify(saved.message),
+      });
+    }
+    return storage.batch(operations);
+  }
+  put(row: Omit<SavedRecord, "version">): void | Promise<void> {
+    if (this.#durable) {
+      const detached = structuredClone(row);
+      return this.#joinWrite((storage) => this.#putDurable(storage, detached));
+    }
     const saved: SavedRecord = { ...row, version: 1 };
     const write = () => {
       this.#set(this.#key(saved), JSON.stringify(saved));
@@ -106,8 +183,9 @@ export class V1RecordRetention {
         String(Number.MAX_SAFE_INTEGER - before.created).padStart(16, "0") +
         "/" + reverseID(before.id)
       : undefined;
-    const rows = this.#storage
-      ? this.#storage.scan({ prefix, after, limit })
+    const storage = this.#durable ?? this.#storage;
+    const rows = storage
+      ? storage.scan({ prefix, after, limit })
       : [...this.#memory].filter(([key]) =>
         key.startsWith(prefix) && (!after || key > after)
       ).sort(([a], [b]) => a.localeCompare(b)).slice(0, limit).map((
@@ -115,7 +193,23 @@ export class V1RecordRetention {
       ) => ({ key, value }));
     return rows.map(({ value }) => JSON.parse(value) as ContextMessage);
   }
-  remove(sessionID: string): void {
+  remove(sessionID: string): void | Promise<void> {
+    if (this.#durable) {
+      return this.#joinWrite(async function removeRecords(storage) {
+        for (
+          const prefix of [
+            `records/identity/${encodeURIComponent(sessionID)}/`,
+            `records/timeline/${encodeURIComponent(sessionID)}/`,
+          ]
+        ) {
+          for (;;) {
+            const rows = storage.scan({ prefix, limit: 100 });
+            if (!rows.length) break;
+            await storage.batch(rows.map(({ key }) => ({ op: "delete", key })));
+          }
+        }
+      });
+    }
     for (const prefix of [this.#prefix(sessionID), this.#timeline(sessionID)]) {
       if (!this.#storage) {
         for (const key of this.#memory.keys()) {

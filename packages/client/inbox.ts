@@ -20,6 +20,7 @@ import type {
   RpcParams,
   RpcResult,
   ServerFrame,
+  TaskOpenWitness,
   TaskRecord,
 } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
@@ -401,6 +402,7 @@ export interface InboxModel {
     sessionID: string,
     opened: boolean,
     title?: string,
+    task?: TaskOpenWitness,
   ): Promise<boolean>;
   promote(session: TabSession, options?: RequestOptions): Promise<TaskRecord>;
   openProject(directory: string): Promise<void>;
@@ -515,15 +517,20 @@ export function createInbox(
     }
     return marks;
   };
-  const settle = (id: string, tag: Pick<ClientIntent, "clientID" | "key">) => {
+  const settle = (
+    id: string,
+    tag: Pick<ClientIntent, "clientID" | "key">,
+    applied = true,
+  ) => {
     const changes = choices.get(id);
     if (!changes) return false;
     const at = changes.findIndex(({ intent }) =>
       intent.clientID === tag.clientID && intent.key === tag.key
     );
     if (at < 0) return false;
-    // Serialized writes make any earlier overlay obsolete when this one ends.
-    changes.splice(0, at + 1);
+    // An applied write supersedes earlier choices. A no-op only retires itself.
+    if (applied) changes.splice(0, at + 1);
+    else changes.splice(at, 1);
     if (!changes.length) choices.delete(id);
     return true;
   };
@@ -856,9 +863,9 @@ export function createInbox(
     state,
     entities: entityStates,
     openedMarks,
-    setOpened(sessionID, opened, title) {
+    setOpened(sessionID, opened, title, task) {
       const intent = rpc.intent?.();
-      const params = { sessionID, opened };
+      const params = { sessionID, opened, ...(opened && task && { task }) };
       if (!intent) return rpc.call("sessions.opened", params);
       const choice: Choice = {
         intent,
@@ -875,8 +882,10 @@ export function createInbox(
               target: { sessionID, ...(title ? { label: title } : {}) },
             },
           });
-          // Recovered receipts take the same path as live results.
-          choice.saved = true;
+          // A stale positive intent has no publication to wait for. Recovered
+          // receipts take the same path as live results.
+          if (opened && result === false) settle(sessionID, intent, false);
+          else choice.saved = true;
           advance();
           return result;
         } catch (error) {

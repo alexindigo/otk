@@ -2,7 +2,7 @@
 import { HarnessError, requireCapability } from "@otk/harness";
 import type { CapabilityName, OperationContext } from "@otk/protocol";
 import type { RequestRecord } from "@otk/store";
-import { foreignSession } from "../index/ownership.ts";
+import { claimProvenSession, foreignSession } from "../index/ownership.ts";
 import { type MetadataReceipt, nativeEffect } from "../requests/policies.ts";
 import type { RpcContext, SessionTarget } from "../ws/registry.ts";
 
@@ -43,7 +43,7 @@ export async function sessionEffect<R>(
     signal?.throwIfAborted();
     if (admission && !admission.allows(id)) foreignSession();
   };
-  ctx.execution?.requireNativeReady?.(target);
+  await ctx.execution?.requireNativeReady?.(target);
   check();
   if (ctx.execution && admission && !admission.owns(id)) {
     const pending = ctx.sessionReads.for(target).identities([id], signal);
@@ -60,7 +60,9 @@ export async function sessionEffect<R>(
       );
       throw failure;
     }
-    if (!admission.claim(row.id, row.parentID)) foreignSession();
+    if (!await claimProvenSession(admission, row.id, row.parentID)) {
+      foreignSession();
+    }
   }
   return await nativeEffect(ctx, (operation) => {
     check();

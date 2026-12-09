@@ -59,7 +59,11 @@ import { apiImageAttachment, sqlImageAttachment } from "./task-images.ts";
 import { Messages, type NativeSession, SCAN_ROWS } from "./messages.ts";
 import { millis, record, reported, text, tokens } from "./map.ts";
 import { toolProgress } from "./tool-interpretation.ts";
-import { DeliveryIndex, deliveryReadCodec } from "@otk/harness";
+import {
+  DeliveryIndex,
+  deliveryReadCodec,
+  persistedProjectIdentities,
+} from "@otk/harness";
 import { scanDeliveries } from "./delivery.ts";
 import {
   type ScalarMessage,
@@ -120,6 +124,7 @@ export const opencodeV2ReadCodecs: import("@otk/harness").ProviderReadCodecs = {
   "supervision.deliveries": deliveryReadCodec,
   "supervision.delivered": arrayReadCodec(),
   "supervision.terminals": arrayReadCodec(),
+  "supervision.terminalsByID": arrayReadCodec(),
   ...transcriptReadCodecs,
   ...catalogReadCodecs,
   "history.list": arrayReadCodec<HistoryEntry>(),
@@ -147,16 +152,19 @@ export class OpencodeV2DigestSink implements DigestSink {
   readonly readers: ProviderReaders;
   readonly #transcripts: OpencodeV2TranscriptDigestSink;
   readonly #lists = new V2SessionLists();
-  #native?: V2NativeDb;
+  #candidate?: V2NativeDb;
+  get #native(): V2NativeDb | undefined {
+    return this.#projects ? this.#candidate : undefined;
+  }
   #client?: V2Client;
   #connection = 0;
   #closed = false;
   #lifetime = new AbortController();
   #source?: string;
   #registration?: string;
-  #projects?: Awaited<
-    ReturnType<import("./client.ts").OpenCodeClient["project"]["list"]>
-  >;
+  #proofRevision = 0;
+  #projects?: PreparedV2["projects"];
+  #stableProjects?: PreparedV2["projects"];
   #projectDirectories = new Set<string>();
   #activeDirectories = new Set<string>();
   #discoveryRevision = 0;
@@ -272,15 +280,10 @@ export class OpencodeV2DigestSink implements DigestSink {
             ),
         );
       },
-      "supervision.terminals": async ({ after }, signal) => {
-        // One source/project proof refresh per inventory pass, at its first
-        // page. Continuation pages reuse that generation's proof (registration
-        // and project fences still apply), so native reads stay independent
-        // of population size.
-        await this.#prepare(signal, after === "");
-        this.#check(signal);
-        return this.#native?.terminals(after, policy.publishrows) ?? [];
-      },
+      "supervision.terminals": ({ after }, signal) =>
+        this.#readTerminals(after, signal),
+      "supervision.terminalsByID": ({ ids }, signal) =>
+        this.#readTerminals(ids, signal),
       "opcv2.sessions": async (input, signal) => {
         const connection = this.#connection,
           { client } = await this.#prepare(signal);
@@ -346,7 +349,15 @@ export class OpencodeV2DigestSink implements DigestSink {
         }
         return result;
       },
-      "identity.batch": (input, signal) => this.identities(input.ids, signal),
+      "identity.batch": ({ ids, persistedFirst }, signal) =>
+        persistedFirst
+          ? persistedProjectIdentities(
+            this.storage.sql,
+            ids,
+            this.policy.batch,
+            (missing) => this.identities(missing, signal),
+          )
+          : this.identities(ids, signal),
       "sessions.list": async (input, signal) => {
         const result = await this.#list(input, signal);
         await this.#remember(result.items, signal);
@@ -372,6 +383,27 @@ export class OpencodeV2DigestSink implements DigestSink {
       this.policy.publishrows,
     ).facts(keys, targets);
   }
+  async #readTerminals(after: string | string[], signal: AbortSignal) {
+    const connection = this.#connection;
+    try {
+      // Refresh once at the start of the inventory. Continuations reuse the
+      // proof while the registration, inode and project tuples still match.
+      const { db, source } = await this.#prepare(signal, {
+        refresh: after === "",
+        terminals: true,
+      });
+      this.#check(signal, connection);
+      if (!db || db !== this.#native || source !== this.#source) {
+        throw new Error("V2 terminal inventory source identity is unavailable");
+      }
+      return typeof after === "string"
+        ? db.terminals(after, this.policy.publishrows)
+        : db.terminalsByID(after);
+    } catch (error) {
+      signal.throwIfAborted();
+      throw new OperationFailure("unavailable", "native.unavailable", error);
+    }
+  }
   connection(value: number): void {
     if (value < this.#connection) return;
     if (value === this.#connection) return;
@@ -380,8 +412,7 @@ export class OpencodeV2DigestSink implements DigestSink {
     this.#resetDiscovery();
     this.#lists.reset();
     this.#source = undefined;
-    this.#native?.close();
-    this.#native = undefined;
+    this.#closeCandidate();
   }
   #preparedReaders(readers: ProviderReaders): ProviderReaders {
     return Object.fromEntries(
@@ -420,11 +451,10 @@ export class OpencodeV2DigestSink implements DigestSink {
     }
     let fileIdentity: string | undefined;
     try {
-      fileIdentity = this.#native?.fileIdentity();
+      fileIdentity = this.#candidate?.fileIdentity();
     } catch { /* Removal also retires the old inode owner. */ }
-    if (this.#native && fileIdentity !== this.#native.identity) {
-      this.#native.close();
-      this.#native = undefined;
+    if (this.#candidate && fileIdentity !== this.#candidate.identity) {
+      this.#closeCandidate();
       this.#lists.reset();
       this.#resetDiscovery();
       this.#source = undefined;
@@ -434,12 +464,29 @@ export class OpencodeV2DigestSink implements DigestSink {
   async #io<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T> {
     return await this.#readiness.run(signal, run, "background");
   }
-  async #prepare(signal: AbortSignal, refresh = false): Promise<PreparedV2> {
-    return await this.#prepareFresh(signal, refresh);
+  #closeCandidate(): void {
+    this.#candidate?.close();
+    this.#candidate = undefined;
+    this.#projects = undefined;
+    this.#stableProjects = undefined;
   }
-  async #prepareFresh(
+  #proven(registration: string, terminals: boolean): PreparedV2 | undefined {
+    const projects = terminals ? this.#stableProjects : this.#projects;
+    if (
+      this.#source && this.#client && this.#native && projects &&
+      registration === this.#registration && this.#native.prove(projects)
+    ) {
+      return {
+        client: this.#client,
+        db: this.#native,
+        source: this.#source,
+        projects,
+      };
+    }
+  }
+  async #prepare(
     signal: AbortSignal,
-    refreshProjects = false,
+    { refresh = false, terminals = false } = {},
   ): Promise<PreparedV2> {
     const connection = this.#connection;
     this.#check(signal);
@@ -450,31 +497,108 @@ export class OpencodeV2DigestSink implements DigestSink {
       () => Deno.readTextFile(this.config.serviceFile),
     );
     this.#check(signal, connection);
-    if (
-      !refreshProjects && this.#source && this.#client && this.#native &&
-      this.#projects && registration === this.#registration &&
-      this.#native.prove(this.#projects)
-    ) {
-      return {
-        client: this.#client,
-        db: this.#native,
-        source: this.#source,
-        projects: this.#projects,
-      };
+    if (!refresh) {
+      const proven = this.#proven(registration, terminals);
+      if (proven) return proven;
     }
+    const client = await this.#prepareService(registration, connection, signal);
+    const source = this.#source!;
+    this.#check(signal, connection);
+    if (client !== this.#client) {
+      throw new Error("V2 source proof was superseded");
+    }
+    if (!this.#candidate) {
+      try {
+        this.#candidate = new V2NativeDb(this.config.db, this.observe);
+      } catch (error) {
+        this.storage.diagnostic(undefined, error);
+      }
+    }
+    const db = this.#candidate;
+    for (;;) {
+      // The pinned API reads Project directly and returns no snapshot stamp.
+      // Observe external commits on this same handle without holding a SQL
+      // transaction across the HTTP wait.
+      const revision = this.#proofRevision;
+      const before = db?.dataVersion();
+      const projects = await client.read(
+        (api) => api.project.list({ archived: true }, { signal }),
+        signal,
+        "background",
+      );
+      await this.#checkRegistration(registration, signal);
+      if (client !== this.#client || db !== this.#candidate) {
+        throw new Error("V2 source proof was superseded");
+      }
+      this.#check(signal, connection);
+      const matches = db?.prove(projects);
+      const changed = before !== db?.dataVersion();
+      // A late response cannot change a newer settled decision for this source.
+      if (revision !== this.#proofRevision) {
+        const proven = this.#proven(registration, terminals);
+        if (proven) return proven;
+        if (terminals) throw new Error("V2 source proof was superseded");
+        return { client, db: undefined, source, projects };
+      }
+      if (changed) {
+        if (terminals) {
+          await this.#yield(signal, connection);
+          if (client !== this.#client || db !== this.#candidate) {
+            throw new Error("V2 source proof was superseded");
+          }
+          continue;
+        }
+        // Readiness keeps its existing exact comparison/API fallback. A
+        // changed version cannot grant or supersede stable terminal authority.
+        this.#projects = matches ? projects : undefined;
+        return { client, db: this.#native, source, projects };
+      }
+      this.#proofRevision++;
+      this.#projects = matches ? projects : undefined;
+      this.#stableProjects = this.#projects;
+      if (db && !matches) {
+        this.storage.diagnostic(
+          undefined,
+          new Error("V2 native project identity proof failed; using API"),
+        );
+      }
+      return { client, db: this.#native, source, projects };
+    }
+  }
+  async #prepareService(
+    registration: string,
+    connection: number,
+    signal: AbortSignal,
+  ): Promise<V2Client> {
+    const previous = this.#client;
     const service = await this.#io(
       signal,
       () => discoverV2(this.config.serviceFile, signal),
     );
     this.#check(signal, connection);
     const source = `${service.endpoint.url}:${service.pid}:${service.version}`;
-    if (source !== this.#source) {
-      this.#native?.close();
-      this.#native = undefined;
-      this.#lists.reset();
-      this.#source = source;
+    if (
+      this.#client && source === this.#source &&
+      registration === this.#registration
+    ) {
+      return this.#client;
     }
-    const client = this.#client = new Client(
+    await this.#checkRegistration(registration, signal);
+    this.#check(signal, connection);
+    if (
+      this.#client && source === this.#source &&
+      registration === this.#registration
+    ) {
+      return this.#client;
+    }
+    if (previous !== this.#client) {
+      throw new Error("V2 source proof was superseded");
+    }
+    this.#closeCandidate();
+    this.#lists.reset();
+    this.#source = source;
+    this.#registration = registration;
+    return this.#client = new Client(
       service,
       this.config.requestms,
       this.#lifetime.signal,
@@ -482,41 +606,24 @@ export class OpencodeV2DigestSink implements DigestSink {
       this.readiness.admission,
       this.readiness.ioWait ?? this.#wait,
     );
-    const projects = await client.read(
-      (api) => api.project.list({ archived: true }, { signal }),
-      signal,
-      "background",
-    );
-    this.#check(signal, connection);
-    if (!this.#native) {
-      try {
-        this.#native = new V2NativeDb(this.config.db, this.observe);
-      } catch (error) {
-        this.storage.diagnostic(undefined, error);
-      }
-    }
-    if (this.#native && !this.#native.prove(projects)) {
-      this.storage.diagnostic(
-        undefined,
-        new Error("V2 native project identity proof failed; using API"),
-      );
-      this.#native.close();
-      this.#native = undefined;
-    }
-    if (
-      registration !== await this.#io(
-        signal,
-        () => Deno.readTextFile(this.config.serviceFile),
-      )
-    ) throw new Error("V2 service registration changed during source proof");
-    this.#check(signal, connection);
-    this.#registration = registration;
-    this.#projects = projects;
-    return { client, db: this.#native, source, projects };
   }
-  async #yield(signal: AbortSignal): Promise<void> {
+  async #checkRegistration(
+    registration: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (
+      registration !==
+        await this.#io(signal, () => Deno.readTextFile(this.config.serviceFile))
+    ) {
+      throw new Error("V2 service registration changed during source proof");
+    }
+  }
+  async #yield(
+    signal: AbortSignal,
+    connection = this.#connection,
+  ): Promise<void> {
     await this.#wait(new Promise<void>((resolve) => setTimeout(resolve, 0)));
-    this.#check(signal);
+    this.#check(signal, connection);
   }
   #list(
     input: import("@otk/protocol").SessionListInput,
@@ -557,6 +664,9 @@ export class OpencodeV2DigestSink implements DigestSink {
               signal,
               "background",
             );
+            if (ids.encode(row.id) !== key) {
+              throw new Error("Native identity mismatch");
+            }
             result.push({
               id: key,
               directory: row.location.directory,
@@ -656,12 +766,20 @@ export class OpencodeV2DigestSink implements DigestSink {
     directory?: string,
   ): Promise<{ projects: ProjectSeed[]; hints?: string[] }> {
     const connection = this.#connection,
-      { client, projects: reported } = await this.#prepare(signal, true);
+      { client, db, projects: reported } = await this.#prepare(signal, {
+        refresh: true,
+      });
+    const check = () => {
+      this.#check(signal, connection);
+      if (client !== this.#client || (db && db !== this.#candidate)) {
+        throw new Error("V2 project source changed");
+      }
+    };
     const inventory: NativeProjectTopology[] = [];
     for (const project of reported) {
-      this.#check(signal, connection);
+      check();
       try {
-        let worktrees = this.#native?.worktrees(
+        let worktrees = db?.worktrees(
           project.id,
           "",
           this.policy.batch,
@@ -670,8 +788,8 @@ export class OpencodeV2DigestSink implements DigestSink {
           let page = worktrees;
           while (page.length === this.policy.batch) {
             await this.#yield(signal);
-            this.#check(signal, connection);
-            page = this.#native!.worktrees(
+            check();
+            page = db!.worktrees(
               project.id,
               page.at(-1)!.directory,
               this.policy.batch,
@@ -685,7 +803,7 @@ export class OpencodeV2DigestSink implements DigestSink {
           );}
         inventory.push({ ...project, worktrees });
       } catch (error) {
-        this.#check(signal, connection);
+        check();
         this.storage.diagnostic(undefined, error);
         inventory.push({ ...project });
       }
@@ -695,7 +813,7 @@ export class OpencodeV2DigestSink implements DigestSink {
     const roots = new Set(topology.roots());
     const projects: ProjectSeed[] = [];
     const append = async (rows: ProjectSeed[]) => {
-      this.#check(signal, connection);
+      check();
       rows = rows.map((row) => {
         const owners = new Set(
           row.identities?.map((identity) => identity.repoID),
@@ -724,7 +842,7 @@ export class OpencodeV2DigestSink implements DigestSink {
       await publish?.(rows);
       await this.#yield(signal);
     };
-    if (!this.#native) {
+    if (!db) {
       // Unknown population is not an empty catalog and must not trigger enumeration.
       const rows = (directory === undefined
         ? [...new Set([...roots, ...this.#projectDirectories])]
@@ -760,8 +878,8 @@ export class OpencodeV2DigestSink implements DigestSink {
     }
     let after = "";
     for (;;) {
-      this.#check(signal, connection);
-      const rows = this.#native.projects(after, this.policy.batch, directory)
+      check();
+      const rows = db.projects(after, this.policy.batch, directory)
         .map(
           ({ projectID, owners, ...row }) => ({
             ...row,
@@ -834,8 +952,7 @@ export class OpencodeV2DigestSink implements DigestSink {
       nextCursor: string | undefined;
     if (this.#native) {
       if (this.#native.fileIdentity() !== this.#native.identity) {
-        this.#native.close();
-        this.#native = undefined;
+        this.#closeCandidate();
         this.#resetDiscovery();
         return { entries: [], complete: false };
       }
@@ -966,8 +1083,7 @@ export class OpencodeV2DigestSink implements DigestSink {
     this.#closed = true;
     this.#lifetime.abort();
     this.#transcripts.close();
-    this.#native?.close();
-    this.#native = undefined;
+    this.#closeCandidate();
   }
 }
 interface V2DigestSource {

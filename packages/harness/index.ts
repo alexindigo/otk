@@ -7,11 +7,23 @@ import {
   sessionAncestors,
   type SessionMetadata,
 } from "@otk/protocol";
+import { assertServingTurn, runServingTurn } from "./serving-turn.ts";
 
 type CatalogMerge = (
   entry: SessionMetadata,
   current: IndexMetadata | undefined,
 ) => SessionMetadata;
+
+/** Captured from the publication owner; none of the staged rows are readable. */
+export type IndexPublicationDependency = {
+  current(): boolean;
+  committed(directory: string): boolean;
+  admit(
+    directories: ReadonlySet<string>,
+    current: () => boolean,
+  ): Promise<boolean>;
+  track?(publication: Promise<void>): void;
+};
 
 /** Freeze newly owned branches once; unchanged digest/turn branches are shared. */
 function immutable<T extends object>(value: T): T {
@@ -24,8 +36,30 @@ function immutable<T extends object>(value: T): T {
   return value;
 }
 
+export type NativeIndexWitness = {
+  id: string;
+  parentID?: string;
+  terminal?: number;
+  /** Exact metadata directory, only when this operation will publish a row. */
+  directory?: string;
+};
+
 /** The adapter's index port excludes aggregate turn-loader and lease ownership. */
-export type SessionIndexView = Omit<SessionIndex, "turnLoader" | "retainTurns">;
+export type SessionIndexView =
+  & Omit<SessionIndex, "turnLoader" | "retainTurns">
+  & {
+    /** Worker composition only. Join before publishing a native fact or its
+     * dependent events. The unchanged/owned path returns synchronously. */
+    admitLive?(
+      witness: NativeIndexWitness,
+      current: () => boolean,
+    ): boolean | Promise<boolean>;
+    publishAcknowledgedCatalog?(
+      entries: readonly SessionMetadata[],
+      merge: CatalogMerge | undefined,
+      current: () => boolean,
+    ): Promise<void>;
+  };
 
 /** Authoritative metadata storage; the application may lend a scoped view. */
 export class SessionIndex {
@@ -33,7 +67,12 @@ export class SessionIndex {
     apply();
   }
   /** A bounded startup packet may share one durable admission in core. */
-  startupPacket(apply: () => void): void {
+  startupPacket(
+    apply: () => void,
+    _historyBudgetMs?: number,
+    _current?: () => boolean,
+  ): void | Promise<number> {
+    assertServingTurn();
     this.publicationPacket(apply);
   }
   #topologyListeners = new Set<(id: string, parentID?: string) => void>();
@@ -66,6 +105,60 @@ export class SessionIndex {
       : entry?.digest.helper && structuredClone(entry.digest.helper);
   }
   #entries = new Map<string, IndexEntry>();
+  #unpublished = new Map<string, object>();
+  #replacement?: object;
+  protected publicationDependency(): IndexPublicationDependency | undefined {
+    return undefined;
+  }
+
+  #installAfterAdmission(
+    rows: readonly SessionMetadata[],
+    current: () => boolean,
+    install: (valid: (row: SessionMetadata) => boolean) => void,
+    replace = false,
+  ): void | Promise<void> {
+    if (!current()) return;
+    this.#replacement = undefined;
+    if (replace) this.#unpublished.clear();
+    const dependency = this.publicationDependency();
+    if (dependency && !dependency.current()) return;
+    const needed = new Set<string>();
+    for (const { id, directory } of rows) {
+      this.#unpublished.delete(id);
+      if (dependency && !dependency.committed(directory)) needed.add(directory);
+    }
+    const active = () => current() && (!dependency || dependency.current());
+    const committed = ({ directory }: SessionMetadata) =>
+      active() && (!dependency || dependency.committed(directory));
+    if (!dependency || !needed.size) return install(committed);
+
+    const token = {};
+    if (replace) this.#replacement = token;
+    else for (const { id } of rows) this.#unpublished.set(id, token);
+    const owns = (id: string) =>
+      replace
+        ? this.#replacement === token
+        : this.#unpublished.get(id) === token;
+    const live = () =>
+      active() &&
+      (replace ? this.#replacement === token : rows.some(({ id }) => owns(id)));
+    const pending = dependency.admit(needed, live).then(async (accepted) => {
+      if (!accepted || !live()) return;
+      await runServingTurn(function installAcknowledgedIndexRows() {
+        if (live()) install((row) => owns(row.id) && committed(row));
+      });
+    }).finally(() => {
+      if (replace && this.#replacement === token) this.#replacement = undefined;
+      for (const { id } of rows) {
+        if (this.#unpublished.get(id) === token) this.#unpublished.delete(id);
+      }
+    });
+    // Callback-only producers can ignore the join. The owner reports failed
+    // admissions; callers that join still receive the original rejection.
+    void pending.catch(() => {});
+    dependency.track?.(pending);
+    return pending;
+  }
   #children = new Map<string, Set<string>>();
   #turnInterest = new Map<string, number>();
   /** Set by an owner that keeps turn detail durably (the digest store). Then
@@ -142,7 +235,16 @@ export class SessionIndex {
       children.add(id);
     }
   }
-  reset(entries: SessionMetadata[]): void {
+  reset(
+    entries: SessionMetadata[],
+    current: () => boolean = () => true,
+  ): void | Promise<void> {
+    const rows = entries.map((entry) => structuredClone(entry));
+    return this.#installAfterAdmission(rows, current, (valid) => {
+      if (rows.every(valid)) this.#reset(rows);
+    }, true);
+  }
+  #reset(entries: SessionMetadata[]): void {
     const previous = new Map(this.#entries);
     this.#entries = new Map(
       entries.map((entry) => [
@@ -191,21 +293,27 @@ export class SessionIndex {
     });
   }
   /** Catalog reconciliation retains absent identities; absence is not authority. */
-  resetMetadata(entries: readonly SessionMetadata[]): void {
-    this.upsertCatalog(entries);
+  resetMetadata(
+    entries: readonly SessionMetadata[],
+    current?: () => boolean,
+  ): void | Promise<void> {
+    return this.upsertCatalog(entries, undefined, current);
   }
   /** Admit a packet before publishing it, without exposing future rows or edges. */
   upsertCatalog(
     entries: readonly SessionMetadata[],
     merge?: CatalogMerge,
-  ): void {
-    this.publishCatalog(entries, merge);
+    current?: () => boolean,
+  ): void | Promise<void> {
+    return this.publishCatalog(entries, merge, undefined, current);
   }
   protected publishCatalog(
     entries: readonly SessionMetadata[],
     merge?: CatalogMerge,
     admit?: (entry: SessionMetadata) => boolean,
-  ): void {
+    current: () => boolean = () => true,
+    applyPacket?: (publish: () => number) => void,
+  ): void | Promise<void> {
     if (!entries.length) return;
     const prepare = (entry: SessionMetadata, previous?: IndexEntry) => {
       if (!merge) return this.#materialize(entry, previous);
@@ -220,34 +328,62 @@ export class SessionIndex {
       const next = prepare(entry, previous);
       if (next.id !== entry.id || (admit && !admit(next))) return [];
       staged.set(entry.id, next);
-      return [{ entry, previous, next }];
+      return [{ entry: merge ? structuredClone(entry) : next, previous, next }];
     });
     if (!changes.length) return;
-    this.admitCatalog(changes.map(({ next }) => next));
-    packet: for (const change of changes) {
-      const { entry } = change;
-      let { previous, next } = change;
-      // A synchronous observer can write before the next row. Rebase on that
-      // write rather than restoring a stale digest, tombstone or live overlay.
-      let current = this.#entries.get(entry.id);
-      while (current !== previous) {
-        previous = current;
-        next = prepare(entry, previous);
-        if (next.id !== entry.id || (admit && !admit(next))) continue packet;
-        // Only a reentrant change can make additional evidence eligible here.
-        this.admitCatalog([next]);
-        current = this.#entries.get(entry.id);
-      }
-      // Row observers are synchronous and may retire the publishing instance.
-      if (!admit || admit(next)) this.#publishUpsert(next, previous);
-    }
+    const rows = changes.map(({ next }) => next);
+    return this.#installAfterAdmission(rows, current, (valid) => {
+      const publish = () => {
+        let published = 0;
+        this.admitCatalog(rows.filter(valid));
+        packet: for (const change of changes) {
+          const { entry } = change;
+          let { previous, next } = change;
+          if (!valid(next)) continue;
+          // Rebase on a digest or live overlay installed while this packet waited.
+          let live = this.#entries.get(entry.id);
+          while (live !== previous) {
+            previous = live;
+            next = prepare(entry, previous);
+            if (
+              next.id !== entry.id || !valid(next) || (admit && !admit(next))
+            ) {
+              continue packet;
+            }
+            this.admitCatalog([next]);
+            live = this.#entries.get(entry.id);
+          }
+          // Synchronous observers may retire the producer or supersede a key.
+          if ((!admit || admit(next)) && valid(next)) {
+            this.#publishUpsert(next, previous);
+            published++;
+          }
+        }
+        return published;
+      };
+      if (applyPacket) applyPacket(publish);
+      else publish();
+    });
   }
-  upsertMetadata(entry: SessionMetadata): void {
-    this.upsert(entry);
+  upsertMetadata(
+    entry: SessionMetadata,
+    current?: () => boolean,
+  ): void | Promise<void> {
+    return this.upsert(entry, current);
   }
-  upsert(entry: SessionMetadata): void {
-    const previous = this.#entries.get(entry.id);
-    this.#publishUpsert(this.#materialize(entry, previous), previous);
+  upsert(
+    entry: SessionMetadata,
+    current: () => boolean = () => true,
+  ): void | Promise<void> {
+    const before = this.#entries.get(entry.id);
+    const staged = this.#materialize(entry, before);
+    return this.#installAfterAdmission([staged], current, (valid) => {
+      const previous = this.#entries.get(staged.id);
+      const next = previous === before
+        ? staged
+        : this.#materialize(staged, previous);
+      if (valid(next)) this.#publishUpsert(next, previous);
+    });
   }
   #publishUpsert(entry: IndexEntry, previous?: IndexEntry): void {
     this.#edge(entry.id, previous?.parentID, true);
@@ -303,6 +439,8 @@ export class SessionIndex {
     return true;
   }
   remove(id: string): void {
+    this.#replacement = undefined;
+    this.#unpublished.delete(id);
     this.#edge(id, this.#entries.get(id)?.parentID, true);
     this.#entries.delete(id);
     this.removed(id);

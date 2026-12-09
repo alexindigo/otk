@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { OtkDb, StoreWrite } from "../db.ts";
+import { OtkDb, type StoreWrite } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
+import type { StoreQueries } from "../wal-reader.ts";
 import { MetadataChanges, ordered } from "./metadata.ts";
+import { connectionReadQueries } from "./read-projections.ts";
 export const projectTemplatesMigrations: FeatureMigrations = {
   feature: "project-templates",
   migrations: [{
@@ -13,17 +15,39 @@ export const projectTemplatesMigrations: FeatureMigrations = {
   }],
 };
 /** Server-scoped settings; filesystem expansion belongs to the server feature. */
-export interface TemplateChange {
+export type TemplateChange = {
   templates: string[];
-}
+};
 export class ProjectTemplates extends MetadataChanges<TemplateChange> {
-  constructor(readonly db: OtkDb) {
-    super(db);
+  readonly #writer?: OtkDb;
+  readonly #queries: StoreQueries;
+  constructor(source: OtkDb | StoreQueries) {
+    const writer = source instanceof OtkDb ? source : undefined;
+    super(writer);
+    this.#writer = writer;
+    this.#queries = source instanceof OtkDb
+      ? connectionReadQueries(source.connection)
+      : source;
+  }
+  get db(): OtkDb {
+    if (!this.#writer) {
+      throw new Error("Use the durable worker to save templates");
+    }
+    return this.#writer;
+  }
+  pendingChanges(tx: StoreWrite): TemplateChange[] {
+    return this.pendingMetadata(tx);
+  }
+  publishCommitted(change: TemplateChange): void {
+    if (this.#writer) {
+      throw new Error("Direct templates publish in their transaction");
+    }
+    this.changed(change);
   }
   list(): string[] {
-    return this.db.connection.prepare(
+    return this.#queries.all(
       "SELECT template FROM project_templates ORDER BY position",
-    ).all().map((r) => String(r.template));
+    ).map((r) => String(r.template));
   }
   set(templates: string[], tx?: StoreWrite): string[] {
     return this.db.write((scope) => {

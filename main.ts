@@ -80,6 +80,7 @@ import {
   startupDigestIdle,
   type StartupPhase,
   startupPhases,
+  startupSlices,
 } from "./core/startup-phases.ts";
 
 async function startHostSigning(
@@ -326,7 +327,8 @@ export async function start(
           env,
         );
         signal.throwIfAborted();
-        paths?.materialize(profile.key);
+        await paths?.materialize(profile.key);
+        signal.throwIfAborted();
         return bindProfile(profile);
       },
       diagnostic,
@@ -480,7 +482,10 @@ export async function start(
       const legacy = await recordedDockerConfig(OTHER_CONTAINER_PROGRAM, env);
       if (legacy) recorded.push(legacyDockerProfile(legacy));
       else {
-        const setting = readProgramContainer(cfg, OTHER_CONTAINER_PROGRAM);
+        const setting = await readProgramContainer(
+          cfg,
+          OTHER_CONTAINER_PROGRAM,
+        );
         const choice = templates.find(({ name }) =>
           name === (setting?.template ?? SHIPPED_TEMPLATE.name)
         );
@@ -578,7 +583,10 @@ if (import.meta.main && Deno.args[0] === "bind-legacy-other") {
     const cfg = config();
     diagnostic = diagnosticsLog(cfg.log.level);
     phase("config-loaded");
-    app = await start(cfg, undefined, lifetime.signal, diagnostic, phase);
+    const diagnostics = cfg.log.level === "debug"
+      ? { section: startupSlices(diagnostic) }
+      : undefined;
+    app = await start(cfg, diagnostics, lifetime.signal, diagnostic, phase);
     const roots = cfg.images.roots;
     diagnostic(
       "info",

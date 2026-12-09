@@ -15,7 +15,9 @@ test("native identities project only fresh keyed facts without content enrichmen
       const path = new URL(String(input)).pathname;
       calls.push(path);
       if (path.endsWith("/missing")) {
-        return Promise.resolve(new Response("{}", { status: 404 }));
+        return Promise.resolve(Response.json({ _tag: "SessionNotFoundError" }, {
+          status: 404,
+        }));
       }
       if (path.endsWith("/offline")) {
         return Promise.reject(

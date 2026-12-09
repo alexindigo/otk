@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-export type { PluginStorage } from "./plugin-storage.ts";
+export type {
+  DurablePluginStorage,
+  PluginMutation,
+  PluginStorage,
+} from "./plugin-storage.ts";
 export { helperResultFailure } from "./helper-failure.ts";
 export {
   CheckoutRepositories,
@@ -15,6 +19,7 @@ export { arrayReadCodec } from "./provider-reads.ts";
 export type * from "./digest.ts";
 export { digestRowFloor } from "./digest.ts";
 export * from "./provider-reads.ts";
+export { persistedProjectIdentities } from "./persisted-identities.ts";
 export * from "./image-reads.ts";
 export * from "./digest-images.ts";
 export * from "./session-lists.ts";
@@ -23,20 +28,23 @@ export * from "./clock-reads.ts";
 export { DigestScheduler } from "./digest-scheduler.ts";
 export { type NativeReadLane, ReadAdmission } from "./read-admission.ts";
 export { NativeReadiness, type WaitForNativeRead } from "./native-readiness.ts";
+export { NativeResultHandoff } from "./native-result.ts";
 export { reviewActivity } from "./activity-review.ts";
 export { cachedStatements } from "./sqlite-statements.ts";
-export {
-  applyStartupChunks,
-  startupHistory,
-  yieldStartupTurn,
-} from "./startup-chunks.ts";
+export { StartupTerminalOrder } from "./startup-terminal-order.ts";
+export { assertServingTurn, runServingTurn } from "./serving-turn.ts";
+export { applyStartupChunks, startupHistory } from "./startup-chunks.ts";
 export { DeliveryBackfill } from "./delivery-backfill.ts";
 export { DeliveryJoin } from "./delivery-join.ts";
 export { DeliveryIndex } from "./delivery-index.ts";
 /** Harness-neutral lifecycle, session contracts and optional capabilities. */
 export * from "./types.ts";
 export { CapabilityRegistry, requireCapability } from "./registry.ts";
-export { SessionIndex, type SessionIndexView } from "./index.ts";
+export {
+  type IndexPublicationDependency,
+  SessionIndex,
+  type SessionIndexView,
+} from "./index.ts";
 export { ContentReplay } from "./content-replay.ts";
 export { readTranscriptPage, TranscriptReadRace } from "./transcript-read.ts";
 export type * from "./transcript-publication.ts";

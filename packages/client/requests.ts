@@ -59,6 +59,8 @@ export interface RequestOptions {
   /** A guarded choice keeps its own exact admission across documents. */
   choice?: {
     admission?: ChoiceAdmission;
+    /** A replaced choice can still receive a reply, but must not resend input. */
+    isCurrent?(): boolean;
     dispatched(admission: ChoiceAdmission): void;
   };
 }
@@ -411,6 +413,11 @@ export class RequestTracker {
     if (frame.t === "request") {
       const item = this.#pending.get(frame.ref.key);
       if (item && item.principal !== this.#principal) return;
+      if (item?.choice?.isCurrent?.() === false) {
+        this.#pending.delete(frame.ref.key);
+        this.#retireLocally(item);
+        return;
+      }
       if (item && !item.submitted) {
         // Only this dispatch boundary supplies admission authority. Composed
         // intents may have waited through any number of replacement welcomes.

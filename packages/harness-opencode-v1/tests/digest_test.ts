@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { derivedValue } from "@otk/protocol";
+import { derivedValue, OperationFailure } from "@otk/protocol";
 import { cfg } from "../../../tests/support/config.ts";
 import { assertAlmostEquals, assertEquals, assertRejects } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
@@ -155,6 +155,46 @@ test("terminal inventory accepts native session identity verification without pr
       [{ id: "opcv1-ses_one", terminal: 20 }],
     );
     assertEquals(f.queries.scans, 0);
+  } finally {
+    f.close();
+  }
+});
+test("terminal inventory distinguishes missing authority from verified empty", async () => {
+  const f = await fixture();
+  try {
+    const signal = new AbortController().signal;
+    const terminals = f.sink.readers["supervision.terminals"]!;
+    const error = await assertRejects(
+      async () => await terminals({ after: "" }, signal),
+      OperationFailure,
+    );
+    assertEquals(error.code, "native.unavailable");
+    await f.sink.projects(signal);
+    assertEquals(await terminals({ after: "" }, signal), []);
+  } finally {
+    f.close();
+  }
+});
+test("V1 keyed terminal history uses the scan's eligibility and source proof", async () => {
+  const f = await fixture();
+  try {
+    const signal = new AbortController().signal;
+    const keyed = f.sink.readers["supervision.terminalsByID"]!;
+    const ids = ["opcv1-ses_one", "opcv1-ses_idle", "opcv1-ses_missing"];
+    await assertRejects(() => keyed({ ids }, signal), OperationFailure);
+    f.seed("answer", .25, 10);
+    await f.sink.catalog(signal);
+    f.native.exec(
+      `INSERT INTO session (id,directory,project_id,title,time_created,time_updated)
+      VALUES ('ses_idle','/p','p','Idle',1,2)`,
+    );
+    const page = await f.sink.readers["supervision.terminals"]!(
+      { after: "" },
+      signal,
+    );
+    assertEquals(page.map(({ id }) => id), [ids[0]]);
+    assertEquals(await keyed({ ids }, signal), page);
+    assertEquals(await keyed({ ids: ids.slice(1) }, signal), []);
   } finally {
     f.close();
   }

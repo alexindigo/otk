@@ -95,6 +95,10 @@ export class TranscriptPublication implements TranscriptIngress {
     this.#held = write;
   }
 
+  flushRetention(): void {
+    this.#drainRaw();
+  }
+
   #rawPart(id: string, messageID: string, part: Part): Part | undefined {
     if (part.kind !== "text" && part.kind !== "reasoning") return part;
     if (!part.stream && !part.pending) return part;

@@ -416,6 +416,7 @@ export function createServerResources(o: {
   const shellLayout = createShellLayout({
     factory,
     storage: o.layoutStorage,
+    principal: () => sidecars.connection(LOCAL_SIDECAR).principal,
     checkStorage: () => sidecars.connection(LOCAL_SIDECAR).requests,
     failed: o.reportOperation && ((cause, retry, field) => {
       const tree = field.startsWith("tree:") || field.startsWith("project:") ||

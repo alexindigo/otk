@@ -39,8 +39,8 @@ export interface HarnessSink {
   readonly index?: SessionIndexView;
   /** Identities demanding keyed startup hydration, not the retained population. */
   readonly retainedSessions?: readonly string[];
-  /** Unseen terminal identities needing historical delivery proof. */
-  readonly retainedTerminalSessions?: readonly string[];
+  /** Select retained terminal identities from bounded delivery candidates. */
+  retainedTerminalSessions?(candidates: readonly string[]): readonly string[];
   connection(state: HarnessState): void;
   capabilitiesChanged?(): void;
   /** Background failure with producer-selected safe copy; never a session error.
@@ -48,11 +48,16 @@ export interface HarnessSink {
   error?(value: { code: string; message: string }): void;
   /** Scoped consumers reconcile only the supplied rows; absence is not deletion. */
   indexReset(entries: SessionMetadata[]): void;
-  indexUpsert(entry: SessionMetadata): void;
+  indexUpsert(entry: SessionMetadata, current?: () => boolean): void;
   indexRemove(sessionID: string): void;
   /** Complete scalar catalog/activity authority, independently of digest readiness. */
   projectAuthority?(activity: "current" | "unknown"): void;
-  projectSeeds?(projects: readonly ProjectSeed[]): void;
+  /** Join this inventory packet before declaring project authority. The fence
+   * remains callable between bounded steps, not just at submission. */
+  projectSeeds?(
+    projects: readonly ProjectSeed[],
+    current?: () => boolean,
+  ): void | Promise<void>;
   /** False: the presentation cannot be placed without reconciling inventory. */
   projectMetadata?(
     project: ProjectMetadata,
@@ -66,6 +71,9 @@ export interface HarnessSink {
   ): void;
   /** An authoritative change without a renderable replacement yet. */
   heldRepair?(sessionID: string, target: HeldRepair): void;
+  /** Worker composition only. Join the current parser packet's retained
+   * writes; a ready boundary also flushes coalesced native source tails. */
+  joinPublication?(current: () => boolean, ready?: boolean): Promise<void>;
   /** This generation has a historical backlog; native readiness is separate. */
   historyStarted?(): void;
   bootstrapComplete(): void;
@@ -179,6 +187,7 @@ export interface ProjectIdentityFact {
 export interface SessionIdentity {
   id: string;
   directory: string;
+  projectID?: string;
   parentID?: string;
 }
 export interface HarnessCore {
@@ -200,6 +209,9 @@ export interface HarnessCore {
     sessionID: string,
     position: import("@otk/protocol").TranscriptPosition,
   ): import("@otk/protocol").TranscriptDelta | undefined;
+  /** A successful keyed identity read covers every requested key on the
+   * current native source. Partial/unavailable reads must fail, not omit. */
+  readonly completeIdentityLookup?: true;
   identities(
     ids: readonly string[],
     signal?: AbortSignal,
@@ -244,11 +256,16 @@ export interface HarnessCore {
   ): Promise<ContentSession>;
 }
 export interface Harness {
+  /** This producer joins admission and retention at its own parser boundary. */
+  readonly acknowledgedPublication?: true;
   catalogSnapshots?(
     snapshots: import("./directory-catalogs.ts").DirectoryCatalogSnapshots,
   ): void;
   /** Composition injects this plugin's isolated, semantics-free storage before start. */
   storage?(storage: import("./plugin-storage.ts").PluginStorage): void;
+  durableStorage?(
+    storage: import("./plugin-storage.ts").DurablePluginStorage,
+  ): Promise<void>;
   readonly core: HarnessCore;
   readonly capabilities: Readonly<Capabilities>;
   /** In-process only: retain isolated model work for an admitted selection. */

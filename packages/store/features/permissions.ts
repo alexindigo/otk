@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { OtkDb, StoreWrite } from "../db.ts";
+import { OtkDb, type StoreWrite } from "../db.ts";
+import type { StoreQueries } from "../wal-reader.ts";
+import { connectionReadQueries } from "./read-projections.ts";
 import type { FeatureMigrations } from "../migrations.ts";
 import { key, MetadataChanges } from "./metadata.ts";
 
@@ -20,7 +22,7 @@ export const permissionMigrations: FeatureMigrations = {
   }],
 };
 /** Scalars/JSON are injected by the application; storage knows no wire schema. */
-export interface PermissionRecord {
+export type PermissionRecord = {
   id: number;
   session: string;
   requestID: string;
@@ -36,7 +38,7 @@ export interface PermissionRecord {
   error?: string;
   /** Application-owned public failure JSON, never inferred from old diagnostics. */
   failure?: string;
-}
+};
 export type PermissionChange = {
   kind: "policy";
   scope: "session";
@@ -58,8 +60,33 @@ export type PermissionChange = {
   }[];
 };
 export class PermissionStore extends MetadataChanges<PermissionChange> {
-  constructor(readonly db: OtkDb, readonly now: () => number = Date.now) {
+  readonly #writer?: OtkDb;
+  readonly #queries: StoreQueries;
+  constructor(
+    source: OtkDb | StoreQueries,
+    readonly now: () => number = Date.now,
+  ) {
+    const db = source instanceof OtkDb ? source : undefined;
     super(db);
+    this.#writer = db;
+    this.#queries = source instanceof OtkDb
+      ? connectionReadQueries(source.connection)
+      : source;
+  }
+  get db(): OtkDb {
+    if (!this.#writer) {
+      throw new Error("Use the durable worker to write approval state");
+    }
+    return this.#writer;
+  }
+  publishCommitted(change: PermissionChange): void {
+    if (this.#writer) {
+      throw new Error("Direct permissions publish in their transaction");
+    }
+    this.changed(change);
+  }
+  pendingChanges(tx: StoreWrite): PermissionChange[] {
+    return this.pendingMetadata(tx);
   }
   protected override changeKey(change: PermissionChange): string {
     return change.kind === "policy"
@@ -94,9 +121,24 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
     };
   }
   enabled(): string[] {
-    return this.db.connection.prepare(
+    return this.#queries.all(
       "SELECT session FROM permission_auto ORDER BY session",
-    ).all().map((r) => String(r.session));
+    ).map((r) => String(r.session));
+  }
+  sessionPolicy(session: string): boolean | undefined {
+    const row = this.#queries.get(
+      "SELECT 1 AS enabled FROM permission_auto WHERE session=? UNION ALL SELECT 0 AS enabled FROM permission_ask WHERE session=? LIMIT 1",
+      key(session),
+      session,
+    );
+    return row === undefined ? undefined : !!row.enabled;
+  }
+  projectPolicy(instance: string, project: string): boolean {
+    return !!this.#queries.get(
+      "SELECT enabled FROM permission_project WHERE instance=? AND project=?",
+      key(instance),
+      key(project),
+    )?.enabled;
   }
   policies(): {
     session: Map<string, boolean>;
@@ -104,9 +146,9 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
   } {
     const project = new Map<string, Map<string, boolean>>();
     for (
-      const row of this.db.connection.prepare(
+      const row of this.#queries.all(
         "SELECT instance, project, enabled FROM permission_project",
-      ).all()
+      )
     ) {
       const instance = String(row.instance);
       let choices = project.get(instance);
@@ -115,9 +157,9 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
     }
     return {
       session: new Map(
-        this.db.connection.prepare(
+        this.#queries.all(
           "SELECT session, 1 AS enabled FROM permission_auto UNION ALL SELECT session, 0 AS enabled FROM permission_ask",
-        ).all().map((row) => [String(row.session), !!row.enabled]),
+        ).map((row) => [String(row.session), !!row.enabled]),
       ),
       project,
     };
@@ -166,23 +208,28 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
     }, tx);
   }
   confirmed(session: string, requestID: string): boolean {
-    return !!this.db.connection.prepare(
+    return !!this.#queries.get(
       "SELECT 1 FROM permission_activity WHERE session=? AND request_id=? AND outcome='confirmed' LIMIT 1",
-    ).get(key(session), key(requestID));
+      key(session),
+      key(requestID),
+    );
   }
   unconfirmed(session: string, requestID: string): boolean {
-    return !!this.db.connection.prepare(
+    return !!this.#queries.get(
       "SELECT 1 FROM permission_activity WHERE session=? AND request_id=? AND outcome='started' LIMIT 1",
-    ).get(key(session), key(requestID));
+      key(session),
+      key(requestID),
+    );
   }
   /** One scalar set read for newly encountered requests; no request bodies. */
   states(
     requests: readonly { session: string; requestID: string }[],
   ): Record<string, "started" | "confirmed" | undefined> {
     if (!requests.length) return {};
-    const rows = this.db.connection.prepare(
+    const rows = this.#queries.all(
       "SELECT a.session,a.request_id,MAX(a.outcome='confirmed') AS confirmed FROM permission_activity a JOIN json_each(?) wanted ON a.session=json_extract(wanted.value,'$.session') AND a.request_id=json_extract(wanted.value,'$.requestID') WHERE a.outcome IN ('started','confirmed') GROUP BY a.session,a.request_id",
-    ).all(JSON.stringify(requests));
+      JSON.stringify(requests),
+    );
     return Object.fromEntries(
       rows.map((
         row,
@@ -278,9 +325,12 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
       throw new TypeError("Expected positive activity limit");
     }
     for (const session of sessions) key(session);
-    return this.db.connection.prepare(
+    return this.#queries.all(
       "SELECT a.* FROM permission_activity a WHERE a.id IN (SELECT activity FROM permission_activity_family WHERE session IN (SELECT value FROM json_each(?))) AND a.id<? ORDER BY a.id DESC LIMIT ?",
-    ).all(JSON.stringify(sessions), before ?? Number.MAX_SAFE_INTEGER, limit)
+      JSON.stringify(sessions),
+      before ?? Number.MAX_SAFE_INTEGER,
+      limit,
+    )
       .map((r) => ({
         id: Number(r.id),
         session: String(r.session),

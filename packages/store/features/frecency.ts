@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { resolve } from "@std/path";
-import type { OtkDb, StoreWrite } from "../db.ts";
+import { OtkDb, type StoreWrite } from "../db.ts";
+import type { StoreQueries } from "../wal-reader.ts";
+import { connectionReadQueries } from "./read-projections.ts";
 import type { FeatureMigrations } from "../migrations.ts";
 import { mergeRecords, MetadataChanges, validateKey } from "./metadata.ts";
 export const FRECENCY_RETENTION = 1000;
@@ -17,16 +19,16 @@ export const frecencyMigrations: FeatureMigrations = {
 };
 
 /** Stored frequency score and last-use time; decay belongs to the consumer. */
-export interface FrecencyEntry {
+export type FrecencyEntry = {
   path: string;
   score: number;
   last: number;
-}
-export interface FrecencyChange {
+};
+export type FrecencyChange = {
   directory: string;
   upsert: FrecencyEntry[];
   remove: string[];
-}
+};
 
 /** Application-specific error construction for invalid path keys. */
 export interface FrecencyOptions {
@@ -39,8 +41,27 @@ function key(value: string, options: FrecencyOptions): string {
 }
 /** Canonical path persistence with a global 1000-entry bound. */
 export class Frecency extends MetadataChanges<FrecencyChange> {
-  constructor(readonly db: OtkDb, readonly options: FrecencyOptions) {
-    super(db);
+  readonly #writer?: OtkDb;
+  readonly #queries: StoreQueries;
+  constructor(source: OtkDb | StoreQueries, readonly options: FrecencyOptions) {
+    const writer = source instanceof OtkDb ? source : undefined;
+    super(writer);
+    this.#writer = writer;
+    this.#queries = source instanceof OtkDb
+      ? connectionReadQueries(source.connection)
+      : source;
+  }
+  get db(): OtkDb {
+    if (!this.#writer) {
+      throw new Error("Use the durable worker to write frecency");
+    }
+    return this.#writer;
+  }
+  publishCommitted(change: FrecencyChange): void {
+    if (this.#writer) {
+      throw new Error("Direct frecency publishes in its transaction");
+    }
+    this.changed(change);
   }
   protected override changeKey(value: FrecencyChange): string {
     return value.directory;
@@ -58,9 +79,11 @@ export class Frecency extends MetadataChanges<FrecencyChange> {
     return key(value, this.options);
   }
   list(directory: string): FrecencyEntry[] {
-    return this.db.connection.prepare(
+    return this.#queries.all(
       "SELECT path,score,last FROM frecency WHERE directory=? ORDER BY last DESC,rowid DESC LIMIT ?",
-    ).all(this.#key(resolve(this.#key(directory))), FRECENCY_RETENTION).map((
+      this.#key(resolve(this.#key(directory))),
+      FRECENCY_RETENTION,
+    ).map((
       row,
     ) => ({
       path: String(row.path),
@@ -69,6 +92,14 @@ export class Frecency extends MetadataChanges<FrecencyChange> {
     }));
   }
   bump(directory: string, path: string, tx?: StoreWrite): number {
+    return this.bumpWithChanges(directory, path, tx).time;
+  }
+  /** The acknowledgement includes the same per-directory patch as one bump. */
+  bumpWithChanges(
+    directory: string,
+    path: string,
+    tx?: StoreWrite,
+  ): { time: number; changes: FrecencyChange[] } {
     return this.db.write((scope) => {
       const time = Date.now();
       const canonicalDirectory = this.#key(resolve(this.#key(directory)));
@@ -78,7 +109,7 @@ export class Frecency extends MetadataChanges<FrecencyChange> {
       const row = this.db.connection.prepare(
         "INSERT INTO frecency(directory,path,score,last) VALUES(?,?,1,?) ON CONFLICT(directory,path) DO UPDATE SET score=frecency.score+1,last=excluded.last RETURNING score,last",
       ).get(canonicalDirectory, canonicalPath, time)!;
-      this.changed({
+      const changed: FrecencyChange = {
         directory: canonicalDirectory,
         upsert: [{
           path: canonicalPath,
@@ -86,7 +117,9 @@ export class Frecency extends MetadataChanges<FrecencyChange> {
           last: Number(row.last),
         }],
         remove: [],
-      }, scope);
+      };
+      this.changed(changed, scope);
+      const changes = [changed];
       const removed = this.db.connection.prepare(
         "DELETE FROM frecency WHERE rowid NOT IN (SELECT rowid FROM frecency ORDER BY last DESC,rowid DESC LIMIT ?) RETURNING directory,path",
       ).all(FRECENCY_RETENTION);
@@ -98,9 +131,15 @@ export class Frecency extends MetadataChanges<FrecencyChange> {
         directories.set(directory, paths);
       }
       for (const [directory, paths] of directories) {
-        this.changed({ directory, upsert: [], remove: paths }, scope);
+        const removal = { directory, upsert: [], remove: paths };
+        this.changed(removal, scope);
+        if (directory === canonicalDirectory) {
+          changes[0] = this.mergeChanges(changed, removal);
+        } else {
+          changes.push(removal);
+        }
       }
-      return time;
+      return { time, changes };
     }, tx);
   }
 }

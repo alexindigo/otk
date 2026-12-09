@@ -31,7 +31,7 @@ export interface DirectoryCatalogSnapshots {
     directory: string,
     kind: K,
     value: DirectoryCatalogKinds[K],
-  ): void;
+  ): void | Promise<void>;
 }
 const snapshotKinds = ["agents", "models"] as const;
 const snapshotKind = (
@@ -585,13 +585,15 @@ export class DirectoryCatalogs {
             // Invalidation queues a new read, but a complete value is still
             // last-good. Never discard first fill merely because refresh is due.
             if (!current.dirty || snapshotKind(kind)) {
+              const committed = this.#save(resource.directory, kind, value);
+              if (committed) await committed;
+              signal.throwIfAborted();
               current.state = {
                 state: current.dirty ? "digesting" : "ready",
                 ...(current.dirty ? { transferState: "refreshing" } : {}),
                 revision: current.state.revision + 1,
                 value,
               };
-              this.#save(resource.directory, kind, value);
               this.#publish(resource);
             }
           } catch (error) {
@@ -642,17 +644,13 @@ export class DirectoryCatalogs {
     directory: string,
     kind: K,
     value: DirectoryCatalogKinds[K],
-  ): void {
+  ): void | Promise<void> {
     if (!snapshotKind(kind) || !this.#snapshots) return;
-    try {
-      this.#snapshots.save<SnapshotCatalogKind>(
-        directory,
-        kind,
-        value as DirectoryCatalogKinds[SnapshotCatalogKind],
-      );
-    } catch (error) {
-      this.options.diagnostic?.(error);
-    }
+    return this.#snapshots.save<SnapshotCatalogKind>(
+      directory,
+      kind,
+      value as DirectoryCatalogKinds[SnapshotCatalogKind],
+    );
   }
   invalidate(
     directory: string,
@@ -703,14 +701,31 @@ export class DirectoryCatalogs {
     const resource = this.#resources.get(directory),
       item = resource?.kinds.get(kind);
     if (!resource || !item) return;
-    item.publishedFailure = undefined;
-    item.state = {
-      state: "ready",
-      revision: item.state.revision + 1,
-      value: structuredClone(value),
+    const generation = resource.generation;
+    const snapshot = structuredClone(value);
+    const publish = () => {
+      if (
+        this.#resources.get(directory) !== resource ||
+        resource.generation !== generation
+      ) return;
+      item.publishedFailure = undefined;
+      item.state = {
+        state: "ready",
+        revision: item.state.revision + 1,
+        value: snapshot,
+      };
+      this.#publish(resource);
     };
-    this.#save(directory, kind, value);
-    this.#publish(resource);
+    try {
+      const committed = this.#save(directory, kind, snapshot);
+      if (committed) {
+        this.#track(
+          committed.then(publish, (error) => this.options.diagnostic?.(error)),
+        );
+      } else publish();
+    } catch (error) {
+      this.options.diagnostic?.(error);
+    }
   }
   /** Native lifecycle authority renews values while preserving borrowed leases. */
   reset(directory?: string): void {
