@@ -165,6 +165,7 @@ export class SqliteDb {
       db.exec(
         `PRAGMA busy_timeout=${options.busyms}; PRAGMA journal_mode=WAL; PRAGMA mmap_size=0; PRAGMA foreign_keys=ON`,
       );
+      if (filename === "otk.db") db.exec("PRAGMA synchronous=NORMAL");
       migrate(db, migrations);
       // A real committed page, not SELECT/free-space estimates, proves recovery.
       this.#probeWrite = () =>
