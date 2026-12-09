@@ -87,8 +87,11 @@ import { createFileFacts, type FileFacts } from "./file-facts.ts";
 import { reportDiagnostic } from "./diagnostics.ts";
 import type { NotificationLocation } from "./notifications.ts";
 import { sessionTitle } from "./session-title.ts";
-import { createProjectEditor, type ProjectEditor } from "./project-editor.ts";
-import { createProjectSettings } from "./project-settings.ts";
+import {
+  createNativeProjectSettings,
+  nativeProjectRoute,
+  type NativeProjectSettings,
+} from "./native-project-settings.ts";
 import {
   createExecutionEditor,
   type ExecutionEditor,
@@ -119,6 +122,17 @@ type ProgramMutation = Exclude<
   Extract<RpcMethod, `programs.${string}`>,
   `programs.container.${string}`
 >;
+export type ProjectSettingsTarget = ProjectSelection & {
+  label: string;
+  projectID?: string;
+  nativeProjectID?: string;
+};
+export interface ProjectSettingsSession {
+  readonly native: NativeProjectSettings;
+  readonly execution?: ExecutionEditor;
+  readonly signing?: ProjectSigning;
+  dispose(): void;
+}
 export interface ServerResources {
   providerControls(
     id: string,
@@ -185,10 +199,11 @@ export interface ServerResources {
     directory: string,
     sessionID?: string,
   ): DirectoryCatalogLease;
-  openProjectEditor(
-    target: ProjectSelection & { projectID?: string },
-    options: { signal?: AbortSignal; reportOperation?: OperationReportPort },
-  ): Promise<ProjectEditor>;
+  canOpenProjectSettings(target: ProjectSelection): boolean;
+  openProjectSettings(
+    target: ProjectSettingsTarget,
+    reportOperation?: OperationReportPort,
+  ): ProjectSettingsSession;
   projectExecution(
     target: ProjectSelection & { label: string; projectID?: string },
   ): ExecutionEditor | undefined;
@@ -226,6 +241,7 @@ export interface ServerResources {
       | "programs"
       | "settled"
       | "unsettledProgram"
+      | "pathsEditor"
       | "unsettledProject"
       | "containerSettings"
       | "execution"
@@ -1270,6 +1286,14 @@ export function createServerResources(o: {
     }
     for (const id of projections.keys()) projection(id);
   });
+  function projectExecutionID({ sidecarId, directory }: ProjectSelection) {
+    const replica = programs(sidecarId);
+    const id = projectOrder(sidecarId).slot(directory)?.id;
+    return id && replica.containerSettings?.livePlacement &&
+        replica.effective(id)
+      ? id
+      : undefined;
+  }
   const api: ServerResources = {
     projectExecutionTarget({ sidecarId, directory }) {
       const id = projectOrder(sidecarId).slot(directory)?.id;
@@ -1301,12 +1325,8 @@ export function createServerResources(o: {
       const replica = programs(sidecarId);
       const order = projectOrder(sidecarId);
       const liveID = () => order.slot(directory)?.id;
-      const projectID = liveID();
-      if (
-        !projectID || expected && projectID !== expected ||
-        !replica.containerSettings?.livePlacement ||
-        !replica.effective(projectID)
-      ) return;
+      const projectID = projectExecutionID({ sidecarId, directory });
+      if (!projectID || expected && projectID !== expected) return;
       return createExecutionEditor({
         factory,
         projectID,
@@ -1321,26 +1341,65 @@ export function createServerResources(o: {
         save: (value) => api.setExecution(sidecarId, value),
       });
     },
-    async openProjectEditor({ sidecarId, directory, projectID }, options) {
+    canOpenProjectSettings(target) {
+      return !!projectExecutionID(target) ||
+        !!server(target.sidecarId)?.capabilities.includes("projectEdit");
+    },
+    openProjectSettings(target, reportOperation) {
+      const { sidecarId, directory, nativeProjectID } = target;
+      const order = projectOrder(sidecarId);
+      const replica = programs(sidecarId);
+      const projectID = target.projectID ?? order.slot(directory)?.id;
+      const captured = { ...target, projectID };
+      const execution = api.projectExecution(captured);
+      const signing = api.projectSigning(captured);
       const connection = sidecars.connection(sidecarId);
-      const lease = declares(sidecarId, "catalogs")
-        ? catalogs.directoryOwner(sidecarId, catalogTarget(sidecarId)!).acquire(
-          directory,
-        )
-        : undefined;
       const active = () =>
-        !!server(sidecarId) &&
+        !stopped && !!server(sidecarId) &&
         sidecars.connection(sidecarId) === connection;
       const policy = approvals(sidecarId);
-      const source = createProjectSettings({
-        target: { directory, projectID },
-        async read(signal) {
+      const native = createNativeProjectSettings({
+        target: { directory, projectID: nativeProjectID },
+        sidecarId,
+        reportOperation,
+        factory,
+        route() {
+          const liveID = order.slot(directory)?.id;
+          if (projectID && liveID && liveID !== projectID) {
+            return { kind: "retargeted", availability: "retargeted" };
+          }
+          const state = server(sidecarId);
+          const placed = !!execution ||
+            replica.containerSettings?.livePlacement;
+          const effective = liveID
+            ? replica.effective(liveID)
+            : replica.execution({ kind: "other", id: "other" });
+          if (placed && (projectID && !liveID || liveID && !effective)) {
+            return { kind: "unresolved", availability: "unavailable" };
+          }
+          return nativeProjectRoute(
+            {
+              connected: active() && connected(sidecarId),
+              roster: state?.roster,
+              capabilities: state?.capabilities ?? [],
+              legacyReady: state?.harness === "connected",
+            },
+            effective,
+            replica.profile(effective?.targetProfile),
+          );
+        },
+        connectionVersion: () => server(sidecarId)?.connectionVersion ?? 0,
+        policyRevision: () => policy.state.snapshot.projectRevision,
+        acquire: (instance) =>
+          catalogs.directoryOwner(sidecarId, instance)
+            .acquire(directory, { inline: true }),
+        async read(route, signal) {
           const snapshot = await connection.rpc.call("project.settings", {
             directory,
-          }, signal);
+          }, { signal, presentation: "background" });
           if (
             !snapshot.projectID || snapshot.projectID === "global" ||
-            !declares(sidecarId, "permissions")
+            !route.permissions
           ) return snapshot;
           const { enabled } = await policy.project(snapshot, signal);
           return {
@@ -1349,107 +1408,74 @@ export function createServerResources(o: {
             values: { ...snapshot.values, autoAccept: enabled ? "on" : "off" },
           };
         },
-        clock() {
-          const catalog = lease?.state.catalog;
-          const project = catalog?.values.project;
-          return {
-            generation: `${server(sidecarId)?.connectionVersion ?? 0}/${
-              catalog?.generation ?? ""
-            }`,
-            revision: project?.revision ?? 0,
-            policyRevision: policy.state.snapshot.projectRevision,
-            availability: !active() || !linked(sidecarId)
-              ? "unavailable"
-              : lease && !catalog || project?.state === "digesting"
-              ? "updating"
-              : project?.state ?? "ready",
-          };
-        },
         watch(listener) {
-          const stopCatalog = lease?.subscribe(listener);
           const stopConnection = sidecars.subscribe(listener);
           const stopApproval = policy.subscribe(listener);
+          const stopFrames = api.observe({
+            frame(id, frame) {
+              if (
+                id === sidecarId &&
+                (frame.t === "programs" || frame.t === "projects.order")
+              ) {
+                listener();
+              }
+            },
+          });
           return () => {
             stopApproval();
             stopConnection();
-            stopCatalog?.();
-            lease?.release();
+            stopFrames();
           };
         },
-      });
-      const signal = options.signal;
-      const abort = () => source.dispose();
-      signal?.addEventListener("abort", abort, { once: true });
-      try {
-        signal?.throwIfAborted();
-        await lease?.ready("project");
-        await source.settled();
-        signal?.throwIfAborted();
-        const snapshot = source.state.snapshot;
-        if (!snapshot || source.state.availability !== "ready") {
-          throw source.state.cause ??
-            new Error("Project settings are unavailable");
-        }
-        return createProjectEditor({
-          source,
-          target: {
-            directory: snapshot.directory,
-            projectID: snapshot.projectID,
-          },
-          sidecarId,
-          reportOperation: options.reportOperation,
-          factory,
-          async update(
-            target,
-            { autoAccept, ...patch },
-            { autoAccept: previous, ...expected },
-          ) {
-            if (!active()) throw new Error("The project server changed");
-            if (o.approvalStorage !== undefined) {
-              const policy = autoAccept === undefined ? undefined : {
-                ...target,
-                enabled: autoAccept === "on",
-                expected: previous === "on",
-              };
-              const choices = settingChoices(sidecarId);
-              if (Object.keys(patch).length) {
-                await choices.save({
-                  method: "project.update",
-                  params: { ...target, patch, expected },
-                  followingPolicy: policy,
-                });
-              } else if (policy) {
-                await choices.save({
-                  method: "permission.project.set",
-                  params: policy,
-                });
-              }
-              return;
-            }
+        async update(
+          target,
+          { autoAccept, ...patch },
+          { autoAccept: previous, ...expected },
+        ) {
+          if (!active()) throw new Error("The project server changed");
+          if (projectID && order.slot(directory)?.id !== projectID) {
+            throw new Error("The project changed. Reopen Project settings.");
+          }
+          if (o.approvalStorage !== undefined) {
+            const policy = autoAccept === undefined ? undefined : {
+              ...target,
+              enabled: autoAccept === "on",
+              expected: previous === "on",
+            };
+            const choices = settingChoices(sidecarId);
             if (Object.keys(patch).length) {
-              const params = {
-                ...target,
-                patch,
-                expected,
-              };
-              await connection.rpc.call("project.update", params);
+              await choices.save({
+                method: "project.update",
+                params: { ...target, patch, expected },
+                followingPolicy: policy,
+              });
+            } else if (policy) {
+              await choices.save({
+                method: "permission.project.set",
+                params: policy,
+              });
             }
-            if (autoAccept !== undefined) {
-              if (!active()) throw new Error("The project server changed");
-              await policy.setProject(
-                target,
-                autoAccept === "on",
-                previous === "on",
-              );
-            }
-          },
-        });
-      } catch (cause) {
-        source.dispose();
-        throw cause;
-      } finally {
-        signal?.removeEventListener("abort", abort);
-      }
+            return;
+          }
+          if (Object.keys(patch).length) {
+            const params = {
+              ...target,
+              patch,
+              expected,
+            };
+            await connection.rpc.call("project.update", params);
+          }
+          if (autoAccept !== undefined) {
+            if (!active()) throw new Error("The project server changed");
+            await policy.setProject(
+              target,
+              autoAccept === "on",
+              previous === "on",
+            );
+          }
+        },
+      });
+      return { execution, native, signing, dispose: native.dispose };
     },
     progress: (id, directory) => {
       const owner = progressOwner(id),

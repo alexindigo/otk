@@ -32,7 +32,7 @@ export interface ProjectSettingsClock {
   generation: string;
   revision: number;
   policyRevision?: number;
-  availability: "ready" | "updating" | "unavailable";
+  availability: ProjectSettingsPublication["availability"];
 }
 
 export function createProjectSettings(o: {
@@ -125,7 +125,7 @@ export function createProjectSettings(o: {
     ) return;
     if (
       next.generation !== clock?.generation ||
-      next.availability === "unavailable"
+      next.availability === "unavailable" || next.availability === "retargeted"
     ) {
       current?.abort();
     }

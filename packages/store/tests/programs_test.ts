@@ -1,6 +1,53 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertThrows } from "@std/assert";
 import { OtkDb, programsMigrations, ProgramStore } from "@otk/store";
+
+Deno.test("programs migration preserves current policy and lets profiles copy pending paths once", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const options = { busyms: 5000 };
+    const previous = new OtkDb(dir, [{
+      ...programsMigrations,
+      migrations: programsMigrations.migrations.slice(0, 4),
+    }], options);
+    const prior = new ProgramStore(previous);
+    const scope = {
+      kind: "program",
+      id: prior.create("local", "Builds"),
+    } as const;
+    prior.policies.setExecution(scope, {
+      mode: "container",
+      template: "personal",
+    });
+    previous.close();
+    const db = new OtkDb(dir, [programsMigrations], options);
+    using _closed = { [Symbol.dispose]: () => db.close() };
+    const store = new ProgramStore(db);
+    assertEquals(store.policies.execution(scope), {
+      mode: "container",
+      template: "personal",
+    });
+    const values = [{ field: "mounts", path: "~/Builds", op: "add" }] as const;
+    store.paths.replace({ scope }, values);
+    store.rename("local", scope.id, "Renamed Builds");
+    assertEquals(store.paths.list({ scope }), [...values]);
+    store.paths.materialize(scope, "old", store.paths.list({ scope }));
+    assertEquals(store.paths.list({ scope }), []);
+    store.paths.materialize(
+      scope,
+      "new",
+      store.paths.list({ instance: "old" }),
+    );
+    store.paths.replace({ instance: "old" }, []);
+    assertEquals(store.paths.list({ instance: "new" }), [...values]);
+    store.paths.replace({ scope }, values);
+    store.remove("local", scope.id);
+    assertEquals(store.paths.list({ scope }), []);
+    assertEquals(store.paths.list({ instance: "new" }), [...values]);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
 import { test } from "../../../tests/support/resources.ts";
 import { fixture } from "./support.ts";
 

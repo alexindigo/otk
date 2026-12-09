@@ -1,0 +1,40 @@
+.otk-container-paths {
+  display: flex;
+  flex-direction: column;
+  gap: var(--otk-space-2, 0.5rem);
+  min-width: 0;
+}
+
+.otk-container-paths h4,
+.otk-container-path-items,
+.otk-container-path-feedback {
+  margin: 0;
+}
+
+.otk-container-path-items {
+  padding: 0;
+  list-style: none;
+}
+
+.otk-container-path-source {
+  color: var(--otk-fg-muted);
+  white-space: nowrap;
+}
+
+.otk-path-removed {
+  text-decoration: line-through;
+}
+
+.otk-container-path-add {
+  flex-wrap: wrap;
+}
+
+.otk-container-path-input {
+  flex: 1 1 10em;
+  min-width: 0;
+  font: inherit;
+}
+
+.otk-container-path-feedback:empty {
+  display: none;
+}

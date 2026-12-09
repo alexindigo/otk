@@ -2,9 +2,12 @@
 import { HarnessError } from "@otk/harness";
 import { basename } from "@std/path";
 import {
+  type ContainerPathEdit,
+  containerPathFields,
   type DesiredExecution,
   type ExecutionConflict,
   type ExecutionOwner,
+  type ExecutionPathEdit,
   type ExecutionProfile,
   type ExecutionScope,
   type ExecutionSetting,
@@ -20,6 +23,7 @@ import {
   type ProgramMove,
   type ProgramsFrame,
   type ProjectMoveTarget,
+  type TemplatePathEdit,
 } from "@otk/protocol";
 import type { ProgramStore, ProjectOrderStore, StoreWrite } from "@otk/store";
 import type { ProgramContainerRuntime } from "./program-container-runtime.ts";
@@ -40,6 +44,16 @@ const changed = metadataReceipt("program-changed", (value) => {
   if (value !== true) throw new TypeError("Invalid program change receipt");
   return true;
 });
+const editedTemplatePaths = metadataReceipt(
+  "template-paths-edited",
+  (value) => {
+    const revision = object(value).revision;
+    if (typeof revision !== "string" || !/^[a-f0-9]{64}$/.test(revision)) {
+      throw new TypeError("Invalid template revision");
+    }
+    return { revision };
+  },
+);
 const created = metadataReceipt("program-created", (value) => {
   if (typeof value !== "string" || !value) {
     throw new TypeError("Invalid created program receipt");
@@ -64,6 +78,39 @@ function templateName(value: Record<string, unknown>): string {
     throw new HarnessError("params", "Expected a template name");
   }
   return template;
+}
+
+function pathEdit(p: Record<string, unknown>): ContainerPathEdit {
+  const field = containerPathFields.find((name) => name === p.field);
+  if (!field) throw new HarnessError("params", "Choose a path list");
+  const add = pathList(p.add);
+  const remove = pathList(p.remove);
+  if (!add?.length && !remove?.length) {
+    throw new HarnessError("params", "Enter a path to change");
+  }
+  return { field, add, remove };
+}
+
+function pathList(value: unknown): string[] | undefined {
+  if (value === undefined) return;
+  if (
+    !Array.isArray(value) || !value.every((path) => typeof path === "string")
+  ) {
+    throw new HarnessError("params", "Enter paths as text");
+  }
+  return value;
+}
+
+function executionPathEdit(p: Record<string, unknown>): ExecutionPathEdit {
+  if (p.instance !== undefined && p.scope !== undefined) {
+    throw new HarnessError("params", "Choose one container");
+  }
+  return {
+    ...pathEdit(p),
+    ...(p.instance === undefined
+      ? { scope: executionScope(p.scope) }
+      : { instance: text(p, "instance")! }),
+  };
 }
 
 /** Other is the unassigned group, not a template shared by named programs. */
@@ -179,6 +226,7 @@ export class ProjectPrograms {
       }));
     }
     if (runtime) {
+      runtime.bindPaths(store.paths);
       this.#containerPolicy();
       this.#stops.push(runtime.listen(() => this.#publishAll()));
     }
@@ -317,14 +365,23 @@ export class ProjectPrograms {
     tx: StoreWrite,
   ): void {
     const scope = { kind: "project", id: retired } as const;
-    const discarded = this.store.policies.execution(scope);
-    if (!discarded) return;
+    const droppedPaths = this.store.paths.list({ scope });
+    const keptPaths = this.store.paths.list({
+      scope: { kind: "project", id: survivor },
+    });
+    this.store.paths.replace({ scope }, [], tx);
+    const discardedChoice = this.store.policies.execution(scope);
+    const pathsConflict = !!droppedPaths.length &&
+      JSON.stringify(droppedPaths) !== JSON.stringify(keptPaths);
+    if (!discardedChoice && !pathsConflict) return;
+    const discarded = discardedChoice ?? inherit;
     const kept =
       this.store.policies.execution({ kind: "project", id: survivor }) ??
         inherit;
     this.store.policies.setExecution(scope, inherit, tx);
     if (
-      discarded.mode === kept.mode && (discarded.mode !== "container" ||
+      !pathsConflict && discarded.mode === kept.mode &&
+      (discarded.mode !== "container" ||
         kept.mode === "container" && discarded.template === kept.template)
     ) return;
     const notice: ExecutionConflict = {
@@ -340,6 +397,7 @@ export class ProjectPrograms {
       )?.label,
       kept,
       discarded,
+      ...(pathsConflict ? { pathsConflict: true as const } : {}),
     };
     this.store.db.afterCommit(tx, () => {
       for (const listener of this.#conflicts) listener(notice);
@@ -771,6 +829,49 @@ export class ProjectPrograms {
       },
     });
     if (!this.runtime) return;
+    const pathRuntime = this.runtime;
+    const thisStore = this.store;
+    if (pathRuntime.pathPort) {
+      rpc.register("templates.paths.edit", {
+        execution: nativeExecution(scope, editedTemplatePaths),
+        params(p): TemplatePathEdit {
+          return {
+            ...pathEdit(p),
+            template: templateName(p),
+            revision: text(p, "revision")!,
+          };
+        },
+        handler: (ctx, edit) =>
+          nativeEffect(
+            ctx,
+            () =>
+              pathRuntime.serializePathWrite(() =>
+                pathRuntime.editTemplatePaths(edit)
+              ),
+            editedTemplatePaths,
+            "external",
+          ),
+      });
+      rpc.register("execution.paths.edit", {
+        execution: localResultExecution(scope, changed, saved),
+        params: executionPathEdit,
+        async handler(ctx, edit) {
+          const pending = pathRuntime.serializePathWrite(() =>
+            pathRuntime.editExecutionPaths(edit, (target, values) => {
+              if ("scope" in target) {
+                requireScope(user(), target.scope as ExecutionScope);
+              }
+              localWrite(ctx, (tx) => {
+                thisStore.paths.replace(target, values, tx);
+                return true as const;
+              }, changed);
+            })
+          );
+          await (ctx.execution?.wait?.(pending) ?? pending);
+          return saved();
+        },
+      });
+    }
     rpc.register("programs.container", {
       execution: localResultExecution(scope, changed, saved),
       params(p): ProgramContainer {

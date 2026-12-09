@@ -1,6 +1,41 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { ProjectMoveTarget, ProjectOrderFrame } from "./project-order.ts";
 
+export const containerPathFields = ["mounts", "shared", "readonly"] as const;
+export type ContainerPathField = typeof containerPathFields[number];
+export type ContainerPaths = Readonly<
+  Record<ContainerPathField, readonly string[]>
+>;
+
+export interface ContainerPathEdit {
+  field: ContainerPathField;
+  add?: readonly string[];
+  remove?: readonly string[];
+}
+
+export type TemplatePathEdit = ContainerPathEdit & {
+  template: string;
+  revision: string;
+};
+export type ExecutionPathEdit =
+  & ContainerPathEdit
+  & ({ instance: string } | { scope: ExecutionScope });
+
+export interface EffectiveContainerPath {
+  field: ContainerPathField;
+  path: string;
+  source: "template" | "instance-add";
+  removedFromTemplate?: true;
+  redundant?: "already-in-template" | "not-in-template";
+}
+
+export interface TemplatePathEditor {
+  paths?: ContainerPaths;
+  revision?: string;
+  editable?: boolean;
+  editError?: string;
+}
+
 /** Aggregate identity of the final, unassigned section ("Other"). */
 export const OTHER_PROGRAM_ID = "none";
 
@@ -83,6 +118,7 @@ export interface ExecutionProfile extends ContainerTemplateStatus {
   fact?: string;
   failure?: import("./requests.ts").PublicFailure;
   controls: boolean;
+  effectivePaths?: readonly EffectiveContainerPath[];
 }
 
 export interface ExecutionConflict {
@@ -94,16 +130,19 @@ export interface ExecutionConflict {
   directory: string;
   kept: ExecutionSetting;
   discarded: ExecutionSetting;
+  pathsConflict?: true;
 }
 
-export type ProgramTemplate = {
-  name: string;
-  label: string;
-  opencode: string;
-  claude?: string;
-  network: "host" | "pasta";
-  mounts: readonly string[];
-} | { name: string; error: string };
+export type ProgramTemplate =
+  & TemplatePathEditor
+  & ({
+    name: string;
+    label: string;
+    opencode: string;
+    claude?: string;
+    network: "host" | "pasta";
+    mounts: readonly string[];
+  } | { name: string; error: string });
 
 export type ProgramContainerStatus =
   | "not-started"
