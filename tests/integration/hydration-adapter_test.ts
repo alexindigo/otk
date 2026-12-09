@@ -91,6 +91,7 @@ test(`M: native ${nativeVersion} proves metadata-only directory, session and fam
 
   const list = harness.core.listSessionMetadata?.bind(harness.core);
   assert(list);
+  assertEquals(harness.core.metadataCoverage, true);
   const scope = { kind: "directory", directory: oc.directory } as const;
   const first = await list({ scope, limit: 1 });
   assertEquals(first.rows.length, 1);

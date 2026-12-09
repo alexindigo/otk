@@ -37,7 +37,10 @@ export async function coreBackendFixture(
       "diagnostics" | "sources"
     >
     & Pick<Harness["core"], "snapshotMessages">
-    & { emptyTranscript?: boolean } = {},
+    & {
+      emptyTranscript?: boolean;
+      instances?: (backend: Harness) => InstanceRegistry;
+    } = {},
 ) {
   const scope = resources();
   const settings = cfg();
@@ -59,7 +62,12 @@ export async function coreBackendFixture(
   });
   const page = (messages: import("@otk/protocol").Message[], before?: string) =>
     fixturePage(identity, messages, before, session, replay.clock(identity));
-  const { snapshotMessages, emptyTranscript, ...applicationOptions } = options;
+  const {
+    snapshotMessages,
+    emptyTranscript,
+    instances,
+    ...applicationOptions
+  } = options;
   const backend: Harness = {
     core: {
       kind: "external",
@@ -139,7 +147,7 @@ export async function coreBackendFixture(
   };
   const app = await startApplication(
     settings,
-    InstanceRegistry.standalone(backend),
+    instances?.(backend) ?? InstanceRegistry.standalone(backend),
     fromFileUrl(new URL("../../web/dist/", import.meta.url)),
     applicationOptions,
   );

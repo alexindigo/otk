@@ -43,15 +43,22 @@ const metadata: SessionMetadata = {
   },
 };
 
+type MetadataReader = Pick<
+  Harness["core"],
+  "metadataCoverage" | "listSessionMetadata"
+>;
+
 async function connectionFixture(
   sources: readonly FrameSource[] = [],
   transport: Partial<ConnectionRequests> = {},
+  coverage: MetadataReader = {},
 ) {
   const db = new OtkDb(await fixture(), [prefsMigrations, requestsMigrations], {
     busyms: 5000,
   });
   const backend: Harness = {
     core: {
+      ...coverage,
       kind: "test",
       version: "1",
       start: () => Promise.resolve(),
@@ -305,39 +312,67 @@ test("a rejected current view baseline retires its connection, but an overtaken 
   }
 });
 
+test("a standalone metadata reader without a declaration does not support scoped hydration", async () => {
+  const f = await connectionFixture([], {}, {
+    listSessionMetadata: () =>
+      Promise.resolve({ rows: [], coverage: "unproven" }),
+  });
+  try {
+    assertEquals(
+      f.connections.rpc.context.sessionReads.supportsMetadataCoverage(),
+      false,
+    );
+  } finally {
+    await f.close();
+  }
+});
+
 test("scoped attention precedes preparation and retired preparations cannot acknowledge readiness", async () => {
   const started = Promise.withResolvers<AbortSignal>();
   const overtaken = Promise.withResolvers<void>();
   const closingStarted = Promise.withResolvers<AbortSignal>();
   const closing = Promise.withResolvers<void>();
   let attentionBeforePrepare = false;
-  const f = await connectionFixture([{
-    listen: () => () => {},
-    openHydration: (view) => ({
+  const f = await connectionFixture(
+    [{
       listen: () => () => {},
-      initialFrame: () => ({ t: "hydration.attention", sessions: [] }),
-      prepareView: (signal) => {
-        switch (view().epoch) {
-          case 1:
-            attentionBeforePrepare = f.frames.some((frame) =>
-              frame.t === "hydration.attention" && frame.epoch === 1
-            );
-            started.resolve(signal);
-            return overtaken.promise;
-          case 3:
-            closingStarted.resolve(signal);
-            return closing.promise;
-          default:
-            return Promise.resolve();
-        }
-      },
-    }),
-  }]);
+      openHydration: (view) => ({
+        listen: () => () => {},
+        initialFrame: () => ({ t: "hydration.attention", sessions: [] }),
+        prepareView: (signal) => {
+          switch (view().epoch) {
+            case 1:
+              attentionBeforePrepare = f.frames.some((frame) =>
+                frame.t === "hydration.attention" && frame.epoch === 1
+              );
+              started.resolve(signal);
+              return overtaken.promise;
+            case 3:
+              closingStarted.resolve(signal);
+              return closing.promise;
+            default:
+              return Promise.resolve();
+          }
+        },
+      }),
+    }],
+    {},
+    {
+      metadataCoverage: true,
+      // This case does not seed any native metadata.
+      listSessionMetadata: () =>
+        Promise.resolve({ rows: [], coverage: "proven" }),
+    },
+  );
   const replace = (epoch: number) =>
     f.send({ t: "view", epoch, crumbs: [], rows: [] });
   const ready = () =>
     f.frames.flatMap((frame) => frame.t === "view.ready" ? [frame.epoch] : []);
   try {
+    assertEquals(
+      f.connections.rpc.context.sessionReads.supportsMetadataCoverage(),
+      true,
+    );
     const hello = f.send({
       t: "hello",
       protocol: PROTOCOL_VERSION,

@@ -228,6 +228,8 @@ export interface HarnessCore {
     input: import("@otk/protocol").SessionListInput,
     signal?: AbortSignal,
   ): Promise<import("./session-lists.ts").SessionListResult>;
+  /** The adapter declares that its metadata reader can prove scalar coverage. */
+  readonly metadataCoverage?: true;
   /** Background scalar coverage, without transcript work or row publication. */
   listSessionMetadata?(
     page: import("./session-metadata.ts").SessionMetadataPageRequest,

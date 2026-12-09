@@ -742,9 +742,12 @@ export class Connections {
           principal = c.principal = this.requests.identity();
           const identity = await requestFingerprint(`principal:${principal}`);
           if (!this.#connections.has(c)) return;
+          const reads = this.rpc.context.sessionReads;
+          const scopedHydration = frame.hydration === 1 &&
+            reads.supportsMetadataCoverage();
           for (const [n, source] of this.sources.entries()) {
             if (!source.openHydration) continue;
-            if (frame.hydration === 1) {
+            if (scopedHydration) {
               const scoped = source.openHydration(leaseView);
               bindSource(n, scoped);
               scopedSources.add(scoped);
@@ -759,7 +762,7 @@ export class Connections {
           this.index.flush();
           c.welcomed = true;
           clearTimeout(helloDeadline);
-          const registry = this.rpc.context.sessionReads.instances;
+          const registry = reads.instances;
           this.#send(c, {
             t: "welcome",
             protocol: PROTOCOL_VERSION,

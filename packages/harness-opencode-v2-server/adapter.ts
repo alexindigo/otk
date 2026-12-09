@@ -754,6 +754,7 @@ export class OpencodeV2ServerAdapter implements Harness {
           ),
         };
       },
+      ...(digest ? { metadataCoverage: true as const } : {}),
       listSessionMetadata: (page, signal) =>
         readSessionMetadata(digest, page, signal),
       listChildren: async (id, signal) => {

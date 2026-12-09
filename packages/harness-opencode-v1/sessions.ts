@@ -18,6 +18,7 @@ export function sessions(
   transcript: Transcript,
   lists: HarnessCore["listSessions"],
   destination: (id: string, signal?: AbortSignal) => Promise<ContentSession>,
+  metadata: Pick<HarnessCore, "metadataCoverage" | "listSessionMetadata">,
 ): HarnessCore {
   return {
     get kind() {
@@ -55,6 +56,7 @@ export function sessions(
         ? destination(id, signal)
         : transcript.session(id, signal),
     listSessions: lists,
+    ...metadata,
     listMessages: (id, opts, signal) =>
       transcript.page(
         id,

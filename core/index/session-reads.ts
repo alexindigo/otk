@@ -129,6 +129,17 @@ export class SessionReads {
     readonly directoryWrites?: DirectoryWrites,
   ) {}
 
+  /** Declaration of support across the served roster, independent of readiness. */
+  supportsMetadataCoverage(): boolean {
+    if (!this.instances) {
+      return this.standalone().core.metadataCoverage === true;
+    }
+    return this.instances.size > 0 &&
+      [...this.instances.values()].every(({ harness }) =>
+        harness.core.metadataCoverage === true
+      );
+  }
+
   async #recordMissing(
     source: Source,
     key: SessionDirectoryKey,

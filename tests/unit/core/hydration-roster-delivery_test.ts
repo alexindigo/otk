@@ -16,7 +16,10 @@ import { prefsOptions } from "../../../core/features/prefs.ts";
 import { Connections, type FrameSource } from "../../../core/ws/connections.ts";
 import { RpcRegistry } from "../../../core/ws/registry.ts";
 import { requestServices } from "../../support/core-request-services.ts";
-import { fixtureMessagePolicy } from "../../support/message-pages.ts";
+import {
+  fixtureMessagePolicy,
+  fixturePage,
+} from "../../support/message-pages.ts";
 import { test } from "../../support/resources.ts";
 import { fixture } from "./support.ts";
 
@@ -37,10 +40,27 @@ test("roster authority follows the correlated result for each scoped attachment,
   const db = new OtkDb(await fixture(), [prefsMigrations, requestsMigrations], {
     busyms: 5000,
   });
-  const backend = {
-    core: { kind: "test", version: "1" },
+  const backend: Harness = {
+    core: {
+      kind: "test",
+      version: "1",
+      metadataCoverage: true,
+      // This adapter has no native sessions; roster replies are staged below.
+      listSessionMetadata: () =>
+        Promise.resolve({ rows: [], coverage: "proven" }),
+      start: () => Promise.resolve(),
+      stop: () => Promise.resolve(),
+      subscriptions() {},
+      identities: () => Promise.resolve([]),
+      getSession: () => Promise.reject(new Error("Not requested")),
+      createSession: () => Promise.reject(new Error("Not requested")),
+      listChildren: () => Promise.resolve([]),
+      listSessions: () =>
+        Promise.resolve({ items: [], older: null, generation: "test" }),
+      listMessages: (id) => Promise.resolve(fixturePage(id)),
+    },
     capabilities: {},
-  } as Harness;
+  };
   const rpc = new RpcRegistry(backend, db);
   let calls = 0;
   let outcome: "changed" | "unchanged" | "unconfirmed" | "gone" = "changed";
