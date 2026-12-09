@@ -762,21 +762,30 @@ export async function startApplication(
     }
     inbox.configureHydration({
       inventoryComplete: () => activeProjectInventorySettled(instances),
-      coverage: hydrationCoverageSources(
-        index,
-        ownership,
-        (id) => {
-          const runtime = instances.get(id);
-          if (runtime && !runtime.initialInventoryPending) return runtime;
+      coverage: {
+        sources: hydrationCoverageSources(
+          index,
+          ownership,
+          (id) => {
+            const runtime = instances.get(id);
+            if (runtime && !runtime.initialInventoryPending) return runtime;
+          },
+          (id) => {
+            const owner = ownership.get(id);
+            if (
+              owner !== undefined &&
+              !instances.get(owner)?.publication().active()
+            ) return;
+            return resolveSessionInstance(instances, ownership, id);
+          },
+        ),
+        scheduleBackground: (...args) => {
+          // startCore binds the serving coordinator before admitting requests.
+          const schedule = rpc.context.scheduleBackground;
+          if (!schedule) throw new Error("Missing hydration read admission");
+          return schedule(...args);
         },
-        (id) => {
-          const owner = ownership.get(id);
-          if (
-            owner !== undefined && !instances.get(owner)?.publication().active()
-          ) return;
-          return resolveSessionInstance(instances, ownership, id);
-        },
-      ),
+      },
       attention: requestAttention,
     });
     registerRevert(rpc);

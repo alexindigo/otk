@@ -248,22 +248,26 @@ export class InboxFeature implements FrameSource {
     schedule = scheduleHydration,
   }: {
     inventoryComplete: () => boolean;
-    coverage?: HydrationCoverageSources;
+    coverage?: {
+      sources: HydrationCoverageSources;
+      scheduleBackground: NonNullable<RpcContext["scheduleBackground"]>;
+    };
     attention?: InboxAttention;
     schedule?: HydrationRebuildSchedule;
   }): void {
     if (this.#closed) {
-      coverage?.close();
+      coverage?.sources.close();
       return;
     }
     this.#hydration?.close();
     this.#hydrationCoverage?.close();
     this.#coverageSources?.close();
-    this.#coverageSources = coverage;
+    this.#coverageSources = coverage?.sources;
     this.#hydrationCoverage = coverage && new InboxHydrationCoverage(
-      (scope) => this.#coveragePlan(scope, coverage),
+      (scope) => this.#coveragePlan(scope, coverage.sources),
       schedule,
       this.snapshotRows ?? 128,
+      coverage.scheduleBackground,
     );
     this.#hydrationInventoryComplete = inventoryComplete;
     this.#requestAttention = attention;

@@ -6,7 +6,11 @@ import type {
   SessionMetadataPage,
   SessionMetadataPageRequest,
 } from "@otk/harness";
-import type { HydrationScope, SessionMetadata } from "@otk/protocol";
+import type {
+  HydrationScope,
+  RequestEvent,
+  SessionMetadata,
+} from "@otk/protocol";
 import {
   Finishes,
   finishesMigrations,
@@ -17,6 +21,8 @@ import {
   projectsMigrations,
   ProjectTemplates,
   projectTemplatesMigrations,
+  Requests,
+  requestsMigrations,
   Seen,
   seenMigrations,
   SessionOwners,
@@ -39,14 +45,23 @@ import { InboxFeature } from "../../../core/features/inbox.ts";
 import { IndexStore } from "../../../core/index/store.ts";
 import { OwnershipMap } from "../../../core/index/ownership.ts";
 import { InstanceRegistry, InstanceRuntime } from "../../../core/instances.ts";
+import {
+  RequestCoordinator,
+  type RequestRecipient,
+} from "../../../core/requests/coordinator.ts";
+import { readExecution } from "../../../core/requests/policies.ts";
 import { openApplicationDurableStore } from "../../../core/storage/durable-store.ts";
 import { bindWorkerHistory } from "../../../core/storage/history-runtime.ts";
 import {
   sessionOwnershipReads,
   workerOwnership,
 } from "../../../core/storage/ownership-runtime.ts";
+import {
+  type BackgroundReadSchedule,
+  RpcRegistry,
+} from "../../../core/ws/registry.ts";
 import { bounded, tempDir, test } from "../../support/resources.ts";
-import { fixture } from "./support.ts";
+import { cfg, fixture } from "./support.ts";
 
 function manualTurns() {
   const queue = new Set<() => void>();
@@ -239,6 +254,277 @@ function metadataHarness(
 const recent = { kind: "recentSessions", project: "/checkout", n: 2 } as const;
 const directory = { kind: "directory", directory: recent.project } as const;
 
+// The manual-turn tests exercise coverage semantics independently of admission.
+const admitImmediately: BackgroundReadSchedule = (owner, _method, _key, read) =>
+  read(owner.signal);
+
+test("Inbox coverage yields background admission to reserved reads and survives the first requester", async () => {
+  const db = new OtkDb(await fixture(), [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+    requestsMigrations,
+  ], { busyms: 5000 });
+  const clock = manualTurns();
+  const rpc = new RpcRegistry(metadataHarness(), db);
+  const coordinator = new RequestCoordinator({
+    registry: rpc,
+    receipts: new Requests(db),
+    policy: cfg().requests,
+  });
+  const feature = new InboxFeature(
+    {
+      projects: new Projects(db),
+      tasks: new Tasks(db),
+      seen: new Seen(db),
+      finishes: new Finishes(db),
+      templates: new ProjectTemplates(db),
+    },
+    new IndexStore(),
+    "alice",
+    () => Promise.resolve([]),
+  );
+  const edges: string[] = [];
+  const sourceLife = new AbortController();
+  const first = Promise.withResolvers<SessionMetadataPage>();
+  const second = Promise.withResolvers<SessionMetadataPage>();
+  const page1 = Promise.withResolvers<void>();
+  const page2 = Promise.withResolvers<AbortSignal>();
+  const latePage: SessionMetadataPage = {
+    coverage: "proven",
+    rows: [metadata("retired")],
+  };
+  const source: HydrationCoverageSource = {
+    id: "host",
+    generation: "1",
+    signal: sourceLife.signal,
+    current: () => !sourceLife.signal.aborted,
+    read({ cursor }, signal) {
+      edges.push(`read:${cursor ?? "first"}`);
+      if (cursor === undefined) {
+        page1.resolve();
+        return first.promise;
+      }
+      page2.resolve(signal);
+      return second.promise;
+    },
+    cut: () => ({
+      publish() {
+        edges.push("publish");
+        return [];
+      },
+      close() {
+        edges.push("close-cut");
+      },
+    }),
+  };
+  feature.configureHydration({
+    inventoryComplete: () => true,
+    schedule: clock.schedule,
+    coverage: {
+      sources: {
+        directory: () => source,
+        session: () => undefined,
+        close() {},
+      },
+      scheduleBackground: coordinator.scheduleBackground.bind(coordinator),
+    },
+  });
+  feature.register(rpc);
+
+  const body = new Map(
+    ["current-held", "attention-held", "current-next", "attention-next"].map(
+      (id) =>
+        [id, {
+          queued: Promise.withResolvers<void>(),
+          entered: Promise.withResolvers<void>(),
+          release: Promise.withResolvers<void>(),
+        }] as const,
+    ),
+  );
+  const fetchIdentity = rpc.fetchIdentity.bind(rpc);
+  rpc.fetchIdentity = (id) => {
+    body.get(id)?.queued.resolve();
+    return fetchIdentity(id);
+  };
+  rpc.attentionKinds = (id) =>
+    id.startsWith("attention-") ? ["permission"] : [];
+  rpc.register("session.messages", {
+    params: (p) => ({ sessionID: String(p.sessionID) }),
+    execution: readExecution(({ sessionID }) => ({ sessionID })),
+    async handler(_ctx, { sessionID }) {
+      edges.push(sessionID);
+      const held = body.get(sessionID)!;
+      held.entered.resolve();
+      await held.release.promise;
+      return {
+        kind: "superseded",
+        owner: { sessionID },
+        version: { generation: 1, revision: 1 },
+        load: {
+          id: sessionID,
+          scope: { kind: "session-messages", sessionID },
+          boundary: { kind: "page", limit: 1 },
+          generation: "1",
+          revision: 1,
+          state: "complete",
+        },
+      };
+    },
+  });
+
+  const events: RequestEvent[] = [];
+  const probeLife = new AbortController();
+  const probeResult = Promise.withResolvers<RequestEvent>();
+  const probePeer: RequestRecipient = {
+    lease: { id: "probe", signal: probeLife.signal, defer() {} },
+    send(event) {
+      events.push(event);
+      if (event.t === "request.result" || event.t === "request.rejected") {
+        probeResult.resolve(event);
+      }
+    },
+  };
+  const clientID = crypto.randomUUID();
+  const request = (
+    recipient: RequestRecipient,
+    method: string,
+    params: unknown,
+  ) =>
+    coordinator.accept("alice", {
+      t: "request",
+      ref: {
+        id: crypto.randomUUID(),
+        key: crypto.randomUUID(),
+        clientID,
+        window: coordinator.window().id,
+      },
+      method,
+      params,
+    }, recipient);
+  const message = (id: string) =>
+    request(
+      {
+        lease: {
+          id,
+          signal: new AbortController().signal,
+          defer() {},
+          view: () => ({
+            epoch: 1,
+            selected: id.startsWith("current-") ? id : undefined,
+            crumbs: [],
+            rows: [],
+          }),
+        },
+        send: (event) => events.push(event),
+      },
+      "session.messages",
+      { sessionID: id },
+    );
+
+  const background = Promise.withResolvers<void>();
+  const releaseBackground = Promise.withResolvers<void>();
+  const backgroundLife = new AbortController();
+  // Enqueued after coordinator's pump timer. Check the edge, not elapsed time.
+  const afterAdmissionTurn = () =>
+    new Promise<void>((resolve) => setTimeout(resolve, 0));
+  try {
+    await coordinator.start();
+    for (const id of ["current-held", "attention-held"]) {
+      await message(id);
+      await bounded(id, body.get(id)!.entered.promise);
+    }
+    await request(probePeer, "hydration.check", {
+      scopes: [{ scope: recent }],
+    });
+    await bounded("first probe holds the slot", clock.waitForScheduled());
+    await clock.run(); // Queue coverage while the probe still holds background.
+    await afterAdmissionTurn();
+    assertEquals(edges, ["current-held", "attention-held"]);
+    for (const id of ["current-next", "attention-next"]) {
+      await message(id);
+      await bounded(id, body.get(id)!.queued.promise);
+    }
+    await clock.run(); // Reply without waiting for the coverage page.
+    const reply = await bounded("first probe reply", probeResult.promise);
+    assert(reply.t === "request.result" && reply.outcome.ok);
+    assertEquals(reply.outcome.result, {
+      results: [{ scope: recent, kind: "unconfirmed" }],
+    });
+    probeLife.abort();
+    coordinator.detach(probePeer);
+    for (const lane of ["current", "attention"]) {
+      body.get(`${lane}-held`)!.release.resolve();
+      await bounded(lane, body.get(`${lane}-next`)!.entered.promise);
+    }
+    await bounded("first native page", page1.promise);
+    const beforePublish = [
+      "current-held",
+      "attention-held",
+      "current-next",
+      "attention-next",
+      "read:first",
+    ];
+    assertEquals(edges, beforePublish);
+    assertEquals(clock.pending(), 0);
+
+    const interleaved = coordinator.scheduleBackground(
+      { id: "other-background", signal: backgroundLife.signal },
+      "fixture",
+      "between-pages",
+      () => {
+        edges.push("other-background");
+        background.resolve();
+        return releaseBackground.promise;
+      },
+    );
+    void interleaved.catch(() => {});
+    first.resolve({ coverage: "unproven", rows: [], cursor: "next" });
+    await bounded("permit released before publication", background.promise);
+    await bounded("first publication turn", clock.waitForScheduled());
+    const interleave = [...beforePublish, "other-background"];
+    assertEquals(edges, interleave);
+    await clock.run(); // Publish while other background work holds the permit.
+    await clock.run(); // Submit the continuation, without starting another page.
+    await afterAdmissionTurn();
+    const published = [...interleave, "publish", "close-cut"];
+    assertEquals(edges, published);
+    edges.push("release-other-background");
+    releaseBackground.resolve();
+    await interleaved;
+    const admitted = await bounded("second native page", page2.promise);
+    assertEquals(edges, [
+      ...published,
+      "release-other-background",
+      "read:next",
+    ]);
+    assertEquals(admitted.aborted, false);
+
+    sourceLife.abort();
+    assertEquals(admitted.aborted, true);
+    second.resolve(latePage);
+    for (const held of body.values()) held.release.resolve();
+    await bounded("join retired page", coordinator.idle());
+    assertEquals(clock.pending(), 0);
+    assertEquals(edges.slice(published.length), [
+      "release-other-background",
+      "read:next",
+      "close-cut",
+    ]);
+    assertEquals(events.filter((event) => event.t === "request.rejected"), []);
+  } finally {
+    feature.close();
+    releaseBackground.resolve();
+    for (const held of body.values()) held.release.resolve();
+    first.resolve(latePage);
+    second.resolve(latePage);
+    await coordinator.stop();
+    db.close();
+  }
+});
+
 test("Inbox coverage yields between read and publication, and only terminal proof allows an empty page", async () => {
   const clock = manualTurns();
   const { calls, published, pages, source } = fakeSource();
@@ -250,6 +536,7 @@ test("Inbox coverage yields between read and publication, and only terminal proo
     () => coveragePlan(1, [{ source, selector: directory }]),
     clock.schedule,
     2,
+    admitImmediately,
   );
   const hydration = new InboxHydration({
     rows: () => ([] as HydrationRecordKey[]).values(),
@@ -315,6 +602,7 @@ test("Inbox task coverage walks exact roots and recursive native children after 
       ]),
     clock.schedule,
     1,
+    admitImmediately,
   );
   try {
     const child = { ...metadata("child", 3, "root"), directory: "/moved" };
@@ -365,6 +653,7 @@ test("Inbox coverage cancels stale publications and never converts an in-flight 
         : undefined,
     clock.schedule,
     2,
+    admitImmediately,
   );
   const hydration = new InboxHydration({
     rows: () => ([] as HydrationRecordKey[]).values(),
@@ -730,12 +1019,15 @@ test("Inbox waits for attaching project inventory without holding known local ta
   feature.configureHydration({
     inventoryComplete: () => activeProjectInventorySettled(instances),
     schedule: clock.schedule,
-    coverage: hydrationCoverageSources(
-      index,
-      owners,
-      (id) => instances.get(id),
-      () => instances.default,
-    ),
+    coverage: {
+      sources: hydrationCoverageSources(
+        index,
+        owners,
+        (id) => instances.get(id),
+        () => instances.default,
+      ),
+      scheduleBackground: admitImmediately,
+    },
   });
   const check = async (...scopes: HydrationScope[]) => {
     const reply = feature.checkHydration({

@@ -97,8 +97,8 @@ export interface RpcContext {
   ): Promise<Record<string, string>>;
 }
 
-type BackgroundReadSchedule = <T>(
-  lease: RequestLifetime,
+export type BackgroundReadSchedule = <T>(
+  owner: Pick<RequestLifetime, "id" | "signal">,
   method: string,
   semanticKey: string,
   run: (signal: AbortSignal) => Promise<T>,

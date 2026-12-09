@@ -222,7 +222,7 @@ export class RequestCoordinator {
   constructor(readonly options: CoordinatorOptions) {}
   /** Each call owns one background page, never a batch holding a permit. */
   async scheduleBackground<T>(
-    lease: RequestLifetime,
+    owner: Pick<RequestLifetime, "id" | "signal">,
     method: string,
     semanticKey: string,
     run: (signal: AbortSignal) => Promise<T>,
@@ -230,10 +230,10 @@ export class RequestCoordinator {
     this.#shutdown.signal.throwIfAborted();
     return await this.#transcripts.background(
       {
-        connection: lease.id,
+        connection: owner.id,
         method,
         variant: semanticKey,
-        signal: AbortSignal.any([lease.signal, this.#shutdown.signal]),
+        signal: AbortSignal.any([owner.signal, this.#shutdown.signal]),
       },
       () => {},
       run,

@@ -8,6 +8,7 @@ import { type HydrationScope, MAX_SESSION_LIST_SIZE } from "@otk/protocol";
 import type { InstanceRegistry, InstanceRuntime } from "../instances.ts";
 import type { OwnershipMap } from "../index/ownership.ts";
 import type { IndexStore } from "../index/store.ts";
+import type { BackgroundReadSchedule } from "../ws/registry.ts";
 import {
   hydrationGroupKey,
   type HydrationRebuildSchedule,
@@ -106,6 +107,8 @@ interface Attempt {
 
 /** A coverage proof is not a catalog. Keep selectors, continuations and IDs only. */
 export class InboxHydrationCoverage {
+  readonly #ownerID = crypto.randomUUID();
+  #page = 0;
   #attempts = new Map<string, Attempt>();
   #ready = new Set<Attempt>();
   #working = false;
@@ -118,6 +121,7 @@ export class InboxHydrationCoverage {
     ) => HydrationCoveragePlan | undefined,
     private readonly schedule: HydrationRebuildSchedule,
     private readonly pageRows: number,
+    private readonly scheduleBackground: BackgroundReadSchedule,
   ) {}
 
   /** Only a fresh demand may start or retry. Pin its proof through reply assembly. */
@@ -267,14 +271,25 @@ export class InboxHydrationCoverage {
     const current = () =>
       !signal.aborted && source.current() && this.#current(attempt);
     if (!current()) return this.#retire(attempt);
-    const cut = source.cut();
+    let cut: ReturnType<HydrationCoverageSource["cut"]> | undefined;
     try {
-      const page = await source.read({
-        scope: selector,
-        limit: Math.min(this.pageRows, MAX_SESSION_LIST_SIZE),
-        ...(cursor !== undefined ? { cursor } : {}),
-      }, signal);
-      if (!current()) return this.#retire(attempt);
+      const page = await this.scheduleBackground(
+        { id: this.#ownerID, signal },
+        "inbox.hydration.coverage",
+        // Each page owns a new cut, even on retry of the same native cursor.
+        String(++this.#page),
+        (admitted) => {
+          if (!current()) return Promise.resolve(undefined);
+          cut = source.cut();
+          return source.read({
+            scope: selector,
+            limit: Math.min(this.pageRows, MAX_SESSION_LIST_SIZE),
+            ...(cursor !== undefined ? { cursor } : {}),
+          }, admitted);
+        },
+      );
+      const publication = cut;
+      if (!page || !publication || !current()) return this.#retire(attempt);
       const next = page.cursor;
       if (
         page.coverage === "proven"
@@ -288,7 +303,7 @@ export class InboxHydrationCoverage {
         signal,
         () =>
           current()
-            ? cut.publish(
+            ? publication.publish(
               page,
               selector,
               () => !signal.aborted && source.current(),
@@ -314,7 +329,7 @@ export class InboxHydrationCoverage {
         attempt.visited.clear();
       }
     } finally {
-      cut.close();
+      cut?.close();
     }
   }
 }

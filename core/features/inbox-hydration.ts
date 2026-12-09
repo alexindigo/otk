@@ -256,6 +256,8 @@ export class InboxHydration {
   ): Promise<HydrationCheckResult> {
     signal?.throwIfAborted();
     const probes = params.scopes.map(compareProbe);
+    // Pin proof at demand; a first probe cannot wait for a metadata page
+    // queued behind the probe's own background permit.
     for (const probe of probes) {
       probe.covered = this.ports.demand?.(probe.scope);
     }
