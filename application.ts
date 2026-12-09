@@ -715,10 +715,10 @@ export async function startApplication(
     if (approvals) sources.push(approvals);
     rpc.observeTranscriptMarks = (changed) =>
       inbox.observeTranscriptMarks(changed);
-    const automatic = (id: string) => !!approvals?.automatic(id);
     if (approvals) {
       inbox.approvalAttention(
-        (id, keys) => approvals.automatic(id) ? [] : keys,
+        (id, keys) =>
+          approvals.attention(id) === "automatic-waiting" ? [] : keys,
         (changed) =>
           approvals.listen((frame) => {
             if (frame.t === "approvals") changed();
@@ -743,13 +743,22 @@ export async function startApplication(
         requestHandles,
       )
       : undefined;
-    const requestAttention = new RequestAttention(index, automatic, {
-      // Suppress policy-enabled asks even before the auto-replier is ready.
-      // Legacy routing still uses the established readiness-aware projection.
-      approvalEnabled: (id) => !!approvals?.decision(id).enabled,
-      sessionForms: (id) => forms?.sessionForms(id) ?? [],
-      transcriptFinish: (id, after) => inbox.transcriptFinish(id, after),
-    });
+    const requestAttention = new RequestAttention(
+      index,
+      (id) => {
+        const disposition = approvals?.attention(id) ?? "human";
+        if (disposition === "human") return false;
+        return disposition === "automatic-eligible"
+          ? inbox.states.releasedPermissions(id)
+          : [];
+      },
+      {
+        // Negotiated attention suppresses policy-enabled asks before readiness.
+        approvalEnabled: (id) => !!approvals?.decision(id).enabled,
+        sessionForms: (id) => forms?.sessionForms(id) ?? [],
+        transcriptFinish: (id, after) => inbox.transcriptFinish(id, after),
+      },
+    );
     sources.push(requestAttention);
     rpc.attentionKinds = (id, watermark) =>
       requestAttention.attentionOf(id, watermark);

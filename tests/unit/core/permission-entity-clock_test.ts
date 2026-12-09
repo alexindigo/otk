@@ -125,3 +125,53 @@ Deno.test("permission slot is held only after an eligible permission and through
     },
   );
 });
+
+Deno.test("a fresh but ineligible permission does not age into its grace", () => {
+  const clock = new ManualClock();
+  const supervision = new SessionSupervision();
+  const entry: IndexMetadata = {
+    id: "helper",
+    directory: "/p",
+    projectID: "p",
+    title: "Helper",
+    archived: false,
+    status: "busy",
+    timeCreated: 0,
+    timeUpdated: 0,
+    attention: {
+      permissions: 1,
+      questions: 0,
+      childPermissions: 0,
+      childQuestions: 0,
+    },
+    activity: { permissions: { keys: ["pending"], fresh: true } },
+  };
+  const states = new EntityStates(
+    supervision,
+    {
+      requestID: (_session, _kind, id) => `public-${id}`,
+      getMetadata: () => entry,
+      descendants: () => new Set([entry.id]),
+      ancestors: () => [],
+    },
+    () => {},
+    clock,
+  );
+  try {
+    supervision.permissions(() => []);
+    states.session(entry, 0);
+    assertEquals(clock.pending, 0);
+    clock.advanceTo(2 * PERMISSION_GRACE_MS);
+    supervision.permissions((_id, keys) => keys);
+    states.session(entry, 0);
+    assertEquals(clock.pending, 1);
+    clock.advanceTo(3 * PERMISSION_GRACE_MS - 1);
+    assertEquals(states.releasedPermissions(entry.id), []);
+    clock.advanceTo(3 * PERMISSION_GRACE_MS);
+    assertEquals(states.releasedPermissions(entry.id), [{
+      id: "public-pending",
+    }]);
+  } finally {
+    states.close();
+  }
+});

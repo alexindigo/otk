@@ -1,11 +1,22 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
-import { join } from "@std/path";
+import { fromFileUrl, join } from "@std/path";
+import { createInbox, lamp, permissionVisible } from "@otk/client";
+import { OpencodeV1Adapter } from "@otk/harness-opencode-v1";
+import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
 import { OtkDb, permissionMigrations, PermissionStore } from "@otk/store";
-import type { PermissionActivityPage } from "@otk/protocol";
+import { entityKey, type PermissionActivityPage } from "@otk/protocol";
+import { startApplication } from "../../application.ts";
+import { InboxFeature } from "../../core/features/inbox.ts";
+import { PERMISSION_GRACE_MS } from "../../core/index/entity-states.ts";
+import { InstanceRegistry } from "../../core/instances.ts";
+import { BrowserV2Native } from "../support/browser-native.ts";
+import { cfg } from "../support/config.ts";
+import { ManualClock } from "../support/manual-clock.ts";
 import { nativeFixture } from "../support/native-fixture.ts";
 import { waitFor } from "../support/opencode.ts";
-import { test } from "../support/resources.ts";
+import { resources, test } from "../support/resources.ts";
+import { testPublication } from "../support/transcript-publication.ts";
 import { WsClient } from "../support/ws-client.ts";
 
 test("@attention @transport pending startup permission is auto-approved once after native bootstrap", async () => {
@@ -92,3 +103,226 @@ test("@attention @transport pending startup permission is auto-approved once aft
     await stack.stop();
   }
 });
+
+for (const staysPending of [false, true]) {
+  test(`@attention @transport inherited startup approval waits for readiness: pending through grace=${staysPending}`, async () => {
+    const { oc, fake } = await nativeFixture({ "*": "ask" });
+    const root = await oc.createSession("Startup approval policy owner");
+    const helper = await oc.session<{ id: string }>("/session", {
+      method: "POST",
+      body: { title: "Startup approval helper", parentID: root.nativeID },
+    });
+    fake.queue({
+      tool: {
+        name: "bash",
+        input: {
+          command: "printf inherited-startup-output",
+          description: "Inherited startup approval probe",
+        },
+      },
+    }, { chunks: ["Inherited startup approval completed"] });
+    await oc.prompt(helper.id, "Run the inherited startup permission probe");
+    const [pending] = await waitFor(
+      () => oc.listPermissions(helper.id),
+      (rows) => rows.length === 1,
+    );
+
+    const settings = cfg();
+    settings.auth.type = "none";
+    settings.server.port = 0;
+    settings.harness.db = oc.db;
+    settings.harness.url = oc.url;
+    settings.state.path = join(oc.root, "held-auto-state");
+    const db = new OtkDb(settings.state.path, [permissionMigrations], {
+      busyms: 5000,
+    });
+    try {
+      new PermissionStore(db).setAuto(root.id, true);
+    } finally {
+      db.close();
+    }
+
+    const releaseReply = Promise.withResolvers<void>();
+    const attempts: unknown[] = [], responses: number[] = [];
+    const fetcher: typeof fetch = async (input, init) => {
+      const request = new Request(input, init);
+      if (
+        request.method !== "POST" ||
+        !new URL(request.url).pathname.endsWith(
+          `/permission/${pending.id}/reply`,
+        )
+      ) return await fetch(request);
+      attempts.push(await request.clone().json());
+      await releaseReply.promise;
+      const response = await fetch(request);
+      responses.push(response.status);
+      return response;
+    };
+    const publication = testPublication(settings.messages);
+    const adapter = oc instanceof BrowserV2Native
+      ? new OpencodeV2ServerAdapter(
+        {
+          serviceFile: oc.native.serviceFile,
+          harness: settings.harness,
+          messages: settings.messages,
+        },
+        publication,
+        undefined,
+        undefined,
+        fetcher,
+      )
+      : new OpencodeV1Adapter(settings, publication, fetcher);
+    const start = adapter.core.start.bind(adapter.core);
+    let begin!: () => Promise<void>;
+    let ready: (() => void) | undefined;
+    // Install the existing test clock before bootstrap can publish any asks.
+    // Only the app's readiness callback is gated after real native inventory.
+    adapter.core.start = (sink) => {
+      begin = () =>
+        start({
+          ...sink,
+          connection(state) {
+            if (state === "connected") ready = () => sink.connection(state);
+            else sink.connection(state);
+          },
+        });
+      return Promise.resolve();
+    };
+    const app = await startApplication(
+      settings,
+      InstanceRegistry.standalone(adapter),
+      fromFileUrl(new URL("../../web/dist/", import.meta.url)),
+    );
+    resources().defer("held approval application", async () => {
+      releaseReply.resolve();
+      await app.stop();
+    });
+    const inbox = app.connections.sources.find((s) =>
+      s instanceof InboxFeature
+    );
+    assert(inbox);
+    const clock = new ManualClock();
+    assert(Reflect.set(inbox.states, "clock", clock));
+    await begin();
+    await waitFor(() => ready, Boolean);
+    const observed = app.index.getMetadata(helper.id);
+    assertEquals(observed?.parentID, root.id);
+    assertEquals(observed?.activity?.permissions, {
+      keys: [pending.id],
+      fresh: true,
+    });
+
+    const url = `http://127.0.0.1:${app.server.addr.port}`;
+    const client = new WsClient(url), foreign = new WsClient(url);
+    const consumer = createInbox({ call: (m, p) => client.rpc(m, p) });
+    let cursor = 0;
+    const consume = () => {
+      for (const frame of client.frames.slice(cursor)) consumer.receive(frame);
+      cursor = client.frames.length;
+      return consumer.entities.get(entityKey("session", helper.id));
+    };
+    await client.connect(oc.directory, helper.id);
+    await foreign.connect(join(oc.root, "foreign"));
+    const foreignRoute = () =>
+      foreign.frames.some((frame) =>
+        frame.t === "index.snapshot"
+          ? frame.entries.some((row) => row.id === helper.id)
+          : frame.t === "index.patch" &&
+            frame.ops.some((op) =>
+              op.op === "upsert" && op.entry.id === helper.id
+            )
+      );
+    await foreign.wait((frame) => frame.t === "view.ready");
+    const requestID =
+      app.index.requestID?.(helper.id, "permission", pending.id) ??
+        pending.id;
+    const paint = () => {
+      consume();
+      return {
+        dock: permissionVisible(consumer.entities, helper.id, requestID),
+        lamp: lamp(consumer.entities, entityKey("session", helper.id)),
+      };
+    };
+    await waitFor(consume, Boolean);
+    const assertHidden = () => {
+      const value = paint();
+      assertEquals(value.dock, false, "The composer must not take over early");
+      assert(
+        value.lamp !== "blocked",
+        "The helper lamp must not turn red early",
+      );
+    };
+    // A new view baseline is a delivery fence after the clock advance.
+    clock.advanceTo(3 * PERMISSION_GRACE_MS);
+    const baseline = client.frames.length;
+    client.lease({
+      directory: oc.directory,
+      selected: helper.id,
+      crumbs: [],
+      rows: [],
+    });
+    await waitFor(
+      () => client.frames.slice(baseline),
+      (frames) => frames.some((frame) => frame.t === "inbox.snapshot"),
+    );
+    assertHidden();
+    assert(!foreignRoute(), "A foreign view must not acquire the ask early");
+    assertEquals(attempts, []);
+    assertEquals(await oc.listPermissions(helper.id), [pending]);
+
+    ready!();
+    await waitFor(() => attempts.length, (count) => count === 1);
+    assertHidden();
+    if (staysPending) {
+      clock.advanceTo(4 * PERMISSION_GRACE_MS - 1);
+      assertHidden();
+      assert(!foreignRoute());
+      clock.advanceTo(4 * PERMISSION_GRACE_MS);
+      assertEquals(await waitFor(paint, (value) => value.dock), {
+        dock: true,
+        lamp: "blocked",
+      });
+      await waitFor(foreignRoute, Boolean);
+    }
+    releaseReply.resolve();
+    await waitFor(() => oc.listPermissions(helper.id), (rows) => !rows.length);
+    const activity = await waitFor(
+      () =>
+        client.rpc<PermissionActivityPage>("permission.activity", {
+          sessionID: helper.id,
+        }),
+      (page) => page.entries.some((row) => row.outcome === "confirmed"),
+    );
+    assertEquals(
+      activity.entries.map((row) => ({
+        source: row.source,
+        owner: row.owner,
+        reply: row.reply,
+        outcome: row.outcome,
+      })),
+      [{ source: "auto", owner: root.id, reply: "once", outcome: "confirmed" }],
+    );
+    await waitFor(paint, (value) => !value.dock && value.lamp !== "blocked");
+    if (!staysPending) {
+      // Settlement projection must be observed before crossing the old deadline.
+      await waitFor(
+        () => app.index.getMetadata(helper.id)?.activity?.permissions,
+        (inventory) => !inventory?.keys.includes(pending.id),
+      );
+      clock.advanceTo(4 * PERMISSION_GRACE_MS);
+      assertHidden();
+      assert(!foreignRoute());
+    }
+    assertEquals(
+      attempts,
+      [
+        oc.kind === "opencode-v2-server"
+          ? { decision: "once" }
+          : { reply: "once" },
+      ],
+    );
+    assertEquals(responses.map((status) => status >= 200 && status < 300), [
+      true,
+    ]);
+  });
+}

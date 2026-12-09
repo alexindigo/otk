@@ -299,6 +299,11 @@ export class EntityStates {
   get(key: string): EntityState | undefined {
     return this.#states.get(key);
   }
+  /** The same public request identities the session lamp and dock consume. */
+  releasedPermissions(id: string): readonly { id: string }[] {
+    return this.get(entityKey("session", id))?.evidence?.requests
+      ?.permissions ?? [];
+  }
   /** Selected composer scope: borrow the own work and the assigned task roster.
    * No sibling enumeration or fanout to every session when a helper changes. */
   composerLink(id: string): ComposerLinkState {
@@ -394,11 +399,13 @@ export class EntityStates {
       return [];
     }
     const now = this.clock.now();
+    const eligible = new Set(input?.fresh ? selected : []);
     const due = input?.fresh
       ? new Map(
-        input.keys.map((
+        [...eligible].map((id) => [
           id,
-        ) => [id, previous?.due.get(id) ?? now + PERMISSION_GRACE_MS]),
+          previous?.due.get(id) ?? now + PERMISSION_GRACE_MS,
+        ]),
       )
       : previous?.due ?? new Map<string, number>();
     const active: string[] = [];
@@ -406,7 +413,7 @@ export class EntityStates {
     let next = Infinity;
     // V1 can retire its fresh inventory between requests. That retires all
     // interactive evidence, but not the separate display reservation.
-    for (const id of new Set(input?.fresh ? selected : [])) {
+    for (const id of eligible) {
       const at = due.get(id);
       if (at === undefined) continue;
       if (at <= through) active.push(id);

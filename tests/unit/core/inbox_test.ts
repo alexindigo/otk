@@ -181,13 +181,19 @@ test("Scoped Inbox attention joins fresh human asks and committed finish times o
     digest: { state: "digesting", revision: 0, turns: {} },
   });
   const request = { keys: ["input"], fresh: true };
-  const attention = new RequestAttention(index, (id) => id === "auto", {
-    sessionForms: () => [
-      { sessionID: "form", id: "input" },
-      { sessionID: "ask", id: "input", presentation: "question" },
-    ],
-    transcriptFinish: (id, after) => feature.transcriptFinish(id, after),
-  });
+  const approvalEnabled = (id: string) => id === "auto";
+  const attention = new RequestAttention(
+    index,
+    (id) => approvalEnabled(id) ? [] : false,
+    {
+      approvalEnabled,
+      sessionForms: () => [
+        { sessionID: "form", id: "input" },
+        { sessionID: "ask", id: "input", presentation: "question" },
+      ],
+      transcriptFinish: (id, after) => feature.transcriptFinish(id, after),
+    },
+  );
   try {
     stores.finishes.observe("tie", 20);
     stores.finishes.observe("seen", 25);

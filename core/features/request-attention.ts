@@ -30,7 +30,9 @@ export class RequestAttention implements FrameSource {
   #stops: (() => void)[];
   constructor(
     readonly index: IndexStore,
-    readonly automatic: (id: string) => boolean,
+    // Human routing keeps its native inventory. Automatic routing can only
+    // borrow the public request identities released by the shared grace.
+    readonly permissionRoute: (id: string) => false | readonly { id: string }[],
     readonly facts: AttentionFacts = {},
   ) {
     const observe = (entry: IndexEntry) => {
@@ -74,7 +76,7 @@ export class RequestAttention implements FrameSource {
     if (
       activity?.permissions?.fresh === true &&
       activity.permissions.keys.length &&
-      !(this.facts.approvalEnabled?.(id) ?? this.automatic(id))
+      !this.facts.approvalEnabled?.(id)
     ) kinds.push("permission");
 
     let question = false;
@@ -122,7 +124,10 @@ export class RequestAttention implements FrameSource {
     for (const id of this.#pending) {
       const entry = this.index.getMetadata(id);
       if (!entry || entry.deleted) continue;
-      const permissions = this.automatic(id) ? 0 : entry.attention.permissions;
+      const automatic = this.permissionRoute(id);
+      const permissions = automatic === false
+        ? entry.attention.permissions
+        : automatic.length;
       const questions = entry.attention.questions;
       if (!permissions && !questions) continue;
       Object.assign(ensure(id), { permissions, questions });
@@ -177,6 +182,7 @@ export class RequestAttention implements FrameSource {
       entry.id === view.selected || view.crumbs.includes(entry.id) ||
       view.rows.includes(entry.id) || runningDescendant
     ) return entry;
+    const automatic = this.permissionRoute(entry.id);
     return {
       id: entry.id,
       parentID: entry.parentID,
@@ -192,7 +198,9 @@ export class RequestAttention implements FrameSource {
       // Pending identities are routing facts, not work/activity history. Every
       // presentation borrows their one request-owned arrival/settlement grace.
       activity: {
-        permissions: entry.activity?.permissions,
+        permissions: automatic === false
+          ? entry.activity?.permissions
+          : { keys: automatic.map(({ id }) => id), fresh: true },
         inputs: entry.activity?.inputs,
       },
       digest: { state: "digesting", revision: 0, turns: {} },

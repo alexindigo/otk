@@ -395,10 +395,12 @@ export class PermissionFeature implements FrameSource {
     const rule = this.decision(id);
     return rule.enabled ? rule.id : undefined;
   }
-  automatic(id: string): boolean {
-    return !!this.#native(id)?.ready && this.decision(id).enabled;
+  /** Presentation eligibility, not authorization to dispatch a reply. */
+  attention(id: string): "human" | "automatic-waiting" | "automatic-eligible" {
+    if (!this.decision(id).enabled) return "human";
+    return this.#native(id)?.ready ? "automatic-eligible" : "automatic-waiting";
   }
-  /** Only active asks can change supervision when automatic approval changes. */
+  /** Only active asks can change presentation when policy or readiness changes. */
   pendingSessions(): Iterable<string> {
     return this.#asking.values();
   }
