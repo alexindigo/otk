@@ -8,10 +8,31 @@ import type { SignInTerminal, SignInTerminalLaunch } from "./terminals.ts";
 
 export interface ExternalProviderSource {
   description: string;
-  state: "signed-in" | "sign-in-needed" | "unavailable";
+  state:
+    | "checking"
+    | "signed-in"
+    | "signed-out"
+    | "sign-in-needed"
+    | "unavailable";
+  lastGood?: "signed-in" | "signed-out";
+  toolID?: string;
   reason?: string;
   signIn?: boolean;
 }
+
+export interface ExternalToolRow {
+  id: string;
+  name: string;
+  source: ExternalProviderSource;
+}
+
+export interface ExternalToolsCapability {
+  list(): ExternalToolRow[];
+  refresh(id: string): void;
+  launch(id: string): SignInTerminalLaunch | undefined;
+}
+
+export type ToolSignIn = { kind: "tool"; toolID: string };
 
 export type ProviderMethod =
   | { kind: "key"; label: string; fields?: FormField[] }
@@ -135,6 +156,7 @@ export type ProviderStartResult =
   | null;
 export interface ProvidersCapabilities {
   providers: ProvidersCapability;
+  externalTools: ExternalToolsCapability;
 }
 export interface ProviderRpcMethods {
   "providers.list": {
@@ -143,8 +165,16 @@ export interface ProviderRpcMethods {
   };
   "providers.watch": { params: ProviderInstanceSelector; result: null };
   "providers.start": {
-    params: ProviderStart & ProviderDialogTarget;
+    params: (ProviderStart | ToolSignIn) & ProviderDialogTarget;
     result: ProviderStartResult;
+  };
+  "providers.tools": {
+    params: ProviderInstanceSelector;
+    result: ExternalToolRow[];
+  };
+  "providers.tool.refresh": {
+    params: ProviderInstanceSelector & { toolID: string };
+    result: null;
   };
   "providers.status": { params: { id: string }; result: ProviderAttemptState };
   "providers.complete": { params: { id: string; code: string }; result: null };
@@ -158,6 +188,16 @@ export interface ProviderRpcMethods {
 export const providerRequestMetadata: Readonly<
   Record<string, RequestMetadata>
 > = {
+  "providers.tools": {
+    kind: "read",
+    pending: "Loading tool sign-in status",
+    presentation: "feature-owned",
+  },
+  "providers.tool.refresh": {
+    kind: "read",
+    pending: "Checking sign-in",
+    presentation: "feature-owned",
+  },
   "providers.list": {
     kind: "read",
     pending: "Loading providers",

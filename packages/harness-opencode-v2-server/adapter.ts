@@ -7,6 +7,8 @@ import { DeliveryBackfill, DeliveryJoin, reviewActivity } from "@otk/harness";
 import {
   type DigestPolicy,
   type DigestPort,
+  type ExternalToolRegistration,
+  ExternalToolSignIns,
   type Harness,
   type HarnessCore,
   HarnessError,
@@ -63,6 +65,7 @@ export interface OpencodeV2ServerConfig {
   catalogs?: { pending: number; concurrency: number };
   attachments?: import("@otk/protocol").AttachmentPolicy;
   claude?: ClaudeExternalRuntime;
+  externalTools?: readonly ExternalToolRegistration[];
 }
 type MetadataRefresh = {
   event: V2Event;
@@ -167,6 +170,7 @@ export class OpencodeV2ServerAdapter implements Harness {
           this.#activityCurrent = true;
           this.#version = client.service.version;
           this.#generation = generation;
+          this.providers.tools?.retire();
           this.#lists.reset();
           this.catalogs?.reset();
           this.#sink?.connection("connected");
@@ -194,6 +198,7 @@ export class OpencodeV2ServerAdapter implements Harness {
           this.pending.uncertain();
           this.transcript.disconnect();
           this.#generation = generation;
+          this.providers.tools?.retire();
           this.#lists.reset();
           for (const entry of this.#index.snapshotEntries()) {
             const { digest: _digest, ...metadata } = entry;
@@ -346,6 +351,11 @@ export class OpencodeV2ServerAdapter implements Harness {
         // Catalog metadata remains available. V2 cannot materialize MCP URI inputs.
       }
       : {};
+    const tools = config.externalTools && new ExternalToolSignIns(
+      config.externalTools,
+      () => this.#generation,
+      () => this.providers.changed(),
+    );
     this.providers = new V2Providers(
       () => this.stream.client,
       config.claude,
@@ -357,10 +367,12 @@ export class OpencodeV2ServerAdapter implements Harness {
         )).directory;
         return this.catalogs!.readAgentModels(resolved, signal);
       }),
+      tools,
     );
     const capabilities: Capabilities = {
       ...(digest ? { images: imageReads(digest) } : {}),
       providers: this.providers,
+      ...(tools ? { externalTools: tools } : {}),
       revertCommit: this.transcript.revertCommit,
       "shell.terminate": {
         terminate: (id, shellID, operation) =>
@@ -562,6 +574,7 @@ export class OpencodeV2ServerAdapter implements Harness {
         }
       },
       stop: async () => {
+        tools?.retire();
         publication.ownerLost();
         // Retire the publication port synchronously before joining any read.
         this.#sink = undefined;
