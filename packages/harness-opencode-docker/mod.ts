@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 export {
+  containerPathKey,
   createDockerProfile,
   dockerConfig,
   dockerConfigForProfile,
@@ -7,12 +8,23 @@ export {
   legacyDockerProfile,
   loadContainerTemplates,
   loadDockerProfile,
+  protectedContainerPaths,
   recordedDockerProfiles,
   resolveDockerConfig,
+  validateContainerPaths,
 } from "./config.ts";
 export type { DockerConfig, DockerProfile } from "./config.ts";
 export { bindLegacyOther, legacyOtherCustody } from "./custody.ts";
 export type { ContainerTemplate, LoadedContainerTemplate } from "./template.ts";
+export { containerTemplatePaths } from "./template.ts";
+export { TemplatePathEditError, writeTemplatePaths } from "./template-edit.ts";
+export {
+  applyPathOverrides,
+  editPathOverrides,
+  effectiveContainerPaths,
+  mergePathOverrides,
+  type PathOverride,
+} from "./path-overrides.ts";
 export { SHIPPED_TEMPLATE } from "./templates.ts";
 export { createDockerHarness } from "./harness.ts";
 export type { DockerLifecycle } from "./harness.ts";

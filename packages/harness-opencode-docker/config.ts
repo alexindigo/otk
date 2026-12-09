@@ -8,12 +8,12 @@ import {
   resolve,
 } from "@std/path";
 import { createHash } from "node:crypto";
+import { type ContainerPathField, containerPathFields } from "@otk/protocol";
 import { type GitConfig, mergeGitConfig } from "./git-config.ts";
+import { applyPathOverrides, type PathOverride } from "./path-overrides.ts";
 import { type PodmanRunner, runPodman } from "./podman.ts";
 import { writePrivate } from "./registration.ts";
 import {
-  type ContainerPathField,
-  containerPathFields,
   type ContainerTemplate,
   type LoadedContainerTemplate,
   readContainerTemplates,
@@ -222,8 +222,10 @@ export async function recordedDockerProfiles(
 export function dockerConfigForProfile(
   profile: DockerProfile,
   env: DockerEnvironment,
+  template = profile.templateSnapshot,
+  overrides?: readonly PathOverride[],
 ): DockerConfig {
-  const cfg = resolveDockerConfig(profile.templateSnapshot, profile.key, env);
+  const cfg = resolveDockerConfig(template, profile.key, env, overrides);
   if (cfg.data !== profile.dataDir) {
     throw new Error("Container profile data directory changed");
   }
@@ -248,6 +250,10 @@ function absolute(setting: string, value: string, home?: string): string {
     throw new Error(`${setting}: ${value} escapes HOME`);
   }
   return path;
+}
+
+export function containerPathKey(home: string): (path: string) => string {
+  return (path) => absolute("Path", path, home);
 }
 
 function includesPath(directory: string, path: string): boolean {
@@ -290,10 +296,14 @@ export function resolveDockerConfig(
   template: ContainerTemplate,
   instance: string,
   env: DockerEnvironment,
+  overrides?: readonly PathOverride[],
 ): DockerConfig {
   const locations = dockerLocations(instance, env);
+  const effective = overrides?.length
+    ? applyPathOverrides(template, overrides, containerPathKey(locations.home))
+    : template;
   return {
-    ...resolveTemplatePaths(template, locations.home),
+    ...resolveTemplatePaths(effective, locations.home),
     ...locations,
     gitConfig: mergeGitConfig(locations.home, template.git_config),
   };

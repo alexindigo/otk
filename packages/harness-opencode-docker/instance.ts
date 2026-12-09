@@ -17,6 +17,7 @@ import {
 } from "./registration.ts";
 import { ensureReleases, type ReleaseFiles } from "./releases.ts";
 import { type TemplateUpdate, templateUpdate } from "./template-changes.ts";
+import type { PathOverride } from "./path-overrides.ts";
 import {
   openCodePublishArgs,
   openCodeRouteURL,
@@ -163,6 +164,7 @@ async function prepareBindDestinations(binds: readonly Bind[]) {
 export type DockerStatus = ProgramContainerStatus;
 
 export interface InstancePorts {
+  initialConfig?: () => Promise<DockerConfig>;
   runner?: PodmanRunner;
   fetcher?: typeof fetch;
   releases?: typeof ensureReleases;
@@ -239,11 +241,13 @@ export class DockerInstance {
 
   async templateUpdate(
     templates: readonly LoadedContainerTemplate[],
+    overrides?: readonly PathOverride[],
   ): Promise<TemplateUpdate | undefined> {
     return await templateUpdate(
       await loadSnapshot(this.#config),
       templates,
       this.#ports.signing?.wrapperVersion,
+      overrides,
     );
   }
 
@@ -586,7 +590,9 @@ export class DockerInstance {
           cfg.git_config,
         ),
       }
-      : cfg;
+      : snapshot
+      ? cfg
+      : await (this.#ports.initialConfig?.() ?? cfg);
     const started = await this.#launch(launch, signal);
     await this.#admit(started, signal, "launch");
   }

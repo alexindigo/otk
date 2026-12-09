@@ -22,6 +22,9 @@ export interface DockerLifecycle {
   startContainer(): Promise<void>;
   stopContainer(): Promise<void>;
   applyContainerTemplate(): Promise<void>;
+  currentTemplateChanges(): Promise<
+    import("@otk/protocol").ContainerTemplateStatus
+  >;
 }
 
 export function createDockerHarness(
@@ -31,6 +34,7 @@ export function createDockerHarness(
     attachOnly?: boolean;
     loadTemplates?: () => Promise<readonly LoadedContainerTemplate[]>;
     templateStatus?: (update: TemplateUpdate | undefined) => void;
+    pathOverrides?: () => readonly import("./path-overrides.ts").PathOverride[];
     makeInner(
       paths: { serviceFile: string; db: string; statePath: string },
       externalTools: readonly ExternalToolRegistration[],
@@ -81,7 +85,23 @@ export function createDockerHarness(
   let templateEpoch = 0;
   async function readTemplateUpdate() {
     if (!options.loadTemplates) return;
-    return await instance.templateUpdate(await options.loadTemplates());
+    return await instance.templateUpdate(
+      await options.loadTemplates(),
+      options.pathOverrides?.(),
+    );
+  }
+  async function currentTemplateChanges() {
+    templateEpoch++;
+    try {
+      const update = await readTemplateUpdate();
+      return !update
+        ? {}
+        : "error" in update
+        ? { templateError: update.error }
+        : { templateChanged: update.changes };
+    } catch {
+      return {};
+    }
   }
   function refreshTemplateUpdate() {
     if (!options.loadTemplates || refreshing || control || stopping) return;
@@ -417,6 +437,7 @@ export function createDockerHarness(
     startContainer: () => change("start"),
     stopContainer: () => change("stop"),
     applyContainerTemplate: () => change("apply"),
+    currentTemplateChanges,
     storage: inner.storage?.bind(inner),
     catalogSnapshots: inner.catalogSnapshots?.bind(inner),
     capabilities: Object.freeze({ ...inherited, ...registry.capabilities }),

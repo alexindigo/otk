@@ -5,6 +5,7 @@ import {
   validateMounts,
 } from "./config.ts";
 import type { GitConfig } from "./git-config.ts";
+import type { PathOverride } from "./path-overrides.ts";
 import { legacyCompatibilityMount } from "./signing.ts";
 import type { LaunchSnapshot } from "./snapshot.ts";
 import type { LoadedContainerTemplate, ReleaseArtifact } from "./template.ts";
@@ -99,6 +100,7 @@ export async function templateUpdate(
   snapshot: LaunchSnapshot | undefined,
   catalog: readonly LoadedContainerTemplate[],
   wrapperVersion?: number,
+  overrides?: readonly PathOverride[],
 ): Promise<TemplateUpdate | undefined> {
   if (!snapshot) return;
   const { name, instance, home, data, releases, install } = snapshot.config;
@@ -107,7 +109,12 @@ export async function templateUpdate(
   if ("error" in entry) return { error: entry.error };
   try {
     const config = {
-      ...resolveDockerConfig(entry.template, instance, { HOME: home }),
+      ...resolveDockerConfig(
+        entry.template,
+        instance,
+        { HOME: home },
+        overrides,
+      ),
       data,
       releases,
       install,

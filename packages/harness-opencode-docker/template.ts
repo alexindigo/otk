@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { ContainerPaths, TemplatePathEditor } from "@otk/protocol";
 import { join } from "@std/path";
 import { parse } from "@std/toml";
+import { createHash } from "node:crypto";
 import type { DockerEnvironment } from "./config.ts";
 import { type GitConfig, validateGitConfig } from "./git-config.ts";
 import { OPENCODE_VERSION, SHIPPED_TEMPLATE } from "./templates.ts";
@@ -26,12 +28,31 @@ export interface ContainerTemplate {
   readonly git_config?: GitConfig;
 }
 
-export const containerPathFields = ["mounts", "shared", "readonly"] as const;
-export type ContainerPathField = typeof containerPathFields[number];
-
 export type LoadedContainerTemplate =
-  | { readonly name: string; readonly template: ContainerTemplate }
-  | { readonly name: string; readonly error: string };
+  & TemplatePathEditor
+  & (
+    | { readonly name: string; readonly template: ContainerTemplate }
+    | { readonly name: string; readonly error: string }
+  );
+
+export function templateRevision(bytes: Uint8Array | string): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+export function templateFileContent(bytes: Uint8Array) {
+  return {
+    source: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+      bytes,
+    ),
+    revision: templateRevision(bytes),
+  };
+}
+
+export function containerTemplatePaths(
+  { mounts, shared, readonly }: ContainerPaths,
+): ContainerPaths {
+  return { mounts, shared, readonly };
+}
 
 const reserved = new Set([
   "HOME",
@@ -189,25 +210,38 @@ export async function readContainerTemplates(
 ): Promise<LoadedContainerTemplate[]> {
   const read = async (
     name: string,
-    source: () => Promise<unknown>,
+    source: () => Promise<
+      { value: unknown; revision?: string; link?: boolean }
+    >,
   ): Promise<LoadedContainerTemplate> => {
+    let editor: TemplatePathEditor = {};
     try {
+      const { value, revision, link } = await source();
+      const template = validateContainerTemplate(value, name);
+      editor = {
+        paths: containerTemplatePaths(template),
+        revision,
+        editable: !!revision && !link,
+        ...(link
+          ? { editError: "Template is a link; edit the target file directly" }
+          : {}),
+      };
       return {
         name,
-        template: await prepare(
-          validateContainerTemplate(await source(), name),
-        ),
+        ...editor,
+        template: await prepare(template),
       };
     } catch (error) {
       return {
         name,
+        ...editor,
         error: error instanceof Error ? error.message : String(error),
       };
     }
   };
   const shipped = await read(
     SHIPPED_TEMPLATE.name,
-    () => Promise.resolve(SHIPPED_TEMPLATE),
+    () => Promise.resolve({ value: SHIPPED_TEMPLATE }),
   );
   const directory = containerTemplateDirectory(env);
   const names: string[] = [];
@@ -233,10 +267,14 @@ export async function readContainerTemplates(
             name: `${name}.toml`,
             error: "Name is reserved for the shipped template",
           }
-          : read(name, async () =>
-            parseTemplate(
-              await Deno.readTextFile(join(directory, `${name}.toml`)),
-            ))
+          : read(name, async () => {
+            const path = join(directory, `${name}.toml`);
+            const link = (await Deno.lstat(path)).isSymlink;
+            const { source, revision } = templateFileContent(
+              await Deno.readFile(path),
+            );
+            return { value: parseTemplate(source), revision, link };
+          })
       ),
     ),
   ];
