@@ -2,231 +2,237 @@
 import { assertEquals } from "@std/assert";
 import {
   FETCH_SLOTS,
-  type FetchAdmission,
-  fetchBodyKind,
-  fetchCanPersist,
-  fetchSelection,
-  type FetchSession,
+  type FetchContext,
+  type FetchDemand,
   type FetchTier,
   fetchTier,
-  fetchTierCanAdmit,
-  type FetchTierContext,
-  latestFetchSessions,
-} from "../fetch-tier.ts";
+} from "../mod.ts";
 
-const active = { id: "project", inactive: false };
-const inactive = { id: "inactive", inactive: true };
-const session: FetchSession = { id: "one", project: active, timeUpdated: 7 };
-const empty: FetchTierContext = { cached: new Set() };
-const cached: FetchTierContext = { cached: new Set([session.id]) };
+const session = { instanceID: "local", id: "session" };
+const otherSession = { ...session, id: "other-session" };
+const foreignSession = { ...session, instanceID: "remote" };
+const project = { instanceID: "local", id: "project" };
+const otherProject = { ...project, id: "other-project" };
+const foreignProject = { ...project, instanceID: "remote" };
+const globalProject = { ...project, instanceID: null };
+const task = { instanceID: "local", id: "task" };
+const otherTask = { ...task, id: "other-task" };
+const foreignTask = { ...task, instanceID: "remote" };
+const current = {
+  currentSession: { ...session },
+  currentProject: { ...project },
+  currentTask: { ...task },
+};
+const globalCurrent = { ...current, currentProject: { ...globalProject } };
 
-Deno.test("D147 tier and body kind use session facts, not row arrival or Inbox totals", () => {
-  const witness = { disconnectWatermark: 10 };
-  type Row = [
-    string,
-    Partial<FetchSession>,
-    FetchTierContext,
-    FetchTier | undefined,
-    "delta" | "full" | undefined,
-  ];
-  const rows: Row[] = [
-    [
-      "selected above attention",
-      { pending: [{ kind: "form" }] },
-      {
-        ...cached,
-        selected: fetchSelection("one", "other"),
-      },
-      1,
-      "delta",
-    ],
-    [
-      "state fallback",
-      {},
-      { ...empty, selected: fetchSelection(undefined, "one") },
-      1,
-      "full",
-    ],
-    [
-      "no selection",
-      {},
-      { ...empty, selected: fetchSelection(undefined, undefined) },
-      undefined,
-      undefined,
-    ],
-    [
-      "cached even in inactive project",
-      { project: inactive },
-      cached,
-      2,
-      "delta",
-    ],
-    [
-      "running anywhere",
-      { running: true, project: inactive },
-      empty,
-      2,
-      "full",
-    ],
-    ...(["permission", "question", "form"] as const).map((kind): Row => [
-      `human ${kind} outranks cached and running`,
-      { pending: [{ kind }], running: true },
-      cached,
-      "1a",
-      "delta",
-    ]),
-    [
-      "auto-approved ask",
-      { pending: [{ kind: "permission", autoApproved: true }] },
-      empty,
-      undefined,
-      undefined,
-    ],
-    [
-      "first use has no finish attention",
-      { finishWitnessedAt: 11 },
-      empty,
-      undefined,
-      undefined,
-    ],
-    [
-      "historical unseen in inactive project",
-      { project: inactive, finishWitnessedAt: 9 },
-      { ...empty, ...witness },
-      undefined,
-      undefined,
-    ],
-    [
-      "just finished since disconnect",
-      { finishWitnessedAt: 11 },
-      { ...empty, ...witness },
-      "1a",
-      "full",
-    ],
-    [
-      "must be strictly after disconnect",
-      { finishWitnessedAt: 10 },
-      { ...empty, ...witness },
-      undefined,
-      undefined,
-    ],
-    [
-      "must also be after last view",
-      { finishWitnessedAt: 11, lastViewedAt: 11 },
-      { ...empty, ...witness },
-      undefined,
-      undefined,
-    ],
-    [
-      "recent finish after last view",
-      { finishWitnessedAt: 12, lastViewedAt: 11 },
-      { ...empty, ...witness },
-      "1a",
-      "full",
-    ],
-    [
-      "latest in active project",
-      {},
-      { ...empty, latest: new Set(["one"]) },
-      3,
-      "full",
-    ],
-    [
-      "no eager read for inactive project",
-      { project: inactive },
-      { ...empty, latest: new Set(["one"]) },
-      undefined,
-      undefined,
-    ],
-    ...(["gone", "access", "provider", "invalid"] as const).map((
-      definitive,
-    ): Row => [
-      `${definitive} is terminal even for the selection`,
-      { definitive },
-      { ...cached, selected: "one" },
-      undefined,
-      undefined,
-    ]),
-  ];
-  for (const [name, facts, ctx, tier, body] of rows) {
-    const target = { ...session, ...facts };
-    assertEquals(fetchTier(target, ctx), tier, name);
-    assertEquals(fetchBodyKind(target, ctx), body, name);
-  }
-});
+const cases: {
+  name: string;
+  demand: FetchDemand;
+  context?: FetchContext;
+  expected: FetchTier | undefined;
+}[] = [
+  {
+    name: "0b: attention summary without a selection",
+    demand: { kind: "attentionSummary" },
+    context: {},
+    expected: { step: "0b", lane: "interactive" },
+  },
+  {
+    name: "1: current body before its ancestors are known",
+    demand: { kind: "content", session, attention: false },
+    context: { currentSession: session },
+    expected: { step: 1, lane: "interactive", reservation: "current" },
+  },
+  {
+    name: "1: current reservation wins over attention",
+    demand: { kind: "content", session, attention: true },
+    expected: { step: 1, lane: "interactive", reservation: "current" },
+  },
+  {
+    name: "1a: authoritative attention without a selection",
+    demand: { kind: "content", session: otherSession, attention: true },
+    context: {},
+    expected: { step: "1a", lane: "interactive", reservation: "attention" },
+  },
+  {
+    name: "2: tasks for the current project without a current session",
+    demand: { kind: "projectTasks", project },
+    context: { currentProject: { ...project } },
+    expected: { step: 2, lane: "background" },
+  },
+  {
+    name: "3: current task in the current project",
+    demand: { kind: "taskSessions", project, task },
+    expected: { step: 3, lane: "background" },
+  },
+  {
+    name: "4: another stored task in the current project",
+    demand: { kind: "taskSessions", project, task: otherTask },
+    expected: { step: 4, lane: "background" },
+  },
+  {
+    name: "4: a stored task when no task is current",
+    demand: { kind: "taskSessions", project, task },
+    context: { currentProject: project },
+    expected: { step: 4, lane: "background" },
+  },
+  {
+    name: "5: programs and projects without a selection",
+    demand: { kind: "programsAndProjects" },
+    context: {},
+    expected: { step: 5, lane: "background" },
+  },
+  {
+    name: "6: recent sessions for another project",
+    demand: { kind: "recentSessions", project: otherProject },
+    expected: { step: 6, lane: "background" },
+  },
+  {
+    name: "7: task page for another project",
+    demand: { kind: "tasksPage", project: otherProject },
+    expected: { step: 7, lane: "background" },
+  },
+  {
+    name: "a non-current non-attention body never qualifies",
+    demand: { kind: "content", session: otherSession, attention: false },
+    expected: undefined,
+  },
+  {
+    name: "a body without selection or attention does not qualify",
+    demand: { kind: "content", session, attention: false },
+    context: {},
+    expected: undefined,
+  },
+  {
+    name: "a session with the same ID on another instance is not current",
+    demand: { kind: "content", session: foreignSession, attention: false },
+    expected: undefined,
+  },
+  {
+    name: "1a: a same-ID session on another instance can qualify by attention",
+    demand: { kind: "content", session: foreignSession, attention: true },
+    expected: { step: "1a", lane: "interactive", reservation: "attention" },
+  },
+  {
+    name: "projectTasks needs an exact project identity",
+    demand: { kind: "projectTasks", project: foreignProject },
+    expected: undefined,
+  },
+  {
+    name: "taskSessions does not accept the current task in another project",
+    demand: { kind: "taskSessions", project: otherProject, task },
+    expected: undefined,
+  },
+  {
+    name: "taskSessions rejects a same-ID project and task on another instance",
+    demand: {
+      kind: "taskSessions",
+      project: foreignProject,
+      task: foreignTask,
+    },
+    expected: undefined,
+  },
+  {
+    name: "2: a server-global project can be current",
+    demand: { kind: "projectTasks", project: globalProject },
+    context: globalCurrent,
+    expected: { step: 2, lane: "background" },
+  },
+  {
+    name: "3: a native current task can belong to a global project",
+    demand: { kind: "taskSessions", project: globalProject, task },
+    context: globalCurrent,
+    expected: { step: 3, lane: "background" },
+  },
+  {
+    name: "projectTasks rejects a native project with the global project's ID",
+    demand: { kind: "projectTasks", project },
+    context: globalCurrent,
+    expected: undefined,
+  },
+  {
+    name: "taskSessions requires the global project even for the current task",
+    demand: { kind: "taskSessions", project, task },
+    context: globalCurrent,
+    expected: undefined,
+  },
+  {
+    name: "4: a task is not current solely because its ID matches",
+    demand: { kind: "taskSessions", project: globalProject, task: foreignTask },
+    context: globalCurrent,
+    expected: { step: 4, lane: "background" },
+  },
+  {
+    name: "recentSessions excludes the current project",
+    demand: { kind: "recentSessions", project },
+    expected: undefined,
+  },
+  {
+    name: "tasksPage excludes the current project",
+    demand: { kind: "tasksPage", project },
+    expected: undefined,
+  },
+  {
+    name: "6: a same-ID project on another instance is an other project",
+    demand: { kind: "recentSessions", project: foreignProject },
+    expected: { step: 6, lane: "background" },
+  },
+  {
+    name: "7: a same-ID project on another instance is an other project",
+    demand: { kind: "tasksPage", project: foreignProject },
+    expected: { step: 7, lane: "background" },
+  },
+  {
+    name: "6: a native project with the current global project's ID is other",
+    demand: { kind: "recentSessions", project },
+    context: globalCurrent,
+    expected: { step: 6, lane: "background" },
+  },
+  {
+    name: "7: a native project with the current global project's ID is other",
+    demand: { kind: "tasksPage", project },
+    context: globalCurrent,
+    expected: { step: 7, lane: "background" },
+  },
+  {
+    name: "projectTasks skips step 2 without a current project",
+    demand: { kind: "projectTasks", project },
+    context: { currentSession: session },
+    expected: undefined,
+  },
+  {
+    name: "taskSessions skips step 3 without a current project",
+    demand: { kind: "taskSessions", project, task },
+    context: { currentTask: task },
+    expected: undefined,
+  },
+  {
+    name: "taskSessions skips step 4 without a current project",
+    demand: { kind: "taskSessions", project, task },
+    context: {},
+    expected: undefined,
+  },
+  {
+    name: "6: every known project is other without a current project",
+    demand: { kind: "recentSessions", project },
+    context: {},
+    expected: { step: 6, lane: "background" },
+  },
+  {
+    name: "7: every known project is other without a current project",
+    demand: { kind: "tasksPage", project },
+    context: {},
+    expected: { step: 7, lane: "background" },
+  },
+];
 
-Deno.test("D147 ranks five per active project by native updated time after higher tiers", () => {
-  const projects = [active, { ...active, id: "other" }];
-  const rows = projects.flatMap((project) =>
-    Array.from({ length: 7 }, (_, index) => ({
-      id: `${project.id}-${index}`,
-      timeUpdated: index,
-      project,
-    }))
-  );
-  const targets = latestFetchSessions([
-    ...rows,
-    { id: "running", timeUpdated: 99, project: active, running: true },
-    { id: "old-unseen", timeUpdated: 99, project: inactive },
-    { id: "no-time", project: active },
-  ], { selected: "project-6", cached: new Set(["other-6"]) });
-  assertEquals(
-    [...targets],
-    projects.flatMap(({ id }) =>
-      [5, 4, 3, 2, 1].map((rank) => `${id}-${rank}`)
-    ),
-  );
-});
+for (const { name, demand, context = current, expected } of cases) {
+  Deno.test(`fetchTier: ${name}`, () => {
+    assertEquals(fetchTier(demand, context), expected);
+  });
+}
 
-Deno.test("D147 reserves slots and waits for server admission, history, and tier-2 drain", () => {
-  assertEquals(FETCH_SLOTS, { 1: 1, "1a": 1, 2: 2, 3: 1 });
-  const state: FetchAdmission = {
-    selected: "one",
-    selectedAdmitted: false,
-    historyComplete: true,
-    tier2Queued: 0,
-    inFlight: { 1: 0, "1a": 0, 2: 0, 3: 0 },
-    latestAdmitted: 0,
-  };
-  assertEquals(fetchTierCanAdmit(1, state), true);
-  assertEquals(fetchTierCanAdmit("1a", state), true);
-  assertEquals(fetchTierCanAdmit(2, state), false);
-  assertEquals(fetchTierCanAdmit(2, { ...state, selected: undefined }), true);
-  const admitted = { ...state, selectedAdmitted: true };
-  assertEquals(fetchTierCanAdmit(2, admitted), true);
-  assertEquals(
-    fetchTierCanAdmit(3, { ...admitted, historyComplete: false }),
-    false,
-  );
-  assertEquals(fetchTierCanAdmit(3, { ...admitted, tier2Queued: 1 }), false);
-  assertEquals(
-    fetchTierCanAdmit(3, {
-      ...admitted,
-      inFlight: { ...state.inFlight, 2: 1 },
-    }),
-    false,
-  );
-  assertEquals(fetchTierCanAdmit(3, { ...admitted, latestAdmitted: 49 }), true);
-  assertEquals(
-    fetchTierCanAdmit(3, { ...admitted, latestAdmitted: 50 }),
-    false,
-  );
-  const full = { ...admitted, inFlight: FETCH_SLOTS };
-  for (const tier of [1, "1a", 2, 3] as const) {
-    assertEquals(fetchTierCanAdmit(tier, full), false);
-  }
-  assertEquals(
-    fetchTierCanAdmit(3, {
-      ...admitted,
-      inFlight: { ...state.inFlight, "1a": 1 },
-    }),
-    true,
-  );
-});
-
-Deno.test("D147 tier 3 stays memory-only, and other tiers persist only viewed bodies", () => {
-  for (const tier of [1, "1a", 2, 3] as const) {
-    assertEquals(fetchCanPersist(tier, false), false);
-    assertEquals(fetchCanPersist(tier, true), tier !== 3);
-  }
+Deno.test("fetch slots reserve one each for current, attention and background", () => {
+  assertEquals(FETCH_SLOTS, { current: 1, attention: 1, background: 1 });
+  assertEquals(Object.isFrozen(FETCH_SLOTS), true);
 });

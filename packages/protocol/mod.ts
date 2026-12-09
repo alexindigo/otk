@@ -42,6 +42,14 @@ export * from "./session-tree.ts";
 export * from "./session-hierarchy.ts";
 export * from "./tab-groups.ts";
 export * from "./session-list.ts";
+export {
+  FETCH_SLOTS,
+  type FetchContext,
+  type FetchDemand,
+  type FetchIdentity,
+  type FetchTier,
+  fetchTier,
+} from "./fetch-tier.ts";
 export * from "./view.ts";
 export * from "./session-id.ts";
 export * from "./version.ts";
