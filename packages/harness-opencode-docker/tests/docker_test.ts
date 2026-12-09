@@ -484,6 +484,38 @@ Deno.test("docker prepares the complete private home directory set before Podman
     }
   }));
 
+Deno.test("docker prepares a file destination and mounts it read-only", () =>
+  withFixture(async ({ root, resolve, paths }) => {
+    const input = join(root, "assets", "notes.txt");
+    await Deno.writeTextFile(input, "original notes");
+    const config = await resolve({ readonly: [input] });
+    let observed = false;
+    const harness = createDockerHarness({
+      config,
+      releases,
+      statePath: root,
+      fetcher: () => Promise.resolve(info()),
+      makeInner: () => inner(),
+      runner: async (args, opts) => {
+        if (args[0] === "container") return failed("", 1);
+        if (args[0] === "port") return published();
+        if (args[0] === "wait") return await whenAborted(opts?.signal);
+        if (args[0] !== "run") return ok();
+        assert(args.includes(`${input}:${input}:ro`));
+        assert((await Deno.lstat(join(paths.home, "assets/notes.txt"))).isFile);
+        assertEquals(await Deno.readTextFile(input), "original notes");
+        observed = true;
+        return ok(newID);
+      },
+    });
+    try {
+      await harness.core.start(sink);
+      assert(observed);
+    } finally {
+      await harness.core.stop();
+    }
+  }));
+
 Deno.test("docker refuses private home symlinks before launching a container", () =>
   withFixture(async ({ root, config, paths }) => {
     const outside = join(root, "outside");

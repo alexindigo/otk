@@ -83,6 +83,7 @@ async function preparePrivateHome(
   home: string,
   privateHome: string,
   destinations: readonly string[],
+  fileDestinations: readonly string[],
 ): Promise<void> {
   const dirs = new Set([
     ".config",
@@ -123,6 +124,40 @@ async function preparePrivateHome(
       await mkdir(path);
     }
   }
+  for (const dest of fileDestinations) {
+    const rel = relative(home, dest);
+    if (!rel || rel === ".." || rel.startsWith("../") || isAbsolute(rel)) {
+      continue;
+    }
+    const target = join(privateHome, rel);
+    try {
+      const file = await Deno.open(target, {
+        write: true,
+        createNew: true,
+        mode: 0o600,
+      });
+      file.close();
+    } catch (error) {
+      if (!(error instanceof Deno.errors.AlreadyExists)) throw error;
+      if (!(await Deno.lstat(target)).isFile) {
+        throw new Error(
+          `Docker private home path is not a real file: ${target}`,
+        );
+      }
+    }
+  }
+}
+
+async function prepareBindDestinations(binds: readonly Bind[]) {
+  const dirs: string[] = [];
+  const files: string[] = [];
+  for (const [path, mode] of binds) {
+    if (mode === "ro" && (await Deno.stat(path)).isFile) {
+      dirs.push(dirname(path));
+      files.push(path);
+    } else dirs.push(path);
+  }
+  return { dirs, files };
 }
 
 export type DockerStatus = ProgramContainerStatus;
@@ -822,10 +857,11 @@ export class DockerInstance {
     ];
     // Podman otherwise creates missing mount points as container root on
     // the private home bind. Prepare them on every launch as the OTK user.
+    const { dirs, files } = await prepareBindDestinations(binds);
     await preparePrivateHome(cfg.home, paths.home, [
-      ...binds.map(([path]) => path),
+      ...dirs,
       ...(cfg.opencode_config ? [dirname(cfg.opencode_config)] : []),
-    ]);
+    ], files);
     return { binds, releases };
   }
 
