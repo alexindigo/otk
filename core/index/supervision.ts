@@ -106,8 +106,7 @@ function activityRecords(entry: IndexMetadata): WorkRecord[] {
   ];
 }
 
-/** Use the same shell records as the activity projection; only a complete
- * roster can prove absence, but recovery can also join a named endpoint. */
+/** Use positive terminal evidence from the activity projection, never a roster miss. */
 export function shellEnded(
   entry: IndexMetadata | undefined,
   shellID: string,
@@ -118,14 +117,10 @@ export function shellEnded(
     entry?.activityAuthority !== "current" || entry.deleted ||
     !inventory?.fresh || requireComplete && !inventory.shellsComplete
   ) return false;
-  const records = activityRecords(entry);
-  if (
-    records.some((record) =>
-      record.kind === "shell" && record.id === shellID &&
-      record.state === "terminal"
-    )
-  ) return true;
-  return inventory.shellsComplete === true && !inventory.keys.includes(shellID);
+  return activityRecords(entry).some((record) =>
+    record.kind === "shell" && record.id === shellID &&
+    record.state === "terminal"
+  );
 }
 
 export interface SessionInputs extends ReturnType<typeof sessionWork> {

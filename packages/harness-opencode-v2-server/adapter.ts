@@ -407,6 +407,8 @@ export class OpencodeV2ServerAdapter implements Harness {
       "shell.terminate": {
         terminate: (id, shellID, operation) =>
           this.#shells.terminate(this.stream.client, id, shellID, operation),
+        lookupOwner: (id, shellID, signal) =>
+          this.#shells.lookupOwner(this.stream.client, id, shellID, signal),
       },
       projectEdit: projectEditor(
         () => this.stream.client,
