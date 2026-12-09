@@ -1,13 +1,50 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertNotEquals, assertThrows } from "@std/assert";
 import {
+  type HydrationPage,
   HydrationParamsError,
   hydrationRowKey,
   hydrationScopeKey,
+  hydrationSummaryIsAfterCut,
   parseAttentionWatermark,
   parseHydrationCheck,
   parseHydrationScope,
 } from "../mod.ts";
+
+const summaryCut: HydrationPage["asOf"] = {
+  inbox: { generation: "current", revision: 20 },
+  indexRevision: 30,
+  summary: 10,
+};
+
+Deno.test("a live summary after the page cut wins only in the same generation", () => {
+  assertEquals(
+    hydrationSummaryIsAfterCut(
+      { generation: "current", revision: 11 },
+      summaryCut,
+    ),
+    true,
+  );
+  assertEquals(
+    hydrationSummaryIsAfterCut(
+      { generation: "retired", revision: 99 },
+      summaryCut,
+    ),
+    false,
+  );
+});
+
+Deno.test("a live summary at or before the page cut is not reapplied", () => {
+  for (const revision of [10, 9]) {
+    assertEquals(
+      hydrationSummaryIsAfterCut(
+        { generation: "current", revision },
+        summaryCut,
+      ),
+      false,
+    );
+  }
+});
 
 Deno.test("hydration parses all five scopes without rewriting owner keys", () => {
   const project = " /checkout/../project ";

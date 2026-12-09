@@ -319,7 +319,14 @@ export class InboxFeature implements FrameSource {
     }
   }
 
-  #hydrationCut(indexRevision = () => this.index.rev) {
+  #hydrationCut(indexRevision?: () => number) {
+    return {
+      ...this.#hydrationHeadCut(indexRevision),
+      summary: this.#publication.summaryRevision,
+    };
+  }
+
+  #hydrationHeadCut(indexRevision = () => this.index.rev) {
     return {
       inbox: this.#publication.version(),
       indexRevision: indexRevision(),
@@ -331,7 +338,7 @@ export class InboxFeature implements FrameSource {
     id: string,
     indexRevision?: () => number,
   ): HydrationHeadAncestors {
-    const asOf = this.#hydrationCut(indexRevision);
+    const asOf = this.#hydrationHeadCut(indexRevision);
     if (this.#closed) return { asOf };
     const node = this.index.hierarchy.node(id);
     if (!node) return { asOf };

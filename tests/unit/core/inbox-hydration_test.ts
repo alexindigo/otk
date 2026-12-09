@@ -109,6 +109,7 @@ class Fixture {
   cut: HydrationPage["asOf"] = {
     inbox: { generation: "one", revision: 0 },
     indexRevision: 0,
+    summary: 0,
   };
   service: InboxHydration;
 
@@ -316,6 +317,7 @@ Deno.test("Inbox tasks cursor is exact across tied keys, removal, reset and rest
   restarted.cut = {
     inbox: { generation: "two", revision: 100 },
     indexRevision: 21,
+    summary: 0,
   };
   await restarted.warm();
   const reloaded = page(await restarted.check(tasksPage));

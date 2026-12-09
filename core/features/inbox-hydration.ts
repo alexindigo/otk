@@ -174,7 +174,11 @@ function compareProbe(probe: HydrationCheckParams["scopes"][number]): Probe {
 }
 
 function captureCut(cut: HydrationPage["asOf"]): HydrationPage["asOf"] {
-  return { inbox: { ...cut.inbox }, indexRevision: cut.indexRevision };
+  return {
+    inbox: { ...cut.inbox },
+    indexRevision: cut.indexRevision,
+    summary: cut.summary,
+  };
 }
 
 function includesCut(
@@ -183,7 +187,8 @@ function includesCut(
 ): boolean {
   return current.inbox.generation === initial.inbox.generation &&
     current.inbox.revision >= initial.inbox.revision &&
-    current.indexRevision >= initial.indexRevision;
+    current.indexRevision >= initial.indexRevision &&
+    current.summary >= initial.summary;
 }
 
 /** Derived membership and hashes only. All row projections belong to Inbox. */
@@ -262,6 +267,8 @@ export class InboxHydration {
         results: probes.map(({ scope }) => ({ scope, kind: "unconfirmed" })),
       };
     }
+    // Pin the publication cuts with the initial selections, not after the
+    // bounded row capture has yielded to newer publications.
     const initial = captureCut(cut());
     const selections = probes.map((probe) => this.#select(probe));
     const pages = new Map<number, HydrationRow[]>();

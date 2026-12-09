@@ -257,7 +257,11 @@ test("Inbox coverage yields between read and publication, and only terminal proo
     authority: () => "current",
     demand: (scope) =>
       scope.kind === "recentSessions" ? coverage.demand(scope) : undefined,
-    cut: () => ({ inbox: { generation: "1", revision: 1 }, indexRevision: 0 }),
+    cut: () => ({
+      inbox: { generation: "1", revision: 1 },
+      indexRevision: 0,
+      summary: 0,
+    }),
     schedule: clock.schedule,
     sliceRows: 2,
   });
@@ -368,7 +372,11 @@ test("Inbox coverage cancels stale publications and never converts an in-flight 
     authority: () => "gone",
     demand: (scope) =>
       scope.kind === "recentSessions" ? coverage.demand(scope) : undefined,
-    cut: () => ({ inbox: { generation: "1", revision: 1 }, indexRevision: 0 }),
+    cut: () => ({
+      inbox: { generation: "1", revision: 1 },
+      indexRevision: 0,
+      summary: 0,
+    }),
     schedule: clock.schedule,
     sliceRows: 2,
   });

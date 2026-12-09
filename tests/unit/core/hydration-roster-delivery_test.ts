@@ -63,6 +63,7 @@ test("roster authority follows the correlated result for each scoped attachment,
                 asOf: {
                   inbox: { generation: "test", revision: 1 },
                   indexRevision: 0,
+                  summary: 0,
                 },
                 rows: [],
               },

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { test } from "../../support/resources.ts";
-import { assertEquals, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertThrows } from "@std/assert";
 import {
   Finishes,
   finishesMigrations,
@@ -16,12 +16,130 @@ import {
   Tasks,
   tasksMigrations,
 } from "@otk/store";
-import type { HydrationScope, IndexEntry } from "@otk/protocol";
+import type { HydrationScope, IndexEntry, ServerFrame } from "@otk/protocol";
 import { InboxFeature } from "../../../core/features/inbox.ts";
 import { RequestAttention } from "../../../core/features/request-attention.ts";
 import { IndexStore } from "../../../core/index/store.ts";
 import { fixture } from "../../support/config.ts";
 import { ManualClock } from "../../support/manual-clock.ts";
+
+test("Scoped Inbox pages pin all three cuts during a sliced capture", async () => {
+  const db = new OtkDb(await fixture(), [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+  ], { busyms: 5000 });
+  const stores = {
+    projects: new Projects(db),
+    tasks: new Tasks(db),
+    seen: new Seen(db),
+    finishes: new Finishes(db),
+    templates: new ProjectTemplates(db),
+  };
+  const feature = new InboxFeature(
+    stores,
+    new IndexStore(),
+    "alice",
+    () => Promise.resolve([]),
+    undefined,
+    1,
+  );
+  const turns = new Set<() => void>();
+  const step = () => {
+    const next = turns.values().next();
+    assert(!next.done, "Expected a scheduled hydration turn");
+    turns.delete(next.value);
+    next.value();
+  };
+  const drain = () => {
+    while (turns.size) step();
+  };
+  feature.configureHydration({
+    inventoryComplete: () => true,
+    schedule: (run) => {
+      turns.add(run);
+      return () => {
+        turns.delete(run);
+      };
+    },
+  });
+  const frames: ServerFrame[] = [];
+  feature.listen((frame) => frames.push(frame));
+  let indexRevision = 21;
+  const scope = { kind: "projectTasks", project: "/p" } as const;
+  const currentIndex = () => indexRevision;
+  const check = (validator?: string) =>
+    feature.checkHydration(
+      { scopes: [{ scope, validator }] },
+      undefined,
+      currentIndex,
+    );
+  try {
+    stores.projects.add("alice", scope.project);
+    const first = stores.tasks.create(scope.project, "First", []);
+    const second = stores.tasks.create(scope.project, "Second", []);
+    feature.summaries.locationForms({ "/other": 1 });
+    const warm = check();
+    step();
+    assertEquals((await warm).results, [{ scope, kind: "unconfirmed" }]);
+    drain();
+
+    const inbox = frames.findLast((frame) => frame.t === "inbox.patch");
+    const summary = frames.findLast((frame) => frame.t === "inbox.summaries");
+    assert(inbox && summary);
+    assert(inbox.revision > 0 && summary.revision > 0);
+    const originalCut = {
+      inbox: { generation: inbox.generation, revision: inbox.revision },
+      indexRevision,
+      summary: summary.revision,
+    };
+
+    const pending = check();
+    step();
+    await Promise.resolve();
+    assertEquals(turns.size, 1, "The second row is waiting for capture");
+    indexRevision++;
+    const published = Promise.withResolvers<
+      Extract<ServerFrame, { t: "inbox.summaries" }>
+    >();
+    const stop = feature.listen((frame) => {
+      if (frame.t === "inbox.summaries") published.resolve(frame);
+    });
+    feature.summaries.locationForms({ "/other": 2 });
+    const laterSummary = await published.promise;
+    stop();
+    assertEquals(laterSummary.from, summary.revision);
+    assert(laterSummary.revision > originalCut.summary);
+    assertEquals(laterSummary.generation, originalCut.inbox.generation);
+    drain();
+    const result = (await pending).results[0];
+    assert(result.kind === "changed");
+    assertEquals(result.page.rows.map(({ id }) => id), [first.id, second.id]);
+    assertEquals(result.page.asOf, originalCut);
+
+    const recheck = check(result.page.validator);
+    step();
+    assertEquals((await recheck).results, [{ scope, kind: "unchanged" }]);
+    const refreshed = check();
+    step();
+    await Promise.resolve();
+    drain();
+    const latest = (await refreshed).results[0];
+    assert(latest.kind === "changed");
+    assertEquals(latest.page.asOf.summary, laterSummary.revision);
+    assertEquals(latest.page.validator, result.page.validator);
+    assertEquals(latest.page.rows, result.page.rows);
+    assertEquals(feature.headAncestors("not-admitted", currentIndex).asOf, {
+      inbox: latest.page.asOf.inbox,
+      indexRevision,
+    });
+  } finally {
+    feature.close();
+    db.close();
+  }
+});
 
 test("Scoped Inbox attention joins fresh human asks and committed finish times once", async () => {
   const db = new OtkDb(await fixture(), [

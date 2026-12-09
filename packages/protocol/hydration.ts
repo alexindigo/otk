@@ -86,12 +86,13 @@ export function hydrationRowKey(
 }
 
 type HydrationTasksPage = Extract<HydrationScope, { kind: "tasksPage" }>;
+type HydrationHeadCut = { inbox: InboxVersion; indexRevision: number };
 
 export type HydrationPage =
   & {
     validator: string;
     /** Membership cut, not part of the validator or a shared-row deletion. */
-    asOf: { inbox: InboxVersion; indexRevision: number };
+    asOf: HydrationHeadCut & { summary: number };
     rows: HydrationRow[];
   }
   & (
@@ -99,10 +100,19 @@ export type HydrationPage =
     | { scope: Exclude<HydrationScope, HydrationTasksPage>; nextCursor?: never }
   );
 
+/** Only summaries published after the page cut in its generation can win. */
+export function hydrationSummaryIsAfterCut(
+  summary: InboxVersion,
+  cut: HydrationPage["asOf"],
+): boolean {
+  return summary.generation === cut.inbox.generation &&
+    summary.revision > cut.summary;
+}
+
 /** A keyed Inbox projection attached to an authoritative negotiated head.
  * An omitted field is unconfirmed; null is positive evidence of absence. */
 export interface HydrationHeadAncestors {
-  asOf: HydrationPage["asOf"];
+  asOf: HydrationHeadCut;
   program?: Extract<HydrationRow, { kind: "program" }> | null;
   project?: Extract<HydrationRow, { kind: "project" }>;
   task?: Extract<HydrationRow, { kind: "task" }> | null;
