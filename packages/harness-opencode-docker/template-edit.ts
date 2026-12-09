@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { dirname, join } from "@std/path";
-import { createHash } from "node:crypto";
+import { type ContainerPathField, containerPathFields } from "@otk/protocol";
 import {
   type DockerEnvironment,
   protectedContainerPaths,
@@ -8,11 +8,11 @@ import {
 } from "./config.ts";
 import { removeFile } from "./registration.ts";
 import {
-  type ContainerPathField,
-  containerPathFields,
   type ContainerTemplate,
   containerTemplateDirectory,
   parseTemplate,
+  templateFileContent,
+  templateRevision,
   validateContainerTemplate,
 } from "./template.ts";
 import { SHIPPED_TEMPLATE } from "./templates.ts";
@@ -237,22 +237,9 @@ function templatePath(name: string, env: DockerEnvironment): string {
   return join(containerTemplateDirectory(env), `${name}.toml`);
 }
 
-function revisionOf(bytes: Uint8Array | string): string {
-  return createHash("sha256").update(bytes).digest("hex");
-}
-
 export async function readTemplateFile(name: string, env: DockerEnvironment) {
   const bytes = await Deno.readFile(templatePath(name, env));
   return templateFileContent(bytes);
-}
-
-function templateFileContent(bytes: Uint8Array) {
-  return {
-    source: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
-      bytes,
-    ),
-    revision: revisionOf(bytes),
-  };
 }
 
 function guardTemplateWrite(path: string, expected: string) {
@@ -263,7 +250,7 @@ function guardTemplateWrite(path: string, expected: string) {
     }
     if (!stat.isFile) return unsafe("Template is not a regular file");
     const bytes = Deno.readFileSync(path);
-    if (revisionOf(bytes) === expected) {
+    if (templateRevision(bytes) === expected) {
       return { bytes, mode: stat.mode! & 0o7777 };
     }
   } catch (error) {
@@ -330,7 +317,7 @@ export async function writeTemplatePaths(
     // not follow a destination symlink even if replaced externally in between.
     guardTemplateWrite(path, expected);
     Deno.renameSync(stage, path);
-    return { revision: revisionOf(next) };
+    return { revision: templateRevision(next) };
   } finally {
     await removeFile(stage);
   }

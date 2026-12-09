@@ -112,7 +112,15 @@ export type {
 } from "./signing.ts";
 export type {
   CollectionProjectionReceipt,
+  ContainerPathEdit,
+  ContainerPathField,
+  ContainerPaths,
+  EffectiveContainerPath,
+  ExecutionPathEdit,
   ProgramContainerAction,
+  TemplatePathEdit,
+  TemplatePathEditor,
 } from "./programs.ts";
+export { containerPathFields } from "./programs.ts";
 export * from "./saved-branches.ts";
 export * from "./branch-archive-codec.ts";

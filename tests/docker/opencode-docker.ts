@@ -516,7 +516,10 @@ function mixedCheckout(
         mounts: [project, shared],
         shared: [],
         opencode_config: overlay,
-      }),
+      }).replace(
+        /^mounts = .*$/m,
+        `mounts = [${JSON.stringify(project)}, ${JSON.stringify(shared)}]`,
+      ),
       { createNew: true },
     );
     resources().defer(
@@ -990,6 +993,186 @@ function mixedCheckout(
     assertEquals(after.sessions[0], host.id);
     assertEquals(after.sessions.length, 2);
     assertEquals((await containerIDs()).length, 3);
+    assert(
+      await test.step("Template and instance path edits keep their own pending launch recipes", async () => {
+        const source = await Deno.readTextFile(templateFile);
+        const builds = join(home, "Builds");
+        await Deno.mkdir(builds);
+        resources().defer("remove isolated Builds witness", () =>
+          Deno.remove(builds, { recursive: true }));
+        const marker = join(builds, "container-paths-test");
+        await Deno.writeTextFile(marker, "Builds mounted");
+        const fixtureLogin = join(home, ".container-paths-test-login");
+        await podman(
+          "exec",
+          oneName,
+          "sh",
+          "-c",
+          'printf "private login" > "$1"',
+          "_",
+          fixtureLogin,
+        );
+        const oldRevision = createHash("sha256").update(source).digest("hex");
+        const edited = await ws.rpc<{ revision: string }>(
+          "templates.paths.edit",
+          {
+            template: templateName,
+            field: "mounts",
+            add: ["~/Builds"],
+            revision: oldRevision,
+          },
+        );
+        assert(edited.revision !== oldRevision);
+        assertEquals(
+          await Deno.readTextFile(templateFile),
+          source.replace(/^mounts = \[(.*)\]$/m, 'mounts = [$1, "~/Builds"]'),
+        );
+        const pending = (ids: readonly string[], delta: string) =>
+          ws.wait((f) =>
+            f.t === "programs" && ids.every((id) =>
+              f.profiles?.find((row) =>
+                row.key === id
+              )?.templateChanged?.includes(delta)
+            )
+          );
+        await pending([one.owner!, two.owner!], "+ mount ~/Builds");
+        await assertRejects(
+          () =>
+            ws.rpc("templates.paths.edit", {
+              template: templateName,
+              field: "mounts",
+              remove: ["~/Builds"],
+              revision: oldRevision,
+            }),
+          Error,
+          "changed on disk",
+        );
+        const apply = (id: string) =>
+          ws.rpc("programs.container.applyTemplate", { instance: id });
+        await apply(one.owner!);
+        assertEquals(
+          await podman("exec", oneName, "cat", marker),
+          "Builds mounted",
+        );
+        assertEquals(
+          await podman("exec", oneName, "cat", fixtureLogin),
+          "private login",
+        );
+        await transcript(one.id, "left-finished");
+        await assertRejects(() =>
+          podman("exec", twoName, "test", "-f", marker)
+        );
+        await apply(two.owner!);
+        const add = (instance: string, path: string) =>
+          ws.rpc("execution.paths.edit", {
+            instance,
+            field: "shared",
+            add: [path],
+          });
+        const extra = join(native.root, "only-left");
+        await Deno.mkdir(extra);
+        const pathLabel = (path: string) =>
+          path.startsWith(`${home}/`) ? `~${path.slice(home.length)}` : path;
+        await add(one.owner!, extra);
+        await pending([one.owner!], `+ shared mount ${pathLabel(extra)}`);
+        await ws.rpc("execution.paths.edit", {
+          instance: two.owner,
+          field: "mounts",
+          remove: ["~/Builds"],
+        });
+        const removed = await ws.wait((f) =>
+          f.t === "programs" && f.profiles?.find((row) =>
+              row.key === two.owner
+            )?.effectivePaths?.some((entry) =>
+              entry.path === "~/Builds" && entry.removedFromTemplate
+            ) === true
+        );
+        assert(removed.t === "programs");
+        assertEquals(
+          removed.profiles?.find((row) =>
+            row.key === two.owner
+          )
+            ?.templateChanged,
+          ["- mount ~/Builds"],
+        );
+        assert(
+          removed.profiles?.find((row) => row.key === one.owner)
+            ?.templateChanged?.includes(`+ shared mount ${pathLabel(extra)}`),
+        );
+
+        const nextTemplate = `${templateName}-next`;
+        const nextFile = join(config, `${nextTemplate}.toml`);
+        await Deno.writeTextFile(
+          nextFile,
+          (await Deno.readTextFile(templateFile)).replaceAll(
+            templateName,
+            nextTemplate,
+          ),
+          { createNew: true },
+        );
+        resources().defer(
+          "remove the switch template",
+          () => Deno.remove(nextFile),
+        );
+        const nextRevision = createHash("sha256").update(
+          await Deno.readFile(nextFile),
+        ).digest("hex");
+        const defaultDir = join(native.root, "pending-default");
+        const late = join(native.root, "retained-only");
+        await Deno.mkdir(defaultDir);
+        await Deno.mkdir(late);
+        await ws.rpc("templates.paths.edit", {
+          template: nextTemplate,
+          field: "shared",
+          add: [],
+          remove: [late],
+          revision: nextRevision,
+        });
+        const scope = { kind: "program", id: left };
+        await ws.rpc("execution.set", {
+          scope,
+          mode: "container",
+          template: nextTemplate,
+        });
+        await ws.rpc("execution.paths.edit", {
+          scope,
+          field: "shared",
+          add: [defaultDir],
+        });
+        await ws.rpc("programs.container.start", { scope });
+        const next = await ws.wait((f) =>
+          f.t === "programs" && f.profiles?.some((row) =>
+              row.template === nextTemplate && row.status === "running" &&
+              row.effectivePaths?.some((entry) => entry.path === defaultDir)
+            ) === true
+        );
+        assert(next.t === "programs");
+        const active = next.profiles!.find((row) =>
+          row.template === nextTemplate
+        )!;
+        const activeName = `otk-oc-${active.key}`;
+        for (const path of [extra, defaultDir]) {
+          await podman(
+            "exec",
+            activeName,
+            "test",
+            "-d",
+            path,
+          );
+        }
+        await add(one.owner!, late);
+        const retained = await pending(
+          [one.owner!],
+          `+ shared mount ${pathLabel(late)}`,
+        );
+        assert(retained.t === "programs");
+        assertEquals(
+          retained.profiles!.find((row) => row.key === active.key)
+            ?.templateChanged,
+          undefined,
+        );
+      }),
+    );
     await ws.close();
   });
 }
