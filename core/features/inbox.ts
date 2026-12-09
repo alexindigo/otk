@@ -10,12 +10,15 @@ import {
   type HydrationAttentionFrame,
   type HydrationCheckParams,
   type HydrationCheckResult,
+  type HydrationHeadAncestors,
   HydrationParamsError,
+  type HydrationRow,
   type HydrationScope,
   type InboxBaseline,
   type InboxSnapshot,
   type IndexEntry,
   type IndexMetadata,
+  isCancellation,
   type OpenedEcho,
   parseHydrationCheck,
   type ProgramsFrame,
@@ -127,6 +130,7 @@ import {
   type HydrationRebuildSchedule,
   type HydrationRecord,
   type HydrationRecordKey,
+  hydrationWireRow,
   InboxHydration,
 } from "./inbox-hydration.ts";
 import { taskCreate } from "./task-create.ts";
@@ -317,6 +321,71 @@ export class InboxFeature implements FrameSource {
       inbox: this.#publication.version(),
       indexRevision: indexRevision(),
     };
+  }
+
+  /** Capture only the admitted hierarchy and roster, not the transcript body. */
+  headAncestors(
+    id: string,
+    indexRevision?: () => number,
+  ): HydrationHeadAncestors {
+    const asOf = this.#hydrationCut(indexRevision);
+    if (this.#closed) return { asOf };
+    const node = this.index.hierarchy.node(id);
+    if (!node) return { asOf };
+    const project = this.#headRow("project", node.projectDirectory);
+    const programID = project?.value.membership?.program;
+    const program = programID !== undefined
+      ? this.#headRow("program", programID)
+      : project && this.#hydrationPrograms &&
+          this.#hydrationAliases.has(project.id)
+      ? null
+      : undefined;
+    const member = node.membership;
+    const task = member?.kind === "assigned"
+      ? this.#headRow("task", member.taskID)
+      : member?.kind === "unassigned"
+      ? null
+      : undefined;
+    return {
+      asOf,
+      ...(program !== undefined ? { program } : {}),
+      ...(project ? { project } : {}),
+      ...(task !== undefined ? { task } : {}),
+    };
+  }
+
+  #headRow<K extends "program" | "project" | "task">(
+    kind: K,
+    id: string,
+  ): Extract<HydrationRow, { kind: K }> | undefined {
+    const record = this.#hydrationRecord({ kind, id });
+    // The record projection above dispatches on the same key kind.
+    return record &&
+      hydrationWireRow(record) as Extract<HydrationRow, { kind: K }>;
+  }
+
+  /** A cold head may beat view preparation. Borrow the same keyed Inbox
+   * hydration for missing family identities, without reading session bodies. */
+  async prepareHeadAncestors(id: string, signal?: AbortSignal): Promise<void> {
+    if (this.#closed || !this.hydrate) return;
+    const keys = new Set([id]);
+    const missing = new Set<string>();
+    for (const key of keys) {
+      const identity = this.index.hierarchy.identity(key);
+      if (!identity) missing.add(key);
+      else if (identity.parentID) keys.add(identity.parentID);
+    }
+    if (!missing.size) return;
+    try {
+      await this.hydrate([...missing], signal);
+    } catch (cause) {
+      // The body has its own authority. An unavailable metadata owner cannot
+      // turn that body into a failure or turn missing evidence into absence.
+      signal?.throwIfAborted();
+      if (!isCancellation(cause)) {
+        console.error("Inbox head ancestry hydration failed", cause);
+      }
+    }
   }
 
   #attention(watermark: number | undefined): HydrationAttentionFrame {

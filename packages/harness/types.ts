@@ -238,6 +238,8 @@ export interface HarnessCore {
     id: string,
     opts: {
       before?: MessageCursor;
+      /** Internal mode selected by core, never an RPC parameter. */
+      recentHead?: true;
       retryRecovery?: boolean;
       foreground?: boolean;
       publish?(page: MessagePage): void;

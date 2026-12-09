@@ -632,6 +632,7 @@ export async function startApplication(
         index.upsertCatalog(roots.filter(({ id }) => !index.getMetadata(id))),
       heldTranscripts,
       helperStartLabels,
+      inbox,
     );
     registerSessionActions(
       rpc,

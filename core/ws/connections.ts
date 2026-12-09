@@ -602,6 +602,9 @@ export class Connections {
     };
     const lease = {
       id: socketID,
+      get hydration() {
+        return c.hydration;
+      },
       view: leaseView,
       entries,
       indexRevision: () => c.index.revision,

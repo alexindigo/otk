@@ -97,6 +97,15 @@ export type HydrationPage =
     | { scope: Exclude<HydrationScope, HydrationTasksPage>; nextCursor?: never }
   );
 
+/** A keyed Inbox projection attached to an authoritative negotiated head.
+ * An omitted field is unconfirmed; null is positive evidence of absence. */
+export interface HydrationHeadAncestors {
+  asOf: HydrationPage["asOf"];
+  program?: Extract<HydrationRow, { kind: "program" }> | null;
+  project?: Extract<HydrationRow, { kind: "project" }>;
+  task?: Extract<HydrationRow, { kind: "task" }> | null;
+}
+
 export interface HydrationCheckParams {
   scopes: { scope: HydrationScope; validator?: string }[];
 }

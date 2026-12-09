@@ -149,6 +149,58 @@ function useHead(
     release() {},
   } as unknown as NonNullable<typeof x.transcript.options.digest>;
 }
+
+Deno.test("V2 recent head reads one native 40 and retained overflow seeks to an ordinary 10-row continuation", async () => {
+  const x = fixture();
+  const history = Array.from(
+    { length: 65 },
+    (_, n) => prompt(`native-${n}`, n + 1),
+  );
+  x.rows.splice(0, 1, ...history);
+  const retained = Array.from({ length: 5 }, (_, n) => ({
+    id: `request:retained-${n}`,
+    sessionID,
+    role: "context" as const,
+    time: { created: 60.5 + n },
+    parts: [],
+  }));
+  try {
+    for (const [n, outcome] of retained.entries()) {
+      await x.transcript.requests.put({
+        id: `retained-${n}`,
+        sessionID,
+        outcome,
+        position: { after: 60 + n, rank: 1, basis: "lookup" },
+      });
+    }
+    const head = await x.transcript.page(
+      sessionID,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      true,
+    );
+    const expected = [...history, ...retained].sort((a, b) =>
+      Number(a.time.created) - Number(b.time.created)
+    ).map((row) => row.id);
+    assertEquals(head.items.map((m) => m.id), expected.slice(-40));
+    assertEquals(x.reads.map(({ limit }) => limit), [40]);
+    assert(head.older);
+    const older = await x.transcript.page(sessionID, head.older);
+    assertEquals(older.items.map((m) => m.id), expected.slice(-50, -40));
+    assertEquals(x.reads[1].limit, 10);
+    assertEquals(x.reads[1].cursor, nativeCursor("native-30"));
+    assertEquals(
+      (await x.transcript.page(sessionID)).items.map((m) => m.id),
+      expected.slice(-10),
+    );
+    assertEquals(x.reads.map(({ limit }) => limit), [40, 10, 10]);
+  } finally {
+    await x.transcript.stop();
+  }
+});
+
 Deno.test("native head is a keyed scalar witness and respects a staged boundary", () => {
   const db = new DatabaseSync(":memory:");
   try {

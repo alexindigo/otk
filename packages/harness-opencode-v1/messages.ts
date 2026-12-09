@@ -19,6 +19,13 @@ export class Messages {
       "_",
     ).replace(/=+$/, "");
   }
+  afterConsumed(
+    items: readonly NativeMessage[],
+    selected: ReadonlySet<string>,
+  ): string | undefined {
+    const oldest = items.find(({ info }) => selected.has(info.id))?.info;
+    return oldest && this.cursor(oldest.id, oldest.time.created);
+  }
   constructor(
     readonly client: Client,
     readonly directory: (id: string) => string | undefined,

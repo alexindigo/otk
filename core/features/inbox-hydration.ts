@@ -131,6 +131,17 @@ function wireProjection(record: HydrationRecord): string {
   );
 }
 
+/** Pin the wire value, not mutable objects borrowed from the live sources. */
+function wireRow(text: string, hash: string): HydrationRow {
+  return { ...(JSON.parse(text) as RowPayload), hash };
+}
+
+/** A keyed read of the same record projection as the scope validator. */
+export function hydrationWireRow(record: HydrationRecord): HydrationRow {
+  const text = wireProjection(record);
+  return wireRow(text, sha256(text));
+}
+
 function cursor(project: string, orderKey: string, id: string): string {
   return Buffer.from(JSON.stringify([1, project, orderKey, id])).toString(
     "base64url",
@@ -376,8 +387,7 @@ export class InboxHydration {
     const text = wireProjection(record);
     const hash = sha256(text);
     if (hash !== indexed.hash) return;
-    // Pin the wire value, not mutable objects borrowed from the live sources.
-    return { ...(JSON.parse(text) as RowPayload), hash };
+    return wireRow(text, hash);
   }
 
   async #capture(

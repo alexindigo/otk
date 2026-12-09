@@ -11,7 +11,7 @@ import {
   HarnessError,
   imageEncodedLimit,
 } from "@otk/harness";
-import { OperationFailure } from "@otk/protocol";
+import { MESSAGE_PAGE_SIZE, OperationFailure } from "@otk/protocol";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import type { V2Event } from "./stream.ts";
 export type NativeMessage = Awaited<
@@ -409,13 +409,14 @@ export class Messages {
     cutoff: string,
     signal: AbortSignal,
     foreground = false,
+    limit = MESSAGE_PAGE_SIZE,
   ): Promise<NativePage> {
     let cursor: string | undefined;
     do {
       signal.throwIfAborted();
       const page = await this.page(
         id,
-        10,
+        limit,
         cursor,
         signal,
         undefined,
@@ -423,7 +424,19 @@ export class Messages {
       );
       const boundary = page.items.findIndex((message) => message.id === cutoff);
       if (boundary !== -1) {
-        return { items: page.items.slice(0, boundary), next: page.next };
+        const items = page.items.slice(0, boundary);
+        if (limit === MESSAGE_PAGE_SIZE || !page.next) {
+          return { items, next: page.next };
+        }
+        const older = await this.page(
+          id,
+          limit - items.length,
+          page.next,
+          signal,
+          undefined,
+          foreground,
+        );
+        return { items: [...older.items, ...items], next: older.next };
       }
       cursor = page.next;
     } while (cursor);

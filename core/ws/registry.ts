@@ -105,6 +105,8 @@ type BackgroundReadSchedule = <T>(
 ) => Promise<T>;
 /** Socket-owned leases are distinct from a single read's execution signal. */
 export interface RequestLifetime {
+  /** Capability negotiated by the owning socket, not by an RPC caller. */
+  readonly hydration?: 1;
   /** Captured view generation: failure/cancellation settles only its own first page. */
   firstPage?(sessionID: string): () => void;
   view?(): import("@otk/protocol").ViewLease;

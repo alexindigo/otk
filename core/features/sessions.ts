@@ -10,6 +10,7 @@ import {
   MAX_SESSION_LIST_SIZE,
   MESSAGE_PAGE_SIZE,
   type MessagePage,
+  RECENT_MESSAGE_HEAD_SIZE,
   SESSION_LIST_SIZE,
   type SessionListInput,
   type SessionListPage,
@@ -40,6 +41,7 @@ import { sessionMissing } from "../index/session-reads.ts";
 import type { HelperStartLabels } from "./helper-start-labels.ts";
 import { missingAcknowledgedReceipt } from "../storage/held-transcript-commands.ts";
 import { acknowledgedCreatedSession } from "./created-session-commands.ts";
+import type { InboxFeature } from "./inbox.ts";
 
 export function register(
   rpc: RpcRegistry,
@@ -50,6 +52,7 @@ export function register(
   admitDiscovered?: (roots: readonly SessionMetadata[]) => void,
   held?: HeldTranscriptWindow,
   helperStartLabels?: HelperStartLabels,
+  inbox?: Pick<InboxFeature, "headAncestors" | "prepareHeadAncestors">,
 ): void {
   const generation = crypto.randomUUID();
   const begin = (
@@ -422,6 +425,19 @@ export function register(
           : undefined;
         const generation = key ? held?.directory.generation(key) : undefined;
         const newest = p.before === undefined;
+        const recentHead = newest && ctx.request?.hydration === 1;
+        const decoratePage = (page: MessagePage): MessagePage => {
+          const decorated = helperStartLabels?.page(page) ?? page;
+          return recentHead && inbox
+            ? {
+              ...decorated,
+              ancestors: inbox.headAncestors(
+                p.sessionID,
+                ctx.request?.indexRevision,
+              ),
+            }
+            : decorated;
+        };
         const requireCurrent = () => {
           signal?.throwIfAborted();
           if (
@@ -451,7 +467,11 @@ export function register(
         const load = begin(
           ctx,
           { kind: "session-messages", sessionID: p.sessionID },
-          { kind: "page", before: p.before, limit: MESSAGE_PAGE_SIZE },
+          {
+            kind: "page",
+            before: p.before,
+            limit: recentHead ? RECENT_MESSAGE_HEAD_SIZE : MESSAGE_PAGE_SIZE,
+          },
           {
             kind: "message-page",
             page: null,
@@ -476,6 +496,7 @@ export function register(
             ? undefined
             : ctx.execution.admission === "interactive",
           retryRecovery: p.retryRecovery,
+          ...(recentHead ? { recentHead: true as const } : {}),
           publish: function publishNewestPage(page) {
             requireCurrent();
             published = true;
@@ -494,7 +515,7 @@ export function register(
                 },
                 data: {
                   kind: "message-page",
-                  page: helperStartLabels?.page(page) ?? page,
+                  page: decoratePage(page),
                 },
               });
             }
@@ -531,8 +552,12 @@ export function register(
             requireCurrent();
           }
         }
+        if (recentHead && inbox) {
+          await inbox.prepareHeadAncestors(p.sessionID, signal);
+          requireCurrent();
+        }
         return {
-          ...(helperStartLabels?.page(page) ?? page),
+          ...decoratePage(page),
           load: {
             ...load,
             generation:

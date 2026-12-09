@@ -8,6 +8,7 @@ import {
 } from "@playwright/test";
 import { checksAnsweredQuestionInWorkLog } from "../../support/visual-answered-driver.ts";
 import type { TestState } from "../fixtures/test-state.ts";
+import { wire } from "../fixtures/wire.ts";
 import { crumbRow, subagents, taskCrumb } from "../pages/crumbs.ts";
 import { contextMenu, pick, rightClick } from "../pages/menus.ts";
 import {
@@ -627,6 +628,9 @@ async function captureCanonical(
       const hidden = scene === "question-hidden";
       const native = scene === "question-answered-native";
       const answered = native || scene === "question-answered";
+      const frames = scene === "question-answered"
+        ? await wire(page)
+        : undefined;
       const dock = regions["question-dock"]();
       const reopen = regions["collapsed-takeover"]();
       const pose: Region[] = hidden
@@ -668,10 +672,33 @@ async function captureCanonical(
             await expect(promptBox(page)).toBeHidden();
           }
           if (answered) {
+            const beforeAnswer = frames?.sent.length ?? 0;
             await dock.getByRole("button", { name: /^Keep both/ }).click();
             await dock.getByRole("button", { name: "Send answer", exact: true })
               .click();
             await expect(dock).toBeHidden();
+            if (frames) {
+              // The dock can hide before the answer's independent visit commits.
+              await expect.poll(function committedProjectVisit() {
+                const visit = frames.sent.slice(beforeAnswer).find((
+                  { frame },
+                ) =>
+                  frame.method === "projects.visit" &&
+                  frame.params?.directory === state.directory &&
+                  frame.params.active === true
+                )?.frame.ref?.key;
+                return visit &&
+                  frames.received.find((frame) =>
+                    frame.t === "request.result" && frame.ref?.key === visit
+                  )?.outcome;
+              }).toMatchObject({
+                ok: true,
+                result: {
+                  directory: state.directory,
+                  lastVisit: expect.any(Number),
+                },
+              });
+            }
             // This scene covers the retained transcript. The inbox fixture
             // serves message snapshots, not clocked transcript updates.
             await view(child, () => page.reload());

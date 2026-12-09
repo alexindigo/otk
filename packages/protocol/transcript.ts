@@ -6,8 +6,11 @@ import type {
   ModelRef,
 } from "./content.ts";
 import type { Derived, TurnTiming, UsageSummary } from "./digest.ts";
+import type { HydrationHeadAncestors } from "./hydration.ts";
 
 export const MESSAGE_PAGE_SIZE = 10;
+/** Current-session acquisition under socket-negotiated hydration. */
+export const RECENT_MESSAGE_HEAD_SIZE = 40;
 /** D82: one screenful of newest messages, independent of the native page size. */
 export const MESSAGE_WINDOW_SIZE = 50;
 export const MAX_MESSAGE_CURSOR_LENGTH = 4096;
@@ -182,6 +185,8 @@ export interface MessagePage {
   session: ContentSession;
   items: Message[];
   older: MessageCursor | null;
+  /** Present only on a negotiated head, never on historical continuations. */
+  ancestors?: HydrationHeadAncestors;
   prompt?: LatestPrompt;
   catchup: ClockedContent[];
   turns: Record<

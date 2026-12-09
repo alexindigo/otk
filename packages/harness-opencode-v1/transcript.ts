@@ -19,6 +19,7 @@ import {
   type Message,
   MESSAGE_PAGE_SIZE,
   type MessagePage,
+  RECENT_MESSAGE_HEAD_SIZE,
   sessionErrorMessage,
   type SessionErrorState,
   type TranscriptInvalidation,
@@ -448,12 +449,14 @@ export class Transcript {
     signal = new AbortController().signal,
     publish?: (page: MessagePage) => void,
     foreground = false,
+    recentHead?: true,
   ): Promise<MessagePage> {
     return readTranscriptPage(
       this.options.publication.replay,
       id,
       signal,
-      () => this.#page(id, before, signal, publish, false, foreground),
+      () =>
+        this.#page(id, before, signal, publish, false, recentHead, foreground),
     );
   }
   snapshot(
@@ -556,6 +559,7 @@ export class Transcript {
     signal = new AbortController().signal,
     publish?: (page: MessagePage) => void,
     snapshot = false,
+    recentHead?: true,
     foreground = false,
   ): Promise<MessagePage> {
     ids.decode(id);
@@ -563,6 +567,9 @@ export class Transcript {
     this.options.requested?.();
     const { publication, reader } = this.options, { replay } = publication;
     const token = before === undefined ? undefined : decode(before);
+    const limit = !token && !snapshot && recentHead
+      ? RECENT_MESSAGE_HEAD_SIZE
+      : MESSAGE_PAGE_SIZE;
     if (token && (!!token.snapshot !== snapshot || token.session !== id)) {
       throw new HarnessError(
         "params",
@@ -605,7 +612,7 @@ export class Transcript {
         native = reader.cursor(cutoff, created);
         upper = { created, id: cutoff };
       }
-      const cached = !snapshot && native
+      const cached = !snapshot && limit === MESSAGE_PAGE_SIZE && native
         ? this.#cache?.get(this.#key(id, owner, native))
         : undefined;
       // A requested miss cancels only speculative ownership, never another caller.
@@ -620,7 +627,7 @@ export class Transcript {
       metadata = cached?.metadata ?? metadata;
       const page = cached?.page ?? await reader.page(
         id,
-        MESSAGE_PAGE_SIZE,
+        limit,
         native,
         owner.raw.directory,
         signal,
@@ -674,8 +681,7 @@ export class Transcript {
         ),
       );
       const nativePrompt = items.findLast(isRealPrompt);
-      const retention =
-        this.options.retained?.(id, upper, MESSAGE_PAGE_SIZE + 1) ?? [];
+      const retention = this.options.retained?.(id, upper, limit + 1) ?? [];
       const compareEdge = (
         message: Message,
         edge: { created: number; id: string },
@@ -704,8 +710,8 @@ export class Transcript {
         .sort((a, b) =>
           a.time.created - b.time.created || compareID(a.id, b.id)
         );
-      const hasRetainedContinuation = candidates.length > MESSAGE_PAGE_SIZE;
-      const selected = candidates.slice(-MESSAGE_PAGE_SIZE);
+      const hasRetainedContinuation = candidates.length > limit;
+      const selected = candidates.slice(-limit);
       const selectedIDs = new Set(selected.map((message) => message.id));
       items = selected;
       const turns = [
@@ -770,7 +776,12 @@ export class Transcript {
           session: id,
           epoch: owner.epoch,
           cutoff: boundary ?? null,
-          native: native ?? "",
+          // A head mixed with retained rows may not consume its whole native
+          // window. Seek to its oldest consumed native key so a 10-row read
+          // does not reopen the wide window at the wrong edge.
+          native: (limit === RECENT_MESSAGE_HEAD_SIZE
+            ? reader.afterConsumed(page.items, selectedIDs)
+            : undefined) ?? native ?? "",
           reuse: true,
           retained: { created: selected[0].time.created, id: selected[0].id },
           ...(snapshot ? { snapshot: true as const } : {}),
