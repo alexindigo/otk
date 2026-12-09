@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  type ExternalProviderSource,
+  type ExternalToolRow,
   FailureCause,
   type FailureTarget,
   isCancellation,
@@ -14,6 +16,7 @@ import {
   type ProviderStartResult,
   type RpcMethod,
   type SignInTerminal,
+  type ToolSignIn,
 } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
 import type { Operation } from "./requests.ts";
@@ -55,7 +58,7 @@ export interface ProviderRow {
   active?: ProviderIntegration["connections"][number];
   otherAccounts: ProviderIntegration["connections"];
   connected: boolean;
-  connectionLabel: "Connected" | "Sign-in needed" | "Not connected";
+  connectionLabel: string;
 }
 
 function providerRow(integration: ProviderIntegration): ProviderRow {
@@ -64,16 +67,22 @@ function providerRow(integration: ProviderIntegration): ProviderRow {
   const connected = integration.connections.some((account) =>
     !account.needsAuth
   );
+  const source = active?.kind === "credential" && active.method === "external"
+    ? integration.methods.find((method) => method.kind === "external")?.source
+    : undefined;
   return {
     integration,
     active,
     otherAccounts,
     connected,
-    connectionLabel: integration.mcpNeedsAuth || active?.needsAuth
-      ? "Sign-in needed"
-      : connected
-      ? "Connected"
-      : "Not connected",
+    connectionLabel:
+      source?.state === "checking" || source?.state === "unavailable"
+        ? externalStatusLabel(source)
+        : integration.mcpNeedsAuth || active?.needsAuth
+        ? "Sign-in needed"
+        : connected
+        ? "Connected"
+        : "Not connected",
   };
 }
 
@@ -93,10 +102,40 @@ export function visibleProvider(row: ProviderRow): boolean {
 export interface ExternalProviderView {
   description: string;
   reason?: string;
-  label: "Signed in" | "Sign-in needed";
+  label: string;
   complete: boolean;
-  action?: "Sign in" | "Connect";
+  action?: "Sign in" | "Connect" | "Retry";
   signIn: boolean;
+}
+
+export function externalStatusLabel(source?: ExternalProviderSource): string {
+  const previous = source?.lastGood === "signed-in"
+    ? "Signed in"
+    : source?.lastGood === "signed-out"
+    ? "Sign-in needed"
+    : undefined;
+  switch (source?.state) {
+    case "signed-in":
+      return "Signed in";
+    case "signed-out":
+    case "sign-in-needed":
+      return "Sign-in needed";
+    case "checking":
+      return previous
+        ? `Checking... (last: ${previous})`
+        : "Checking sign-in...";
+    default:
+      return previous
+        ? `Status unavailable (last: ${previous})`
+        : "Sign-in status unavailable";
+  }
+}
+
+export function externalToolAction(
+  source: ExternalProviderSource,
+): "Sign in" | "Retry" | undefined {
+  if (source.state === "signed-out" && source.signIn) return "Sign in";
+  if (source.state === "unavailable") return "Retry";
 }
 
 export function externalProviderView(
@@ -110,17 +149,20 @@ export function externalProviderView(
     (row.method === "external" || row.method === method.id)
   );
   const signedIn = source?.state === "signed-in";
-  const signIn = source?.signIn === true && source.state === "sign-in-needed";
+  const signIn = source?.signIn === true &&
+    (source.state === "sign-in-needed" || source.state === "signed-out");
   return {
     description: source?.description ?? `Uses ${method.label} outside OTK`,
     reason: source?.reason,
-    label: signedIn ? "Signed in" : "Sign-in needed",
+    label: externalStatusLabel(source),
     complete: signedIn && saved,
     action: terminal
       ? undefined
       : signIn
       ? "Sign in"
-      : saved
+      : source?.state === "unavailable" && source.toolID
+      ? "Retry"
+      : saved || source?.state === "checking" || source?.state === "unavailable"
       ? undefined
       : "Connect",
     signIn,
@@ -235,7 +277,7 @@ interface AttemptView {
 }
 export interface ProviderSignIn {
   state: Readonly<AttemptView>;
-  connect(input: ProviderStart): Promise<void>;
+  connect(input: ProviderStart | ToolSignIn): Promise<void>;
   complete(code: string): Promise<void>;
   external(methodID?: string): void;
   externalView(
@@ -246,11 +288,12 @@ export interface ProviderSignIn {
 
 function createProviderSignIn(
   rpc: Rpc,
-  target: ProviderLocation & ProviderDialogTarget & { integrationID: string },
+  target: ProviderLocation & ProviderDialogTarget & { integrationID?: string },
   changed: () => void,
   factory: StateFactory,
   fail: ReportFailure,
   external?: { list: ProviderList; integration: ProviderIntegration },
+  refreshTool?: (toolID: string) => Promise<void>,
 ): ProviderSignIn {
   const store = factory<AttemptView>({
     pending: false,
@@ -297,13 +340,15 @@ function createProviderSignIn(
   async function finishExternalSignIn(methodID: string) {
     const input = terminalInput;
     if (
-      input?.methodID !== methodID || finish || store.state.externalConnected
+      input?.methodID !== methodID || !target.integrationID || finish ||
+      store.state.externalConnected
     ) {
       return;
     }
     await run("providers.start", async () => {
       const request = rpc.start("providers.start", {
         ...target,
+        integrationID: target.integrationID!,
         kind: "external",
         methodID: input.methodID,
         answer: input.answer,
@@ -342,7 +387,17 @@ function createProviderSignIn(
         controller.signal.aborted || generation !== externalGeneration ||
         !methodID
       ) return;
-      if (!externalSignedIn(methodID)) await external!.list.refresh(true);
+      if (!externalSignedIn(methodID)) {
+        const method = externalIntegration()?.methods.find((value) =>
+          value.kind === "external" && value.id === methodID
+        );
+        if (
+          terminalInput && method?.kind === "external" && method.source?.toolID
+        ) {
+          await refreshTool?.(method.source.toolID);
+        }
+        await external!.list.refresh(true);
+      }
       if (generation !== externalGeneration || controller.signal.aborted) {
         return;
       }
@@ -429,11 +484,23 @@ function createProviderSignIn(
     state: store.state,
     external: watchExternal,
     externalView: currentExternalView,
-    connect(input: ProviderStart) {
+    connect(input: ProviderStart | ToolSignIn) {
       return run("providers.start", async () => {
         if (id || store.state.terminal) return;
         start?.release();
-        start = rpc.start("providers.start", { ...input, ...target });
+        start = input.kind === "tool"
+          ? rpc.start("providers.start", {
+            kind: "tool",
+            toolID: input.toolID,
+            instance: target.instance,
+            generation: target.generation,
+            principal: target.principal,
+          })
+          : rpc.start("providers.start", {
+            ...input,
+            ...target,
+            integrationID: target.integrationID ?? input.integrationID,
+          });
         const result = await start.result;
         if (controller.signal.aborted) {
           if (result) cancel(result.id);
@@ -533,8 +600,10 @@ function createProviderAccount(
 
 export interface ProviderControls {
   list(target: ProviderLocation): ProviderList;
+  tools(): ProviderTools;
+  refreshTool(id: string): Promise<void>;
   signIn(
-    target: ProviderLocation & { integrationID: string },
+    target: ProviderLocation & { integrationID?: string },
     changed: () => void,
     label: string,
     external?: { list: ProviderList; integration: ProviderIntegration },
@@ -546,6 +615,45 @@ export interface ProviderControls {
   ): ProviderAccount;
 }
 
+export interface ProviderTools {
+  readonly state: Readonly<{ rows: ExternalToolRow[] }>;
+  refresh(): Promise<void>;
+  dispose(): void;
+}
+
+function createProviderTools(
+  rpc: Rpc,
+  factory: StateFactory,
+  target: ProviderInstanceSelector,
+  supported: boolean,
+): ProviderTools {
+  const controller = new AbortController();
+  const store = factory({ rows: [] as ExternalToolRow[] });
+  let serial = 0;
+  return {
+    state: store.state,
+    async refresh() {
+      if (!supported || controller.signal.aborted) return;
+      const request = ++serial;
+      try {
+        const rows = await rpc.call(
+          "providers.tools",
+          target,
+          controller.signal,
+        );
+        if (request === serial && !controller.signal.aborted) {
+          store.update((state) => state.rows = rows);
+        }
+      } catch {
+        /* A tools refresh never reports transient RPC loss as a toast. */
+      }
+    },
+    dispose() {
+      controller.abort();
+    },
+  };
+}
+
 export function createProviderControls(
   rpc: Rpc,
   factory: StateFactory = createState,
@@ -554,10 +662,18 @@ export function createProviderControls(
     report?: OperationReportPort;
     target?: FailureTarget;
     unavailable?: string;
+    externalTools?: boolean;
   } = {},
 ): ProviderControls {
   const { instance } = scope;
   const pinned = { ...scope };
+  const toolScope = instance === undefined ? {} : { instance };
+  async function refreshTool(toolID: string): Promise<void> {
+    if (!context.externalTools) return;
+    try {
+      await rpc.call("providers.tool.refresh", { ...toolScope, toolID });
+    } catch { /* Keep last-good status through transient transport loss. */ }
+  }
   const report = (label?: string): ReportFailure => (action, cause) => {
     if (cause instanceof RequestReleased || isCancellation(cause)) return;
     context.report?.(operationFailure(cause, {
@@ -572,6 +688,14 @@ export function createProviderControls(
     }));
   };
   return {
+    tools: () =>
+      createProviderTools(
+        rpc,
+        factory,
+        toolScope,
+        context.externalTools === true && !context.unavailable,
+      ),
+    refreshTool,
     list: (target) =>
       createProviderList(
         rpc,
@@ -588,6 +712,7 @@ export function createProviderControls(
         factory,
         report(label),
         external,
+        refreshTool,
       ),
     account: (target, changed, label) =>
       createProviderAccount(

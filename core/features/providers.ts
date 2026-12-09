@@ -14,6 +14,7 @@ import {
   randomID,
   requestFingerprint,
   type SignInTerminalLaunch,
+  type ToolSignIn,
 } from "@otk/protocol";
 import { readExecution } from "../requests/policies.ts";
 import type { RpcExecutionPolicy } from "../requests/types.ts";
@@ -285,6 +286,25 @@ export function registerProviders(
       return await inventory(target, id, p, ctx.execution?.signal);
     },
   });
+  rpc.register("providers.tools", {
+    legacyCapability: "externalTools",
+    params: instanceSelector,
+    execution: read(),
+    handler(ctx, { instance }) {
+      return capability(providerTarget(ctx, instance), "externalTools").list();
+    },
+  });
+  rpc.register("providers.tool.refresh", {
+    legacyCapability: "externalTools",
+    params: (p) => ({ ...instanceSelector(p), toolID: text(p, "toolID")! }),
+    execution: read(),
+    handler(ctx, { instance, toolID }) {
+      capability(providerTarget(ctx, instance), "externalTools").refresh(
+        toolID,
+      );
+      return null;
+    },
+  });
   rpc.register("providers.watch", {
     legacyCapability: "providers",
     params: instanceSelector,
@@ -319,7 +339,14 @@ export function registerProviders(
   rpc.register("providers.start", {
     legacyCapability: "providers",
     execution: effect("request"),
-    params(p): ProviderStart & ProviderDialogTarget {
+    params(p): (ProviderStart | ToolSignIn) & ProviderDialogTarget {
+      if (p.kind === "tool") {
+        return {
+          ...dialogSelector(p),
+          kind: "tool",
+          toolID: text(p, "toolID")!,
+        };
+      }
       const common = {
         ...location(p),
         ...dialogSelector(p),
@@ -361,22 +388,33 @@ export function registerProviders(
       });
       const instanceID = target.sessionAdmission?.instanceID ?? instance ??
         "host";
-      const integrationID = input.integrationID;
-      const methodID = input.kind === "key" ? "key" : input.methodID;
-      const record = () => history?.record(instanceID, integrationID, methodID);
+      const record = () => {
+        if (input.kind !== "tool") {
+          history?.record(
+            instanceID,
+            input.integrationID,
+            input.kind === "key" ? "key" : input.methodID,
+          );
+        }
+      };
       const port = capability(target, "providers");
-      const terminal = input.kind === "external" && input.signIn
-        ? await prepareSignInTerminal(
-          terminals,
-          ctx,
-          target,
-          port.signIn?.(input),
-          current,
-        )
-        : undefined;
+      const terminal =
+        input.kind === "tool" || input.kind === "external" && input.signIn
+          ? await prepareSignInTerminal(
+            terminals,
+            ctx,
+            target,
+            input.kind === "tool"
+              ? capability(target, "externalTools").launch(input.toolID)
+              : port.signIn?.(input),
+            current,
+          )
+          : undefined;
       await ctx.execution?.beforeEffect();
       check();
-      const pending = port.start(input, ctx.execution);
+      const pending = input.kind === "tool"
+        ? Promise.resolve(null)
+        : port.start(input, ctx.execution);
       let handle =
         await (ctx.execution?.wait ? ctx.execution.wait(pending) : pending);
       if (terminal) {

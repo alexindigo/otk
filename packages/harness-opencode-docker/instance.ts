@@ -296,20 +296,22 @@ export class DockerInstance {
     ];
   }
 
-  claudeStatus(signal: AbortSignal): Promise<{ code: number; stdout: string }> {
-    if (!this.running) return Promise.resolve({ code: 125, stdout: "" });
+  externalStatus(
+    argv: readonly string[],
+    signal: AbortSignal,
+  ): ReturnType<PodmanRunner> {
+    const id = this.runningContainerID;
+    if (!id) return Promise.resolve({ code: 125, stdout: "", stderr: "" });
     return this.#run([
       "exec",
       "-w",
       this.#config.home,
-      this.#name,
-      "claude",
-      "auth",
-      "status",
+      id,
+      ...argv,
     ], { signal });
   }
 
-  claudeSignIn(): SignInTerminalLaunch | undefined {
+  externalSignIn(argv: readonly string[]): SignInTerminalLaunch | undefined {
     const id = this.runningContainerID;
     if (!id) return;
     return containerSignIn(
@@ -318,6 +320,7 @@ export class DockerInstance {
       this.#config.home,
       this.#signIns,
       () => this.runningContainerID === id,
+      argv,
     );
   }
 
