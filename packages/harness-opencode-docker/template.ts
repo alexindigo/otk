@@ -26,6 +26,9 @@ export interface ContainerTemplate {
   readonly git_config?: GitConfig;
 }
 
+export const containerPathFields = ["mounts", "shared", "readonly"] as const;
+export type ContainerPathField = typeof containerPathFields[number];
+
 export type LoadedContainerTemplate =
   | { readonly name: string; readonly template: ContainerTemplate }
   | { readonly name: string; readonly error: string };
@@ -164,13 +167,20 @@ export function validateContainerTemplate(
   };
 }
 
-function parseTemplate(source: string): unknown {
+export function parseTemplate(source: string): unknown {
   try {
     return parse(source);
   } catch {
     // Parser errors can echo source containing environment values.
     throw new Error("Invalid TOML syntax");
   }
+}
+
+export function containerTemplateDirectory(env: DockerEnvironment): string {
+  return join(
+    env.XDG_CONFIG_HOME || join(env.HOME ?? "", ".config"),
+    "otk/templates",
+  );
 }
 
 export async function readContainerTemplates(
@@ -199,10 +209,7 @@ export async function readContainerTemplates(
     SHIPPED_TEMPLATE.name,
     () => Promise.resolve(SHIPPED_TEMPLATE),
   );
-  const directory = join(
-    env.XDG_CONFIG_HOME || join(env.HOME ?? "", ".config"),
-    "otk/templates",
-  );
+  const directory = containerTemplateDirectory(env);
   const names: string[] = [];
   try {
     for await (const file of Deno.readDir(directory)) {
