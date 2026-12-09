@@ -21,6 +21,10 @@ const fakeClaude = `#!/bin/sh
 set -eu
 case "$*" in
   'auth status')
+    if test -f "$HOME/.fixture-claude-stall"; then
+      touch "$HOME/.fixture-claude-checking"
+      while test -f "$HOME/.fixture-claude-stall"; do sleep 0.1; done
+    fi
     if test -e "$HOME/.fixture-claude-signed-in"; then
       printf '%s\\n' '{"loggedIn":true}'
     else
@@ -40,6 +44,31 @@ case "$*" in
   '--version') printf '%s\\n' '2.1.323 (fixture)' ;;
   'fixture-unrelated') while :; do sleep 10; done ;;
   *) exec python3 /usr/local/lib/otk/fixture-claude-probe.py ;;
+esac
+`;
+
+const fakeAgy = `#!/bin/sh
+set -eu
+token="$GEMINI_HOME/antigravity-cli/antigravity-oauth-token"
+test "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = true
+test "$AGY_ACP_FORCE_FILE_STORAGE" = 1
+case "$*" in
+  'usage --json')
+    if test -f "$token"; then
+      printf '%s\\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}'
+    else
+      printf '%s\\n' 'Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.' >&2
+      exit 1
+    fi
+    ;;
+  'acp --login')
+    test -t 0
+    printf '%s\\n' 'Antigravity sign-in (fixture)' 'Press Enter to finish.'
+    read -r unused
+    mkdir -p "$(dirname "$token")"
+    printf '%s\\n' fixture > "$token"
+    ;;
+  *) exit 2 ;;
 esac
 `;
 
@@ -84,13 +113,14 @@ export async function verifyExternalProvider() {
     }),
   );
   await Deno.writeTextFile(join(root, "claude"), fakeClaude, { mode: 0o755 });
+  await Deno.writeTextFile(join(root, "agy"), fakeAgy, { mode: 0o755 });
   await Deno.writeTextFile(
     join(root, "fixture-claude-probe.py"),
     fakeClaudeProbe,
   );
   await Deno.writeTextFile(
     join(root, "Containerfile"),
-    `FROM ${template.image}\nCOPY claude /usr/local/bin/claude\nCOPY fixture-claude-probe.py /usr/local/lib/otk/fixture-claude-probe.py\n`,
+    `FROM ${template.image}\nCOPY claude /usr/local/bin/claude\nCOPY agy /usr/local/bin/agy\nCOPY fixture-claude-probe.py /usr/local/lib/otk/fixture-claude-probe.py\n`,
   );
   await dockerPodman("build", "--tag", image, root);
   resources().defer("remove fake Claude image", async () => {
@@ -108,27 +138,46 @@ export async function verifyExternalProvider() {
     key,
     Deno.env.toObject(),
   );
+  const otherKey = `${key}-other`;
+  const other = await dockerConfig(
+    { ...template, image, mounts: [project], shared: [], readonly: [] },
+    otherKey,
+    Deno.env.toObject(),
+  );
   resources().defer("remove fake Claude container", async () => {
     await dockerPodman("rm", "--force", "--ignore", container);
   });
-  const backend = createDockerHarness({
-    config: docker,
-    statePath: cfg.state.path,
-    makeInner({ serviceFile }, claude) {
-      return new OpencodeV2ServerAdapter({
-        serviceFile,
-        claude,
-        harness: cfg.harness,
-        messages: cfg.messages,
-      }, testPublication(cfg.messages));
-    },
+  resources().defer("remove second external tool container", async () => {
+    await dockerPodman("rm", "--force", "--ignore", `otk-oc-${otherKey}`);
   });
+  function fixtureHarness(instance: typeof docker) {
+    return createDockerHarness({
+      config: instance,
+      statePath: cfg.state.path,
+      makeInner({ serviceFile }, externalTools) {
+        return new OpencodeV2ServerAdapter({
+          serviceFile,
+          externalTools,
+          harness: cfg.harness,
+          messages: cfg.messages,
+        }, testPublication(cfg.messages));
+      },
+    });
+  }
+  const backend = fixtureHarness(docker);
   const app = await startApplication(
     cfg,
     InstanceRegistry.standalone(backend),
     fromFileUrl(new URL("../../web/dist/", import.meta.url)),
   );
   resources().defer("stop fake Claude harness", () => app.stop());
+  const neighbor = fixtureHarness(other);
+  const otherApp = await startApplication(
+    { ...cfg, state: { ...cfg.state, path: join(root, "other-state") } },
+    InstanceRegistry.standalone(neighbor),
+    fromFileUrl(new URL("../../web/dist/", import.meta.url)),
+  );
+  resources().defer("stop second external tool harness", () => otherApp.stop());
   const providers = backend.capabilities.providers!;
   await waitFor(
     async () =>
@@ -164,8 +213,10 @@ export async function verifyExternalProvider() {
           container,
           "sh",
           "-c",
-          'rm -f "$HOME/.fixture-claude-signed-in"',
+          'rm -f "$HOME/.fixture-claude-signed-in" "$HOME/.otk-antigravity/profile/antigravity-cli/antigravity-oauth-token"',
         );
+        backend.capabilities.externalTools?.refresh("claude");
+        backend.capabilities.externalTools?.refresh("antigravity");
         return new Response("reset");
       }
       if (path === "/catalog") {
@@ -179,6 +230,36 @@ export async function verifyExternalProvider() {
             { id, limit }: { id: string; limit: { context: number } },
           ) => ({ id, context: limit.context })),
         });
+      }
+      if (path === "/other-tool") {
+        const tools = neighbor.capabilities.externalTools!;
+        const row = await waitFor(
+          () => Promise.resolve(tools.list()[0]),
+          (row) => row?.source.state !== "checking",
+          10_000,
+        );
+        return new Response(row?.source.state);
+      }
+      if (path === "/stall" && request.method === "POST") {
+        await dockerPodman(
+          "exec",
+          container,
+          "sh",
+          "-c",
+          'touch "$HOME/.fixture-claude-stall"',
+        );
+        backend.capabilities.externalTools!.refresh("claude");
+        return new Response("armed");
+      }
+      if (path === "/unstall" && request.method === "POST") {
+        await dockerPodman(
+          "exec",
+          container,
+          "sh",
+          "-c",
+          'rm -f "$HOME/.fixture-claude-stall"',
+        );
+        return new Response("released");
       }
       if (path === "/login") {
         const top = await dockerPodman("top", container, "args");

@@ -367,6 +367,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       "catalogs",
       "projectEdit",
       "providers",
+      "externalTools",
     ].map((
       name,
     ) => [name, name === "history" ? { entry: () => undefined } : {}])),
@@ -539,6 +540,8 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "project.settings",
     "project.update",
     "providers.list",
+    "providers.tools",
+    "providers.tool.refresh",
     "providers.watch",
     "providers.start",
     "providers.status",
@@ -598,7 +601,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       );
     }
     assertEquals(counts, {
-      read: 52,
+      read: 54,
       native: 32,
       local: 38,
       "prepared-local": 13,
