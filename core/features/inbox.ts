@@ -193,6 +193,9 @@ interface OperationTarget {
 }
 
 const hydrationRoster = hydrationGroupKey({ kind: "programsAndProjects" });
+type HydrationDisplaySlot = NonNullable<
+  Extract<HydrationRow, { kind: "project" }>["value"]["displaySlot"]
+>;
 const finishLeaf = "0".repeat(64);
 
 type InboxAttention = Pick<
@@ -232,7 +235,7 @@ export class InboxFeature implements FrameSource {
   #coverageSources?: HydrationCoverageSources;
   #hydrationPrograms?: ProgramsFrame;
   #hydrationOrderFrame?: ProjectOrderFrame;
-  #hydrationAliases = new Map<string, string>();
+  #hydrationSlots = new Map<string, HydrationDisplaySlot>();
   #hydrationInventoryComplete?: () => boolean;
   #requestAttention?: InboxAttention;
   #attentionFinishes?: InboxHydrationIndex;
@@ -337,7 +340,7 @@ export class InboxFeature implements FrameSource {
     const program = programID !== undefined
       ? this.#headRow("program", programID)
       : project && this.#hydrationPrograms &&
-          this.#hydrationAliases.has(project.id)
+          this.#hydrationSlots.has(project.id)
       ? null
       : undefined;
     const member = node.membership;
@@ -573,10 +576,10 @@ export class InboxFeature implements FrameSource {
         const project = this.#hydrationProject(id);
         if (!project) return;
         const summary = this.summaries.values.get(id);
-        const alias = this.#hydrationAliases.get(id);
-        const membership = alias === undefined
+        const displaySlot = this.#hydrationSlots.get(id);
+        const membership = displaySlot === undefined
           ? undefined
-          : this.#hydrationPrograms?.members[alias];
+          : this.#hydrationPrograms?.members[displaySlot.id];
         return {
           kind,
           id,
@@ -590,6 +593,7 @@ export class InboxFeature implements FrameSource {
             project,
             summary,
             membership,
+            displaySlot,
             entity: this.#hydrationEntity("project", id),
           },
           memberships: [{ group: hydrationRoster, orderKey: `1${id}` }],
@@ -705,23 +709,26 @@ export class InboxFeature implements FrameSource {
     const order = this.projectOrder.frame(this.#user);
     if (before === frame && order === this.#hydrationOrderFrame) return;
     this.#hydrationPrograms = frame;
-    const aliases = this.#hydrationAliases;
     const changed = new Set<string>();
     if (order !== this.#hydrationOrderFrame) {
       this.#hydrationOrderFrame = order;
-      this.#hydrationAliases = new Map(
-        order.projects.flatMap(({ id, directories }) =>
-          directories.map((directory) => [directory, id] as const)
-        ),
-      );
-      for (const [directory, id] of aliases) {
-        if (this.#hydrationAliases.get(directory) !== id) {
-          changed.add(directory);
+      const slots = new Map<string, HydrationDisplaySlot>();
+      for (const [rank, { id, directories }] of order.projects.entries()) {
+        for (const [ordinal, directory] of directories.entries()) {
+          slots.set(directory, { id, rank, ordinal });
         }
       }
-      for (const [directory, id] of this.#hydrationAliases) {
-        if (aliases.get(directory) !== id) changed.add(directory);
+      for (const [directory, slot] of slots) {
+        const before = this.#hydrationSlots.get(directory);
+        if (
+          before?.id !== slot.id || before.rank !== slot.rank ||
+          before.ordinal !== slot.ordinal
+        ) changed.add(directory);
       }
+      for (const directory of this.#hydrationSlots.keys()) {
+        if (!slots.has(directory)) changed.add(directory);
+      }
+      this.#hydrationSlots = slots;
     }
     const oldPositions = new Map(
       before?.programs.map((p, i) => [p.id, i] as const),

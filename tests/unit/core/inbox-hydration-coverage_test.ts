@@ -11,6 +11,8 @@ import {
   Finishes,
   finishesMigrations,
   OtkDb,
+  programsMigrations,
+  ProgramStore,
   Projects,
   projectsMigrations,
   ProjectTemplates,
@@ -101,6 +103,98 @@ function metadata(
     },
   };
 }
+
+test("roster display slots invalidate the validator on rank-only and alias-only changes", async () => {
+  const db = new OtkDb(await fixture(), [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+    programsMigrations,
+  ], { busyms: 5000 });
+  const user = "alice";
+  const stores = {
+    projects: new Projects(db),
+    tasks: new Tasks(db),
+    seen: new Seen(db),
+    finishes: new Finishes(db),
+    templates: new ProjectTemplates(db),
+    programs: new ProgramStore(db),
+  };
+  const feature = new InboxFeature(
+    stores,
+    new IndexStore(),
+    user,
+    () => Promise.resolve([]),
+  );
+  const clock = manualTurns();
+  feature.configureHydration({
+    inventoryComplete: () => true,
+    schedule: clock.schedule,
+  });
+  const scope = { kind: "programsAndProjects" } as const;
+  const check = async (validator?: string) => {
+    const reply = feature.checkHydration({ scopes: [{ scope, validator }] });
+    while (clock.pending()) await clock.run();
+    return (await reply).results[0];
+  };
+  try {
+    for (const directory of ["/a", "/a-alias", "/b"]) {
+      stores.projects.add(user, directory);
+    }
+    const order = feature.projectOrder.store;
+    const a = order.alias(user, "/a")!, b = order.alias(user, "/b")!;
+    order.attach(user, "/a-alias", a);
+    const program = stores.programs.create(user, "Program");
+    stores.programs.assign(user, a, program);
+
+    await check(); // Build the initial projection on owned manual turns.
+    const initial = await check();
+    assert(initial.kind === "changed");
+    const slots = (result: typeof initial) =>
+      JSON.parse(JSON.stringify(result.page.rows)).flatMap(
+        (row: typeof initial.page.rows[number]) =>
+          row.kind === "project" ? [[row.id, row.value.displaySlot]] : [],
+      );
+    assertEquals(slots(initial), [
+      ["/a", { id: a, rank: 0, ordinal: 0 }],
+      ["/a-alias", { id: a, rank: 0, ordinal: 1 }],
+      ["/b", { id: b, rank: 1, ordinal: 0 }],
+    ]);
+    assertEquals(await check(initial.page.validator), {
+      kind: "unchanged",
+      scope,
+    });
+
+    feature.projectOrder.move(user, { id: b, before: a });
+    const ranked = await check(initial.page.validator);
+    assert(ranked.kind === "changed");
+    assertEquals(slots(ranked), [
+      ["/a", { id: a, rank: 1, ordinal: 0 }],
+      ["/a-alias", { id: a, rank: 1, ordinal: 1 }],
+      ["/b", { id: b, rank: 0, ordinal: 0 }],
+    ]);
+    assert(ranked.page.validator !== initial.page.validator);
+
+    order.reroot(user, a, "/a-alias");
+    const aliases = await check(ranked.page.validator);
+    assert(aliases.kind === "changed");
+    assertEquals(slots(aliases), [
+      ["/a", { id: a, rank: 1, ordinal: 1 }],
+      ["/a-alias", { id: a, rank: 1, ordinal: 0 }],
+      ["/b", { id: b, rank: 0, ordinal: 0 }],
+    ]);
+    assert(aliases.page.validator !== ranked.page.validator);
+    assertEquals(await check(aliases.page.validator), {
+      kind: "unchanged",
+      scope,
+    });
+  } finally {
+    feature.close();
+    db.close();
+  }
+});
 
 function fakeSource() {
   const calls: SessionMetadataPageRequest[] = [];

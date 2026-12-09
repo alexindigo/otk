@@ -41,7 +41,11 @@ import { IndexView } from "../index/view.ts";
 import { object, sessionID, viewLease } from "./params.ts";
 import type { RpcRegistry } from "./registry.ts";
 import type { SectionObserver } from "../diagnostics.ts";
-import type { RequestCoordinator } from "../requests/coordinator.ts";
+import type {
+  RequestCoordinator,
+  RequestRecipient,
+  RequestResultContext,
+} from "../requests/coordinator.ts";
 import { startupFramePhase, type StartupPhase } from "../startup-phases.ts";
 import { ExecutionFailure, publicFailure } from "../requests/failures.ts";
 import type { InstanceRuntime } from "../instances.ts";
@@ -55,6 +59,7 @@ interface Connection {
   principal: string;
   hydration?: 1;
   transcriptResume?: true;
+  rosterFramesReleased?: true;
   orderRevision?: number;
   programsRevision?: number;
   sessions: Set<string>;
@@ -224,7 +229,7 @@ export class Connections {
       throw error;
     }
   }
-  #flushProjectFrames(connection: Connection): void {
+  #flushProjectFrames(connection: Connection, releaseRoster = false): void {
     if (!connection.welcomed || connection.ws.readyState !== WebSocket.OPEN) {
       return;
     }
@@ -244,14 +249,14 @@ export class Connections {
     };
     // Scoped peers read their initial roster via hydration.check. Record the
     // first observed revisions without treating those projections as live.
-    const scoped = connection.hydration === 1;
+    const initialScoped = connection.hydration === 1 && !releaseRoster;
     const order = prepare("projects.order", () => {
       const owner = this.requests.projectOrder;
       if (!owner) return;
       const revision = owner.revision;
-      if (scoped && connection.orderRevision === undefined) {
+      if (initialScoped && connection.orderRevision === undefined) {
         connection.orderRevision = revision;
-      } else if (connection.orderRevision !== revision) {
+      } else if (releaseRoster || connection.orderRevision !== revision) {
         return owner.frame(connection.principal);
       }
     });
@@ -260,8 +265,11 @@ export class Connections {
       "programs",
       () => this.requests.programs?.frame(connection.principal),
     );
-    if (programs && programs.revision !== connection.programsRevision) {
-      if (scoped && connection.programsRevision === undefined) {
+    if (
+      programs &&
+      (releaseRoster || programs.revision !== connection.programsRevision)
+    ) {
+      if (initialScoped && connection.programsRevision === undefined) {
         connection.programsRevision = programs.revision;
       } else this.#send(connection, programs);
     }
@@ -274,12 +282,31 @@ export class Connections {
       this.#flushProjectFrames(connection);
     }
   }
-  #send(connection: Connection, frame: ServerFrame): void {
+  #sendRequestEvent(
+    connection: Connection,
+    event: RequestEvent,
+    context?: RequestResultContext,
+  ): void {
+    const releaseRoster = connection.hydration === 1 &&
+      !connection.rosterFramesReleased &&
+      context?.resultFor("hydration.check")?.results.some(({ scope, kind }) =>
+          scope.kind === "programsAndProjects" &&
+          (kind === "changed" || kind === "unchanged" || kind === "unconfirmed")
+        ) === true;
+    this.#send(connection, event, releaseRoster);
+  }
+  #send(
+    connection: Connection,
+    frame: ServerFrame,
+    releaseRoster = false,
+  ): void {
     if (
       this.#connections.has(connection) &&
       connection.ws.readyState === WebSocket.OPEN
     ) {
-      this.#beforeFrame(connection, frame);
+      // The first roster answer is the one exception to the pre-frame flush:
+      // its current authority pair follows it through this same send boundary.
+      if (!releaseRoster) this.#beforeFrame(connection, frame);
       const start = performance.now(), serialized = JSON.stringify(frame);
       this.diagnostics?.(`serialize:${frame.t}`, performance.now() - start);
       connection.ws.send(serialized);
@@ -291,6 +318,10 @@ export class Connections {
         connection.orderRevision = frame.revision;
       } else if (frame.t === "programs") {
         connection.programsRevision = frame.revision;
+      }
+      if (releaseRoster) {
+        connection.rosterFramesReleased = true;
+        this.#flushProjectFrames(connection, true);
       }
     }
   }
@@ -626,8 +657,8 @@ export class Connections {
       },
       publish: (frame: ServerFrame) => this.#send(c, frame),
     };
-    const recipient = {
-      send: (event: RequestEvent) => this.#send(c, event),
+    const recipient: RequestRecipient = {
+      send: (event, context) => this.#sendRequestEvent(c, event, context),
       lease,
     };
     let principal = "", welcoming = false;

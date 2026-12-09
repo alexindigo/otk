@@ -60,6 +60,8 @@ export type HydrationRow =
         project: ProjectRecord;
         summary?: ProjectSummary;
         membership?: ProgramMembership;
+        /** Display only: live project-order frames still own controls. */
+        displaySlot?: { id: string; rank: number; ordinal: number };
         entity?: EntityState;
       };
     }

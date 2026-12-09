@@ -19,6 +19,8 @@ import type {
   RequestProgress,
   RequestRef,
   RequestWindow,
+  RpcMethod,
+  RpcResult,
   ServerFrame,
   ViewLease,
 } from "@otk/protocol";
@@ -66,8 +68,12 @@ export type RequestRepository = Pick<
   | "windowInfo"
   | "activeCount"
 >;
+export interface RequestResultContext {
+  /** The admitted method owns the result type; this context never goes on wire. */
+  resultFor<M extends RpcMethod>(method: M): RpcResult<M> | undefined;
+}
 export interface RequestRecipient {
-  send(event: RequestEvent): void;
+  send(event: RequestEvent, context?: RequestResultContext): void;
   lease: RequestLifetime;
 }
 interface Attachment {
@@ -635,10 +641,28 @@ export class RequestCoordinator {
     }
     return true;
   }
+  #send(
+    recipient: RequestRecipient,
+    event: RequestEvent,
+    method: string,
+  ): void {
+    if (event.t !== "request.result") {
+      recipient.send(event);
+      return;
+    }
+    recipient.send(event, {
+      resultFor<M extends RpcMethod>(expected: M): RpcResult<M> | undefined {
+        if (method === expected && event.outcome.ok) {
+          // The registry erased the result type when it prepared this method.
+          return event.outcome.result as RpcResult<M>;
+        }
+      },
+    });
+  }
   #emit(entry: Entry, event: RequestEvent): void {
     for (const [recipient, { ref }] of entry.recipients) {
       try {
-        recipient.send({ ...event, ref });
+        this.#send(recipient, { ...event, ref }, entry.record.method);
       } catch {
         this.#detachEntry(entry, recipient);
       }
@@ -700,7 +724,7 @@ export class RequestCoordinator {
         replayed,
       });
       if (record.state === "failed") {
-        recipient.send({
+        this.#send(recipient, {
           t: "request.result",
           ref,
           seq: record.seq,
@@ -721,14 +745,14 @@ export class RequestCoordinator {
               },
             },
           },
-        });
+        }, record.method);
       } else if (entry.result) {
-        recipient.send({
+        this.#send(recipient, {
           t: "request.result",
           ref,
           seq: record.seq,
           outcome: entry.result.outcome,
-        });
+        }, record.method);
       } else if (!terminal(record)) {
         recipient.send({
           t: "request.progress",
