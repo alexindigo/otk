@@ -507,14 +507,38 @@ test("sessions.programs-drag", tags, async ({ page, isolatedState: state }) => {
   await expect.poll(places).toEqual([studio, lab, "none"]);
   await project(page, ap).locator(".otk-project-open").press("Alt+ArrowDown");
   await expect.poll(() => paths(studio)).toEqual([bp, ap, cp]);
+
+  async function touchPoint(loc: Locator, label: string) {
+    let hit: { x: number; y: number } | null;
+    await expect.poll(async () => {
+      hit = await loc.evaluate((el) => {
+        const { x, y, width, height } = el.getBoundingClientRect();
+        const point = {
+          x: Math.round(x + width / 2),
+          y: Math.round(y + height / 2),
+        };
+        return el.contains(document.elementFromPoint(point.x, point.y))
+          ? point
+          : null;
+      });
+      return hit;
+    }, { message: `Touch point hits ${label}` }).not.toBeNull();
+    return hit!;
+  }
+
   const touch = await page.context().newCDPSession(page);
   try {
-    const from = await point(project(page, cp)), to = await point(button(lab));
+    const source = project(page, cp);
+    await source.scrollIntoViewIfNeeded();
+    const from = await touchPoint(source, cp);
     await touch.send("Input.dispatchTouchEvent", {
       type: "touchStart",
       touchPoints: [from],
     });
+    await expect(page.locator(".otk-project-tree").filter({ has: source }))
+      .toHaveClass(/\bis-lifted\b/);
     await expect(page.locator(".is-lifted")).toHaveCount(1);
+    const to = await touchPoint(button(lab), "Lab");
     await touch.send("Input.dispatchTouchEvent", {
       type: "touchMove",
       touchPoints: [to],
