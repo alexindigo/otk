@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  type ContainerPathEdit,
+  type ContainerPathField,
+  containerPathFields,
   type ExecutionConflict,
   type ExecutionProfile,
   type ExecutionScope,
@@ -8,11 +11,13 @@ import {
   type Program,
   type ProgramMembership,
   type ProgramsFrame,
+  type ProgramTemplate,
   type RpcParams,
   type RpcResult,
   type ServerFrame,
 } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
+import { browserStorage, tryStorageOperation } from "./browser-storage.ts";
 import {
   operationFailure,
   operationNotice,
@@ -134,6 +139,7 @@ export interface ProjectProgram {
   by: ProgramMembership["by"];
 }
 export interface ProgramsReplica {
+  pathsEditor?(target: PathEditorTarget): ProgramPathsEditor;
   readonly ready: boolean;
   readonly auto: boolean;
   readonly containerSettings: ProgramsFrame["containerSettings"];
@@ -155,6 +161,125 @@ export interface ProgramsReplica {
   stop(): void;
 }
 
+export type PathEditorTarget = { template: string } | { instance: string } | {
+  scope: ExecutionScope;
+};
+export interface ProgramPathsEditor {
+  readonly path: string;
+  readonly field: ContainerPathField;
+  readonly pending: boolean;
+  readonly error: string;
+  setPath(value: string): void;
+  setField(value: ContainerPathField): void;
+  add(): Promise<void>;
+  edit(change: ContainerPathEdit): Promise<void>;
+}
+
+export function createProgramPathsEditor(
+  factory: StateFactory,
+  save: (edit: ContainerPathEdit) => Promise<void>,
+  key?: string,
+): ProgramPathsEditor {
+  const storage = key && typeof document !== "undefined"
+    ? browserStorage("sessionStorage")
+    : null;
+  const saved = key && storage
+    ? tryStorageOperation(() => storage.getItem(key), "sessionStorage")
+    : null;
+  const draft = readPathDraft(saved || null);
+  const state = factory({
+    path: draft.path,
+    field: draft.field,
+    pending: false,
+    error: "",
+  });
+  function rememberDraft() {
+    if (storage && key) {
+      tryStorageOperation(() =>
+        storage.setItem(
+          key,
+          JSON.stringify({ path: state.state.path, field: state.state.field }),
+        ), "sessionStorage");
+    }
+  }
+  async function edit(
+    change: ContainerPathEdit,
+    submittedDraft?: string,
+  ): Promise<void> {
+    if (state.state.pending) return;
+    state.update((s) => {
+      s.pending = true;
+      s.error = "";
+    });
+    try {
+      await save(change);
+      if (submittedDraft === state.state.path) setPath("");
+    } catch (error) {
+      const failure = operationFailure(error, {
+        facts: { actionLabel: "Saving paths" },
+      });
+      state.update((s) => {
+        s.error = failure.facts?.reason ??
+          (error instanceof Error ? error.message : "Cannot save paths");
+      });
+    } finally {
+      state.update((s) => {
+        s.pending = false;
+      });
+    }
+  }
+  function setPath(path: string) {
+    state.update((s) => {
+      s.path = path;
+    });
+    rememberDraft();
+  }
+  return {
+    get path() {
+      return state.state.path;
+    },
+    get field() {
+      return state.state.field;
+    },
+    get pending() {
+      return state.state.pending;
+    },
+    get error() {
+      return state.state.error;
+    },
+    setPath,
+    setField(field) {
+      state.update((s) => {
+        s.field = field;
+      });
+      rememberDraft();
+    },
+    add: () =>
+      edit(
+        { field: state.state.field, add: [state.state.path] },
+        state.state.path,
+      ),
+    edit,
+  };
+}
+
+export function readPathDraft(
+  value: string | null,
+): { path: string; field: ContainerPathField } {
+  if (value) {
+    try {
+      const draft = JSON.parse(value);
+      const field = containerPathFields.find((item) => item === draft?.field);
+      if (field && typeof draft.path === "string") {
+        return { field, path: draft.path };
+      }
+    } catch {
+      // Corrupt stored drafts are not valid path inputs.
+    }
+  }
+  return { field: "mounts", path: "" };
+}
+
 /** Per-sidecar replica. Only the server resolves automatic membership. */
 export function createPrograms(
   factory: StateFactory = createState,
@@ -172,6 +297,36 @@ export function createPrograms(
   let frame: ProgramsFrame | undefined;
   let members = new Map<string, ProjectProgram>();
   const pending = new Map<string, IntentFlight<Pending>>();
+  const pathEditors = new Map<string, ProgramPathsEditor>();
+  function pathTemplate(name: string): ProgramTemplate | undefined {
+    return owner.containerSettings?.templates.find((template) =>
+      template.name === name
+    );
+  }
+  async function savePaths(
+    target: PathEditorTarget,
+    change: ContainerPathEdit,
+  ): Promise<void> {
+    if (!io) throw new Error("Programs are unavailable");
+    const rpc = io.connection().rpc;
+    if ("template" in target) {
+      const template = pathTemplate(target.template);
+      if (!template?.editable || !template.revision) {
+        throw new Error(template?.editError ?? "Template is not editable");
+      }
+      await rpc.call("templates.paths.edit", {
+        ...target,
+        ...change,
+        revision: template.revision,
+      }, { presentation: "feature-owned" });
+    } else {
+      const result = await rpc.call("execution.paths.edit", {
+        ...target,
+        ...change,
+      }, { presentation: "feature-owned" });
+      await owner.settled(result.revision);
+    }
+  }
   let storage: ReturnType<typeof intentWriteThrough<Choice>> | undefined;
   let identity: string | undefined;
   const changed = () => clock.update((s) => s.edits++);
@@ -285,6 +440,19 @@ export function createPrograms(
     waiters.clear();
   }
   const owner: ProgramsReplica = {
+    pathsEditor(target) {
+      const key = JSON.stringify(target);
+      let editor = pathEditors.get(key);
+      if (!editor) {
+        editor = createProgramPathsEditor(
+          factory,
+          (change) => savePaths(target, change),
+          JSON.stringify(["otk.container-path-draft.v1", sidecarId, target]),
+        );
+        pathEditors.set(key, editor);
+      }
+      return editor;
+    },
     get ready() {
       return clock.state.revision > 0;
     },
