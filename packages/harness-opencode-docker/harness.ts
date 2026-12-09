@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { Harness, HarnessSink } from "@otk/harness";
-import { CapabilityRegistry } from "@otk/harness";
+import {
+  CapabilityRegistry,
+  externalToolCommands,
+  type ExternalToolRegistration,
+  type Harness,
+  type HarnessSink,
+} from "@otk/harness";
 import { OperationFailure } from "@otk/protocol";
 import { setTimeout as delay } from "node:timers/promises";
 import type { DockerConfig } from "./config.ts";
@@ -28,11 +33,7 @@ export function createDockerHarness(
     templateStatus?: (update: TemplateUpdate | undefined) => void;
     makeInner(
       paths: { serviceFile: string; db: string; statePath: string },
-      claude: {
-        home: string;
-        status: DockerInstance["claudeStatus"];
-        signIn: DockerInstance["claudeSignIn"];
-      },
+      externalTools: readonly ExternalToolRegistration[],
     ): Harness & { activeSessions?(signal: AbortSignal): Promise<number> };
   },
 ): Harness & DockerLifecycle {
@@ -54,11 +55,15 @@ export function createDockerHarness(
   const { activeServiceFile: serviceFile, db } = dockerPaths(config);
   // Capabilities and storage are needed by application composition before
   // start. The stock adapter's constructor performs no discovery or I/O.
-  const inner = makeInner({ serviceFile, db, statePath }, {
-    home: config.home,
-    status: instance.claudeStatus.bind(instance),
-    signIn: instance.claudeSignIn.bind(instance),
-  });
+  const inner = makeInner(
+    { serviceFile, db, statePath },
+    externalToolCommands(
+      config.home,
+      "container",
+      instance.externalStatus.bind(instance),
+      instance.externalSignIn.bind(instance),
+    ),
+  );
   let startup: Promise<void> | undefined;
   let stopping: Promise<void> | undefined;
   let boot: AbortController | undefined;

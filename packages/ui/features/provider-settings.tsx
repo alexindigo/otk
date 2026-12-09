@@ -10,10 +10,14 @@ import {
 } from "solid-js";
 import {
   createForm,
+  externalStatusLabel,
+  externalToolAction,
   type ProviderControls,
   type ProviderList,
+  type ProviderTools,
 } from "@otk/client";
 import type {
+  ExternalToolRow,
   FormAnswer,
   ProviderConnection,
   ProviderDialogTarget,
@@ -53,6 +57,11 @@ interface ConnectInput extends ServerInput {
   list: ProviderList;
   mountTerminal: MountTerminal;
 }
+interface ToolInput extends ServerInput {
+  tool: ExternalToolRow;
+  tools: ProviderTools;
+  mountTerminal: MountTerminal;
+}
 type MountTerminal = (
   terminal: SignInTerminal,
   element: HTMLElement,
@@ -85,6 +94,12 @@ export function registerProviderDialogs(dialogs: DialogRegistry): void {
           : "Make active"
       }: ${p.connection.label}`,
     component: ProviderAccount,
+  });
+  dialogs.register<ToolInput>({
+    id: "provider-tool-sign-in",
+    size: "form",
+    title: (p) => `Sign in to ${p.tool.name}`,
+    component: SignInTool,
   });
 }
 
@@ -146,8 +161,10 @@ function ProviderListSettings(props: {
   const { commands } = useCommandPorts();
   const target = { directory: props.directory };
   const list = props.controls.list(target);
+  const tools = props.controls.tools();
   const changed = () => {
     void list.refresh();
+    void tools.refresh();
   };
   const refresh = ownedAction("providers.refresh", () => list.refresh());
   const refreshControl = commands.control(refresh.commandId, undefined, {
@@ -158,6 +175,7 @@ function ProviderListSettings(props: {
   });
   if (list.state.tag !== "unsupported") onCleanup(props.observe(changed));
   onCleanup(list.dispose);
+  onCleanup(tools.dispose);
   changed();
   const capture = (integration: ProviderIntegration): ConnectInput => ({
     controls: props.controls,
@@ -277,6 +295,26 @@ function ProviderListSettings(props: {
           </article>
         )}
       </For>
+      <For each={tools.state.rows} keyed={(row) => row.id}>
+        {(row) => (
+          <ToolRow
+            tool={row()}
+            start={() =>
+              commands.run("dialog.open", {
+                id: "provider-tool-sign-in",
+                input: {
+                  controls: props.controls,
+                  target,
+                  changed,
+                  tool: row(),
+                  tools,
+                  mountTerminal: props.mountTerminal,
+                } satisfies ToolInput,
+              })}
+            retry={() => props.controls.refreshTool(row().id)}
+          />
+        )}
+      </For>
       <Show when={list.snapshot()}>
         <div class="otk-provider-picker">
           <ListPicker
@@ -294,6 +332,138 @@ function ProviderListSettings(props: {
         </div>
       </Show>
     </>
+  );
+}
+
+function ToolRow(
+  props: {
+    tool: ExternalToolRow;
+    start(): Promise<unknown>;
+    retry(): Promise<void>;
+  },
+) {
+  const action = () => externalToolAction(props.tool.source);
+  const intent = ownedAction(
+    "providers.tool.action",
+    () => action() === "Retry" ? props.retry() : props.start(),
+  );
+  const control = useCommandPorts().commands.control(
+    intent.commandId,
+    undefined,
+    {
+      target: { label: props.tool.name },
+      shown: () => true,
+      unshown: "The sign-in action did not run.",
+      recovery: "Try the sign-in action again.",
+    },
+  );
+  return (
+    <article class="otk-provider-group" aria-label={props.tool.name}>
+      <div class="otk-provider-row otk-provider-tool-row">
+        <h3 class="otk-control-label" title={props.tool.name}>
+          {props.tool.name}
+        </h3>
+        <span class="otk-provider-status" role="status">
+          {externalStatusLabel(props.tool.source)}
+        </span>
+        <Show when={action()}>
+          {(label) => (
+            <ActionButton class="otk-pill" action={control}>
+              {label()}
+            </ActionButton>
+          )}
+        </Show>
+      </div>
+    </article>
+  );
+}
+
+function SignInTool(props: DialogProps<ToolInput>) {
+  const { input } = props;
+  const signIn = input.controls.signIn(
+    input.target,
+    input.changed,
+    input.tool.name,
+  );
+  const latest = () =>
+    input.tools.state.rows.find((row) => row.id === input.tool.id)?.source ??
+      input.tool.source;
+  const complete = () => latest().state === "signed-in";
+  const close = ownedAction(
+    "providers.close-tool",
+    () => complete() ? props.close() : props.requestDismiss(),
+  );
+  const command = useCommandPorts().commands.control(
+    close.commandId,
+    undefined,
+    {
+      target: { label: input.tool.name },
+      shown: () => true,
+      unshown: "The sign-in dialog did not close.",
+      recovery: "Try closing the sign-in dialog again.",
+    },
+  );
+  createEffect(() => !!signIn.state.terminal, (launched) => {
+    if (!launched) return;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function check() {
+      if (stopped || complete()) return;
+      await input.controls.refreshTool(input.tool.id);
+      if (!stopped) timer = setTimeout(check, 2_500);
+    }
+    timer = setTimeout(check, 1_000);
+    onCleanup(() => {
+      stopped = true;
+      clearTimeout(timer);
+    });
+  });
+  onCleanup(signIn.dispose);
+  void signIn.connect({ kind: "tool", toolID: input.tool.id });
+  return (
+    <>
+      <p>{input.tool.source.description}</p>
+      <Show when={signIn.state.pending}>
+        <FeedbackStatus
+          feedback={{ kind: "pending", text: "Opening sign-in terminal..." }}
+        />
+      </Show>
+      <Show when={signIn.state.terminal} keyed>
+        {(terminal) => (
+          <ProviderTerminal terminal={terminal} mount={input.mountTerminal} />
+        )}
+      </Show>
+      <FeedbackStatus
+        feedback={{ kind: "info", text: externalStatusLabel(latest()) }}
+      />
+      <ActionButton class="otk-pill" action={command}>
+        {complete() ? "Done" : "Cancel"}
+      </ActionButton>
+    </>
+  );
+}
+
+function ProviderTerminal(
+  props: { terminal: SignInTerminal; mount: MountTerminal },
+) {
+  const [unavailable, setUnavailable] = createSignal(false);
+  return (
+    <div class="otk-provider-terminal">
+      <TerminalMount
+        id={props.terminal.id}
+        label="Sign-in terminal"
+        mount={(element) =>
+          props.mount(props.terminal, element, () => setUnavailable(true))}
+      />
+      <Show when={unavailable()}>
+        <FeedbackStatus
+          feedback={{
+            kind: "info",
+            text: "The sign-in terminal is unavailable.",
+          }}
+        />
+      </Show>
+    </div>
   );
 }
 
@@ -430,7 +600,6 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
       !!authorization?.isConnected && !!authorization.value ||
       fieldsDirty?.() === true,
   });
-  const [terminalUnavailable, setTerminalUnavailable] = createSignal(false);
   const oauth = () => {
     const attempt = signIn.state.attempt;
     return attempt?.kind === "oauth" ? attempt : undefined;
@@ -451,6 +620,12 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
     },
   );
   const start = (method: ProviderMethod, key: string, answer: FormAnswer) => {
+    if (
+      method.kind === "external" && external()?.action === "Retry" &&
+      method.source?.toolID
+    ) {
+      return input.controls.refreshTool(method.source.toolID);
+    }
     const request: ProviderStart = method.kind === "key"
       ? { ...target, kind: "key", key, answer }
       : method.kind === "command"
@@ -487,26 +662,7 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
         </Show>
         <Show when={signIn.state.terminal} keyed>
           {(terminal) => (
-            <div class="otk-provider-terminal">
-              <TerminalMount
-                id={terminal.id}
-                label="Sign-in terminal"
-                mount={(element) =>
-                  input.mountTerminal(
-                    terminal,
-                    element,
-                    () => setTerminalUnavailable(true),
-                  )}
-              />
-              <Show when={terminalUnavailable()}>
-                <FeedbackStatus
-                  feedback={{
-                    kind: "info",
-                    text: "The sign-in terminal is unavailable.",
-                  }}
-                />
-              </Show>
-            </div>
+            <ProviderTerminal terminal={terminal} mount={input.mountTerminal} />
           )}
         </Show>
         <Show when={method} keyed>

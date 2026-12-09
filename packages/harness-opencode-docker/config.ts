@@ -345,6 +345,7 @@ async function checkMounts(
 ): Promise<void> {
   const paths = new Set<string>();
   const db = join(home, ".local/share/opencode");
+  const toolProfile = join(home, ".otk-antigravity");
   for (const field of ["mounts", "shared", "readonly"] as const) {
     for (const path of config[field]) {
       if (paths.has(path)) {
@@ -357,6 +358,11 @@ async function checkMounts(
       ) {
         throw new Error(
           `${field}: ${path} would replace part of the private home or database`,
+        );
+      }
+      if (includesPath(path, toolProfile) || includesPath(toolProfile, path)) {
+        throw new Error(
+          `${field}: ${path} would replace the private tool profile`,
         );
       }
       if (includesPath(path, control) || includesPath(control, path)) {
