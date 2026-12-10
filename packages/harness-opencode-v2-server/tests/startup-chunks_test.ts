@@ -3,27 +3,87 @@ import { assertEquals, assertRejects } from "@std/assert";
 import { applyStartupChunks, startupHistory } from "../startup-chunks.ts";
 import { runServingTurn } from "@otk/harness";
 
-Deno.test("startup resumption gives socket I/O a turn before the next packet", async () => {
-  const order: string[] = [];
+function socketProbe(order: string[], hold?: Promise<void>) {
+  const entered = Promise.withResolvers<void>();
+  const handled = Promise.withResolvers<void>();
+  const written = Promise.withResolvers<void>();
   const server = Deno.serve(
     { hostname: "127.0.0.1", port: 0, onListen() {} },
-    () => {
+    async function answerProbe(_request, info) {
+      void info.completed.then(function onWritten() {
+        order.push("socket write");
+        written.resolve();
+      }, written.reject);
       order.push("request");
-      return Response.json({ ok: true });
+      entered.resolve();
+      if (hold) await hold;
+      // Deno's static-response fast path reports completion at handoff to the
+      // HTTP writer. A closed stream with ready bytes observes its write end.
+      const body = new ReadableStream<Uint8Array>({
+        start(stream) {
+          stream.enqueue(new TextEncoder().encode('{"ok":true}'));
+          stream.close();
+        },
+      });
+      const response = new Response(body, {
+        headers: { "content-type": "application/json" },
+      });
+      order.push("handler completed");
+      handled.resolve();
+      return response;
     },
   );
+  async function drainAnswer() {
+    const response = await fetch(`http://127.0.0.1:${server.addr.port}`);
+    assertEquals(await response.json(), { ok: true });
+  }
+  const answer = drainAnswer();
+  void answer.catch(() => {});
+  void written.promise.catch(() => {});
+  return { server, entered, handled, written, answer };
+}
+
+Deno.test("a ready interactive answer is written before the next startup packet", async function readyWriteBeforePacket() {
+  const order: string[] = [];
+  const probe = socketProbe(order);
   try {
-    const answer = fetch(`http://127.0.0.1:${server.addr.port}`).then(
-      async (response) => {
-        assertEquals(await response.json(), { ok: true });
-        order.push("answer");
-      },
-    );
+    // Join the handler result, not the transport write or the client's read.
+    await probe.handled.promise;
+    assertEquals(order, ["request", "handler completed"]);
     await runServingTurn(() => order.push("next packet"));
-    await answer;
-    assertEquals(order, ["request", "answer", "next packet"]);
+    await probe.written.promise;
+    await probe.answer;
+    assertEquals(order, [
+      "request",
+      "handler completed",
+      "socket write",
+      "next packet",
+    ]);
   } finally {
-    await server.shutdown();
+    await probe.server.shutdown();
+  }
+});
+
+Deno.test("an unfinished interactive handler does not block the next startup packet", async function pendingHandlerDoesNotBlock() {
+  const order: string[] = [];
+  const release = Promise.withResolvers<void>();
+  const probe = socketProbe(order, release.promise);
+  try {
+    await probe.entered.promise;
+    await runServingTurn(() => order.push("next packet"));
+    assertEquals(order, ["request", "next packet"]);
+    release.resolve();
+    await probe.written.promise;
+    await probe.answer;
+    assertEquals(order, [
+      "request",
+      "next packet",
+      "handler completed",
+      "socket write",
+    ]);
+  } finally {
+    release.resolve();
+    await probe.server.shutdown();
   }
 });
 
