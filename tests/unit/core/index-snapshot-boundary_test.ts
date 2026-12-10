@@ -7,12 +7,22 @@ import { assert, assertEquals } from "@std/assert";
 import { createIndex, InboxReceiver } from "@otk/client";
 import type { Harness } from "@otk/harness";
 import {
+  INBOX_PACKET_BYTES,
+  isInboxBulk,
+  parseHydrationCheck,
   PROTOCOL_VERSION,
+  type RpcResult,
   type ServerFrame,
   type SessionMetadata,
 } from "@otk/protocol";
 import { OtkDb, Prefs, prefsMigrations, requestsMigrations } from "@otk/store";
 import { requestServices } from "../../support/core-request-services.ts";
+import {
+  hydrationGroupKey,
+  type HydrationRecord,
+  InboxHydration,
+} from "../../../core/features/inbox-hydration.ts";
+import { readExecution } from "../../../core/requests/policies.ts";
 import type {
   ConnectionRequests,
   FrameSource,
@@ -23,7 +33,7 @@ import {
   prefsOptions,
   RpcRegistry,
 } from "../../../core/mod.ts";
-import { test } from "../../support/resources.ts";
+import { bounded, test } from "../../support/resources.ts";
 import { fixture } from "./support.ts";
 
 const metadata: SessionMetadata = {
@@ -74,8 +84,7 @@ async function connectionFixture(
     },
     capabilities: {},
   };
-  const index = new IndexStore(), frames: ServerFrame[] = [];
-  let changed = Promise.withResolvers<void>();
+  const index = new IndexStore();
   const rpc = new RpcRegistry(backend, db),
     requests = await requestServices(rpc, db);
   const connections = new Connections(
@@ -88,11 +97,31 @@ async function connectionFixture(
     { ...requests, ...transport, server: { build: "test", instance: "test" } },
     sources,
   );
+  return {
+    index,
+    connections,
+    rpc,
+    ...attachPeer(connections),
+    attach: () => attachPeer(connections),
+    async close() {
+      connections.close();
+      await requests.coordinator.stop();
+      db.close();
+    },
+  };
+}
+
+function attachPeer(connections: Connections) {
+  const frames: ServerFrame[] = [];
+  let changed = Promise.withResolvers<void>();
   const closes: number[] = [];
-  let buffered = 0;
+  let buffered = 0, deliverClose = true;
+  let bulkTurn: (() => void) | undefined;
   const socket = {
     readyState: WebSocket.OPEN,
     get bufferedAmount() {
+      bulkTurn?.();
+      bulkTurn = undefined;
       return buffered;
     },
     send(value: string) {
@@ -120,7 +149,9 @@ async function connectionFixture(
     },
     close(code: number) {
       closes.push(code);
-      socket.onclose?.call(socket, new CloseEvent("close", { code }));
+      if (deliverClose) {
+        socket.onclose?.call(socket, new CloseEvent("close", { code }));
+      }
     },
     onmessage: null,
   } as unknown as WebSocket;
@@ -128,12 +159,19 @@ async function connectionFixture(
   const client = createIndex();
   let cursor = 0;
   return {
-    index,
-    connections,
     frames,
     closes,
     buffered(value: number) {
       buffered = value;
+    },
+    bulkTurn(value: number) {
+      buffered = value;
+      const turn = Promise.withResolvers<void>();
+      bulkTurn = turn.resolve;
+      return bounded("socket bulk turn", turn.promise);
+    },
+    holdCloseEvent() {
+      deliverClose = false;
     },
     async waitFrame(predicate: (frame: ServerFrame) => boolean) {
       const limit = AbortSignal.timeout(5_000);
@@ -179,11 +217,6 @@ async function connectionFixture(
       }
       cursor = frames.length;
       return client.get("test", metadata.id);
-    },
-    async close() {
-      connections.close();
-      await requests.coordinator.stop();
-      db.close();
     },
   };
 }
@@ -276,6 +309,233 @@ test("the legacy socket paces Inbox against bufferedAmount without moving view r
       ],
     );
     assertEquals(f.frames.filter((x) => x.t === "inbox.fragment"), []);
+  } finally {
+    await f.close();
+  }
+});
+
+const retainedScope = { kind: "projectTasks", project: "/p" } as const;
+
+function overflowInbox() {
+  let revision = 0, discovered: string[] = [];
+  const generation = "overflow-fixture";
+  const listeners = new Set<(frame: ServerFrame) => void>();
+  const listen: FrameSource["listen"] = (listener) => {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  };
+  const version = () => ({ generation, revision });
+  const source: FrameSource = {
+    listen,
+    openHydration: () => ({ listen }),
+    open: (view) => ({
+      listen,
+      inboxSnapshot: (_signal, publish) => {
+        const snapshot: ServerFrame = {
+          t: "inbox.snapshot",
+          ...version(),
+          epoch: view().epoch,
+          inbox: {
+            projects: [],
+            tasks: [],
+            seen: {},
+            finishes: {},
+            pathTemplates: [],
+            discovered,
+          },
+        };
+        publish([JSON.stringify(snapshot)]);
+        return Promise.resolve();
+      },
+    }),
+  };
+  return {
+    source,
+    version,
+    listeners,
+    publish(path: string) {
+      discovered = [path];
+      revision++;
+      const frame: Extract<ServerFrame, { t: "inbox.patch" }> = {
+        t: "inbox.patch",
+        ...version(),
+        from: revision - 1,
+        ops: [{ op: "discovery", directories: discovered }],
+      };
+      for (const listener of listeners) listener(frame);
+      return frame;
+    },
+  };
+}
+
+async function overflowHeldBulk(
+  peer: ReturnType<typeof attachPeer>,
+  inbox: ReturnType<typeof overflowInbox>,
+) {
+  const at = peer.frames.length;
+  const held = peer.bulkTurn(INBOX_PACKET_BYTES);
+  // Each patch is smaller than a packet; five accumulate past four packets.
+  const payload = "a".repeat(Math.floor(INBOX_PACKET_BYTES * 0.9));
+  for (let i = 1; i <= 5; i++) inbox.publish(`/overflow/${i}/${payload}`);
+  await held;
+  assertEquals(peer.frames.slice(at).filter(isInboxBulk), []);
+  assertEquals(peer.closes, []);
+  await peer.bulkTurn(0);
+  return `/overflow/5/${payload}`;
+}
+
+async function checkRetainedScope(
+  peer: ReturnType<typeof attachPeer>,
+  clientID: string,
+  validator?: string,
+) {
+  const welcome = await peer.waitFrame((frame) => frame.t === "welcome");
+  assert(welcome.t === "welcome");
+  assertEquals(welcome.hydration, 1);
+  const ref = {
+    id: crypto.randomUUID(),
+    key: crypto.randomUUID(),
+    clientID,
+    window: welcome.requests.window.id,
+  };
+  await peer.send({
+    t: "request",
+    ref,
+    method: "hydration.check",
+    params: { scopes: [{ scope: retainedScope, validator }] },
+  });
+  const reply = await peer.waitFrame((frame) =>
+    (frame.t === "request.result" || frame.t === "request.rejected") &&
+    frame.ref.key === ref.key
+  );
+  assert(
+    reply.t === "request.result" && reply.outcome.ok,
+    JSON.stringify(reply),
+  );
+  await peer.send({ t: "request.received", refs: [{ ref, seq: reply.seq }] });
+  return (reply.outcome.result as RpcResult<"hydration.check">).results[0];
+}
+
+test("scoped Inbox overflow retires the socket and reattachment checks the retained validator without a baseline", async () => {
+  const inbox = overflowInbox();
+  const f = await connectionFixture([inbox.source], {}, {
+    metadataCoverage: true,
+    listSessionMetadata: () =>
+      Promise.resolve({ rows: [], coverage: "proven" }),
+  });
+  const task = {
+    id: "kept",
+    directory: "/p",
+    name: "Kept",
+    order: 0,
+    sessions: [],
+  };
+  const row: HydrationRecord = {
+    kind: "task",
+    id: task.id,
+    instance: null,
+    updatedAt: 1,
+    value: { task },
+    memberships: [{ group: hydrationGroupKey(retainedScope), orderKey: "1" }],
+  };
+  const turns = new Set<() => void>();
+  let reads = 0;
+  const hydration = new InboxHydration({
+    rows: () => [row].values(),
+    record: () => {
+      reads++;
+      return row;
+    },
+    authority: () => "current",
+    cut: () => ({
+      inbox: inbox.version(),
+      indexRevision: f.index.rev,
+      summary: 0,
+    }),
+    schedule: (step) => {
+      turns.add(step);
+      return () => turns.delete(step);
+    },
+    sliceRows: 8,
+  });
+  const hello = { t: "hello", protocol: PROTOCOL_VERSION, hydration: 1 };
+  const clientID = crypto.randomUUID();
+  try {
+    f.rpc.register("hydration.check", {
+      execution: readExecution(() => ({ resource: "inbox-hydration" })),
+      params: parseHydrationCheck,
+      handler: (ctx, params) => hydration.check(params, ctx.execution?.signal),
+    });
+    await f.send(hello);
+    assertEquals(await checkRetainedScope(f, clientID), {
+      kind: "unconfirmed",
+      scope: retainedScope,
+    });
+    for (const turn of turns) {
+      turns.delete(turn);
+      turn();
+    }
+    const retained = await checkRetainedScope(f, clientID);
+    assert(retained.kind === "changed");
+    assertEquals(retained.page.rows.map((row) => row.id), [task.id]);
+    const before = reads;
+
+    // Dispose must release the scoped lease even before the transport's close event.
+    f.holdCloseEvent();
+    await overflowHeldBulk(f, inbox);
+    assertEquals(f.closes, [4001]);
+    assertEquals(inbox.listeners.size, 0);
+    assertEquals(f.frames.filter(isInboxBulk), []);
+
+    const next = f.attach();
+    await next.send(hello);
+    assertEquals(
+      await checkRetainedScope(next, clientID, retained.page.validator),
+      { kind: "unchanged", scope: retainedScope },
+    );
+    assertEquals(reads, before);
+    const delta = { ...inbox.publish("/later"), epoch: 1 };
+    assertEquals(await next.waitFrame(isInboxBulk), delta);
+    assertEquals(next.frames.filter(isInboxBulk), [delta]);
+    assertEquals(next.closes, []);
+  } finally {
+    hydration.close();
+    await f.close();
+  }
+});
+
+test("legacy Inbox overflow rebaselines and resumes deltas on the same socket", async () => {
+  const inbox = overflowInbox();
+  const f = await connectionFixture([inbox.source]);
+  try {
+    await f.send({ t: "hello", protocol: PROTOCOL_VERSION });
+    const welcome = await f.waitFrame((frame) => frame.t === "welcome");
+    assert(welcome.t === "welcome");
+    assertEquals(welcome.hydration, undefined);
+    await f.waitFrame((frame) => frame.t === "view.ready");
+    const baseline = f.frames.find(isInboxBulk);
+    assert(baseline?.t === "inbox.snapshot");
+    assertEquals(baseline.revision, 0);
+
+    const latest = await overflowHeldBulk(f, inbox);
+    const recovered = {
+      ...baseline,
+      revision: 5,
+      inbox: { ...baseline.inbox, discovered: [latest] },
+    };
+    assertEquals(
+      await f.waitFrame((frame) =>
+        frame.t === "inbox.snapshot" && frame.revision === 5
+      ),
+      recovered,
+    );
+    const delta = { ...inbox.publish("/later"), epoch: 1 };
+    assertEquals(
+      await f.waitFrame((frame) => frame.t === "inbox.patch"),
+      delta,
+    );
+    assertEquals(f.frames.filter(isInboxBulk), [baseline, recovered, delta]);
+    assertEquals(f.closes, []);
   } finally {
     await f.close();
   }

@@ -531,17 +531,26 @@ export class Connections {
     }
     const open = () => ws.readyState === WebSocket.OPEN;
     const policy = this.requests.policy;
+    const retire = (reason: string) => {
+      try {
+        ws.close(4001, reason);
+      } finally {
+        dispose();
+      }
+    };
+    const recoverInbox = () => {
+      // Scoped peers have no Inbox baseline to cover the dropped suffix.
+      if (c.hydration === 1) retire("Inbox delivery overflow");
+      else void snapshots(true);
+    };
     const inbox = new InboxDelivery({
       wake: () => c.outbox.bulkAvailable(),
-      rebaseline: () => void snapshots(true),
+      rebaseline: recoverInbox,
       watchCredit: () => {
-        const timer = setTimeout(() => {
-          try {
-            ws.close(4001, "Inbox credit unavailable");
-          } finally {
-            dispose();
-          }
-        }, policy.silencems);
+        const timer = setTimeout(
+          () => retire("Inbox credit unavailable"),
+          policy.silencems,
+        );
         return () => clearTimeout(timer);
       },
     });
@@ -682,11 +691,7 @@ export class Connections {
         );
         // The baseline is incomplete. Retire its leases and let the client
         // reconnect through its ordinary recovery path, never acknowledge it.
-        try {
-          ws.close(4001, "View snapshot unavailable");
-        } finally {
-          dispose();
-        }
+        retire("View snapshot unavailable");
       }
     };
     let selectionGeneration = 0;
