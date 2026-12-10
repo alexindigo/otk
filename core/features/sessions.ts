@@ -123,17 +123,17 @@ export function register(
       }
       return [...new Set(p.ids)] as string[];
     },
-    handler: async (ctx, ids) => {
-      const rows = await ctx.sessionReads.identities(
-        ids,
-        ctx.execution?.signal ?? ctx.request?.signal,
-      );
+    handler: async function readIdentities(ctx, ids) {
+      const signal = ctx.execution?.signal ?? ctx.request?.signal;
+      const priority = ctx.execution?.admission === "background"
+        ? "background"
+        : "user";
+      function read(keys: readonly string[]) {
+        return ctx.sessionReads.identities(keys, signal, priority);
+      }
+      const rows = await read(ids);
       if (!hierarchy) return rows;
-      await hierarchy.prepare(
-        rows,
-        ctx.sessionReads.identities,
-        ctx.execution?.signal ?? ctx.request?.signal,
-      );
+      await hierarchy.prepare(rows, read, signal);
       return rows.map((row) => ({
         ...row,
         hierarchy: hierarchy.node(row.id),

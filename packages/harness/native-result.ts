@@ -45,6 +45,26 @@ export class NativeResultHandoff {
     return true;
   }
 
+  /** A scalar fill has no authority to replace another publisher's row. */
+  async fillMetadata(
+    row: SessionMetadata,
+    publish = (entry: SessionMetadata, current: () => boolean): void =>
+      this.sink?.indexUpsert(entry, current),
+  ): Promise<boolean> {
+    if (!this.current()) return false;
+    if (this.index.getMetadata(row.id)) return true;
+    const admitted = await this.admitMetadata(row);
+    if (!this.current()) return false;
+    // Ownership acknowledgement may have let a live row or tombstone overtake
+    // this result. The same guard covers deferred installation by the sink.
+    if (this.index.getMetadata(row.id)) return true;
+    if (!admitted) return false;
+    const vacant = () => this.current() && !this.index.getMetadata(row.id);
+    publish(row, vacant);
+    await this.joinPublication();
+    return this.current();
+  }
+
   async joinPublication(): Promise<void> {
     if (!this.current()) return;
     const retained = this.sink?.joinPublication?.(this.current);

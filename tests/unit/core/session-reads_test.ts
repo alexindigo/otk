@@ -6,10 +6,13 @@ import { RequestFailure } from "@otk/client";
 import { type Harness, HarnessError, type HarnessSink } from "@otk/harness";
 import type { IndexMetadata, RpcResult, SessionListPage } from "@otk/protocol";
 import { startApplication } from "../../../application.ts";
+import { register as registerSessions } from "../../../core/features/sessions.ts";
 import { InstanceRegistry } from "../../../core/instances.ts";
 import { startInstance } from "../../../core/service.ts";
+import { SessionHierarchy } from "../../../core/index/session-hierarchy.ts";
 import { SessionReads } from "../../../core/index/session-reads.ts";
 import { ExecutionFailure } from "../../../core/requests/failures.ts";
+import { RpcRegistry } from "../../../core/ws/registry.ts";
 import { fixturePage } from "../../support/message-pages.ts";
 import { test } from "../../support/resources.ts";
 import { WsClient } from "../../support/ws-client.ts";
@@ -142,6 +145,74 @@ async function socket(port: number) {
   await client.connect();
   return client;
 }
+
+test("sessions.identities preserves admission through every ancestor lookup", async function identityAncestryAdmission() {
+  const root = row("root", 1);
+  const parent = row("parent", 2, root.id);
+  const child = row("child", 3, parent.id);
+  const host = backend("host", [root, parent, child]);
+  const rpc = new RpcRegistry(host.harness, undefined);
+  const hierarchy = new SessionHierarchy();
+  registerSessions(rpc, host.harness, undefined, undefined, hierarchy);
+  const calls: unknown[] = [];
+  const identities = host.harness.core.identities;
+  host.harness.core.identities = (keys, signal, priority) => {
+    calls.push({ keys, signal, priority });
+    return identities(keys, signal);
+  };
+  const signal = new AbortController().signal;
+  for (const admission of [undefined, "interactive", "background"] as const) {
+    hierarchy.reset([]);
+    calls.length = 0;
+    const prepared = rpc.prepare("sessions.identities", { ids: [child.id] });
+    const rows = await prepared.run(
+      admission && {
+        admission,
+        signal,
+        key: { clientID: "client", key: "identity", window: "window" },
+        progress() {},
+        beforeEffect: () => Promise.resolve(),
+        checkpoint: () => Promise.resolve(),
+        local() {
+          throw new Error("Unexpected local write");
+        },
+      },
+      { id: "identity", signal, defer() {} },
+    ) as RpcResult<"sessions.identities">;
+    assertEquals(rows[0]?.hierarchy?.rootID, root.id);
+    const priority = admission === "background" ? "background" : "user";
+    assertEquals(
+      calls,
+      [child, parent, root].map(({ id }) => ({ keys: [id], signal, priority })),
+    );
+  }
+});
+
+test("guarded identities forward independent priorities", async function guardedIdentityAdmission() {
+  const child = row("child", 1);
+  const host = backend("host", [child]);
+  const calls: unknown[] = [];
+  const identities = host.harness.core.identities;
+  host.harness.core.identities = (keys, signal, priority = "user") => {
+    calls.push({ keys, signal, priority });
+    return identities(keys, signal);
+  };
+  const reads = new SessionReads(() => ({ core: host.harness.core }));
+  const bound = reads.for(host);
+  const signal = new AbortController().signal;
+  const results = await Promise.all([
+    bound.identities([child.id], signal, "background"),
+    bound.identities([child.id], signal),
+  ]);
+  assertEquals(results.map((rows) => rows.map(({ id }) => id)), [
+    [child.id],
+    [child.id],
+  ]);
+  assertEquals(calls, [
+    { keys: [child.id], signal, priority: "background" },
+    { keys: [child.id], signal, priority: "user" },
+  ]);
+});
 
 test("native absence settles with history pending; a partial lookup stays unconfirmed and resolves later", async function distinguishNativeAbsence() {
   const db = new OtkDb(await fixture(), [heldTranscriptsMigrations], {

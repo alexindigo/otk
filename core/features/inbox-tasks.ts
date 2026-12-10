@@ -6,13 +6,14 @@ import {
   type TaskRecord,
   type ViewLease,
 } from "@otk/protocol";
-import { HarnessError } from "@otk/harness";
+import { HarnessError, isSessionNotFound } from "@otk/harness";
 import type { RequestRecord, Seen, Tasks } from "@otk/store";
 import type { IndexStore } from "../index/store.ts";
 import type {
   LocalCommand,
   LocalCommandResult,
 } from "../requests/durable-repository.ts";
+import { ExecutionFailure } from "../requests/failures.ts";
 import {
   localExecution,
   localResultExecution,
@@ -95,6 +96,28 @@ export function registerInboxTasks(
     return publishedTaskDestination(id);
   }
 
+  async function acquireDestinationMetadata(
+    ctx: RpcContext,
+    id: string,
+  ): Promise<boolean> {
+    const signal = ctx.execution?.signal ?? ctx.request?.signal;
+    signal?.throwIfAborted();
+    try {
+      const ready = ctx.sessionReads.getSession(id, signal, "destination");
+      await (ctx.execution?.wait?.(ready) ?? ready);
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (
+        isSessionNotFound(error) ||
+        error instanceof ExecutionFailure &&
+          error.failure.code === "session.missing"
+      ) return false;
+      throw error;
+    }
+    signal?.throwIfAborted();
+    return true;
+  }
+
   function publishedTaskDestination(id: string): TaskDestination | null {
     const hierarchy = o.index.hierarchy;
     const node = hierarchy.node(id), directory = hierarchy.directory(id);
@@ -173,7 +196,15 @@ export function registerInboxTasks(
   rpc.register("tasks.destination", {
     execution: readExecution((id: string) => ({ sessionID: id }), true),
     params: (p) => sessionID(p)!,
-    handler: (ctx, id) => taskDestination(ctx, id),
+    handler: async (ctx, id) => {
+      const destination = await taskDestination(ctx, id);
+      if (!destination || destination.deleted || o.index.getMetadata(id)) {
+        return destination;
+      }
+      const live = await acquireDestinationMetadata(ctx, id);
+      const current = publishedTaskDestination(id);
+      return live || current?.deleted ? current : null;
+    },
   });
   rpc.register("tasks.select", {
     execution: readExecution((p: { id: string }) => ({ resource: p.id }), true),
@@ -183,6 +214,7 @@ export function registerInboxTasks(
     }),
     handler: async (ctx, { id, preferred }) => {
       const attempted = new Set<string>();
+      const metadata = new Map<string, boolean>();
       for (;;) {
         const task = o.tasks.get(id);
         if (!task || task.closed) return null;
@@ -194,15 +226,22 @@ export function registerInboxTasks(
           ...o.index.hierarchy.members(id),
         ]);
         let pending: string | undefined;
+        let selected: string | undefined;
         for (const key of keys) {
-          if (!key || !opened?.has(key)) continue;
+          if (!key || !opened?.has(key) || metadata.get(key) === false) {
+            continue;
+          }
           const destination = publishedTaskDestination(key);
           const member = destination?.hierarchy.membership;
           if (
             destination && !destination.deleted &&
             member?.kind === "assigned" && member.taskID === id
           ) {
-            return { task, sessionID: key, destination };
+            if (o.index.getMetadata(key) || metadata.has(key)) {
+              return { task, sessionID: key, destination };
+            }
+            selected = key;
+            break;
           }
           if (
             !attempted.has(key) && !destination?.deleted &&
@@ -212,11 +251,17 @@ export function registerInboxTasks(
             break;
           }
         }
-        if (!pending) return { task };
-        attempted.add(pending);
-        // Identity reads can race a membership write. Re-read the current
+        if (selected) {
+          metadata.set(
+            selected,
+            await acquireDestinationMetadata(ctx, selected),
+          );
+        } else if (pending) {
+          attempted.add(pending);
+          await prepareTaskHierarchy(ctx, o.index, pending);
+        } else return { task };
+        // Native reads can race a membership write. Re-read the current
         // task and its ordered members after each await, never a stale pair.
-        await taskDestination(ctx, pending);
       }
     },
   });

@@ -190,6 +190,7 @@ export interface SessionIdentity {
   projectID?: string;
   parentID?: string;
 }
+export type SessionIdentityPriority = "user" | "background";
 export interface HarnessCore {
   readonly kind: string;
   readonly version: string;
@@ -212,14 +213,16 @@ export interface HarnessCore {
   /** A successful keyed identity read covers every requested key on the
    * current native source. Partial/unavailable reads must fail, not omit. */
   readonly completeIdentityLookup?: true;
+  /** Identity reads default to user priority unless their owner is background. */
   identities(
     ids: readonly string[],
     signal?: AbortSignal,
+    priority?: SessionIdentityPriority,
   ): Promise<SessionIdentity[]>;
   getSession(
     id: string,
     signal?: AbortSignal,
-    purpose?: "send",
+    purpose?: "send" | "destination",
   ): Promise<ContentSession>;
   listSessions(
     input: import("@otk/protocol").SessionListInput,

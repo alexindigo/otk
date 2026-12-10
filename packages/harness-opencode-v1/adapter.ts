@@ -468,16 +468,19 @@ export class OpencodeV1Adapter implements Harness {
     });
     const directory = sessionDirectory(
       (id) => this.#directory(id),
-      (id, signal) =>
+      (id, signal, priority) =>
         this.client.json<Session>(
           `/session/${encodeURIComponent(ids.decode(id))}`,
-          { lane: "interactive", signal },
+          {
+            lane: priority === "background" ? "background" : "interactive",
+            signal,
+          },
         ),
       digest
-        ? (wanted, signal) =>
+        ? (wanted, signal, priority = "user") =>
           digest.read("identity.batch", { ids: [...wanted] }, {
             owner: `identity:${crypto.randomUUID()}`,
-            priority: "user",
+            priority,
             signal,
           })
         : undefined,
@@ -616,6 +619,7 @@ export class OpencodeV1Adapter implements Harness {
         handoff.requireCurrent();
         return value;
       },
+      (id, signal) => this.#destinationSession(id, signal),
     );
     const listMessages = this.core.listMessages.bind(this.core);
     this.core.listMessages = async (id, input, signal) => {
@@ -1053,6 +1057,27 @@ export class OpencodeV1Adapter implements Harness {
     );
     this.capabilities = registry.capabilities;
   }
+  async #destinationSession(id: string, signal?: AbortSignal) {
+    const native = ids.decode(id);
+    const handoff = this.#nativeResult(signal);
+    const raw = await this.client.json<Session>(
+      `/session/${encodeURIComponent(native)}`,
+      { lane: "interactive", signal },
+    );
+    signal?.throwIfAborted();
+    if (raw.id !== native) throw new Error("Native identity mismatch");
+    const accepted = await handoff.fillMetadata(mapIndex(raw));
+    signal?.throwIfAborted();
+    handoff.requireCurrent();
+    if (!accepted) {
+      throw new OperationFailure(
+        "unavailable",
+        "session.unconfirmed",
+        undefined,
+      );
+    }
+    return mapSession(raw);
+  }
   #nativeResult(
     signal?: AbortSignal,
     wait?: import("@otk/protocol").OperationContext["wait"],
@@ -1088,8 +1113,9 @@ export class OpencodeV1Adapter implements Harness {
         this.#index.reset(entries);
         sink.indexReset(entries);
       },
-      indexUpsert: (entry) => {
-        this.#index.upsert(entry);
+      indexUpsert: (entry, current) => {
+        if (current && !current()) return;
+        this.#index.upsert(entry, current);
         sink.indexUpsert(entry);
       },
       indexRemove: (id) => {
@@ -1216,7 +1242,8 @@ export class OpencodeV1Adapter implements Harness {
     };
     return connectionPublication({
       ...this.#target,
-      indexUpsert: (entry) => this.#target.indexUpsert(evidence(entry)),
+      indexUpsert: (entry, current) =>
+        this.#target.indexUpsert(evidence(entry), current),
       indexReset: (entries) => this.#target.indexReset(entries.map(evidence)),
       content: (id, event) => {
         if (event.op === "part.blocks") {

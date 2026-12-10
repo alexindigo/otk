@@ -665,12 +665,12 @@ export class OpencodeV2ServerAdapter implements Harness {
       hydrate: (keys, signal = new AbortController().signal) =>
         this.#hydrate(keys, signal),
       completeIdentityLookup: true,
-      identities: async (keys, signal) => {
+      identities: async (keys, signal, priority = "user") => {
         keys.forEach(ids.decode);
         if (digest) {
           return await digest.read("identity.batch", { ids: [...keys] }, {
             owner: `identity:${crypto.randomUUID()}`,
-            priority: "user",
+            priority,
             signal,
           });
         }
@@ -687,7 +687,7 @@ export class OpencodeV2ServerAdapter implements Harness {
                   sessionID: native,
                 }, { signal }),
               signal,
-              "interactive",
+              priority === "background" ? "background" : "interactive",
             );
             signal?.throwIfAborted();
             if (raw.id !== native) throw new Error("Native identity mismatch");
@@ -705,6 +705,9 @@ export class OpencodeV2ServerAdapter implements Harness {
       },
       getSession: async (id, signal, purpose) => {
         const native = ids.decode(id);
+        if (purpose === "destination") {
+          return await this.#destinationSession(native, signal);
+        }
         if (purpose === "send") {
           const client = this.stream.client;
           const raw = await client.read(
@@ -849,6 +852,31 @@ export class OpencodeV2ServerAdapter implements Harness {
       },
     };
   }
+  async #destinationSession(native: string, signal?: AbortSignal) {
+    const client = this.stream.readClient;
+    const handoff = this.#nativeResult(client.signal, undefined, signal);
+    const raw = await client.read(
+      (api) => api.session.get({ sessionID: native }, { signal }),
+      signal,
+      "interactive",
+    );
+    signal?.throwIfAborted();
+    if (raw.id !== native) throw new Error("Native identity mismatch");
+    const accepted = await handoff.fillMetadata(
+      metadata(raw),
+      (row, current) => this.#publishMetadata(row, current),
+    );
+    signal?.throwIfAborted();
+    handoff.requireCurrent();
+    if (!accepted) {
+      throw new OperationFailure(
+        "unavailable",
+        "session.unconfirmed",
+        undefined,
+      );
+    }
+    return session(raw);
+  }
   #nativeResult(
     signal?: AbortSignal,
     operation?: OperationContext,
@@ -984,8 +1012,8 @@ export class OpencodeV2ServerAdapter implements Harness {
     }
   }
   #publishMetadata(entry: SessionMetadata, current?: () => boolean): void {
-    if (!this.#sink) return;
-    if (!this.#sink.index) this.#index.upsertMetadata(entry);
+    if (!this.#sink || current && !current()) return;
+    if (!this.#sink.index) this.#index.upsertMetadata(entry, current);
     this.#sink.indexUpsert(entry, current);
   }
   /** Delivery is the digest store's durable fact. A published entry carries
