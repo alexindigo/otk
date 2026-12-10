@@ -142,6 +142,9 @@ test.describe("independent enrichment", () => {
       sessionID: a.nativeID,
     });
     const v2 = info.project.name === "oc-2.2.6";
+    const historyOrder = async () =>
+      (await state.observe<{ transport: { historyOrder: string[] } }>())
+        .transport.historyOrder;
     await state.queue(["A terminal source stays complete."]);
     await promptBox(page).fill(
       "Complete A before its optional clock",
@@ -157,11 +160,26 @@ test.describe("independent enrichment", () => {
         "data-status",
         "idle",
       );
-    } else {await expect.poll(async () =>
+      await state.controller.call("scenario", {
+        lease: state.lease.lease,
+        action: "check-assistant-history",
+        sessionID: b.nativeID,
+      });
+      await expect.poll(historyOrder).toEqual(["a-point-ingress"]);
+    } else {
+      await expect.poll(async () =>
         (await state.observe<{ transport: { entered: boolean } }>()).transport
           .entered
-      ).toBe(true);}
+      ).toBe(true);
+    }
     const heldAt = performance.now();
+    if (!v2) {
+      await state.controller.call("scenario", {
+        lease: state.lease.lease,
+        action: "replay-assistant-clock",
+        sessionID: a.nativeID,
+      });
+    }
     await state.controller.call("queueScript", {
       lease: state.lease.lease,
       chunks: ["B source is visible while A waits."],
@@ -176,10 +194,19 @@ test.describe("independent enrichment", () => {
       "Show B and ask for its permission",
     );
     await second.getByRole("button", { name: "Send", exact: true }).click();
-    await expect(second.locator(`[data-session="${b.id}"]`)).toHaveAttribute(
-      "data-status",
-      "busy",
-    );
+    try {
+      await expect(second.locator(`[data-session="${b.id}"]`)).toHaveAttribute(
+        "data-status",
+        "busy",
+      );
+    } finally {
+      if (v2) {
+        await info.attach("native-order-at-busy-assertion", {
+          body: JSON.stringify(await historyOrder()),
+          contentType: "application/json",
+        });
+      }
+    }
     // Native can publish either a generic summary or structured shell detail.
     // Both must show the exact command in B's pending-permission surface.
     const command = second.getByRole("region", { name: "Pending permission" })
@@ -188,6 +215,12 @@ test.describe("independent enrichment", () => {
       "B source is visible while A waits.",
     );
     await expect(command).toBeVisible();
+    const nextStartedWhileHeld = [
+      "a-point-ingress",
+      "b-prompt-ingress",
+      "b-execution-started",
+    ];
+    if (v2) expect(await historyOrder()).toEqual(nextStartedWhileHeld);
     await expect(page.locator("[data-role=assistant] .otk-text")).toHaveText(
       "A terminal source stays complete.",
     );
@@ -259,6 +292,13 @@ test.describe("independent enrichment", () => {
       lease: state.lease.lease,
       action: "release",
     });
+    if (v2) {
+      await expect.poll(historyOrder).toEqual([
+        ...nextStartedWhileHeld,
+        "a-point-release",
+        "a-point-complete",
+      ]);
+    }
     await page.locator('[data-message-command="reply.copy"]').click();
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText()))
       .toBe("A terminal source stays complete.");
@@ -283,6 +323,7 @@ test.describe("independent enrichment", () => {
       body: JSON.stringify({
         heldMs: performance.now() - heldAt,
         paintedMs,
+        ...(v2 ? { historyOrder: await historyOrder() } : {}),
         transport,
       }),
       contentType: "application/json",

@@ -250,6 +250,8 @@ export interface Commands {
       | "permission-grace-handoff"
       | "permission-grace-release"
       | "hold"
+      | "check-assistant-history"
+      | "replay-assistant-clock"
       | "release"
       | "freeze"
       | "thaw"
@@ -557,7 +559,9 @@ export function request(value: unknown): ControlRequest {
         }
         break;
       }
-      keys(p, ["lease", "action", "sessionID", "target"]);
+      if (p.action === "replay-assistant-clock") {
+        keys(p, ["lease", "action", "sessionID"]);
+      } else keys(p, ["lease", "action", "sessionID", "target"]);
       if (
         p.target !== undefined &&
         ![
@@ -596,6 +600,8 @@ export function request(value: unknown): ControlRequest {
       if (
         ![
           "hold",
+          "check-assistant-history",
+          "replay-assistant-clock",
           "seed-orphaned-job",
           "permission-grace-before",
           "permission-grace-settled",
@@ -617,7 +623,7 @@ export function request(value: unknown): ControlRequest {
         ]
           .includes(String(p.action))
       ) throw new Error("Unknown scenario action");
-      if (p.sessionID !== undefined) {
+      if (p.sessionID !== undefined || p.action === "replay-assistant-clock") {
         text(p.sessionID);
         if (!/^(?:ses_[a-zA-Z0-9]+|tstv1-[a-zA-Z0-9-]+)$/.test(p.sessionID)) {
           throw new Error("Invalid native scenario session");

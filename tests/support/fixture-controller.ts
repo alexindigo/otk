@@ -307,6 +307,7 @@ try {
       firstTurn = undefined;
       secondaryDirectory = undefined;
     };
+    const terminating = new AbortController();
     const dispatch = async (frame: ControlRequest): Promise<unknown> => {
       if (
         frame.command === "start" &&
@@ -1214,7 +1215,7 @@ try {
             await recordOwnership();
           }
           return null;
-        case "scenario":
+        case "scenario": {
           if (
             frame.params.action === "render-end" &&
             profile === "messages-render-stability"
@@ -1454,14 +1455,34 @@ try {
             });
             return null;
           }
+          const action = frame.params.action;
+          const target = frame.params.target ?? frame.params.sessionID;
+          if (action === "replay-assistant-clock") {
+            if (!("replayAssistantClock" in transport)) {
+              throw new Error("Scenario does not own the assistant clock hold");
+            }
+            await transport.replayAssistantClock(
+              frame.params.sessionID,
+              terminating.signal,
+            );
+            return null;
+          }
+          if (action === "check-assistant-history") {
+            if (!("checkAssistantHistory" in transport)) {
+              throw new Error(
+                "Scenario does not own the assistant history hold",
+              );
+            }
+            transport.checkAssistantHistory(target);
+            return null;
+          }
           if (
-            !["hold", "release", "freeze", "thaw"].includes(frame.params.action)
+            action !== "hold" && action !== "release" && action !== "freeze" &&
+            action !== "thaw"
           ) throw new Error("Action outside native transport scenario");
-          transport.control(
-            frame.params.action as "hold" | "release" | "freeze" | "thaw",
-            frame.params.target ?? frame.params.sessionID,
-          );
+          transport.control(action, target);
           return null;
+        }
         case "materializeSnapshot": {
           if (profile !== "isolated") {
             throw new Error(
@@ -1535,6 +1556,7 @@ try {
     let signalled = false;
     const terminate = () => {
       signalled = true;
+      terminating.abort();
       void reader.cancel();
     };
     Deno.addSignalListener("SIGTERM", terminate);

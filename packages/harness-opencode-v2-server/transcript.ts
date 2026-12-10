@@ -6,6 +6,7 @@ import {
 } from "@otk/harness";
 import type {
   DigestPort,
+  ProviderReadOptions,
   TranscriptIngress,
   TranscriptObservation,
 } from "@otk/harness";
@@ -103,6 +104,14 @@ interface Baseline {
   source?: string;
   presentation?: import("@otk/protocol").ContentSession;
   notices?: import("@otk/protocol").PublicFailure[];
+}
+
+function historyReadOptions(
+  id: string,
+  signal: AbortSignal,
+): ProviderReadOptions {
+  // Interactive digest turns promote background native I/O to interactive.
+  return { owner: `v2-history:${id}`, priority: "background", signal };
 }
 
 /** A current composer sends against the actual native session, not a historical
@@ -485,11 +494,7 @@ export class Transcript {
             ? await this.options.digest.read("opcv2.transcript.head", {
               sessionID: id,
               cutoff,
-            }, {
-              owner: `v2-history:${id}`,
-              priority: "user",
-              signal,
-            })
+            }, historyReadOptions(id, signal))
             : null;
           let last: NativeMessage | undefined;
           if (!head) {
@@ -498,6 +503,8 @@ export class Transcript {
               1,
               cutoff ? nativeCursor(cutoff) : undefined,
               signal,
+              undefined,
+              "history",
             )).items.at(-1);
             head = last ? { id: last.id } : null;
           }
@@ -523,6 +530,7 @@ export class Transcript {
               sessionID: id,
               messages: rows.map((r) => r.id),
               cutoff,
+              purpose: "history",
             }, signal);
             signal.throwIfAborted();
             this.#acceptFacts(baseline, facts);
@@ -576,7 +584,7 @@ export class Transcript {
                     sessionID: id,
                     cutoff,
                     messageID: point,
-                  }, { owner: `v2-history:${id}`, priority: "user", signal });
+                  }, historyReadOptions(id, signal));
                 if (defer(point)) continue;
                 if (
                   current?.id === point && current.seq === checkpoint.seq &&
@@ -590,7 +598,7 @@ export class Transcript {
               await publish([
                 last?.id === point
                   ? last
-                  : await this.reader.get(id, point, signal),
+                  : await this.reader.get(id, point, signal, "history"),
               ]);
             }
           } catch (error) {
@@ -614,6 +622,8 @@ export class Transcript {
                 SCAN_ROWS,
                 cursor,
                 signal,
+                undefined,
+                "history",
               );
               const at = page.items.findIndex((r) => r.id === anchor);
               await publish(at < 0 ? page.items : page.items.slice(at + 1));
@@ -630,7 +640,12 @@ export class Transcript {
           } else if (scan && anchor && anchor !== head.id) {
             let cursor: string | undefined = nativeForwardCursor(anchor);
             do {
-              const page = await this.reader.forward(id, cursor, signal);
+              const page = await this.reader.forward(
+                id,
+                cursor,
+                signal,
+                "history",
+              );
               const end = page.items.findIndex((r) => r.id === head.id);
               // Seal only the head observed above. Later native appends belong to
               // the next check; staged reverts never acquire their hidden suffix.
@@ -997,11 +1012,14 @@ export class Transcript {
   ): Promise<TranscriptFacts> {
     if (this.options.facts) return await this.options.facts(input, signal);
     if (this.options.digest) {
-      return await this.options.digest.read("opcv2.transcript", input, {
-        owner: `v2-transcript:${input.sessionID}`,
-        priority: "user",
-        signal,
-      });
+      const options: ProviderReadOptions = input.purpose === "history"
+        ? historyReadOptions(input.sessionID, signal)
+        : {
+          owner: `v2-transcript:${input.sessionID}`,
+          priority: "user",
+          signal,
+        };
+      return await this.options.digest.read("opcv2.transcript", input, options);
     }
     return await new TranscriptReads(reader, () => undefined).facts(
       input,
@@ -1791,7 +1809,7 @@ export class Transcript {
             id,
             cutoff,
             signal,
-            foreground,
+            foreground ? "foreground" : undefined,
             nativeLimit,
           )
           : await this.reader.page(
@@ -1800,7 +1818,7 @@ export class Transcript {
             native,
             signal,
             undefined,
-            foreground,
+            foreground ? "foreground" : undefined,
           ));
       signal.throwIfAborted();
       // Source order and real-user anchoring are scalar metadata. Native control

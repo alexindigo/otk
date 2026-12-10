@@ -1955,11 +1955,12 @@ export class OpencodeV2ServerAdapter implements Harness {
       if (!current()) return;
       if (terminalEdge || metadataEdge && (replay || !prior)) {
         try {
+          // The serial event path cannot wait behind optional history I/O.
           proven = await client.read(
             (api) =>
               api.session.get({ sessionID: ids.decode(indexID) }, { signal }),
             signal,
-            "background",
+            "control",
           );
         } catch (error) {
           if (!(error instanceof V2MissingSession)) throw error;
@@ -2298,7 +2299,7 @@ export class OpencodeV2ServerAdapter implements Harness {
         value: client.read(
           (api) => api.session.active({ signal }),
           signal,
-          "background",
+          "control",
         ),
       };
     }
@@ -2405,7 +2406,7 @@ export class OpencodeV2ServerAdapter implements Harness {
     const raw = proven ?? await client.read(
       (api) => api.session.get({ sessionID: sid }, { signal }),
       signal,
-      "background",
+      "control",
     );
     signal.throwIfAborted();
     const live = () =>

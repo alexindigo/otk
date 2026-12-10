@@ -35,7 +35,12 @@ import {
   toolProgress,
   toolScalarSQL,
 } from "./tool-interpretation.ts";
-import { type Messages, type NativeMessage, SCAN_ROWS } from "./messages.ts";
+import {
+  type MessageReadPurpose,
+  type Messages,
+  type NativeMessage,
+  SCAN_ROWS,
+} from "./messages.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { timingEvidence } from "./turn-timing.ts";
 
@@ -69,6 +74,7 @@ export interface TranscriptInput {
   messages: string[];
   cutoff?: string;
   foreground?: boolean;
+  purpose?: "history";
 }
 export interface PrefetchInput extends TranscriptInput {
   before: string;
@@ -520,7 +526,7 @@ export class TranscriptReads {
     consume: (
       rows: ScalarMessage[],
     ) => boolean | void | Promise<boolean | void>,
-    foreground = false,
+    purpose?: MessageReadPurpose,
   ): Promise<void> {
     let before: number | undefined, cursor: string | undefined, order = 0;
     do {
@@ -537,7 +543,7 @@ export class TranscriptReads {
           cursor,
           signal,
           undefined,
-          foreground,
+          purpose,
         );
         cursor = page.next;
         rows = [...page.items].reverse().map((raw) =>
@@ -580,7 +586,7 @@ export class TranscriptReads {
         !wanted.size &&
         chunk.some((row) => row.type === "user" && row.seq <= oldest)
       ) return false;
-    }, input.foreground);
+    }, input.purpose ?? (input.foreground ? "foreground" : undefined));
     return {
       ...factsFrom(
         rows.sort((a, b) => a.seq - b.seq),
