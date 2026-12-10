@@ -444,6 +444,7 @@ export function createTranscript(
     signal: AbortSignal,
     retryRecovery = false,
     reading: () => void = () => {},
+    streamedSuperseded?: (value: TranscriptSuperseded) => void,
   ) => {
     const deadline = AbortSignal.timeout(75_000);
     const requestSignal = AbortSignal.any([signal, deadline]);
@@ -485,8 +486,7 @@ export function createTranscript(
             return;
           }
           if (isTranscriptSuperseded(page)) {
-            if (request.streamed) reconcileSuperseded(page);
-            else early.resolve(page);
+            return page;
           } else if (!request.streamed) {
             early.resolve({ kind: "current", value: page });
           } else {
@@ -502,6 +502,16 @@ export function createTranscript(
       (previous?.signal === signal && previous.waitingForCoverage()
         ? previous.done.then(admit)
         : admit())
+        .then((outcome) => {
+          // A terminal RPC result can wake its consumer only after admission
+          // has been returned. Streamed bodies still paint inside the permit.
+          if (!outcome) return;
+          if (outcome.kind === "superseded" && pending?.streamed) {
+            if (boundaryRead === pending && !pending.signal.aborted) {
+              streamedSuperseded?.(outcome);
+            }
+          } else early.resolve(outcome);
+        })
         .catch((error) => {
           const cause = deadline.aborted && !signal.aborted
             ? new Error(
@@ -867,9 +877,7 @@ export function createTranscript(
   // It is not a metadata read, page or content clock.
   let creation = false;
   let creationHasMessage = false;
-  let authority: TranscriptVersion | undefined,
-    minimum: TranscriptVersion | undefined;
-  let minimumOwner: TranscriptOwnerKey | undefined;
+  let authority: TranscriptVersion | undefined;
   function readOwner(instanceID?: string): TranscriptOwnerKey {
     return {
       sessionID: target.sessionID,
@@ -878,28 +886,79 @@ export function createTranscript(
     };
   }
   let nativeConnected = true;
-  let requestedWitness: TranscriptReadWitness | undefined;
-  let scheduledWitness: TranscriptReadWitness | undefined;
+  // Observation is a scheduling floor, not permission to paint. Each admitted
+  // boundary captures its own witness and never rewrites it from later events.
+  let observedWitness: TranscriptReadWitness | undefined;
+  let scheduledWake: { request: number } | undefined;
+
+  function witnessOwner(): TranscriptOwnerKey {
+    const key = readOwner(state.info?.owner);
+    return key.instanceID !== undefined ? key : observedWitness?.owner ?? key;
+  }
+
+  function witnessVersionOrder(
+    value: TranscriptReadWitness,
+    previous: TranscriptReadWitness,
+  ): number | undefined {
+    return compareOwnedTranscriptVersion(
+      value.owner,
+      value.version,
+      previous.owner,
+      previous.version,
+    );
+  }
 
   function witnessAdvanced(
     value: TranscriptReadWitness,
     previous?: TranscriptReadWitness,
   ): boolean {
     if (!previous) return true;
-    const order = compareOwnedTranscriptVersion(
-      value.owner,
-      value.version,
-      previous.owner,
-      previous.version,
-    );
+    const order = witnessVersionOrder(value, previous);
     return order === undefined || order > 0 || order === 0 && !!value.clock &&
         !!previous.clock && (value.clock.epoch !== previous.clock.epoch ||
           value.clock.seq > previous.clock.seq);
   }
 
+  function readWitness(): TranscriptReadWitness | undefined {
+    const accepted = authority && lastClock && {
+      owner: readOwner(state.info?.owner),
+      version: authority,
+      clock: lastClock,
+    };
+    const observed = observedWitness;
+    if (!observed) return accepted;
+    if (!accepted || witnessVersionOrder(accepted, observed) === undefined) {
+      return observed;
+    }
+    if (
+      !observed.clock || observed.clock.epoch === accepted.clock.epoch &&
+        observed.clock.seq < accepted.clock.seq
+    ) {
+      return { ...observed, clock: accepted.clock };
+    }
+    return observed;
+  }
+
+  function observeWitness(value: TranscriptReadWitness): boolean {
+    const known = readWitness();
+    const previous = observedWitness && known;
+    const order = previous && witnessVersionOrder(value, previous);
+    const next = !value.clock && known &&
+        witnessVersionOrder(value, known) !== undefined
+      ? { ...value, clock: known.clock }
+      : value;
+    if (
+      !witnessAdvanced(next, previous) &&
+      !(order === 0 && next.clock && !previous?.clock)
+    ) return false;
+    observedWitness = next;
+    return true;
+  }
+
   /** Discard only the replaced acquisition. The accepted projection stays visible. */
   function reconcileSuperseded(
     result: TranscriptSuperseded,
+    consumed: TranscriptReadWitness | undefined,
     after?: () => Promise<void>,
   ): void {
     // A superseded read may settle without admitting a successor.
@@ -907,31 +966,25 @@ export function createTranscript(
     const key = transcriptInvalidationOwner({
       ...result.owner,
       version: result.version,
-    }, readOwner(state.info?.owner));
-    if (!key) return;
-    const pending = scheduledWitness;
-    const value = minimum && minimumOwner && (compareOwnedTranscriptVersion(
-          key,
-          result.version,
-          minimumOwner,
-          minimum,
-        ) ?? 0) < 0
-      ? { owner: minimumOwner, version: minimum }
-      : { ...result, owner: key };
-    minimum = value.version;
-    minimumOwner = value.owner;
-    if (!witnessAdvanced(value, pending ?? requestedWitness)) return;
-    scheduledWitness = value;
-    if (pending) return;
+    }, witnessOwner());
+    if (key) observeWitness({ ...result, owner: key });
+    // Even an identical or stale reply can settle a read that never consumed
+    // an invalidation already seen while it was in flight.
+    if (!observedWitness || !witnessAdvanced(observedWitness, consumed)) return;
+    const request = load;
+    if (scheduledWake?.request === request) return;
+    const wake = scheduledWake = { request };
     const lifetime = generation;
     queueMicrotask(() => {
-      if (lifetime !== generation || !selected || !scheduledWitness) return;
-      const latest = scheduledWitness;
-      scheduledWitness = undefined;
-      if (!witnessAdvanced(latest, requestedWitness)) return;
-      void reacquireNewest("resync", false, latest).then(() => {
+      if (scheduledWake !== wake) return;
+      scheduledWake = undefined;
+      if (
+        !current(lifetime, request) || !selected || fetching ||
+        !observedWitness || !witnessAdvanced(observedWitness, consumed)
+      ) return;
+      void reacquireNewest("resync").then(() => {
         if (
-          lifetime === generation && !fetching && !missing && !scheduledWitness
+          lifetime === generation && !fetching && !missing && !scheduledWake
         ) return after?.();
       });
     });
@@ -1173,8 +1226,12 @@ export function createTranscript(
     clock = lastClock = replay.at(-1)?.clock ?? page.clock;
     if (clock.epoch !== mutationEpoch) resetMutations(clock.epoch);
     for (const frame of [...page.catchup, ...replay]) noteMutation(frame);
-    authority = minimum = page.version;
-    minimumOwner = readOwner(page.session.owner);
+    authority = page.version;
+    observedWitness = {
+      owner: readOwner(page.session.owner),
+      version: authority,
+      clock,
+    };
     baseline(items);
     buffer = [];
     bufferBytes = 0;
@@ -1244,7 +1301,6 @@ export function createTranscript(
   const reacquireNewest = async (
     cause: NewestCause,
     retryRecovery = false,
-    witness?: TranscriptReadWitness,
   ) => {
     if (!selected) return;
     if (!policy()) return;
@@ -1265,10 +1321,6 @@ export function createTranscript(
       return;
     }
     const recovering = missing;
-    requestedWitness = witness ??
-      (minimum && minimumOwner
-        ? { owner: minimumOwner, version: minimum, clock: state.clock }
-        : undefined);
     const target = selected, id = generation, request = ++load;
     const progressGeneration = `${id}:${request}`;
     readLabel = "Loading messages";
@@ -1277,6 +1329,13 @@ export function createTranscript(
     inFlight = undefined;
     bridging = undefined;
     const abort = controller = new AbortController();
+    let consumed: TranscriptReadWitness | undefined;
+    let painted: TranscriptReadWitness | undefined;
+    const replaced = (result: TranscriptSuperseded) => {
+      if (!current(id, request)) return;
+      fetching = false;
+      reconcileSuperseded(result, painted ?? consumed);
+    };
     fetching = true;
     buffer = [];
     bufferBytes = 0;
@@ -1301,13 +1360,14 @@ export function createTranscript(
         abort.signal,
         retryRecovery,
         () => {
+          consumed = readWitness();
           readStage("reading", progressGeneration);
         },
+        replaced,
       );
       if (!current(id, request)) return;
       if (outcome.kind === "superseded") {
-        fetching = false;
-        reconcileSuperseded(outcome);
+        replaced(outcome);
         return;
       }
       if (outcome.kind === "failed") throw outcome.reason;
@@ -1320,18 +1380,15 @@ export function createTranscript(
       if (page.load && !coverage(page.load)) {
         throw new Error("Invalid message coverage");
       }
+      const witness = {
+        owner: readOwner(page.session.owner),
+        version: page.version,
+      };
       if (
-        minimum && minimumOwner && (compareOwnedTranscriptVersion(
-            readOwner(page.session.owner),
-            page.version,
-            minimumOwner,
-            minimum,
-          ) ?? 0) < 0
+        observedWitness &&
+        (witnessVersionOrder(witness, observedWitness) ?? 0) < 0
       ) {
-        fetching = false;
-        reconcileSuperseded(
-          supersededTranscript({ owner: minimumOwner, version: minimum }),
-        );
+        replaced(supersededTranscript(observedWitness));
         return;
       }
       if (
@@ -1347,11 +1404,9 @@ export function createTranscript(
           // are still in flight. The new read's marker fences those frames;
           // matching-epoch frames and everything after it still prove continuity.
           if (at < replayStart) continue;
-          fetching = false;
-          reconcileSuperseded(
+          replaced(
             supersededTranscript({
-              owner: readOwner(page.session.owner),
-              version: page.version,
+              ...witness,
               clock: frame.clock,
             }),
           );
@@ -1359,11 +1414,9 @@ export function createTranscript(
         }
         if (frame.clock.seq <= nextClock.seq) continue;
         if (frame.clock.seq !== nextClock.seq + 1) {
-          fetching = false;
-          reconcileSuperseded(
+          replaced(
             supersededTranscript({
-              owner: readOwner(page.session.owner),
-              version: page.version,
+              ...witness,
               clock: frame.clock,
             }),
           );
@@ -1372,6 +1425,9 @@ export function createTranscript(
         nextClock = frame.clock;
         replay.push(frame);
       }
+      // If bodies painted early, subsequent metadata retirement compares with
+      // the body that actually painted, not the earlier admission baseline.
+      painted = { ...witness, clock: nextClock };
       reconcileNewest(page, replay, cause);
       recoveryAttempted = false;
       queueMicrotask(reserve);
@@ -1530,9 +1586,8 @@ export function createTranscript(
     clock = lastClock = undefined;
     resetMutations();
     resuming = false;
-    authority = minimum = undefined;
-    minimumOwner = undefined;
-    requestedWitness = scheduledWitness = undefined;
+    authority = undefined;
+    observedWitness = scheduledWake = undefined;
     acquired.clear();
     // Body acquisition can reset without retiring the tab's interaction scope.
     // Deletion and stop own retirement of disclosure choices and anchors.
@@ -2114,29 +2169,15 @@ export function createTranscript(
         return;
       }
       if (frame.t === "transcript.invalidated") {
-        const key = transcriptInvalidationOwner(
-          frame,
-          readOwner(state.info?.owner),
-        );
+        const key = transcriptInvalidationOwner(frame, witnessOwner());
         if (!key) return;
-        if (
-          minimum && minimumOwner && (compareOwnedTranscriptVersion(
-              key,
-              frame.version,
-              minimumOwner,
-              minimum,
-            ) ?? 1) <= 0
-        ) {
-          return;
-        }
-        minimum = frame.version;
-        minimumOwner = key;
+        if (!observeWitness({ owner: key, version: frame.version })) return;
         if (
           authority && (compareOwnedTranscriptVersion(
               readOwner(state.info?.owner),
               authority,
               key,
-              minimum,
+              frame.version,
             ) ?? -1) >= 0
         ) {
           return;
@@ -2148,17 +2189,12 @@ export function createTranscript(
         uninterruptedLive = false;
         sources.invalidate();
         missing = true;
-        void reacquireNewest("invalidated", false, {
-          owner: key,
-          version: minimum,
-        });
+        void reacquireNewest("invalidated");
         return;
       }
       if (frame.t === "welcome") {
         uninterruptedLive = false;
-        minimum = undefined;
-        minimumOwner = undefined;
-        requestedWitness = scheduledWitness = undefined;
+        observedWitness = scheduledWake = undefined;
         resuming =
           connection(sidecarId).resumingTranscript?.(target.sessionID) ?? false;
         if (!resuming) {
@@ -2406,12 +2442,26 @@ export function createTranscript(
           }`;
           readLabel = "Loading earlier messages";
           readStage("queued", progressGeneration);
+          let consumed: TranscriptReadWitness | undefined;
+          const replaced = (result: TranscriptSuperseded) => {
+            if (!current(id, request) || !boundary.current()) return;
+            reconcileSuperseded(
+              result,
+              consumed,
+              () => paginate(gapKey, requested, until, limit - i),
+            );
+          };
           const outcome = await readBoundary(
             before,
             controller!.signal,
             false,
             () => {
+              consumed = readWitness();
               readStage("reading", progressGeneration);
+            },
+            (result) => {
+              // Its bodies already painted, so only repair the head.
+              if (current(id, request)) reconcileSuperseded(result, consumed);
             },
           );
           if (!current(id, request)) return;
@@ -2422,10 +2472,7 @@ export function createTranscript(
             continue;
           }
           if (outcome.kind === "superseded") {
-            reconcileSuperseded(
-              outcome,
-              () => paginate(gapKey, requested, until, limit - i),
-            );
+            replaced(outcome);
             return;
           }
           if (outcome.kind === "failed") throw outcome.reason;
@@ -2451,13 +2498,12 @@ export function createTranscript(
               ) ?? -1) !== 0 ||
             mutationEpoch === page.clock.epoch && page.clock.seq < mutationFloor
           ) {
-            reconcileSuperseded(
+            replaced(
               supersededTranscript({
                 owner: readOwner(page.session.owner),
                 version: page.version,
                 clock: clock ?? page.clock,
               }),
-              () => paginate(gapKey, requested, until, limit - i),
             );
             return;
           }
