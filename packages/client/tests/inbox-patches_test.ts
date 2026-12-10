@@ -452,6 +452,55 @@ Deno.test("inbox patches preserve unrelated identities and coalesce gap recovery
   );
 });
 
+Deno.test("a cleared discovery failure matches the reconnect baseline", () => {
+  const rpc = { call: () => Promise.reject(new Error("unused")) };
+  const model = createInbox(rpc);
+  const restarted = createInbox(rpc);
+  const inbox = { ...snapshot(), discovered: ["/p"] };
+  const failure = {
+    code: "discovery.unavailable",
+    retry: "new-intent" as const,
+    diagnosticID: "scan",
+  };
+  model.receive({ t: "inbox.snapshot", generation: "a", revision: 0, inbox });
+  model.receive({
+    t: "inbox.patch",
+    generation: "a",
+    from: 0,
+    revision: 1,
+    ops: [{ op: "discovery", directories: [], failure }],
+  });
+  assertStrictEquals(model.state.inbox.discoveryFailure, failure);
+  model.receive({
+    t: "inbox.patch",
+    generation: "a",
+    from: 1,
+    revision: 2,
+    ops: [{ op: "discovery", directories: ["/p"] }],
+  });
+  const cleared = model.state.inbox;
+  assertEquals(Object.hasOwn(cleared, "discoveryFailure"), false);
+
+  model.receive({ t: "welcome" } as Parameters<typeof model.receive>[0]);
+  const baseline = {
+    t: "inbox.snapshot" as const,
+    generation: "b",
+    revision: 0,
+    inbox: { ...snapshot(), discovered: ["/p"] },
+  };
+  model.receive(baseline);
+  assertEquals(model.state.ready, true);
+  assertStrictEquals(model.state.inbox, cleared);
+  restarted.receive({
+    ...baseline,
+    inbox: { ...baseline.inbox, discoveryFailure: undefined },
+  });
+  assertEquals(Object.hasOwn(restarted.state.inbox, "discoveryFailure"), false);
+  assertEquals(cleared, restarted.state.inbox);
+  model.stop();
+  restarted.stop();
+});
+
 Deno.test("inbox reconnect accepts only its new baseline and fences retired recovery", async () => {
   let resolve!: (value: InboxBaseline) => void;
   const model = createInbox({

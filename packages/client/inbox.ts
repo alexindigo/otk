@@ -598,6 +598,13 @@ export function createInbox(
   const publish = (changes: InboxChanges) => {
     for (const listener of listeners) listener(changes);
   };
+  function setDiscoveryFailure(
+    inbox: InboxSnapshot,
+    failure: InboxSnapshot["discoveryFailure"],
+  ): void {
+    if (failure === undefined) delete inbox.discoveryFailure;
+    else inbox.discoveryFailure = failure;
+  }
   const baseline = (value: InboxBaseline) => {
     if ((value.epoch ?? 0) < (currentEpoch?.() ?? 0)) return;
     if (generation !== undefined && value.generation !== generation) return;
@@ -614,7 +621,7 @@ export function createInbox(
     baselineEntityVersion = value.entityRevision ?? -1;
     entityVersions.clear();
     summaryRevision = value.summaryRevision ?? 0;
-    current.inbox = {
+    const next: InboxSnapshot = {
       ...value.inbox,
       projects: reconcileKeyed(current.inbox.projects, [
         ...value.inbox.projects,
@@ -641,6 +648,8 @@ export function createInbox(
         ? { entities: inboxRecords(previous.entities, value.inbox.entities) }
         : {}),
     };
+    setDiscoveryFailure(next, next.discoveryFailure);
+    current.inbox = next;
     for (const [id, receipt] of taskReceipts) {
       if (receipt.revision <= taskRevision) taskReceipts.delete(id);
       else paintTask(receipt.task);
@@ -783,7 +792,7 @@ export function createInbox(
           equalRecordContent(draft.discoveryFailure, op.failure)
         ) return false;
         draft.discovered = op.directories;
-        draft.discoveryFailure = op.failure;
+        setDiscoveryFailure(draft, op.failure);
         break;
     }
     return true;
