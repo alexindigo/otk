@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import type { Harness, HarnessSink } from "@otk/harness";
-import type { AssistantMessage, SessionMetadata } from "@otk/protocol";
+import type {
+  AssistantMessage,
+  MessagePage,
+  ServerFrame,
+  SessionMetadata,
+} from "@otk/protocol";
 import {
+  DurableStore,
   Finishes,
   HeldTranscripts,
   Prefs,
@@ -34,6 +40,8 @@ import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
 import { cfg, fixture } from "../../support/config.ts";
 import { test } from "../../support/resources.ts";
 import { testPublication } from "../../support/transcript-publication.ts";
+import { coreBackendFixture } from "../../support/core-backend.ts";
+import { WsClient } from "../../support/ws-client.ts";
 
 async function bounded<T>(work: Promise<T>): Promise<T> {
   const signal = AbortSignal.timeout(5000);
@@ -91,6 +99,82 @@ function message(sessionID: string): AssistantMessage {
     parts: [],
   };
 }
+
+test("a legacy restore patch cannot precede the durable transcript reopen", async function restoreAfterDirectoryAck() {
+  const f = await coreBackendFixture(await fixture());
+  const id = f.session.id;
+  const socket = new WsClient(f.url);
+  await socket.connect(f.session.directory, id);
+  const params = { sessionID: id, readOutcome: true };
+  const initial = await socket.rpc<MessagePage>("session.messages", params);
+  assertEquals(initial.items.map(({ id }) => id), ["message"]);
+  const restore = gate();
+  const deleted = Promise.withResolvers<void>();
+  const execute = DurableStore.prototype.execute;
+  DurableStore.prototype.execute = new Proxy(execute, {
+    apply(target, writer, args) {
+      const [command] = args;
+      if (
+        command.name !== "heldTranscript.lifetime" ||
+        command.input.session.sessionID !== id
+      ) return Reflect.apply(target, writer, args);
+      if (command.input.deleted) {
+        return Reflect.apply(target, writer, args).then((ack: unknown) => {
+          deleted.resolve();
+          return ack;
+        });
+      }
+      return restore.hold().then(() => Reflect.apply(target, writer, args));
+    },
+  });
+  const isRestore = (frame: ServerFrame) =>
+    frame.t === "index.patch" &&
+    frame.ops.some((op) =>
+      op.op === "digest" && op.id === id && op.deleted === null &&
+      op.revision === 2
+    );
+  try {
+    f.app.index.applyDigest({
+      id,
+      revision: 1,
+      summary: { state: "digesting", revision: 1 },
+      turns: { upsert: {}, remove: [] },
+      deleted: { at: 1, how: "provider" },
+    });
+    await deleted.promise;
+    const patch = Promise.withResolvers<void>();
+    const listener = (data: { toString(): string }) => {
+      if (isRestore(JSON.parse(data.toString()))) patch.resolve();
+    };
+    socket.ws.on("message", listener);
+    try {
+      f.app.index.applyDigest({
+        id,
+        revision: 2,
+        summary: { state: "ready", revision: 2 },
+        turns: { upsert: {}, remove: [] },
+        deleted: null,
+      });
+      await restore.reached.promise;
+      // The following same-socket response fences already published frames.
+      // If the live patch escaped, make the same one read as the browser.
+      await socket.rpc("prefs.get", {});
+      if (!socket.frames.some(isRestore)) restore.release.resolve();
+      await patch.promise;
+      const page = await socket.rpc<MessagePage>("session.messages", params);
+      assertEquals(page.items.map(({ id }) => id), ["message"]);
+      assertEquals(socket.frames.filter(isRestore).length, 1);
+      assert(!f.app.index.getMetadata(id)?.deleted);
+    } finally {
+      socket.ws.off("message", listener);
+    }
+  } finally {
+    restore.release.resolve();
+    DurableStore.prototype.execute = execute;
+    await socket.close();
+    await f.app.stop();
+  }
+});
 
 test("standalone sync callbacks join first witnesses and held delete/reopen in source order", async function acknowledgeStandalonePublication() {
   const config = cfg();

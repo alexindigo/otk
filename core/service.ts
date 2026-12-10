@@ -543,11 +543,26 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
     const ownership = options.durable?.ownership ?? options.ownership ??
       new OwnershipMap(new SessionOwners(store!), diagnostic);
     index.bindProjectOwners(ownership, instance.descriptor.id);
+    const held = options.heldTranscripts;
+    if (held?.writes) {
+      const unbind = index.bindDigestReopen(function commitDigestReopen(entry) {
+        const instanceID = ownership.get(entry.id);
+        if (instanceID === undefined) return;
+        const key = { instanceID, sessionID: entry.id };
+        if (!entry.deleted && held.directory.generation(key) !== undefined) {
+          return;
+        }
+        const work = Promise.resolve(held.lifetime(key, false));
+        heldPublication(instanceID)?.track(work);
+        return work;
+      });
+      sources.push({ listen: () => () => {}, close: unbind });
+    }
     // The index's accepted lifetime change opens or closes a held generation:
     // a deletion fences old reads and writes, an authoritative resurrection
     // opens a new generation instead of reusing the old one.
     const stopTranscriptObservation = index.observe(
-      function observeTranscriptTerminal(entry, previous) {
+      function observeTranscriptTerminal(entry, previous, delta) {
         const held = options.heldTranscripts;
         const deleted = !!entry.deleted;
         const deletionChanged = deleted !== !!previous?.deleted;
@@ -578,6 +593,8 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
           instances.get(instanceID)?.observeSessionTerminal(entry.id, terminal);
         }
         if (!held) return;
+        // A worker-backed digest's positive edge used pre-publication admission.
+        if (delta && !deleted && held.writes) return;
         const reopen = !deleted && (missing || held.writes &&
             held.directory.generation(key) === undefined);
         if (deletionChanged || reopen) {

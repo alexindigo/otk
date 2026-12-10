@@ -44,6 +44,70 @@ type StartupHistoryPort = {
   observeCommit?(timing: StartupHistoryCommit["timing"]): void;
 };
 export class IndexStore extends SessionIndex {
+  #reopenDigest?: (entry: IndexEntry) => Promise<void> | undefined;
+  #digestPublications = new Map<
+    string,
+    { revision: number; result: Promise<boolean> }
+  >();
+
+  bindDigestReopen(
+    reopen: (entry: IndexEntry) => Promise<void> | undefined,
+  ): () => void {
+    this.#reopenDigest = reopen;
+    return () => {
+      if (this.#reopenDigest === reopen) this.#reopenDigest = undefined;
+    };
+  }
+
+  override applyDigest(delta: DigestIndexDelta): boolean {
+    return this.#acceptScopedDigest(delta, () => true);
+  }
+
+  /** A positive lifetime is not visible to any index consumer before the
+   * Directory opens it. Only later deltas for that same identity join it. */
+  publishDigest(
+    delta: DigestIndexDelta,
+    current: () => boolean = () => true,
+  ): boolean | Promise<boolean> {
+    const { id, revision } = delta;
+    const before = this.snapshotEntry(id);
+    const reopen = this.#reopenDigest;
+    if (!before || !current() || revision < before.digest.revision) {
+      return false;
+    }
+    if (!reopen) return super.applyDigest(delta);
+    const previous = this.#digestPublications.get(id);
+    if (previous && revision < previous.revision) return false;
+    const owned = previous ? structuredClone(delta) : delta;
+    const live = () => this.#reopenDigest === reopen && current();
+    const install = (): boolean | Promise<boolean> => {
+      const entry = this.snapshotEntry(id);
+      if (
+        !entry || entry.owner !== before?.owner ||
+        revision < entry.digest.revision || !live()
+      ) return false;
+      const ack = !owned.deleted ? reopen(entry) : undefined;
+      if (!ack) return this.#installDigest(owned);
+      const staged = structuredClone(owned);
+      const installAcknowledged = () => live() && this.#installDigest(staged);
+      return ack.then(installAcknowledged);
+    };
+    const next = previous ? previous.result.then(install) : install();
+    if (typeof next === "boolean") return next;
+    const result = next.finally(() => {
+      if (this.#digestPublications.get(id)?.result === result) {
+        this.#digestPublications.delete(id);
+      }
+    });
+    void result.catch(() => {}); // Callback-only producers cannot join the ack.
+    this.#digestPublications.set(id, { revision, result });
+    return result;
+  }
+
+  #installDigest(delta: DigestIndexDelta): boolean {
+    return super.applyDigest(delta);
+  }
+
   #directoryAdmission?: () => IndexPublicationDependency;
   bindDirectoryAdmission(port: () => IndexPublicationDependency): () => void {
     this.#directoryAdmission = port;
@@ -267,7 +331,14 @@ export class IndexStore extends SessionIndex {
           }
         }),
       applyDigest: (delta) =>
-        allows(delta.id) && owns(delta.id) && this.applyDigest(delta),
+        allows(delta.id) && owns(delta.id) &&
+        this.#acceptScopedDigest(delta, () => active() && owns(delta.id)),
+      publishDigest: (delta, current) =>
+        allows(delta.id) && owns(delta.id) &&
+        this.publishDigest(
+          delta,
+          () => current() && active() && owns(delta.id),
+        ),
       upsert,
       upsertMetadata: upsert,
       upsertCatalog: catalog,
@@ -297,6 +368,14 @@ export class IndexStore extends SessionIndex {
         return catalog(accepted);
       },
     };
+  }
+
+  #acceptScopedDigest(
+    delta: DigestIndexDelta,
+    current: () => boolean,
+  ): boolean {
+    const result = this.publishDigest(delta, current);
+    return typeof result === "boolean" ? result : true;
   }
 
   async #publishWorkerCatalog(

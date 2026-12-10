@@ -86,16 +86,20 @@ export class InstanceDigest {
         }
         return index.upsertCatalog(entries, merge, currentPublication);
       },
-      publish: ({ sessionID, revision, delta }) => {
+      publish: ({ sessionID, revision, delta }, current, track) => {
         const index = this.#index;
         if (!index) return;
-        const wasDeleted = !!index.get(sessionID)?.deleted;
-        if (
-          index.applyDigest({ id: sessionID, revision, ...delta }) &&
-          (delta.deleted || wasDeleted)
-        ) {
-          options.deletionChanged?.(sessionID, !!delta.deleted);
+        const wasDeleted = !!index.snapshotEntry(sessionID)?.deleted;
+        function published(accepted: boolean) {
+          if (accepted && (delta.deleted || wasDeleted)) {
+            options.deletionChanged?.(sessionID, !!delta.deleted);
+          }
         }
+        const change = { id: sessionID, revision, ...delta };
+        const result = index.publishDigest?.(change, current) ??
+          index.applyDigest(change);
+        if (typeof result === "boolean") published(result);
+        else track(result.then(published));
       },
       unready: (ids) => {
         const index = this.#index;

@@ -59,6 +59,10 @@ export type SessionIndexView =
       merge: CatalogMerge | undefined,
       current: () => boolean,
     ): Promise<void>;
+    publishDigest?(
+      delta: DigestIndexDelta,
+      current: () => boolean,
+    ): boolean | Promise<boolean>;
   };
 
 /** Authoritative metadata storage; the application may lend a scoped view. */

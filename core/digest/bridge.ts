@@ -28,7 +28,11 @@ export interface DigestBridgeOptions {
   provider: string;
   native: DigestNativeConfig;
   policy: DigestPolicy;
-  publish(value: DigestPublication): void;
+  publish(
+    value: DigestPublication,
+    current: () => boolean,
+    track: (publication: Promise<void>) => void,
+  ): void;
   diagnostic?(error: Error): void;
   unready?(sessionIDs: readonly string[]): void;
   metadata?(
@@ -208,6 +212,7 @@ export class DigestBridge implements DigestPort {
     worker.onmessage = ({ data }: MessageEvent<FromWorker>) => {
       if (worker !== this.#worker || data.run !== this.#run) return;
       const start = performance.now();
+      const current = () => worker === this.#worker && data.run === this.#run;
       if (data.t === "catalog" && this.options.metadata) {
         this.#joinCatalog(worker, data);
         return;
@@ -220,6 +225,10 @@ export class DigestBridge implements DigestPort {
           id: 0,
         }))
         : [data];
+      const publications: Promise<void>[] = [];
+      function track(publication: Promise<void>) {
+        publications.push(publication);
+      }
       for (const value of values) {
         const data = value;
         if (data.t === "digest") {
@@ -237,11 +246,15 @@ export class DigestBridge implements DigestPort {
               part: data.part,
               last: data.last,
             });
-            this.options.publish({
-              sessionID: data.sessionID,
-              revision: data.revision,
-              delta: data.delta,
-            });
+            this.options.publish(
+              {
+                sessionID: data.sessionID,
+                revision: data.revision,
+                delta: data.delta,
+              },
+              current,
+              track,
+            );
             if (data.delta.deleted?.how === "otk") {
               this.#intents.delete(data.sessionID);
             }
@@ -287,15 +300,26 @@ export class DigestBridge implements DigestPort {
         data.t === "detail" || data.t === "read.result" || data.t === "projects"
       ) {
         const workms = performance.now() - start;
-        this.#task(() => {
-          if (worker === this.#worker) {
-            this.#post(
-              data.t === "read.result" && data.replyCredit
-                ? { t: "read.credit", workms }
-                : { t: "credit", publications: 1, workms },
-            );
-          }
-        });
+        const credit = () =>
+          this.#task(() => {
+            if (current()) {
+              this.#post(
+                data.t === "read.result" && data.replyCredit
+                  ? { t: "read.credit", workms }
+                  : { t: "credit", publications: 1, workms },
+              );
+            }
+          });
+        if (publications.length) {
+          void Promise.allSettled(publications).then((results) => {
+            for (const result of results) {
+              if (current() && result.status === "rejected") {
+                this.options.diagnostic?.(result.reason);
+              }
+            }
+            credit();
+          });
+        } else credit();
       }
       this.options.section?.(`worker:${data.t}`, performance.now() - start);
     };
