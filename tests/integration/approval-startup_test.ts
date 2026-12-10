@@ -104,14 +104,98 @@ test("@attention @transport pending startup permission is auto-approved once aft
   }
 });
 
+test("@attention @transport a permission ended while OTK was down is not surfaced after restart", async () => {
+  const stack = await nativeFixture({ "*": "ask" });
+  const { oc, fake } = stack;
+  const session = await oc.createSession("Native permission outlives OTK");
+  const state = { path: join(oc.root, "restarted-permission") };
+  const before = await stack.sidecar({ state });
+  const first = new WsClient(before.url);
+  let after: WsClient | undefined;
+  try {
+    await first.connect(oc.directory, session.id);
+    await first.wait((frame) =>
+      frame.t === "harness" && frame.state === "connected"
+    );
+    first.send({ t: "subscribe", sessionID: session.id });
+    fake.queue({
+      tool: {
+        name: "bash",
+        input: {
+          command: "printf native-approval",
+          description: "Native approval while OTK is down",
+        },
+      },
+    }, { chunks: ["Continued on native authority."] });
+    await oc.prompt(session.id, "Request permission before restart.");
+    const pending = await waitFor(
+      () => oc.listPermissions(session.id),
+      (rows) => rows.length === 1,
+    );
+    await first.wait((frame) =>
+      frame.t === "content" && frame.event.op === "permission.upsert"
+    );
+    await first.close();
+    await before.stop();
+    await oc.replyPermission(session.id, pending[0].id, "once");
+    await waitFor(
+      () => oc.listPermissions(session.id),
+      (rows) => rows.length === 0,
+    );
+
+    const restarted = await stack.sidecar({ state });
+    after = new WsClient(restarted.url);
+    await after.connect(oc.directory, session.id);
+    after.send({ t: "subscribe", sessionID: session.id });
+    await after.wait((frame) =>
+      frame.t === "harness" && frame.state === "connected"
+    );
+    assertEquals(
+      await after.rpc("permission.list", { sessionID: session.id }),
+      [],
+    );
+    await after.rpc("session.messages", { sessionID: session.id });
+    assertEquals(
+      after.frames.some((frame) =>
+        frame.t === "content" && frame.event.op === "permission.upsert" &&
+        frame.event.request.id === pending[0].id
+      ),
+      false,
+    );
+  } finally {
+    await after?.close();
+    await first.close();
+    await stack.stop();
+  }
+});
+
 for (const staysPending of [false, true]) {
   test(`@attention @transport inherited startup approval waits for readiness: pending through grace=${staysPending}`, async () => {
-    const { oc, fake } = await nativeFixture({ "*": "ask" });
+    const stack = await nativeFixture({ "*": "ask" });
+    const { oc, fake } = stack;
     const root = await oc.createSession("Startup approval policy owner");
     const helper = await oc.session<{ id: string }>("/session", {
       method: "POST",
       body: { title: "Startup approval helper", parentID: root.nativeID },
     });
+    const state = { path: join(oc.root, "held-auto-state") };
+    const db = new OtkDb(state.path, [permissionMigrations], { busyms: 5000 });
+    try {
+      new PermissionStore(db).setAuto(root.id, true);
+    } finally {
+      db.close();
+    }
+    const prior = await stack.sidecar({ state });
+    const priorClient = new WsClient(prior.url);
+    try {
+      await priorClient.connect();
+      await priorClient.wait((frame) =>
+        frame.t === "harness" && frame.state === "connected"
+      );
+    } finally {
+      await priorClient.close();
+      await prior.stop();
+    }
     fake.queue({
       tool: {
         name: "bash",
@@ -132,15 +216,7 @@ for (const staysPending of [false, true]) {
     settings.server.port = 0;
     settings.harness.db = oc.db;
     settings.harness.url = oc.url;
-    settings.state.path = join(oc.root, "held-auto-state");
-    const db = new OtkDb(settings.state.path, [permissionMigrations], {
-      busyms: 5000,
-    });
-    try {
-      new PermissionStore(db).setAuto(root.id, true);
-    } finally {
-      db.close();
-    }
+    settings.state.path = state.path;
 
     const releaseReply = Promise.withResolvers<void>();
     const attempts: unknown[] = [], responses: number[] = [];
@@ -324,5 +400,12 @@ for (const staysPending of [false, true]) {
     assertEquals(responses.map((status) => status >= 200 && status < 300), [
       true,
     ]);
+    await waitFor(
+      () => oc.readMessages(helper.id),
+      (messages) =>
+        JSON.stringify(messages).includes(
+          "Inherited startup approval completed",
+        ),
+    );
   });
 }

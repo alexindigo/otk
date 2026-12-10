@@ -1362,6 +1362,7 @@ export function createSessionActions(o: {
       const { attention, rpc } = resources.sidecars.connection(id);
       await attention.dispatch({ kind: "permission", input: reply }, rpc, {
         presentation: "feature-owned",
+        intent: rpc.intent(),
       }, (send) => act({ sidecarId: id, sessionID: reply.sessionID }, send));
     },
     async question(input) {
@@ -1380,6 +1381,7 @@ export function createSessionActions(o: {
         {
           owner: target.sessionID,
           presentation: "feature-owned",
+          intent: rpc.intent(),
           facts: {
             target: {
               sidecarId: target.sidecarId,

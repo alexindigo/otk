@@ -48,6 +48,7 @@ export const profiles = {
   "contract-attention-digest": "neutral",
   "contract-attention-lights": "neutral",
   "contract-attention-native": "v1",
+  "contract-attention-restart": "v1",
   "contract-attention-auto": "v1",
   "contract-attention-remote": "v1",
   "contract-attention-permission-grace": "v1",
@@ -281,6 +282,10 @@ export interface Commands {
       | "delayed-native-agents"
       | "native-inventory"
       | "native-digest"
+      | "reply-restart-pending"
+      | "reply-restart-parked"
+      | "reply-restart-committed"
+      | "reply-restart-abort"
       | "delivery-helpers"
       | "foreign-helper-project"
       | "header-shells"
@@ -579,6 +584,10 @@ export function request(value: unknown): ControlRequest {
           "delayed-native-agents",
           "native-inventory",
           "native-digest",
+          "reply-restart-pending",
+          "reply-restart-parked",
+          "reply-restart-committed",
+          "reply-restart-abort",
         ]
           .includes(
             String(p.target),

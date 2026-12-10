@@ -3327,6 +3327,7 @@ export class OpencodeV1Adapter implements Harness {
       this.#permissions.set(request.id, {
         request: mapped,
         directory: event.directory,
+        tool: request.tool,
         generation: this.#connection,
       });
       if (previous !== sessionID) {

@@ -520,10 +520,16 @@ export interface RpcMethods
   "question.list": { params: { sessionID: string }; result: QuestionRequest[] };
   "question.reply": {
     params: { requestID: string; answers: string[][] };
-    result: null;
+    result: import("./pending-reply.ts").PendingReplyResult;
   };
-  "question.reject": { params: { requestID: string }; result: null };
-  "permission.reply": { params: PermissionReply; result: null };
+  "question.reject": {
+    params: { requestID: string };
+    result: import("./pending-reply.ts").PendingReplyResult;
+  };
+  "permission.reply": {
+    params: PermissionReply;
+    result: import("./pending-reply.ts").PendingReplyResult;
+  };
   "prefs.get": { params: Record<string, never>; result: Preferences };
   "prefs.set": {
     // Values are validated by the preference owner, including runtime choices.
@@ -546,6 +552,8 @@ export interface CreatedSessionReceipt {
   parentID?: string;
 }
 export interface CoreRequestReceipts {
+  "pending-reply-custody": import("./pending-reply.ts").PendingReplyCustody;
+  "pending-reply-absent": import("./pending-reply.ts").ReplyResolvedAbsent;
   "form-replied": { completed: true };
   "form-cancelled": { completed: true };
   "session-created": CreatedSessionReceipt;

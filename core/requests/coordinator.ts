@@ -56,6 +56,7 @@ import {
   unknownReceiptWrite,
 } from "./durable-repository.ts";
 import { TranscriptAdmission } from "./transcript-admission.ts";
+import { claimPendingReply } from "./pending-reply-fence.ts";
 
 export type RequestRepository = Pick<
   Requests,
@@ -110,6 +111,7 @@ interface Entry {
   queue?: string;
   writes?: Promise<void>;
   writeFailure?: { cause: unknown };
+  restarted?: true;
 }
 export interface CoordinatorOptions {
   registry: RpcRegistry;
@@ -325,7 +327,9 @@ export class RequestCoordinator {
   #resume(entry: Entry, afterWake = false): void {
     this.#schedule(
       entry,
-      entry.record.dispatched_at !== null || terminal(entry.record),
+      entry.record.dispatched_at !== null || terminal(entry.record) ||
+        !!(entry.restarted && entry.policy.custody &&
+          entry.policy.recoverOnStart?.(entry.record)),
       afterWake,
     );
   }
@@ -442,6 +446,7 @@ export class RequestCoordinator {
           id: crypto.randomUUID(),
         };
         const entry = this.#entry(record, ref, policy);
+        entry.restarted = true;
         if (record.execution === "lease") {
           await this.#transition(entry, { state: "released" });
         } else if (
@@ -1000,6 +1005,8 @@ export class RequestCoordinator {
         throw new ExecutionFailure({ code: "request.expired", retry: "none" });
       }
       const scope = prepared.scope;
+      // Old intents resume by key, never by decoding a previously issued handle.
+      const custody = old ? undefined : prepared.custody?.();
       const record: RequestRecord = {
         ...key,
         window_id: ref.window,
@@ -1017,14 +1024,17 @@ export class RequestCoordinator {
           Math.max(now, window!.expires_at) + this.options.policy.retentionms,
         dispatched_at: null,
         owner_run: null,
-        scope_session: scope.sessionID ?? null,
+        scope_session: custody?.sessionID ?? scope.sessionID ?? null,
+        ...(custody && { scope_instance: custody.instanceID }),
         scope_directory: scope.directory ?? null,
         scope_resource: scope.resource ?? null,
         progress_code: "queued",
         progress_completed: null,
         progress_total: null,
-        receipt_kind: null,
-        receipt_json: null,
+        ...(custody ? this.#receipt(custody.receipt) : {
+          receipt_kind: null,
+          receipt_json: null,
+        }),
         error_code: null,
         error_retry: null,
         error_field: null,
@@ -1056,11 +1066,7 @@ export class RequestCoordinator {
           entry.record.state === "succeeded" && !entry.result &&
             entry.recipients.has(recipient))
       ) {
-        this.#schedule(
-          entry,
-          !admitted.inserted &&
-            (entry.record.dispatched_at !== null || terminal(entry.record)),
-        );
+        this.#resume(entry);
       }
     } catch (cause) {
       if (workerBacked && unknownReceiptWrite(cause)) {
@@ -1166,6 +1172,8 @@ export class RequestCoordinator {
     return {
       admission: admissionClass(entry.lane),
       principal: entry.record.principal,
+      restarted: entry.restarted,
+      admittedCustody: entry.policy.custody ? entry.record : undefined,
       hasLiveWindow: this.#hasLiveWindow,
       get instanceID() {
         return entry.record.scope_instance ?? undefined;
@@ -1246,6 +1254,17 @@ export class RequestCoordinator {
         }));
         entry.controller.signal.throwIfAborted();
       },
+      ...(recovering && entry.restarted && entry.policy.kind === "native" &&
+        entry.policy.custody && {
+        claimPendingReplyRecovery: async (witness) => {
+          await awaitAck(this.#checkpoint(entry, (record) => {
+            entry.controller.signal.throwIfAborted();
+            if (terminal(record)) throw new ReceiptRace();
+            return claimPendingReply(record, witness, this.#run, this.#now());
+          }));
+          entry.controller.signal.throwIfAborted();
+        },
+      }),
       checkpoint: async (kind, receipt) => {
         if (!entry.policy.checkpoint) {
           throw new Error("Checkpoint encoder not registered");
@@ -1568,15 +1587,25 @@ export class RequestCoordinator {
         try {
           ownership?.throwIfAborted();
           if (recover) {
-            const recovered = await execution.wait!(entry.policy.recover(
+            const recovery = entry.policy.recover(
               this.options.registry.context,
               entry.record,
               ownership ? { ...execution, signal: cancelSignal } : execution,
-            ));
+            );
+            // Custody recovery does its own yielded reads and fenced effect;
+            // don't wrap and hold its continuation outside the executing turn.
+            const recovered = await (entry.policy.custody
+              ? recovery
+              : execution.wait!(recovery));
+            if (this.#stopped) {
+              return;
+            }
             ownership?.throwIfAborted();
             if (recovered.state === "pending") {
               if (
                 afterWake && entry.policy.kind === "native" &&
+                !(entry.policy.custody &&
+                  entry.policy.recoverOnStart?.(entry.record)) &&
                 recovered.progress.code === "checking-outcome"
               ) {
                 throw new ExecutionFailure({
@@ -1593,7 +1622,9 @@ export class RequestCoordinator {
               return;
             }
             if (recovered.state === "complete") {
-              if (waitingAdmission(entry)) this.#admitRead(entry);
+              if (waitingAdmission(entry)) {
+                this.#admitRead(entry);
+              }
               await this.#complete(entry, recovered.result);
               return;
             }
@@ -1677,8 +1708,10 @@ export class RequestCoordinator {
           }
           if (
             cause instanceof NativeReadinessPending &&
-            !recover && entry.policy.kind === "native" &&
-            entry.record.dispatched_at === null
+            entry.policy.kind === "native" &&
+            (!recover && entry.record.dispatched_at === null ||
+              recover && entry.policy.custody &&
+                entry.policy.recoverOnStart?.(entry.record))
           ) {
             const unavailable = this.options.registry.nativeUnavailable(
               cause.harnessID,
@@ -1696,6 +1729,8 @@ export class RequestCoordinator {
           } else if (
             entry.record.dispatched_at !== null && !recover &&
             entry.policy.reconcileUnknown &&
+            (!entry.policy.custody ||
+              entry.policy.recoverOnStart?.(entry.record)) &&
             cause instanceof OperationFailure &&
             cause.outcome === "unknown"
           ) {
@@ -1782,6 +1817,9 @@ export class RequestCoordinator {
     const published = this.#executionFailure(entry, cause);
     return this.#transition(entry, {
       state: "failed",
+      ...(entry.policy.recoverOnStart?.(entry.record) && entry.policy.custody
+        ? { receipt_kind: null, receipt_json: null }
+        : {}),
       error_code: published.code,
       error_retry: published.retry,
       error_field: published.field ?? null,

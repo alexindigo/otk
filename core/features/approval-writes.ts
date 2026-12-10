@@ -73,6 +73,11 @@ export type ApprovalCompletionCommands = {
 
 type ActivityStart = Parameters<PermissionStore["start"]>[0];
 type ActivityEnd = Parameters<PermissionStore["finish"]>[1];
+type ActivityAdmission = {
+  activity: ActivityStart;
+  ancestors: string[];
+  recovering?: true;
+};
 export type ApprovalActivityStart =
   | { state: "started"; id: number }
   | { state: "confirmed" | "unconfirmed" };
@@ -83,7 +88,7 @@ export type ApprovalWriteCommands = ApprovalCompletionCommands & {
     result: Changes;
   };
   "permission.activity.start": {
-    input: { activity: ActivityStart; ancestors: string[] };
+    input: ActivityAdmission;
     result: ApprovalActivityStart & Changes;
   };
   "permission.activity.finish": {
@@ -136,12 +141,15 @@ export function writeProjectChoice(
 
 export function beginApprovalActivity(
   store: PermissionStore,
-  activity: ActivityStart,
-  ancestors: string[],
+  { activity, ancestors, recovering }: ActivityAdmission,
   tx?: StoreWrite,
 ): ApprovalActivityStart {
-  const { session, requestID } = activity;
+  const { session, requestID, source, owner, reply } = activity;
   if (store.confirmed(session, requestID)) return { state: "confirmed" };
+  if (recovering && source === "manual" && owner !== undefined) {
+    const id = store.manualStart(session, requestID, owner, reply);
+    if (id !== undefined) return { state: "started", id };
+  }
   if (store.unconfirmed(session, requestID)) return { state: "unconfirmed" };
   return { state: "started", id: store.start(activity, ancestors, tx) };
 }
@@ -236,10 +244,10 @@ export function approvalWriteRegistry(
       return { approvals: store.pendingChanges(tx) };
     },
     "permission.activity.start": function startReplyJournal(
-      { activity, ancestors },
+      input,
       tx,
     ) {
-      const result = beginApprovalActivity(store, activity, ancestors, tx);
+      const result = beginApprovalActivity(store, input, tx);
       return { ...result, approvals: store.pendingChanges(tx) };
     },
     "permission.activity.finish": function finishReplyJournal(

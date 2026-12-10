@@ -428,6 +428,9 @@ export class SidecarConnection {
       send: (control) => this.#route(control),
     });
     this.rpc = new Rpc((frame) => this.send(frame), this.requests);
+    this.requests.observeOperations((state, result) =>
+      this.attention.receiveReplyResult(state, result)
+    );
     this.http = new HttpRequests({
       base: this.base,
       tracker: this.requests,

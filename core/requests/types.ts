@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type {
   OperationContext,
+  PendingReplyCustody,
   ReceiptData,
   RequestProgress,
 } from "@otk/protocol";
@@ -14,6 +15,9 @@ import type {
 
 export interface RequestExecution extends OperationContext {
   readonly admission?: import("./admission.ts").AdmissionClass;
+  readonly admittedCustody?: Readonly<RequestRecord>;
+  /** This entry was rebuilt from durable in-flight state, not a socket replay. */
+  readonly restarted?: true;
   readonly principal?: string;
   readonly instanceID?: string;
   readonly resourceID?: string;
@@ -25,6 +29,8 @@ export interface RequestExecution extends OperationContext {
   requireNativeReady?(target?: SessionTarget): void | Promise<void>;
   /** Fence work owned outside the adapter (for example, container lifecycle). */
   beforeExternalEffect?(): Promise<void>;
+  /** Claim the one restart send for an exact persisted pending reply. */
+  claimPendingReplyRecovery?(witness: PendingReplyCustody): Promise<void>;
   local<T>(run: (tx: StoreWrite) => T, receipt: (result: T) => ReceiptData): T;
   /** The worker commits the named effect and its terminal receipt together. */
   localCommand?<C extends LocalCommand>(
@@ -49,6 +55,12 @@ export interface RpcExecutionPolicy<P, R> {
   reconcileUnknown?: boolean;
   /** Upgrade handling for a stored intent whose input was not dispatched. */
   recoverOnStart?(record: Readonly<RequestRecord>): boolean;
+  /** Explicit pre-acceptance custody; admission commits this witness and its scope together. */
+  custody?(ctx: RpcContext, params: P): {
+    receipt: ReceiptData;
+    sessionID: string;
+    instanceID: string;
+  } | undefined;
   /** A settled watch can retain an explicitly releasable operation lifetime. */
   lifetime?: "request";
   scope(
@@ -88,6 +100,9 @@ export interface PreparedRequest {
   readonly scope: { sessionID?: string; directory?: string; resource?: string };
   /** Feature-normalized demand key, separate from immutable receipt input. */
   readonly semanticKey?: string;
+  custody?(): ReturnType<
+    NonNullable<RpcExecutionPolicy<never, unknown>["custody"]>
+  >;
   /** Capture feature-owned cancellation before queued execution can be released. */
   cancelled?(request?: RpcContext["request"]): (() => void) | undefined;
   run(

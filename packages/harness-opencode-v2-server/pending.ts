@@ -5,6 +5,7 @@ import {
   type FormRequest,
   type FormsCapability,
   OperationFailure,
+  type PendingReplyIdentity,
   type PermissionRequest,
   type PermissionsCapability,
   type SessionLookup,
@@ -59,7 +60,9 @@ export class V2Pending {
   readonly questions: import("@otk/protocol").QuestionsCapability;
   constructor(
     readonly client: () => V2Client,
-    readonly entry: SessionLookup,
+    readonly entry: (id: string) =>
+      | (NonNullable<ReturnType<SessionLookup>> & { directory?: string })
+      | undefined,
     readonly changed: (
       sessionID: string,
       op: import("@otk/protocol").ContentOp,
@@ -72,6 +75,17 @@ export class V2Pending {
     readonly routed: (route: PendingRoute, removed?: true) => void = () => {},
   ) {
     this.permissions = {
+      pendingReply: {
+        identify: (id) => {
+          const row = this.#permissions.get(id);
+          return row &&
+            replyIdentity(id, row.request.sessionID, row.location, row.source);
+        },
+        current: (identity, signal) =>
+          this.#replyPermissionInventory(identity, signal),
+        terminal: (identity, signal) => this.#replyTerminal(identity, signal),
+      },
+      currentPermissions: (id, signal) => this.#currentPermissions(id, signal),
       listPermissions: async (id, signal) => {
         ids.decode(id);
         signal?.throwIfAborted();
@@ -113,19 +127,19 @@ export class V2Pending {
                 ...(message ? { message } : {}),
               }),
             operation,
-            [
-              "PermissionNotFoundError",
-              "PermissionAlreadySettledError",
-              "AlreadySettledError",
-            ],
           );
         } catch (error) {
           if (
             !(error instanceof OperationFailure &&
               error.outcome === "rejected" && error.facts?.status === 404)
           ) throw error;
-          // A native permission 404 proves this identity is no longer answerable,
-          // even if the response did not carry the SDK's tagged error envelope.
+          // A failed POST cannot retire an identity. Its owner re-reads the
+          // native inventory before publishing any absence.
+          throw new OperationFailure(
+            "rejected",
+            "permission.inventory-changed",
+            error,
+          );
         }
         this.settle("permission", input.requestID, ids.decode(asking));
       },
@@ -156,6 +170,25 @@ export class V2Pending {
       },
     };
     this.questions = {
+      pendingReply: {
+        identify: (id) => {
+          const row = this.#forms.get(id);
+          return row?.question &&
+            replyIdentity(
+              id,
+              row.question.sessionID,
+              row.location,
+              row.question.toolSource && {
+                id: row.question.toolSource.callID,
+                messageID: row.question.toolSource.messageID,
+              },
+            );
+        },
+        current: (identity, signal) =>
+          this.#replyQuestionInventory(identity, signal),
+        terminal: (identity, signal) => this.#replyTerminal(identity, signal),
+      },
+      currentQuestion: (id, signal) => this.#currentQuestion(id, signal),
       listQuestions: (id, signal) => {
         ids.decode(id);
         signal?.throwIfAborted();
@@ -191,6 +224,123 @@ export class V2Pending {
         await this.forms.reply(id, answer, operation);
       },
     };
+  }
+  async #replyPermissionInventory(
+    identity: PendingReplyIdentity,
+    signal?: AbortSignal,
+  ): Promise<PermissionRequest | undefined> {
+    const { requestID, sessionID, directory, workspaceID, tool } = identity;
+    const location = { directory, ...(workspaceID ? { workspaceID } : {}) };
+    const client = this.client();
+    const { data } = await client.read(
+      (api) => api.permission.request.list({ location }, { signal }),
+      signal,
+      "control",
+    );
+    this.#assertCurrentClient(client, signal);
+    const raw = data.find((row) =>
+      row.id === requestID &&
+      row.sessionID === ids.decode(sessionID) &&
+      (!tool ||
+        row.source?.id === tool.callID &&
+          row.source.messageID === tool.messageID)
+    );
+    if (!raw) return;
+    this.#permission(location, raw);
+    const row = this.#permissions.get(requestID);
+    return row?.request.sessionID === sessionID ? row.request : undefined;
+  }
+  async #replyQuestionInventory(
+    identity: PendingReplyIdentity,
+    signal?: AbortSignal,
+  ): Promise<true | undefined> {
+    const { requestID, sessionID, directory, workspaceID, tool } = identity;
+    const location = { directory, ...(workspaceID ? { workspaceID } : {}) };
+    const client = this.client();
+    const { data } = await client.read(
+      (api) => api.form.list({ location }, { signal }),
+      signal,
+      "control",
+    );
+    this.#assertCurrentClient(client, signal);
+    const raw = data.find((row) => {
+      const source = record(row.metadata?.tool);
+      return row.id === requestID && row.sessionID === ids.decode(sessionID) &&
+        row.metadata?.kind === "question" &&
+        (!tool ||
+          source.id === tool.callID && source.messageID === tool.messageID);
+    });
+    if (!raw) return;
+    this.#form(location, raw);
+    return this.#forms.get(requestID)?.question?.sessionID === sessionID
+      ? true
+      : undefined;
+  }
+  #assertCurrentClient(client: V2Client, signal?: AbortSignal): void {
+    signal?.throwIfAborted();
+    if (client !== this.client()) {
+      throw new OperationFailure(
+        "unavailable",
+        "native.unavailable",
+        undefined,
+      );
+    }
+  }
+  async #replyTerminal(identity: PendingReplyIdentity, signal?: AbortSignal) {
+    const { tool, sessionID } = identity;
+    if (!tool) return;
+    const client = this.client();
+    const message = await client.read(
+      (api) =>
+        api.session.message.get({
+          sessionID: ids.decode(sessionID),
+          messageID: tool.messageID,
+        }, { signal }),
+      signal,
+      "control",
+    ).catch((error) => {
+      if (
+        errorTag(error) === "MessageNotFoundError" ||
+        errorTag(error) === "SessionNotFoundError"
+      ) return;
+      throw error;
+    });
+    this.#assertCurrentClient(client, signal);
+    if (message?.type !== "assistant" || message.id !== tool.messageID) return;
+    const matches = message.content.filter((row) =>
+      row.type === "tool" && row.id === tool.callID
+    );
+    const part = matches.length === 1 ? matches[0] : undefined;
+    const status = part?.type === "tool" ? part.state.status : undefined;
+    return status === "completed" || status === "error" ? status : undefined;
+  }
+  async #currentQuestion(id: string, signal?: AbortSignal): Promise<boolean> {
+    const pending = this.#forms.get(id);
+    if (!pending?.question) return false;
+    const client = this.client();
+    const { data } = await client.read(
+      (api) => api.form.list({ location: pending.location }, { signal }),
+      signal,
+      "control",
+    );
+    signal?.throwIfAborted();
+    if (client !== this.client()) {
+      throw new OperationFailure(
+        "unavailable",
+        "native.unavailable",
+        undefined,
+      );
+    }
+    if (
+      !data.some((row) => row.id === id && row.sessionID === pending.native)
+    ) {
+      if (this.#forms.get(id) === pending) {
+        this.settle("form", id, pending.native);
+      }
+      return false;
+    }
+    const current = this.#forms.get(id);
+    return !!current?.question && current.native === pending.native;
   }
   /** Publish from retained authority when a session's recipient route changes. */
   publishOwners(
@@ -492,6 +642,63 @@ export class V2Pending {
       if (!preserve.has(raw.id)) this.#permission(location, raw);
     }
   }
+  async #currentPermissions(
+    id: string,
+    signal?: AbortSignal,
+  ): Promise<PermissionRequest[]> {
+    ids.decode(id);
+    const locations = new Map<string, Location>();
+    const before = new Map(this.#permissions);
+    const directory = this.entry(id)?.directory;
+    if (directory) {
+      locations.set(JSON.stringify([directory, null]), { directory });
+    }
+    for (const { request, location } of before.values()) {
+      if (belongsToSession(request.sessionID, id, this.entry)) {
+        locations.set(
+          JSON.stringify([location.directory, location.workspaceID ?? null]),
+          location,
+        );
+      }
+    }
+    const client = this.client();
+    const inventories = await Promise.all(
+      [...locations.values()].map(async (location) => ({
+        location,
+        rows: (await client.read(
+          (api) => api.permission.request.list({ location }, { signal }),
+          signal,
+          "control",
+        )).data,
+      })),
+    );
+    signal?.throwIfAborted();
+    if (client !== this.client()) {
+      throw new OperationFailure(
+        "unavailable",
+        "native.unavailable",
+        undefined,
+      );
+    }
+    const current = new Set<string>();
+    for (const { location, rows } of inventories) {
+      const offered = new Set(rows.map((row) => row.id));
+      for (const [key, pending] of before) {
+        if (
+          pending.location.directory === location.directory &&
+          pending.location.workspaceID === location.workspaceID &&
+          this.#permissions.get(key) === pending && !offered.has(key)
+        ) this.settle("permission", key, ids.decode(pending.request.sessionID));
+      }
+      for (const row of rows) {
+        this.#permission(location, row);
+        current.add(row.id);
+      }
+    }
+    return (await this.permissions.listPermissions(id, signal)).filter((row) =>
+      current.has(row.id)
+    );
+  }
   /** Events and full inventories converge before any attention count is exposed. */
   acceptPermission(location: Location | undefined, value: unknown): boolean {
     const raw = record(value);
@@ -640,11 +847,16 @@ export class V2Pending {
         (field.type === "string" || field.type === "multiselect") &&
         !field.hidden && !field.when?.length
       );
+    const source = record(raw.metadata?.tool);
     const question: import("@otk/protocol").QuestionRequest | undefined =
       compatible
         ? {
           id: raw.id,
           sessionID: ids.encode(raw.sessionID),
+          ...(typeof source.id === "string" && source.id &&
+              typeof source.messageID === "string" && source.messageID
+            ? { toolSource: { callID: source.id, messageID: source.messageID } }
+            : {}),
           questions: fields.map((field) => {
             if (
               field.type !== "string" && field.type !== "multiselect"
@@ -700,4 +912,20 @@ export class V2Pending {
   #notify(): void {
     for (const listener of this.#listeners) listener();
   }
+}
+
+function replyIdentity(
+  id: string,
+  sessionID: string,
+  location: Location,
+  source?: { id: string; messageID: string },
+): PendingReplyIdentity {
+  return {
+    requestID: id,
+    sessionID,
+    ...location,
+    ...(source?.id && source.messageID
+      ? { tool: { callID: source.id, messageID: source.messageID } }
+      : {}),
+  };
 }

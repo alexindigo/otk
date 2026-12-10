@@ -426,6 +426,8 @@ export class RpcRegistry {
         return {
           execution: policy,
           scope,
+          custody: definition.execution?.custody &&
+            (() => definition.execution!.custody!(this.context, params)),
           semanticKey: definition.semanticKey?.(params),
           cancelled: (request) => definition.cancelled?.(params, request),
           run: async (execution, request) => {
@@ -487,9 +489,11 @@ export class RpcRegistry {
                 foreignSession();
               }
               nativeOwner = instance;
-              const sessionOwner = scope.sessionID === undefined
+              const sessionID = execution.admittedCustody?.scope_session ??
+                scope.sessionID;
+              const sessionOwner = sessionID === undefined
                 ? undefined
-                : sessions.ownership.get(scope.sessionID);
+                : sessions.ownership.get(sessionID);
               if (sessionOwner && sessionOwner !== id) foreignSession();
               await execution.pinInstance?.(id);
               execution.signal.throwIfAborted();
@@ -519,7 +523,8 @@ export class RpcRegistry {
                     if (nativeOwner?.container && !releaseEffect) {
                       releaseEffect = nativeOwner.trackNativeEffect(
                         owner,
-                        scope.sessionID,
+                        execution.admittedCustody?.scope_session ??
+                          scope.sessionID,
                       );
                     }
                   },

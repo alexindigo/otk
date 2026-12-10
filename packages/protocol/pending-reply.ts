@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import type { OperationContext } from "./requests.ts";
+import type { PermissionRequest } from "./content.ts";
+
+export interface ReplyToolSource {
+  messageID: string;
+  callID: string;
+}
+export interface PendingReplyIdentity {
+  requestID: string;
+  sessionID: string;
+  directory: string;
+  workspaceID?: string;
+  tool?: ReplyToolSource;
+}
+export interface PendingReplyPort<T = true> {
+  /** Already observed identity, usable for custody but not proof of presence. */
+  identify(requestID: string): PendingReplyIdentity | undefined;
+  /** Fresh exact inventory at the captured native route. */
+  current(
+    identity: PendingReplyIdentity,
+    signal?: AbortSignal,
+  ): Promise<T | undefined>;
+  terminal(
+    identity: PendingReplyIdentity,
+    signal?: AbortSignal,
+  ): Promise<ReplyToolOutcome | undefined>;
+}
+export type ReplyToolOutcome = "completed" | "error";
+export type PendingReplyInput =
+  | {
+    method: "permission.reply";
+    reply: "once" | "always" | "reject";
+    message?: string;
+  }
+  | { method: "question.reply"; answers: string[][] }
+  | { method: "question.reject" };
+export type PendingReplyCustody = PendingReplyInput & {
+  identity: PendingReplyIdentity;
+  instance: string;
+  resend?: true;
+};
+export interface ReplyResolvedAbsent {
+  state: "resolved-absent";
+  transcript?: ReplyToolSource & { outcome: ReplyToolOutcome };
+}
+export type PendingReplyResult = null | ReplyResolvedAbsent;
+export type PermissionReplyJournal = (
+  input: import("./rpc.ts").PermissionReply,
+  operation?: OperationContext,
+  request?: PermissionRequest,
+  custody?: { resending: boolean },
+) => Promise<void>;

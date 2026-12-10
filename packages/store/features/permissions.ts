@@ -221,6 +221,24 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
       key(requestID),
     );
   }
+  /** An interrupted manual dispatch can only rejoin its own journal row. */
+  manualStart(
+    session: string,
+    requestID: string,
+    owner: string,
+    reply: PermissionRecord["reply"],
+  ): number | undefined {
+    const rows = this.#queries.all(
+      "SELECT id,owner,source,reply FROM permission_activity WHERE session=? AND request_id=? AND outcome='started' ORDER BY id LIMIT 2",
+      key(session),
+      key(requestID),
+    );
+    const [row] = rows;
+    return rows.length === 1 && row.owner === key(owner) &&
+        row.source === "manual" && row.reply === reply
+      ? Number(row.id)
+      : undefined;
+  }
   /** One scalar set read for newly encountered requests; no request bodies. */
   states(
     requests: readonly { session: string; requestID: string }[],

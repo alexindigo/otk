@@ -730,7 +730,9 @@ export async function startApplication(
     registerPermissions(
       rpc,
       backend,
-      approvals && ((input, operation) => approvals.reply(input, operation)),
+      approvals &&
+        ((input, operation, request, custody) =>
+          approvals.reply(input, operation, request, custody)),
       requestHandles,
     );
     registerQuestions(rpc, backend, requestHandles);

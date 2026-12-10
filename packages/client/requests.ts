@@ -181,7 +181,9 @@ export class RequestTracker {
   }>();
   #storageChanged?: () => void;
   #listeners = new Set<() => void>();
-  #operationListeners = new Set<(state: Readonly<OperationState>) => void>();
+  #operationListeners = new Set<
+    (state: Readonly<OperationState>, result?: unknown) => void
+  >();
   #window?: RequestWindow;
   #batch = 0;
   #connected = false;
@@ -377,10 +379,10 @@ export class RequestTracker {
       }
     }
   }
-  #publish(item: Pending): void {
+  #publish(item: Pending, result?: unknown): void {
     for (const listener of this.#operationListeners) {
       try {
-        listener(item.state);
+        listener(item.state, result);
       } catch (cause) {
         this.options.diagnostic?.(cause);
       }
@@ -948,7 +950,12 @@ export class RequestTracker {
         });
       }
     }
-    this.#publish(item);
+    this.#publish(
+      item,
+      event.t === "request.result" && event.outcome.ok
+        ? event.outcome.result
+        : undefined,
+    );
     if (
       item.state.phase === "succeeded" ||
       item.state.phase === "failed" && item.state.presentation === "background"
@@ -1024,7 +1031,7 @@ export class RequestTracker {
     return () => this.#listeners.delete(listener);
   }
   observeOperations(
-    listener: (state: Readonly<OperationState>) => void,
+    listener: (state: Readonly<OperationState>, result?: unknown) => void,
   ): () => void {
     this.#operationListeners.add(listener);
     return () => this.#operationListeners.delete(listener);

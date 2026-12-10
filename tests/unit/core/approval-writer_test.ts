@@ -70,12 +70,15 @@ async function withWriter(
     channel: BroadcastChannel,
     path: string,
   ) => Promise<void>,
+  existing?: { path: string; channel: BroadcastChannel },
 ) {
-  const statePath = await tempDir("approval-writer-");
-  const channel = new BroadcastChannel(
+  const statePath = existing?.path ?? await tempDir("approval-writer-");
+  const channel = existing?.channel ?? new BroadcastChannel(
     `approval-writer-${crypto.randomUUID()}`,
   );
-  using _closeChannel = { [Symbol.dispose]: () => channel.close() };
+  using _closeChannel = existing
+    ? undefined
+    : { [Symbol.dispose]: () => channel.close() };
   let apply: ReturnType<typeof projectApprovalAcks>;
   const store = await DurableStore.open<
     Commands,
@@ -494,4 +497,74 @@ test("the worker journal rejects competing starts and a lost start ack cannot di
     });
     assertEquals(writer.read.approvals.list([session], undefined, 2).length, 1);
   });
+});
+
+test("after writer restart only the exact manual reply rejoins without changes", async function recoverManualJournal() {
+  const path = await tempDir("approval-writer-recovery-");
+  // The fixture control belongs to the test, not either worker generation.
+  // Deno can retire the shared receiver after a last-channel close and reopen.
+  const channel = new BroadcastChannel(
+    `approval-recovery-${crypto.randomUUID()}`,
+  );
+  using _closeChannel = { [Symbol.dispose]: () => channel.close() };
+  const fixture = { path, channel };
+  function intentOwner(origin: string): string {
+    return JSON.stringify([
+      "permission-reply",
+      "client",
+      "intent",
+      "window",
+      origin,
+    ]);
+  }
+  const owner = intentOwner("composer");
+  const original = { ...activity, owner };
+  const start = (writer: Writer) =>
+    writer.execute({
+      name: "permission.activity.start",
+      input: { activity: original, ancestors: [] },
+    });
+  const stored = await (async () => {
+    let result: Awaited<ReturnType<typeof start>>["value"] | undefined;
+    await withWriter({ hold: [] }, async (writer) => {
+      result = (await start(writer)).value;
+      assertEquals(result.state, "started");
+    }, fixture);
+    if (result?.state !== "started") throw new Error("Missing initial journal");
+    return result;
+  })();
+  await withWriter({ hold: [] }, async (writer) => {
+    const before = writer.read.approvals.list([session], undefined, 2);
+    assertEquals(before.length, 1);
+    const published: unknown[] = [];
+    writer.read.approvals.listen((event) => published.push(event));
+    using disk = new DatabaseSync(join(path, "otk.db"), { readOnly: true });
+    const version = () => disk.prepare("PRAGMA data_version").get();
+    const baseline = version();
+    function recover(activity: Parameters<PermissionStore["start"]>[0]) {
+      return writer.execute({
+        name: "permission.activity.start",
+        input: { activity, ancestors: [], recovering: true },
+      });
+    }
+    assertEquals((await recover(original)).value, {
+      state: "started",
+      id: stored.id,
+      approvals: [],
+    });
+    for (
+      const other of [
+        { ...original, reply: "reject" as const },
+        { ...original, owner: intentOwner("dock") },
+      ]
+    ) {
+      assertEquals((await recover(other)).value, {
+        state: "unconfirmed",
+        approvals: [],
+      });
+    }
+    assertEquals(writer.read.approvals.list([session], undefined, 2), before);
+    assertEquals(version(), baseline);
+    assertEquals(published, []);
+  }, fixture);
 });

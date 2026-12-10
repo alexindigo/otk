@@ -501,10 +501,11 @@ export class PermissionFeature implements FrameSource {
           state.again = false;
           const generation = this.#generation;
           const epoch = native.epoch;
-          const rows = await native.capability.listPermissions(
-            root,
-            this.#controller.signal,
-          );
+          const rows = await (native.capability.currentPermissions ??
+            native.capability.listPermissions)(
+              root,
+              this.#controller.signal,
+            );
           if (
             this.#closed || generation !== this.#generation ||
             epoch !== native.epoch
@@ -564,6 +565,14 @@ export class PermissionFeature implements FrameSource {
                 reply: "once",
               }, rule);
             } catch (error) {
+              if (
+                error instanceof OperationFailure &&
+                (error.code === "permission.inventory-changed" ||
+                  error.facts?.status === 404)
+              ) {
+                state.again = true;
+                continue;
+              }
               const unavailable = error instanceof OperationFailure &&
                 error.outcome === "unavailable";
               if (unavailable) {
@@ -589,10 +598,15 @@ export class PermissionFeature implements FrameSource {
   async reply(
     input: PermissionReply,
     operation?: OperationContext,
+    verified?: PermissionRequest,
+    custody?: { resending: boolean },
   ): Promise<void> {
     const native = this.#checkNative(input.sessionID);
     const epoch = native.epoch;
-    const requests = await native.capability.listPermissions(input.sessionID);
+    const requests = verified
+      ? [verified]
+      : await (native.capability.currentPermissions ??
+        native.capability.listPermissions)(input.sessionID, operation?.signal);
     const request = requests.find((request) =>
       request.id === input.requestID && request.sessionID === input.sessionID
     );
@@ -603,13 +617,14 @@ export class PermissionFeature implements FrameSource {
       );
     }
     this.#checkNative(input.sessionID, epoch, native);
-    await this.#answer(request, input, undefined, operation);
+    await this.#answer(request, input, undefined, operation, custody);
   }
   async #answer(
     request: PermissionRequest,
     input: PermissionReply,
     rule?: ApprovalDecision,
     operation?: OperationContext,
+    custody?: { resending: boolean },
   ): Promise<void> {
     const key = this.#key(request.sessionID, request.id);
     if (this.#closed) {
@@ -626,9 +641,14 @@ export class PermissionFeature implements FrameSource {
         operation,
       );
     }
-    if (this.store.unconfirmed(request.sessionID, request.id)) {
-      throw unconfirmedReply();
-    }
+    const manualOwner = custody && operation &&
+      JSON.stringify([
+        "permission-reply",
+        operation.key.clientID,
+        operation.key.key,
+        operation.key.window,
+        operation.key.origin ?? null,
+      ]);
     const stillAllowed = () => {
       const current = this.decision(request.sessionID);
       return current.enabled && current.scope === rule?.scope &&
@@ -677,11 +697,16 @@ export class PermissionFeature implements FrameSource {
       request: JSON.stringify(request),
       reply: input.reply,
       source: rule ? "auto" as const : "manual" as const,
-      owner: rule?.scope === "session" ? rule.id : undefined,
+      owner: rule?.scope === "session" ? rule.id : manualOwner,
       rule: rule && JSON.stringify(rule),
-      message: input.message,
+      // The immutable intent receipt alone keeps the submitted input in custody.
+      message: custody ? undefined : input.message,
     };
-    const ancestors = this.index.hierarchy.ancestors(request.sessionID);
+    const admission = {
+      activity,
+      ancestors: this.index.hierarchy.ancestors(request.sessionID),
+      ...(custody?.resending && { recovering: true as const }),
+    };
     const finish = async (
       id: number,
       result: Parameters<PermissionStore["finish"]>[1],
@@ -699,11 +724,11 @@ export class PermissionFeature implements FrameSource {
     try {
       const ack = this.writes?.execute({
         name: "permission.activity.start",
-        input: { activity, ancestors },
+        input: admission,
       });
       const started = ack
         ? (await (context?.wait?.(ack) ?? ack)).value
-        : beginApprovalActivity(this.store, activity, ancestors);
+        : beginApprovalActivity(this.store, admission);
       if (started.state === "confirmed") {
         throw rejectedReply(
           "Permission request is already being answered",
@@ -993,7 +1018,7 @@ export class PermissionFeature implements FrameSource {
           request: JSON.parse(row.request) as PermissionRequest,
           reply: row.reply,
           source: row.source,
-          owner: row.owner,
+          owner: row.source === "auto" ? row.owner : undefined,
           ...(row.rule === undefined
             ? {}
             : { rule: JSON.parse(row.rule) as ApprovalDecision }),

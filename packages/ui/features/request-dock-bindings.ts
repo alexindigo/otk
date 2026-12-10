@@ -26,7 +26,11 @@ export function bindQuestionDock(
   request: () => QuestionRequest,
   session: Pick<
     SessionPorts,
-    "requests" | "connected" | "questionResponse" | "observeQuestionResponse"
+    | "requests"
+    | "connected"
+    | "requestConnected"
+    | "questionResponse"
+    | "observeQuestionResponse"
   >,
 ): QuestionDockInputs {
   const form = session.requests?.questionForm(request(), solidState) ??
@@ -49,7 +53,7 @@ export function bindQuestionDock(
       return response();
     },
     get connected() {
-      return session.connected?.();
+      return session.requestConnected?.() ?? session.connected?.();
     },
   };
 }
@@ -58,7 +62,7 @@ export function bindPermissionDock(
   request: PermissionRequest,
   session: Pick<
     SessionPorts,
-    "requests" | "connected" | "feedback" | "failureTarget"
+    "requests" | "connected" | "requestConnected" | "feedback" | "failureTarget"
   >,
   report?: ReturnType<typeof useOperationReporter>,
 ): PermissionDockInputs {
@@ -77,7 +81,7 @@ export function bindPermissionDock(
       return session.requests?.server;
     },
     get connected() {
-      return session.connected?.();
+      return session.requestConnected?.() ?? session.connected?.();
     },
     get message() {
       return message();

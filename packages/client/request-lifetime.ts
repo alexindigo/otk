@@ -6,9 +6,11 @@ import {
   type FormRequest,
   type InputPhase,
   inputTransition,
+  type PendingReplyResult,
   type PermissionReply,
   type PermissionRequest,
   type QuestionRequest,
+  type ReplyResolvedAbsent,
   type SessionLookup,
 } from "@otk/protocol";
 import { type EntryChanges, permissionRouting } from "./entry-observations.ts";
@@ -17,7 +19,7 @@ import type { DisclosureIdentity } from "./disclosure.ts";
 import { formQuestionID } from "./forms.ts";
 import { type Feedback, RequestFailure } from "./failures.ts";
 import { actionFeedback, errorFeedback } from "./failure-features.ts";
-import type { RequestOptions } from "./requests.ts";
+import type { ClientIntent, RequestOptions } from "./requests.ts";
 import type { QuestionResponse, Rpc } from "./rpc.ts";
 import { createQuestionForm, type QuestionForm } from "./question-form.ts";
 import type { StateFactory } from "./state.ts";
@@ -55,6 +57,30 @@ export type AttentionRequest =
   | QuestionRequest
   | FormRequest;
 
+/** A native-only interruption can retain the displayed identity, never admit
+ * a new one. Candidates are verified, pending, non-dismissed lifetimes. */
+export function surfaceRequest<T extends PermissionRequest | QuestionRequest>(
+  candidates: readonly T[],
+  previous: T | undefined,
+  transport: boolean,
+  ready: (request: T) => boolean,
+  offered: (request: T) => boolean | undefined,
+): T[] {
+  if (!transport) return [];
+  const retained = previous &&
+    candidates.find((request) =>
+      request.id === previous.id && request.sessionID === previous.sessionID
+    );
+  // Loss of freshness and the readiness frame can arrive in either order.
+  // An explicit absence still drops the identity from candidates entirely.
+  if (retained && (!ready(retained) || offered(retained) === undefined)) {
+    return [retained];
+  }
+  return candidates.filter((request) =>
+    ready(request) && offered(request) === true
+  );
+}
+
 /** PermissionRequest.kind names the tool, not the request family. */
 export function attentionRequestKind(request: AttentionRequest): RequestKind {
   if ("owner" in request) return "form";
@@ -87,6 +113,10 @@ export interface RequestLifetime extends InputPhase {
   form?: FormRequest;
   draft?: unknown;
   response?: RequestResponse;
+  replyIntent?: Pick<ClientIntent, "clientID" | "key"> & {
+    action: RequestResponseAction;
+  };
+  resolvedAbsent?: ReplyResolvedAbsent;
   scopes?: Set<string>;
   /** Client-local receipt clock of this identity; never a server timestamp. */
   arrivedAt?: number;
@@ -139,6 +169,7 @@ type PermissionRecovery = {
 export class RequestLifetimes {
   #records = new Map<string, RequestLifetime>();
   #unverified = new WeakSet<RequestLifetime>();
+  #restoredReplies = new WeakSet<RequestLifetime>();
   #questionForms = new Map<string, string>();
   #consumed = new WeakSet<RequestLifetime>();
   #listeners = new Set<() => void>();
@@ -176,13 +207,23 @@ export class RequestLifetimes {
   }
   snapshot(): unknown {
     return [...this.#records].flatMap(([id, { response: _, ...row }]) =>
-      row.draft !== undefined || row.dismissed ? [[id, row]] : []
+      row.draft !== undefined || row.dismissed || row.replyIntent ||
+        row.resolvedAbsent
+        ? [[id, row]]
+        : []
     );
   }
   restore(value: unknown): void {
     for (const [key, row] of value as [string, RequestLifetime][]) {
       // Saved input is custody, not fresh server authority or a new arrival.
-      const restored = { ...row, arrivedAt: undefined };
+      const restored: RequestLifetime = { ...row, arrivedAt: undefined };
+      if (row.replyIntent) {
+        this.#restoredReplies.add(restored);
+        restored.response = {
+          state: "sending",
+          action: row.replyIntent.action,
+        };
+      }
       this.#unverified.add(restored);
       this.#records.set(key, restored);
       if (row.form?.questionID) {
@@ -743,17 +784,23 @@ export class RequestLifetimes {
     action: RequestResponseAction,
     send: () => Promise<unknown>,
     answers?: string[][],
+    intent?: ClientIntent,
   ): Promise<void> {
     const row = this.get(kind, id);
     if (row?.state !== "pending" || row.response?.state === "sending") return;
     const response: RequestResponse = { state: "sending", action, answers };
     const settle = this.settlement(kind, id);
+    if (intent) {
+      row.replyIntent = { clientID: intent.clientID, key: intent.key, action };
+    }
     row.response = response;
     this.#changed();
     try {
-      await send();
-      settle();
+      const result = await send();
+      if (isReplyResolvedAbsent(result)) this.#resolveAbsent(kind, row, result);
+      else settle();
     } catch (cause) {
+      if (row.replyIntent?.key === intent?.key) row.replyIntent = undefined;
       if (this.get(kind, id) !== row || row.response !== response) return;
       row.response = {
         state: "refused",
@@ -765,6 +812,51 @@ export class RequestLifetimes {
       };
       this.#changed();
       throw cause;
+    }
+  }
+  #resolveAbsent(
+    kind: RequestKind,
+    row: RequestLifetime,
+    result: ReplyResolvedAbsent,
+  ): void {
+    if (this.get(kind, row.id) !== row || row.resolvedAbsent) return;
+    this.#atomic(() => {
+      row.resolvedAbsent = result;
+      row.replyIntent = undefined;
+      this.#retire(kind, row.id, "settled-remotely", "resolved-absent");
+      this.#changed();
+    });
+  }
+  /** Managed reload hands the captured identity back to the original receipt. */
+  receiveReplyResult(
+    state: Readonly<import("./requests.ts").OperationState>,
+    result?: unknown,
+  ): void {
+    if (state.phase !== "succeeded" && state.phase !== "failed") return;
+    const kind = state.method === "permission.reply"
+      ? "permission"
+      : state.method === "question.reply" || state.method === "question.reject"
+      ? "question"
+      : undefined;
+    if (!kind) return;
+    for (const row of this.#records.values()) {
+      const intent = row.replyIntent;
+      if (
+        intent?.key !== state.ref.key || intent.clientID !== state.ref.clientID
+      ) continue;
+      if (!this.#restoredReplies.has(row)) return;
+      this.#restoredReplies.delete(row);
+      if (isReplyResolvedAbsent(result)) this.#resolveAbsent(kind, row, result);
+      else if (state.phase === "succeeded") {
+        this.settlement(kind, row.id)();
+        row.replyIntent = undefined;
+        this.#changed();
+      } else if (state.phase === "failed") {
+        row.replyIntent = undefined;
+        row.response = undefined;
+        this.#changed();
+      }
+      return;
     }
   }
   dispatch(
@@ -781,6 +873,8 @@ export class RequestLifetimes {
         input.requestID,
         input.reply,
         () => admit(() => rpc.call("permission.reply", input, options)),
+        undefined,
+        options?.intent,
       );
     }
     if (reply.kind === "question") {
@@ -804,6 +898,7 @@ export class RequestLifetimes {
               : dismiss()
           ),
         answers,
+        options?.intent,
       );
     }
     if ("answer" in reply) {
@@ -867,6 +962,7 @@ export class RequestLifetimes {
     if (kind === "permission") this.#retirePermissionScopes(id);
     Object.assign(row, phase);
     row.response = undefined;
+    if (state === "settled-locally") row.replyIntent = undefined;
     row.reason = reason;
     this.#records.set(key(kind, row.id), row);
     this.#retireFolds(row);
@@ -1136,4 +1232,27 @@ export class RequestLifetimes {
   dismissed(scope: string, entry: SessionLookup): RequestLifetime[] {
     return this.#pending(scope, entry).filter((row) => row.dismissed);
   }
+  /** Only an unresolved result needs copy; the correlated tool renders itself. */
+  absentReplies(scope: string, entry: SessionLookup): RequestLifetime[] {
+    return [...this.#records.values()].filter((row) =>
+      row.resolvedAbsent && !row.resolvedAbsent.transcript &&
+      this.#inScope(row, scope, entry) && !!row.sessionID &&
+      !this.#deleted(row.sessionID)
+    );
+  }
+}
+
+export function isReplyResolvedAbsent(
+  result: unknown,
+): result is Exclude<PendingReplyResult, null> {
+  return !!result && typeof result === "object" &&
+    "state" in result && result.state === "resolved-absent";
+}
+
+export function absentReplyText(row: RequestLifetime): string[] {
+  if (typeof row.draft === "string") return row.draft ? [row.draft] : [];
+  const form = row.draft as import("./forms.ts").FormState | undefined;
+  return Object.values(form?.drafts ?? {}).flatMap((draft) =>
+    draft.choice?.own ? [draft.choice.own] : []
+  );
 }
