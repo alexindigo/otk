@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { OperationFailure } from "@otk/protocol";
-import { heldTranscriptsMigrations, OtkDb, SessionDirectory } from "@otk/store";
+import {
+  heldTranscriptsMigrations,
+  OtkDb,
+  SessionDirectory,
+  SessionOwners,
+  sessionOwnersMigrations,
+} from "@otk/store";
 import { RequestFailure } from "@otk/client";
 import { type Harness, HarnessError, type HarnessSink } from "@otk/harness";
 import type { IndexMetadata, RpcResult, SessionListPage } from "@otk/protocol";
@@ -9,6 +15,8 @@ import { startApplication } from "../../../application.ts";
 import { register as registerSessions } from "../../../core/features/sessions.ts";
 import { InstanceRegistry } from "../../../core/instances.ts";
 import { startInstance } from "../../../core/service.ts";
+import { InstanceDigest } from "../../../core/digest/runtime.ts";
+import { OwnershipMap } from "../../../core/index/ownership.ts";
 import { SessionHierarchy } from "../../../core/index/session-hierarchy.ts";
 import { SessionReads } from "../../../core/index/session-reads.ts";
 import { ExecutionFailure } from "../../../core/requests/failures.ts";
@@ -212,6 +220,61 @@ test("guarded identities forward independent priorities", async function guarded
     { keys: [child.id], signal, priority: "background" },
     { keys: [child.id], signal, priority: "user" },
   ]);
+});
+
+test("native readiness supersedes a retained first-page preview even while history is pending", async function previewUntilNativeReady() {
+  const config = await settings();
+  const descriptor = {
+    id: "host",
+    kind: "fixture",
+    digestStatePath: config.state.path,
+  };
+  const host = backend("native", []);
+  const digest = new InstanceDigest(descriptor, {
+    provider: "opencode-v1",
+    native: {
+      harness: config.harness,
+      index: config.index,
+      attachments: config.attachments,
+    },
+    policy: config.digest,
+  }, () => {});
+  const instances = new InstanceRegistry(descriptor, host.harness, digest);
+  const owner = instances.default;
+  const db = new OtkDb(config.state.path, [sessionOwnersMigrations], {
+    busyms: 0,
+  });
+  const reads = new SessionReads(
+    () => ({ core: host.harness.core }),
+    instances,
+    new OwnershipMap(new SessionOwners(db), () => {}),
+  );
+  const cached = row("retained", 1);
+  let retainedReads = 0;
+  digest.bridge.retainedList = () => {
+    retainedReads++;
+    return Promise.resolve([cached]);
+  };
+  try {
+    await owner.start({} as HarnessSink);
+    owner.historyStarted();
+    const input = { directory, limit: 1 };
+    const signal = new AbortController().signal;
+    const preview = await reads.retainedList(input, signal);
+    assertEquals(preview?.items.map(({ id }) => id), [cached.id]);
+
+    // Native readiness is published after this cache lookup starts, but before
+    // the awaiting list handler could return the preview as its result.
+    const overtaken = reads.retainedList(input, signal);
+    owner.connectionState = "connected";
+    assertEquals(await overtaken, undefined);
+    assertEquals(await reads.retainedList(input, signal), undefined);
+    assertEquals(retainedReads, 2);
+    assert(owner.initialInventoryPending);
+  } finally {
+    await owner.stop();
+    db.close();
+  }
 });
 
 test("native absence settles with history pending; a partial lookup stays unconfirmed and resolves later", async function distinguishNativeAbsence() {

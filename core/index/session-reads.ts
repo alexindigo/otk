@@ -555,12 +555,20 @@ export class SessionReads {
   ): Promise<SessionListResult | undefined> {
     const instances = this.instances;
     if (!instances || input.before) return;
-    const pending = () => instances.default.initialInventoryPending;
-    if (!pending()) return;
+    const primary = instances.default;
+    if (!primary.initialInventoryPending) return;
     const sources = typeof input.parentID === "string"
       ? [resolveSessionInstance(instances, this.ownership!, input.parentID)]
         .filter((owner) => owner !== undefined)
       : [...instances.values()];
+    // Catch-up is not a prerequisite for a bounded native page. The retained
+    // reply belongs only to bootstrap, before native can answer the scope.
+    function needsPreview() {
+      if (!primary.initialInventoryPending) return false;
+      const serving = sources.filter((owner) => owner.serving);
+      return !serving.length || serving.some((owner) => !owner.nativeReady);
+    }
+    if (!needsPreview()) return;
     const pages = await Promise.all(sources.map(async (owner) => {
       const { admission } = this.#source(owner);
       const items = await owner.digest?.bridge.retainedList(input, signal) ??
@@ -576,8 +584,8 @@ export class SessionReads {
       return accepted;
     }));
     signal.throwIfAborted();
-    // Do not send an unsettled result after the only refresh event was sent.
-    if (!pending()) return;
+    // Readiness or the final refresh can race the retained lookup.
+    if (!needsPreview()) return;
     return {
       items: pages.flat().sort(order).slice(0, input.limit ?? 20),
       older: null,

@@ -13,7 +13,11 @@ import type { SessionListPage } from "@otk/protocol";
 import type { DigestPressure } from "../../core/digest/protocol.ts";
 import { DigestBridge } from "../../core/digest/bridge.ts";
 import { InboxFeature } from "../../core/features/inbox.ts";
-import { sessionListReadCodec } from "@otk/harness";
+import {
+  type ProviderReadKinds,
+  type ProviderReadOptions,
+  sessionListReadCodec,
+} from "@otk/harness";
 import { coreBackendFixture } from "../support/core-backend.ts";
 import { startWithManualWorkerClock } from "../fixtures/core/manual-worker-clock.ts";
 import {
@@ -768,6 +772,57 @@ test("@load @sessions @attention project-only cold and warm startup seeds an unt
   } finally {
     await client.close();
     await app.stop();
+  }
+});
+
+test("@load @sessions @transport project demand completes its native page while startup history is held", async () => {
+  const native = await nativeFixture(500, true);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const original = DigestBridge.prototype.read;
+  DigestBridge.prototype.read = async function holdTerminalHistory<
+    K extends keyof ProviderReadKinds,
+  >(
+    kind: K,
+    input: ProviderReadKinds[K]["input"],
+    options: ProviderReadOptions,
+  ): Promise<ProviderReadKinds[K]["result"]> {
+    if (
+      kind === "supervision.terminals" &&
+      this.options.statePath === native.settings.state.path
+    ) {
+      entered.resolve();
+      await release.promise;
+    }
+    return await original.call(
+      this,
+      kind,
+      input,
+      options,
+    ) as ProviderReadKinds[K]["result"];
+  };
+  let app: Awaited<ReturnType<typeof start>> | undefined;
+  let client: WsClient | undefined;
+  try {
+    app = await start(native.settings);
+    await entered.promise;
+    assert(app.instances.default.nativeReady);
+    assert(app.instances.default.historyPending);
+    client = new WsClient(`http://127.0.0.1:${app.server.addr.port}`);
+    await client.connect(idle);
+    const page = await client.rpc<SessionListPage>("sessions.list", {
+      directory: idle,
+    });
+    assertEquals(page.items.length, 20);
+    assertEquals(page.load.state, "complete");
+    assertEquals(page.load.boundary, { kind: "page", limit: 20 });
+    assert(page.older);
+    assert(app.instances.default.historyPending);
+  } finally {
+    release.resolve();
+    DigestBridge.prototype.read = original;
+    await client?.close();
+    await app?.stop();
   }
 });
 
