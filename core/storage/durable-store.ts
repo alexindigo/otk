@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  ContainerPathsStore,
   DurableStore,
   readProgramContainerSetting,
   type StoreQueries,
@@ -27,24 +28,48 @@ export function openApplicationDurableStore<Reads>(options: {
   });
 }
 
-/** The legacy Other fallback adopts only its feature, then joins shutdown
- * before the serving composition opens the database. */
-export async function readStartupProgramContainer(
+/** Adopt only the programs feature, and close before serving opens storage. */
+async function readStartupPrograms<T>(
   statePath: string,
   busyms: number,
-  program: string,
-): Promise<ReturnType<typeof readProgramContainerSetting>> {
+  read: (queries: StoreQueries) => T,
+): Promise<T> {
   const store = await openDurableStore({
     statePath,
     busyms,
     config: { layoutEpoch: randomID(), mode: "startup-program-policy" },
-    reads: (queries) => () => readProgramContainerSetting(queries, program),
+    reads: (queries) => () => read(queries),
   });
   try {
     return store.read();
   } finally {
     await store.close();
   }
+}
+
+export function readStartupProgramContainer(
+  statePath: string,
+  busyms: number,
+  program: string,
+) {
+  return readStartupPrograms(
+    statePath,
+    busyms,
+    (queries) => readProgramContainerSetting(queries, program),
+  );
+}
+
+export function readStartupPathMaterializations(
+  statePath: string,
+  busyms: number,
+  instances: readonly string[],
+): Promise<ReadonlySet<string>> {
+  return readStartupPrograms(statePath, busyms, (queries) => {
+    const paths = new ContainerPathsStore(queries);
+    return new Set(
+      instances.filter((instance) => paths.isMaterialized(instance)),
+    );
+  });
 }
 
 function openDurableStore<Reads>(store: {

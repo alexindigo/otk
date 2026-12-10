@@ -60,11 +60,15 @@ export function storageFailure(
 }
 /** Explicit semantic failures only; arbitrary exceptions remain diagnostic causes. */
 export class ExecutionFailure extends Error {
-  constructor(readonly failure: Omit<PublicFailure, "diagnosticID">) {
+  constructor(
+    readonly failure: Omit<PublicFailure, "diagnosticID">,
+    cause?: unknown,
+  ) {
     super(
       failure.code === "request.expired"
         ? "Request window expired"
         : "Request rejected",
+      { cause },
     );
     if (failure.code === "request.expired") {
       this.failure = {

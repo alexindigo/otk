@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
+import { createIndex } from "@otk/client";
 import type { Harness, HarnessSink } from "@otk/harness";
 import type {
   AssistantMessage,
+  IndexMetadata,
   MessagePage,
   ServerFrame,
   SessionMetadata,
@@ -16,9 +18,11 @@ import {
   processStorage,
   requestReadProjections,
 } from "@otk/store";
+import { InstanceDigest } from "../../../core/digest/runtime.ts";
 import { HeldTranscriptWindow } from "../../../core/features/held-transcripts.ts";
 import { prefsOptions, register } from "../../../core/features/prefs.ts";
 import { rawHeldPage } from "../../../core/held-transcript-input.ts";
+import { claimProvenSession } from "../../../core/index/ownership.ts";
 import { IndexStore } from "../../../core/index/store.ts";
 import { InstanceRegistry } from "../../../core/instances.ts";
 import { DurableRequestRepository } from "../../../core/requests/durable-repository.ts";
@@ -175,6 +179,363 @@ test("a legacy restore patch cannot precede the durable transcript reopen", asyn
     await f.app.stop();
   }
 });
+
+function indexPhase(entry: Pick<IndexMetadata, "deleted"> | undefined) {
+  if (!entry) return "absent";
+  return entry.deleted ? "tombstone" : "live";
+}
+
+test("index lifetime notifies native restore when the digest was queued behind deletion", async function notifyQueuedRestore() {
+  const config = cfg();
+  const index = new IndexStore();
+  const id = "queued-restore";
+  index.upsert({
+    id,
+    directory: "/project",
+    projectID: "project",
+    title: "queued restore",
+    timeCreated: 1,
+    timeUpdated: 1,
+    archived: false,
+    status: "idle",
+    attention: {
+      permissions: 0,
+      questions: 0,
+      childPermissions: 0,
+      childQuestions: 0,
+    },
+  });
+  const deletion = Promise.withResolvers<() => boolean>();
+  const restore = Promise.withResolvers<() => boolean>();
+  const restoring = Promise.withResolvers<void>();
+  const unbind = index.bindLifetimeAdmission({
+    current: () => true,
+    admit({ kind, before }) {
+      if (kind === "deleted") return deletion.promise;
+      if (kind === "digest-live" && before?.deleted) {
+        restoring.resolve();
+        return restore.promise;
+      }
+      return true;
+    },
+    track() {},
+  });
+  const native: [boolean, string][] = [];
+  const digest = new InstanceDigest({ id: "host", digestStatePath: "." }, {
+    provider: "opencode-v2-server",
+    native: {
+      serviceFile: "unused.json",
+      db: "unused.db",
+      requestms: 100,
+      attachments: config.attachments,
+    },
+    policy: config.digest,
+    deletionChanged(key, deleted) {
+      native.push([deleted, indexPhase(index.getMetadata(key))]);
+    },
+  }, () => {});
+  digest.bindIndex(index);
+  const pending: Promise<void>[] = [];
+  function deliver(revision: number, deleted: boolean) {
+    digest.bridge.options.publish(
+      {
+        sessionID: id,
+        revision,
+        delta: {
+          summary: { state: "ready", revision },
+          turns: { upsert: {}, remove: [] },
+          deleted: deleted ? { at: 2, how: "provider" } : null,
+        },
+      },
+      () => true,
+      (work) => pending.push(work),
+    );
+  }
+  try {
+    deliver(1, true);
+    deliver(2, false);
+    assertEquals(native, []);
+    assertEquals(indexPhase(index.getMetadata(id)), "live");
+    deletion.resolve(() => true);
+    await bounded(restoring.promise);
+    assertEquals(native, [[true, "tombstone"]]);
+    restore.resolve(() => true);
+    await bounded(Promise.all(pending));
+    assertEquals(native, [[true, "tombstone"], [false, "live"]]);
+  } finally {
+    unbind();
+    deletion.resolve(() => false);
+    restore.resolve(() => false);
+    await Promise.allSettled(pending);
+  }
+});
+
+test("index lifetime orders only the affected identity and drops retired evidence", async function keepLifetimeTailsKeyed() {
+  const index = new IndexStore();
+  const row: SessionMetadata = {
+    id: "held",
+    directory: "/project",
+    projectID: "project",
+    title: "original",
+    timeCreated: 1,
+    timeUpdated: 1,
+    archived: false,
+    status: "idle",
+    attention: {
+      permissions: 0,
+      questions: 0,
+      childPermissions: 0,
+      childQuestions: 0,
+    },
+  };
+  index.upsert(row);
+  const ack = Promise.withResolvers<() => boolean>();
+  const admissions: string[] = [];
+  const unbind = index.bindLifetimeAdmission({
+    current: () => true,
+    admit({ id, kind }) {
+      admissions.push(`${id}:${kind}`);
+      return kind === "deleted" ? ack.promise : true;
+    },
+    track() {},
+  });
+  let current = true;
+  const deleted = index.publishDigest({
+    id: row.id,
+    revision: 1,
+    summary: { state: "ready", revision: 1 },
+    turns: { upsert: {}, remove: [] },
+    deleted: { at: 2, how: "provider" },
+  }, () => current);
+  const same = index.upsert({ ...row, title: "later" });
+  try {
+    assert(deleted instanceof Promise);
+    assert(same instanceof Promise);
+    assertEquals(index.upsert({ ...row, id: "unrelated" }), undefined);
+    assertEquals(indexPhase(index.getMetadata("unrelated")), "live");
+    assertEquals(index.getMetadata(row.id)?.title, "original");
+    assertEquals(admissions, ["held:deleted", "unrelated:metadata"]);
+    current = false;
+    ack.resolve(() => true);
+    assertEquals(await bounded(deleted), false);
+    await bounded(same);
+    assertEquals(indexPhase(index.getMetadata(row.id)), "live");
+    assertEquals(index.getMetadata(row.id)?.title, "later");
+    assertEquals(admissions, [
+      "held:deleted",
+      "unrelated:metadata",
+      "held:metadata",
+    ]);
+  } finally {
+    unbind();
+    ack.resolve(() => false);
+    await Promise.allSettled([deleted, same]);
+  }
+});
+
+for (
+  const change of [
+    "digest delete",
+    "sink indexRemove",
+    "metadata reopen",
+  ] as const
+) {
+  test(`index lifetime waits for the Directory acknowledgement (${change})`, async function acknowledgeIndexLifetime() {
+    const config = cfg();
+    config.server.port = 0;
+    config.state.path = await fixture();
+    const index = new IndexStore();
+    const store = await storage(config.state.path);
+    const ownership = workerOwnership(store, () => {});
+    const lifetime = gate();
+    const reopening = change === "metadata reopen";
+    const id = "lifetime-session";
+    let sink: HarnessSink | undefined;
+    const unexpected = (): never => {
+      throw new Error("Unexpected native read");
+    };
+    const harness: Harness = {
+      capabilities: {},
+      core: {
+        kind: "arbitrary",
+        version: "fixture",
+        start(port) {
+          sink = port;
+          port.connection("connected");
+          port.bootstrapComplete();
+          return Promise.resolve();
+        },
+        async stop() {},
+        subscriptions() {},
+        identities: unexpected,
+        getSession: unexpected,
+        listSessions: unexpected,
+        listChildren: unexpected,
+        listMessages: unexpected,
+        createSession: unexpected,
+      },
+    };
+    const instances = InstanceRegistry.standalone(harness);
+    const key = { instanceID: instances.default.descriptor.id, sessionID: id };
+    const held = new HeldTranscriptWindow(
+      store.read.held,
+      workerHeldWindow({
+        async execute(command, lane) {
+          if (
+            command.name === "heldTranscript.lifetime" &&
+            command.input.session.instanceID === key.instanceID &&
+            command.input.session.sessionID === key.sessionID &&
+            command.input.deleted === !reopening
+          ) await lifetime.hold();
+          return await store.execute(command, lane);
+        },
+      }),
+    );
+    const rpc = new RpcRegistry(harness, undefined);
+    register(rpc, harness, store.read.prefs);
+    const app = await startCore({
+      cfg: config,
+      staticRoot: config.state.path,
+      prefs: store.read.prefs,
+      rpc,
+      index,
+      instances,
+      heldTranscripts: held,
+      directoryWrites: workerSessionDirectory(store),
+      durable: {
+        ownership,
+        availability: processStorage,
+        receipts: new DurableStorageRequests(
+          new DurableRequestRepository(store),
+        ),
+        close: () => store.close(),
+      },
+    });
+    let publication: Promise<void> | undefined;
+    let unlisten: (() => void) | undefined;
+    try {
+      assert(sink?.index?.publishDigest && sink.joinPublication);
+      const joinPublication = sink.joinPublication.bind(sink);
+      const row: SessionMetadata = {
+        id,
+        directory: "/project",
+        projectID: "project",
+        title: "Session lifetime",
+        timeCreated: 1,
+        timeUpdated: 1,
+        archived: false,
+        status: "idle",
+        attention: {
+          permissions: 0,
+          questions: 0,
+          childPermissions: 0,
+          childQuestions: 0,
+        },
+      };
+      const admission = ownership.scope(instances.default.publication());
+      assert(await claimProvenSession(admission, id));
+      assertEquals(ownership.get(id), key.instanceID);
+      const before = reopening
+        ? { state: "missing", generation: 1 }
+        : { state: "live", generation: 0 };
+      const beforePhase = reopening ? "absent" : "live";
+      if (reopening) {
+        // Native absence, not a digest tombstone or an index eviction.
+        const missing = await store.execute({
+          name: "sessionDirectory.missing",
+          input: key,
+        });
+        assertEquals(missing.value, before);
+      } else {
+        sink.indexUpsert(row);
+        await bounded(joinPublication(() => true));
+      }
+      assertEquals(held.directory.verdict(key), before);
+      assertEquals(indexPhase(index.getMetadata(id)), beforePhase);
+      const client = createIndex();
+      assert(client.receive("test", index.snapshot()));
+      assertEquals(indexPhase(client.get("test", id)), beforePhase);
+      const earlyFrames: string[] = [];
+      const rejectedFrames: ServerFrame[] = [];
+      unlisten = index.listen(function consumeLifetimeFrame(frame) {
+        if (frame.t !== "index.patch" && frame.t !== "index.snapshot") return;
+        if (held.directory.verdict(key).generation === before.generation) {
+          earlyFrames.push(frame.t);
+        }
+        if (!client.receive("test", frame)) rejectedFrames.push(frame);
+      });
+
+      if (change === "digest delete") {
+        const accepted = sink.index.publishDigest({
+          id,
+          revision: 1,
+          summary: { state: "ready", revision: 1 },
+          turns: { upsert: {}, remove: [] },
+          deleted: { at: 2, how: "provider" },
+        }, () => true);
+        publication = Promise.resolve(accepted).then(
+          async function joinDigestLifetime(accepted) {
+            // The RED implementation returns synchronous acceptance, while
+            // the service observer still owns an outstanding writer promise.
+            await joinPublication(() => true);
+            assertEquals(accepted, true);
+          },
+        );
+      } else {
+        if (change === "sink indexRemove") sink.indexRemove(id);
+        else sink.indexUpsert(row);
+        publication = joinPublication(() => true);
+      }
+      void publication.catch(() => {});
+      await bounded(lifetime.reached.promise);
+      const whileHeld = {
+        directory: held.directory.verdict(key),
+        owner: indexPhase(index.getMetadata(id)),
+        snapshot: indexPhase(
+          index.snapshot().entries.find((row) => row.id === id),
+        ),
+        client: indexPhase(client.get("test", id)),
+      };
+
+      // Check the first read after the producer joins, even on the RED pin.
+      lifetime.release.resolve();
+      await bounded(publication);
+      index.flush();
+      const afterPhase = reopening
+        ? "live"
+        : change === "digest delete"
+        ? "tombstone"
+        : "absent";
+      assertEquals(held.directory.verdict(key), {
+        state: reopening ? "live" : "deleted",
+        generation: before.generation + 1,
+      });
+      assertEquals(indexPhase(index.getMetadata(id)), afterPhase);
+      assertEquals(indexPhase(client.get("test", id)), afterPhase);
+      assertEquals(ownership.get(id), key.instanceID);
+      assertEquals(rejectedFrames, []);
+      assertEquals(
+        { ...whileHeld, earlyFrames },
+        {
+          directory: before,
+          owner: beforePhase,
+          snapshot: beforePhase,
+          client: beforePhase,
+          earlyFrames: [],
+        },
+        "No lifetime change may be readable or emitted before the writer acknowledges it",
+      );
+    } finally {
+      lifetime.release.resolve();
+      try {
+        await publication;
+      } finally {
+        unlisten?.();
+        await app.stop();
+      }
+    }
+  });
+}
 
 test("standalone sync callbacks join first witnesses and held delete/reopen in source order", async function acknowledgeStandalonePublication() {
   const config = cfg();

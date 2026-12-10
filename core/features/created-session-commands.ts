@@ -88,7 +88,14 @@ export type CreatedSessionCompletionCommands = {
   "session.create": Completion<ContentSession>;
   "session.fork": Completion<ContentSession, { placement?: ForkPlacement }>;
   "tasks.createSession": Completion<RpcResult<"tasks.createSession">>;
-  "projects.add": Completion<RpcResult<"projects.add">>;
+  "projects.add": Completion<RpcResult<"projects.add">, { activated?: true }>;
+};
+
+export type ProjectAddSaveCommand = {
+  "projects.saveCreated": {
+    input: Readonly<ReceiptKey>;
+    result: { projects: Data<ProjectChange>[] };
+  };
 };
 
 export function isCreatedSessionCompletion(
@@ -111,7 +118,7 @@ export function createdSessionCompletionRegistry(
   projects: Projects,
   requests: Requests,
   now: () => number = Date.now,
-): WriterRegistry<CreatedSessionCompletionCommands> {
+): WriterRegistry<CreatedSessionCompletionCommands & ProjectAddSaveCommand> {
   function complete<T>(
     method: keyof CreatedSessionCompletionCommands,
     { key, expectedSeq }: Fence,
@@ -151,6 +158,21 @@ export function createdSessionCompletionRegistry(
   }
 
   return {
+    "projects.saveCreated": function saveCreatedProject(key, tx) {
+      // Recovery can repeat this idempotent save, but only from the fenced
+      // native outcome. The checkpoint stays nonterminal until placement.
+      const record = requests.get(key);
+      if (
+        !record || record.method !== "projects.add" ||
+        record.execution !== "native" || record.dispatched_at === null ||
+        record.state === "succeeded" || record.state === "failed" ||
+        record.state === "released"
+      ) throw new Error("Receipt does not match saved project command");
+      const session = createdReceipt.restore(record);
+      requireCreatedTaskMatch(!session.parentID);
+      projects.activate(record.principal, session.directory, tx);
+      return { projects: projects.pendingChanges(tx) };
+    },
     "session.create": function completeSessionCreate(input, tx) {
       return complete("session.create", input, tx, (record, scope) => {
         const session = createdReceipt.restore(record);
@@ -207,7 +229,9 @@ export function createdSessionCompletionRegistry(
         placeCreatedTask(tasks, seen, record.principal, session, {
           directory: session.directory,
         }, scope);
-        projects.activate(record.principal, session.directory, scope);
+        if (!input.activated) {
+          projects.activate(record.principal, session.directory, scope);
+        }
         return {
           ...projects.get(record.principal, session.directory),
           sessionID: session.id,
@@ -224,8 +248,15 @@ export function projectCreatedSessionAcks(
   projects: Projects,
 ) {
   return function applyCreatedSessionAck(
-    { value }: WriterPublication<ApplicationWrite>,
+    publication: WriterPublication<ApplicationWrite>,
   ): undefined {
+    if (publication.name === "projects.saveCreated") {
+      for (const change of publication.value.projects) {
+        projects.publishCommitted(change);
+      }
+      return undefined;
+    }
+    const { value } = publication;
     if (!value || typeof value !== "object" || !("createdChanges" in value)) {
       return undefined;
     }

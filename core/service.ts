@@ -141,7 +141,18 @@ export function startInstance(
   const { active, allows, claim, instanceID } = admission;
   const heldWork = publication?.held ??
     (held?.writes || view.admitLive ? new HeldPublicationWork() : undefined);
-  const trackHeld = (work: void | Promise<void>) => heldWork?.track(work);
+  function trackHeld(work: void | Promise<void>) {
+    heldWork?.track(work);
+    return work;
+  }
+  const removals = new HeldPublicationWork();
+  function deletePublishedSession(id: string, current = () => true) {
+    const result = index.deleteSession(admission, id, current, "remove");
+    if (typeof result === "boolean") return;
+    const work = result.then(() => {});
+    removals.track(work);
+    return work;
+  }
   const allowRelated = (event: import("@otk/protocol").ContentOp) => {
     const related = event.op === "task.progress"
       ? event.childSessionID
@@ -266,13 +277,7 @@ export function startInstance(
       active() && index.projectMetadata(project, source, instanceID),
     indexReset: (rows) => trackHeld(view.resetMetadata(rows)),
     indexUpsert: (row, current) => trackHeld(view.upsertMetadata(row, current)),
-    indexRemove: (id) => {
-      if (held?.writes && admission.owns(id)) {
-        instance.observeSessionTerminal(id, "deleted");
-        trackHeld(held.lifetime({ instanceID, sessionID: id }, true));
-      }
-      view.remove(id);
-    },
+    indexRemove: deletePublishedSession,
     content: (id, event, clock) => {
       if (!active()) return;
       if (allowRelated(event) && claim(id)) {
@@ -303,6 +308,7 @@ export function startInstance(
       async joinPublication(current: () => boolean, ready = false) {
         if (!active() || !current()) return;
         if (ready) instance.transcript?.flushRetention();
+        await removals.join();
         await heldWork?.join();
         if (ready) await restoreUnseen(() => active() && current());
       },
@@ -341,15 +347,17 @@ export function startInstance(
     if (!active()) return;
     const submitted = generation;
     const current = () => active() && submitted === generation;
-    tail = tail.then(async () => {
+    const work = tail.then(async () => {
       if (!current() || failedGeneration === submitted) return;
       await apply(current);
-    }).catch((error) => {
+    });
+    tail = work.catch((error) => {
       if (!current()) return;
       failedGeneration = submitted;
       if (starting) startupFailed = { error };
       else publication?.diagnostic?.("warn", "standalone publication", error);
     });
+    return work;
   }
   function prove(id: string, current: () => boolean, row?: SessionMetadata) {
     return view.admitLive?.({
@@ -404,11 +412,11 @@ export function startInstance(
         await sink.joinPublication?.(current);
       });
     },
-    indexRemove(id) {
-      enqueue(async (current) => {
-        if (await prove(id, current) && current()) {
-          sink.indexRemove(id);
-          await sink.joinPublication?.(current);
+    indexRemove(id, stillCurrent = () => true) {
+      return enqueue(async (generation) => {
+        const current = () => generation() && stillCurrent();
+        if (current() && await prove(id, current) && current()) {
+          await sink.indexRemove(id, current);
         }
       });
     },
@@ -474,6 +482,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
   const starts = new Map<InstanceRuntime, Promise<void>>();
   const standaloneJoins: (() => Promise<void>)[] = [];
   const heldPublications = new Map<string, HeldPublicationWork>();
+  const lifetimePublications = new Set<Promise<unknown>>();
   function heldPublication(id: string): HeldPublicationWork | undefined {
     if (!options.heldTranscripts?.writes) return;
     let work = heldPublications.get(id);
@@ -508,6 +517,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       // Retire the adapters first so a bootstrap waiting on native I/O can return.
       await Promise.allSettled(starts.values());
       await Promise.all(standaloneJoins.map((join) => join()));
+      await Promise.allSettled(lifetimePublications);
       for (const work of heldPublications.values()) {
         await attempt(() => work.join());
       }
@@ -545,24 +555,50 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
     index.bindProjectOwners(ownership, instance.descriptor.id);
     const held = options.heldTranscripts;
     if (held?.writes) {
-      const unbind = index.bindDigestReopen(function commitDigestReopen(entry) {
-        const instanceID = ownership.get(entry.id);
-        if (instanceID === undefined) return;
-        const key = { instanceID, sessionID: entry.id };
-        if (!entry.deleted && held.directory.generation(key) !== undefined) {
-          return;
-        }
-        const work = Promise.resolve(held.lifetime(key, false));
-        heldPublication(instanceID)?.track(work);
-        return work;
+      const unbind = index.bindLifetimeAdmission({
+        current: () => !stopping,
+        admit({ id, before, kind, owner }) {
+          const instanceID = ownership.get(id);
+          if (instanceID === undefined) return owner === undefined;
+          if (owner !== undefined && owner !== instanceID) return false;
+          const runtime = instances.get(instanceID);
+          const publication = runtime?.publication();
+          if (publication && !publication.active()) return false;
+          if (kind === "metadata" && before?.deleted) return true;
+          const key = { instanceID, sessionID: id };
+          const verdict = held.directory.verdict(key);
+          const deleting = kind === "deleted" || kind === "recover-delete";
+          const wanted = deleting ? "deleted" : "live";
+          if (verdict.state === wanted) return true;
+          if (kind === "recover-delete" && !before?.deleted) return false;
+          // Live native tails are not durable claims. Number and retain them
+          // before submitting the purge, not from the published tombstone.
+          if (deleting) runtime?.observeSessionTerminal(id, "deleted");
+          return Promise.resolve(held.lifetime(key, deleting)).then(() => {
+            const acknowledged = held.directory.verdict(key);
+            return () => {
+              if (
+                publication && !publication.active() ||
+                ownership.get(id) !== instanceID
+              ) return false;
+              const live = held.directory.verdict(key);
+              return acknowledged.state === wanted && live.state === wanted &&
+                live.generation === acknowledged.generation;
+            };
+          });
+        },
+        track(work) {
+          lifetimePublications.add(work);
+          const settled = () => lifetimePublications.delete(work);
+          void work.then(settled, settled);
+        },
       });
       sources.push({ listen: () => () => {}, close: unbind });
     }
-    // The index's accepted lifetime change opens or closes a held generation:
-    // a deletion fences old reads and writes, an authoritative resurrection
-    // opens a new generation instead of reusing the old one.
+    // Direct composition retains its synchronous observer semantics. For the
+    // worker, the observer is only a live idle signal, never a lifetime writer.
     const stopTranscriptObservation = index.observe(
-      function observeTranscriptTerminal(entry, previous, delta) {
+      function observeTranscriptTerminal(entry, previous) {
         const held = options.heldTranscripts;
         const deleted = !!entry.deleted;
         const deletionChanged = deleted !== !!previous?.deleted;
@@ -570,7 +606,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
           entry.status === "idle" && entry.activityAuthority === "current" &&
           (previous.status !== "idle" ||
             previous.activityAuthority !== "current");
-        const terminal = deleted && deletionChanged
+        const terminal = !held?.writes && deleted && deletionChanged
           ? "deleted"
           : idle
           ? "idle"
@@ -580,8 +616,10 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
         const missing = !!held && !deleted && !deletionChanged &&
           !held.writes && held.directory.isMissing(entry.id);
         if (
-          !terminal && (!held || !deletionChanged) && !missing && !held?.writes
-        ) return;
+          !terminal && (!held || held.writes || !deletionChanged) && !missing
+        ) {
+          return;
+        }
         const instanceID = ownership.get(entry.id);
         if (instanceID === undefined) return;
         const key = { instanceID, sessionID: entry.id };
@@ -592,14 +630,8 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
         ) {
           instances.get(instanceID)?.observeSessionTerminal(entry.id, terminal);
         }
-        if (!held) return;
-        // A worker-backed digest's positive edge used pre-publication admission.
-        if (delta && !deleted && held.writes) return;
-        const reopen = !deleted && (missing || held.writes &&
-            held.directory.generation(key) === undefined);
-        if (deletionChanged || reopen) {
-          const work = held.lifetime(key, deleted);
-          heldPublication(instanceID)?.track(work);
+        if (held && !held.writes && (deletionChanged || missing)) {
+          held.lifetime(key, deleted);
         }
       },
     );
@@ -608,7 +640,18 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
     if (options.heldTranscripts) {
       rpc.bindDirectory(
         options.heldTranscripts.directory,
-        options.directoryWrites,
+        held?.writes && options.directoryWrites
+          ? {
+            ...options.directoryWrites,
+            confirmDelete: (scope, id, current, recovery) =>
+              index.deleteSession(
+                scope,
+                id,
+                current,
+                recovery ? "recover" : "confirm",
+              ),
+          }
+          : options.directoryWrites,
       );
     }
     const coordinator = requests = new RequestCoordinator({

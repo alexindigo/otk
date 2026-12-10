@@ -38,8 +38,10 @@ export function connectionPublication(
         sink.indexUpsert(entry, () => !signal.aborted && current());
       }
     },
-    indexRemove: (id) => {
-      if (!signal.aborted) sink.indexRemove(id);
+    indexRemove: (id, current = () => true) => {
+      if (!signal.aborted && current()) {
+        return sink.indexRemove(id, () => !signal.aborted && current());
+      }
     },
     content: (id, event, clock) => {
       if (!signal.aborted) sink.content(id, event, clock);

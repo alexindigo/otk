@@ -107,6 +107,12 @@ export function sessionMissing(verdict?: DirectoryVerdict): ExecutionFailure {
 export type DirectoryWrites = {
   missing(key: SessionDirectoryKey): Promise<DirectoryVerdict>;
   found(key: SessionDirectoryKey): Promise<DirectoryVerdict>;
+  confirmDelete?(
+    scope: SessionAdmission,
+    id: string,
+    current: () => boolean,
+    recovery: boolean,
+  ): boolean | Promise<boolean>;
 };
 
 /** Bounded session acquisition and the one guard for session reads (plan
@@ -138,6 +144,18 @@ export class SessionReads {
       [...this.instances.values()].every(({ harness }) =>
         harness.core.metadataCoverage === true
       );
+  }
+
+  /** Delete effects and recovery use the same fence as native index evidence. */
+  confirmDelete(
+    scope: SessionAdmission | undefined,
+    id: string,
+    signal: AbortSignal | undefined,
+    recovery = false,
+  ): boolean | Promise<boolean> | undefined {
+    const confirm = this.directoryWrites?.confirmDelete;
+    if (!confirm) return;
+    return !!scope && confirm(scope, id, () => !signal?.aborted, recovery);
   }
 
   async #recordMissing(

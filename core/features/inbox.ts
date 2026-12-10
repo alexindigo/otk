@@ -49,7 +49,7 @@ import type {
   Tasks,
   WriterLane,
 } from "@otk/store";
-import { ProjectOrderStore, StorageFailure } from "@otk/store";
+import { ProjectOrderStore, StorageFailure, storageProblem } from "@otk/store";
 import type { IndexStore } from "../index/store.ts";
 import {
   ProjectSummaries,
@@ -79,6 +79,8 @@ import type {
 } from "../storage/durable-commands.ts";
 import type { InboxObserverCommands } from "../storage/inbox-observer-commands.ts";
 import { projectProgramAcks } from "../storage/program-acks.ts";
+import { inboxWriterRejection } from "../storage/inbox-acks.ts";
+import { ExecutionFailure } from "../requests/failures.ts";
 import { beginSeedSlice } from "../startup-phases.ts";
 import type { ProgramContainerRuntime } from "./program-container-runtime.ts";
 import type { FrameSource } from "../ws/connections.ts";
@@ -134,7 +136,11 @@ import {
   InboxHydration,
 } from "./inbox-hydration.ts";
 import { taskCreate } from "./task-create.ts";
-import { acknowledgedCreatedSession } from "./created-session-commands.ts";
+import {
+  acknowledgedCreatedSession,
+  placeCreatedTask,
+  requireCreatedTaskMatch,
+} from "./created-session-commands.ts";
 import {
   admitCreated,
   createdReceipt,
@@ -186,6 +192,9 @@ export interface InboxDurable {
   ): Promise<{ value: ApplicationWrite[C["name"]]["result"] }>;
   diagnostic(error: unknown): void;
 }
+type RankFailure = { error: unknown };
+type RankWaiter = (failure?: RankFailure) => void;
+
 /** A received operation's target: its session, or its project directory. */
 interface OperationTarget {
   kind: "session" | "directory";
@@ -1033,7 +1042,9 @@ export class InboxFeature implements FrameSource {
   });
   #stops: (() => void)[] = [];
   #projects = new Map<string, ProjectRecord>();
+  #stagedProjects = new Map<string, ProjectRecord>();
   #projectRanks = new Map<string, Set<string>>();
+  #projectRankWaiters = new Map<string, Set<RankWaiter>>();
   #rankRetry: ReturnType<typeof setTimeout> | undefined;
   #rankRetryQueued = false;
   #tasks = new Map<string, TaskRecord>();
@@ -1362,6 +1373,12 @@ export class InboxFeature implements FrameSource {
       },
     );
     this.projectOrder = new ProjectOrder(order, identityOwner);
+    this.#stops.push(this.projectOrder.listen((user) => {
+      if (user !== this.#user || user !== this.user) return;
+      for (const project of this.#stagedProjects.values()) {
+        this.#installSavedProject(project);
+      }
+    }));
     if (stores.programs) {
       const programs = this.programs = new ProjectPrograms(
         stores.programs,
@@ -1622,7 +1639,6 @@ export class InboxFeature implements FrameSource {
         const pending = this.#projectRanks.get(change.user) ??
           new Set<string>();
         for (const project of change.upsert) {
-          pending.add(project.directory);
           const known = this.#policies.find((policy) =>
             policy.user === change.user &&
             policy.directory === project.directory
@@ -1634,31 +1650,39 @@ export class InboxFeature implements FrameSource {
               inactive: project.inactive,
             });}
           if (change.user === this.#user) {
-            this.#projects.set(project.directory, project);
-            this.#discoveryProject(project.directory);
-            this.#publication.capture("projects", project.directory);
-            this.#hydrationProjectChanged(project.directory);
+            if (this.#installSavedProject(project)) continue;
+          } else if (
+            this.projectOrder.committedDirectory(
+              change.user,
+              project.directory,
+            )
+          ) {
+            continue;
           }
+          pending.add(project.directory);
         }
         for (const directory of change.remove) {
+          pending.delete(directory);
           this.#policies = this.#policies.filter((p) =>
             p.user !== change.user || p.directory !== directory
           );
           if (change.user === this.#user) {
-            this.#projects.delete(directory);
-            this.#discoveryProject(directory);
+            this.#stagedProjects.delete(directory);
+            if (!this.#projects.delete(directory)) continue;
             this.#publication.capture("projects", directory);
             this.#publication.queue(`project:${directory}`, {
               op: "project.remove",
               directory,
             });
             this.#hydrationProjectChanged(directory);
+            this.#discoveryProject(directory);
           }
         }
         if (pending.size) {
           this.#projectRanks.set(change.user, pending);
           this.#admitProjectRanks();
-        } else this.#summaryDirectories();
+        } else this.#projectRanks.delete(change.user);
+        if (change.remove.length) this.#summaryDirectories();
       }),
       stores.finishes.listen(({ session, time, terminal }) => {
         // A reentrant write can deliver a newer notification first.
@@ -2180,7 +2204,28 @@ export class InboxFeature implements FrameSource {
   #summaryDirectories(): void {
     this.summaries.retain([...this.#projects.keys(), ...this.#discovered]);
   }
-  /** Committed rows are current immediately, but their ordered publications wait. */
+  /** Store acknowledgements and WAL bootstrap both use the committed rank gate. */
+  #installSavedProject(project: ProjectRecord, notify = true): boolean {
+    const { directory } = project;
+    if (!this.projectOrder.committedDirectory(this.#user, directory)) {
+      this.#stagedProjects.set(directory, project);
+      return false;
+    }
+    this.#stagedProjects.delete(directory);
+    this.#projects.set(directory, project);
+    // Construction will seed summaries from the initial projection itself.
+    if (notify && this.summaries) {
+      this.#publication.capture("projects", directory);
+      this.#publication.queue(`project:${directory}`, {
+        op: "project.upsert",
+        project,
+      });
+      this.#hydrationProjectChanged(directory);
+      this.#discoveryProject(directory);
+      this.summaries.ensure(directory);
+    }
+    return true;
+  }
   #admitProjectRanks(): void {
     if (this.#closed) return;
     if (this.durable) {
@@ -2192,13 +2237,20 @@ export class InboxFeature implements FrameSource {
             this.#projectRanks.delete(user);
             try {
               await this.#writeRank(user, directories);
+              if (
+                !this.#closed &&
+                [...directories].some((directory) =>
+                  !this.projectOrder.committedDirectory(user, directory)
+                )
+              ) throw new Error("Saved projects missing from committed order");
+              this.#settleProjectRanks(user, directories);
             } catch (error) {
+              this.#settleProjectRanks(user, directories, { error });
               const pending = this.#projectRanks.get(user) ?? new Set<string>();
               for (const directory of directories) pending.add(directory);
               this.#projectRanks.set(user, pending);
               throw error;
             }
-            this.#publishRankedProjects(user, directories);
           }
           this.#summaryDirectories();
         } finally {
@@ -2220,6 +2272,7 @@ export class InboxFeature implements FrameSource {
       try {
         this.projectOrder.admit(user, directories);
       } catch (error) {
+        this.#settleProjectRanks(user, directories, { error });
         if (!this.#rankRetryQueued && this.#rankRetry === undefined) {
           console.warn(
             "Project order admission failed; retaining committed rows",
@@ -2228,8 +2281,8 @@ export class InboxFeature implements FrameSource {
         }
         continue;
       }
+      this.#settleProjectRanks(user, directories);
       this.#projectRanks.delete(user);
-      this.#publishRankedProjects(user, directories);
     }
     if (!this.#projectRanks.size) this.#summaryDirectories();
     else if (!this.#rankRetryQueued && this.#rankRetry === undefined) {
@@ -2245,16 +2298,88 @@ export class InboxFeature implements FrameSource {
       });
     }
   }
-  #publishRankedProjects(user: string, directories: Iterable<string>): void {
+  #settleProjectRanks(
+    user: string,
+    directories: Iterable<string>,
+    failure?: RankFailure,
+  ): void {
     for (const directory of directories) {
-      const project = user === this.#user && this.#projects.get(directory);
-      if (project) {
-        this.#publication.queue(`project:${directory}`, {
-          op: "project.upsert",
-          project,
+      const key = JSON.stringify([user, directory]);
+      const waiters = this.#projectRankWaiters.get(key);
+      this.#projectRankWaiters.delete(key);
+      for (const settle of waiters ?? []) settle(failure);
+    }
+  }
+
+  /** Join the first admission attempt triggered by the save, even in direct
+   * composition where the committed-store listener runs before save returns. */
+  async #saveProjectAndRank(
+    ctx: RpcContext,
+    principal: string,
+    directory: string,
+  ): Promise<void> {
+    const execution = ctx.execution;
+    execution?.signal.throwIfAborted();
+    const key = JSON.stringify([principal, directory]);
+    const attempt = Promise.withResolvers<RankFailure | undefined>();
+    const waiters = this.#projectRankWaiters.get(key) ?? new Set<RankWaiter>();
+    const abort = () => attempt.resolve({ error: execution?.signal.reason });
+    waiters.add(attempt.resolve);
+    this.#projectRankWaiters.set(key, waiters);
+    execution?.signal.addEventListener("abort", abort, { once: true });
+    try {
+      if (execution?.localCommand) {
+        if (!this.durable) throw new Error("No durable saved-project owner");
+        await this.durable.execute({
+          name: "projects.saveCreated",
+          input: {
+            principal,
+            client_id: execution.key.clientID,
+            intent_key: execution.key.key,
+          },
         });
+      } else {
+        this.stores.projects.activate(principal, directory);
       }
-      this.summaries.ensure(directory);
+      execution?.signal.throwIfAborted();
+      if (this.#projectRankWaiters.get(key) === waiters) {
+        // Recovery can find an already-saved row. Its idempotent activation
+        // emits no store notification, so join/requeue that key explicitly.
+        if (this.projectOrder.committedDirectory(principal, directory)) {
+          this.#settleProjectRanks(principal, [directory]);
+        } else {
+          const pending = this.#projectRanks.get(principal) ??
+            new Set<string>();
+          pending.add(directory);
+          this.#projectRanks.set(principal, pending);
+          this.#admitProjectRanks();
+        }
+      }
+      const failure = await attempt.promise;
+      if (failure) {
+        const { error } = failure;
+        if (
+          this.#closed || isCancellation(error) || storageProblem(error) ||
+          (this.durable && inboxWriterRejection(error) === undefined)
+        ) throw error;
+        // Retrying the add would create another native session. Only the
+        // independent saved-project admission should retry this rank write.
+        throw new ExecutionFailure({
+          code: "action.rejected",
+          retry: "none",
+          facts: {
+            outcome: "rejected",
+            reason:
+              "The project was saved, but its order could not be saved. OTK will retry its order automatically.",
+          },
+        }, error);
+      }
+    } finally {
+      execution?.signal.removeEventListener("abort", abort);
+      waiters.delete(attempt.resolve);
+      if (!waiters.size && this.#projectRankWaiters.get(key) === waiters) {
+        this.#projectRankWaiters.delete(key);
+      }
     }
   }
   async #prepareOpenedWrite(
@@ -2375,6 +2500,7 @@ export class InboxFeature implements FrameSource {
   #principalDirectories(): string[] {
     return [
       ...this.#projects.keys(),
+      ...this.#stagedProjects.keys(),
       ...this.#discovered,
       ...this.summaries?.values.keys() ?? [],
     ];
@@ -2382,11 +2508,11 @@ export class InboxFeature implements FrameSource {
   #selectPrincipal(user: string): void {
     if (this.#user !== user) this.#principalGeneration++;
     this.#user = user;
-    this.#projects = new Map(
-      this.stores.projects.list(user).map((
-        project,
-      ) => [project.directory, project]),
-    );
+    this.#projects = new Map();
+    this.#stagedProjects.clear();
+    for (const project of this.stores.projects.list(user)) {
+      this.#installSavedProject(project, false);
+    }
     this.#publication.reset();
     this.#hydration?.reset();
     this.#hydrationCoverage?.reset();
@@ -2518,6 +2644,12 @@ export class InboxFeature implements FrameSource {
     this.#hydrationCoverage?.close();
     this.#coverageSources?.close();
     clearTimeout(this.#rankRetry);
+    const cancelled = { error: new DOMException("Inbox closed", "AbortError") };
+    for (const waiters of this.#projectRankWaiters.values()) {
+      for (const settle of waiters) settle(cancelled);
+    }
+    this.#projectRankWaiters.clear();
+    this.#stagedProjects.clear();
     this.#projectRanks.clear();
     this.#pendingReactivation.clear();
     this.#dependencyAbort.abort();
@@ -2920,30 +3052,40 @@ export class InboxFeature implements FrameSource {
     }
   }
 
+  async #completeAddedProject(ctx: RpcContext, session: ContentSession) {
+    requireCreatedTaskMatch(!session.parentID);
+    const execution = ctx.execution;
+    const { directory } = session;
+    const principal = execution?.principal ?? this.user;
+    const needsRank = !this.projectOrder.committedDirectory(
+      principal,
+      directory,
+    );
+    if (needsRank) {
+      const ready = this.#saveProjectAndRank(ctx, principal, directory);
+      await (execution?.wait?.(ready) ?? ready);
+    }
+    if (execution?.localCommand) {
+      return acknowledgedCreatedSession(execution.localCommand({
+        name: "projects.add",
+        input: needsRank ? { activated: true } : {},
+      }));
+    }
+    const { projects, tasks, seen } = this.stores;
+    function place(tx: StoreWrite) {
+      placeCreatedTask(tasks, seen, principal, session, { directory }, tx);
+      if (!needsRank) projects.activate(principal, directory, tx);
+      return { ...projects.get(principal, directory), sessionID: session.id };
+    }
+    return execution
+      ? execution.local(place, projectSessionReceipt.encode)
+      : ctx.directStore().write(place);
+  }
+
   register(rpc: RpcRegistry): void {
     this.taskCreation.register(rpc);
     this.signing?.register(rpc);
     const s = this.stores, user = () => this.user;
-    const added = (ctx: RpcContext, session: ContentSession) => {
-      if (ctx.execution?.localCommand) {
-        return acknowledgedCreatedSession(ctx.execution.localCommand({
-          name: "projects.add",
-          input: {},
-        }));
-      }
-      const run = (tx: StoreWrite) => {
-        this.taskCreation.placeSession(ctx, session, {
-          directory: session.directory,
-        }, tx);
-        return {
-          ...s.projects.get(user(), session.directory),
-          sessionID: session.id,
-        };
-      };
-      return ctx.execution
-        ? ctx.execution.local(run, projectSessionReceipt.encode)
-        : ctx.directStore().write(run);
-    };
     const strings = (p: Record<string, unknown>, name: string): string[] => {
       const values = p[name];
       if (
@@ -2979,10 +3121,14 @@ export class InboxFeature implements FrameSource {
     rpc.register("projects.list", {
       execution: readExecution(() => ({ resource: "projects" })),
       params: () => undefined,
-      handler: () =>
-        this.durable
-          ? this.ready().then(() => s.projects.list(user()))
-          : s.projects.list(user()),
+      handler: async () => {
+        if (this.durable) await this.ready();
+        this.#identity();
+        // The roster uses acknowledged rank, not unranked saved rows.
+        return [...this.#projects.values()].sort((a, b) =>
+          a.directory === b.directory ? 0 : a.directory < b.directory ? -1 : 1
+        ).map((project) => ({ ...project }));
+      },
     });
     const savedOrder = () => {
       const order = this.projectOrder.frame(user());
@@ -3060,7 +3206,7 @@ export class InboxFeature implements FrameSource {
             );
             return Promise.resolve({
               state: "complete",
-              result: await added(
+              result: await this.#completeAddedProject(
                 { ...ctx, execution },
                 value,
               ),
@@ -3090,7 +3236,7 @@ export class InboxFeature implements FrameSource {
             ) => admitCreated(target, value)),
           createdReceipt,
         );
-        return added(ctx, session);
+        return this.#completeAddedProject(ctx, session);
       },
     });
     rpc.register("projects.inactive", {

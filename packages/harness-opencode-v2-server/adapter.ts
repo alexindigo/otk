@@ -1425,7 +1425,7 @@ export class OpencodeV2ServerAdapter implements Harness {
       await this.digest.deleted(generation, id, Date.now(), metadata);
     } else {
       if (!this.#sink?.index) this.#index.remove(id);
-      this.#sink?.indexRemove(id);
+      await this.#sink?.indexRemove(id, current);
     }
   }
   #metadata(raw: SessionFacts, busy: boolean): SessionMetadata {

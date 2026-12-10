@@ -2,6 +2,7 @@
 export {
   containerPathKey,
   createDockerProfile,
+  createMaterializedDockerProfile,
   dockerConfig,
   dockerConfigForProfile,
   dockerDigestPath,

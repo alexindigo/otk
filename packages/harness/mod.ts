@@ -46,6 +46,7 @@ export {
   SessionIndex,
   type SessionIndexView,
 } from "./index.ts";
+export type { IndexLifetimeDependency } from "./index.ts";
 export { ContentReplay } from "./content-replay.ts";
 export { readTranscriptPage, TranscriptReadRace } from "./transcript-read.ts";
 export type * from "./transcript-publication.ts";

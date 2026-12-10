@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { Locator, Page, WebSocketRoute } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import type {
   CollectionProjectionReceipt,
   EntityState,
@@ -7,6 +7,7 @@ import type {
   ProjectSummary,
   ServerFrame,
 } from "@otk/protocol";
+import { rewriteFixtureInbox } from "../../../support/inbox-bulk.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
@@ -608,22 +609,18 @@ test(
         subtree: true,
       });
     });
-    let release: (() => void) | undefined, hasRows = false;
-    await page.routeWebSocket("**/ws", (browser: WebSocketRoute) => {
-      const serving = browser.connectToServer();
-      serving.onMessage((message) => {
-        const frame = JSON.parse(String(message)) as ServerFrame;
-        if (frame.t === "programs") release = () => browser.send(message);
-        else {
-          browser.send(message);
-          if (frame.t === "inbox.snapshot") hasRows = true;
-        }
-      });
-    });
+    const stream = await wire(page);
+    stream.hold((frame) => frame.t === "programs");
     await page.reload();
-    await expect.poll(() => !!release && hasRows).toBe(true);
+    await expect.poll(() => {
+      const release = stream.held[0];
+      const hasRows = stream.received.some((frame) =>
+        frame.t === "inbox.snapshot"
+      );
+      return !!release && hasRows;
+    }).toBe(true);
     expect(await page.evaluate(read)).toEqual([]);
-    release!();
+    stream.release();
     await expect.poll(() => page.evaluate(read)).toEqual(want);
     const trace = await page.evaluate(() =>
       (window as unknown as { programOrderTrace: string[][] }).programOrderTrace
@@ -679,6 +676,20 @@ test(
     await state.product("layout.patch", { leftCollapsed: false });
     await page.routeWebSocket("**/ws", (browser) => {
       const serving = browser.connectToServer();
+      const rewrite = rewriteFixtureInbox({
+        projects: [source, clone].map((directory) => ({
+          directory,
+          added: true,
+          inactive: false,
+          lastVisit: 1,
+        })),
+        tasks: [],
+        seen: {},
+        finishes: {},
+        pathTemplates: [],
+        summaries,
+        entities,
+      });
       serving.onMessage((message) => {
         const frame = JSON.parse(String(message)) as ServerFrame;
         const send = (value: unknown) => browser.send(JSON.stringify(value));
@@ -700,30 +711,12 @@ test(
             }],
             members: { configqml: { program: "auto", by: "auto" } },
           });
-        } else if (frame.t === "inbox.snapshot") {
-          send({
-            ...frame,
-            inbox: {
-              projects: [source, clone].map((directory) => ({
-                directory,
-                added: true,
-                inactive: false,
-                lastVisit: 1,
-              })),
-              tasks: [],
-              seen: {},
-              finishes: {},
-              pathTemplates: [],
-              summaries,
-              entities,
-            },
-          });
         } else if (frame.t === "index.snapshot") {
           send({ ...frame, entries: [] });
-        } else if (
-          !["index.patch", "inbox.patch", "inbox.summaries"].includes(frame.t)
-        ) {
-          browser.send(message);
+        } else if (frame.t !== "index.patch") {
+          const next = rewrite(frame);
+          if (next === frame) browser.send(message);
+          else if (next) send(next);
         }
       });
     });

@@ -3,6 +3,7 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { type Harness, NativeResultHandoff } from "@otk/harness";
 import {
   entityKey,
+  type HydrationCheckParams,
   type IndexMetadata,
   type OpenedEcho,
   type RequestEvent,
@@ -946,6 +947,203 @@ test("project rank commits before a reset row enters the aggregate index", async
       await inbox?.close();
     } finally {
       await store.close();
+    }
+  }
+});
+
+test("first saved project waits for rank in the Inbox baseline and hydration roster", async function firstSavedProjectWaitsForRank() {
+  const path = "/first-saved-project";
+  const held = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const settled = Promise.withResolvers<RequestEvent>();
+  const patchRanks: (string | undefined)[] = [];
+  const errors: unknown[] = [];
+  let inbox: InboxFeature | undefined;
+  let requests: RequestCoordinator | undefined;
+  const store = await openApplicationDurableStore({
+    statePath: await tempDir("inbox-first-saved-project-"),
+    busyms: 0,
+    reads(queries) {
+      return {
+        db: servingDb(queries),
+        checkouts: new Checkouts(queries),
+        finishes: new Finishes(queries),
+        order: new ProjectOrderStore(queries),
+        projects: new Projects(queries),
+        requests: requestReadProjections(queries),
+        seen: new Seen(queries),
+        tasks: new Tasks(queries),
+        templates: new ProjectTemplates(queries),
+      };
+    },
+    apply(publication): undefined {
+      const { projects, tasks, finishes } = store.read;
+      if (publication.name === "projectOrderAdmission") {
+        return inbox!.applyProjectOrder(publication.value);
+      }
+      if (publication.name === "projects.inactive") {
+        return inboxObserverAcks(projects, tasks, finishes)(publication);
+      }
+      if (publication.name === "projects.materialize") {
+        return projectMetadataAcks(projects)(publication);
+      }
+    },
+  });
+  try {
+    const feature = inbox = new InboxFeature(
+      store.read,
+      new IndexStore(),
+      user,
+      () => Promise.resolve([]),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        async execute(command, lane) {
+          if (
+            command.name === "projectOrderAdmission" &&
+            command.input.user === user &&
+            command.input.directories.includes(path)
+          ) {
+            held.resolve();
+            await release.promise;
+          }
+          return await store.execute(command, lane);
+        },
+        diagnostic(error) {
+          errors.push(error);
+        },
+      },
+    );
+    await feature.ready();
+    await feature.joinAcknowledgedObservations();
+    assertEquals(store.read.projects.find(user, path), undefined);
+    assertEquals(store.read.order.alias(user, path), undefined);
+
+    feature.configureHydration({
+      inventoryComplete: () => true,
+      schedule(step) {
+        let canceled = false;
+        queueMicrotask(() => {
+          if (!canceled) step();
+        });
+        return () => {
+          canceled = true;
+        };
+      },
+    });
+    const roster: HydrationCheckParams = {
+      scopes: [{ scope: { kind: "programsAndProjects" } }],
+    };
+    // The first demand starts the empty roster rebuild, before the mutation.
+    assertEquals(
+      (await feature.checkHydration(roster)).results[0].kind,
+      "unconfirmed",
+    );
+
+    const readPublications = async function readPublications() {
+      const { inbox } = await feature.baseline();
+      const [result] = (await feature.checkHydration(roster)).results;
+      assert(result?.kind === "changed", JSON.stringify(result));
+      return {
+        baseline: inbox.projects.find((project) => project.directory === path),
+        shared: feature.get().projects.find((project) =>
+          project.directory === path
+        ),
+        roster: result.page.rows.flatMap((row) =>
+          row.kind === "project" && row.id === path ? [row.value.project] : []
+        ),
+      };
+    };
+    const absent = { baseline: undefined, shared: undefined, roster: [] };
+    assertEquals(await readPublications(), absent);
+    feature.listen((frame) => {
+      if (
+        frame.t === "inbox.patch" &&
+        frame.ops.some((op) =>
+          op.op === "project.upsert" && op.project.directory === path
+        )
+      ) patchRanks.push(store.read.order.alias(user, path));
+    });
+
+    const rpc = new RpcRegistry({} as Harness, store.read.db);
+    feature.register(rpc);
+    const coordinator = requests = new RequestCoordinator({
+      registry: rpc,
+      receipts: new DurableStorageRequests(
+        new DurableRequestRepository({
+          read: store.read,
+          execute: (command, lane) => store.execute(command, lane),
+        }),
+      ),
+      policy: cfg().requests,
+    });
+    await coordinator.start();
+    await coordinator.accept(user, {
+      t: "request",
+      ref: {
+        id: crypto.randomUUID(),
+        key: crypto.randomUUID(),
+        clientID: crypto.randomUUID(),
+        window: coordinator.window().id,
+      },
+      method: "projects.inactive",
+      params: { directory: path, inactive: true },
+    }, {
+      send(event) {
+        if (event.t === "request.result") settled.resolve(event);
+      },
+      lease: {
+        id: "first-saved-project",
+        signal: new AbortController().signal,
+        defer() {},
+      },
+    });
+
+    await bounded("first saved project reached rank admission", held.promise);
+    const saved = store.read.projects.find(user, path);
+    assert(saved?.inactive, "the project record itself is already committed");
+    assertEquals(store.read.order.alias(user, path), undefined);
+    const before = await bounded(
+      "Inbox reads while rank is held",
+      readPublications(),
+    );
+    assertEquals(patchRanks, [], "the legacy patch already waits for rank");
+
+    release.resolve();
+    const result = await bounded("project inactive result", settled.promise);
+    assert(result.t === "request.result" && result.outcome.ok);
+    await feature.joinAcknowledgedObservations();
+    const rank = store.read.order.alias(user, path);
+    assert(rank);
+    assertEquals(await readPublications(), {
+      baseline: saved,
+      shared: saved,
+      roster: [saved],
+    });
+    assertEquals(patchRanks, [rank]);
+    assertEquals(errors, []);
+    assertEquals(
+      before,
+      absent,
+      "Inbox must not expose a saved project before its rank",
+    );
+  } finally {
+    release.resolve();
+    try {
+      await requests?.stop();
+    } finally {
+      try {
+        await inbox?.close();
+      } finally {
+        await store.close();
+      }
     }
   }
 });

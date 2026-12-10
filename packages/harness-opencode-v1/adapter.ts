@@ -1126,7 +1126,7 @@ export class OpencodeV1Adapter implements Harness {
       },
       indexRemove: (id) => {
         this.#index.remove(id);
-        sink.indexRemove(id);
+        return sink.indexRemove(id);
       },
     };
     const run = this.#run = {
@@ -2657,7 +2657,7 @@ export class OpencodeV1Adapter implements Harness {
         });
       }
     }
-    this.#attention.dispose(id, !!this.digest);
+    const removal = this.#attention.dispose(id, !!this.digest);
     this.#tasks.dispose(id);
     this.#colors.release(id);
     this.#reverts.delete(id);
@@ -2667,7 +2667,7 @@ export class OpencodeV1Adapter implements Harness {
     this.#releaseRevert(id);
     this.#selectionIntents.release(ids.decode(id));
     this.#transcript.release(id);
-    return history;
+    return removal ? Promise.all([history, removal]).then(() => {}) : history;
   }
   /** Read the shared metadata identity for an accepted native authority fact. */
   #metadata(id: string): IndexEntry | undefined {

@@ -39,7 +39,10 @@ import type {
   SessionReferenceWriteCommands,
 } from "../features/session-reference-commands.ts";
 
-import type { CreatedSessionCompletionCommands } from "../features/created-session-commands.ts";
+import type {
+  CreatedSessionCompletionCommands,
+  ProjectAddSaveCommand,
+} from "../features/created-session-commands.ts";
 
 export type ApplicationWriterConfig = {
   layoutEpoch: string;
@@ -77,6 +80,7 @@ export type ApplicationWrite =
   & InboxCompletionCommands
   & InboxObserverCommands
   & CreatedSessionCompletionCommands
+  & ProjectAddSaveCommand
   & HeldTranscriptCommands
   & ApprovalWriteCommands
   & ProjectMetadataCommands

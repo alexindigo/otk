@@ -23,6 +23,9 @@ export const programsMigrations: FeatureMigrations = {
   }, {
     version: 5,
     sql: new URL("./migrations/programs/005.sql", import.meta.url),
+  }, {
+    version: 6,
+    sql: new URL("./migrations/programs/006.sql", import.meta.url),
   }],
 };
 
@@ -106,7 +109,15 @@ export class ContainerPathsStore {
     }, tx);
   }
 
-  /** Defaults are consumed only when a new instance takes ownership. */
+  isMaterialized(instance: string): boolean {
+    return this.#queries.get(
+      "SELECT 1 FROM container_path_materializations WHERE instance=?",
+      key(instance),
+    ) !== undefined;
+  }
+
+  /** Defaults are consumed only when a new instance takes ownership. Even an
+   * empty handover needs proof for recovery of its staged profile manifest. */
   materialize(
     scope: Scope,
     instance: string,
@@ -116,6 +127,9 @@ export class ContainerPathsStore {
     this.db.write((write) => {
       this.replace({ instance }, values, write);
       this.replace({ scope }, [], write);
+      this.db.connection.prepare(
+        "INSERT INTO container_path_materializations (instance) VALUES (?) ON CONFLICT(instance) DO NOTHING",
+      ).run(key(instance));
     }, tx);
   }
 }

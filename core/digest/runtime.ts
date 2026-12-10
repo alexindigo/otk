@@ -89,17 +89,14 @@ export class InstanceDigest {
       publish: ({ sessionID, revision, delta }, current, track) => {
         const index = this.#index;
         if (!index) return;
-        const wasDeleted = !!index.snapshotEntry(sessionID)?.deleted;
-        function published(accepted: boolean) {
-          if (accepted && (delta.deleted || wasDeleted)) {
-            options.deletionChanged?.(sessionID, !!delta.deleted);
-          }
+        function lifetimeInstalled(deleted: boolean) {
+          options.deletionChanged?.(sessionID, deleted);
         }
         const change = { id: sessionID, revision, ...delta };
-        const result = index.publishDigest?.(change, current) ??
-          index.applyDigest(change);
-        if (typeof result === "boolean") published(result);
-        else track(result.then(published));
+        const result =
+          index.publishDigest?.(change, current, lifetimeInstalled) ??
+            index.applyDigest(change, lifetimeInstalled);
+        if (typeof result !== "boolean") track(result.then(() => {}));
       },
       unready: (ids) => {
         const index = this.#index;

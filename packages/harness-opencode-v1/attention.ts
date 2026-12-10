@@ -11,7 +11,7 @@ export class Attention {
       id: string,
     ) => (IndexEntry & { deleted?: unknown }) | undefined,
     readonly publish: (entry: IndexEntry, current?: () => boolean) => void,
-    readonly erase: (id: string) => void,
+    readonly erase: (id: string) => void | Promise<void>,
     readonly descendants: (id: string) => Iterable<string>,
   ) {}
   #path(id: string, get = this.get): string[] {
@@ -103,10 +103,14 @@ export class Attention {
     }
   }
   /** A topology change visits only this subtree and its old/new ancestors. */
-  #move(id: string, mutate: () => void): void {
+  #move(id: string, mutate: () => void | Promise<void>): void | Promise<void> {
     const affected = new Set(this.descendants(id));
     const before = new Map([...affected].map((id) => [id, this.#path(id)]));
-    mutate();
+    const pending = mutate();
+    const finish = () => this.#moved(affected, before);
+    return pending instanceof Promise ? pending.then(finish) : finish();
+  }
+  #moved(affected: Set<string>, before: Map<string, string[]>): void {
     const changes = new Map<string, Partial<IndexEntry["attention"]>>();
     for (const current of affected) {
       const counts = this.#direct.get(current);
@@ -157,19 +161,17 @@ export class Attention {
       this.publish(entry, current);
     });
   }
-  remove(id: string): void {
-    this.#move(id, () => {
-      this.erase(id);
-    });
+  remove(id: string): void | Promise<void> {
+    return this.#move(id, () => this.erase(id));
   }
   /** Explicit deletion, unlike index-window eviction, ends direct ownership. */
-  dispose(id: string, retain = false): void {
+  dispose(id: string, retain = false): void | Promise<void> {
     const counts = this.#direct.get(id);
     if (counts) {
       for (const kind of ["permissions", "questions"] as const) {
         if (counts[kind]) this.change(id, kind, -counts[kind]);
       }
     }
-    if (!retain) this.remove(id);
+    if (!retain) return this.remove(id);
   }
 }

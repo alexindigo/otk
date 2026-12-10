@@ -4,7 +4,7 @@ import type { RpcRegistry } from "../ws/registry.ts";
 import { object, sessionID, text } from "../ws/params.ts";
 import type { StoreWrite } from "@otk/store";
 import type { ContentSession } from "@otk/protocol";
-import { MAX_SESSION_TITLE } from "@otk/protocol";
+import { MAX_SESSION_TITLE, OperationFailure } from "@otk/protocol";
 import type { RpcContext, SessionTarget } from "../ws/registry.ts";
 import type { taskCreate } from "./task-create.ts";
 import { acknowledgedCreatedSession } from "./created-session-commands.ts";
@@ -181,20 +181,31 @@ export function register(
         (id: string) => ({ sessionID: id, resource: "lifetime" }),
         deleted,
       ),
-      recover: (ctx, record) => {
-        const target = record.receipt_kind === deleted.kind
-          ? undefined
-          : recoveryTarget(ctx, record);
-        return Promise.resolve(
-          !target ||
-            (target.sessionAdmission?.owns(record.scope_session!) ?? true) &&
-              ctx.sessionMetadata?.(record.scope_session!)?.deleted
-            ? { state: "complete", result: null }
-            : {
-              state: "pending",
-              progress: { phase: "reconciling", code: "checking-outcome" },
-            },
+      recover: async (ctx, record, execution) => {
+        // Completed receipts are historical results, not permission to delete
+        // an identity again if it was later restored.
+        if (
+          record.state === "succeeded" && record.receipt_kind === deleted.kind
+        ) {
+          return { state: "complete", result: null };
+        }
+        const target = recoveryTarget(ctx, record);
+        const id = record.scope_session!;
+        const accepted = ctx.sessionReads.confirmDelete(
+          target.sessionAdmission,
+          id,
+          execution.signal,
+          true,
         );
+        const confirmed = accepted === undefined
+          ? record.receipt_kind === deleted.kind ||
+            (target.sessionAdmission?.owns(id) ?? true) &&
+              !!ctx.sessionMetadata?.(id)?.deleted
+          : await accepted;
+        return confirmed ? { state: "complete", result: null } : {
+          state: "pending",
+          progress: { phase: "reconciling", code: "checking-outcome" },
+        };
       },
     },
     params: (p) => sessionID(p)!,
@@ -203,7 +214,19 @@ export function register(
       const actions = capability(target, "sessionActions");
       return sessionEffect(ctx, target, id, async (operation) => {
         await actions.remove(id, operation);
-        await ownedDelete?.(target, id);
+        const accepted = ctx.sessionReads.confirmDelete(
+          target.sessionAdmission,
+          id,
+          operation?.signal,
+        );
+        if (accepted === undefined) await ownedDelete?.(target, id);
+        else if (!await accepted) {
+          throw new OperationFailure(
+            "unavailable",
+            "session.unconfirmed",
+            undefined,
+          );
+        }
         return null;
       }, deleted);
     },

@@ -3,6 +3,14 @@ import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
 import type { Harness } from "@otk/harness";
+import {
+  applyPathOverrides,
+  containerPathKey,
+  createDockerProfile,
+  createMaterializedDockerProfile,
+  recordedDockerProfiles,
+  SHIPPED_TEMPLATE,
+} from "@otk/harness-opencode-docker";
 import { OperationFailure, type RequestEvent } from "@otk/protocol";
 import {
   type ContainerPathOverride,
@@ -22,6 +30,7 @@ import { SigningHolder } from "../../../core/features/signing-holder.ts";
 import { RequestCoordinator } from "../../../core/requests/coordinator.ts";
 import { DurableRequestRepository } from "../../../core/requests/durable-repository.ts";
 import { DurableStorageRequests } from "../../../core/requests/storage.ts";
+import { readStartupPathMaterializations } from "../../../core/storage/durable-store.ts";
 import { projectProgramAcks } from "../../../core/storage/program-acks.ts";
 import { RpcRegistry } from "../../../core/ws/registry.ts";
 import { cfg } from "../../support/config.ts";
@@ -36,6 +45,289 @@ function reads(queries: StoreQueries) {
     requests: requestReadProjections(queries),
   };
 }
+
+function openProfileWriter(statePath: string, config: Config) {
+  return DurableStore.open<Commands, ReturnType<typeof reads>, Config>({
+    statePath,
+    busyms: 0,
+    config,
+    workerURL: new URL("./fixtures/program-writer.ts", import.meta.url),
+    reads,
+  });
+}
+
+function unoccupiedPodman() {
+  return Promise.resolve({ code: 1, stdout: "", stderr: "" });
+}
+
+test("Docker restart scan waits for new profile path materialization", async function recordedProfileWaitsForMaterialization() {
+  const home = await tempDir("profile-materialization-");
+  const statePath = join(home, "state");
+  const shared = join(home, "shared");
+  const workspace = join(home, "workspace");
+  await Deno.mkdir(shared);
+  await Deno.mkdir(workspace);
+  const env = { HOME: home };
+  const template = { ...SHIPPED_TEMPLATE, mounts: [workspace], shared: [] };
+  const desired = {
+    mode: "container",
+    scope: { kind: "project", id: "project" },
+    template: template.name,
+  } as const;
+  const overrides: ContainerPathOverride[] = [
+    { field: "shared", path: shared, op: "add" },
+  ];
+  const materializing = Promise.withResolvers<string>();
+  const beforeCommit = Promise.withResolvers<void>();
+  const scanErrors: unknown[] = [];
+  let proofReads = 0;
+  const runtime: ProgramContainerRuntime = new ProgramContainerRuntime(
+    template.name,
+    [{
+      name: template.name,
+      label: template.label,
+      opencode: template.opencode.version,
+      network: template.network,
+      mounts: template.mounts,
+    }],
+    undefined,
+    async function createProfile({ scope }, generation, signal, paths) {
+      assert(paths);
+      const recipe = applyPathOverrides(
+        template,
+        paths.overrides,
+        containerPathKey(home),
+      );
+      const profile = await createMaterializedDockerProfile(
+        recipe,
+        scope,
+        generation,
+        statePath,
+        env,
+        { signal, materialize: paths.materialize, runner: unoccupiedPodman },
+      );
+      signal.throwIfAborted();
+      return runtime.add({
+        scope,
+        template: template.name,
+        generation,
+        instance: new InstanceRuntime(
+          { id: profile.key, kind: "opencode-in-docker" },
+          {} as Harness,
+        ),
+        lifecycle: {
+          startContainer: () => Promise.resolve(),
+          stopContainer: () => Promise.resolve(),
+        },
+      });
+    },
+    undefined,
+    {
+      reload: () => Promise.reject(new Error("Unexpected reload")),
+      edit: () => Promise.reject(new Error("Unexpected edit")),
+      prepare: () => Promise.reject(new Error("Unexpected prepare")),
+      merge: (previous, defaults) => [...previous, ...defaults],
+      project: () => undefined,
+      fingerprint: () => undefined,
+    },
+  );
+  runtime.bindPaths({
+    list: (target) => owner.read.programs.paths.list(target),
+    async materialize(scope, instance, values) {
+      assertEquals(scope, desired.scope);
+      assertEquals(values, overrides);
+      materializing.resolve(instance);
+      await owner.execute({
+        name: "programs.paths.materialize",
+        input: { scope, instance, values },
+      });
+    },
+  });
+  runtime.bind({
+    publish() {},
+    attach(instance) {
+      instance.connectionState = "connected";
+      runtime.publishStatus(instance.descriptor.id, "running");
+      return Promise.resolve();
+    },
+  });
+  function scan() {
+    return recordedDockerProfiles(statePath, env, (_key, error) => {
+      scanErrors.push(error);
+    }, function readAcknowledgedWitnesses(keys) {
+      proofReads++;
+      return Promise.resolve(
+        new Set(
+          keys.filter((key) => owner.read.programs.paths.isMaterialized(key)),
+        ),
+      );
+    });
+  }
+  const channel = new BroadcastChannel(`profile-writer-${crypto.randomUUID()}`);
+  channel.onmessage = ({ data }) => {
+    if (data === "before-commit") beforeCommit.resolve();
+  };
+  const owner = await openProfileWriter(statePath, {
+    channel: channel.name,
+    hold: [],
+    holdBefore: "programs.paths.materialize",
+  }).catch((cause) => {
+    channel.close();
+    throw cause;
+  });
+  try {
+    assertEquals(await scan(), []);
+    assertEquals(proofReads, 0);
+    await owner.execute({
+      name: "fixture.paths",
+      input: { target: { scope: desired.scope }, values: overrides },
+    });
+    const launch = runtime.start(desired);
+    void launch.catch(() => {});
+    const key = await bounded(
+      "profile materialization",
+      Promise.race([
+        beforeCommit.promise.then(() => materializing.promise),
+        launch.then(() => {
+          throw new Error("Profile did not materialize paths");
+        }),
+      ]),
+    );
+    assertEquals(runtime.instanceFor(desired), undefined);
+    // Run the startup file scan without opening a second durable store.
+    const recordedWhileHeld = (await scan()).map((profile) => profile.key);
+    channel.postMessage("release");
+    assertEquals(await bounded("profile launch", launch), key);
+    const recorded = await scan();
+    assertEquals(recorded.map((profile) => profile.key), [key]);
+    assertEquals(recorded[0].templateSnapshot.shared, [shared]);
+    assertEquals(
+      recordedWhileHeld,
+      [],
+      "startup must not rediscover the profile before path materialization",
+    );
+    assertEquals(proofReads, 1);
+    assertEquals(scanErrors, []);
+    assertEquals(owner.read.programs.paths.list({ instance: key }), overrides);
+    assertEquals(owner.read.programs.paths.list({ scope: desired.scope }), []);
+  } finally {
+    channel.postMessage("release");
+    try {
+      await runtime.closeAdmission();
+    } finally {
+      channel.close();
+      await owner.close();
+    }
+  }
+});
+
+test("Docker restart recovers a committed profile with no path overrides", async function recordedEmptyProfileAfterLostAck() {
+  const home = await tempDir("profile-lost-ack-");
+  const statePath = join(home, "state");
+  const workspace = join(home, "workspace");
+  await Deno.mkdir(workspace);
+  const env = { HOME: home };
+  const template = { ...SHIPPED_TEMPLATE, mounts: [workspace], shared: [] };
+  const scope = { kind: "project", id: "project" } as const;
+  const legacy = await createDockerProfile(
+    template,
+    scope,
+    1,
+    statePath,
+    env,
+    unoccupiedPodman,
+  );
+  const channel = new BroadcastChannel(`profile-writer-${crypto.randomUUID()}`);
+  const committed = Promise.withResolvers<void>();
+  channel.onmessage = ({ data }) => {
+    if (data === "committed") committed.resolve();
+  };
+  const config = {
+    channel: channel.name,
+    hold: ["programs.paths.materialize"],
+  };
+  let key = "";
+  function invalid(_key: string, error: unknown): never {
+    throw error;
+  }
+  try {
+    const owner = await openProfileWriter(statePath, config);
+    try {
+      const launch = createMaterializedDockerProfile(
+        template,
+        scope,
+        2,
+        statePath,
+        env,
+        {
+          signal: new AbortController().signal,
+          runner: unoccupiedPodman,
+          async materialize(instance) {
+            key = instance;
+            await owner.execute({
+              name: "programs.paths.materialize",
+              input: { scope, instance, values: [] },
+            });
+          },
+        },
+      );
+      void launch.catch(() => {});
+      await bounded(
+        "empty handover committed, ack held",
+        Promise.race([
+          committed.promise,
+          launch.then(() => {
+            throw new Error("Profile did not materialize paths");
+          }),
+        ]),
+      );
+      assertEquals(owner.read.programs.paths.isMaterialized(key), false);
+      owner.terminate();
+      await assertRejects(() => launch);
+    } finally {
+      await owner.close();
+    }
+    // The old reader sees only the truly finalized legacy record.
+    const before = await recordedDockerProfiles(statePath, env, invalid);
+    assertEquals(before.map(({ key }) => key), [legacy.key]);
+    const nextDefaults: ContainerPathOverride[] = [
+      { field: "readonly", path: workspace, op: "add" },
+    ];
+    const next = await openProfileWriter(statePath, { ...config, hold: [] });
+    try {
+      await next.execute({
+        name: "fixture.paths",
+        input: { target: { scope }, values: nextDefaults },
+      });
+    } finally {
+      await next.close();
+    }
+    const found = await recordedDockerProfiles(
+      statePath,
+      env,
+      invalid,
+      (keys) => readStartupPathMaterializations(statePath, 0, keys),
+    );
+    assertEquals(found.map(({ key }) => key), [legacy.key, key]);
+    // Finalization made startup proof unnecessary on the following restart.
+    const finalized = await recordedDockerProfiles(statePath, env, invalid);
+    assertEquals(
+      finalized.map(({ key }) => key).sort(),
+      [legacy.key, key].sort(),
+    );
+    const verify = await openProfileWriter(statePath, { ...config, hold: [] });
+    try {
+      const paths = verify.read.programs.paths;
+      assertEquals(paths.isMaterialized(key), true);
+      assertEquals(paths.list({ instance: key }), []);
+      assertEquals(paths.list({ scope }), nextDefaults);
+    } finally {
+      await verify.close();
+    }
+  } finally {
+    channel.close();
+  }
+});
 
 test("program RPC effects, receipts and subscriber frames share the writer acknowledgement", async function programAcknowledgedWrite() {
   const statePath = await tempDir("program-writer-");
@@ -489,6 +781,10 @@ test("program RPC effects, receipts and subscriber frames share the writer ackno
       );
       assertEquals(actual.programs.paths.list(defaultTarget), values);
       assertEquals(actual.programs.paths.list(instanceTarget), []);
+      assertEquals(
+        actual.programs.paths.isMaterialized(instanceTarget.instance),
+        false,
+      );
 
       committed = Promise.withResolvers();
       const launch = runtime.start({

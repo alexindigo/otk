@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import {
   Finishes,
   finishesMigrations,
   OtkDb,
+  ProjectOrderStore,
   Projects,
   projectsMigrations,
   ProjectTemplates,
   projectTemplatesMigrations,
+  requestReadProjections,
   Seen,
   seenMigrations,
   Tasks,
   tasksMigrations,
 } from "@otk/store";
 import { InboxFeature } from "../../../core/features/inbox.ts";
+import { projectCreatedSessionAcks } from "../../../core/features/created-session-commands.ts";
 import { IndexStore } from "../../../core/index/store.ts";
 import { IndexView } from "../../../core/index/view.ts";
 import type { IndexMetadata, ServerFrame, ViewLease } from "@otk/protocol";
@@ -26,8 +29,45 @@ import {
 } from "@otk/client";
 import { entityKey, type EntityState } from "@otk/protocol";
 import type { TerminalChange } from "../../../core/terminals/tracking.ts";
+import { ExecutionFailure } from "../../../core/requests/failures.ts";
+import { RequestCoordinator } from "../../../core/requests/coordinator.ts";
+import { DurableRequestRepository } from "../../../core/requests/durable-repository.ts";
+import { DurableStorageRequests } from "../../../core/requests/storage.ts";
+import { openApplicationDurableStore } from "../../../core/storage/durable-store.ts";
+import { projectMetadataAcks } from "../../../core/storage/project-metadata-commands.ts";
+import { RpcRegistry } from "../../../core/ws/registry.ts";
+import { cfg } from "../../support/config.ts";
+import { bounded, tempDir, test } from "../../support/resources.ts";
+import { stub } from "./rpc_test.ts";
 
-Deno.test("committed project projection survives failed order admission and publishes after retry", async () => {
+const rejectRank =
+  "CREATE TRIGGER reject_rank BEFORE INSERT ON project_order BEGIN SELECT RAISE(ABORT, 'test rank failure'); END";
+
+function observeProjectPublication(inbox: InboxFeature, path: string) {
+  const frames: string[] = [];
+  const published = Promise.withResolvers<void>();
+  const unlisten = inbox.listen((frame) => {
+    if (frame.t !== "inbox.patch") return;
+    for (const op of frame.ops) {
+      if (op.op !== "project.upsert" || op.project.directory !== path) continue;
+      frames.push("row");
+      published.resolve();
+    }
+  });
+  const unordered = inbox.projectOrder.listen((user) => {
+    if (inbox.projectOrder.committedDirectory(user, path)) frames.push("order");
+  });
+  return {
+    frames,
+    published: published.promise,
+    stop() {
+      unordered();
+      unlisten();
+    },
+  };
+}
+
+Deno.test("projects.add reports failed order admission and publishes the saved project after retry", async () => {
   const path = await Deno.makeTempDir();
   const db = new OtkDb(path, [
     projectsMigrations,
@@ -49,30 +89,274 @@ Deno.test("committed project projection survives failed order admission and publ
     "local",
     () => Promise.resolve([]),
   );
-  const frames: string[] = [];
-  const unlisten = inbox.listen((frame) => {
-    if (
-      frame.t === "inbox.patch" &&
-      frame.ops.some((op) => op.op === "project.upsert")
-    ) frames.push("row");
-  });
-  const unordered = inbox.projectOrder.listen(() => frames.push("order"));
+  const calls: unknown[] = [];
+  const rpc = new RpcRegistry(stub({}, calls), db);
+  inbox.register(rpc);
+  const { frames, published, stop } = observeProjectPublication(inbox, path);
   try {
-    db.connection.exec(
-      "CREATE TRIGGER reject_rank BEFORE INSERT ON project_order BEGIN SELECT RAISE(ABORT, 'test rank failure'); END",
+    db.connection.exec(rejectRank);
+    const error = await assertRejects(
+      () => rpc.dispatch("projects.add", { directory: path }),
+      ExecutionFailure,
     );
-    const added = stores.projects.add("local", "/committed");
-    assertEquals(inbox.get().projects, [added]);
+    assertEquals(error.failure.facts?.outcome, "rejected");
+    assert(
+      error.cause instanceof Error &&
+        /test rank failure/.test(error.cause.message),
+    );
+    const added = stores.projects.find("local", path);
+    assert(
+      added?.added,
+      "the project record is committed despite the failed result",
+    );
+    assertEquals(inbox.get().projects, []);
+    assertEquals(stores.tasks.list(), []);
     assertEquals(frames, []);
     db.connection.exec("DROP TRIGGER reject_rank");
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await bounded("saved project rank recovery", published);
     assertEquals(frames, ["order", "row"]);
+    assertEquals(inbox.get().projects, [added]);
+    assertEquals(calls, [["create", { directory: path }]]);
   } finally {
-    unordered();
-    unlisten();
+    stop();
     inbox.close();
     db.close();
     await Deno.remove(path, { recursive: true });
+  }
+});
+
+test("worker projects.add reports failed order admission and publishes the saved project after retry", async function rejectedProjectOrder() {
+  const statePath = await tempDir("add-writer-");
+  const path = await tempDir("add-project-");
+  const user = "local";
+  let inbox: InboxFeature | undefined;
+  let coordinator: RequestCoordinator | undefined;
+  let stop: (() => void) | undefined;
+  const store = await openApplicationDurableStore({
+    statePath,
+    busyms: 5000,
+    reads(queries) {
+      return {
+        projects: new Projects(queries),
+        order: new ProjectOrderStore(queries),
+        tasks: new Tasks(queries),
+        seen: new Seen(queries),
+        finishes: new Finishes(queries),
+        templates: new ProjectTemplates(queries),
+        requests: requestReadProjections(queries),
+      };
+    },
+    apply(publication): undefined {
+      const { projects, tasks, seen } = store.read;
+      if (publication.name === "projectOrderAdmission") {
+        return inbox!.applyProjectOrder(publication.value);
+      }
+      if (publication.name === "projects.materialize") {
+        return projectMetadataAcks(projects)(publication);
+      }
+      return projectCreatedSessionAcks(tasks, seen, projects)(publication);
+    },
+  });
+  function trigger(sql: string) {
+    const db = new OtkDb(statePath, [], { busyms: 5000 });
+    try {
+      db.connection.exec(sql);
+    } finally {
+      db.close();
+    }
+  }
+  try {
+    const feature = inbox = new InboxFeature(
+      store.read,
+      new IndexStore(),
+      user,
+      () => Promise.resolve([]),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      store.read.requests,
+      undefined,
+      {
+        execute: (command, lane) => store.execute(command, lane),
+        diagnostic() {},
+      },
+    );
+    await feature.ready();
+    await feature.joinAcknowledgedObservations();
+    const observation = observeProjectPublication(feature, path);
+    stop = observation.stop;
+    trigger(rejectRank);
+    const calls: unknown[] = [];
+    const rpc = new RpcRegistry(stub({}, calls), undefined);
+    feature.register(rpc);
+    const repository = new DurableRequestRepository(store);
+    const requests = coordinator = new RequestCoordinator({
+      registry: rpc,
+      receipts: new DurableStorageRequests(repository),
+      policy: cfg().requests,
+    });
+    await requests.start();
+    const ref = {
+      id: crypto.randomUUID(),
+      clientID: crypto.randomUUID(),
+      key: crypto.randomUUID(),
+      window: requests.window().id,
+    };
+    const settled = Promise.withResolvers<
+      Extract<ServerFrame, { t: "request.result" }>
+    >();
+    await requests.accept(user, {
+      t: "request",
+      ref,
+      method: "projects.add",
+      params: { directory: path },
+    }, {
+      send(event) {
+        if (event.t === "request.result") settled.resolve(event);
+      },
+      lease: {
+        id: "add-rank",
+        signal: new AbortController().signal,
+        defer() {},
+      },
+    });
+    const { outcome } = await bounded(
+      "worker project add result",
+      settled.promise,
+    );
+    assert(!outcome.ok, "projects.add must report the rejected rank write");
+    assertEquals(outcome.error.facts?.outcome, "rejected");
+    assertEquals(outcome.error.retry, "none");
+    const key = {
+      principal: user,
+      client_id: ref.clientID,
+      intent_key: ref.key,
+    };
+    assertEquals(repository.get(key)?.state, "failed");
+    assertEquals(repository.get(key)?.receipt_kind, "session-created");
+    const saved = store.read.projects.find(user, path);
+    assert(
+      saved?.added,
+      "the project record is committed despite the failed result",
+    );
+    assertEquals(store.read.tasks.list(), []);
+    assertEquals(feature.get().projects, []);
+    assertEquals(observation.frames, []);
+
+    trigger("DROP TRIGGER reject_rank");
+    await bounded("worker saved project rank recovery", observation.published);
+    await feature.joinAcknowledgedObservations();
+    assertEquals(observation.frames, ["order", "row"]);
+    assertEquals(feature.get().projects, [saved]);
+    assertEquals(repository.get(key)?.state, "failed");
+    assertEquals(calls, [["create", { directory: path }]]);
+  } finally {
+    stop?.();
+    try {
+      await coordinator?.stop();
+    } finally {
+      try {
+        await inbox?.close();
+      } finally {
+        await store.close();
+      }
+    }
+  }
+});
+
+test("first Inbox reload snapshot includes only already ranked saved projects", async function reloadSavedProjects() {
+  const user = "local", ranked = "/ranked", unranked = "/saved-only";
+  let rankAcks = 0;
+  const store = await openApplicationDurableStore({
+    statePath: await tempDir("inbox-reload-"),
+    busyms: 0,
+    reads(queries) {
+      return {
+        projects: new Projects(queries),
+        order: new ProjectOrderStore(queries),
+        tasks: new Tasks(queries),
+        seen: new Seen(queries),
+        finishes: new Finishes(queries),
+        templates: new ProjectTemplates(queries),
+      };
+    },
+    apply(publication): undefined {
+      if (publication.name === "projectOrderAdmission") rankAcks++;
+    },
+  });
+  const stopWaiting = Promise.withResolvers<void>();
+  let inbox: InboxFeature | undefined;
+  let projection: ReturnType<InboxFeature["open"]> | undefined;
+  try {
+    await store.execute({
+      name: "projects.discover",
+      input: { directories: [ranked, unranked] },
+    });
+    await store.execute({ name: "projects.materialize", input: { user } });
+    await store.execute({
+      name: "projectOrderAdmission",
+      input: {
+        user,
+        directories: [ranked],
+        revised: [],
+        replay: false,
+        evidence: { completeIdentity: [] },
+      },
+    });
+    const saved = store.read.projects.get(user, ranked);
+    assert(store.read.projects.find(user, unranked));
+    assert(store.read.order.alias(user, ranked));
+    assertEquals(store.read.order.alias(user, unranked), undefined);
+    assertEquals(rankAcks, 1);
+
+    inbox = new InboxFeature(
+      store.read,
+      new IndexStore(),
+      user,
+      () => Promise.resolve([]),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        // The first connection snapshot must use WAL facts while startup
+        // reconciliation is waiting for the writer.
+        async execute() {
+          await stopWaiting.promise;
+          throw new DOMException("Inbox closed", "AbortError");
+        },
+        diagnostic() {},
+      },
+    );
+    projection = inbox.open(
+      () => ({ epoch: 1, directory: ranked, rows: [], crumbs: [] }),
+      "reload",
+      () => new Set(),
+    );
+    let first: Extract<ServerFrame, { t: "inbox.snapshot" }> | undefined;
+    await projection.inboxSnapshot!(new AbortController().signal, (wire) => {
+      first = JSON.parse(wire.join(""));
+    });
+    assertEquals(first?.inbox.projects, [saved]);
+    assertEquals(rankAcks, 1, "reload did not receive a fresh rank ack");
+  } finally {
+    projection?.close?.();
+    const closed = inbox?.close();
+    stopWaiting.resolve();
+    try {
+      await closed;
+    } finally {
+      await store.close();
+    }
   }
 });
 

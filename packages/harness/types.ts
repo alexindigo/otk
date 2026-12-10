@@ -49,7 +49,11 @@ export interface HarnessSink {
   /** Scoped consumers reconcile only the supplied rows; absence is not deletion. */
   indexReset(entries: SessionMetadata[]): void;
   indexUpsert(entry: SessionMetadata, current?: () => boolean): void;
-  indexRemove(sessionID: string): void;
+  /** Authoritative deletion, not cache eviction. Legacy callbacks may ignore
+   * the result; worker publishers return the exact installation work. */
+  indexRemove:
+    | ((sessionID: string, current?: () => boolean) => void)
+    | ((sessionID: string, current?: () => boolean) => Promise<void>);
   /** Complete scalar catalog/activity authority, independently of digest readiness. */
   projectAuthority?(activity: "current" | "unknown"): void;
   /** Join this inventory packet before declaring project authority. The fence

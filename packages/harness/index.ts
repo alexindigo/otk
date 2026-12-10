@@ -25,6 +25,20 @@ export type IndexPublicationDependency = {
   track?(publication: Promise<void>): void;
 };
 
+type LifetimeChange = {
+  id: string;
+  before?: IndexEntry;
+  kind: "metadata" | "digest-live" | "deleted" | "recover-delete";
+  owner?: string;
+};
+
+/** A delayed verdict supplies a witness to recheck in the install turn. */
+export type IndexLifetimeDependency = {
+  current(): boolean;
+  admit(change: LifetimeChange): boolean | Promise<() => boolean>;
+  track(work: Promise<unknown>): void;
+};
+
 /** Freeze newly owned branches once; unchanged digest/turn branches are shared. */
 function immutable<T extends object>(value: T): T {
   if (!Object.isFrozen(value)) {
@@ -34,6 +48,14 @@ function immutable<T extends object>(value: T): T {
     }
   }
   return value;
+}
+
+// A failed packet must still join writes it already submitted for other keys.
+async function joinLifetime<T>(pending: Promise<T>[]): Promise<T[]> {
+  return (await Promise.allSettled(pending)).map((result) => {
+    if (result.status === "rejected") throw result.reason;
+    return result.value;
+  });
 }
 
 export type NativeIndexWitness = {
@@ -62,6 +84,7 @@ export type SessionIndexView =
     publishDigest?(
       delta: DigestIndexDelta,
       current: () => boolean,
+      lifetimeInstalled?: (deleted: boolean) => void,
     ): boolean | Promise<boolean>;
   };
 
@@ -115,10 +138,88 @@ export class SessionIndex {
     return undefined;
   }
 
+  protected lifetimeDependency(): IndexLifetimeDependency | undefined {
+    return undefined;
+  }
+
+  #lifetime = new Map<string, Promise<unknown>>();
+  #leaseVersions = new WeakMap<IndexEntry, object>();
+
+  #currentRow(id: string, before?: IndexEntry): boolean {
+    const live = this.#entries.get(id);
+    if (live === before) return true;
+    const version = before && this.#leaseVersions.get(before);
+    return !!version && !!live && this.#leaseVersions.get(live) === version;
+  }
+
+  /** The only path from a staged lifetime fact to a readable index mutation.
+   * Unrelated keys do not join the same tail; an atomic replacement only joins
+   * its own inventory. Neither a Directory write nor a predecessor holds a turn. */
+  #installLifetime<T extends boolean | void>(
+    ids: readonly string[],
+    current: () => boolean,
+    prepare: () => readonly LifetimeChange[] | undefined,
+    install: () => T,
+    cancelled: T,
+  ): T | Promise<T> {
+    const dependency = this.lifetimeDependency();
+    const active = () => current() && (!dependency || dependency.current());
+    if (!active()) return cancelled;
+    if (!dependency) return prepare() ? install() : cancelled;
+    const run = (): T | Promise<T> => {
+      if (!active()) return cancelled;
+      const changes = prepare();
+      if (!changes) return cancelled;
+      const pending: Promise<() => boolean>[] = [];
+      for (const change of changes) {
+        const ack = dependency.admit(change);
+        if (typeof ack !== "boolean") pending.push(ack);
+        else if (!ack) {
+          // Earlier keys in an atomic packet may already have submitted work.
+          return pending.length
+            ? joinLifetime(pending).then(() => cancelled)
+            : cancelled;
+        }
+      }
+      const stillCurrent = () =>
+        active() &&
+        changes.every(({ id, before }) => this.#currentRow(id, before));
+      if (!pending.length) return stillCurrent() ? install() : cancelled;
+      return joinLifetime(pending).then((verdicts) =>
+        runServingTurn(function installAcknowledgedLifetime() {
+          return {
+            result: stillCurrent() && verdicts.every((verdict) => verdict())
+              ? install()
+              : cancelled,
+          };
+        }).then(({ result }) => result)
+      );
+    };
+    const previous = [...new Set(ids.map((id) => this.#lifetime.get(id)))]
+      .filter(
+        (tail) => tail !== undefined,
+      );
+    const next = previous.length
+      ? Promise.allSettled(previous).then(() =>
+        runServingTurn(() => ({ work: run() })).then(({ work }) => work)
+      )
+      : run();
+    if (!(next instanceof Promise)) return next;
+    const result = next.finally(() => {
+      for (const id of ids) {
+        if (this.#lifetime.get(id) === result) this.#lifetime.delete(id);
+      }
+    });
+    for (const id of ids) this.#lifetime.set(id, result);
+    void result.catch(() => {}); // Callback-only callers may ignore the join.
+    dependency.track(result);
+    return result;
+  }
+
   #installAfterAdmission(
     rows: readonly SessionMetadata[],
     current: () => boolean,
-    install: (valid: (row: SessionMetadata) => boolean) => void,
+    install: (valid: (row: SessionMetadata) => boolean) => void | Promise<void>,
     replace = false,
   ): void | Promise<void> {
     if (!current()) return;
@@ -148,9 +249,16 @@ export class SessionIndex {
       (replace ? this.#replacement === token : rows.some(({ id }) => owns(id)));
     const pending = dependency.admit(needed, live).then(async (accepted) => {
       if (!accepted || !live()) return;
-      await runServingTurn(function installAcknowledgedIndexRows() {
-        if (live()) install((row) => owns(row.id) && committed(row));
-      });
+      const { work } = await runServingTurn(
+        function installAcknowledgedIndexRows() {
+          return {
+            work: live()
+              ? install((row) => owns(row.id) && committed(row))
+              : undefined,
+          };
+        },
+      );
+      await work;
     }).finally(() => {
       if (replace && this.#replacement === token) this.#replacement = undefined;
       for (const { id } of rows) {
@@ -186,10 +294,15 @@ export class SessionIndex {
       const entry = this.#entries.get(id);
       if (!this.turnLoader || !entry) return;
       if (!Object.keys(entry.digest.turns).length) return;
-      this.#entries.set(
-        id,
-        immutable({ ...entry, digest: { ...entry.digest, turns: {} } }),
-      );
+      const next = immutable({
+        ...entry,
+        digest: { ...entry.digest, turns: {} },
+      });
+      // Dropping idle turn detail is not a new authoritative row.
+      const version = this.#leaseVersions.get(entry) ?? {};
+      this.#leaseVersions.set(entry, version);
+      this.#leaseVersions.set(next, version);
+      this.#entries.set(id, next);
     };
   }
   #resident(id: string): boolean {
@@ -249,7 +362,36 @@ export class SessionIndex {
   ): void | Promise<void> {
     const rows = entries.map((entry) => structuredClone(entry));
     return this.#installAfterAdmission(rows, current, (valid) => {
-      if (rows.every(valid)) this.#reset(rows);
+      if (!rows.every(valid)) return;
+      const ids = new Set([
+        ...this.#entries.keys(),
+        ...rows.map(({ id }) => id),
+      ]);
+      const retained = new Set(rows.map(({ id }) => id));
+      function inventoryCurrent(index: SessionIndex): boolean {
+        for (const id of index.#entries.keys()) if (!ids.has(id)) return false;
+        return true;
+      }
+      return this.#installLifetime(
+        [...ids],
+        () => current() && rows.every(valid) && inventoryCurrent(this),
+        () =>
+          rows.map(({ id, owner }): LifetimeChange => ({
+            id,
+            before: this.#entries.get(id),
+            owner,
+            kind: "metadata",
+          })),
+        () => {
+          // An omitted ID is just an eviction, including when there was an
+          // in-flight publication for its previous row.
+          for (const id of ids) {
+            if (!retained.has(id)) this.#unpublished.delete(id);
+          }
+          this.#reset(rows);
+        },
+        undefined,
+      );
     }, true);
   }
   #reset(entries: SessionMetadata[]): void {
@@ -341,36 +483,62 @@ export class SessionIndex {
     if (!changes.length) return;
     const rows = changes.map(({ next }) => next);
     return this.#installAfterAdmission(rows, current, (valid) => {
+      const pending: Promise<void>[] = [];
+      let insidePacket = true;
       const publish = () => {
         let published = 0;
         this.admitCatalog(rows.filter(valid));
-        packet: for (const change of changes) {
+        for (const change of changes) {
           const { entry } = change;
           let { previous, next } = change;
           if (!valid(next)) continue;
-          // Rebase on a digest or live overlay installed while this packet waited.
-          let live = this.#entries.get(entry.id);
-          while (live !== previous) {
-            previous = live;
-            next = prepare(entry, previous);
-            if (
-              next.id !== entry.id || !valid(next) || (admit && !admit(next))
-            ) {
-              continue packet;
-            }
-            this.admitCatalog([next]);
-            live = this.#entries.get(entry.id);
-          }
-          // Synchronous observers may retire the producer or supersede a key.
-          if ((!admit || admit(next)) && valid(next)) {
-            this.#publishUpsert(next, previous);
-            published++;
-          }
+          const work = this.#installLifetime(
+            [entry.id],
+            () => valid(next) && (!admit || admit(next)),
+            () => {
+              // Rebase on a digest or live overlay installed while we waited.
+              for (;;) {
+                const live = this.#entries.get(entry.id);
+                if (live === previous) break;
+                previous = live;
+                next = prepare(entry, previous);
+                if (
+                  next.id !== entry.id || !valid(next) ||
+                  (admit && !admit(next))
+                ) {
+                  return;
+                }
+                this.admitCatalog([next]);
+              }
+              return [{
+                id: next.id,
+                before: previous,
+                owner: next.owner,
+                kind: "metadata",
+              }];
+            },
+            () => {
+              const installRow = () => {
+                this.#installMetadata(next, previous);
+                return 1;
+              };
+              if (insidePacket) published += installRow();
+              else if (applyPacket) applyPacket(installRow);
+              else installRow();
+            },
+            undefined,
+          );
+          if (work) pending.push(work);
         }
         return published;
       };
       if (applyPacket) applyPacket(publish);
       else publish();
+      insidePacket = false;
+      if (!pending.length) return;
+      const joined = joinLifetime(pending).then(() => {});
+      void joined.catch(() => {});
+      return joined;
     });
   }
   upsertMetadata(
@@ -386,14 +554,30 @@ export class SessionIndex {
     const before = this.#entries.get(entry.id);
     const staged = this.#materialize(entry, before);
     return this.#installAfterAdmission([staged], current, (valid) => {
-      const previous = this.#entries.get(staged.id);
-      const next = previous === before
-        ? staged
-        : this.#materialize(staged, previous);
-      if (valid(next)) this.#publishUpsert(next, previous);
+      let previous = before, next = staged;
+      return this.#installLifetime(
+        [staged.id],
+        () => valid(next),
+        () => {
+          previous = this.#entries.get(staged.id);
+          next = previous === before
+            ? staged
+            : this.#materialize(staged, previous);
+          return [{
+            id: next.id,
+            before: previous,
+            owner: next.owner,
+            kind: "metadata",
+          }];
+        },
+        () => this.#installMetadata(next, previous),
+        undefined,
+      );
     });
   }
-  #publishUpsert(entry: IndexEntry, previous?: IndexEntry): void {
+  #installMetadata(entry: IndexEntry, witnessed?: IndexEntry): void {
+    const previous = this.#entries.get(entry.id);
+    if (previous !== witnessed) entry = this.#materialize(entry, previous);
     this.#edge(entry.id, previous?.parentID, true);
     this.#entries.set(entry.id, entry);
     this.#edge(entry.id, entry.parentID);
@@ -402,7 +586,46 @@ export class SessionIndex {
       this.#topology(entry.id, entry.parentID);
     }
   }
-  applyDigest(delta: DigestIndexDelta): boolean {
+  applyDigest(
+    delta: DigestIndexDelta,
+    lifetimeInstalled?: (deleted: boolean) => void,
+  ): boolean {
+    const result = this.stageDigest(delta, () => true, lifetimeInstalled);
+    return typeof result === "boolean" ? result : true;
+  }
+  protected stageDigest(
+    delta: DigestIndexDelta,
+    current: () => boolean,
+    lifetimeInstalled?: (deleted: boolean) => void,
+  ): boolean | Promise<boolean> {
+    const { id, revision } = delta;
+    const before = this.#entries.get(id);
+    if (!before || revision < before.digest.revision || !current()) {
+      return false;
+    }
+    const result = this.#installLifetime(
+      [id],
+      () => current() && this.#entries.get(id)?.owner === before.owner,
+      () => {
+        const entry = this.#entries.get(id);
+        if (!entry || revision < entry.digest.revision) return;
+        return [{
+          id,
+          before: entry,
+          owner: entry.owner,
+          kind: delta.deleted ? "deleted" : "digest-live",
+        }];
+      },
+      () => this.#installDigest(delta, lifetimeInstalled),
+      false,
+    );
+    if (result instanceof Promise) delta = structuredClone(delta);
+    return result;
+  }
+  #installDigest(
+    delta: DigestIndexDelta,
+    lifetimeInstalled?: (deleted: boolean) => void,
+  ): boolean {
     const entry = this.#entries.get(delta.id);
     if (!entry || delta.revision < entry.digest.revision) return false;
     const previous = entry;
@@ -444,14 +667,42 @@ export class SessionIndex {
       immutable(structuredClone(delta)),
     );
     for (const listener of this.#digestListeners) listener(delta.id);
+    // Use the actual predecessor, not the row visible when this delta queued.
+    if (next.deleted || previous.deleted) lifetimeInstalled?.(!!next.deleted);
     return true;
   }
   remove(id: string): void {
+    this.#evict(id);
+  }
+  #evict(id: string): void {
     this.#replacement = undefined;
     this.#unpublished.delete(id);
     this.#edge(id, this.#entries.get(id)?.parentID, true);
     this.#entries.delete(id);
     this.removed(id);
     this.#topology(id);
+  }
+  /** Native deletion is authoritative; ordinary inventory removal is not. */
+  protected stageSessionDeletion(
+    id: string,
+    owner: string,
+    current: () => boolean,
+    mode: "remove" | "confirm" | "recover",
+  ): boolean | Promise<boolean> {
+    return this.#installLifetime(
+      [id],
+      current,
+      () => [{
+        id,
+        before: this.#entries.get(id),
+        owner,
+        kind: mode === "recover" ? "recover-delete" : "deleted",
+      }],
+      () => {
+        if (mode === "remove") this.#evict(id);
+        return true;
+      },
+      false,
+    );
   }
 }

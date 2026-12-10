@@ -10,6 +10,7 @@ import type { ServerFrame } from "@otk/protocol";
 import { enrichHistoricalTerminal, latestTerminal } from "@otk/protocol";
 import {
   assertServingTurn,
+  type IndexLifetimeDependency,
   type IndexPublicationDependency,
   SessionIndex,
   type SessionIndexView,
@@ -44,68 +45,42 @@ type StartupHistoryPort = {
   observeCommit?(timing: StartupHistoryCommit["timing"]): void;
 };
 export class IndexStore extends SessionIndex {
-  #reopenDigest?: (entry: IndexEntry) => Promise<void> | undefined;
-  #digestPublications = new Map<
-    string,
-    { revision: number; result: Promise<boolean> }
-  >();
-
-  bindDigestReopen(
-    reopen: (entry: IndexEntry) => Promise<void> | undefined,
-  ): () => void {
-    this.#reopenDigest = reopen;
+  #lifetimePort?: IndexLifetimeDependency;
+  bindLifetimeAdmission(port: IndexLifetimeDependency): () => void {
+    this.#lifetimePort = port;
     return () => {
-      if (this.#reopenDigest === reopen) this.#reopenDigest = undefined;
+      if (this.#lifetimePort === port) this.#lifetimePort = undefined;
     };
   }
-
-  override applyDigest(delta: DigestIndexDelta): boolean {
-    return this.#acceptScopedDigest(delta, () => true);
+  protected override lifetimeDependency(): IndexLifetimeDependency | undefined {
+    const port = this.#lifetimePort;
+    return port && {
+      ...port,
+      current: () => this.#lifetimePort === port && port.current(),
+    };
   }
-
-  /** A positive lifetime is not visible to any index consumer before the
-   * Directory opens it. Only later deltas for that same identity join it. */
   publishDigest(
     delta: DigestIndexDelta,
     current: () => boolean = () => true,
+    lifetimeInstalled?: (deleted: boolean) => void,
   ): boolean | Promise<boolean> {
-    const { id, revision } = delta;
-    const before = this.snapshotEntry(id);
-    const reopen = this.#reopenDigest;
-    if (!before || !current() || revision < before.digest.revision) {
-      return false;
-    }
-    if (!reopen) return super.applyDigest(delta);
-    const previous = this.#digestPublications.get(id);
-    if (previous && revision < previous.revision) return false;
-    const owned = previous ? structuredClone(delta) : delta;
-    const live = () => this.#reopenDigest === reopen && current();
-    const install = (): boolean | Promise<boolean> => {
-      const entry = this.snapshotEntry(id);
-      if (
-        !entry || entry.owner !== before?.owner ||
-        revision < entry.digest.revision || !live()
-      ) return false;
-      const ack = !owned.deleted ? reopen(entry) : undefined;
-      if (!ack) return this.#installDigest(owned);
-      const staged = structuredClone(owned);
-      const installAcknowledged = () => live() && this.#installDigest(staged);
-      return ack.then(installAcknowledged);
-    };
-    const next = previous ? previous.result.then(install) : install();
-    if (typeof next === "boolean") return next;
-    const result = next.finally(() => {
-      if (this.#digestPublications.get(id)?.result === result) {
-        this.#digestPublications.delete(id);
-      }
-    });
-    void result.catch(() => {}); // Callback-only producers cannot join the ack.
-    this.#digestPublications.set(id, { revision, result });
-    return result;
+    return this.stageDigest(delta, current, lifetimeInstalled);
   }
 
-  #installDigest(delta: DigestIndexDelta): boolean {
-    return super.applyDigest(delta);
+  deleteSession(
+    scope: SessionAdmission,
+    id: string,
+    current: () => boolean,
+    mode: "remove" | "confirm" | "recover",
+  ): boolean | Promise<boolean> {
+    if (!current() || !scope.active()) return false;
+    if (mode === "remove" ? !scope.claim(id) : !scope.owns(id)) return false;
+    return this.stageSessionDeletion(
+      id,
+      scope.instanceID,
+      () => current() && scope.active() && scope.owns(id),
+      mode,
+    );
   }
 
   #directoryAdmission?: () => IndexPublicationDependency;
@@ -197,7 +172,8 @@ export class IndexStore extends SessionIndex {
         return this.upsertMetadata(
           tag(entry),
           () =>
-            active() && current() && (!this.#directoryAdmission ||
+            active() && current() &&
+            (!this.#directoryAdmission && !this.#lifetimePort ||
               owns(entry.id) && (!entry.parentID || owns(entry.parentID))),
         );
       }
@@ -330,14 +306,19 @@ export class IndexStore extends SessionIndex {
             listener(id, parentID && owns(parentID) ? parentID : undefined);
           }
         }),
-      applyDigest: (delta) =>
+      applyDigest: (delta, lifetimeInstalled) =>
         allows(delta.id) && owns(delta.id) &&
-        this.#acceptScopedDigest(delta, () => active() && owns(delta.id)),
-      publishDigest: (delta, current) =>
+        this.#acceptScopedDigest(
+          delta,
+          () => active() && owns(delta.id),
+          lifetimeInstalled,
+        ),
+      publishDigest: (delta, current, lifetimeInstalled) =>
         allows(delta.id) && owns(delta.id) &&
         this.publishDigest(
           delta,
           () => current() && active() && owns(delta.id),
+          lifetimeInstalled,
         ),
       upsert,
       upsertMetadata: upsert,
@@ -373,8 +354,9 @@ export class IndexStore extends SessionIndex {
   #acceptScopedDigest(
     delta: DigestIndexDelta,
     current: () => boolean,
+    lifetimeInstalled?: (deleted: boolean) => void,
   ): boolean {
-    const result = this.publishDigest(delta, current);
+    const result = this.publishDigest(delta, current, lifetimeInstalled);
     return typeof result === "boolean" ? result : true;
   }
 

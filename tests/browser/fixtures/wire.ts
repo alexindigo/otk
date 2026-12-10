@@ -3,7 +3,11 @@ import { promptBox } from "../support/prompt.ts";
 import { expect, type Page, type WebSocketRoute } from "@playwright/test";
 import type { TestState } from "./test-state.ts";
 import { observeTranscript } from "./transcript-publication.ts";
-import type { ServerFrame, ShellLayout } from "@otk/protocol";
+import type { ShellLayout } from "@otk/protocol";
+import {
+  type InboxFragment,
+  reassembleInbox,
+} from "../../support/inbox-bulk.ts";
 
 export interface Frame {
   t: string;
@@ -12,20 +16,6 @@ export interface Frame {
   params?: { sessionID?: string; [key: string]: unknown };
   sessionID?: string;
   [key: string]: unknown;
-}
-
-/** Observe a logical Inbox publication without participating in its delivery. */
-function observeInbox() {
-  const parts: string[] = [];
-  return (frame: Frame): Frame | undefined => {
-    if (frame.t !== "inbox.fragment") return frame;
-    const fragment = frame as Extract<ServerFrame, { t: "inbox.fragment" }>;
-    parts.push(fragment.data);
-    if (!fragment.last) return;
-    const logical = JSON.parse(parts.join("")) as Frame;
-    parts.length = 0;
-    return logical;
-  };
 }
 
 /** Observe and delay real frames; release preserves their original bytes/order. */
@@ -44,7 +34,7 @@ export async function wire(
     sockets.push(socket);
     opened++;
     const server = socket.connectToServer();
-    const observe = observeInbox();
+    const reassemble = reassembleInbox();
     socket.onMessage((message) => {
       const frame = JSON.parse(message.toString()) as Frame;
       sent.push({ frame, time: performance.now() });
@@ -52,7 +42,12 @@ export async function wire(
       server.send(JSON.stringify(outgoing(frame)));
     });
     server.onMessage((message) => {
-      const frame = observe(JSON.parse(message.toString()) as Frame);
+      const packet = JSON.parse(message.toString()) as Frame;
+      let frame: Frame | undefined = packet;
+      if (packet.t === "inbox.fragment") {
+        const logical = reassemble(packet as InboxFragment);
+        frame = logical && { ...logical };
+      }
       // Only the completing original fragment can stand in for a held frame.
       // Earlier packets must reach the browser so it can return their credits.
       if (!frame) {

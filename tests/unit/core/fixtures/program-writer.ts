@@ -2,6 +2,8 @@
 import {
   Checkouts,
   checkoutsMigrations,
+  type ContainerPathOverride,
+  type ContainerPathTarget,
   programsMigrations,
   ProgramStore,
   ProjectOrderStore,
@@ -42,8 +44,12 @@ export type Commands =
       input: ProjectOrderAdmission;
       result: ProjectOrderChanges;
     };
+    "fixture.paths": {
+      input: { target: ContainerPathTarget; values: ContainerPathOverride[] };
+      result: undefined;
+    };
   };
-export type Config = { channel: string; hold: string[] };
+export type Config = { channel: string; hold: string[]; holdBefore?: string };
 type Scope = NonNullable<
   Parameters<typeof runWriterWorker<Commands, Config>>[1]
 >;
@@ -53,20 +59,40 @@ function holdProgramAcks(): Scope {
   let command: string | undefined;
   let held: Parameters<Scope["post"]>[0] | undefined;
   let hold: Set<string>;
+  let holdBefore: string | undefined;
   return {
     listen(receive) {
-      globalThis.onmessage = ({ data }) => {
+      type Message = Parameters<typeof receive>[0];
+      let pending: Message | undefined;
+      function dispatch(data: Message) {
+        command = data.t === "write" ? data.command.name : undefined;
+        receive(data);
+      }
+      globalThis.onmessage = ({ data }: MessageEvent<Message>) => {
         if (data.t === "start") {
           channel = new BroadcastChannel(data.options.config.channel);
           hold = new Set(data.options.config.hold);
+          holdBefore = data.options.config.holdBefore;
           channel.onmessage = function releaseProgramAck({ data }) {
-            if (data !== "release" || !held) return;
-            globalThis.postMessage(held);
-            held = undefined;
+            if (data !== "release") return;
+            if (pending) {
+              const next = pending;
+              pending = undefined;
+              dispatch(next);
+            } else if (held) {
+              globalThis.postMessage(held);
+              held = undefined;
+            }
           };
         }
-        command = data.t === "write" ? data.command.name : undefined;
-        receive(data);
+        // Hold the command at the worker edge without leaving a transaction open.
+        if (data.t === "write" && data.command.name === holdBefore) {
+          holdBefore = undefined;
+          pending = data;
+          channel.postMessage("before-commit");
+          return;
+        }
+        dispatch(data);
       };
     },
     post(reply) {
@@ -166,6 +192,10 @@ runWriterWorker<Commands, Config>({
         seedPrograms.policies.setExecution({ kind: "program", id }, {
           mode: "host",
         }, tx);
+        return undefined;
+      },
+      "fixture.paths": function seedProgramPaths({ target, values }, tx) {
+        seedPrograms.paths.replace(target, values, tx);
         return undefined;
       },
       "fixture.rank": function joinRankAndPrograms(input, tx) {
