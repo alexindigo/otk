@@ -229,8 +229,11 @@ export class Connections {
       throw error;
     }
   }
-  #flushProjectFrames(connection: Connection, releaseRoster = false): void {
-    if (!connection.welcomed || connection.ws.readyState !== WebSocket.OPEN) {
+  #flushProjectFrames(connection: Connection): void {
+    if (
+      !connection.welcomed || connection.ws.readyState !== WebSocket.OPEN ||
+      (connection.hydration === 1 && !connection.rosterFramesReleased)
+    ) {
       return;
     }
     const prepare = <T extends ProjectOrderFrame | ProgramsFrame>(
@@ -244,19 +247,12 @@ export class Connections {
           cause,
           (id, error) => this.requests.diagnostic?.(operation, id, error),
         );
-        // A failed read leaves the observed revision intact for the next flush.
+        // A failed read leaves the last sent revision intact for the next flush.
       }
     };
-    // Scoped peers read their initial roster via hydration.check. Record the
-    // first observed revisions without treating those projections as live.
-    const initialScoped = connection.hydration === 1 && !releaseRoster;
     const order = prepare("projects.order", () => {
       const owner = this.requests.projectOrder;
-      if (!owner) return;
-      const revision = owner.revision;
-      if (initialScoped && connection.orderRevision === undefined) {
-        connection.orderRevision = revision;
-      } else if (releaseRoster || connection.orderRevision !== revision) {
+      if (owner && connection.orderRevision !== owner.revision) {
         return owner.frame(connection.principal);
       }
     });
@@ -265,13 +261,8 @@ export class Connections {
       "programs",
       () => this.requests.programs?.frame(connection.principal),
     );
-    if (
-      programs &&
-      (releaseRoster || programs.revision !== connection.programsRevision)
-    ) {
-      if (initialScoped && connection.programsRevision === undefined) {
-        connection.programsRevision = programs.revision;
-      } else this.#send(connection, programs);
+    if (programs && programs.revision !== connection.programsRevision) {
+      this.#send(connection, programs);
     }
   }
   #beforeFrame(connection: Connection, frame: ServerFrame): void {
@@ -304,9 +295,7 @@ export class Connections {
       this.#connections.has(connection) &&
       connection.ws.readyState === WebSocket.OPEN
     ) {
-      // The first roster answer is the one exception to the pre-frame flush:
-      // its current authority pair follows it through this same send boundary.
-      if (!releaseRoster) this.#beforeFrame(connection, frame);
+      this.#beforeFrame(connection, frame);
       const start = performance.now(), serialized = JSON.stringify(frame);
       this.diagnostics?.(`serialize:${frame.t}`, performance.now() - start);
       connection.ws.send(serialized);
@@ -320,8 +309,9 @@ export class Connections {
         connection.programsRevision = frame.revision;
       }
       if (releaseRoster) {
+        // The correlated answer has been sent; release the current authority.
         connection.rosterFramesReleased = true;
-        this.#flushProjectFrames(connection, true);
+        this.#flushProjectFrames(connection);
       }
     }
   }

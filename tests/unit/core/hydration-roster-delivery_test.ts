@@ -245,23 +245,27 @@ test("roster authority follows the correlated result for each scoped attachment,
       assertEquals(resumed.frames.filter(authority), [order, programs]);
     }
 
-    // Genuine owner changes still publish before the first roster read and
-    // after another attachment has already released its current authority.
+    // Owner changes reach legacy and released peers immediately, but coalesce
+    // for a pending attachment until its first roster answer.
     const pending = await attach(1);
-    const before = warm.frames.length;
-    order = { ...order, revision: order.revision + 1 };
-    programs = { ...programs, revision: programs.revision + 1 };
-    for (const listener of listeners) listener("fixture");
-    await Promise.resolve();
+    for (let advance = 0; advance < 2; advance++) {
+      const warmBefore = warm.frames.length;
+      const legacyBefore = legacy.frames.length;
+      order = { ...order, revision: order.revision + 1 };
+      programs = { ...programs, revision: programs.revision + 1 };
+      for (const listener of listeners) listener("fixture");
+      await Promise.resolve();
+      assertEquals(pending.frames.filter(authority), []);
+      assertEquals(warm.frames.slice(warmBefore), [order, programs]);
+      assertEquals(legacy.frames.slice(legacyBefore), [order, programs]);
+    }
+    const ref = await check(pending);
+    const at = pending.frames.findIndex((frame) =>
+      frame.t === "request.result" && frame.ref.id === ref.id
+    );
+    assert(at >= 0);
+    assertEquals(pending.frames.slice(at + 1, at + 3), [order, programs]);
     assertEquals(pending.frames.filter(authority), [order, programs]);
-    assertEquals(warm.frames.slice(before), [order, programs]);
-    await check(pending);
-    assertEquals(pending.frames.filter(authority), [
-      order,
-      programs,
-      order,
-      programs,
-    ]);
   } finally {
     connections.close();
     await requests.coordinator.stop();
