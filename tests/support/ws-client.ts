@@ -55,7 +55,11 @@ export class WsClient {
     this.ws.on("error", () => {});
     this.#close = ownSocket(this.ws);
   }
-  async connect(directory?: string, selected?: string): Promise<void> {
+  async connect(
+    directory?: string,
+    selected?: string,
+    inboxFlow?: true,
+  ): Promise<void> {
     if (directory) this.lease({ directory, selected, crumbs: [], rows: [] });
     if (this.ws.readyState !== WebSocket.OPEN) {
       await new Promise<void>((resolve, reject) => {
@@ -82,7 +86,12 @@ export class WsClient {
         this.ws.once("close", closed);
       });
     }
-    this.send({ t: "hello", protocol: PROTOCOL_VERSION, view: this.#view });
+    this.send({
+      t: "hello",
+      protocol: PROTOCOL_VERSION,
+      view: this.#view,
+      inboxFlow,
+    });
     await this.wait((frame) => frame.t === "welcome");
   }
   send(value: unknown): void {

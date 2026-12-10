@@ -22,6 +22,7 @@ import type {
 } from "@otk/protocol";
 import { apiBase, type AuthStatus, bootstrapRequestMetadata } from "./auth.ts";
 import { Rpc } from "./rpc.ts";
+import { InboxReceiver } from "./inbox-delivery.ts";
 import { RequestTracker, type RequestTrackerOptions } from "./requests.ts";
 import { HttpReadFailure, HttpRequests } from "./http-requests.ts";
 import {
@@ -53,6 +54,19 @@ import {
   type UpdateReason,
   welcomed,
 } from "./server-continuity.ts";
+
+interface SocketAttachment {
+  sentEpoch: number;
+  baseline: boolean;
+  acknowledgedEpoch?: number;
+  confirmsViews?: true;
+  resuming?: Set<string>;
+  recovered: boolean;
+  welcome?: {
+    identity: ServerIdentity & { instance: string };
+    hydrationSettings?: HydrationSettings;
+  };
+}
 
 export type ConnectionInput = Pick<
   SidecarState,
@@ -273,18 +287,7 @@ export class SidecarConnection {
   #view: ViewLease = { epoch: 0, crumbs: [], rows: [] };
   #selectionGeneration = 0;
   #page: "waiting" | "accepted" | "settled" = "waiting";
-  #attachment?: {
-    sentEpoch: number;
-    baseline: boolean;
-    acknowledgedEpoch?: number;
-    confirmsViews?: true;
-    resuming?: Set<string>;
-    recovered: boolean;
-    welcome?: {
-      identity: ServerIdentity & { instance: string };
-      hydrationSettings?: HydrationSettings;
-    };
-  };
+  #attachment?: SocketAttachment;
   #recoveredListeners = new Set<(connection: RecoveredConnection) => void>();
   onRecovered(listener: (connection: RecoveredConnection) => void): () => void {
     this.#recoveredListeners.add(listener);
@@ -578,22 +581,42 @@ export class SidecarConnection {
               view: this.#view,
               transcriptResume: true,
               socketHeartbeat: true,
+              inboxFlow: true,
             }),
           );
         }
       };
+      const inboxDelivery = new InboxReceiver();
       socket.onmessage = ({ data }) => {
         const attachment = this.#attachment;
         if (!current() || socket !== this.#socket || !attachment) return;
-        let frame: ServerFrame;
+        let delivery: ReturnType<InboxReceiver["receive"]>;
         try {
-          frame = JSON.parse(data);
+          const frame: ServerFrame = JSON.parse(data);
           if (!frame || typeof frame.t !== "string") throw new TypeError();
+          delivery = inboxDelivery.receive(frame);
         } catch {
           this.#retire();
           this.#schedule();
           return;
         }
+        try {
+          if (delivery.frame) receive(delivery.frame, attachment);
+          else watchSilence();
+        } catch (cause) {
+          if (delivery.credit === undefined) throw cause;
+          this.#retire();
+          this.#schedule();
+          return;
+        }
+        if (
+          delivery.credit !== undefined && current() &&
+          socket === this.#socket && this.#welcomed
+        ) {
+          this.send({ t: "inbox.applied", credit: delivery.credit });
+        }
+      };
+      const receive = (frame: ServerFrame, attachment: SocketAttachment) => {
         // List invalidations belong to their directory, not the selection
         // that observed the change. Inbox patches and settlement edges have
         // their own revision fences across view changes.

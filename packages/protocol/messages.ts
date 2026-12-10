@@ -74,6 +74,7 @@ export type ClientFrame =
     hydration?: 1;
     transcriptResume?: true;
     socketHeartbeat?: true;
+    inboxFlow?: true;
   }
   | ({ t: "view" } & import("./view.ts").ViewLease)
   | { t: "view.settled"; epoch: number; sessionID: string }
@@ -82,11 +83,15 @@ export type ClientFrame =
     witness: import("./transcript-paint.ts").TranscriptPaintWitness;
   }
   | { t: "index.applied"; epoch: number; rev: number }
+  | { t: "inbox.applied"; credit: number }
   | { t: "pong" }
   | { t: "subscribe"; sessionID: string; from?: TranscriptPosition }
   | { t: "unsubscribe"; sessionID: string }
   | { t: "resnapshot" };
-export type ServerFrame = ServerMessage & { epoch?: number };
+export type ServerFrame = ServerMessage & {
+  epoch?: number;
+  inboxCredit?: number;
+};
 type ServerMessage =
   | RequestEvent
   | HydrationAttentionFrame
@@ -107,6 +112,7 @@ type ServerMessage =
     viewAcknowledgements?: true;
     transcriptResume?: true;
     transcriptReadOutcomes?: true;
+    inboxFlow?: true;
     messages: MessagePolicy;
     hydrationSettings?: HydrationSettings;
     attachments?: AttachmentPolicy & { uploadbytes: number };
@@ -143,6 +149,7 @@ type ServerMessage =
   | { t: "transcript.resume"; sessionID: string; delta?: TranscriptDelta }
   | { t: "prefs"; prefs: Preferences; layoutCommits?: ShellLayoutCommits }
   | ({ t: "inbox.snapshot" } & InboxBaseline)
+  | { t: "inbox.fragment"; inboxCredit: number; data: string; last: boolean }
   | {
     t: "inbox.opened";
     generation: string;

@@ -3,8 +3,8 @@ import {
   fixtureMessagePolicy,
   fixturePage,
 } from "../../support/message-pages.ts";
-import { assertEquals } from "@std/assert";
-import { createIndex } from "@otk/client";
+import { assert, assertEquals } from "@std/assert";
+import { createIndex, InboxReceiver } from "@otk/client";
 import type { Harness } from "@otk/harness";
 import {
   PROTOCOL_VERSION,
@@ -75,6 +75,7 @@ async function connectionFixture(
     capabilities: {},
   };
   const index = new IndexStore(), frames: ServerFrame[] = [];
+  let changed = Promise.withResolvers<void>();
   const rpc = new RpcRegistry(backend, db),
     requests = await requestServices(rpc, db);
   const connections = new Connections(
@@ -88,11 +89,17 @@ async function connectionFixture(
     sources,
   );
   const closes: number[] = [];
+  let buffered = 0;
   const socket = {
     readyState: WebSocket.OPEN,
+    get bufferedAmount() {
+      return buffered;
+    },
     send(value: string) {
       const frame: ServerFrame = JSON.parse(value);
       frames.push(frame);
+      changed.resolve();
+      changed = Promise.withResolvers<void>();
       if (
         (frame.t === "index.snapshot" || frame.t === "index.patch") &&
         frame.epoch !== undefined
@@ -125,6 +132,23 @@ async function connectionFixture(
     connections,
     frames,
     closes,
+    buffered(value: number) {
+      buffered = value;
+    },
+    async waitFrame(predicate: (frame: ServerFrame) => boolean) {
+      const limit = AbortSignal.timeout(5_000);
+      for (;;) {
+        const found = frames.find(predicate);
+        if (found) return found;
+        limit.throwIfAborted();
+        await Promise.race([
+          changed.promise,
+          new Promise<void>((resolve) => {
+            limit.addEventListener("abort", () => resolve(), { once: true });
+          }),
+        ]);
+      }
+    },
     async send(value: unknown) {
       if ((value as { t: string }).t === "hello") {
         value = {
@@ -163,6 +187,99 @@ async function connectionFixture(
     },
   };
 }
+
+test("the socket sends readiness and live traffic before credited Inbox replay completes", async () => {
+  const inbox = {
+    projects: [],
+    tasks: [],
+    seen: {},
+    finishes: {},
+    pathTemplates: [],
+    discovered: ["/" + "a".repeat(80_000)],
+  };
+  const baseline = {
+    t: "inbox.snapshot",
+    epoch: 1,
+    revision: 0,
+    generation: "test",
+    inbox,
+  } as const;
+  const f = await connectionFixture([{
+    listen: () => () => {},
+    inboxSnapshot: (_signal, publish) => {
+      publish([JSON.stringify(baseline)]);
+      return Promise.resolve();
+    },
+  }]);
+  try {
+    await f.send({ t: "hello", protocol: PROTOCOL_VERSION, inboxFlow: true });
+    const first = await f.waitFrame((x) => x.t === "inbox.fragment");
+    assert(first.t === "inbox.fragment" && !first.last);
+    f.connections.connection("connected");
+    assert(f.frames.some((x) => x.t === "view.ready"));
+    assert(f.frames.some((x) => x.t === "harness" && x.state === "connected"));
+    assertEquals(f.frames.filter((x) => x.t === "inbox.fragment"), [first]);
+    const receiver = new InboxReceiver();
+    receiver.receive(await f.waitFrame((x) => x.t === "welcome"));
+    for (let seq = 1;; seq++) {
+      const packet = await f.waitFrame((x) =>
+        x.t === "inbox.fragment" && x.inboxCredit === seq
+      );
+      const logical = receiver.receive(packet);
+      assertEquals(logical.credit, seq);
+      await f.send({ t: "inbox.applied", credit: seq });
+      if (logical.frame) {
+        assertEquals(logical.frame, baseline);
+        break;
+      }
+    }
+    assertEquals(f.closes, []);
+  } finally {
+    await f.close();
+  }
+});
+
+test("the legacy socket paces Inbox against bufferedAmount without moving view readiness before it", async () => {
+  const baseline = {
+    t: "inbox.snapshot" as const,
+    revision: 0,
+    generation: "test",
+    inbox: {
+      projects: [],
+      tasks: [],
+      seen: {},
+      finishes: {},
+      pathTemplates: [],
+      discovered: [],
+    },
+  };
+  const f = await connectionFixture([{
+    listen: () => () => {},
+    snapshot: () => baseline,
+  }]);
+  try {
+    f.buffered(128 * 1024);
+    await f.send({ t: "hello", protocol: PROTOCOL_VERSION });
+    f.connections.connection("connected");
+    assert(f.frames.some((x) => x.t === "harness" && x.state === "connected"));
+    assertEquals(
+      f.frames.filter((x) => x.t === "inbox.snapshot" || x.t === "view.ready"),
+      [],
+    );
+    f.buffered(0);
+    await f.waitFrame((x) => x.t === "view.ready");
+    assertEquals(
+      f.frames.filter((x) => x.t === "inbox.snapshot" || x.t === "view.ready"),
+      [
+        { ...baseline, epoch: 1 },
+        { t: "view.ready", epoch: 1 },
+      ],
+    );
+    assertEquals(f.frames.filter((x) => x.t === "inbox.fragment"), []);
+  } finally {
+    await f.close();
+  }
+});
 
 test("ancestor-routed attention follows its newly leased child metadata", async () => {
   const f = await connectionFixture();

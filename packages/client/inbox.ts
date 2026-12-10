@@ -588,6 +588,7 @@ export function createInbox(
     return true;
   }
   let summaryRevision = 0;
+  let settlementGeneration: string | undefined;
   let settlementRevision = 0;
   let observedSummary: { generation: string; revision: number } | undefined;
   let recoveryController: AbortController | undefined;
@@ -605,7 +606,8 @@ export function createInbox(
         (value.summaryRevision ?? 0) < summaryRevision)
     ) return;
     const previous = current.inbox, ready = current.ready, scope = taskScope;
-    if (generation !== value.generation) settlementRevision = 0;
+    if (settlementGeneration !== value.generation) settlementRevision = 0;
+    settlementGeneration = value.generation;
     generation = value.generation;
     revision = value.revision;
     taskRevision = value.taskRevision ?? -1;
@@ -930,6 +932,7 @@ export function createInbox(
         entityVersions.clear();
         baselineEntityVersion = -1;
         summaryRevision = 0;
+        settlementGeneration = undefined;
         settlementRevision = 0;
         recovering = undefined;
         observed = undefined;
@@ -944,7 +947,7 @@ export function createInbox(
           recoveryController?.abort();
         }
       } else if (frame.t === "inbox.opened") {
-        if (frame.generation !== generation) return;
+        if (generation !== undefined && frame.generation !== generation) return;
         let changed = false;
         for (const { sessionID, request } of frame.echoes) {
           changed = settle(sessionID, request) || changed;
@@ -960,9 +963,11 @@ export function createInbox(
         });
       } else if (frame.t === "inbox.settlement") {
         if (
-          frame.generation !== generation ||
+          settlementGeneration !== undefined &&
+            frame.generation !== settlementGeneration ||
           frame.revision <= settlementRevision
         ) return;
+        settlementGeneration = frame.generation;
         settlementRevision = frame.revision;
         publish({
           baseline: false,

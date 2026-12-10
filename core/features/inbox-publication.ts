@@ -73,6 +73,13 @@ export class InboxPublisher {
   #openedEchoes: OpenedEcho[] = [];
   #summaryPending = new Map<string, ProjectSummary | null>();
   #summaryRevision = 0;
+  #wire?: {
+    generation: string;
+    revision: number;
+    summaries: number;
+    discovery: string;
+    fields: Partial<Record<keyof InboxSnapshot, string>>;
+  };
   #settlements = new Map<string, SessionSettlement>();
   #settlementPending = new Map<
     string,
@@ -115,6 +122,7 @@ export class InboxPublisher {
     return this.#summaryRevision;
   }
   reset(): void {
+    this.#wire = undefined;
     this.#generation = crypto.randomUUID();
     this.#revision = 0;
     this.taskRevision = 0;
@@ -152,6 +160,52 @@ export class InboxPublisher {
       summaries: Object.fromEntries(maps.summaries),
       ...(discoveryError ? { discoveryError } : {}),
     }));
+  }
+  /** One immutable cut of the global Inbox fields. A socket holds only its
+   * view envelope and leased rows in addition to this shared JSON segment. */
+  socketSnapshot(value: InboxBaseline): readonly string[] {
+    const { inbox, ...envelope } = value;
+    const discovery = JSON.stringify([
+      inbox.pathTemplates,
+      inbox.discovered,
+      inbox.discoveryError,
+    ]);
+    let wire = this.#wire;
+    if (
+      !wire || wire.generation !== value.generation ||
+      wire.revision !== this.#revision ||
+      wire.summaries !== this.#summaryRevision || wire.discovery !== discovery
+    ) {
+      const { projects, pathTemplates, discovered, discoveryError, summaries } =
+        inbox;
+      wire = this.#wire = Object.freeze({
+        generation: value.generation,
+        revision: this.#revision,
+        summaries: this.#summaryRevision,
+        discovery,
+        fields: Object.freeze({
+          projects: JSON.stringify(projects),
+          pathTemplates: JSON.stringify(pathTemplates),
+          discovered: JSON.stringify(discovered),
+          discoveryError: JSON.stringify(discoveryError),
+          summaries: JSON.stringify(summaries),
+        }),
+      });
+    }
+    const segments = [
+      JSON.stringify({ t: "inbox.snapshot", ...envelope }).slice(0, -1),
+      ',"inbox":{',
+    ];
+    // Use the projection's order and omit undefined fields exactly as on the
+    // ordinary snapshot path. Shared values need not be serialized per socket.
+    for (const name of Object.keys(inbox) as (keyof InboxSnapshot)[]) {
+      const value = wire.fields[name] ?? JSON.stringify(inbox[name]);
+      if (value === undefined) continue;
+      if (segments.length > 2) segments.push(",");
+      segments.push(`${JSON.stringify(name)}:`, value);
+    }
+    segments.push("}}");
+    return Object.freeze(segments);
   }
   async baseline(signal?: AbortSignal): Promise<InboxBaseline> {
     signal?.throwIfAborted();

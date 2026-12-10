@@ -3,7 +3,7 @@ import { promptBox } from "../support/prompt.ts";
 import { expect, type Page, type WebSocketRoute } from "@playwright/test";
 import type { TestState } from "./test-state.ts";
 import { observeTranscript } from "./transcript-publication.ts";
-import type { ShellLayout } from "@otk/protocol";
+import type { ServerFrame, ShellLayout } from "@otk/protocol";
 
 export interface Frame {
   t: string;
@@ -13,6 +13,21 @@ export interface Frame {
   sessionID?: string;
   [key: string]: unknown;
 }
+
+/** Observe a logical Inbox publication without participating in its delivery. */
+function observeInbox() {
+  const parts: string[] = [];
+  return (frame: Frame): Frame | undefined => {
+    if (frame.t !== "inbox.fragment") return frame;
+    const fragment = frame as Extract<ServerFrame, { t: "inbox.fragment" }>;
+    parts.push(fragment.data);
+    if (!fragment.last) return;
+    const logical = JSON.parse(parts.join("")) as Frame;
+    parts.length = 0;
+    return logical;
+  };
+}
+
 /** Observe and delay real frames; release preserves their original bytes/order. */
 export async function wire(
   page: Page,
@@ -29,6 +44,7 @@ export async function wire(
     sockets.push(socket);
     opened++;
     const server = socket.connectToServer();
+    const observe = observeInbox();
     socket.onMessage((message) => {
       const frame = JSON.parse(message.toString()) as Frame;
       sent.push({ frame, time: performance.now() });
@@ -36,7 +52,13 @@ export async function wire(
       server.send(JSON.stringify(outgoing(frame)));
     });
     server.onMessage((message) => {
-      const frame = JSON.parse(message.toString()) as Frame;
+      const frame = observe(JSON.parse(message.toString()) as Frame);
+      // Only the completing original fragment can stand in for a held frame.
+      // Earlier packets must reach the browser so it can return their credits.
+      if (!frame) {
+        socket.send(message);
+        return;
+      }
       received.push(frame);
       const request = requests.get(frame.ref?.key ?? "");
       if (predicate(frame, request)) {

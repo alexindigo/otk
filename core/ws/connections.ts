@@ -3,8 +3,10 @@ import {
   capabilityNames,
   checkClientFrameSize,
   ContentDeliveryDiagnostics,
+  INBOX_PACKET_BYTES,
   instanceLabel,
   isAttentionOp,
+  isInboxBulk,
   isSessionID,
   MAX_UPLOAD_BYTES,
   PROTOCOL_VERSION,
@@ -52,9 +54,14 @@ import type { InstanceRuntime } from "../instances.ts";
 import type { SessionAdmission } from "../index/ownership.ts";
 import { layoutCommits } from "../features/layout-commits.ts";
 import type { HelperStartLabels } from "../features/helper-start-labels.ts";
+import { ConnectionOutbox } from "./outbox.ts";
+import { InboxDelivery, type InboxWire } from "./inbox-delivery.ts";
 
 interface Connection {
-  ws: WebSocket;
+  open(): boolean;
+  disconnect(code: number, reason: string): void;
+  outbox: ConnectionOutbox;
+  inbox: InboxDelivery;
   welcomed: boolean;
   principal: string;
   hydration?: 1;
@@ -104,6 +111,10 @@ export interface FrameSource {
   initialFrame?(): ServerFrame;
   /** Scoped view demand after its synchronous initial frame; publishes via owners. */
   prepareView?(signal: AbortSignal): Promise<void>;
+  inboxSnapshot?(
+    signal: AbortSignal,
+    publish: (wire: InboxWire) => void,
+  ): Promise<void>;
   listen(listener: (frame: ServerFrame) => void): () => void;
   close?(): void;
 }
@@ -231,7 +242,7 @@ export class Connections {
   }
   #flushProjectFrames(connection: Connection): void {
     if (
-      !connection.welcomed || connection.ws.readyState !== WebSocket.OPEN ||
+      !connection.welcomed || !connection.open() ||
       (connection.hydration === 1 && !connection.rosterFramesReleased)
     ) {
       return;
@@ -293,12 +304,16 @@ export class Connections {
   ): void {
     if (
       this.#connections.has(connection) &&
-      connection.ws.readyState === WebSocket.OPEN
+      connection.open()
     ) {
       this.#beforeFrame(connection, frame);
       const start = performance.now(), serialized = JSON.stringify(frame);
       this.diagnostics?.(`serialize:${frame.t}`, performance.now() - start);
-      connection.ws.send(serialized);
+      if (isInboxBulk(frame)) {
+        connection.inbox.offer([serialized], frame.t === "inbox.snapshot");
+        return;
+      }
+      connection.outbox.immediate(serialized);
       if (this.requests.phase) {
         const phase = startupFramePhase(frame);
         if (phase) this.requests.phase(phase);
@@ -345,7 +360,7 @@ export class Connections {
     let serialized: string | undefined;
     let recipients = 0;
     for (const connection of this.#connections) {
-      if (!accepts(connection) || connection.ws.readyState !== WebSocket.OPEN) {
+      if (!accepts(connection) || !connection.open()) {
         continue;
       }
       this.#beforeFrame(connection, frame);
@@ -354,7 +369,9 @@ export class Connections {
         serialized = JSON.stringify(frame);
         this.diagnostics?.(`serialize:${frame.t}`, performance.now() - start);
       }
-      connection.ws.send(serialized);
+      if (isInboxBulk(frame)) {
+        connection.inbox.offer([serialized], frame.t === "inbox.snapshot");
+      } else connection.outbox.immediate(serialized);
       recipients++;
     }
     return recipients;
@@ -512,8 +529,37 @@ export class Connections {
       ws.close(1001, "server stopping");
       return;
     }
+    const open = () => ws.readyState === WebSocket.OPEN;
+    const policy = this.requests.policy;
+    const inbox = new InboxDelivery({
+      wake: () => c.outbox.bulkAvailable(),
+      rebaseline: () => void snapshots(true),
+      watchCredit: () => {
+        const timer = setTimeout(() => {
+          try {
+            ws.close(4001, "Inbox credit unavailable");
+          } finally {
+            dispose();
+          }
+        }, policy.silencems);
+        return () => clearTimeout(timer);
+      },
+    });
     const c: Connection = {
-      ws,
+      open,
+      inbox,
+      disconnect: (code, reason) => ws.close(code, reason),
+      outbox: new ConnectionOutbox({
+        open,
+        bufferedAmount: () => ws.bufferedAmount,
+        bufferedBulkLimit: INBOX_PACKET_BYTES,
+        send: (packet) => ws.send(packet),
+        nextBulk: () => inbox.pull(),
+        defer: (run, blocked) => {
+          const timer = setTimeout(run, blocked ? 10 : 0);
+          return () => clearTimeout(timer);
+        },
+      }),
       welcomed: false,
       principal: "",
       sessions: new Set(),
@@ -562,15 +608,36 @@ export class Connections {
       bindSource(n, source.open(leaseView, socketID, entries));
     }
     let viewPreparation: AbortController | undefined;
-    const snapshots = async (hello = false) => {
+    const snapshots = async (onlyInbox = false, { hello = false } = {}) => {
       const epoch = c.view.epoch;
-      const preparation = scopedSources.size
+      const preparation = !onlyInbox && scopedSources.size
         ? new AbortController()
         : undefined;
-      viewPreparation = preparation;
+      if (!onlyInbox) viewPreparation = preparation;
       const current = () =>
         !controller.signal.aborted && !preparation?.signal.aborted &&
         c.view.epoch === epoch;
+      let stagedLegacy = false, legacySent = false, othersInstalled = false;
+      const ready = () => {
+        if (
+          current() && !onlyInbox && othersInstalled &&
+          (!stagedLegacy || legacySent)
+        ) this.#send(c, { t: "view.ready", epoch });
+      };
+      const offer = (wire: InboxWire) => {
+        this.#flushProjectFrames(c);
+        if (!inbox.credited && !onlyInbox) stagedLegacy = true;
+        inbox.offer(
+          wire,
+          true,
+          stagedLegacy
+            ? () => {
+              legacySent = true;
+              ready();
+            }
+            : undefined,
+        );
+      };
       try {
         if (hello) {
           for (const source of scopedSources) {
@@ -581,10 +648,19 @@ export class Connections {
           }
         }
         for (const source of c.sources) {
-          if (!source.snapshot) continue;
+          if (source.inboxSnapshot) {
+            await source.inboxSnapshot(controller.signal, (wire) => {
+              if (current()) offer(wire);
+            });
+            if (!current()) return;
+            continue;
+          }
+          if (!source.snapshot || onlyInbox) continue;
           const frame = await source.snapshot(controller.signal);
           if (!current()) return;
-          this.#send(c, { ...frame, epoch });
+          if (frame.t === "inbox.snapshot") {
+            offer([JSON.stringify({ ...frame, epoch })]);
+          } else this.#send(c, { ...frame, epoch });
         }
         if (preparation) {
           for (const source of scopedSources) {
@@ -596,7 +672,8 @@ export class Connections {
           if (!current()) return;
           this.index.flush();
         }
-        if (current()) this.#send(c, { t: "view.ready", epoch });
+        othersInstalled = true;
+        ready();
       } catch (cause) {
         if (!current()) return;
         publicFailure(
@@ -652,7 +729,6 @@ export class Connections {
       lease,
     };
     let principal = "", welcoming = false;
-    const policy = this.requests.policy;
     const helloDeadline = setTimeout(() => {
       if (!c.welcomed) ws.close(1008, "hello required");
     }, this.requests.helloms);
@@ -671,6 +747,8 @@ export class Connections {
     };
     const dispose = () => {
       if (!this.#connections.delete(c)) return;
+      inbox.close();
+      c.outbox.close();
       clearTimeout(helloDeadline);
       clearTimeout(silenceDeadline);
       clearInterval(ping);
@@ -739,6 +817,7 @@ export class Connections {
           socketHeartbeat = controlHeartbeat && frame.socketHeartbeat === true;
           if (socketHeartbeat) clearTimeout(silenceDeadline);
           if (frame.transcriptResume === true) c.transcriptResume = true;
+          inbox.credited = frame.inboxFlow === true;
           principal = c.principal = this.requests.identity();
           const identity = await requestFingerprint(`principal:${principal}`);
           if (!this.#connections.has(c)) return;
@@ -769,6 +848,7 @@ export class Connections {
             viewAcknowledgements: true,
             transcriptReadOutcomes: true,
             ...(c.hydration ? { hydration: c.hydration } : {}),
+            ...(inbox.credited ? { inboxFlow: true } : {}),
             ...(c.transcriptResume ? { transcriptResume: true } : {}),
             messages: this.messages,
             hydrationSettings: this.requests.hydrationSettings,
@@ -817,10 +897,16 @@ export class Connections {
           this.#send(c, this.#harnessFrame());
           c.index.snapshot();
           this.#send(c, this.#prefsFrame());
-          await snapshots(true);
+          await snapshots(false, { hello: true });
           return;
         }
         if (frame.t === "pong") return;
+        if (frame.t === "inbox.applied") {
+          if (Number.isSafeInteger(frame.credit) && frame.credit > 0) {
+            inbox.applied(frame.credit);
+          }
+          return;
+        }
         if (frame.t === "transcript.paint-failed") {
           const witness = transcriptPaintWitness(raw.witness);
           if (
@@ -977,7 +1063,7 @@ export class Connections {
     this.#handovers.clear();
     for (const c of this.#connections) {
       attempt(() => c.close());
-      attempt(() => c.ws.close(1001, "server stopping"));
+      attempt(() => c.disconnect(1001, "server stopping"));
     }
     if (errors.length) {
       throw new AggregateError(errors, "Connection cleanup failed");

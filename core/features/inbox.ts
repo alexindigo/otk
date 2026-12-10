@@ -1015,6 +1015,7 @@ export class InboxFeature implements FrameSource {
       finish: (id) => this.#finishes.get(id),
       flush: () => this.#publication.flush(),
       get: (view, leased) => this.get(view, leased),
+      socketSnapshot: (value) => this.#publication.socketSnapshot(value),
       listen: (listener) => this.listen(listener),
       keys: (view) => this.keys(view),
       hydrate: this.hydrate && ((ids, signal) => this.hydrate!(ids, signal)),

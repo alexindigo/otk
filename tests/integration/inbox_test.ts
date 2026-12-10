@@ -293,6 +293,12 @@ test("inbox RPCs broadcast persisted projects, task ordering, seen and same-batc
       "finished",
       true,
     ]);
+    // The opening peer can have a different applied Inbox cut from b. Open
+    // acknowledges only the terminal the opening peer has actually displayed.
+    await waitFor(
+      () => a.inbox().entities?.["session:tstv1-core"]?.terminal === finish,
+      Boolean,
+    );
     await a.model.openSession("tstv1-core", root);
     await waitFor(() => (b.inbox().seen["tstv1-core"] ?? 0) >= finish, Boolean);
     assertEquals(

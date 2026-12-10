@@ -80,6 +80,7 @@ export function openInboxView(
     finish(id: string): number | undefined;
     flush(): void;
     get(view: ViewLease, leased: ReadonlySet<string>): InboxSnapshot;
+    socketSnapshot(value: InboxBaseline): readonly string[];
     listen(listener: (frame: ServerFrame) => void): () => void;
     keys(view: ViewLease): string[];
     hydrate?: HydrateInboxKeys;
@@ -397,19 +398,28 @@ export function openInboxView(
   // Cached page structures carry task ownership too. Reproject a demanded
   // page after membership changes, through the existing list resource owner.
   const stopTasks = o.tasks.listen(rowsChanged);
+  const hydrate = (signal?: AbortSignal) => {
+    const scope = view();
+    return hydrateInboxViewMetadata(scope, {
+      index: o.index,
+      keys: o.keys(scope),
+      hydrate: o.hydrate,
+    }, signal);
+  };
   return {
     entriesChanged,
     // A view change re-projects tasks; rows it admits arrive as frames.
     viewChanged: topologyChanged,
     snapshot: async (signal) => {
-      const scope = view();
-      await hydrateInboxViewMetadata(scope, {
-        index: o.index,
-        keys: o.keys(scope),
-        hydrate: o.hydrate,
-      }, signal);
+      await hydrate(signal);
       const value = baseline();
       return { t: "inbox.snapshot", ...value };
+    },
+    inboxSnapshot: async (signal, publish) => {
+      const epoch = view().epoch;
+      await hydrate(signal);
+      signal.throwIfAborted();
+      if (view().epoch === epoch) publish(o.socketSnapshot(baseline()));
     },
     listen: (listener) => {
       listeners.add(listener);

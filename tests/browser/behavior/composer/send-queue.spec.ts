@@ -3,7 +3,9 @@ import { readFile } from "node:fs/promises";
 import { expect } from "../../fixtures/evidence.ts";
 import { deliveryNoticeAction } from "../../pages/delivery-notice.ts";
 import { expectPrompt, promptValue } from "../../support/prompt.ts";
-import { hasSessionNativeWorkPatch } from "../../../support/inbox-work-patch.ts";
+import {
+  hasSessionNativeWorkPatch as hasNativeWorkInPatch,
+} from "../../../support/inbox-work-patch.ts";
 import { assertPromptCustody } from "../../../support/prompt-custody.ts";
 import type { ServerFrame } from "@otk/protocol";
 import type { Locator, Page, TestInfo } from "@playwright/test";
@@ -1226,6 +1228,16 @@ test("composer.native-client-wins-idle-handoff", tags, async ({
   isolatedState: state,
   page,
 }) => {
+  // The same native-work evidence can arrive in an Inbox baseline.
+  function hasSessionNativeWorkPatch(frame: ServerFrame, sessionID: string) {
+    if (frame.t !== "inbox.snapshot") {
+      return hasNativeWorkInPatch(frame, sessionID);
+    }
+    return Object.values(frame.inbox.entities ?? {}).some((entity) =>
+      entity.kind === "session" && entity.id === sessionID &&
+      entity.evidence?.work === true && entity.evidence.nativeRun === true
+    );
+  }
   const { id } = await state.native<{ id: string }>("/session", "POST", {
     title: "Competing native send",
   });
@@ -1248,7 +1260,7 @@ test("composer.native-client-wins-idle-handoff", tags, async ({
   await settledNativeReply(state, id, setupReply);
   await expect(status).toHaveAttribute("data-status", "idle");
   frames.hold((frame) =>
-    frame.t === "inbox.patch" || frame.t === "inbox.snapshot"
+    hasSessionNativeWorkPatch(frame as unknown as ServerFrame, id)
   );
   const external = "Another client started work first.";
   const held = await state.queue(["The other client's turn finished."], "held");
