@@ -87,6 +87,22 @@ names even when a fixture uses an untyped frame. A method still registered for
 other callers is not a registry error: owner-to-spec edges select the browser
 witnesses that verify which intent the UI actually sends.
 
+### Adapter boundary guard
+
+`deno task test:arch` rejects new adapter-package imports and adapter names in
+shared TypeScript and JavaScript, including scripts and tests. Comments are not
+scanned. `packages/harness-*/` are adapter packages; `packages/harness/` is
+shared. The guard excludes its own files because they intentionally name
+adapters: `tests/arch/adapter-boundary.ts`,
+`tests/arch/adapter-boundary_test.ts`,
+`tests/arch/adapter-boundary-baseline.ts`, and
+`scripts/tests/adapter-boundary-baseline.ts`.
+
+After removing a leak, run
+`deno run --allow-read scripts/tests/adapter-boundary-baseline.ts` in the test
+guest and use its output to lower the checked-in baseline in the same commit.
+Review the diff: counts may not be raised without the top session's approval.
+
 ### Canonical visual check
 
 The pre-commit hook compares the staged UI with the baseline PNGs in `HEAD`. It
