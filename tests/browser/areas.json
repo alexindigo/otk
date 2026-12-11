@@ -197,6 +197,7 @@
         "packages/client/model-catalog.ts",
         "packages/client/prompt-selection.ts",
         "packages/client/server-resources.ts",
+        "packages/harness-antigravity-acp/catalogs.ts",
         "packages/harness-opencode-v1/catalog-executor.ts",
         "packages/harness-opencode-v1/catalog-files.ts",
         "packages/harness-opencode-v1/catalog-reads.ts",
