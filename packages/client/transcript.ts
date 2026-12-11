@@ -2294,7 +2294,7 @@ export function createTranscript(
             void connection(sidecarId).readPermissions(
               selected.sessionID,
               requestEntry,
-              attentionController?.signal,
+              attentionProofs.get("permission")?.abort.signal,
             ).catch(() => {});
           }
           return;
