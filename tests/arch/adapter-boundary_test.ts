@@ -9,6 +9,7 @@ import {
   collectLeaks,
   compareWithBaseline,
   formatBoundaryFailures,
+  missingLegacyModules,
   scanSource,
 } from "./adapter-boundary.ts";
 
@@ -109,9 +110,52 @@ Deno.test("adapter boundary unit: scan import forms and exclude specifier name d
   }
 });
 
+Deno.test("adapter boundary unit: adapters only count imports of shared workspace packages", function testAdapterImports() {
+  const adapter = "packages/harness-opencode-v1/src/adapter.ts";
+  const protocol = 'import "@otk/protocol";';
+  assertEquals(scanSource(adapter, protocol), [
+    {
+      rule: "adapter-import",
+      count: 1,
+      examples: [{ line: 1, text: '"@otk/protocol"' }],
+    },
+  ]);
+  assertEquals(
+    scanSource(
+      adapter,
+      `
+    import "../../protocol/mod.ts";
+    export type { X } from "@otk/content";
+    type Y = import("@otk/harness").Y;
+  `,
+    ).map(function summarize({ rule, count }) {
+      return { rule, count };
+    }),
+    [{ rule: "adapter-import", count: 3 }],
+  );
+  assertEquals(
+    scanSource(
+      adapter,
+      `
+    import "@otk/contract";
+    import "../../contract/mod.ts";
+    import "@otk/opencode-family";
+    import "../../opencode-family/mod.ts";
+    import "./opencode.ts";
+    import "@opencode/client";
+  `,
+    ),
+    [],
+  );
+  assertEquals(scanSource("packages/harness/mod.ts", protocol), []);
+});
+
 Deno.test("adapter boundary unit: inventory includes the root selector import and supplemental roots", async function testInventory() {
   const root = new URL("file:///fixture/");
   const source = '\n\n\nimport { harnessDb } from "@otk/harness-opencode-v1";';
+  const adapter = "packages/harness-opencode-v1/mod.ts";
+  const adapterSource =
+    'import "@otk/protocol";\nimport "@otk/harness-other";\nconst name = "opencode";';
   const directories = ["scripts", "web", "tests", "packages", "core"];
   const rootFiles = ["main.ts", "harness-selection.ts", "README.md"];
   const calls: (string[] | undefined)[] = [];
@@ -147,7 +191,7 @@ Deno.test("adapter boundary unit: inventory includes the root selector import an
             : [
               ["main.ts", ""],
               ["web/src/main.ts", ""],
-              ["packages/harness-opencode-v1/mod.ts", ""],
+              [adapter, adapterSource],
               ["packages/harness/mod.ts", ""],
             ],
         ),
@@ -158,18 +202,26 @@ Deno.test("adapter boundary unit: inventory includes the root selector import an
   assertEquals([...files.keys()].sort(), [
     "harness-selection.ts",
     "main.ts",
+    adapter,
     "packages/harness/mod.ts",
     "scripts/run.ts",
     "tests/arch/fixture_test.ts",
     "web/src/main.ts",
     "web/vite.config.ts",
   ]);
+  assertEquals(classifyPath(adapter), "adapter");
+  const adapterLeaks = scanSource(adapter, files.get(adapter)!);
+  assertEquals(adapterLeaks, [{
+    rule: "adapter-import",
+    count: 1,
+    examples: [{ line: 1, text: '"@otk/protocol"' }],
+  }]);
   assertEquals(collectLeaks(files), [{
     path: "harness-selection.ts",
     rule: "import",
     count: 1,
     examples: [{ line: 4, text: '"@otk/harness-opencode-v1"' }],
-  }]);
+  }, { path: adapter, ...adapterLeaks[0] }]);
 });
 
 Deno.test("adapter boundary unit: collect sorted counts and cap examples", function testCollection() {
@@ -254,7 +306,31 @@ Deno.test("adapter boundary unit: render deterministic counts without match loca
   ]);
 });
 
+Deno.test("adapter boundary unit: named legacy files must exist and only exempt name matches", async function testLegacyFiles() {
+  const existing = "tests/arch/adapter-boundary.ts";
+  const missing = "core/nonexistent-legacy-module.ts";
+  assertEquals(await missingLegacyModules([existing, missing, "core/"]), [
+    missing,
+    "core/",
+  ]);
+  const path = "core/legacy-example.ts";
+  const source =
+    'import "@otk/harness-opencode-v1";\nconst adapter = "OpenCode";';
+  assertEquals(scanSource(path, source, [path]), [
+    {
+      rule: "import",
+      count: 1,
+      examples: [{ line: 1, text: '"@otk/harness-opencode-v1"' }],
+    },
+  ]);
+});
+
 Deno.test("adapter boundary repository: no new leaks or stale baseline", async function testRepository() {
+  assertEquals(
+    await missingLegacyModules(),
+    [],
+    "Every legacy module file must exist",
+  );
   const found = collectLeaks(await boundaryInventory());
   const failures = formatBoundaryFailures(
     compareWithBaseline(found, adapterBoundaryBaseline),

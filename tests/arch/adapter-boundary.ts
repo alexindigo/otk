@@ -4,7 +4,7 @@ import { sourceInventory } from "./analysis.ts";
 import { literal, nodes, parse, type t } from "./syntax.ts";
 
 type PathClass = "adapter" | "shared" | "ignored";
-type Rule = "import" | "name";
+type Rule = "import" | "name" | "adapter-import";
 type Example = { line: number; text: string };
 type SourceLeak = { rule: Rule; count: number; examples: Example[] };
 type FoundLeak = SourceLeak & { path: string };
@@ -36,7 +36,26 @@ const adapterDirectory = /^packages\/harness-[^/]+\//;
 const adapterPackage = /^@otk\/harness-[^/]+(?:\/|$)/;
 const adapterName =
   /opencode|open-code|antigravity|\bagy\b|agyv\d|opcv\d|claude|codex|ohmypi|oh-my-pi/i;
-const rules: readonly Rule[] = ["import", "name"];
+const rules: readonly Rule[] = ["import", "name", "adapter-import"];
+
+/** Draft 9 P7(d): listed files are name-exempt; add only with the top session's plan approval. */
+export const legacyModuleFiles: readonly string[] = [];
+
+export async function missingLegacyModules(
+  paths = legacyModuleFiles,
+  root = new URL("../../", import.meta.url),
+): Promise<string[]> {
+  const missing: string[] = [];
+  for (const path of paths) {
+    try {
+      if (!(await Deno.stat(new URL(path, root))).isFile) missing.push(path);
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+      missing.push(path);
+    }
+  }
+  return missing;
+}
 
 export function classifyPath(path: string): PathClass {
   const segments = path.split("/");
@@ -89,7 +108,7 @@ export async function boundaryInventory(
   });
   for (const [path, text] of supplement) inventory.set(path, text);
   for (const path of inventory.keys()) {
-    if (classifyPath(path) !== "shared") inventory.delete(path);
+    if (classifyPath(path) === "ignored") inventory.delete(path);
   }
   return inventory;
 }
@@ -125,18 +144,39 @@ function nameText(node: t.Node): string | undefined {
   }
 }
 
-export function scanSource(path: string, text: string): SourceLeak[] {
+function isSharedPackageImport(path: string, target: string): boolean {
+  const name = /^\.\.?\//.test(target)
+    ? /^packages\/([^/]+)(?:\/|$)/.exec(join(dirname(path), target))?.[1]
+    : /^(?:jsr:)?@otk\/([\w-]+)(?:[\/@]|$)/.exec(target)?.[1];
+  return name !== undefined && !/^harness-.+/.test(name) &&
+    name !== "contract" && name !== "opencode-family";
+}
+
+export function scanSource(
+  path: string,
+  text: string,
+  legacy = legacyModuleFiles,
+): SourceLeak[] {
+  const pathClass = classifyPath(path);
+  if (pathClass === "ignored") return [];
   const countedSpecifiers = new Set<t.Node>();
   const matches: Record<Rule, SourceLeak> = {
     import: { rule: "import", count: 0, examples: [] },
     name: { rule: "name", count: 0, examples: [] },
+    "adapter-import": { rule: "adapter-import", count: 0, examples: [] },
   };
   for (const node of nodes(parse(text, path))) {
     const specifier = moduleSpecifier(node);
     const target = literal(specifier);
     let match = node;
     let rule: Rule;
-    if (
+    if (pathClass === "adapter") {
+      if (!specifier || !target || !isSharedPackageImport(path, target)) {
+        continue;
+      }
+      rule = "adapter-import";
+      match = specifier;
+    } else if (
       specifier && target && (adapterPackage.test(target) ||
         /^\.\.?\//.test(target) &&
           adapterDirectory.test(join(dirname(path), target)))
@@ -149,7 +189,8 @@ export function scanSource(path: string, text: string): SourceLeak[] {
       }
     } else {
       if (
-        countedSpecifiers.has(node) || !adapterName.test(nameText(node) ?? "")
+        legacy.includes(path) || countedSpecifiers.has(node) ||
+        !adapterName.test(nameText(node) ?? "")
       ) {
         continue;
       }
@@ -223,8 +264,11 @@ export function formatBoundaryFailures(
 ): string[] {
   const messages: string[] = [];
   for (const { path, rule, count, baselineCount, examples } of newLeaks) {
+    const correction = rule === "adapter-import"
+      ? "adapters may only import the contract and their family library from shared packages"
+      : "adapter-specific code outside adapter packages; move it behind the adapter contract";
     messages.push(
-      `${path} (${rule}): found ${count}, baseline ${baselineCount}; adapter-specific code outside adapter packages; move it behind the adapter contract`,
+      `${path} (${rule}): found ${count}, baseline ${baselineCount}; ${correction}`,
     );
     for (const { line, text } of examples) {
       messages.push(`  ${path}:${line}: ${text.replaceAll("\n", "\\n")}`);
