@@ -2302,7 +2302,9 @@ export class OpencodeV2ServerAdapter implements Harness {
         value: client.read(
           (api) => api.session.active({ signal }),
           signal,
-          "control",
+          // The roster must not hold the control permit used by cold reads
+          // or Send, and optional history must not hold the event path.
+          "activity",
         ),
       };
     }

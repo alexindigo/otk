@@ -3,6 +3,7 @@ const lanes = [
   "interactive",
   "bulk",
   "control",
+  "activity",
   "isolated",
   "catalog",
   "background",

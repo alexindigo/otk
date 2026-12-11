@@ -1084,6 +1084,8 @@ function handle(message: ToWorker): void {
             wait,
           )),
       message.priority,
+      true, // interruptible
+      true, // optional
     );
     observeTask(task, message);
     kick();

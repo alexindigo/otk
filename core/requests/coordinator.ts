@@ -728,7 +728,10 @@ export class RequestCoordinator {
         retentionUntil: record.retention_until,
         replayed,
       });
-      if (record.state === "failed") {
+      if (
+        record.state === "failed" ||
+        record.state === "released" && record.error_code !== null
+      ) {
         this.#send(recipient, {
           t: "request.result",
           ref,
@@ -799,6 +802,30 @@ export class RequestCoordinator {
     for (const [recipient, { ref, replayed }] of entry.recipients) {
       this.#snapshot(entry, recipient, ref, replayed);
     }
+  }
+  async #releaseRead(entry: Entry, recipient: RequestRecipient): Promise<void> {
+    const attachment = entry.recipients.get(recipient);
+    const unpublished = attachment && waitingAdmission(entry);
+    this.#detachEntry(entry, recipient);
+    if (entry.recipients.size || terminal(entry.record)) return;
+    entry.controller.abort();
+    await this.#transition(entry, {
+      state: "released",
+      ...(unpublished
+        ? {
+          error_code: "request.released",
+          error_retry: "none",
+          diagnostic_id: crypto.randomUUID(),
+        }
+        : {}),
+    });
+    if (unpublished) {
+      // A queued read never had an admission frame. Settle its original
+      // attempt from the terminal receipt, without opening the read lane.
+      this.#snapshot(entry, recipient, attachment.ref, attachment.replayed);
+    }
+    entry.prepared = undefined;
+    this.#retire(entry);
   }
   async accept(
     principal: string,
@@ -898,16 +925,8 @@ export class RequestCoordinator {
         });
         const entry = this.#entry(record, ref, policy, lane);
         if (control.t === "request.release") {
-          this.#detachEntry(entry, recipient);
-          if (
-            reloadable(policy) &&
-            !entry.recipients.size && !terminal(record)
-          ) {
-            entry.controller.abort();
-            await this.#transition(entry, { state: "released" });
-            entry.prepared = undefined;
-            this.#retire(entry);
-          }
+          if (reloadable(policy)) await this.#releaseRead(entry, recipient);
+          else this.#detachEntry(entry, recipient);
         } else if (control.t === "request.received") {
           if ("seq" in item && item.seq >= record.seq) {
             this.#dropResult(entry);

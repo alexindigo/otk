@@ -123,6 +123,61 @@ test("bounded read chunks retain their ingress view across asynchronous admissio
   }
 });
 
+test("a read released before dispatch publishes its terminal receipt without native work", async function releaseBeforeDispatch() {
+  const db = new OtkDb(await fixture(), [requestsMigrations], { busyms: 5000 });
+  let calls = 0;
+  const harness = {
+    core: { listMessages: () => ++calls },
+  } as unknown as Harness;
+  const registry = new RpcRegistry(harness, db);
+  registerSessions(registry, harness);
+  const coordinator = new RequestCoordinator({
+    registry,
+    receipts: new Requests(db),
+    policy: cfg().requests,
+  });
+  await coordinator.start();
+  const ref = {
+    id: crypto.randomUUID(),
+    key: crypto.randomUUID(),
+    clientID: crypto.randomUUID(),
+    window: coordinator.window().id,
+  };
+  const events: RequestEvent[] = [];
+  const recipient = {
+    send: (event: RequestEvent) => {
+      events.push(event);
+    },
+    lease: { id: "socket", signal: new AbortController().signal, defer() {} },
+  };
+  try {
+    await coordinator.accept("local", {
+      t: "request",
+      ref,
+      method: "session.messages",
+      params: { sessionID: "tstv1-one" },
+    }, recipient);
+    assertEquals(events.length, 0);
+    await coordinator.accept(
+      "local",
+      { t: "request.release", refs: [ref] },
+      recipient,
+    );
+    await coordinator.idle();
+    assertEquals(events.map(({ t }) => t), [
+      "request.accepted",
+      "request.result",
+    ]);
+    const result = events[1];
+    assert(result.t === "request.result" && !result.outcome.ok);
+    assertEquals(result.outcome.error.code, "request.released");
+    assertEquals(calls, 0);
+  } finally {
+    await coordinator.stop();
+    db.close();
+  }
+});
+
 test("every body/catalog read has volatile recovery, target scope and caller cancellation", async () => {
   const cases = [
     ["session.get", { sessionID: "tstv1-one" }],

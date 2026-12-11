@@ -35,6 +35,33 @@ Deno.test("catalog admission retains configured foreground capacity beside held 
   for (const release of releases) release();
 });
 
+Deno.test("held activity inventory and background reads leave control admission available", async function activityInventoryAdmission() {
+  const admission = new ReadAdmission();
+  const signal = new AbortController().signal;
+  assertEquals(digestReadLane("activity", false), "activity");
+  const releaseHistory = await admission.acquire(
+    signal,
+    false,
+    undefined,
+    "background",
+  );
+  const releaseActivity = await admission.acquire(
+    signal,
+    true,
+    undefined,
+    "activity",
+  );
+  const releaseControl = await admission.acquire(
+    signal,
+    true,
+    undefined,
+    digestReadLane("control", true),
+  );
+  releaseControl();
+  releaseActivity();
+  releaseHistory();
+});
+
 Deno.test("catalog deadline arms once on admission, not during queueing or after cancellation", () => {
   const scheduled: (() => void)[] = [];
   const canceled: unknown[] = [];
