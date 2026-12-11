@@ -29,7 +29,11 @@ import type { FromWorker, ToWorker } from "./protocol.ts";
 import { helper, snapshot, usage, write } from "./storage.ts";
 import { digestRequestPriority, DigestRequests } from "./requests.ts";
 import { sqliteBusy, sqliteRetry } from "./sqlite-lock.ts";
-import { DigestReadGate, digestReadLane } from "./read-gate.ts";
+import {
+  DigestReadGate,
+  digestReadLane,
+  isEssentialTurn,
+} from "./read-gate.ts";
 import {
   DigestPublicationOrder,
   type DigestPublicationReservation,
@@ -666,10 +670,11 @@ async function start(
           retryable: sqliteBusy,
           admission: (signal, lane) => {
             const context = execution.getStore();
-            const interactive = context?.turn.priority === "interactive";
+            const priority = context?.turn.priority;
+            const interactive = priority === "interactive";
             return nativeReadsGate.acquire(
               signal,
-              interactive,
+              isEssentialTurn(priority),
               () =>
                 scheduler!.interruptIO(signal),
               digestReadLane(lane, interactive),

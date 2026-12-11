@@ -3,6 +3,7 @@ import { assertEquals } from "@std/assert";
 import {
   DigestReadGate,
   digestReadLane,
+  isEssentialTurn,
 } from "../../../core/digest/read-gate.ts";
 import { digestRequestPriority } from "../../../core/digest/requests.ts";
 import { test } from "../../support/resources.ts";
@@ -86,6 +87,80 @@ test("D113: hydrate cannot delay foreground interactive or bulk admission", asyn
 
 test("D113: retained list serves the foreground without native inventory", () => {
   assertEquals(digestRequestPriority({ t: "retained.list" }), "interactive");
+});
+
+test("digest turn priority determines essential native admission", () => {
+  assertEquals(isEssentialTurn("interactive"), true);
+  assertEquals(isEssentialTurn("attention"), true);
+  assertEquals(isEssentialTurn("visible"), false);
+  assertEquals(isEssentialTurn("background"), false);
+  assertEquals(isEssentialTurn(undefined), false);
+});
+
+test("attention preempts a held optional read and passes the background queue", async () => {
+  const gate = new DigestReadGate();
+  const controller = new AbortController();
+  const { signal } = controller;
+  let preempted = false;
+  const held = await gate.acquire(signal, false, () => {
+    preempted = true;
+  }, "background");
+  const background = gate.acquire(
+    signal,
+    isEssentialTurn("background"),
+    undefined,
+    digestReadLane("interactive", false),
+  );
+  const priority = digestRequestPriority({ t: "hydrate" });
+  const attention = gate.acquire(
+    signal,
+    isEssentialTurn(priority),
+    undefined,
+    digestReadLane("interactive", priority === "interactive"),
+  );
+  const pending = Promise.resolve(null);
+  try {
+    assertEquals(preempted, true);
+    assertEquals(await Promise.race([attention, pending]), null);
+    assertEquals(await Promise.race([background, pending]), null);
+    held();
+    assertEquals(typeof await Promise.race([attention, pending]), "function");
+    assertEquals(await Promise.race([background, pending]), null);
+    (await attention)();
+    assertEquals(typeof await Promise.race([background, pending]), "function");
+  } finally {
+    controller.abort();
+    held();
+    for (const permit of await Promise.allSettled([attention, background])) {
+      if (permit.status === "fulfilled") permit.value();
+    }
+  }
+});
+
+test("interactive native admission still leaves a held background read alone", async () => {
+  let preempted = false;
+  const gate = new DigestReadGate(() => preempted = true);
+  const controller = new AbortController();
+  const { signal } = controller;
+  const held = await gate.acquire(signal, false, undefined, "background");
+  const interactive = gate.acquire(
+    signal,
+    isEssentialTurn("interactive"),
+    undefined,
+    digestReadLane("background", true),
+  );
+  try {
+    assertEquals(
+      typeof await Promise.race([interactive, Promise.resolve(null)]),
+      "function",
+    );
+    assertEquals(preempted, false);
+  } finally {
+    controller.abort();
+    held();
+    const [permit] = await Promise.allSettled([interactive]);
+    if (permit.status === "fulfilled") permit.value();
+  }
 });
 
 test("digest request priority preserves provider read intent", () => {
