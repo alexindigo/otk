@@ -5,6 +5,7 @@ import {
   OperationFailure,
   type PendingReplyIdentity,
   type PermissionRequest,
+  samePendingReply,
   type SessionLookup,
 } from "@otk/protocol";
 import type { Client } from "./client.ts";
@@ -25,7 +26,24 @@ export function permissions(
   directory: Directory,
   entry: SessionLookup,
   pending: () => Iterable<PendingPermission>,
+  generation: () => number,
 ): PermissionsCapability {
+  const identifyRow = (row: PendingPermission) =>
+    replyIdentity(
+      row.request.id,
+      row.request.sessionID,
+      row.directory ?? directory.cached(row.request.sessionID),
+      row.tool,
+    );
+  function observed(identity: PendingReplyIdentity) {
+    for (const row of pending()) {
+      if (row.generation !== generation()) continue;
+      const route = identifyRow(row);
+      if (route && samePendingReply(route, identity)) {
+        return structuredClone(row.request);
+      }
+    }
+  }
   async function current(identity: PendingReplyIdentity, signal?: AbortSignal) {
     const rows = await client.json<RawPermission[]>("/permission", {
       lane: "control",
@@ -45,14 +63,9 @@ export function permissions(
     pendingReply: {
       identify(id) {
         const row = [...pending()].find(({ request }) => request.id === id);
-        return row &&
-          replyIdentity(
-            id,
-            row.request.sessionID,
-            row.directory ?? directory.cached(row.request.sessionID),
-            row.tool,
-          );
+        return row && identifyRow(row);
       },
+      observed,
       current,
       terminal: (identity, signal) => replyTerminal(client, identity, signal),
     },

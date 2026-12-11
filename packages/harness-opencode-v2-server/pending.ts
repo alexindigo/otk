@@ -8,6 +8,7 @@ import {
   type PendingReplyIdentity,
   type PermissionRequest,
   type PermissionsCapability,
+  samePendingReply,
   type SessionLookup,
 } from "@otk/protocol";
 import { errorTag, type OpenCodeClient, type V2Client } from "./client.ts";
@@ -34,6 +35,8 @@ export type PendingRoute = {
 /** One canonical pending-request owner; routing location stays private to this adapter.
  * Every request it admits, from a live event or an inventory, is reported. */
 export class V2Pending {
+  #locations?: ReadonlySet<string>;
+  #stalePermissions = new Set<string>();
   #settled = new Set<string>();
   #verifying = new Map<string, { sessionID: string; settled: boolean }>();
   #unlocated = new Map<string, Unlocated>();
@@ -82,12 +85,13 @@ export class V2Pending {
           return row &&
             replyIdentity(id, row.request.sessionID, row.location, row.source);
         },
+        observed: (identity) => this.#observedPermission(identity),
         current: (identity, signal) =>
           this.#replyPermissionInventory(identity, signal),
         terminal: (identity, signal) => this.#replyTerminal(identity, signal),
       },
       currentPermissions: (id, signal) => this.#currentPermissions(id, signal),
-      listPermissions: async (id, signal) => {
+      listPermissions: async (id, signal, retained) => {
         ids.decode(id);
         signal?.throwIfAborted();
         for (const pending of this.#permissions.values()) {
@@ -96,12 +100,16 @@ export class V2Pending {
             pending.request.kind !== "bash" ||
             pending.request.detail.kind !== "generic" || !pending.source
           ) continue;
-          await (pending.details ??= this.#shellDetail(pending, signal).catch(
-            (error) => {
-              pending.details = undefined;
-              throw error;
-            },
-          ));
+          if (this.#stalePermissions.has(pending.request.id)) continue;
+          const details = pending.details ??= this.#shellDetail(pending, signal)
+            .catch(
+              (error) => {
+                pending.details = undefined;
+                throw error;
+              },
+            );
+          if (retained) void details.catch(() => {/* Optional decoration. */});
+          else await details;
         }
         signal?.throwIfAborted();
         return [...this.#permissions.values()].map((x) =>
@@ -289,6 +297,17 @@ export class V2Pending {
       },
     };
   }
+  #observedPermission(identity: PendingReplyIdentity) {
+    const row = this.#permissions.get(identity.requestID);
+    if (!row || this.#stalePermissions.has(identity.requestID)) return;
+    const route = replyIdentity(
+      row.request.id,
+      row.request.sessionID,
+      row.location,
+      row.source,
+    );
+    if (samePendingReply(route, identity)) return structuredClone(row.request);
+  }
   async #replyPermissionInventory(
     identity: PendingReplyIdentity,
     signal?: AbortSignal,
@@ -309,12 +328,21 @@ export class V2Pending {
     const { requestID, sessionID, directory, workspaceID, tool } = identity;
     const location = { directory, ...(workspaceID ? { workspaceID } : {}) };
     this.#assertCurrentClient(client, signal);
+    const locations = this.#locations;
+    if (locations && !locations.has(directory)) return;
     const { data } = await client.read(
       (api) => api.permission.request.list({ location }, { signal }),
       signal,
       "control",
     );
     this.#assertCurrentClient(client, signal);
+    if (locations !== this.#locations) {
+      throw new OperationFailure(
+        "unavailable",
+        "native.unavailable",
+        undefined,
+      );
+    }
     const raw = data.find((row) =>
       row.id === requestID &&
       row.sessionID === ids.decode(sessionID) &&
@@ -622,6 +650,7 @@ export class V2Pending {
   /** Loaded-directory absence retires routing ownership, not native settlement.
    * A reloaded directory may report the same still-unresolved request later. */
   retainLocations(directories: ReadonlySet<string>): void {
+    this.#locations = new Set(directories);
     for (const [id, pending] of this.#permissions) {
       if (!directories.has(pending.location.directory)) {
         this.#remove("permission", id);
@@ -633,8 +662,14 @@ export class V2Pending {
       }
     }
   }
-  /** Retain form payload and renderer identity, not fresh attention authority. */
-  uncertain(preserve: ReadonlySet<string> = new Set()): void {
+  /** Retain pending payload and renderer identity, not fresh reply authority. */
+  uncertain(
+    preserve: ReadonlySet<string> = new Set(),
+    preservePermissions: ReadonlySet<string> = new Set(),
+  ): void {
+    for (const id of this.#permissions.keys()) {
+      if (!preservePermissions.has(id)) this.#stalePermissions.add(id);
+    }
     let changed = false;
     for (const pending of this.#forms.values()) {
       if (preserve.has(pending.request.id)) continue;
@@ -649,6 +684,7 @@ export class V2Pending {
       const pending = this.#permissions.get(id);
       if (!pending) return;
       this.#permissions.delete(id);
+      this.#stalePermissions.delete(id);
       this.routed({
         id,
         kind,
@@ -737,7 +773,8 @@ export class V2Pending {
     const locations = new Map<string, Location>();
     const before = new Map(this.#permissions);
     const directory = this.entry(id)?.directory;
-    if (directory) {
+    const active = this.#locations;
+    if (directory && (!active || active.has(directory))) {
       locations.set(JSON.stringify([directory, null]), { directory });
     }
     for (const { request, location } of before.values()) {
@@ -760,7 +797,7 @@ export class V2Pending {
       })),
     );
     signal?.throwIfAborted();
-    if (client !== this.client()) {
+    if (client !== this.client() || active !== this.#locations) {
       throw new OperationFailure(
         "unavailable",
         "native.unavailable",
@@ -809,6 +846,7 @@ export class V2Pending {
   }
   #permission(location: Location, raw: NativePermission): void {
     if (this.settled("permission", raw.id)) return;
+    this.#stalePermissions.delete(raw.id);
     const waiting = this.#unlocated.get(`permission:${raw.id}`);
     if (
       waiting?.kind === "permission" && waiting.raw.sessionID === raw.sessionID

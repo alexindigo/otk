@@ -13,6 +13,16 @@ export interface PendingReplyIdentity {
   workspaceID?: string;
   tool?: ReplyToolSource;
 }
+export function samePendingReply(
+  left: PendingReplyIdentity,
+  right: PendingReplyIdentity,
+): boolean {
+  return left.requestID === right.requestID &&
+    left.sessionID === right.sessionID && left.directory === right.directory &&
+    left.workspaceID === right.workspaceID &&
+    left.tool?.callID === right.tool?.callID &&
+    left.tool?.messageID === right.tool?.messageID;
+}
 export interface PendingReplyPort<T = true> {
   /** Already observed identity, usable for custody but not proof of presence. */
   identify(requestID: string): PendingReplyIdentity | undefined;

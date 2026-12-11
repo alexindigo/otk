@@ -35,6 +35,7 @@ test("permission reply without pending instance resolves and always sends a dire
     },
     () => undefined,
     () => [],
+    () => 0,
   );
   await port.replyPermission({
     sessionID: "opcv1-missing-index-row",

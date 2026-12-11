@@ -299,7 +299,7 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
   }
   finish(
     id: number,
-    result: { outcome: "confirmed" } | {
+    result: { outcome: "confirmed"; message?: string } | {
       outcome: "failed";
       error: string;
       failure?: string;
@@ -308,11 +308,12 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
   ): void {
     this.db.write((scope) => {
       const update = this.db.connection.prepare(
-        "UPDATE permission_activity SET outcome=?,error=?,failure=? WHERE id=? AND outcome='started'",
+        "UPDATE permission_activity SET outcome=?,error=?,failure=?,message=COALESCE(?,message) WHERE id=? AND outcome='started'",
       ).run(
         result.outcome,
         result.outcome === "failed" ? result.error : null,
         result.outcome === "failed" ? result.failure ?? null : null,
+        result.outcome === "confirmed" ? result.message ?? null : null,
         id,
       );
       if (update.changes) {

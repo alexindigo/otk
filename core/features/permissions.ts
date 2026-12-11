@@ -7,7 +7,6 @@ import { nativeEffect, readExecution } from "../requests/policies.ts";
 import { completionReceipt } from "./session-receipts.ts";
 import { capability as requirePort } from "./session-capability.ts";
 import type { RequestHandles } from "./request-handles.ts";
-import { pendingRead } from "./pending-read.ts";
 import { replyCustody } from "./reply-custody.ts";
 
 export function register(
@@ -39,12 +38,7 @@ export function register(
       const target = ctx.sessionTarget(id);
       const owner = target.sessionAdmission;
       const port = requirePort(target, "permissions");
-      const rows = await pendingRead(
-        ctx,
-        target,
-        (signal) =>
-          (port.currentPermissions ?? port.listPermissions)(id, signal),
-      );
+      const rows = await port.listPermissions(id, ctx.execution?.signal, true);
       return handles?.qualified && owner
         ? rows.filter((row) => owner.owns(row.sessionID)).map((row) => ({
           ...row,
@@ -84,23 +78,9 @@ export function register(
         }
         input = { ...input, requestID: route.id };
       }
-      const current = port.currentPermissions;
-      const request = current
-        ? (await pendingRead(
-          ctx,
-          target,
-          (signal) => current(input.sessionID, signal),
-          true,
-        )).find((row) =>
-          row.id === input.requestID && row.sessionID === input.sessionID
-        )
-        : undefined;
-      if (current && !request) {
-        throw new HarnessError("permission", "Permission is no longer pending");
-      }
       return nativeEffect(ctx, async (operation) => {
         await (reply
-          ? reply(input, operation, request)
+          ? reply(input, operation)
           : port.replyPermission(input, operation));
         return null;
       }, receipt);

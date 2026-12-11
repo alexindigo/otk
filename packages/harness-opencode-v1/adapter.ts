@@ -1051,6 +1051,7 @@ export class OpencodeV1Adapter implements Harness {
         directory,
         (id) => this.#index.getMetadata(id),
         () => this.#permissions.values(),
+        () => this.#connection,
       ),
     );
     registry.register(
@@ -2404,7 +2405,7 @@ export class OpencodeV1Adapter implements Harness {
       }
       if (permissions) {
         this.#permissionInventories.set(directory, this.#connection);
-        await each(permissions, (request) => {
+        await each(permissions, ({ tool, ...request }) => {
           void this.#errors.retainHistory(
             request.sessionID,
             `permission.observe:${request.id}`,
@@ -2430,6 +2431,7 @@ export class OpencodeV1Adapter implements Harness {
             {
               directory,
               generation: this.#connection,
+              tool,
               request: {
                 ...request,
                 time: previousPermissions.get(request.id)?.request.time ??

@@ -57,20 +57,21 @@ export type AttentionRequest =
   | QuestionRequest
   | FormRequest;
 
-/** A native-only interruption can retain the displayed identity, never admit
- * a new one. Candidates are verified, pending, non-dismissed lifetimes. */
+/** An interruption can retain a displayed identity, never admit a new one.
+ * Candidates are verified, pending, non-dismissed lifetimes. */
 export function surfaceRequest<T extends PermissionRequest | QuestionRequest>(
   candidates: readonly T[],
   previous: T | undefined,
   transport: boolean,
   ready: (request: T) => boolean,
   offered: (request: T) => boolean | undefined,
+  dirty: (request: T) => boolean = () => false,
 ): T[] {
-  if (!transport) return [];
   const retained = previous &&
     candidates.find((request) =>
       request.id === previous.id && request.sessionID === previous.sessionID
     );
+  if (!transport) return retained && dirty(retained) ? [retained] : [];
   // Loss of freshness and the readiness frame can arrive in either order.
   // An explicit absence still drops the identity from candidates entirely.
   if (retained && (!ready(retained) || offered(retained) === undefined)) {
@@ -772,6 +773,7 @@ export class RequestLifetimes {
           row.draft = undefined;
           this.#consumed.add(row);
         }
+        row.replyIntent = undefined;
         this.#retire(kind, id, "settled-locally", "local response confirmed");
         this.#changed();
       });

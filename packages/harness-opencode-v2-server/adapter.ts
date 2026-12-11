@@ -1726,7 +1726,10 @@ export class OpencodeV2ServerAdapter implements Harness {
           ),
       );
       this.pending.retainLocations(directories);
-      this.pending.uncertain(protectedRequests("form"));
+      this.pending.uncertain(
+        protectedRequests("form"),
+        protectedRequests("permission"),
+      );
       for (const apply of inventories) apply();
       this.phase?.("v2-pending-locations-committed");
       this.#pendingAttention.replace(

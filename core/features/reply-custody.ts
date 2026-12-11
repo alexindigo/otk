@@ -7,6 +7,7 @@ import {
   type PendingReplyResult,
   type PermissionReplyJournal,
   type PermissionRequest,
+  type PermissionsCapability,
   type ReplyResolvedAbsent,
   type RequestReceipts,
 } from "@otk/protocol";
@@ -371,7 +372,19 @@ export function replyCustody<P>(options: {
       const witness = restore(record);
       const target = receiptTarget(ctx, record);
       await ctx.execution?.requireNativeReady?.(target);
-      const port = replyPort(target, witness.method)!;
+      if (witness.method === "permission.reply") {
+        const port = capability(target, "permissions").pendingReply!;
+        const offered = observedPermission(port, witness.identity);
+        if (!offered) {
+          throw new OperationFailure(
+            "rejected",
+            "permission.inventory-changed",
+            undefined,
+          );
+        }
+        return { result: await send(ctx, target, witness, offered, false) };
+      }
+      const port = capability(target, "questions").pendingReply!;
       const offered = await pendingRead(
         ctx,
         target,
@@ -385,6 +398,13 @@ export function replyCustody<P>(options: {
       };
     },
   };
+}
+
+function observedPermission(
+  port: NonNullable<PermissionsCapability["pendingReply"]>,
+  identity: PendingReplyCustody["identity"],
+): PermissionRequest | undefined {
+  return port.observed(identity);
 }
 
 async function resolvedAbsent(

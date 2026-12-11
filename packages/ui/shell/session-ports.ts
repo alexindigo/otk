@@ -71,6 +71,7 @@ export function sessionPorts(o: {
         transport(),
         ready,
         visiblePermission,
+        ({ id }) => connection.attention.draft("permission", id) !== undefined,
       ),
       target.sessionID,
       entry,
@@ -109,6 +110,7 @@ export function sessionPorts(o: {
         connection.attention.get("question", request.id)?.form?.fresh === false
           ? undefined
           : true,
+      ({ id }) => connection.attention.draft("question", id) !== undefined,
     )
   );
   const liveWork = createLiveWork({

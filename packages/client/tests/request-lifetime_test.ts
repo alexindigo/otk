@@ -924,6 +924,26 @@ Deno.test("retirement while a response is pending fences its late completion and
   assertEquals(owner.questions(), []);
   assertEquals(owner.get("question", "q")?.state, "settled-remotely");
 });
+Deno.test("confirmation releases reply custody after native retirement wins delivery", async () => {
+  const owner = new RequestLifetimes();
+  owner.receive({ op: "question.upsert", request: question });
+  const rpc = Promise.withResolvers<void>();
+  const response = owner.respond(
+    "question",
+    "q",
+    "dismiss",
+    () => rpc.promise,
+    undefined,
+    { clientID: "client", key: "dismiss" },
+  );
+  owner.receive({ op: "question.remove", requestID: "q", sessionID: "child" });
+  assertEquals(owner.get("question", "q")?.replyIntent?.key, "dismiss");
+  rpc.resolve();
+  await response;
+  assertEquals(owner.snapshot(), []);
+  owner.replace("question", [question], "parent", entry);
+  assertEquals(owner.questions(), []);
+});
 Deno.test("failed reconnect inventory cannot change a locally dismissed request or its draft", async () => {
   const owner = new RequestLifetimes();
   owner.receive({ op: "question.upsert", request: question });

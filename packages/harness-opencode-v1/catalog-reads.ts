@@ -64,7 +64,10 @@ export function catalogReaders(
         lane: "background",
         query: { directory },
         signal,
-      })).map((request) => mapPermission(request, Date.now())),
+      })).map((request) => ({
+        ...mapPermission(request, Date.now()),
+        tool: request.tool ?? undefined,
+      })),
     "catalog.agents": async ({ directory }, signal) => {
       const raw = await client.json<Agent[]>("/agent", {
         lane: "interactive",

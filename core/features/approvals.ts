@@ -549,10 +549,16 @@ export class PermissionFeature implements FrameSource {
           state.again = false;
           const generation = this.#generation;
           const epoch = native.epoch;
-          const rows = await (native.capability.currentPermissions ??
-            native.capability.listPermissions)(
+          // Ordinary policy work comes from observed asks. Only a rejected
+          // effect needs the authoritative settlement inventory.
+          const reconcile = refusedMissing.size &&
+            native.capability.currentPermissions;
+          const rows = reconcile
+            ? await reconcile(root, this.#controller.signal)
+            : await native.capability.listPermissions(
               root,
               this.#controller.signal,
+              true,
             );
           if (
             this.#closed || generation !== this.#generation ||
@@ -617,6 +623,7 @@ export class PermissionFeature implements FrameSource {
             }
             if (this.#attempted.has(key)) continue;
             if (this.#flights.has(key)) continue;
+            if (!this.#observed(native.capability, request)) continue;
             const retirement = this.#retirements.get(request.sessionID)?.epoch;
             this.#attempted.add(key);
             try {
@@ -670,6 +677,14 @@ export class PermissionFeature implements FrameSource {
       }
     })();
   }
+  #observed(capability: PermissionsCapability, request: PermissionRequest) {
+    const port = capability.pendingReply;
+    if (!port) return request;
+    const identity = port.identify(request.id);
+    return identity?.sessionID === request.sessionID
+      ? port.observed(identity)
+      : undefined;
+  }
   async reply(
     input: PermissionReply,
     operation?: OperationContext,
@@ -680,12 +695,15 @@ export class PermissionFeature implements FrameSource {
     const epoch = native.epoch;
     const requests = verified
       ? [verified]
-      : await (native.capability.currentPermissions ??
-        native.capability.listPermissions)(input.sessionID, operation?.signal);
+      : await native.capability.listPermissions(
+        input.sessionID,
+        operation?.signal,
+        true,
+      );
     const request = requests.find((request) =>
       request.id === input.requestID && request.sessionID === input.sessionID
     );
-    if (!request) {
+    if (!request || !verified && !this.#observed(native.capability, request)) {
       throw rejectedReply(
         "Permission request is no longer pending in this session",
         operation,
@@ -778,7 +796,7 @@ export class PermissionFeature implements FrameSource {
       source: rule ? "auto" as const : "manual" as const,
       owner: rule?.scope === "session" ? rule.id : manualOwner,
       rule: rule && JSON.stringify(rule),
-      // The immutable intent receipt alone keeps the submitted input in custody.
+      // While unsettled, the immutable intent receipt alone keeps this input.
       message: custody ? undefined : input.message,
     };
     const admission = {
@@ -881,7 +899,12 @@ export class PermissionFeature implements FrameSource {
       // A failed or lost commit acknowledgement is not evidence of a failed
       // native reply. Leave the started record as the no-resend fence.
       if (!this.#closed) {
-        await finish(started.id, { outcome: "confirmed" });
+        await finish(started.id, {
+          outcome: "confirmed",
+          ...(custody && input.message !== undefined && {
+            message: input.message,
+          }),
+        });
         this.#clearFallback(request.sessionID, request.id);
       }
     } finally {
