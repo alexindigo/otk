@@ -182,7 +182,9 @@ export function projectHierarchy<
     const row = node.project;
     const main = row.topology?.canonicalRoot;
     const worktree = !!main && main !== row.directory;
-    const displayName = checkoutLabel(row.directory, {
+    // Use the name already resolved by the project projection, including an
+    // acknowledged rename whose authoritative summary is still in flight.
+    const displayName = row.displayName ?? checkoutLabel(row.directory, {
       presentation: row.summary?.presentation,
       topology: row.topology,
     });
