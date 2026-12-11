@@ -110,6 +110,40 @@ Deno.test("a selected read can lose its last consumer after acceptance but befor
   assertEquals(edges, ["accepted"]);
 });
 
+Deno.test("an admission callback that aborts then throws logs settlement once", async () => {
+  const scheduler = fixture();
+  const socket = new AbortController();
+  const schedule: [string, Lane][] = [];
+  const result = scheduler.read(
+    {
+      connection: "selected",
+      sessionID: "session",
+      variant: "newest",
+      view: () => ({ selected: "session" }),
+      signal: socket.signal,
+    },
+    () => {
+      socket.abort();
+      throw new Error("delivery failed after cancellation");
+    },
+    () => Promise.resolve(),
+    {
+      progress() {},
+      publish() {},
+      schedule(event, lane) {
+        schedule.push([event, lane]);
+      },
+    },
+  );
+  await assertRejects(() => result, DOMException, "aborted");
+  await scheduler.idle();
+  assertEquals(schedule, [
+    ["queued", "current"],
+    ["granted", "current"],
+    ["settled", "current"],
+  ]);
+});
+
 Deno.test("closing a socket aborts its active read and retires its queued reads", async () => {
   const scheduler = fixture();
   const socket = new AbortController();

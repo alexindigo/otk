@@ -40,6 +40,16 @@ interface Delivery {
   progress(value: RequestProgress): void;
   publish(frame: Extract<ServerFrame, { t: "load.chunk" }>): void;
 }
+export type ReadScheduleEvent = "queued" | "re-ranked" | "granted" | "settled";
+
+export interface ReadDelivery<Lane> extends Delivery {
+  schedule?(
+    event: ReadScheduleEvent,
+    classification: Lane,
+    previousClassification?: Lane,
+  ): void;
+}
+
 /** L seam: the admitted handler still owns serving turns and I/O settlement. */
 type Run<Lane> = (
   signal: AbortSignal,
@@ -47,12 +57,12 @@ type Run<Lane> = (
   delivery: Delivery,
 ) => Promise<unknown>;
 
-interface Consumer {
+interface Consumer<Lane> {
   admit(): void;
   abort(): void;
   close(): void;
   result: PromiseWithResolvers<unknown>;
-  delivery?: Delivery;
+  delivery?: ReadDelivery<Lane>;
 }
 
 interface Read<Lane> {
@@ -60,9 +70,10 @@ interface Read<Lane> {
   key: string | number;
   demand: TranscriptAdmissionDemand;
   run: Run<Lane>;
-  consumers: Set<Consumer>;
+  consumers: Set<Consumer<Lane>>;
   controller: AbortController;
   running: boolean;
+  classification?: Lane;
 }
 
 interface Target<Lane> {
@@ -124,7 +135,7 @@ export class TranscriptAdmission<Lane extends string> {
     demand: TranscriptDemand,
     admit: () => void,
     run: Run<Lane>,
-    delivery?: Delivery,
+    delivery?: ReadDelivery<Lane>,
   ): Promise<unknown> {
     const key = JSON.stringify([
       "transcript",
@@ -138,7 +149,7 @@ export class TranscriptAdmission<Lane extends string> {
     demand: BackgroundDemand,
     admit: () => void,
     run: Run<Lane>,
-    delivery?: Delivery,
+    delivery?: ReadDelivery<Lane>,
   ): Promise<unknown> {
     const key = JSON.stringify([
       "background",
@@ -155,7 +166,7 @@ export class TranscriptAdmission<Lane extends string> {
     ordered: boolean,
     admit: () => void,
     run: Run<Lane>,
-    delivery?: Delivery,
+    delivery?: ReadDelivery<Lane>,
   ): Promise<unknown> {
     demand.signal.throwIfAborted();
     let target = this.#targets.get(key);
@@ -190,11 +201,18 @@ export class TranscriptAdmission<Lane extends string> {
     }
     const joined = read;
     const result = Promise.withResolvers<unknown>();
-    const consumer: Consumer = {
+    let notified = false;
+    const consumer: Consumer<Lane> = {
       admit,
       result,
       delivery,
-      close: () => demand.signal.removeEventListener("abort", consumer.abort),
+      close: () => {
+        demand.signal.removeEventListener("abort", consumer.abort);
+        if (!notified && joined.classification !== undefined) {
+          notified = true;
+          delivery?.schedule?.("settled", joined.classification);
+        }
+      },
       abort: () => {
         consumer.close();
         joined.consumers.delete(consumer);
@@ -209,8 +227,10 @@ export class TranscriptAdmission<Lane extends string> {
     joined.consumers.add(consumer);
     demand.signal.addEventListener("abort", consumer.abort, { once: true });
     if (joined.running) this.#deliver(joined, consumer, consumer.admit);
-    else if (this.policy.classify(joined.demand) === this.policy.current) {
-      this.#pump(false);
+    else {
+      const lane = this.policy.classify(joined.demand);
+      this.#observeRank(joined, lane, consumer);
+      if (lane === this.policy.current) this.#pump(false);
     }
     this.#schedule();
     return result.promise;
@@ -231,7 +251,7 @@ export class TranscriptAdmission<Lane extends string> {
     }
   }
 
-  #deliver(read: Read<Lane>, consumer: Consumer, send: () => void) {
+  #deliver(read: Read<Lane>, consumer: Consumer<Lane>, send: () => void) {
     try {
       send();
     } catch (error) {
@@ -255,6 +275,21 @@ export class TranscriptAdmission<Lane extends string> {
       !this.#held(read.demand, lane);
   }
 
+  #observeRank(read: Read<Lane>, lane: Lane, joining?: Consumer<Lane>): void {
+    const previous = read.classification;
+    if (lane !== previous) {
+      read.classification = lane;
+      if (previous !== undefined) {
+        for (const consumer of read.consumers) {
+          if (consumer !== joining) {
+            consumer.delivery?.schedule?.("re-ranked", lane, previous);
+          }
+        }
+      }
+    }
+    joining?.delivery?.schedule?.("queued", lane);
+  }
+
   #pump(allLanes: boolean) {
     const { current, slots } = this.policy;
     const waiting = new Map<Lane, Read<Lane>[]>(
@@ -263,7 +298,11 @@ export class TranscriptAdmission<Lane extends string> {
     for (const [key, target] of this.#targets) {
       if (this.#busy.has(key)) continue;
       const read = target.queue.values().next().value;
-      if (read) waiting.get(this.policy.classify(read.demand))!.push(read);
+      if (read) {
+        const lane = this.policy.classify(read.demand);
+        this.#observeRank(read, lane);
+        waiting.get(lane)!.push(read);
+      }
     }
     let reservedWaiting = false;
     for (const { lane, capacity, reserved } of slots) {
@@ -285,9 +324,13 @@ export class TranscriptAdmission<Lane extends string> {
   }
 
   #start(read: Read<Lane>, lane: Lane) {
+    this.#observeRank(read, lane);
     read.running = true;
     this.#busy.add(read.target);
     this.#active.set(lane, (this.#active.get(lane) ?? 0) + 1);
+    for (const consumer of read.consumers) {
+      consumer.delivery?.schedule?.("granted", lane);
+    }
     for (const consumer of read.consumers) {
       this.#deliver(read, consumer, consumer.admit);
     }

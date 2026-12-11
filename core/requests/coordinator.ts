@@ -11,6 +11,7 @@ import {
   requestRef,
 } from "@otk/protocol";
 import type {
+  DiagnosticSink,
   PublicFailure,
   ReceiptData,
   RequestControl,
@@ -55,7 +56,11 @@ import {
   matchesLocalCommand,
   unknownReceiptWrite,
 } from "./durable-repository.ts";
-import { TranscriptAdmission } from "./transcript-admission.ts";
+import {
+  type ReadDelivery,
+  type ReadScheduleEvent,
+  TranscriptAdmission,
+} from "./transcript-admission.ts";
 import {
   TranscriptReceiptQueue,
   type TranscriptReceiptTicket,
@@ -124,6 +129,7 @@ export interface CoordinatorOptions {
   policy: RequestPolicy;
   clock?: () => number;
   diagnostic?: (id: string, cause: unknown, operation?: string) => void;
+  log?: DiagnosticSink;
   bootstrap?: boolean;
   fingerprint?: (canonical: string) => Promise<string>;
 }
@@ -141,11 +147,15 @@ const terminal = (record: RequestRecord) =>
   ["succeeded", "failed", "released"].includes(record.state);
 const reloadable = (policy: Entry["policy"]) =>
   policy.kind === "read" || policy.kind === "lease";
-const scheduledRead = (entry: Entry) =>
-  reloadable(entry.policy) &&
-  (entry.lane === "background" || isTranscriptRead(entry.record.method));
+const scheduledRead = (
+  policy: Entry["policy"],
+  lane: RequestLane,
+  method: string,
+) => reloadable(policy) && (lane === "background" || isTranscriptRead(method));
 const waitingAdmission = (entry: Entry) =>
-  !!entry.prepared && scheduledRead(entry) && !entry.readAdmitted;
+  !!entry.prepared &&
+  scheduledRead(entry.policy, entry.lane, entry.record.method) &&
+  !entry.readAdmitted;
 type LoadChunk = Extract<ServerFrame, { t: "load.chunk" }>;
 type ReadLane = "current" | "attention" | "background" | "legacy";
 
@@ -489,6 +499,31 @@ export class RequestCoordinator {
   }
   #now(): number {
     return (this.options.clock ?? Date.now)();
+  }
+  #logSchedule(
+    event: "arrival" | ReadScheduleEvent,
+    requestKey: string,
+    sessionID: string | null,
+    lane: RequestLane,
+    classification: ReadLane | null,
+    previousClassification?: ReadLane,
+  ): void {
+    const { log } = this.options;
+    if (!log) return;
+    try {
+      const record = {
+        event,
+        requestKey,
+        sessionID,
+        lane,
+        classification,
+        ...(event === "re-ranked" && { previousClassification }),
+        monotonicMs: performance.now(),
+      };
+      log("info", `request.schedule ${JSON.stringify(record)}`);
+    } catch {
+      // Diagnostics cannot affect admission or receipt delivery.
+    }
   }
   #failure(
     cause: unknown,
@@ -1088,6 +1123,18 @@ export class RequestCoordinator {
         ...target,
         sessionID: prepared.scope.sessionID,
       });
+      if (
+        !this.options.bootstrap &&
+        scheduledRead(prepared.execution, lane, control.method)
+      ) {
+        this.#logSchedule(
+          "arrival",
+          ref.key,
+          prepared.scope.sessionID ?? null,
+          lane,
+          null,
+        );
+      }
       const canonical = canonicalRequest(control.params);
       const size = new TextEncoder().encode(canonical).byteLength;
       if (
@@ -1561,7 +1608,7 @@ export class RequestCoordinator {
         this.#progress(entry, { phase: "running", code: "working" });
       }
     };
-    const delivery = {
+    const delivery: ReadDelivery<ReadLane> = {
       progress: (value: RequestProgress) => this.#progress(entry, value),
       publish: (frame: LoadChunk) => {
         // An attached receipt owns its chunks at the captured ingress epoch.
@@ -1573,6 +1620,17 @@ export class RequestCoordinator {
           request: { clientID, key, window, ...(origin && { origin }) },
         });
       },
+      schedule: this.options.bootstrap || !this.options.log
+        ? undefined
+        : (event, classification, previousClassification) =>
+          this.#logSchedule(
+            event,
+            entry.ref.key,
+            entry.record.scope_session,
+            entry.lane,
+            classification,
+            previousClassification,
+          ),
     };
     const transcript = isTranscriptRead(method);
     const run = async (
@@ -1688,7 +1746,11 @@ export class RequestCoordinator {
         selected: entry.view?.selected,
       });
     }
-    const scheduled = scheduledRead(entry);
+    const scheduled = scheduledRead(
+      entry.policy,
+      entry.lane,
+      entry.record.method,
+    );
     if (scheduled && !owner && entry.prepared) return;
     const ownerAbort = scheduled && owner ? new AbortController() : undefined;
     const ownership = ownerAbort && owner

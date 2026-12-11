@@ -660,6 +660,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       receipts: options.durable?.receipts ??
         new StorageRequests(new Requests(store!)),
       policy: cfg.requests,
+      log: diagnostic,
       diagnostic: (id, cause, method) =>
         operationDiagnostic(diagnostic, method ?? "request", id, cause),
     });
