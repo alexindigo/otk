@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { standardPermissionOptions } from "../../../../tests/fixtures/permission-options.ts";
 import { randomID } from "@otk/protocol";
 import { createSignal, onCleanup, Show } from "solid-js";
 import {
@@ -76,7 +77,7 @@ export default function SettlementConflicts() {
   if (kind === "permission") {
     rpc.start(
       "permission.reply",
-      { requestID, sessionID, reply: "once" },
+      { requestID, sessionID, optionId: "once" },
       options,
     );
   } else if (kind === "question") {
@@ -123,6 +124,7 @@ export default function SettlementConflicts() {
     title: "Permission response fixture",
     patterns: ["printf fixture"],
     alwaysPatterns: ["printf *"],
+    options: standardPermissionOptions,
     detail: { kind: "bash", command: "printf fixture", cwd: "/fixture" },
     time: 1794542400000,
   };

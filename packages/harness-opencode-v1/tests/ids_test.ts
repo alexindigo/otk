@@ -286,7 +286,7 @@ test("public adapter qualifies every capability boundary, including externally c
     await c.permissions!.replyPermission({
       sessionID: helper,
       requestID: permission.id,
-      reply: "once",
+      optionId: "once",
     });
     assertEquals((await c.questions!.listQuestions(id))[0].sessionID, helper);
     await c.questions!.answerQuestion(question.id, []);
@@ -346,7 +346,7 @@ test("public adapter qualifies every capability boundary, including externally c
           c.permissions!.replyPermission({
             sessionID: bad,
             requestID: "per_1",
-            reply: "once",
+            optionId: "once",
           }),
       ];
       for (const read of reads) await assertRejects(read);

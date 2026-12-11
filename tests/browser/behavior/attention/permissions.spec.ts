@@ -536,11 +536,11 @@ test(
     const replies = frames.sent.filter(({ frame }) =>
       frame.method === "permission.reply"
     ).map(({ frame }) => frame.params);
-    expect(replies.some((p) => p?.reply === "always")).toBe(true);
+    expect(replies.some((p) => p?.optionId === "always")).toBe(true);
     expect(replies.slice(1)).toEqual([{
       sessionID: session.id,
       requestID,
-      reply: "reject",
+      optionId: "reject",
       message: reason,
     }]);
   },

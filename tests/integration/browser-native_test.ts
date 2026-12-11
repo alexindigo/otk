@@ -58,7 +58,7 @@ Deno.test("browser native pending authority follows newly loaded nested project 
       await client.rpc("permission.reply", {
         sessionID: child.id,
         requestID: pending[0].id,
-        reply: "once",
+        optionId: "once",
       });
     } finally {
       await client.close();
@@ -205,7 +205,7 @@ Deno.test("browser native pending requests reach a selected parent while the hel
       await client.rpc("permission.reply", {
         sessionID: child.id,
         requestID: pending[0].id,
-        reply: "once",
+        optionId: "once",
       });
       await waitFor(
         () => f.oc.request<Record<string, unknown>>("/session/status"),
@@ -336,7 +336,7 @@ for (const source of ["native-db", "api"] as const) {
         await client.rpc("permission.reply", {
           sessionID: pending[0].sessionID,
           requestID: pending[0].id,
-          reply: "once",
+          optionId: "once",
         });
         await waitFor(
           () => f.oc.request<Record<string, unknown>>("/session/status"),

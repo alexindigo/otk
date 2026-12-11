@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { standardPermissionOptions } from "../../../tests/fixtures/permission-options.ts";
 import { assertEquals } from "@std/assert";
 import type { PermissionRequest } from "@otk/protocol";
 import {
@@ -25,6 +26,7 @@ Deno.test("pending file tools borrow the canonical permission preview, then retu
     title: "Edit",
     patterns: [],
     alwaysPatterns: [],
+    options: standardPermissionOptions,
     time: 1,
     toolCall: "call_edit",
     detail: {
@@ -76,6 +78,7 @@ const request = (
   title: "bash",
   patterns: ["echo otk"],
   alwaysPatterns: ["echo *"],
+  options: standardPermissionOptions,
   detail: { kind: "bash", command: "echo otk" },
 });
 Deno.test("tool waiting follows its call or delegated child, not an unrelated request", () => {

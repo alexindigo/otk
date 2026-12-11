@@ -117,7 +117,7 @@ Deno.test({
       await adapter.capabilities.permissions!.replyPermission({
         sessionID: session.id,
         requestID: captured!,
-        reply: "once",
+        optionId: "once",
       });
       assertEquals(counts.at(-1), 0);
       const settled = counts.length;
