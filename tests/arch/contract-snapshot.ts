@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { parse, type t } from "./syntax.ts";
+import { nodes, parse, type t } from "./syntax.ts";
 
 type Member = { name: string; optional: boolean; text: string };
 export type ContractSymbol =
@@ -64,13 +64,42 @@ function memberShape(member: t.TSTypeElement, source: string): Member {
   };
 }
 
+/** Named interfaces let the snapshot track future optional fields individually. */
+function assertNamedMethodObjects(syntax: t.File, path: string): void {
+  for (const signature of nodes(syntax)) {
+    if (
+      signature.type !== "TSMethodSignature" &&
+      signature.type !== "TSCallSignatureDeclaration" &&
+      signature.type !== "TSFunctionType"
+    ) continue;
+    for (
+      const position of [...signature.parameters, signature.typeAnnotation]
+    ) {
+      if (!position) continue;
+      for (const node of nodes(position)) {
+        if (node.type === "TSTypeLiteral") {
+          throw new Error(
+            `${path}:${
+              node.loc!.start.line
+            }: use a named interface for method input or result objects`,
+          );
+        }
+      }
+    }
+  }
+}
+
 /** Draft 9 G2, G6 and G13: snapshot source declarations, not implementation. */
 export function snapshotContract(
   sources: ReadonlyMap<string, string>,
 ): ContractSymbol[] {
   const symbols: ContractSymbol[] = [];
   for (const [path, source] of sources) {
-    for (const statement of parse(source, path).program.body) {
+    const syntax = parse(source, path);
+    if (path.startsWith("packages/contract/")) {
+      assertNamedMethodObjects(syntax, path);
+    }
+    for (const statement of syntax.program.body) {
       if (statement.type !== "ExportNamedDeclaration") continue;
       const declaration = statement.declaration;
       if (declaration?.type === "TSTypeAliasDeclaration") {
@@ -248,7 +277,7 @@ export async function contractSources(
   for await (const entry of Deno.readDir(root)) {
     if (entry.isFile && entry.name.endsWith(".ts")) {
       sources.set(
-        entry.name,
+        `packages/contract/${entry.name}`,
         await Deno.readTextFile(new URL(entry.name, root)),
       );
     }
