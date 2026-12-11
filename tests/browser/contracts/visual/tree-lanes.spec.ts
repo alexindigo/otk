@@ -114,9 +114,12 @@ for (const zoom of [1, 1.25, 1.5, 1.75, 2]) {
                 const parent = project("all-required");
                 const child = project("all-required-child-0");
                 await expect(parent).toBeVisible();
-                if (!await child.isVisible()) {
-                  await parent.locator("xpath=ancestor::*[@data-tree-node][1]")
-                    .locator(".otk-tree-toggle").click();
+                const worktrees = parent.locator(
+                  "xpath=ancestor::*[@data-tree-node][1]",
+                ).locator(".otk-tree-toggle[aria-expanded]");
+                await worktrees.waitFor({ state: "visible" });
+                if (await worktrees.getAttribute("aria-expanded") === "false") {
+                  await worktrees.click();
                 }
                 await expect(child).toBeVisible();
                 await expect(list.locator(".otk-archived-toggle").first())

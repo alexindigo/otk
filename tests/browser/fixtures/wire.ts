@@ -3,7 +3,7 @@ import { promptBox } from "../support/prompt.ts";
 import { expect, type Page, type WebSocketRoute } from "@playwright/test";
 import type { TestState } from "./test-state.ts";
 import { observeTranscript } from "./transcript-publication.ts";
-import type { ShellLayout } from "@otk/protocol";
+import type { LoadChunk, ShellLayout } from "@otk/protocol";
 import {
   type InboxFragment,
   reassembleInbox,
@@ -55,7 +55,10 @@ export async function wire(
         return;
       }
       received.push(frame);
-      const request = requests.get(frame.ref?.key ?? "");
+      const key = frame.t === "load.chunk"
+        ? (frame.request as LoadChunk["request"]).key
+        : frame.ref?.key;
+      const request = key === undefined ? undefined : requests.get(key);
       if (predicate(frame, request)) {
         held.push({
           frame,

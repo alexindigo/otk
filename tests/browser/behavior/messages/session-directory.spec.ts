@@ -3,7 +3,8 @@
 // Directory. A supervised session native does not have is read at most once
 // per page, refused as missing, and never retried by a recovery timer.
 import type { Page } from "@playwright/test";
-import type { RequestRef, ServerFrame } from "@otk/protocol";
+import type { InboxBulk, RequestRef, ServerFrame } from "@otk/protocol";
+import { transformFixtureInbox } from "../../../support/inbox-bulk.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { type Frame, openSession } from "../../fixtures/wire.ts";
@@ -26,6 +27,22 @@ async function superviseStale(page: Page, stale: string[]) {
   await page.routeWebSocket("**/ws", (browser) => {
     const server = browser.connectToServer();
     const acknowledgements = new Map<string, string>();
+    const transform = transformFixtureInbox(
+      function injectStale(frame): InboxBulk {
+        if (frame.t !== "inbox.snapshot") return frame;
+        const entities = { ...frame.inbox.entities };
+        for (const id of stale) {
+          entities[`session:${id}`] = {
+            kind: "session",
+            id,
+            state: "finished",
+            previous: "working",
+            counts: { working: 0, finished: 1, unseen: 1, blocked: 0 },
+          };
+        }
+        return { ...frame, inbox: { ...frame.inbox, entities } };
+      },
+    );
     browser.onMessage((data) => {
       const frame = JSON.parse(data.toString()) as Frame & { ref?: RequestRef };
       const sessionID = frame.method === "session.messages"
@@ -68,18 +85,8 @@ async function superviseStale(page: Page, stale: string[]) {
           ]);
         }
       }
-      if (frame.t !== "inbox.snapshot") return browser.send(data);
-      frame.inbox.entities ??= {};
-      for (const id of stale) {
-        frame.inbox.entities[`session:${id}`] = {
-          kind: "session",
-          id,
-          state: "finished",
-          previous: "working",
-          counts: { working: 0, finished: 1, unseen: 1, blocked: 0 },
-        };
-      }
-      browser.send(JSON.stringify(frame));
+      const next = transform(frame);
+      browser.send(next === frame ? data : JSON.stringify(next));
     });
     browser.onClose(() => server.close());
     server.onClose(() => browser.close());

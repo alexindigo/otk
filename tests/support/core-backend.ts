@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { fromFileUrl, join } from "@std/path";
-import { type Capabilities, ContentReplay, type Harness } from "@otk/harness";
-import type { PermissionRequest } from "@otk/protocol";
+import {
+  type Capabilities,
+  ContentReplay,
+  type Harness,
+  type HarnessSink,
+} from "@otk/harness";
+import type { PermissionRequest, SessionMetadata } from "@otk/protocol";
 import { startApplication } from "../../application.ts";
 import { InstanceRegistry } from "../../core/instances.ts";
 import { cfg } from "./config.ts";
@@ -40,6 +45,7 @@ export async function coreBackendFixture(
     & {
       emptyTranscript?: boolean;
       instances?: (backend: Harness) => InstanceRegistry;
+      beforeStart?: (settings: ReturnType<typeof cfg>) => void;
     } = {},
 ) {
   const scope = resources();
@@ -66,13 +72,16 @@ export async function coreBackendFixture(
     snapshotMessages,
     emptyTranscript,
     instances,
+    beforeStart,
     ...applicationOptions
   } = options;
+  let publisher: HarnessSink | undefined;
   const backend: Harness = {
     core: {
       kind: "external",
       version: "1",
       start(sink) {
+        publisher = sink;
         sink.connection("connected");
         sink.indexReset([{
           id: session.id,
@@ -145,6 +154,7 @@ export async function coreBackendFixture(
     },
     capabilities,
   };
+  beforeStart?.(settings);
   const app = await startApplication(
     settings,
     instances?.(backend) ?? InstanceRegistry.standalone(backend),
@@ -162,6 +172,19 @@ export async function coreBackendFixture(
     app,
     session,
     page,
+    /** Publish native metadata and join its durable installation. */
+    async publishSessions(...rows: SessionMetadata[]) {
+      if (!publisher?.joinPublication) {
+        throw new Error("Missing acknowledged fixture session publisher");
+      }
+      for (const row of rows) publisher.indexUpsert(row);
+      await publisher.joinPublication(() => true);
+      for (const row of rows) {
+        if (!app.index.getMetadata(row.id)) {
+          throw new Error(`Unpublished fixture session: ${row.id}`);
+        }
+      }
+    },
     clock: (id = identity) => replay.clock(id),
     url: `http://127.0.0.1:${app.server.addr.port}`,
   };

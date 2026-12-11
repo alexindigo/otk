@@ -5,6 +5,7 @@ import { Controller } from "../../fixtures/protocol.ts";
 import { finishState, TestState } from "../../fixtures/test-state.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import type { TestLease } from "../../../support/fixture-control.ts";
+import { reassembleInbox } from "../../../support/inbox-bulk.ts";
 import type { ServerFrame } from "@otk/protocol";
 
 interface NativeObservation {
@@ -103,6 +104,8 @@ test("transport.load-requests-do-not-scale-with-unseen-population", {
         // Passive capture keeps the socket's own frame order: holding a subset
         // of frames would reorder inbox epochs against RPC results.
         page.on("websocket", (socket) => {
+          const readInbox = reassembleInbox();
+          let fragmentBytes = 0;
           socket.on("framesent", ({ payload }) => {
             const frame = JSON.parse(payload.toString()) as IndexFrame;
             if (frame.t !== "request") return;
@@ -134,7 +137,17 @@ test("transport.load-requests-do-not-scale-with-unseen-population", {
             }
           });
           socket.on("framereceived", ({ payload }) => {
-            const frame = JSON.parse(payload.toString()) as ServerFrame;
+            const packet = JSON.parse(payload.toString()) as ServerFrame;
+            let bytes = Buffer.byteLength(payload);
+            let frame: ServerFrame = packet;
+            if (packet.t === "inbox.fragment") {
+              fragmentBytes += bytes;
+              const logical = readInbox(packet);
+              if (!logical) return;
+              frame = logical;
+              bytes = fragmentBytes;
+              fragmentBytes = 0;
+            }
             const terminal = frame.t === "inbox.snapshot"
               ? frame.inbox.finishes[initial.selected]
               : frame.t === "inbox.patch"
@@ -153,7 +166,7 @@ test("transport.load-requests-do-not-scale-with-unseen-population", {
             incoming.push({
               at: Date.now(),
               frame: frame as IndexFrame,
-              bytes: Buffer.byteLength(payload),
+              bytes,
             });
           });
         });

@@ -180,6 +180,10 @@ test("M: mixed native peers get scoped attention or the legacy Inbox baseline; l
   assert(!scoped.frames.some((frame) => frame.t === "inbox.snapshot"));
   assert(!legacy.frames.some((frame) => frame.t === "hydration.attention"));
 
+  // Scoped peers acquire Programs authority through their first roster answer.
+  await scoped.rpc("hydration.check", {
+    scopes: [{ scope: { kind: "programsAndProjects" } }],
+  });
   const name = "Live hydration program";
   const program = await legacy.rpc<RpcResult<"programs.create">>(
     "programs.create",

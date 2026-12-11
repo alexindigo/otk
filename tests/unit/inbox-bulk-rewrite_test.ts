@@ -7,6 +7,7 @@ import {
 } from "@std/assert";
 import {
   INBOX_FRAGMENT_UNITS,
+  INBOX_PACKET_BYTES,
   type InboxBulk,
   type InboxSnapshot,
   type ServerFrame,
@@ -14,7 +15,10 @@ import {
 import { InboxReceiver } from "@otk/client";
 import {
   FIXTURE_INBOX_FRAGMENT_BYTES,
+  FIXTURE_INBOX_FRAGMENT_UNITS,
+  FIXTURE_INBOX_PACKET_BYTES,
   rewriteFixtureInbox,
+  transformFixtureInbox,
 } from "../support/inbox-bulk.ts";
 
 const inbox: InboxSnapshot = {
@@ -154,4 +158,66 @@ Deno.test("fixture Inbox rewrite bounds the final credited payload", () => {
     pathTemplates: ["x".repeat(available - 1) + "\u00e9"],
   });
   assertThrows(() => oversized(packet), RangeError, "final fragment budget");
+});
+
+Deno.test("fixture Inbox transform changes only the selected logical frame", () => {
+  assertEquals(FIXTURE_INBOX_FRAGMENT_UNITS, INBOX_FRAGMENT_UNITS);
+  assertEquals(FIXTURE_INBOX_PACKET_BYTES, INBOX_PACKET_BYTES);
+  const baseline = {
+    ...snapshot,
+    inbox: { ...inbox, pathTemplates: ["x".repeat(INBOX_FRAGMENT_UNITS)] },
+  };
+  const entities = {
+    "session:tstv1-fixture": {
+      kind: "session" as const,
+      id: "tstv1-fixture",
+      state: "finished" as const,
+      previous: "working" as const,
+      counts: { working: 0, finished: 1, unseen: 1, blocked: 0 },
+    },
+  };
+  const expected = {
+    ...baseline,
+    inbox: { ...baseline.inbox, entities },
+  };
+  const transform = transformFixtureInbox(function injectEntity(frame) {
+    if (frame.t !== "inbox.snapshot") return frame;
+    return {
+      ...frame,
+      inbox: { ...frame.inbox, entities },
+    };
+  });
+  assertEquals(transform(baseline), expected);
+  assertStrictEquals(transform(patch), patch);
+  const welcome = { t: "welcome", inboxFlow: true } as ServerFrame;
+  assertStrictEquals(transform(welcome), welcome);
+
+  const receiver = new InboxReceiver();
+  receiver.receive(welcome);
+  for (
+    const [index, [before, after]] of [[baseline, expected], [patch, patch]]
+      .entries()
+  ) {
+    const data = JSON.stringify(before), inboxCredit = index * 2 + 1;
+    const split = Math.min(INBOX_FRAGMENT_UNITS, data.length - 1);
+    const first = {
+      t: "inbox.fragment",
+      last: false,
+      data: data.slice(0, split),
+      inboxCredit,
+    } as const;
+    const prefix = transform(first);
+    assertStrictEquals(prefix, first);
+    assertEquals(receiver.receive(prefix), { credit: inboxCredit });
+    const last = transform({
+      t: "inbox.fragment",
+      last: true,
+      data: data.slice(split),
+      inboxCredit: inboxCredit + 1,
+    });
+    assertEquals(receiver.receive(last), {
+      credit: inboxCredit + 1,
+      frame: after,
+    });
+  }
 });

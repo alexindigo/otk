@@ -229,20 +229,20 @@ export async function sessionsScenario(profile: Profile) {
     // Stable, explicit recency preserves the measured row order under paging.
     base.timeUpdated = 1000;
     f.update(base.id, {});
-    for (let i = 0; i < 300; i++) {
-      f.add({
+    await f.addPublished(
+      ...Array.from({ length: 300 }, (_, i) => ({
         ...base,
         id: `tstv1-w-${i}`,
         title: `Window session ${String(i).padStart(3, "0")}`,
         timeUpdated: 301 - i,
-      });
-    }
-    f.add({
-      ...base,
-      id: "tstv1-helper",
-      parentID: "tstv1-w-10",
-      title: "Nested search target",
-    });
+      })),
+      {
+        ...base,
+        id: "tstv1-helper",
+        parentID: "tstv1-w-10",
+        title: "Nested search target",
+      },
+    );
     for (
       const [id, cost] of [["tstv1-w-299", .125], ["tstv1-w-0", 0]] as const
     ) {
