@@ -81,6 +81,7 @@ export interface OpencodeV2ServerConfig {
 type MetadataRefresh = {
   event: V2Event;
   execution?: V2Event;
+  executionStarted?: boolean;
   failure?: PublicFailure;
   retry?: V2Event;
   shellEnd?: number;
@@ -1231,16 +1232,29 @@ export class OpencodeV2ServerAdapter implements Harness {
   #completionCandidates = new Map<string, number>();
   #admissions = new Map<string, Set<string>>();
 
+  #hasNativeAdmission(id: string): boolean {
+    return this.#completion.get(id)?.continuation?.includes(
+      "native-admission",
+    ) ===
+      true;
+  }
+
   #completionInput(
     id: string,
     pending: readonly string[] = [],
-    continuation: readonly string[] = [],
+    nativeAdmission = this.#hasNativeAdmission(id),
+    publish = true,
   ): void {
     this.#completionReads.delete(id);
-    const keys = [...this.#admissions.get(id) ?? [], ...pending];
+    const continuation = nativeAdmission ? ["native-admission"] : [];
+    const keys = [
+      ...this.#admissions.get(id) ?? [],
+      ...pending,
+      ...continuation,
+    ];
     if (keys.length) this.#completion.set(id, { pending: keys, continuation });
     else this.#completion.delete(id);
-    const entry = this.#index.getMetadata(id);
+    const entry = publish && this.#index.getMetadata(id);
     if (entry) this.#upsert(entry);
   }
 
@@ -1276,6 +1290,7 @@ export class OpencodeV2ServerAdapter implements Harness {
       !terminal || this.#completionCandidates.get(id) !== terminal ||
       entry?.activity?.outcome !== "succeeded" ||
       this.#admissions.get(id)?.size ||
+      this.#hasNativeAdmission(id) ||
       this.#running.has(sid) || this.#shells.busy(sid) ||
       this.#completion.get(id)?.confirmed === terminal ||
       this.#completionReads.get(id)?.terminal === terminal
@@ -1997,11 +2012,20 @@ export class OpencodeV2ServerAdapter implements Harness {
         // interruption leaves the previous durable idle clock in place.
         this.#completionCandidates.delete(changedID);
       }
-      this.#completionInput(
-        changedID,
-        event.type === "session.inbox.enqueued" ? ["native-admission"] : [],
-        event.type === "session.inbox.enqueued" ? ["native-admission"] : [],
-      );
+      // Delivery consumes the queued input, not its work. The start edge has
+      // not yet joined native metadata and must not publish an idle gap.
+      if (
+        event.type !== "session.execution.started" &&
+        (event.type !== "session.inbox.delivered" ||
+          this.#running.has(ids.decode(changedID)) ||
+          !this.#hasNativeAdmission(changedID))
+      ) {
+        this.#completionInput(
+          changedID,
+          [],
+          event.type === "session.inbox.enqueued",
+        );
+      }
     }
     if (
       this.#inventoryChanges &&
@@ -2269,6 +2293,8 @@ export class OpencodeV2ServerAdapter implements Harness {
     const value: MetadataRefresh = {
       ...previous,
       event,
+      executionStarted: event.type === "session.execution.started" ||
+        previous?.executionStarted,
       ...(execution ? { execution: event, failure } : {}),
       ...(/^session\.(execution\.|step\.started|retry\.scheduled)/.test(
           event.type,
@@ -2546,6 +2572,10 @@ export class OpencodeV2ServerAdapter implements Harness {
         message: "Execution interrupted.",
         kind: "MessageAbortedError",
       }, event.id);
+    }
+    if (event.type === "session.execution.started" || value.executionStarted) {
+      // Hand off to the generation-fenced execution projection in one upsert.
+      this.#completionInput(entry.id, [], false, false);
     }
     this.#execution(
       entry,

@@ -10,9 +10,9 @@ import { cfg } from "../../../tests/support/config.ts";
 import { bounded, tempDir, test } from "../../../tests/support/resources.ts";
 
 async function fixture(options?: {
-  digest: DigestPort;
-  retainedSessions: string[];
-  publish(entry: SessionMetadata): void;
+  digest?: DigestPort;
+  retainedSessions?: string[];
+  publish?(entry: SessionMetadata): void;
   nativeReady?(): void;
 }) {
   const root = await tempDir("dispatch-lag-"), settings = cfg();
@@ -25,10 +25,11 @@ async function fixture(options?: {
     projectID: "project",
     parentID: undefined as string | undefined,
     location: { directory: "/repo" },
-    time: { created: 1, updated: 1 },
+    time: { created: 1, updated: 1, busy: undefined as number | undefined },
   };
   const sessions = new Map([[native.id, native]]);
   let hold: Promise<void> | undefined;
+  let activeHold: Promise<void> | undefined;
   let inventoryHold: Promise<void> | undefined;
   const locations: { directory: string }[] = [];
   let publications = 0;
@@ -42,7 +43,12 @@ async function fixture(options?: {
       if (path === "/api/info") {
         return Response.json({ version: "2.2.6", pid: 42 });
       }
-      if (path === "/api/session/active") return Response.json({ data: {} });
+      if (path === "/api/session/active") {
+        await activeHold;
+        return Response.json({
+          data: native.time.busy ? { [native.id]: {} } : {},
+        });
+      }
       if (path === "/api/debug/location") return Response.json(locations);
       if (path === "/api/permission/request") {
         await inventoryHold;
@@ -126,7 +132,7 @@ async function fixture(options?: {
     indexUpsert: (entry) => {
       publications++;
       index.upsertMetadata(entry);
-      options?.publish(entry);
+      options?.publish?.(entry);
     },
   });
   index.upsertMetadata({
@@ -171,6 +177,9 @@ async function fixture(options?: {
     },
     holdInventory(value: Promise<void> | undefined) {
       inventoryHold = value;
+    },
+    holdActive(value: Promise<void> | undefined) {
+      activeHold = value;
     },
     async close() {
       await adapter.core.stop();
@@ -317,6 +326,65 @@ async function until(check: () => boolean) {
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
 }
+
+test("V2 native admission stays visible until the execution projection takes over", async () => {
+  const publications: SessionMetadata[] = [];
+  const f = await fixture({
+    publish: (entry) => publications.push(entry),
+  });
+  const hold = Promise.withResolvers<void>();
+  const sessionID = f.native.id;
+  const work = (entry?: SessionMetadata) =>
+    entry?.activity?.completion?.continuation?.includes("native-admission") ||
+    entry?.status === "busy";
+  const started = "session.execution.started";
+  try {
+    await bounded("historical catch-up", f.historyComplete);
+    f.send({
+      type: "session.inbox.enqueued",
+      data: { sessionID, inboxID: "msg_prompt" },
+    });
+    await until(() => work(publications.at(-1)));
+    const first = publications.length - 1;
+    f.send({
+      type: "session.inbox.delivered",
+      data: { sessionID, inboxID: "msg_prompt" },
+    });
+    const reads = f.calls.filter((path) =>
+      path === "/api/session/active"
+    ).length;
+    f.native.time.busy = 10;
+    f.holdActive(hold.promise);
+    f.send({ type: started, created: 10, data: { sessionID } });
+    await until(() =>
+      f.calls.filter((path) => path === "/api/session/active").length > reads
+    );
+    assertEquals(work(publications.at(-1)), true);
+    hold.resolve();
+    await until(() => publications.at(-1)?.status === "busy");
+    assertEquals(publications.slice(first).every(work), true);
+    assertEquals(publications.at(-1)?.activity?.completion, undefined);
+
+    f.send({
+      type: "session.inbox.enqueued",
+      data: { sessionID, inboxID: "msg_steer" },
+    });
+    await until(() =>
+      publications.at(-1)?.activity?.completion?.continuation?.includes(
+        "native-admission",
+      ) === true
+    );
+    f.send({
+      type: "session.inbox.delivered",
+      data: { sessionID, inboxID: "msg_steer" },
+    });
+    await until(() => publications.at(-1)?.activity?.completion === undefined);
+    assertEquals(publications.slice(first).every(work), true);
+  } finally {
+    hold.resolve();
+    await f.close();
+  }
+});
 
 test("V2 permission burst is incremental and does not put inventories or history before transcript delivery", async () => {
   const f = await fixture();
