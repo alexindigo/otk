@@ -1,0 +1,696 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { assertEquals } from "@std/assert";
+import type { SessionID } from "@otk/contract";
+import type { HarnessSink, TranscriptIngress } from "@otk/harness";
+import {
+  createReportBridge,
+  legacyStateFor,
+  messageFactToMessage,
+  partFactToPart,
+  requestFactToOp,
+  sessionFactToMetadata,
+  snapshotRange,
+  snapshotRemovals,
+} from "../../../../core/reports/bridge.ts";
+
+const session = "tstv1-a" as SessionID;
+const other = "tstv1-b" as SessionID;
+
+function fixture() {
+  const calls: unknown[][] = [];
+  const sink = {
+    connection: function connection(state) {
+      calls.push(["connection", state]);
+    },
+    error: function error(value) {
+      calls.push(["error", value]);
+    },
+    capabilitiesChanged: function capabilitiesChanged() {
+      calls.push(["capabilities"]);
+    },
+    indexUpsert: function indexUpsert(entry) {
+      calls.push(["upsert", entry.id, entry.activityAuthority]);
+    },
+    indexRemove: function indexRemove(id) {
+      calls.push(["remove", id]);
+    },
+    indexReset: function indexReset(entries) {
+      calls.push([
+        "reset",
+        entries.map(function id(entry) {
+          return entry.id;
+        }),
+      ]);
+    },
+    bootstrapComplete: function bootstrapComplete() {
+      calls.push(["bootstrap"]);
+    },
+    projectAuthority: function projectAuthority(authority) {
+      calls.push(["authority", authority]);
+    },
+    projectSeeds: function projectSeeds(seeds) {
+      calls.push(["seeds", seeds]);
+    },
+    projectMetadata: function projectMetadata(data, origin) {
+      calls.push(["project", data, origin]);
+      return true;
+    },
+    invalidate: function invalidate(value) {
+      calls.push(["notify", value.sessionID]);
+    },
+    heldRepair: function heldRepair(id, target) {
+      calls.push(["repair", id, target]);
+    },
+  } satisfies Partial<HarnessSink>;
+  const publication = {
+    checkpoint: function checkpoint(id) {
+      calls.push(["checkpoint", id]);
+    },
+    publish: function publish(id, op) {
+      calls.push(["publish", id, op]);
+    },
+    open: function open(id, message, part, text) {
+      calls.push(["open", id, message, part, text]);
+      return { ...part, blocks: [] };
+    },
+    append: function append(id, message, part, text) {
+      calls.push(["append", id, message, part, text]);
+      return true;
+    },
+    partEnded: function partEnded(id, message, part, text) {
+      calls.push(["ended", id, message, part, text]);
+      return { ...part, blocks: [] };
+    },
+    replyOpened: function replyOpened(id, reply) {
+      calls.push(["reply-opened", id, reply]);
+    },
+    replyEnded: function replyEnded(id, reply) {
+      calls.push(["reply-ended", id, reply]);
+    },
+    sessionEnded: function sessionEnded(id, state) {
+      calls.push(["session-ended", id, state]);
+    },
+    invalidate: function invalidate(id) {
+      calls.push(["invalid", id]);
+      return { sessionID: id, version: { generation: 0, revision: 1 } };
+    },
+    release: function release(id) {
+      calls.push(["release", id]);
+    },
+    observeOutput: function observeOutput(id, message, first, last) {
+      calls.push(["output", id, message, first, last]);
+    },
+  } satisfies Partial<TranscriptIngress>;
+  let generation = 1;
+  function advance() {
+    generation++;
+  }
+  const bridge = createReportBridge({
+    sink: sink as HarnessSink,
+    publication,
+    now: function now() {
+      return 10;
+    },
+    startGeneration: function startGeneration() {
+      return generation;
+    },
+    diagnostic: function diagnostic(details) {
+      calls.push(["diagnostic", details]);
+    },
+  });
+  const { stream } = bridge.open({});
+  return { bridge, stream, calls, advance };
+}
+
+Deno.test("status maps state, problem, and capabilities through the legacy sink", function testStatus() {
+  const { bridge, calls } = fixture();
+  bridge.status({ state: "unavailable", capabilities: ["prompt.send"] });
+  bridge.status({
+    state: "vendor.future",
+    problem: { outcome: "unknown", code: "stale", text: "Retrying" },
+  });
+  bridge.status({ state: "connected", problem: null });
+  assertEquals(calls, [
+    ["connection", "reconnecting"],
+    ["error", { code: "unavailable", message: "Not available here" }],
+    ["capabilities"],
+    ["connection", "reconnecting"],
+    ["error", { code: "stale", message: "Retrying" }],
+    ["connection", "connected"],
+  ]);
+});
+
+Deno.test("session completeness resets only at current authority", function testSessions() {
+  const { bridge, stream, calls } = fixture();
+  for (const authority of ["stale", "unknown", "current"]) {
+    bridge.sessions({
+      stream,
+      upsert: [{ id: session }],
+      complete: { scope: {}, ids: [session], authority },
+    });
+  }
+  bridge.sessions({ stream, remove: [session] });
+  assertEquals(
+    calls.map(function label([name]) {
+      return name;
+    }),
+    ["upsert", "upsert", "reset", "remove"],
+  );
+});
+
+Deno.test("session activity and bootstrap use the matching legacy calls", function testSessionActivity() {
+  const { bridge, stream, calls } = fixture();
+  bridge.sessions({
+    stream,
+    activity: [
+      { session, state: "busy", reply: "m" },
+      { session, state: "ended", reply: "m", outcome: "aborted" },
+    ],
+    bootstrapped: true,
+  });
+  assertEquals(calls, [
+    ["reply-opened", session, "m"],
+    ["reply-ended", session, "m"],
+    ["session-ended", session, "aborted"],
+    ["bootstrap"],
+  ]);
+});
+
+Deno.test("stream close releases joined sessions and an earlier start is fenced", function testStream() {
+  const { bridge, stream, calls, advance } = fixture();
+  bridge.sessions({ stream, upsert: [{ id: session }] });
+  bridge.close({ stream });
+  assertEquals(calls.slice(-2), [["upsert", session, "stale"], [
+    "release",
+    session,
+  ]]);
+  const old = bridge.open({}).stream;
+  advance();
+  const current = bridge.open({}).stream;
+  bridge.sessions({ stream: old, remove: [session] });
+  bridge.sessions({ stream: current, remove: [other] });
+  assertEquals(calls.at(-2), ["diagnostic", {
+    report: "sessions",
+    stream: old,
+    dropped: 1,
+  }]);
+  assertEquals(calls.at(-1), ["remove", other]);
+});
+
+Deno.test("transcript cut checkpoints and publishes messages and full part changes", function testTranscriptCut() {
+  const { bridge, stream, calls } = fixture();
+  bridge.transcript({
+    stream,
+    session,
+    snapshot: {
+      messages: [{ id: "m", role: "user", time: { created: 1 }, parts: [] }],
+    },
+  });
+  bridge.transcript({
+    stream,
+    session,
+    upsert: {
+      parts: [{
+        message: "m",
+        part: { id: "p", kind: "text", text: "**raw**" },
+      }],
+    },
+    remove: { parts: [{ message: "m", part: "p" }], messages: ["m"] },
+  });
+  assertEquals(calls[0], ["checkpoint", session]);
+  assertEquals(
+    calls.slice(1).map(function op(call) {
+      return (call[2] as { op: string }).op;
+    }),
+    ["message.upsert", "part.upsert", "part.remove", "message.remove"],
+  );
+});
+
+Deno.test("append uses a reported part identity, checks offsets, and settles raw text", function testAppend() {
+  const { bridge, stream, calls } = fixture();
+  const key = { message: "m", part: "p" };
+  bridge.transcript({
+    stream,
+    session,
+    upsert: {
+      parts: [{
+        message: "m",
+        part: { id: "p", kind: "reasoning", text: "", time: { start: 1 } },
+      }],
+    },
+  });
+  bridge.transcript({
+    stream,
+    session,
+    append: [
+      { ...key, offset: 0, text: "abc" },
+      { ...key, offset: 0, text: "abc" },
+      { ...key, offset: 3, text: "d" },
+    ],
+    ended: [key],
+  });
+  assertEquals(calls.slice(1), [
+    [
+      "open",
+      session,
+      "m",
+      { kind: "reasoning", id: "p", time: { start: 1 } },
+      "abc",
+    ],
+    ["append", session, "m", "p", "d"],
+    [
+      "ended",
+      session,
+      "m",
+      { kind: "reasoning", id: "p", time: { start: 1 } },
+      "abcd",
+    ],
+  ]);
+  bridge.transcript({
+    stream,
+    session,
+    append: [{ ...key, offset: 9, text: "gap" }, {
+      ...key,
+      offset: 2,
+      text: "overlap",
+    }],
+  });
+  assertEquals(
+    calls.slice(4).filter(function diagnostic([name]) {
+      return name === "diagnostic";
+    }).length,
+    1,
+  );
+  assertEquals(
+    calls.slice(4).some(function invalid([name]) {
+      return name === "invalid";
+    }),
+    true,
+  );
+});
+
+Deno.test("transcript state and invalidation keep the existing publication routes", function testState() {
+  const { bridge, stream, calls } = fixture();
+  bridge.transcript({
+    stream,
+    session,
+    state: {
+      selection: { agent: "build" },
+      revert: { messageIDs: [], files: [] },
+      todos: [],
+      diff: [],
+    },
+    invalid: { from: "m" },
+  });
+  assertEquals(
+    calls.slice(0, 4).map(function op(call) {
+      return (call[2] as { op: string }).op;
+    }),
+    ["session.selection", "session.revert", "todo.set", "diff.set"],
+  );
+  assertEquals(calls.slice(4), [
+    ["repair", session, { kind: "message", messageID: "m" }],
+    ["invalid", session],
+    ["notify", session],
+  ]);
+});
+
+Deno.test("ended before the full part waits for the published identity", function testDeferredPartEnd() {
+  const { bridge, stream, calls } = fixture();
+  bridge.transcript({ stream, session, ended: [{ message: "m", part: "p" }] });
+  assertEquals(calls, []);
+  bridge.transcript({
+    stream,
+    session,
+    upsert: {
+      parts: [{ message: "m", part: { id: "p", kind: "text", text: "last" } }],
+    },
+  });
+  assertEquals(calls.at(-1), ["ended", session, "m", {
+    kind: "text",
+    id: "p",
+    synthetic: false,
+  }, "last"]);
+});
+
+Deno.test("native delivery is bounded by session and stream, independent of replay", function testNativeDelivery() {
+  const { bridge, stream } = fixture();
+  for (let i = 0; i <= 256; i++) {
+    bridge.transcript({
+      stream,
+      session,
+      delivered: [{
+        correlation: String(i),
+        message: `m${i}`,
+        state: "queued",
+      }],
+    });
+  }
+  assertEquals(bridge.deliveryFor({ session, correlation: "0" }), undefined);
+  assertEquals(bridge.deliveryFor({ session, correlation: "256" }), {
+    message: "m256",
+    state: "queued",
+  });
+  assertEquals(
+    bridge.deliveryFor({ session: other, correlation: "256" }),
+    undefined,
+  );
+  bridge.close({ stream });
+  assertEquals(bridge.deliveryFor({ session, correlation: "256" }), undefined);
+});
+
+Deno.test("a pulled list cannot remove or re-add a request changed after its cut", function testPull() {
+  const { bridge, stream, calls } = fixture();
+  const ask = { kind: "question", id: "gone", questions: [] };
+  bridge.requests({ stream, session, upsert: [ask] });
+  const { token } = bridge.markRequests({ session });
+  bridge.requests({
+    stream,
+    session,
+    remove: ["gone"],
+    upsert: [{ ...ask, id: "keep" }],
+  });
+  const count = calls.length;
+  bridge.applyPulledRequests({ session, token, items: [ask] });
+  assertEquals(calls.length, count);
+  bridge.requests({
+    stream,
+    session,
+    complete: { authority: "current", ids: [] },
+  });
+  assertEquals(calls.at(-1), ["publish", session, {
+    op: "question.remove",
+    sessionID: session,
+    requestID: "keep",
+  }]);
+});
+
+Deno.test("a pull replaces pre-cut pending requests and ignores a prior start's token", function testPullReplacement() {
+  const { bridge, stream, calls, advance } = fixture();
+  bridge.requests({
+    stream,
+    session,
+    upsert: [{ kind: "question", id: "old", questions: [] }],
+  });
+  const { token } = bridge.markRequests({ session });
+  bridge.applyPulledRequests({
+    session,
+    token,
+    items: [{ kind: "question", id: "new", questions: [] }],
+  });
+  assertEquals(calls.slice(1), [
+    ["publish", session, {
+      op: "question.remove",
+      sessionID: session,
+      requestID: "old",
+    }],
+    ["publish", session, {
+      op: "question.upsert",
+      request: { sessionID: session, id: "new", questions: [] },
+    }],
+  ]);
+  advance();
+  bridge.applyPulledRequests({
+    session,
+    token,
+    items: [{ kind: "question", id: "stale", questions: [] }],
+  });
+  assertEquals(calls.length, 3);
+});
+
+Deno.test("native project reports update authority, seeds, and metadata", function testProjects() {
+  const { bridge, stream, calls } = fixture();
+  bridge.projects({
+    stream,
+    authority: "current",
+    upsert: [{
+      id: "p",
+      name: "A",
+      updated: 2,
+      topology: "t",
+      directories: ["/work"],
+    }],
+  });
+  assertEquals(
+    calls.map(function label([name]) {
+      return name;
+    }),
+    ["authority", "seeds", "project"],
+  );
+});
+
+Deno.test("session facts project the scalar V2 metadata shape", function testSessionFact() {
+  // Fixture shape: the legacy adapter's metadata.ts:121-145.
+  assertEquals(
+    sessionFactToMetadata({
+      id: session,
+      workspace: { kind: "directory", path: "/work" },
+      nativeProject: "p",
+      created: 1,
+      updated: 2,
+    }),
+    {
+      id: session,
+      directory: "/work",
+      projectID: "p",
+      title: "Untitled session",
+      timeCreated: 1,
+      timeUpdated: 2,
+      archived: false,
+      status: "idle",
+      activityAuthority: "unknown",
+      parentID: undefined,
+      agent: undefined,
+      retry: undefined,
+      checkoutRoot: undefined,
+      attention: {
+        permissions: 0,
+        questions: 0,
+        childPermissions: 0,
+        childQuestions: 0,
+      },
+    },
+  );
+});
+
+Deno.test("message and part facts preserve legacy literal prompts and rendered assistant blocks", function testMessageFact() {
+  // Literal prompt and assistant fixtures from the two paths in classify.ts.
+  const text = { id: "p", kind: "text", text: "**hello**" };
+  const prompt = messageFactToMessage(session, {
+    id: "m",
+    role: "user",
+    time: { created: 1 },
+    parts: [text],
+  });
+  assertEquals(prompt.sessionID, session);
+  assertEquals(prompt.parts[0], {
+    id: "p",
+    kind: "text",
+    synthetic: false,
+    blocks: [{ b: "paragraph", inline: [{ i: "text", text: "**hello**" }] }],
+  });
+  assertEquals(partFactToPart(text), {
+    id: "p",
+    kind: "text",
+    synthetic: false,
+    blocks: [{
+      b: "paragraph",
+      inline: [{ i: "strong", inline: [{ i: "text", text: "hello" }] }],
+    }],
+  });
+  assertEquals(partFactToPart({ id: "x", kind: "vendor.future" }), {
+    id: "x",
+    kind: "unknown",
+    label: "vendor.future",
+  });
+});
+
+Deno.test("request facts project the legacy V2 permission category and defaults", function testRequestFact() {
+  // Compare the mapped shell approval shape in pending.ts:523-547.
+  assertEquals(
+    requestFactToOp(session, {
+      id: "req",
+      kind: "permission",
+      permissionKind: "bash",
+      patterns: ["echo hello"],
+      detail: { kind: "bash", command: "echo hello" },
+    }, 9),
+    {
+      op: "permission.upsert",
+      request: {
+        id: "req",
+        sessionID: session,
+        kind: "bash",
+        title: "bash",
+        patterns: ["echo hello"],
+        alwaysPatterns: [],
+        detail: { kind: "bash", command: "echo hello" },
+        time: 9,
+        toolCall: undefined,
+      },
+    },
+  );
+  assertEquals(
+    requestFactToOp(session, {
+      id: "f",
+      kind: "form",
+      title: "Form",
+      directory: "/work",
+      fields: [],
+    }, 9)?.op,
+    "form.upsert",
+  );
+  assertEquals(
+    requestFactToOp(session, { id: "u", kind: "vendor.future" }, 9),
+    undefined,
+  );
+});
+
+Deno.test("unknown and unavailable states fall back without changing the wire state", function testLegacyState() {
+  assertEquals(legacyStateFor({ state: "future.state" }), {
+    state: "reconnecting",
+    error: { code: "unknown-status", message: "Not available here" },
+  });
+  assertEquals(legacyStateFor({ state: "connecting", problem: null }), {
+    state: "connecting",
+    error: undefined,
+  });
+});
+
+Deno.test("tool results render with the existing renderer and unknown tool kinds stay generic", function testToolProjection() {
+  const call = {
+    callID: "c",
+    kind: "tool.future",
+    status: "running",
+    time: {},
+    outputContent: { kind: "blocks", text: "**done**" },
+  };
+  const part = partFactToPart({ id: "p", kind: "tool", call });
+  if (part.kind !== "tool") throw new Error("Expected a tool part");
+  assertEquals(part.call.tool, "external");
+  assertEquals(part.call.outputContent, {
+    kind: "blocks",
+    blocks: [{
+      b: "paragraph",
+      inline: [{ i: "strong", inline: [{ i: "text", text: "done" }] }],
+    }],
+  });
+});
+
+Deno.test("native run status and first output stay associated with the reported message", function testOutputTiming() {
+  const { bridge, stream, calls } = fixture();
+  bridge.transcript({
+    stream,
+    session,
+    upsert: {
+      messages: [{
+        id: "m",
+        role: "assistant",
+        time: { created: 1, firstOutput: 2, lastOutput: 3 },
+        runStatus: {
+          state: "retrying",
+          turnID: "turn",
+          at: 3,
+          attempt: 2,
+          cause: "first attempt ended",
+        },
+        parts: [],
+      }],
+    },
+  });
+  assertEquals(calls[0], ["output", session, "m", 2, 3]);
+  const op = calls[1][2] as {
+    message: { runStatus: unknown; time: { lastOutput: number } };
+  };
+  assertEquals(op.message.runStatus, {
+    state: "retrying",
+    turnID: "turn",
+    at: 3,
+    attempt: 2,
+    cause: "first attempt ended",
+  });
+  assertEquals(op.message.time.lastOutput, 3);
+});
+
+Deno.test("a report swallows faults from both the sink and the diagnostic", function testNoThrow() {
+  const bridge = createReportBridge({
+    sink: {
+      connection: function brokenConnection() {
+        throw new Error("sink fault");
+      },
+    } as unknown as HarnessSink,
+    publication: {} as TranscriptIngress,
+    now: function now() {
+      return 0;
+    },
+    startGeneration: function startGeneration() {
+      return 1;
+    },
+    diagnostic: function brokenDiagnostic() {
+      throw new Error("diagnostic fault");
+    },
+  });
+  assertEquals(bridge.status({ state: "connected" }), undefined);
+});
+
+Deno.test("snapshot coverage uses native order when present, time then ID otherwise", function testSnapshotRange() {
+  const a = { id: "a", role: "user", time: { created: 10 }, parts: [] };
+  const b = { ...a, id: "b" };
+  assertEquals(snapshotRange({ messages: [b, a] }), {
+    kind: "tail",
+    oldest: a,
+  });
+  assertEquals(snapshotRange({ messages: [] }), { kind: "empty" });
+  assertEquals(snapshotRange({ messages: [], complete: true }), {
+    kind: "complete",
+  });
+  const later = { ...a, sourceOrder: 2 };
+  const earlier = { ...b, sourceOrder: 1, time: { created: 100 } };
+  assertEquals(snapshotRange({ messages: [later, earlier] }), {
+    kind: "tail",
+    oldest: earlier,
+  });
+});
+
+Deno.test("snapshot removals preserve older history and remove absent known messages and parts", function testSnapshotRemovals() {
+  const messages = ["a", "b", "c", "d", "e"].map(function fact(id, i) {
+    return { id, role: "assistant", time: { created: i }, parts: [] };
+  });
+  const [a, b, c, d] = messages;
+  assertEquals(
+    snapshotRemovals(
+      new Map([[a.id, { ...a, parts: new Set<string>() }], [b.id, {
+        ...b,
+        parts: new Set(["old"]),
+      }]]),
+      { messages: [b], complete: true },
+    ),
+    { messages: ["a"], parts: [{ message: "b", part: "old" }] },
+  );
+  const known = new Map(messages.map(function known(message) {
+    return [message.id, { ...message, parts: new Set<string>() }] as const;
+  }));
+  assertEquals(snapshotRemovals(known, { messages: [c, d] }), {
+    messages: ["e"],
+    parts: [],
+  });
+});
+
+Deno.test("stream snapshot publishes removals before the checkpoint and replacement body", function testSnapshotReplacement() {
+  const { bridge, stream, calls } = fixture();
+  const a = { id: "a", role: "user", time: { created: 1 }, parts: [] };
+  const b = { ...a, id: "b", parts: [{ id: "p", kind: "text", text: "old" }] };
+  bridge.transcript({ stream, session, snapshot: { messages: [a, b] } });
+  calls.length = 0;
+  const second = bridge.open({}).stream;
+  bridge.transcript({
+    stream: second,
+    session,
+    snapshot: { messages: [{ ...b, parts: [] }], complete: true },
+  });
+  assertEquals(calls.slice(0, 3), [
+    ["publish", session, { op: "part.remove", messageID: "b", partID: "p" }],
+    ["publish", session, { op: "message.remove", messageID: "a" }],
+    ["checkpoint", session],
+  ]);
+});

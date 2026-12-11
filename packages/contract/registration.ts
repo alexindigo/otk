@@ -23,6 +23,26 @@ export interface SettingsField {
   restart?: boolean;
 }
 
+/** Draft 9 A2. @implementedBy otk */
+export interface ValidateSettingsInput {
+  settings: Settings;
+}
+
+/** Draft 9 A2. @implementedBy adapter */
+// deno-lint-ignore no-empty-interface -- additional result fields are optional.
+export interface ValidateSettingsResult {}
+
+/** Draft 9 A2. @implementedBy otk */
+export interface NeedsInput {
+  settings: Settings;
+}
+
+/** Draft 9 A2. @implementedBy otk */
+export interface CheckInput {
+  environment: EnvironmentView;
+  settings: Settings;
+}
+
 /** Draft 9 A2: the one registration exported by an adapter.
  * @implementedBy adapter
  */
@@ -34,13 +54,13 @@ export interface Registration {
   /** When absent, no adapter-specific fields or validation. */
   settings?: {
     fields?: readonly SettingsField[];
-    validate(input: { settings: Settings }): Record<string, never>;
+    validate(input: ValidateSettingsInput): ValidateSettingsResult;
   };
   /** When absent, no declared needs. */
-  needs?(input: { settings: Settings }): Needs;
+  needs?(input: NeedsInput): Needs;
   /** When absent, treat the pre-start check as `present`. */
   check?(
-    input: { environment: EnvironmentView; settings: Settings },
+    input: CheckInput,
     call: Call,
   ): Promise<CheckResult>;
   /** When absent, index through the ordinary reads (A10). */

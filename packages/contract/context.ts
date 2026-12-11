@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Call } from "./call.ts";
 import type { InstanceID } from "./ids.ts";
-
-/** Draft 9 A7: opaque until the report members are defined in step 1.
- * @implementedBy otk
- */
-// deno-lint-ignore no-empty-interface -- step 1 adds the report members.
-export interface ReportPort {}
+import type { ReportPort } from "./report.ts";
 
 /** Draft 9 A4: opaque until catalog snapshot members are defined.
  * @implementedBy otk
@@ -19,63 +14,137 @@ export type StorageWrite =
   | { kind: "put"; key: string; value: unknown }
   | { kind: "delete"; key: string };
 
+/** Draft 9 A4. @implementedBy adapter */
+export interface StorageGetInput {
+  key: string;
+}
+
+/** Draft 9 A4. @implementedBy otk */
+export interface StorageGetResult {
+  value?: unknown;
+}
+
+/** Draft 9 A4. @implementedBy adapter */
+export interface StoragePutInput {
+  key: string;
+  value: unknown;
+}
+
+/** Draft 9 A4. @implementedBy otk */
+// deno-lint-ignore no-empty-interface -- additional result fields are optional.
+export interface StoragePutResult {}
+
+/** Draft 9 A4. @implementedBy adapter */
+export interface StorageDeleteInput {
+  key: string;
+}
+
+/** Draft 9 A4. @implementedBy otk */
+// deno-lint-ignore no-empty-interface -- additional result fields are optional.
+export interface StorageDeleteResult {}
+
+/** Draft 9 A4. @implementedBy adapter */
+export interface StorageScanInput {
+  prefix?: string;
+  cursor?: string;
+  limit?: number;
+}
+
+/** Draft 9 A4. @implementedBy otk */
+export interface StorageItem {
+  key: string;
+  value: unknown;
+}
+
+/** Draft 9 A4. @implementedBy otk */
+export interface StorageScanResult {
+  items: readonly StorageItem[];
+  cursor?: string;
+}
+
+/** Draft 9 A4. @implementedBy adapter */
+export interface StorageBatchInput {
+  writes: readonly StorageWrite[];
+}
+
+/** Draft 9 A4. @implementedBy otk */
+// deno-lint-ignore no-empty-interface -- additional result fields are optional.
+export interface StorageBatchResult {}
+
 /** Draft 9 A4: async records kept until purge.
  * @implementedBy otk
  */
 export interface Storage {
-  get(input: { key: string }, call: Call): Promise<{ value?: unknown }>;
-  put(
-    input: { key: string; value: unknown },
-    call: Call,
-  ): Promise<Record<string, never>>;
-  delete(input: { key: string }, call: Call): Promise<Record<string, never>>;
-  scan(
-    input: { prefix?: string; cursor?: string; limit?: number },
-    call: Call,
-  ): Promise<
-    { items: readonly { key: string; value: unknown }[]; cursor?: string }
-  >;
+  get(input: StorageGetInput, call: Call): Promise<StorageGetResult>;
+  put(input: StoragePutInput, call: Call): Promise<StoragePutResult>;
+  delete(input: StorageDeleteInput, call: Call): Promise<StorageDeleteResult>;
+  scan(input: StorageScanInput, call: Call): Promise<StorageScanResult>;
   /** Apply all writes atomically. */
-  batch(
-    input: { writes: readonly StorageWrite[] },
-    call: Call,
-  ): Promise<Record<string, never>>;
+  batch(input: StorageBatchInput, call: Call): Promise<StorageBatchResult>;
+}
+
+/** Draft 9 A1 and A4. @implementedBy adapter */
+export interface HttpRequestInput {
+  url: string;
+  method?: string;
+  headers?: Readonly<Record<string, string>>;
+  body?: Uint8Array;
+}
+
+/** Draft 9 A1 and A4. @implementedBy otk */
+export interface HttpRequestResult {
+  status: number;
+  headers: Readonly<Record<string, string>>;
+  body: Uint8Array;
 }
 
 /** Draft 9 A1, A4 and G9: HTTP from OTK's process, with data-only messages.
  * @implementedBy otk
  */
 export interface Http {
-  request(
-    input: {
-      url: string;
-      method?: string;
-      headers?: Readonly<Record<string, string>>;
-      body?: Uint8Array;
-    },
-    call: Call,
-  ): Promise<
-    {
-      status: number;
-      headers: Readonly<Record<string, string>>;
-      body: Uint8Array;
-    }
-  >;
+  request(input: HttpRequestInput, call: Call): Promise<HttpRequestResult>;
+}
+
+/** Draft 9 A4. @implementedBy adapter */
+// deno-lint-ignore no-empty-interface -- additional input fields are optional.
+export interface NowInput {}
+
+/** Draft 9 A4. @implementedBy otk */
+export interface NowResult {
+  now: number;
 }
 
 /** Draft 9 A4: OTK's clock.
  * @implementedBy otk
  */
 export interface Clock {
-  now(input: Record<string, never>, call: Call): { now: number };
+  now(input: NowInput, call: Call): NowResult;
+}
+
+/** Draft 9 A4. @implementedBy adapter */
+export interface BudgetInput {
+  name: string;
+}
+
+/** Draft 9 A4. @implementedBy otk */
+export interface BudgetResult {
+  remaining?: number;
 }
 
 /** Draft 9 A4: shared budgets.
  * @implementedBy otk
  */
 export interface Policy {
-  budget(input: { name: string }, call: Call): { remaining?: number };
+  budget(input: BudgetInput, call: Call): BudgetResult;
 }
+
+/** Draft 9 A4. @implementedBy adapter */
+export interface LogInput {
+  text: string;
+}
+
+/** Draft 9 A4 and design section 4: diagnostic logging from adapter or reader. */
+export type Log = Context["log"];
 
 /** Draft 9 A4: guaranteed core context and feature-detected facets.
  * @implementedBy otk
@@ -83,7 +152,7 @@ export interface Policy {
 export interface Context {
   readonly instanceID: InstanceID;
   readonly report: ReportPort;
-  log(input: { text: string }): void;
+  log(input: LogInput): void;
   readonly storage?: Storage;
   readonly dataDir?: string;
   readonly catalogSnapshots?: CatalogSnapshots;
