@@ -29,10 +29,16 @@ Deno.test("Inbox view metadata acquires only missing keys and demanded ancestry"
   ]);
   const signal = new AbortController().signal;
   const calls: string[][] = [];
+  const selections: (string | undefined)[] = [];
   const index = { getMetadata: (id: string) => indexed.get(id) };
-  const hydrate = (ids: readonly string[], received?: AbortSignal) => {
+  const hydrate = (
+    ids: readonly string[],
+    received?: AbortSignal,
+    selected?: string,
+  ) => {
     assertStrictEquals(received, signal);
     calls.push([...ids]);
+    selections.push(selected);
     return Promise.resolve();
   };
   await hydrateInboxViewMetadata({
@@ -54,6 +60,7 @@ Deno.test("Inbox view metadata acquires only missing keys and demanded ancestry"
     "cold-ancestor",
     "cold-label",
   ]]);
+  assertEquals(selections, ["cold-selected"]);
 
   for (const id of calls[0]) indexed.set(id, metadata(id));
   await hydrateInboxViewMetadata(

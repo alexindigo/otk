@@ -31,6 +31,8 @@ import {
   taskEntityID,
 } from "@otk/protocol";
 import { presentedEntity } from "../entity-state.ts";
+import { fixtureMessagePolicy } from "../../../tests/support/message-pages.ts";
+import { fixtureRequests } from "../../../tests/support/request-wire.ts";
 /** Decision 62: rows read the project entity the server publishes. */
 const projectEntity = (directory: string, state: ProjectStatus): InboxOp => ({
   op: "entity.upsert",
@@ -744,6 +746,56 @@ function fixture(
     listReads,
   };
 }
+
+Deno.test("Digest scope sends only changed demand on each attachment", () => {
+  const f = fixture();
+  f.store.update((state) => {
+    state.list[0].capabilities = ["digests"];
+  });
+  const project = { sidecarId: "local", directory: "/p" };
+  const views: string[][] = [];
+  f.connections.get("local")!.view = (view) => views.push(view.crumbs);
+  const scopes = () =>
+    f.calls.filter((call) => (call as unknown[])[1] === "digests.scope");
+  const welcome: ServerFrame = {
+    t: "welcome",
+    protocol: 1,
+    messages: fixtureMessagePolicy,
+    requests: fixtureRequests(),
+    sidecar: {
+      version: "test",
+      build: "test",
+      instance: "test",
+      harness: { kind: "test", version: "test", url: "" },
+    },
+  };
+  try {
+    f.resources.scope(project, ["session"]);
+    f.resources.scope(project, ["session"], undefined, ["crumb"]);
+    assertEquals(views, [[], ["crumb"]]);
+    assertEquals(scopes(), [["local", "digests.scope", {
+      directory: "/p",
+      sessions: ["session"],
+    }]]);
+
+    f.resources.scope(project, ["session", "other"]);
+    f.receive("local", welcome);
+    f.resources.scope(undefined);
+    assertEquals(scopes().slice(1), [
+      ["local", "digests.scope", {
+        directory: "/p",
+        sessions: ["session", "other"],
+      }],
+      ["local", "digests.scope", {
+        directory: "/p",
+        sessions: ["session", "other"],
+      }],
+      ["local", "digests.scope", { sessions: [] }],
+    ]);
+  } finally {
+    f.resources.stop();
+  }
+});
 
 Deno.test("catalog page-ready input gates only current-folder warm-up, including project-only routes", async () => {
   const ready: (() => void)[] = [];

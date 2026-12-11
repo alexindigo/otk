@@ -390,6 +390,32 @@ async function nativeFixture(
   };
 }
 
+/** Substitute only the digest module during this bridge's Worker construction. */
+function startWithDigestCoverageHold(
+  bridge: DigestBridge,
+  owner: string,
+  sessionID: string,
+): Promise<void> {
+  const NativeWorker = globalThis.Worker;
+  const module = new URL("../../core/digest/worker.ts", import.meta.url);
+  const bootstrap = new URL(
+    "../fixtures/core/digest-coverage-hold-worker.ts",
+    import.meta.url,
+  );
+  bootstrap.searchParams.set("owner", owner);
+  bootstrap.searchParams.set("sessionID", sessionID);
+  globalThis.Worker = class extends NativeWorker {
+    constructor(specifier: string | URL, options?: WorkerOptions) {
+      super(String(specifier) === module.href ? bootstrap : specifier, options);
+    }
+  };
+  try {
+    return bridge.start();
+  } finally {
+    globalThis.Worker = NativeWorker;
+  }
+}
+
 test("@load @sessions @messages metadata demand stops newest-first at its boundary, extends older, drains high then normal then source discovery", async () => {
   const native = await nativeFixture(5, true);
   const source = native.db!;
@@ -453,15 +479,20 @@ test("@load @sessions @messages metadata demand stops newest-first at its bounda
     pressure: (value) => samples.push(value),
     diagnostic: (error) => errors.push(String(error)),
   });
+  const owner = "cursor-viewer";
+  const id = "opcv1-ses_idle0";
+  function setPageHold(pendingPage: boolean) {
+    bridge.scope(owner, { sessions: [], pendingPage });
+  }
   let derived: DatabaseSync | undefined;
   try {
     bridge.discoveryProject("/inactive", false);
-    bridge.scope("cursor-viewer", { sessions: [] });
+    // The fixture's HTTP hold does not fence direct SQLite reads.
+    setPageHold(true);
     bridge.requested();
-    await bridge.start();
+    await startWithDigestCoverageHold(bridge, owner, id);
     await bridge.projects(1, new AbortController().signal);
     const signal = new AbortController().signal;
-    const id = "opcv1-ses_idle0";
     const newest = { messageID: "msg_5", created: 6 };
     const older = { messageID: "msg_3", created: 4 };
     await bridge.transcriptMetadata(id, [], signal, undefined, newest);
@@ -478,6 +509,7 @@ test("@load @sessions @messages metadata demand stops newest-first at its bounda
         rows.every((row, index) => row === expected[index]));
     assertEquals(messages(), [], "metadata settles before coverage starts");
     bridge.requestTranscriptCoverage(id, "attention", newest);
+    setPageHold(false);
     const firstRows = ["msg_7", "msg_6", "msg_5"];
     assertEquals(await waitForRows(firstRows), firstRows);
     assertEquals(
@@ -490,6 +522,7 @@ test("@load @sessions @messages metadata demand stops newest-first at its bounda
     await bridge.transcriptMetadata(id, [], signal, undefined, older);
     assertEquals(messages(), firstRows, "metadata does not extend coverage");
     bridge.requestTranscriptCoverage(id, "attention", older);
+    setPageHold(false);
     const extendedRows = [...firstRows, "msg_4", "msg_3"];
     assertEquals(await waitForRows(extendedRows), extendedRows);
     assertEquals(
@@ -503,13 +536,14 @@ test("@load @sessions @messages metadata demand stops newest-first at its bounda
       query: "Idle 1",
       limit: 1,
     }, { owner: "normal-list", priority: "user", signal });
-    await waitFor(
-      () =>
-        publications.filter((p) => p.id === "opcv1-ses_idle0").at(-1)?.count,
-      (value) => value === 5,
+    const edge = await waitFor(
+      () => publications.findIndex((p) => p.id === id && (p.count ?? 0) >= 5),
+      (index) => index >= 0,
     );
+    assertEquals(publications[edge].count, 5);
+    assertEquals(messages(), extendedRows, "the bounded prefix is still held");
     assertEquals(samples.at(-1)?.nativeReads?.["session-discovery"] ?? 0, 0);
-    const beforeIdle = publications.length;
+    setPageHold(false);
     await waitFor(
       () => publications.filter((p) => p.ready).map((p) => p.id),
       (ids) => new Set(ids).size === 4,
@@ -518,8 +552,8 @@ test("@load @sessions @messages metadata demand stops newest-first at its bounda
       ...new Set(publications.filter((p) => p.ready).map((p) => p.id)),
     ];
     assertEquals(ready.slice(0, 2), ["opcv1-ses_idle0", "opcv1-ses_idle1"]);
-    const highChunks = publications.slice(beforeIdle).filter((p) =>
-      p.id === "opcv1-ses_idle0" && p.count !== undefined
+    const highChunks = publications.slice(edge + 1).filter((p) =>
+      p.id === id && p.count !== undefined
     );
     assertEquals(highChunks.map((p) => p.count), [7, 8]);
     await waitFor(() => samples.at(-1)?.queued, (value) => value === 0);

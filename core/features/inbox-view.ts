@@ -21,6 +21,7 @@ import type { InboxPublication } from "./inbox-publication.ts";
 type HydrateInboxKeys = (
   ids: readonly string[],
   signal?: AbortSignal,
+  selected?: string,
 ) => Promise<void>;
 
 /** Acquire genuinely missing lease metadata through the Inbox's keyed owner. */
@@ -51,7 +52,7 @@ export async function hydrateInboxViewMetadata(
   for (const key of o.labels ?? []) {
     if (!keys.has(key) && !o.index.getMetadata(key)) missing.add(key);
   }
-  if (missing.size) await o.hydrate?.([...missing], signal);
+  if (missing.size) await o.hydrate?.([...missing], signal, view.selected);
 }
 
 export function openInboxView(
@@ -253,8 +254,10 @@ export function openInboxView(
   };
   o.views.set(id, baseline);
   const stop = o.listen((frame) => {
+    // The first baseline already includes the summary prefix.
     if (
-      (frame.t === "inbox.settlement" || frame.t === "inbox.opened") &&
+      (frame.t === "inbox.settlement" || frame.t === "inbox.opened" ||
+        frame.t === "inbox.summaries") &&
       !delivered
     ) return;
     if (frame.t !== "inbox.patch") emit(frame);

@@ -23,6 +23,63 @@ import { IndexStore } from "../../../core/index/store.ts";
 import { fixture } from "../../support/config.ts";
 import { ManualClock } from "../../support/manual-clock.ts";
 
+test("An Inbox view publishes summary suffixes only after its baseline", async () => {
+  const db = new OtkDb(await fixture(), [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+  ], { busyms: 5000 });
+  const feature = new InboxFeature(
+    {
+      projects: new Projects(db),
+      tasks: new Tasks(db),
+      seen: new Seen(db),
+      finishes: new Finishes(db),
+      templates: new ProjectTemplates(db),
+    },
+    new IndexStore(),
+    "alice",
+    () => Promise.resolve([]),
+  );
+  const view = feature.open(
+    () => ({ epoch: 1, crumbs: [], rows: [] }),
+    "peer",
+    () => new Set(),
+  );
+  const summaries: Extract<ServerFrame, { t: "inbox.summaries" }>[] = [];
+  view.listen((frame) => {
+    if (frame.t === "inbox.summaries") summaries.push(frame);
+  });
+  const publish = async (count: number) => {
+    const published = Promise.withResolvers<void>();
+    const stop = feature.listen((frame) => {
+      if (frame.t === "inbox.summaries") published.resolve();
+    });
+    feature.summaries.locationForms({ "/p": count });
+    try {
+      await published.promise;
+    } finally {
+      stop();
+    }
+  };
+  try {
+    await publish(1);
+    assertEquals(summaries, []);
+    const baseline = await view.snapshot?.();
+    assert(baseline?.t === "inbox.snapshot");
+    assertEquals(baseline.inbox.summaries?.["/p"]?.locationForms, 1);
+    await publish(2);
+    assertEquals(summaries.length, 1);
+    assertEquals(summaries[0].from, baseline.summaryRevision);
+  } finally {
+    view.close?.();
+    feature.close();
+    db.close();
+  }
+});
+
 test("Scoped Inbox pages pin all three cuts during a sliced capture", async () => {
   const db = new OtkDb(await fixture(), [
     projectsMigrations,

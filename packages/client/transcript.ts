@@ -1001,7 +1001,20 @@ export function createTranscript(
     count: number;
   } | undefined;
   let controller: AbortController | undefined;
-  let attentionController: AbortController | undefined;
+  type AttentionKind = "permission" | "question";
+  type AttentionProof = {
+    abort: AbortController;
+    owner?: string;
+    supported: boolean;
+    pending: boolean;
+    retry: boolean;
+  };
+  const attentionProofs = new Map<AttentionKind, AttentionProof>();
+  const retireAttention = () => {
+    for (const proof of attentionProofs.values()) proof.abort.abort();
+    attentionProofs.clear();
+    attentionReads = undefined;
+  };
   let range: TranscriptRange | undefined;
   let readingRange: TranscriptRange | undefined;
   const visited = new Set<string>(), pins = new Map<string, number>();
@@ -1112,7 +1125,7 @@ export function createTranscript(
     fetching = false;
     inFlight = undefined;
     bridging = undefined;
-    attentionReads = undefined;
+    retireAttention();
     setState((draft) => {
       draft.loading = false;
       draft.paging = false;
@@ -1129,22 +1142,51 @@ export function createTranscript(
     clock = frame.clock;
     return true;
   };
-  const refreshAttention = () => {
+  const refreshAttention = (
+    cause: "refresh" | "bootstrap" = "refresh",
+    only?: AttentionKind,
+  ): void => {
     if (!selected || state.temperature !== "screen") return;
-    attentionController?.abort();
-    const abort = attentionController = new AbortController();
     const target = selected,
       id = generation,
       sidecar = connection(target.sidecarId);
-    const valid = () =>
-      id === generation && !abort.signal.aborted &&
-      state.temperature === "screen";
-    const attention = attentionReads = {
-      events: new Map<string, ContentOp>(),
-      bytes: 0,
-      count: 0,
-    };
-    const optional = async (kind: "permission" | "question") => {
+    const optional = async (kind: AttentionKind) => {
+      const owner = requestEntry(target.sessionID)?.owner;
+      const supported = sidecar.supports(
+        kind === "permission" ? "permissions" : "questions",
+        owner,
+      );
+      const previous = attentionProofs.get(kind);
+      if (
+        cause === "bootstrap" && previous && previous.owner === owner &&
+        previous.supported === supported
+      ) {
+        // Let the admitted read settle. A failed read still owes the recovery
+        // that this bootstrap edge would have started.
+        if (previous.pending) previous.retry = true;
+        return;
+      }
+      previous?.abort.abort();
+      const abort = new AbortController();
+      const proof: AttentionProof = {
+        abort,
+        owner,
+        supported,
+        pending: true,
+        retry: false,
+      };
+      attentionProofs.set(kind, proof);
+      const valid = () =>
+        id === generation && !abort.signal.aborted &&
+        state.temperature === "screen";
+      const attention = kind === "question"
+        ? attentionReads = {
+          events: new Map<string, ContentOp>(),
+          bytes: 0,
+          count: 0,
+        }
+        : undefined;
+      let succeeded = false;
       try {
         if (kind === "permission") {
           await sidecar.readPermissions(
@@ -1152,13 +1194,12 @@ export function createTranscript(
             requestEntry,
             abort.signal,
           );
-        } else {
-          const questions =
-            sidecar.supports("questions", requestEntry(target.sessionID)?.owner)
-              ? await sidecar.rpc.call("question.list", {
-                sessionID: target.sessionID,
-              }, abort.signal)
-              : [];
+        } else if (attention) {
+          const questions = supported
+            ? await sidecar.rpc.call("question.list", {
+              sessionID: target.sessionID,
+            }, abort.signal)
+            : [];
           if (!valid()) return;
           setState((draft) => {
             requests.replace(
@@ -1177,6 +1218,9 @@ export function createTranscript(
             draft.content = content;
           });
         }
+        // Inventory RPCs themselves fence successful reads to a ready native
+        // generation. Native loss and welcome retire the local proof below.
+        succeeded = sidecar.connected;
       } catch (error) {
         if (valid() && !isCancellation(error)) {
           setState((draft) => {
@@ -1184,13 +1228,20 @@ export function createTranscript(
           });
         }
       } finally {
-        if (kind === "question" && attentionReads === attention) {
+        if (attention && attentionReads === attention) {
           attentionReads = undefined;
+        }
+        if (attentionProofs.get(kind) === proof) {
+          if (succeeded) proof.pending = false;
+          else {
+            attentionProofs.delete(kind);
+            if (proof.retry && valid()) refreshAttention("bootstrap", kind);
+          }
         }
       }
     };
-    void optional("permission");
-    void optional("question");
+    if (!only || only === "permission") void optional("permission");
+    if (!only || only === "question") void optional("question");
   };
   type NewestCause =
     | "open"
@@ -1571,7 +1622,7 @@ export function createTranscript(
     load++;
     boundaryRead = undefined;
     controller?.abort();
-    attentionController?.abort();
+    retireAttention();
     if (selected && subscribed) {
       connection(selected.sidecarId).subscribe(selected.sessionID, false);
     }
@@ -1599,7 +1650,6 @@ export function createTranscript(
     fetching = false;
     hasBaseline = false;
     uninterruptedLive = false;
-    attentionReads = undefined;
     setState((draft) => {
       draft.selection = selection;
       draft.catalogReady = true;
@@ -1922,10 +1972,7 @@ export function createTranscript(
       } else if (previous === "cold") open(target);
       else {
         if (value === "screen") refreshAttention();
-        else {
-          attentionController?.abort();
-          attentionReads = undefined;
-        }
+        else retireAttention();
         trim();
         reserve();
       }
@@ -2075,6 +2122,11 @@ export function createTranscript(
       if (sidecarId !== target.sidecarId) return;
       if (frame.t === "harness") {
         const linked = frame.state === "connected";
+        const owner = requestEntry(target.sessionID)?.owner;
+        if (
+          (frame.target?.status ?? frame.state) !== "connected" &&
+          (!frame.target || !owner || frame.target.id === owner)
+        ) retireAttention();
         if (!linked) uninterruptedLive = false;
         if (nativeConnected !== linked) {
           nativeConnected = linked;
@@ -2164,7 +2216,7 @@ export function createTranscript(
       }
       if (view === "deleted") return;
       if (frame.t === "bootstrap.complete") {
-        refreshAttention();
+        refreshAttention("bootstrap");
         return;
       }
       if (frame.t === "transcript.invalidated") {
@@ -2192,6 +2244,7 @@ export function createTranscript(
         return;
       }
       if (frame.t === "welcome") {
+        retireAttention();
         uninterruptedLive = false;
         observedWitness = scheduledWake = undefined;
         resuming =
