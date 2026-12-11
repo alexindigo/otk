@@ -71,7 +71,7 @@ await withResources("browser transcript admission", async () => {
   }
   const app = await start(config);
   resources().defer("candidate", () => app.stop());
-  assert(!app.requests.options.registry.methods().includes("hydration.check"));
+  assert(app.requests.options.registry.methods().includes("hydration.check"));
   const base = `http://127.0.0.1:${app.server.addr.port}`;
   const legacyPage = serveLegacyPage(legacy.url, base);
   const rows = native.manifest.sessions.filter((row) =>

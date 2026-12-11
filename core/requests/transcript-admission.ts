@@ -74,6 +74,7 @@ interface Target<Lane> {
 export class TranscriptAdmission<Lane extends string> {
   #targets = new Map<string, Target<Lane>>();
   #busy = new Set<string>();
+  #holds = new Map<string, Set<() => boolean>>();
   #jobs = new Set<Promise<void>>();
   #serial = 0;
   #active = new Map<Lane, number>();
@@ -84,6 +85,39 @@ export class TranscriptAdmission<Lane extends string> {
   /** Reclassify queued heads without waiting for a permit to be released. */
   factsChanged(): void {
     this.#schedule();
+  }
+
+  /** A foreground acceptance can precede queued background without owning a slot. */
+  holdBackground(
+    connection: string,
+    signal: AbortSignal,
+    active?: () => boolean,
+  ): () => void {
+    if (signal.aborted) return () => {};
+    const holds = this.#holds.get(connection) ?? new Set<() => boolean>();
+    const held = () => active?.() ?? true;
+    this.#holds.set(connection, holds);
+    holds.add(held);
+    const release = () => {
+      if (!holds.delete(held)) return;
+      signal.removeEventListener("abort", release);
+      if (!holds.size) this.#holds.delete(connection);
+      this.#schedule();
+    };
+    signal.addEventListener("abort", release, { once: true });
+    return release;
+  }
+
+  #held(demand: TranscriptAdmissionDemand, lane: Lane): boolean {
+    const holds = this.#holds.get(demand.connection);
+    if (
+      !holds || lane === this.policy.current ||
+      this.policy.slots.some((slot) => slot.lane === lane && slot.reserved)
+    ) {
+      return false;
+    }
+    for (const active of holds) if (active()) return true;
+    return false;
   }
 
   read(
@@ -133,9 +167,14 @@ export class TranscriptAdmission<Lane extends string> {
       : target.tail?.demand.variant === demand.variant
       ? target.tail
       : undefined;
-    if (!read || read.controller.signal.aborted) {
+    if (
+      !read || read.controller.signal.aborted ||
+      read.running && this.#holds.has(demand.connection) &&
+        this.#held(demand, this.policy.classify(demand))
+    ) {
       // A replacement for an aborted body joins at the tail, not at the
-      // canceled read's position ahead of already queued cursors.
+      // canceled read's position ahead of already queued cursors. A new held
+      // consumer also queues rather than borrowing a running read's grant.
       if (read && !ordered) target.queue.delete(read.key);
       read = {
         target: key,
@@ -211,8 +250,9 @@ export class TranscriptAdmission<Lane extends string> {
     }, 0);
   }
 
-  #ready(read: Read<Lane>): boolean {
-    return !this.#busy.has(read.target) && !read.controller.signal.aborted;
+  #ready(read: Read<Lane>, lane: Lane): boolean {
+    return !this.#busy.has(read.target) && !read.controller.signal.aborted &&
+      !this.#held(read.demand, lane);
   }
 
   #pump(allLanes: boolean) {
@@ -234,12 +274,12 @@ export class TranscriptAdmission<Lane extends string> {
       for (const read of queue) {
         if ((this.#active.get(lane) ?? 0) >= capacity) break;
         // An admission callback can synchronously cancel or admit another head.
-        if (this.#ready(read)) this.#start(read, lane);
+        if (this.#ready(read, lane)) this.#start(read, lane);
       }
       // A held reserved lane cannot stall another reserved lane, but queued
       // reserved work gets first claim before more background work starts.
       if (isReserved) {
-        reservedWaiting ||= queue.some((read) => this.#ready(read));
+        reservedWaiting ||= queue.some((read) => this.#ready(read, lane));
       }
     }
   }

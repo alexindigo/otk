@@ -81,6 +81,7 @@ interface Attachment {
   ref: RequestRef;
   view?: ViewLease;
   replayed: boolean;
+  releaseAdmission?: () => void;
 }
 interface Entry {
   record: RequestRecord;
@@ -130,6 +131,8 @@ const keyOf = (principal: string, ref: RequestRef): ReceiptKey => ({
   client_id: ref.clientID,
   intent_key: ref.key,
 });
+const connectionKey = (principal: string, recipient: RequestRecipient) =>
+  JSON.stringify([principal, recipient.lease.id]);
 const terminal = (record: RequestRecord) =>
   ["succeeded", "failed", "released"].includes(record.state);
 const reloadable = (policy: Entry["policy"]) =>
@@ -174,6 +177,10 @@ export class RequestCoordinator {
   // Preserve each sender's input order before asynchronous fingerprints finish.
   // This orders admission only; execution/readiness remains independently scoped.
   #admissions = new Map<string, Promise<void>>();
+  #transcriptResumes = new WeakMap<
+    RequestRecipient,
+    { sessionID: string; release(): void }
+  >();
   // Semantic effect ordering is distinct from the yielded executing turn.
   #nativeEffects = new Map<string, Promise<void>>();
   #targets = new Map<string, Set<Entry>>();
@@ -199,8 +206,9 @@ export class RequestCoordinator {
       const view = demand.view?.();
       const { registry } = this.options;
       const session = registry.fetchIdentity(demand.sessionID);
-      if (!session) return "legacy";
       const current = view?.selected === demand.sessionID;
+      // Scheduling priority does not establish native ownership.
+      if (!session) return current ? "current" : "legacy";
       return fetchTier({
         kind: "content",
         session,
@@ -243,6 +251,45 @@ export class RequestCoordinator {
   }
   transcriptFactsChanged(): void {
     this.#transcripts.factsChanged();
+  }
+  /** The socket told its selected reader to reacquire a missing baseline. */
+  expectTranscriptResume(
+    principal: string,
+    recipient: RequestRecipient,
+    sessionID: string,
+  ): void {
+    if (this.#transcriptResumes.get(recipient)?.sessionID === sessionID) return;
+    this.cancelTranscriptResume(recipient);
+    this.#transcriptResumes.set(recipient, {
+      sessionID,
+      release: this.#holdBackground(principal, recipient),
+    });
+  }
+  cancelTranscriptResume(
+    recipient: RequestRecipient,
+    sessionID?: string,
+  ): void {
+    const pending = this.#transcriptResumes.get(recipient);
+    if (
+      !pending || sessionID !== undefined && pending.sessionID !== sessionID
+    ) {
+      return;
+    }
+    this.#transcriptResumes.delete(recipient);
+    pending.release();
+  }
+  #holdBackground(
+    principal: string,
+    recipient: RequestRecipient,
+    selectedBody?: string,
+  ): () => void {
+    return this.#transcripts.holdBackground(
+      connectionKey(principal, recipient),
+      AbortSignal.any([recipient.lease.signal, this.#shutdown.signal]),
+      selectedBody === undefined
+        ? undefined
+        : () => recipient.lease.view?.()?.selected === selectedBody,
+    );
   }
   /** Readiness is an edge from a particular harness, not a socket event. */
   wake(harnessID: string, generation: string): void {
@@ -665,11 +712,17 @@ export class RequestCoordinator {
     });
   }
   #emit(entry: Entry, event: RequestEvent): void {
-    for (const [recipient, { ref }] of entry.recipients) {
+    for (const [recipient, attachment] of entry.recipients) {
       try {
-        this.#send(recipient, { ...event, ref }, entry.record.method);
+        this.#send(
+          recipient,
+          { ...event, ref: attachment.ref },
+          entry.record.method,
+        );
       } catch {
         this.#detachEntry(entry, recipient);
+      } finally {
+        if (event.t === "request.result") this.#releaseAdmission(attachment);
       }
     }
   }
@@ -719,6 +772,7 @@ export class RequestCoordinator {
     replayed: boolean,
   ): void {
     const record = entry.record;
+    const attachment = entry.recipients.get(recipient);
     try {
       recipient.send({
         t: "request.accepted",
@@ -774,9 +828,24 @@ export class RequestCoordinator {
       }
     } catch {
       this.#detachEntry(entry, recipient);
+    } finally {
+      this.#releaseAdmission(attachment);
     }
   }
+  #releaseAdmission(attachment: Attachment | undefined): void {
+    if (!attachment) return;
+    const release = attachment.releaseAdmission;
+    attachment.releaseAdmission = undefined;
+    release?.();
+  }
   #attach(entry: Entry, recipient: RequestRecipient, attachment: Attachment) {
+    const previous = entry.recipients.get(recipient);
+    if (previous?.releaseAdmission) {
+      // A plain resume moves delivery to a new attempt, not to a new grant.
+      if (attachment.releaseAdmission) previous.releaseAdmission();
+      else attachment.releaseAdmission = previous.releaseAdmission;
+      previous.releaseAdmission = undefined;
+    }
     entry.recipients.set(recipient, attachment);
     if (!entry.work) {
       entry.lane = requestLane(entry.policy, {
@@ -791,6 +860,7 @@ export class RequestCoordinator {
     }
   }
   #detachEntry(entry: Entry, recipient: RequestRecipient): void {
+    this.#releaseAdmission(entry.recipients.get(recipient));
     entry.recipients.delete(recipient);
     if (entry.owner === recipient && recipient.lease.signal.aborted) {
       entry.ownerAbort?.abort();
@@ -954,6 +1024,7 @@ export class RequestCoordinator {
       DurableStorageRequests;
     let admission: { ready: Promise<void>; release(): void } | undefined;
     let intent: typeof admission;
+    let releaseAdmission: (() => void) | undefined;
     let failureScope: { sessionID?: string; directory?: string } | undefined;
     try {
       const policy = this.options.registry.admissionPolicy(control.method);
@@ -986,6 +1057,30 @@ export class RequestCoordinator {
           retry: "new-intent",
           facts: { reason: "This request's input exceeds the size limit." },
         });
+      }
+      const transcript = isTranscriptRead(control.method);
+      const targetSession = prepared.scope.sessionID;
+      // Transcript bodies use the reserved read lanes, not the static method
+      // list (history.messages can also be an explicit non-selected body).
+      const selectedBody = transcript && targetSession === selected
+        ? selected
+        : undefined;
+      // Independent reads must not wait while an action is admitting.
+      if (
+        !this.options.bootstrap &&
+        (transcript ? selectedBody !== undefined : lane === "foreground")
+      ) {
+        releaseAdmission = this.#holdBackground(
+          principal,
+          recipient,
+          selectedBody,
+        );
+        if (
+          selectedBody !== undefined && control.method === "session.messages"
+        ) {
+          // Hand over before yielding, so queued lower lanes never see a gap.
+          this.cancelTranscriptResume(recipient, selectedBody);
+        }
       }
       // A duplicate cannot cross lanes while its original intent is admitting.
       admission = this.#admission(JSON.stringify([
@@ -1077,7 +1172,9 @@ export class RequestCoordinator {
           ref,
           view,
           replayed: !admitted.inserted,
+          releaseAdmission,
         });
+        releaseAdmission = undefined;
       }
       if (
         !entry.work &&
@@ -1099,6 +1196,7 @@ export class RequestCoordinator {
         error: this.#failure(cause, control.method, failureScope, ref.origin),
       });
     } finally {
+      releaseAdmission?.();
       admission?.release();
       intent?.release();
     }
@@ -1383,7 +1481,7 @@ export class RequestCoordinator {
     const view = entry.view;
     const method = entry.record.method;
     const demand = {
-      connection: JSON.stringify([entry.record.principal, recipient.lease.id]),
+      connection: connectionKey(entry.record.principal, recipient),
       signal: AbortSignal.any([entry.controller.signal, ownership]),
     };
     const admit = () => {
@@ -1976,6 +2074,7 @@ export class RequestCoordinator {
     entry.result = undefined;
   }
   detach(recipient: RequestRecipient): void {
+    this.cancelTranscriptResume(recipient);
     for (const owners of this.#leases.values()) owners.get(recipient)?.close();
     for (const entry of this.#entries.values()) {
       this.#detachEntry(entry, recipient);

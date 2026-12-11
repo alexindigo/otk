@@ -701,6 +701,7 @@ export class Connections {
     const settle = () => {
       if (controller.signal.aborted || c.view.pageSettled) return;
       c.view = { ...c.view, pageSettled: true };
+      this.requests.coordinator.cancelTranscriptResume(recipient);
       changed();
     };
     const lease = {
@@ -955,7 +956,10 @@ export class Connections {
           // The keyed owner may replay startup misses after prepareView settles.
           viewPreparation?.abort();
           this.index.flush();
-          if (next.selected !== c.view.selected) selectionGeneration++;
+          if (next.selected !== c.view.selected) {
+            selectionGeneration++;
+            this.requests.coordinator.cancelTranscriptResume(recipient);
+          }
           c.view = {
             ...next,
             pageSettled: next.selected === c.view.selected &&
@@ -968,6 +972,9 @@ export class Connections {
         } else if (frame.t === "subscribe" || frame.t === "unsubscribe") {
           const id = sessionID(raw)!;
           this.requests.requested?.();
+          if (frame.t === "unsubscribe") {
+            this.requests.coordinator.cancelTranscriptResume(recipient, id);
+          }
           let resumed = false;
           if (
             frame.t === "subscribe" && raw.from !== undefined &&
@@ -977,6 +984,15 @@ export class Connections {
             const delta = from &&
               this.#bound.get(id)?.resumeTranscript?.(id, from);
             resumed = delta !== undefined;
+            if (resumed) {
+              this.requests.coordinator.cancelTranscriptResume(recipient, id);
+            } else if (from && id === c.view.selected && !c.view.pageSettled) {
+              this.requests.coordinator.expectTranscriptResume(
+                principal,
+                recipient,
+                id,
+              );
+            }
             // Use one synchronous cut: no newer publication can overtake this
             // acknowledgement on the newly attached socket.
             this.#send(c, {

@@ -7,13 +7,17 @@ import { assert, assertEquals } from "@std/assert";
 import { createIndex, InboxReceiver } from "@otk/client";
 import type { Harness } from "@otk/harness";
 import {
+  canonicalRequest,
   INBOX_PACKET_BYTES,
   isInboxBulk,
   parseHydrationCheck,
   PROTOCOL_VERSION,
+  requestFingerprint,
+  type RequestRef,
   type RpcResult,
   type ServerFrame,
   type SessionMetadata,
+  transcriptPosition,
 } from "@otk/protocol";
 import { OtkDb, Prefs, prefsMigrations, requestsMigrations } from "@otk/store";
 import { requestServices } from "../../support/core-request-services.ts";
@@ -31,6 +35,7 @@ import {
   Connections,
   IndexStore,
   prefsOptions,
+  registerSessions,
   RpcRegistry,
 } from "../../../core/mod.ts";
 import { bounded, test } from "../../support/resources.ts";
@@ -161,6 +166,9 @@ function attachPeer(connections: Connections) {
   return {
     frames,
     closes,
+    disconnect() {
+      socket.close(1000);
+    },
     buffered(value: number) {
       buffered = value;
     },
@@ -824,6 +832,176 @@ test("unavailable project order cannot interrupt a broadcast and retries the sam
       "bootstrap.complete",
     ]);
   } finally {
+    await f.close();
+  }
+});
+
+test("a selected transcript resume miss accepts the refill before replayed and fresh background reads", async () => {
+  const sessions = {
+    selected: metadata.id,
+    replay: "tstv1-replay",
+    before: "tstv1-before",
+    after: "tstv1-after",
+  };
+  const canonical = Object.values(sessions).map((sessionID) =>
+    canonicalRequest({ sessionID })
+  ).concat(canonicalRequest({ ids: [] }));
+  // Resolve all other fingerprints without introducing competing async I/O.
+  const fingerprints = new Map(
+    await Promise.all(
+      canonical.map(async (key) =>
+        [key, await requestFingerprint(key)] as const
+      ),
+    ),
+  );
+  const fingerprintStarted = Promise.withResolvers<void>();
+  const selectedFingerprint = Promise.withResolvers<string>();
+  const selectedInput = canonicalRequest({ sessionID: sessions.selected });
+  const fingerprinted = new Set<string>();
+  let holdSelected = false;
+  const f = await connectionFixture(); // No replay source is bound.
+  const coordinator = f.connections.requests.coordinator;
+  const clientID = crypto.randomUUID();
+  const refFor = (window: string): RequestRef => ({
+    id: crypto.randomUUID(),
+    key: crypto.randomUUID(),
+    clientID,
+    window,
+  });
+  const hello = {
+    t: "hello",
+    protocol: PROTOCOL_VERSION,
+    transcriptResume: true,
+  };
+  async function open(peer: ReturnType<typeof attachPeer>) {
+    await peer.send(hello);
+    const welcome = await peer.waitFrame((frame) => frame.t === "welcome");
+    assert(welcome.t === "welcome" && welcome.transcriptResume === true);
+    return welcome.requests.window.id;
+  }
+  function messages(ref: RequestRef, sessionID: string) {
+    return {
+      t: "request",
+      ref,
+      method: "session.messages",
+      params: { sessionID },
+    };
+  }
+  async function settled(peer: ReturnType<typeof attachPeer>, ref: RequestRef) {
+    const frame = await peer.waitFrame((frame) =>
+      (frame.t === "request.result" || frame.t === "request.rejected") &&
+      frame.ref.key === ref.key
+    );
+    assert(
+      frame.t === "request.result" && frame.outcome.ok,
+      JSON.stringify(frame),
+    );
+    return frame.outcome.result;
+  }
+  try {
+    registerSessions(f.rpc, f.rpc.context.harness);
+    coordinator.options.fingerprint = (input) => {
+      if (holdSelected) fingerprinted.add(input);
+      if (holdSelected && input === selectedInput) {
+        fingerprintStarted.resolve();
+        return selectedFingerprint.promise;
+      }
+      return Promise.resolve(fingerprints.get(input)!);
+    };
+    f.index.upsertMetadata(metadata);
+    const window = await open(f);
+    await f.send({ t: "subscribe", sessionID: sessions.selected });
+    const initial = refFor(window);
+    await f.send(messages(initial, sessions.selected));
+    const from = transcriptPosition(await settled(f, initial));
+    assert(from, "the first socket supplied a valid transcript position");
+
+    const replay = refFor(window);
+    await f.send(messages(replay, sessions.replay));
+    f.disconnect();
+    await coordinator.idle();
+    assertEquals(f.closes, [1000]);
+    assertEquals(
+      f.frames.filter((frame) =>
+        frame.t === "request.accepted" && frame.ref.key === replay.key
+      ),
+      [],
+    );
+
+    const marker = f.attach();
+    const markerRef = refFor(await open(marker));
+    const next = f.attach();
+    const nextWindow = await open(next);
+    await next.send({ t: "subscribe", sessionID: sessions.selected, from });
+    assertEquals(
+      await next.waitFrame((frame) => frame.t === "transcript.resume"),
+      { t: "transcript.resume", sessionID: sessions.selected },
+    );
+
+    const selected = refFor(nextWindow);
+    const before = refFor(nextWindow);
+    const after = refFor(nextWindow);
+    holdSelected = true;
+    const resuming = next.send({
+      t: "request.resume",
+      items: [{ ref: replay, after: 0 }],
+    });
+    const sentBefore = next.send(messages(before, sessions.before));
+    const refilling = next.send(messages(selected, sessions.selected));
+    await bounded(
+      "selected refill reaches fingerprint",
+      fingerprintStarted.promise,
+    );
+    const sentAfter = next.send(messages(after, sessions.after));
+
+    // This unrelated peer's metadata read takes a real admission turn without
+    // needing the replacement socket's potentially blocked transcript queue.
+    await marker.send({
+      t: "request",
+      ref: markerRef,
+      method: "sessions.identities",
+      params: { ids: [] },
+    });
+    assertEquals(await settled(marker, markerRef), []);
+    assert(fingerprinted.has(canonicalRequest({ sessionID: sessions.before })));
+    assert(fingerprinted.has(canonicalRequest({ sessionID: sessions.after })));
+    selectedFingerprint.resolve(fingerprints.get(selectedInput)!);
+    await bounded(
+      "replacement request ingress",
+      Promise.all([
+        resuming,
+        sentBefore,
+        refilling,
+        sentAfter,
+      ]),
+    );
+
+    const expected = [
+      { ref: selected, replayed: false, sessionID: sessions.selected },
+      { ref: replay, replayed: true, sessionID: sessions.replay },
+      { ref: before, replayed: false, sessionID: sessions.before },
+      { ref: after, replayed: false, sessionID: sessions.after },
+    ];
+    await Promise.all(expected.map(async ({ ref, sessionID }) => {
+      const result = await settled(next, ref) as RpcResult<"session.messages">;
+      assert("sessionID" in result, JSON.stringify(result));
+      assertEquals(result.sessionID, sessionID);
+    }));
+    assertEquals(next.closes, []);
+    assertEquals(
+      next.frames.filter((frame) => frame.t === "request.rejected"),
+      [],
+    );
+    assertEquals(
+      next.frames.flatMap((frame) =>
+        frame.t === "request.accepted"
+          ? [{ ref: frame.ref, replayed: frame.replayed }]
+          : []
+      ),
+      expected.map(({ ref, replayed }) => ({ ref, replayed })),
+    );
+  } finally {
+    selectedFingerprint.resolve(fingerprints.get(selectedInput)!);
     await f.close();
   }
 });
