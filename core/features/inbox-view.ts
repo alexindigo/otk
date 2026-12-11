@@ -189,6 +189,17 @@ export function openInboxView(
   const emit = (frame: ServerFrame) => {
     for (const listener of listeners) listener(frame);
   };
+  const emitSelected = (scope: ViewLease) => {
+    if (!scope.selected) return;
+    emit({
+      t: "inbox.selectedEntity",
+      epoch: scope.epoch,
+      generation: o.generation(),
+      entityRevision: o.entityRevision(),
+      sessionID: scope.selected,
+      value: sessionForView(scope.selected, scope.selected) ?? null,
+    });
+  };
   const emitOps = (ops: InboxOp[], admitted = false) => {
     if (!ops.length) return;
     const from = revision;
@@ -289,6 +300,7 @@ export function openInboxView(
           value.op === "entity.remove" && value.key.startsWith("task:")
         ))
     ) sessions.add(scope.selected);
+    if (scope.selected && sessions.has(scope.selected)) emitSelected(scope);
     // Task projection can scan the scope's catalog, so it runs only when a
     // task itself changed, never for every publication.
     emitOps([
@@ -419,7 +431,11 @@ export function openInboxView(
       const epoch = view().epoch;
       await hydrate(signal);
       signal.throwIfAborted();
-      if (view().epoch === epoch) publish(o.socketSnapshot(baseline()));
+      if (view().epoch === epoch) {
+        const value = baseline();
+        emitSelected(view());
+        publish(o.socketSnapshot(value));
+      }
     },
     listen: (listener) => {
       listeners.add(listener);

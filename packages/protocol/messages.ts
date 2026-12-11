@@ -150,6 +150,15 @@ type ServerMessage =
   | { t: "prefs"; prefs: Preferences; layoutCommits?: ShellLayoutCommits }
   | ({ t: "inbox.snapshot" } & InboxBaseline)
   | { t: "inbox.fragment"; inboxCredit: number; data: string; last: boolean }
+  /** The selected entity's owner publication is independent of Inbox credit. */
+  | {
+    t: "inbox.selectedEntity";
+    epoch: number;
+    generation: string;
+    entityRevision: number;
+    sessionID: string;
+    value: import("./entity-state.ts").EntityState | null;
+  }
   | {
     t: "inbox.opened";
     generation: string;

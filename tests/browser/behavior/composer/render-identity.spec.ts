@@ -740,6 +740,7 @@ async function eventMatrix(
     const kind of [
       "welcome",
       "view.ready",
+      "inbox.selectedEntity",
       "load.chunk",
       "prefs",
       "request.accepted",
@@ -1140,6 +1141,7 @@ async function eventMatrix(
     "index.snapshot": true,
     "inbox.fragment": true,
     "inbox.patch": true,
+    "inbox.selectedEntity": true,
     "inbox.snapshot": true,
     "inbox.summaries": true,
     "inbox.opened": true,

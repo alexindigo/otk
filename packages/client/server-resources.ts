@@ -1066,6 +1066,9 @@ export function createServerResources(o: {
       directory: base.directory,
       directories: base.directories,
       context: [...context.values()],
+      get membershipPending() {
+        return inbox(p.sidecarId).projectTasks(base.directory) === undefined;
+      },
       get entries() {
         return base.entries;
       },

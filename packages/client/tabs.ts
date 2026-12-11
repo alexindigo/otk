@@ -112,6 +112,7 @@ export interface TabInput {
   /** Deprecated standalone input, not a membership preference. */
   followParent?: boolean;
   taskActivity?: Readonly<Record<string, InboxStatus>>;
+  membershipPending?: boolean;
   entities?: EntityStateStore;
   inbox: InboxSnapshot;
 }
@@ -136,6 +137,7 @@ export interface TabState {
   revision: number;
 }
 export interface ClientTabs {
+  membershipPending(): boolean;
   trail(): TrailModel;
   taskNavigation(): TaskNavigationView;
   sessionTitle(id: string): string;
@@ -553,6 +555,10 @@ export function createTabs(
   }
   const model: ClientTabs = {
     state,
+    membershipPending() {
+      void store.state.revision;
+      return input.membershipPending === true;
+    },
     entities,
     taskNavigation,
     sessionTitle(id) {

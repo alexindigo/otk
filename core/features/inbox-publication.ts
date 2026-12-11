@@ -12,6 +12,7 @@ import type {
   SessionSettlement,
   TaskRecord,
 } from "@otk/protocol";
+import { inboxSnapshotRecord } from "@otk/protocol";
 
 export interface InboxPublication {
   value: InboxOp;
@@ -157,7 +158,7 @@ export class InboxPublisher {
       ),
       pathTemplates: [...this.o.templates()],
       discovered: [...this.o.discovered()],
-      summaries: Object.fromEntries(maps.summaries),
+      summaries: inboxSnapshotRecord(maps.summaries),
       ...(discoveryError ? { discoveryError } : {}),
     }));
   }
@@ -287,13 +288,13 @@ export class InboxPublisher {
           tasks: [...maps.tasks.values()].sort((a, b) =>
             a.order - b.order || a.id.localeCompare(b.id)
           ),
-          seen: Object.fromEntries(maps.seen),
-          finishes: Object.fromEntries(maps.finishes),
+          seen: inboxSnapshotRecord(maps.seen),
+          finishes: inboxSnapshotRecord(maps.finishes),
 
-          entities: Object.fromEntries(maps.entities),
+          entities: inboxSnapshotRecord(maps.entities),
           pathTemplates: [...this.o.templates()],
           discovered: [...this.o.discovered()],
-          summaries: Object.fromEntries(maps.summaries),
+          summaries: inboxSnapshotRecord(maps.summaries),
           ...(this.o.discoveryError()
             ? { discoveryError: this.o.discoveryError() }
             : {}),

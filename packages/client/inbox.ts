@@ -4,10 +4,11 @@ import {
   createEntityStateStore,
   type EntityStateStore,
 } from "./entity-state.ts";
-import { entityKey, FailureCause } from "@otk/protocol";
+import { entityKey, FailureCause, inboxSnapshotRecord } from "@otk/protocol";
 import type {
   AcknowledgedSessions,
   AcknowledgeScope,
+  EntityState,
   InboxBaseline,
   InboxOp,
   InboxSnapshot,
@@ -46,6 +47,42 @@ function inboxRecords<T>(
     Object.entries(incoming),
     ([key]) => key,
   ));
+}
+
+/** Keep keyed updates cheap; take the canonical order only when serializing. */
+function serializableInbox(snapshot: InboxSnapshot): InboxSnapshot {
+  return Object.defineProperty(snapshot, "toJSON", {
+    value: () => {
+      const ordered = { ...snapshot };
+      const record = <T>(values: Record<string, T>) =>
+        inboxSnapshotRecord(Object.entries(values));
+      ordered.seen = record(snapshot.seen);
+      ordered.finishes = record(snapshot.finishes);
+      if (snapshot.entities) ordered.entities = record(snapshot.entities);
+      if (snapshot.summaries) ordered.summaries = record(snapshot.summaries);
+      if (snapshot.supervision) {
+        ordered.supervision = record(snapshot.supervision);
+      }
+      return ordered;
+    },
+  });
+}
+
+/** The interactive receipt advances the selected turn, not the work list
+ * whose helper rows and termination actions publish together on Inbox credit. */
+function withCreditedWorkList(
+  selected: EntityState | null,
+  credited: EntityState | null | undefined,
+): EntityState | null {
+  const liveWork = credited?.evidence?.liveWork;
+  if (!selected?.evidence || selected.evidence.liveWork === liveWork) {
+    return selected;
+  }
+  const { liveWork: _selectedList, ...evidence } = selected.evidence;
+  return {
+    ...selected,
+    evidence: { ...evidence, ...(liveWork && { liveWork }) },
+  };
 }
 
 /** Wait for the consumer's authoritative replica, not merely the write receipt. */
@@ -444,13 +481,13 @@ export function createInbox(
   // publishes a dependency clock; deferred binding cannot govern reduced facts.
   const current: InboxState = {
     ready: false,
-    inbox: {
+    inbox: serializableInbox({
       projects: [],
       tasks: [],
       seen: {},
       finishes: {},
       pathTemplates: [],
-    },
+    }),
   };
   const clock = factory({ revision: 0 });
   const taskAnswers = new Map<string, TaskRecord[]>();
@@ -573,11 +610,13 @@ export function createInbox(
     string,
     {
       revision: number;
-      value: NonNullable<InboxSnapshot["entities"]>[string] | null;
+      value: EntityState | null;
+      selected?: true;
     }
   >();
   const entityVersions = new Map<string, number>();
   let baselineEntityVersion = -1;
+  let selectedGeneration: string | undefined;
   function paintEntity(
     key: string,
     value: NonNullable<InboxSnapshot["entities"]>[string] | null,
@@ -615,6 +654,10 @@ export function createInbox(
         (value.summaryRevision ?? 0) < summaryRevision)
     ) return;
     const previous = current.inbox, ready = current.ready, scope = taskScope;
+    if (selectedGeneration && selectedGeneration !== value.generation) {
+      entityReceipts.clear();
+    }
+    selectedGeneration = value.generation;
     if (settlementGeneration !== value.generation) settlementRevision = 0;
     settlementGeneration = value.generation;
     generation = value.generation;
@@ -651,14 +694,21 @@ export function createInbox(
         : {}),
     };
     setDiscoveryFailure(next, next.discoveryFailure);
-    current.inbox = next;
+    current.inbox = serializableInbox(next);
     for (const [id, receipt] of taskReceipts) {
       if (receipt.revision <= taskRevision) taskReceipts.delete(id);
       else paintTask(receipt.task);
     }
     for (const [key, receipt] of entityReceipts) {
       if (receipt.revision <= baselineEntityVersion) entityReceipts.delete(key);
-      else paintEntity(key, receipt.value);
+      else {
+        paintEntity(
+          key,
+          receipt.selected
+            ? withCreditedWorkList(receipt.value, next.entities?.[key])
+            : receipt.value,
+        );
+      }
     }
     const equal = equalRecordContent(previous, current.inbox);
     if (equal) current.inbox = previous;
@@ -816,23 +866,65 @@ export function createInbox(
     apply(current.inbox, { op: "task.upsert", task });
     return true;
   };
+  const paintEntityReceipt = (
+    key: string,
+    value: EntityState | null,
+    revision: number,
+    selected?: true,
+  ): boolean => {
+    if (
+      revision <= Math.max(
+        baselineEntityVersion,
+        entityVersions.get(key) ?? -1,
+        entityReceipts.get(key)?.revision ?? -1,
+      )
+    ) return false;
+    entityReceipts.set(key, { revision, value, selected });
+    return paintEntity(
+      key,
+      selected
+        ? withCreditedWorkList(value, current.inbox.entities?.[key])
+        : value,
+    );
+  };
+  const selectedEntity = (
+    frame: Extract<ServerFrame, { t: "inbox.selectedEntity" }>,
+  ): void => {
+    if (
+      frame.epoch !== currentEpoch?.() ||
+      (generation ?? selectedGeneration ?? frame.generation) !==
+        frame.generation
+    ) return;
+    selectedGeneration = frame.generation;
+    const key = entityKey("session", frame.sessionID);
+    const changed = paintEntityReceipt(
+      key,
+      frame.value,
+      frame.entityRevision,
+      true,
+    );
+    if (changed) {
+      advance();
+      entityStates.observe([key], "historical");
+      publish({
+        baseline: false,
+        entities: [key],
+        projects: [],
+        sessions: [],
+        tasks: false,
+        discovery: false,
+      });
+    }
+  };
   return {
     taskProjection(facts) {
       if (facts.generation !== generation) return false;
       let changed = false;
       const entities: string[] = [];
       for (const { key, value } of facts.entities) {
-        if (
-          facts.entityRevision <=
-            Math.max(
-              baselineEntityVersion,
-              entityVersions.get(key) ?? -1,
-              entityReceipts.get(key)?.revision ?? -1,
-            )
-        ) continue;
-        const updated = paintEntity(key, value);
-        entityReceipts.set(key, { revision: facts.entityRevision, value });
-        if (updated) entities.push(key);
+        if (paintEntityReceipt(key, value, facts.entityRevision)) {
+          entities.push(key);
+        }
       }
       for (const task of facts.tasks) {
         if (
@@ -942,12 +1034,15 @@ export function createInbox(
         entityReceipts.clear();
         entityVersions.clear();
         baselineEntityVersion = -1;
+        selectedGeneration = undefined;
         summaryRevision = 0;
         settlementGeneration = undefined;
         settlementRevision = 0;
         recovering = undefined;
         observed = undefined;
         observedSummary = undefined;
+      } else if (frame.t === "inbox.selectedEntity") {
+        selectedEntity(frame);
       } else if (frame.t === "inbox.snapshot") {
         baseline(frame);
         if (
@@ -1054,7 +1149,19 @@ export function createInbox(
               ? entityKey(op.value.kind, op.value.id)
               : op.key;
             const stamp = frame.entityRevision ?? -1;
-            if ((entityReceipts.get(key)?.revision ?? -1) > stamp) continue;
+            const receipt = entityReceipts.get(key);
+            if (receipt && receipt.revision > stamp) {
+              if (
+                receipt.selected && paintEntity(
+                  key,
+                  withCreditedWorkList(
+                    receipt.value,
+                    op.op === "entity.upsert" ? op.value : null,
+                  ),
+                )
+              ) content.push(op);
+              continue;
+            }
             entityReceipts.delete(key);
             entityVersions.set(key, stamp);
             refreshEntityLink = entityStates.isStale;

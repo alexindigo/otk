@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import type { ServerFrame } from "@otk/protocol";
+import type { EntityState, ServerFrame } from "@otk/protocol";
 import { InboxPublisher } from "../../../core/features/inbox-publication.ts";
 
 function inboxFixture() {
@@ -68,4 +68,32 @@ Deno.test("live Inbox listeners receive one immutable frame per publication", ()
   assert(frames[0] === frames[1]);
   assert(frames[0].t === "inbox.patch");
   assert(Object.isFrozen(frames[0].ops[0]));
+});
+
+Deno.test("Inbox snapshots with the same facts have identical bytes in either insertion order", async () => {
+  const left = inboxFixture(), right = inboxFixture();
+  for (
+    const [fixture, ids] of [[left, ["b", "a"]], [right, ["a", "b"]]] as const
+  ) {
+    for (const id of ids) {
+      const entity: EntityState = {
+        kind: "session",
+        id,
+        state: "none",
+        previous: "none",
+        counts: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+      };
+      fixture.maps.entities.set(`session:${id}`, entity);
+      fixture.maps.seen.set(id, 20);
+      fixture.maps.finishes.set(id, 10);
+    }
+  }
+  const a = await left.publisher.baseline();
+  const b = await right.publisher.baseline();
+  assertEquals(JSON.stringify(a.inbox), JSON.stringify(b.inbox));
+  // Use one publisher so the transport generation and shared cache agree.
+  assertEquals(
+    left.publisher.socketSnapshot({ ...a, inbox: a.inbox }).join(""),
+    left.publisher.socketSnapshot({ ...a, inbox: b.inbox }).join(""),
+  );
 });

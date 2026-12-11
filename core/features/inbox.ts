@@ -16,6 +16,7 @@ import {
   type HydrationScope,
   type InboxBaseline,
   type InboxSnapshot,
+  inboxSnapshotRecord,
   type IndexEntry,
   type IndexMetadata,
   isCancellation,
@@ -2560,7 +2561,7 @@ export class InboxFeature implements FrameSource {
       ].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id)).map((
         t,
       ) => ({ ...t, sessions: [...t.sessions] })),
-      seen: Object.fromEntries(
+      seen: inboxSnapshotRecord(
         leased
           ? [...leased].flatMap((id) => {
             const time = this.#seen.get(this.user)?.get(id);
@@ -2568,7 +2569,7 @@ export class InboxFeature implements FrameSource {
           })
           : this.#seen.get(this.user) ?? [],
       ),
-      finishes: Object.fromEntries(
+      finishes: inboxSnapshotRecord(
         leased
           ? [...leased].flatMap((id) => {
             const time = this.#finishes.get(id);
@@ -2577,7 +2578,7 @@ export class InboxFeature implements FrameSource {
           : this.#finishes,
       ),
       // Aggregates and retained sessions share the view's revision fence.
-      entities: Object.fromEntries(
+      entities: inboxSnapshotRecord(
         leased
           ? [
             ...[

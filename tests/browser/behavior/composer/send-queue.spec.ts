@@ -1228,8 +1228,13 @@ test("composer.native-client-wins-idle-handoff", tags, async ({
   isolatedState: state,
   page,
 }) => {
-  // The same native-work evidence can arrive in an Inbox baseline.
+  // Hold the logical work fact, regardless of the Inbox delivery lane.
   function hasSessionNativeWorkPatch(frame: ServerFrame, sessionID: string) {
+    if (frame.t === "inbox.selectedEntity") {
+      return frame.sessionID === sessionID &&
+        frame.value?.evidence?.work === true &&
+        frame.value.evidence.nativeRun === true;
+    }
     if (frame.t !== "inbox.snapshot") {
       return hasNativeWorkInPatch(frame, sessionID);
     }

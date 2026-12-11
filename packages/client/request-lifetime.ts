@@ -155,6 +155,7 @@ type PermissionAttempt = {
   count: number;
   bytes: number;
   routingChanged: boolean;
+  expected: Map<string, readonly string[]>;
 };
 type PermissionRead = {
   source: PermissionSource;
@@ -374,6 +375,7 @@ export class RequestLifetimes {
       count: 0,
       bytes: 0,
       routingChanged: false,
+      expected: new Map<string, readonly string[]>(),
     } satisfies PermissionAttempt;
     const { controller, events } = attempt;
     const { entry, load } = read.source;
@@ -385,8 +387,9 @@ export class RequestLifetimes {
         const loaded = await load(controller.signal);
         if (!current()) return;
         this.#atomic(() => {
-          const rows = loaded.filter((row) =>
-            !this.#newerPermissionOwner(row, attempt.liveRevision)
+          const rows = this.#reconcilePermissionInventory(
+            loaded,
+            attempt.liveRevision,
           );
           const inventorySessions = new Map(
             rows.map(({ id, sessionID }) => [id, sessionID]),
@@ -409,10 +412,17 @@ export class RequestLifetimes {
             live,
           );
           const inventory = this.permissions(scope, entry);
-          // A read begun before a route change cannot prove completeness.
-          if (inventory.length && !attempt.routingChanged) {
+          const ids = new Set(inventory.map((r) => r.id));
+          // An ancestry change may expose unobserved descendants. A fresh key
+          // publication alone does not invalidate an inventory that covers it.
+          if (
+            ids.size && !attempt.routingChanged &&
+            [...attempt.expected.values()].every((keys) =>
+              keys.every((id) => ids.has(id))
+            )
+          ) {
             this.#permissionScopes.set(scope, {
-              ids: new Set(inventory.map((r) => r.id)),
+              ids,
               source: read.source,
             });
           }
@@ -430,10 +440,24 @@ export class RequestLifetimes {
       }
     })();
   }
-  #newerPermissionOwner(row: PermissionRequest, liveRevision: number): boolean {
-    const owner = this.get("permission", row.id);
-    return !!owner && owner.sessionID !== row.sessionID &&
-      (this.#permissionLiveOwnership.get(owner) ?? 0) > liveRevision;
+  #reconcilePermissionInventory(
+    rows: readonly PermissionRequest[],
+    liveRevision: number,
+  ): PermissionRequest[] {
+    return rows.flatMap((row) => {
+      const live = this.get("permission", row.id);
+      if (
+        !live || (this.#permissionLiveOwnership.get(live) ?? 0) <= liveRevision
+      ) {
+        return [row];
+      }
+      // A scoped answer can prove ancestry before index credit reaches it.
+      // Keep that routing proof, but never rewind the live body or owner.
+      return live.sessionID === row.sessionID && live.state === "pending" &&
+          live.permission
+        ? [live.permission]
+        : [];
+    });
   }
   #abortPermissionRead(scope: string, read: PermissionRead): void {
     this.#permissionReads.delete(scope);
@@ -463,6 +487,21 @@ export class RequestLifetimes {
       }
     }
   }
+  #journalPermission(
+    read: PermissionRead,
+    id: string,
+    op: PermissionOp,
+  ): boolean {
+    const attempt = read.attempt!;
+    const { budget } = read.source;
+    attempt.bytes += JSON.stringify(op).length * 2;
+    if (
+      !budget || ++attempt.count > budget.replayops ||
+      attempt.bytes > budget.replaybytes
+    ) return false;
+    attempt.events.set(id, op);
+    return true;
+  }
   /** New routing facts invalidate coverage before notification consumers run. */
   observePermissionScopes(change: EntryChanges, entry: SessionLookup): void {
     const previousEntries = new Map(
@@ -484,25 +523,43 @@ export class RequestLifetimes {
       row.state === "pending" && row.permission ? [row.permission] : []
     );
     const recover = new Map<string, PermissionSource>();
+    const overflow = new Map<string, PermissionSource>();
     for (const [scope, read] of this.#permissionReads) {
       const attempt = read.attempt!;
-      if (
-        relevant.some(({ id }) =>
-          belongsToSession(id, scope, beforeEntry) ||
-          belongsToSession(id, scope, read.source.entry)
-        )
-      ) attempt.routingChanged = true;
-      if (
-        pending.some((request) =>
-          !attempt.events.has(request.id) &&
-          this.#entersPermissionScope(
-            request,
-            scope,
-            beforeEntry,
-            read.source.entry,
-          )
-        )
-      ) recover.set(scope, read.source);
+      for (const { id, after } of relevant) {
+        const before = belongsToSession(id, scope, beforeEntry);
+        const included = belongsToSession(id, scope, read.source.entry);
+        if (before !== included) attempt.routingChanged = true;
+        const route = included ? permissionRouting(after) : undefined;
+        if (route?.fresh) attempt.expected.set(id, route.keys);
+        else attempt.expected.delete(id);
+      }
+      for (const request of pending) {
+        if (attempt.events.has(request.id)) continue;
+        const before = this.#permissionRoute(request, scope, beforeEntry);
+        if (
+          before === "in" ||
+          !this.#permissionInScope(request, scope, read.source.entry)
+        ) continue;
+        const row = this.get("permission", request.id)!;
+        if (
+          before === "unknown" &&
+          (this.#permissionLiveOwnership.get(row) ?? 0) > attempt.liveRevision
+        ) {
+          if (
+            !this.#journalPermission(read, request.id, {
+              op: "permission.upsert",
+              request,
+            })
+          ) {
+            overflow.set(scope, read.source);
+            break;
+          }
+        } else {
+          recover.set(scope, read.source);
+          break;
+        }
+      }
     }
     for (const [scope, { ids, source }] of this.#permissionScopes) {
       if (
@@ -531,6 +588,9 @@ export class RequestLifetimes {
     this.#atomic(() => {
       for (const [scope, source] of recover) {
         this.#recoverPermissionScope(scope, source);
+      }
+      for (const [scope, source] of overflow) {
+        this.#recoverPermissionScope(scope, source, true);
       }
     });
   }
@@ -570,10 +630,9 @@ export class RequestLifetimes {
         const previous = this.get("permission", id)?.permission;
         const moved = op.op === "permission.upsert" && previous &&
           previous.sessionID !== op.request.sessionID;
-        let bytes: number | undefined;
         for (const [scope, read] of this.#permissionReads) {
           const attempt = read.attempt!;
-          const { entry, budget } = read.source;
+          const { entry } = read.source;
           if (
             moved && op.op === "permission.upsert" &&
             this.#permissionInScope(previous, scope, entry) &&
@@ -586,16 +645,13 @@ export class RequestLifetimes {
           }
           if (
             op.op === "permission.upsert"
-              ? this.#permissionRoute(op.request, scope, entry) === "outside"
+              ? !this.#permissionInScope(op.request, scope, entry)
               : !attempt.events.has(id) &&
                 !this.#permissionScopes.get(scope)?.ids.has(id)
           ) continue;
-          attempt.bytes += bytes ??= JSON.stringify(op).length * 2;
-          if (
-            !budget || ++attempt.count > budget.replayops ||
-            attempt.bytes > budget.replaybytes
-          ) overflow.set(scope, read.source);
-          else attempt.events.set(id, op);
+          if (!this.#journalPermission(read, id, op)) {
+            overflow.set(scope, read.source);
+          }
         }
         if (op.op === "permission.upsert") {
           if (moved) this.#retirePermissionScopes(id);

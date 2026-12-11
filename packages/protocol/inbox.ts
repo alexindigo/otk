@@ -335,6 +335,15 @@ export interface InboxSnapshot {
   /** Per-user single state model, keyed by entityKey(kind, id). */
   entities?: Record<string, EntityState>;
 }
+
+/** Inbox map order is a wire property, never a mutation or delivery order. */
+export function inboxSnapshotRecord<T>(
+  entries: Iterable<readonly [string, T]>,
+): Record<string, T> {
+  return Object.fromEntries(
+    [...entries].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0),
+  );
+}
 export interface InboxVersion {
   generation: string;
   revision: number;

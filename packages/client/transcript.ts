@@ -764,6 +764,11 @@ export function createTranscript(
       });
     }
   };
+  const workKey = entities && entityKey("session", target.sessionID);
+  const syncWork = () =>
+    projection.busy(
+      !!workKey && !!entities && sessionRunning(entities, workKey),
+    );
   let updating = false;
   const setState = (change: (draft: TranscriptState) => void) => {
     // Applying a page's attention events can synchronously notify this owner.
@@ -775,6 +780,7 @@ export function createTranscript(
     } finally {
       updating = false;
     }
+    syncWork();
     state.messageIDs = projection.state.messageIDs;
     state.messagesByID = projection.state.messagesByID;
     state.replyIDs = projection.state.replyIDs;
@@ -1574,10 +1580,6 @@ export function createTranscript(
     const deleted = selection &&
       entry(selection.sidecarId, selection.sessionID);
     const nextView = deleted?.deleted ? "deleted" : "content";
-    projection.busy(
-      !!entities &&
-        sessionRunning(entities, entityKey("session", target.sessionID)),
-    );
     view = nextView;
     completed.clear();
     liveCompleted.clear();
@@ -2143,10 +2145,7 @@ export function createTranscript(
       }
       if (indexed) {
         requests.retireSessions((id) => !!entry(sidecarId, id)?.deleted);
-        const busyChanged = projection.busy(
-          !!entities &&
-            sessionRunning(entities, entityKey("session", target.sessionID)),
-        );
+        const busyChanged = syncWork();
         if (projection.helpers(helper) || busyChanged) {
           setState((draft) => {
             draft.content = attach(contentMetadata(draft.content));
@@ -2226,10 +2225,25 @@ export function createTranscript(
             (id) => entry(sidecarId, id),
           )
         ) {
-          // Scoped index credit can deliver the request before its asking
-          // session's ancestry. Reacquire from the pending owner, rather than
-          // discard the only event or guess that the request is unrelated.
-          if (!entry(sidecarId, frame.sessionID)) refreshAttention();
+          // Route evidence can trail live attention under Inbox credit.
+          // Join the permission owner's scoped inventory without restarting
+          // it (or refreshing the unrelated question lifetime).
+          if (
+            (frame.event.op === "question.upsert" ||
+              frame.event.op === "question.remove") &&
+            !entry(sidecarId, frame.sessionID)
+          ) refreshAttention();
+          if (
+            frame.event.op === "permission.upsert" &&
+            state.temperature === "screen" &&
+            !entry(sidecarId, frame.sessionID)
+          ) {
+            void connection(sidecarId).readPermissions(
+              selected.sessionID,
+              requestEntry,
+              attentionController?.signal,
+            ).catch(() => {});
+          }
           return;
         }
       } else if (frame.sessionID !== selected.sessionID) return;
@@ -2648,12 +2662,7 @@ export function createTranscript(
     return work;
   };
   const refreshWork = () => {
-    if (
-      projection.busy(
-        !!entities &&
-          sessionRunning(entities, entityKey("session", target.sessionID)),
-      )
-    ) {
+    if (syncWork()) {
       setState((draft) => {
         draft.content = attach(contentMetadata(draft.content));
       });
@@ -2661,7 +2670,7 @@ export function createTranscript(
   };
   const stopEntities = entities?.observeChanges(
     refreshWork,
-    entityKey("session", target.sessionID),
+    workKey,
   );
   refreshWork();
   return owner;

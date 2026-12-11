@@ -364,6 +364,28 @@ Deno.test("a permission replay overflow immediately re-reads the same scope", as
   assertEquals(owner.permissionRecovery(scope), undefined);
 });
 
+Deno.test("unrouted permission traffic leaves a scoped read intact and keeps newer inventory-proven input", async () => {
+  const owner = new RequestLifetimes();
+  const scope = permission.sessionID;
+  const old = { ...permission, sessionID: "child" };
+  const live = { ...old, title: "Updated during read" };
+  const held = Promise.withResolvers<PermissionRequest[]>();
+  const signals: AbortSignal[] = [];
+  const read = owner.readPermissions(scope, () => undefined, (signal) => {
+    signals.push(signal);
+    return held.promise;
+  }, { replayops: 1, replaybytes: 8192 });
+  owner.receive({ op: "permission.upsert", request: live });
+  owner.receive({
+    op: "permission.upsert",
+    request: { ...old, id: "unrelated", sessionID: "elsewhere" },
+  });
+  held.resolve([old]);
+  assertEquals(await read, [live]);
+  assertEquals(signals.map(({ aborted }) => aborted), [false]);
+  assertEquals(owner.permissions(scope), [live]);
+});
+
 Deno.test("a second permission overflow stays visible and Retry gets a fresh read", async () => {
   const owner = new RequestLifetimes();
   const scope = permission.sessionID;
