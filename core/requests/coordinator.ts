@@ -56,6 +56,10 @@ import {
   unknownReceiptWrite,
 } from "./durable-repository.ts";
 import { TranscriptAdmission } from "./transcript-admission.ts";
+import {
+  TranscriptReceiptQueue,
+  type TranscriptReceiptTicket,
+} from "./transcript-receipt-queue.ts";
 import { claimPendingReply } from "./pending-reply-fence.ts";
 
 export type RequestRepository = Pick<
@@ -174,9 +178,10 @@ export class RequestCoordinator {
   #parked = new Map<string, Set<Entry>>();
   #ready = new Map<string, { generation: string; edge: number }>();
   #edge = 0;
-  // Preserve each sender's input order before asynchronous fingerprints finish.
-  // This orders admission only; execution/readiness remains independently scoped.
+  // Non-body lanes retain sender FIFO. The exact-intent fence also lives here,
+  // independently of the socket body queue and of execution.
   #admissions = new Map<string, Promise<void>>();
+  #transcriptReceipts = new WeakMap<RequestRecipient, TranscriptReceiptQueue>();
   #transcriptResumes = new WeakMap<
     RequestRecipient,
     { sessionID: string; release(): void }
@@ -249,8 +254,29 @@ export class RequestCoordinator {
       run,
     ) as T;
   }
-  transcriptFactsChanged(): void {
+  transcriptFactsChanged(recipient?: RequestRecipient): void {
+    if (recipient) this.#transcriptReceipts.get(recipient)?.pump();
     this.#transcripts.factsChanged();
+  }
+  #transcriptReceiptQueue(
+    principal: string,
+    recipient: RequestRecipient,
+  ): TranscriptReceiptQueue {
+    let queue = this.#transcriptReceipts.get(recipient);
+    if (!queue) {
+      queue = new TranscriptReceiptQueue({
+        selected: () => recipient.lease.view?.()?.selected,
+        signal: AbortSignal.any([
+          recipient.lease.signal,
+          this.#shutdown.signal,
+        ]),
+        holdBackground: (active) =>
+          this.#holdBackground(principal, recipient, active),
+        wake: () => this.#transcripts.factsChanged(),
+      });
+      this.#transcriptReceipts.set(recipient, queue);
+    }
+    return queue;
   }
   /** The socket told its selected reader to reacquire a missing baseline. */
   expectTranscriptResume(
@@ -281,15 +307,31 @@ export class RequestCoordinator {
   #holdBackground(
     principal: string,
     recipient: RequestRecipient,
-    selectedBody?: string,
+    active?: () => boolean,
   ): () => void {
     return this.#transcripts.holdBackground(
       connectionKey(principal, recipient),
       AbortSignal.any([recipient.lease.signal, this.#shutdown.signal]),
-      selectedBody === undefined
-        ? undefined
-        : () => recipient.lease.view?.()?.selected === selectedBody,
+      active,
     );
+  }
+  #holdSelectedBody(
+    principal: string,
+    recipient: RequestRecipient,
+    sessionID: string,
+    method: string,
+  ): () => void {
+    const release = this.#holdBackground(
+      principal,
+      recipient,
+      () => recipient.lease.view?.()?.selected === sessionID,
+    );
+    if (method === "session.messages") {
+      // Hand over before dropping any other hold. An archive cannot refill
+      // the live baseline and does not consume a resume miss.
+      this.cancelTranscriptResume(recipient, sessionID);
+    }
+    return release;
   }
   /** Readiness is an edge from a particular harness, not a socket event. */
   wake(harnessID: string, generation: string): void {
@@ -1022,8 +1064,9 @@ export class RequestCoordinator {
     const intentID = identity(key);
     const workerBacked = this.options.receipts instanceof
       DurableStorageRequests;
-    let admission: { ready: Promise<void>; release(): void } | undefined;
+    let admission: { ready?: Promise<void>; release(): void } | undefined;
     let intent: typeof admission;
+    let receiptTicket: TranscriptReceiptTicket | undefined;
     let releaseAdmission: (() => void) | undefined;
     let failureScope: { sessionID?: string; directory?: string } | undefined;
     try {
@@ -1065,34 +1108,46 @@ export class RequestCoordinator {
       const selectedBody = transcript && targetSession === selected
         ? selected
         : undefined;
-      // Independent reads must not wait while an action is admitting.
-      if (
-        !this.options.bootstrap &&
-        (transcript ? selectedBody !== undefined : lane === "foreground")
-      ) {
-        releaseAdmission = this.#holdBackground(
-          principal,
-          recipient,
-          selectedBody,
-        );
-        if (
-          selectedBody !== undefined && control.method === "session.messages"
-        ) {
-          // Hand over before yielding, so queued lower lanes never see a gap.
-          this.cancelTranscriptResume(recipient, selectedBody);
+      if (!this.options.bootstrap) {
+        if (selectedBody !== undefined) {
+          releaseAdmission = this.#holdSelectedBody(
+            principal,
+            recipient,
+            selectedBody,
+            control.method,
+          );
+        } else if (!transcript && lane === "foreground") {
+          // Independent reads must not wait while an action is admitting.
+          releaseAdmission = this.#holdBackground(principal, recipient);
         }
       }
-      // A duplicate cannot cross lanes while its original intent is admitting.
-      admission = this.#admission(JSON.stringify([
-        principal,
-        reloadable(prepared.execution) ? recipient.lease.id : ref.clientID,
-        lane,
-      ]));
-      const [fingerprint] = await Promise.all([
-        (this.options.fingerprint ?? requestFingerprint)(canonical),
-        admission.ready,
-        intent?.ready,
-      ]);
+      const hash = this.options.fingerprint ?? requestFingerprint;
+      let fingerprint: string;
+      // Only socket recipients carry a live view lease; HTTP/bootstrap retain
+      // their existing lane and acceptance turn.
+      if (
+        transcript && targetSession !== undefined && recipient.lease.view &&
+        !this.options.bootstrap
+      ) {
+        receiptTicket = this.#transcriptReceiptQueue(principal, recipient)
+          .register(targetSession, intent?.ready);
+        fingerprint = await hash(canonical);
+        receiptTicket.fingerprintReady();
+        // Let the existing stopped-coordinator check handle shutdown; a
+        // disconnected socket can drop an ungranted receipt immediately.
+        if (!await receiptTicket.turn && !this.#stopped) return;
+      } else {
+        admission = this.#admission(JSON.stringify([
+          principal,
+          reloadable(prepared.execution) ? recipient.lease.id : ref.clientID,
+          lane,
+        ]));
+        [fingerprint] = await Promise.all([
+          hash(canonical),
+          admission.ready,
+          intent?.ready,
+        ]);
+      }
       if (reloadable(prepared.execution) && recipient.lease.signal.aborted) {
         return;
       }
@@ -1168,6 +1223,19 @@ export class RequestCoordinator {
         terminal(entry.record)
       ) entry.prepared = prepared;
       if (!recipient.lease.signal.aborted) {
+        if (
+          receiptTicket && !releaseAdmission && targetSession !== undefined &&
+          targetSession === recipient.lease.view?.()?.selected
+        ) {
+          // Keep the scheduler fenced until this late-selected receipt is
+          // attached, without changing the view that owns its result.
+          releaseAdmission = this.#holdSelectedBody(
+            principal,
+            recipient,
+            targetSession,
+            control.method,
+          );
+        }
         this.#attach(entry, recipient, {
           ref,
           view,
@@ -1199,12 +1267,14 @@ export class RequestCoordinator {
       releaseAdmission?.();
       admission?.release();
       intent?.release();
+      receiptTicket?.release();
     }
   }
   #admission(key: string) {
-    const ready = this.#admissions.get(key) ?? Promise.resolve();
+    // No predecessor means priority eligibility at ingress, before any await.
+    const ready = this.#admissions.get(key);
     const released = Promise.withResolvers<void>();
-    const tail = ready.then(() => released.promise);
+    const tail = Promise.resolve(ready).then(() => released.promise);
     this.#admissions.set(key, tail);
     // Preflight or hashing can fail before the previous admission finishes. Don't
     // let that early release unlink the predecessor from future requests.

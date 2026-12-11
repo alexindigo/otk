@@ -965,7 +965,7 @@ export class Connections {
             pageSettled: next.selected === c.view.selected &&
               c.view.pageSettled,
           };
-          this.requests.coordinator.transcriptFactsChanged();
+          this.requests.coordinator.transcriptFactsChanged(recipient);
           changed();
           c.index.refresh();
           await snapshots();
