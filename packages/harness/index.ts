@@ -596,9 +596,8 @@ export class SessionIndex {
   applyDigest(
     delta: DigestIndexDelta,
     lifetimeInstalled?: (deleted: boolean) => void,
-  ): boolean {
-    const result = this.stageDigest(delta, () => true, lifetimeInstalled);
-    return typeof result === "boolean" ? result : true;
+  ): boolean | Promise<boolean> {
+    return this.stageDigest(delta, () => true, lifetimeInstalled);
   }
   protected stageDigest(
     delta: DigestIndexDelta,

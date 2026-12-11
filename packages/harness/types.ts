@@ -48,7 +48,9 @@ export interface HarnessSink {
   error?(value: { code: string; message: string }): void;
   /** Scoped consumers reconcile only the supplied rows; absence is not deletion. */
   indexReset(entries: SessionMetadata[]): void;
-  indexUpsert(entry: SessionMetadata, current?: () => boolean): void;
+  indexUpsert:
+    | ((entry: SessionMetadata, current?: () => boolean) => void)
+    | ((entry: SessionMetadata, current?: () => boolean) => Promise<void>);
   /** Authoritative deletion, not cache eviction. Legacy callbacks may ignore
    * the result; worker publishers return the exact installation work. */
   indexRemove:
@@ -222,6 +224,7 @@ export interface HarnessCore {
     ids: readonly string[],
     signal?: AbortSignal,
     priority?: SessionIdentityPriority,
+    purpose?: "destination",
   ): Promise<SessionIdentity[]>;
   getSession(
     id: string,

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { SessionIdentity } from "./types.ts";
+import type { SessionMetadata } from "@otk/protocol";
 import type { HistoryReadKinds } from "./history-reads.ts";
 import type { ImageReadKinds } from "./image-reads.ts";
 import type { ClockReadKinds } from "./clock-reads.ts";
@@ -16,11 +17,13 @@ import type {
   ResourceReadKinds,
   SkillReadKinds,
 } from "./catalog-reads.ts";
+type IdentityWitness = SessionIdentity & { metadata?: SessionMetadata };
+
 export interface IdentityReadKinds {
   "identity.batch": {
-    input: { ids: string[]; persistedFirst?: true };
-    result: SessionIdentity[];
-    chunk: SessionIdentity[];
+    input: { ids: string[]; persistedFirst?: true; destination?: boolean };
+    result: IdentityWitness[];
+    chunk: IdentityWitness[];
   };
 }
 /** Feature contributions share the digest sink's executor and volatile transport. */
@@ -193,7 +196,7 @@ export const identityReadCodec: ProviderReadCodec<"identity.batch"> = {
     ) yield value.slice(offset, offset + rows);
   },
   create() {
-    const values: SessionIdentity[] = [];
+    const values: IdentityWitness[] = [];
     return { append: (chunk) => values.push(...chunk), finish: () => values };
   },
 };

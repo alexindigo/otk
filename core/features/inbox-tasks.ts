@@ -59,7 +59,7 @@ export async function prepareTaskHierarchy(
     !index.getMetadata(id)?.deleted &&
     hierarchy.node(id)?.ancestry !== "complete"
   ) {
-    const ready = identities([id], signal).then((rows) =>
+    const ready = identities([id], signal, "user", "destination").then((rows) =>
       hierarchy.prepare(rows, identities, signal)
     );
     await (ctx.execution?.wait?.(ready) ?? ready);

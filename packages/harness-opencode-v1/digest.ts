@@ -496,7 +496,7 @@ export class OpencodeV1DigestSink implements DigestSink {
             .parts,
         );
       },
-      "identity.batch": ({ ids, persistedFirst }, signal) =>
+      "identity.batch": ({ ids, persistedFirst, destination }, signal) =>
         persistedFirst
           ? persistedProjectIdentities(
             this.storage.sql,
@@ -504,7 +504,7 @@ export class OpencodeV1DigestSink implements DigestSink {
             this.policy.batch,
             (missing) => this.identities(missing, signal),
           )
-          : this.identities(ids, signal),
+          : this.identities(ids, signal, destination),
       "history.list": (input, signal) =>
         this.#historyRead(
           signal,
@@ -851,7 +851,10 @@ export class OpencodeV1DigestSink implements DigestSink {
   async identities(
     wanted: readonly string[],
     signal: AbortSignal,
-  ): Promise<import("@otk/harness").SessionIdentity[]> {
+    destination = false,
+  ): Promise<
+    (import("@otk/harness").SessionIdentity & { metadata?: SessionMetadata })[]
+  > {
     signal.throwIfAborted();
     const unique = [...new Set(wanted)];
     unique.forEach(ids.decode);
@@ -888,7 +891,9 @@ export class OpencodeV1DigestSink implements DigestSink {
       throw new Error("Native identity generation changed");
     }
     if (native) {
-      const result: import("@otk/harness").SessionIdentity[] = [];
+      const result: (import("@otk/harness").SessionIdentity & {
+        metadata?: SessionMetadata;
+      })[] = [];
       for (
         let offset = 0;
         offset < unique.length;
@@ -899,10 +904,14 @@ export class OpencodeV1DigestSink implements DigestSink {
           this.#closed || connection !== this.#connection ||
           native.fileIdentity() !== native.identity
         ) throw new Error("Native identity authority changed");
+        const batch = unique.slice(offset, offset + this.policy.batch);
         result.push(
-          ...native.identities(
-            unique.slice(offset, offset + this.policy.batch),
-          ),
+          ...(destination
+            ? native.lookup(batch).map(function destinationIdentity(metadata) {
+              const { id, directory, parentID } = metadata;
+              return { id, directory, ...(parentID && { parentID }), metadata };
+            })
+            : native.identities(batch)),
         );
         if (offset + this.policy.batch < unique.length) {
           await this.wait(
@@ -912,19 +921,25 @@ export class OpencodeV1DigestSink implements DigestSink {
       }
       return result;
     }
+    const metadata = new Map<string, SessionMetadata>();
     const result = await sessionDirectory(
       (id) => this.storage.read(id)?.metadata.directory,
-      (id, signal) =>
-        this.#client.json<Session>(
+      async (id, signal) => {
+        const raw = await this.#client.json<Session>(
           `/session/${encodeURIComponent(ids.decode(id))}`,
           { lane, signal },
-        ),
+        );
+        if (destination) metadata.set(id, mapIndex(raw));
+        return raw;
+      },
     ).validate(unique, signal);
     signal.throwIfAborted();
     if (this.#closed || connection !== this.#connection) {
       throw new Error("Native identity generation changed");
     }
-    return result;
+    return destination
+      ? result.map((row) => ({ ...row, metadata: metadata.get(row.id) }))
+      : result;
   }
   async hydrate(
     wanted: readonly string[],

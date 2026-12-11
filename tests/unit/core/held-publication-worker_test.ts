@@ -138,13 +138,15 @@ test("a legacy restore patch cannot precede the durable transcript reopen", asyn
       op.revision === 2
     );
   try {
-    f.app.index.applyDigest({
+    const deletion = f.app.index.applyDigest({
       id,
       revision: 1,
       summary: { state: "digesting", revision: 1 },
       turns: { upsert: {}, remove: [] },
       deleted: { at: 1, how: "provider" },
     });
+    assert(deletion instanceof Promise);
+    assertEquals(await deletion, true);
     await deleted.promise;
     const patch = Promise.withResolvers<void>();
     const listener = (data: { toString(): string }) => {

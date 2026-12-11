@@ -48,8 +48,10 @@ export class NativeResultHandoff {
   /** A scalar fill has no authority to replace another publisher's row. */
   async fillMetadata(
     row: SessionMetadata,
-    publish = (entry: SessionMetadata, current: () => boolean): void =>
-      this.sink?.indexUpsert(entry, current),
+    publish?: (
+      entry: SessionMetadata,
+      current: () => boolean,
+    ) => void | Promise<void>,
   ): Promise<boolean> {
     if (!this.current()) return false;
     if (this.index.getMetadata(row.id)) return true;
@@ -60,8 +62,13 @@ export class NativeResultHandoff {
     if (this.index.getMetadata(row.id)) return true;
     if (!admitted) return false;
     const vacant = () => this.current() && !this.index.getMetadata(row.id);
-    publish(row, vacant);
-    await this.joinPublication();
+    if (publish) {
+      const acknowledged = publish(row, vacant);
+      if (acknowledged) await this.wait(acknowledged);
+    } else {
+      this.sink?.indexUpsert(row, vacant);
+      await this.joinPublication();
+    }
     return this.current();
   }
 

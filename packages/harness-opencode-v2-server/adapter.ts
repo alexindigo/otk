@@ -1019,10 +1019,13 @@ export class OpencodeV2ServerAdapter implements Harness {
       this.#deliveries?.request(entry.parentID);
     }
   }
-  #publishMetadata(entry: SessionMetadata, current?: () => boolean): void {
+  #publishMetadata(
+    entry: SessionMetadata,
+    current?: () => boolean,
+  ): void | Promise<void> {
     if (!this.#sink || current && !current()) return;
     if (!this.#sink.index) this.#index.upsertMetadata(entry, current);
-    this.#sink.indexUpsert(entry, current);
+    return this.#sink.indexUpsert(entry, current);
   }
   /** Delivery is the digest store's durable fact. A published entry carries
    * the last fact joined from that store; inventory rows never replace it. */

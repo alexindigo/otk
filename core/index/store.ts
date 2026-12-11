@@ -312,7 +312,7 @@ export class IndexStore extends SessionIndex {
         }),
       applyDigest: (delta, lifetimeInstalled) =>
         allows(delta.id) && owns(delta.id) &&
-        this.#acceptScopedDigest(
+        this.publishDigest(
           delta,
           () => active() && owns(delta.id),
           lifetimeInstalled,
@@ -353,15 +353,6 @@ export class IndexStore extends SessionIndex {
         return catalog(accepted);
       },
     };
-  }
-
-  #acceptScopedDigest(
-    delta: DigestIndexDelta,
-    current: () => boolean,
-    lifetimeInstalled?: (deleted: boolean) => void,
-  ): boolean {
-    const result = this.publishDigest(delta, current, lifetimeInstalled);
-    return typeof result === "boolean" ? result : true;
   }
 
   async #publishWorkerCatalog(

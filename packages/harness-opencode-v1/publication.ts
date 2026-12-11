@@ -35,7 +35,7 @@ export function connectionPublication(
     },
     indexUpsert: (entry, current = () => true) => {
       if (!signal.aborted) {
-        sink.indexUpsert(entry, () => !signal.aborted && current());
+        return sink.indexUpsert(entry, () => !signal.aborted && current());
       }
     },
     indexRemove: (id, current = () => true) => {

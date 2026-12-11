@@ -390,9 +390,10 @@ export function startInstance(
           if (current()) sink.connection(state);
         });}
     },
-    indexUpsert(row) {
+    indexUpsert(row, stillCurrent = () => true) {
       row = structuredClone(row);
-      enqueue(async (current) => {
+      return enqueue(async (generation) => {
+        const current = () => generation() && stillCurrent();
         if (await prove(row.id, current, row) && current()) {
           await view.upsertMetadata(row, current);
           await sink.joinPublication?.(current);

@@ -309,14 +309,14 @@ export class SessionReads {
             ),
         }
         : {}),
-      identities: async (ids, signal, priority) => {
+      identities: async (ids, signal, priority, purpose) => {
         const open = ids.filter((id) => {
           const key = this.#key(source, id);
           return !key || this.directory!.verdict(key).state === "live";
         });
         if (!open.length) return [];
         const generation = source.providerGeneration;
-        const rows = await core.identities(open, signal, priority);
+        const rows = await core.identities(open, signal, priority, purpose);
         const proven = new Set(rows.map((row) => row.id));
         for (const id of open) {
           const key = this.#key(source, id);
@@ -412,7 +412,12 @@ export class SessionReads {
     }
   }
 
-  identities: HarnessCore["identities"] = async (ids, signal, priority) => {
+  identities: HarnessCore["identities"] = async (
+    ids,
+    signal,
+    priority,
+    purpose,
+  ) => {
     signal?.throwIfAborted();
     const batches = new Map<
       HarnessCore,
@@ -435,7 +440,7 @@ export class SessionReads {
         generation: source.providerGeneration,
         rows: await readSource(
           source,
-          () => source.core.identities([...keys], signal, priority),
+          () => source.core.identities([...keys], signal, priority, purpose),
         ),
       })),
     );

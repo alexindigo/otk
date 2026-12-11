@@ -708,7 +708,10 @@ test("upgraded user DB restores ownership after tombstone, eviction and restart"
   try {
     host.sink.indexUpsert(row(hostID));
     await acknowledged(host.sink);
-    assertEquals(host.sink.index!.applyDigest(digest(hostID, true)), true);
+    assertEquals(
+      await host.sink.index!.applyDigest(digest(hostID, true)),
+      true,
+    );
     host.sink.indexRemove(hostID);
     await acknowledged(host.sink);
   } finally {

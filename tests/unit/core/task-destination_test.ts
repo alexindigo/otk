@@ -196,3 +196,29 @@ test("exact metadata handoff preserves rows installed during ownership admission
     assertEquals(joins, incoming === "absent" ? 1 : 0);
   }
 });
+
+test("foreground metadata awaits only the exact publication", async function exactMetadataAcknowledgement() {
+  const index = new IndexStore();
+  const row = metadata(helper, root);
+  const published = Promise.withResolvers<void>();
+  const commit = Promise.withResolvers<void>();
+  const sink = {
+    joinPublication() {
+      throw new Error("Foreground metadata must not drain other publications");
+    },
+  } as unknown as HarnessSink;
+  const handoff = new NativeResultHandoff(index, sink, () => true);
+  const ready = handoff.fillMetadata(row, async (entry, current) => {
+    published.resolve();
+    await commit.promise;
+    await index.upsertMetadata(entry, current);
+  });
+  try {
+    await bounded("foreground metadata offered", published.promise);
+    assertEquals(index.getMetadata(helper), undefined);
+  } finally {
+    commit.resolve();
+  }
+  assertEquals(await ready, true);
+  assertEquals(index.getMetadata(helper)?.title, helper);
+});

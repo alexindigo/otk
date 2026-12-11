@@ -501,12 +501,8 @@ export class OpencodeV1Adapter implements Harness {
           },
         ),
       digest
-        ? (wanted, signal, priority = "user") =>
-          digest.read("identity.batch", { ids: [...wanted] }, {
-            owner: `identity:${crypto.randomUUID()}`,
-            priority,
-            signal,
-          })
+        ? (wanted, signal, priority = "user", purpose) =>
+          this.#readIdentities(digest, wanted, priority, signal, purpose)
         : undefined,
     );
     const version = () => this.version;
@@ -1087,16 +1083,46 @@ export class OpencodeV1Adapter implements Harness {
     );
     this.capabilities = registry.capabilities;
   }
+  async #readIdentities(
+    digest: DigestPort,
+    wanted: readonly string[],
+    priority: "user" | "background",
+    signal?: AbortSignal,
+    purpose?: "destination",
+  ) {
+    const handoff = this.#nativeResult(signal);
+    const destination = purpose === "destination" && wanted.length === 1;
+    const rows = await digest.read("identity.batch", {
+      ids: [...wanted],
+      ...(destination && { destination }),
+    }, { owner: `identity:${crypto.randomUUID()}`, priority, signal });
+    if (!destination) return rows;
+    for (const { id, metadata } of rows) {
+      if (id === wanted[0] && metadata?.id === id) {
+        await this.#fillDestination(handoff, metadata);
+      }
+    }
+    handoff.requireCurrent();
+    return rows.map(function stripMetadataWitness({ metadata: _row, ...id }) {
+      return id;
+    });
+  }
+  #fillDestination(handoff: NativeResultHandoff, row: IndexEntry) {
+    return handoff.fillMetadata(
+      row,
+      (entry, current) => handoff.sink?.indexUpsert(entry, current),
+    );
+  }
   async #destinationSession(id: string, signal?: AbortSignal) {
     const native = ids.decode(id);
     const handoff = this.#nativeResult(signal);
     const raw = await this.client.json<Session>(
       `/session/${encodeURIComponent(native)}`,
-      { lane: "interactive", signal },
+      { lane: "control", signal },
     );
     signal?.throwIfAborted();
     if (raw.id !== native) throw new Error("Native identity mismatch");
-    const accepted = await handoff.fillMetadata(mapIndex(raw));
+    const accepted = await this.#fillDestination(handoff, mapIndex(raw));
     signal?.throwIfAborted();
     handoff.requireCurrent();
     if (!accepted) {
@@ -1146,7 +1172,7 @@ export class OpencodeV1Adapter implements Harness {
       indexUpsert: (entry, current) => {
         if (current && !current()) return;
         this.#index.upsert(entry, current);
-        sink.indexUpsert(entry);
+        return sink.indexUpsert(entry);
       },
       indexRemove: (id) => {
         this.#index.remove(id);

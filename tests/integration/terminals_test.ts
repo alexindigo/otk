@@ -179,7 +179,7 @@ async function application(
   }
   const remove = (id: string) => {
     removed.add(id);
-    app.index.applyDigest({
+    return app.index.applyDigest({
       id,
       revision: 1,
       summary: { state: "ready", revision: 1, messageCount: 0 },
@@ -187,7 +187,7 @@ async function application(
       deleted: { at: 2, how: "provider" },
     });
   };
-  for (const id of removed) remove(id);
+  for (const id of removed) await remove(id);
   const stop = resources().defer(
     "terminal application and handed-off daemon",
     async () => {
@@ -825,8 +825,8 @@ test("checkout dependency publication observes owner counts, orphan-only project
   control.input(1, "sleep 60\r");
   await summary(client.conn, app.root, 2);
   await control.stop();
-  app.remove(A);
-  app.remove(B);
+  await app.remove(A);
+  await app.remove(B);
   const orphaned = await summary(client.conn, app.root, 2);
   assertEquals(orphaned.summaries?.[app.root]?.sessionCount, 0);
   assertEquals(orphaned.summaries?.[app.root]?.status, "dependencies");
