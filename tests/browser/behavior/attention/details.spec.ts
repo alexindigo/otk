@@ -47,7 +47,7 @@ test(
       await state.product("permission.reply", {
         sessionID: b.id,
         requestID: pending.id,
-        reply: value,
+        optionId: value,
       });
     };
     const command = "printf permission-details-result > permission-details.txt";

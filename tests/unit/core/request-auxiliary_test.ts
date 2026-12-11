@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { standardPermissionOptions } from "../../fixtures/permission-options.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { OperationFailure } from "@otk/protocol";
 import type { Harness } from "@otk/harness";
@@ -194,6 +195,7 @@ test("unconfirmed permission replies survive feature replacement without automat
     time: 1,
     patterns: [],
     alwaysPatterns: [],
+    options: standardPermissionOptions,
     detail: { kind: "bash" as const, command: "private command" },
   };
   const capability = {
@@ -224,7 +226,7 @@ test("unconfirmed permission replies survive feature replacement without automat
       feature.reply({
         sessionID: request.sessionID,
         requestID: request.id,
-        reply: "once",
+        optionId: "once",
       }, operation)
     );
     assertEquals(

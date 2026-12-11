@@ -12,7 +12,7 @@ Deno.test("target feedback keeps a user action ahead of later seen and visit boo
   const reply = rpc.start("permission.reply", {
     sessionID: "tstv1-one",
     requestID: "request",
-    reply: "once",
+    optionId: "once",
   });
   void reply.result.catch(() => {});
   const seen = rpc.start("sessions.seen", {

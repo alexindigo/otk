@@ -55,14 +55,14 @@ export function register(
       receipt,
     ),
     params(p): PermissionReply {
-      const reply = p.reply;
-      if (reply !== "once" && reply !== "always" && reply !== "reject") {
+      const optionId = p.optionId;
+      if (typeof optionId !== "string" || !optionId.length) {
         throw new HarnessError("params", "Invalid permission reply");
       }
       return {
         sessionID: sessionID(p)!,
         requestID: text(p, "requestID")!,
-        reply,
+        optionId,
         message: text(p, "message", true),
       };
     },

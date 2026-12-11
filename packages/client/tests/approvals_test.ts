@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { standardPermissionOptions } from "../../../tests/fixtures/permission-options.ts";
 import { assert, assertEquals } from "@std/assert";
 import { createApprovals, type InboxRpc } from "@otk/client";
 import { approvalPolicy } from "../approvals.ts";
@@ -106,6 +107,7 @@ Deno.test("approval resource follows authoritative policy, coalesces activity an
       title: "bash",
       patterns: ["printf exact"],
       alwaysPatterns: [],
+      options: standardPermissionOptions,
       time: 1,
       detail: { kind: "bash", command: "printf exact" },
     },
@@ -369,6 +371,7 @@ Deno.test("approval activity paging uses strict server cursors and session repla
       title: "bash",
       patterns: ["printf exact"],
       alwaysPatterns: [],
+      options: standardPermissionOptions,
       time: 1,
       detail: { kind: "bash", command: "printf exact" },
     },

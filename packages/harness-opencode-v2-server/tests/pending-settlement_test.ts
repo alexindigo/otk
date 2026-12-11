@@ -41,7 +41,7 @@ for (const kind of ["permission", "form", "question"] as const) {
         ? owner.permissions.replyPermission({
           sessionID: "opcv2-ses_one",
           requestID: "req",
-          reply: "once",
+          optionId: "once",
         })
         : kind === "form"
         ? owner.forms.reply("req", { q0: "yes" })
@@ -137,7 +137,7 @@ for (const local of [false, true]) {
       await owner.permissions.replyPermission({
         sessionID: "opcv2-ses_one",
         requestID: request.id,
-        reply: "once",
+        optionId: "once",
       });
     } else owner.settle("permission", request.id, request.sessionID);
     const settled = events.length;

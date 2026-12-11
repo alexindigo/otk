@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+#### Breaking
+
+Protocol 32 sends the adapter's offered permission choices and replies with the
+chosen option ID. Reload open tabs to use the paired client.
+
 #### Feature
 
 Checkout-shared terminal boxes open above the composer, keep multiple shell tabs

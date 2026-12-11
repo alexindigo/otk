@@ -621,7 +621,7 @@ v1Test("I4 bash permission round trip and completed typed output", async () => {
     await client.rpc("permission.reply", {
       requestID: request.id,
       sessionID: request.sessionID,
-      reply: "once",
+      optionId: "once",
     });
     await waitFor(
       () => latest(client, session.id),
@@ -691,7 +691,7 @@ v1Test("I5 child permission rolls up to root", async () => {
     await client.rpc("permission.reply", {
       sessionID: child.id,
       requestID: request.id,
-      reply: "once",
+      optionId: "once",
     });
     await waitFor(
       () => latest(client, root.id),

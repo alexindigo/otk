@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { standardPermissionOptions } from "../fixtures/permission-options.ts";
 import { join } from "@std/path";
 import { fixture } from "./config.ts";
 import { nativeFixture } from "./native-fixture.ts";
@@ -321,6 +322,7 @@ export async function themeScenario() {
                     : base.directory + "/README.md",
                 ],
                 alwaysPatterns: ["echo *"],
+                options: standardPermissionOptions,
                 detail: contentState === "permission-read"
                   ? { kind: "generic", summary: "Read README.md" }
                   : contentState === "permission-edit"
@@ -665,6 +667,7 @@ export async function themeScenario() {
                     title: "bash",
                     patterns: [`printf ${id}`],
                     alwaysPatterns: [],
+                    options: standardPermissionOptions,
                     time: 1793736000000,
                     detail: { kind: "bash", command: `printf ${id}` },
                   };

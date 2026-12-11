@@ -110,6 +110,21 @@ export interface RunResult {
   handle: Handle;
 }
 
+/** Draft 9 B2 and B4. @implementedBy adapter */
+export interface PipeInput {
+  argv: readonly string[];
+  env?: Readonly<Record<string, string>>;
+  cwd?: string;
+}
+
+/** Draft 9 B2 and G9. @implementedBy otk */
+export interface PipeResult {
+  handle: Handle;
+  stdin: WritableStream<Uint8Array>;
+  stdout: ReadableStream<Uint8Array>;
+  stderr: ReadableStream<Uint8Array>;
+}
+
 /** Draft 9 B2. @implementedBy otk */
 export interface SpawnResult {
   handle: Handle;
@@ -187,6 +202,11 @@ export interface EnvResult {
 export interface Process {
   /** Attached process; abort closes stdin and terminates the child. */
   run(input: ProcessInput, call: Call): Promise<RunResult>;
+  /** Draft 9 B2: attached process with two-way streams, e.g. a stdio protocol.
+   * Abort via call.signal closes stdin, then terminates, then kills, as run.
+   * Secrets only via env, never argv. Absent: no two-way process streams.
+   */
+  pipe?(input: PipeInput, call: Call): Promise<PipeResult>;
   /** Detached process; a shared service is never ended by OTK. */
   spawn(input: SpawnInput, call: Call): Promise<SpawnResult>;
   /** An adopted process may be observed, not signalled. */
