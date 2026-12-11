@@ -56,15 +56,26 @@ export interface PlaceStatus {
   problem?: ContractFailure;
 }
 
+/** Draft 9 B2. @implementedBy adapter */
+// deno-lint-ignore no-empty-interface -- additional inputs are optional.
+export interface PlaceStatusInput {}
+
+/** Draft 9 B2 and G9. @implementedBy adapter */
+export interface PlaceChangesInput {
+  cb: (status: PlaceStatus) => void;
+}
+
+/** Draft 9 B2 and G9. @implementedBy otk */
+export interface PlaceChangesResult {
+  unsubscribe: () => void;
+}
+
 /** Draft 9 B2 and G9: live state by call or subscription.
  * @implementedBy otk
  */
 export interface EnvironmentStatus {
-  get(input: Record<string, never>, call: Call): Promise<PlaceStatus>;
-  changes(
-    input: { cb: (status: PlaceStatus) => void },
-    call: Call,
-  ): { unsubscribe: () => void };
+  get(input: PlaceStatusInput, call: Call): Promise<PlaceStatus>;
+  changes(input: PlaceChangesInput, call: Call): PlaceChangesResult;
 }
 
 /** Draft 9 B2: shared place home, including entries from needs.
@@ -74,112 +85,250 @@ export interface Home {
   readonly path: string;
 }
 
-/** Draft 9 B2 and B4: place-local command, with secrets in env or stdin only. */
-export type ProcessInput = {
+/** Draft 9 B2 and B4: place-local command, with secrets in env or stdin only.
+ * @implementedBy adapter
+ */
+export interface ProcessInput {
   argv: readonly string[];
   env?: Readonly<Record<string, string>>;
   cwd?: string;
   stdin?: Uint8Array;
-};
+}
+
+/** Draft 9 B2. @implementedBy adapter */
+export interface SpawnInput extends ProcessInput {
+  shared?: boolean;
+}
+
+/** Draft 9 B2. @implementedBy adapter */
+export interface AdoptInput {
+  pid: number;
+}
+
+/** Draft 9 B2. @implementedBy otk */
+export interface RunResult {
+  handle: Handle;
+}
+
+/** Draft 9 B2. @implementedBy otk */
+export interface SpawnResult {
+  handle: Handle;
+}
+
+/** Draft 9 B2. @implementedBy otk */
+export interface AdoptResult {
+  handle: Handle;
+}
+
+/** Draft 9 B2. @implementedBy adapter */
+export interface ProcessStateInput {
+  handle: Handle;
+}
+
+/** Draft 9 B2. @implementedBy otk */
+export interface ProcessStateResult {
+  state: ProcessState;
+}
+
+/** Draft 9 B2. @implementedBy adapter */
+export interface SignalInput {
+  handle: Handle;
+  signal: string;
+}
+
+/** Draft 9 B2. @implementedBy otk */
+// deno-lint-ignore no-empty-interface -- additional result fields are optional.
+export interface SignalResult {}
+
+/** Draft 9 B2. @implementedBy adapter */
+export interface ProcessOutputInput {
+  handle: Handle;
+}
+
+/** Draft 9 B2 and G9. @implementedBy otk */
+export interface ProcessOutputResult {
+  stdout: ReadableStream<Uint8Array>;
+  stderr: ReadableStream<Uint8Array>;
+}
+
+/** Draft 9 B2. @implementedBy adapter */
+// deno-lint-ignore no-empty-interface -- additional inputs are optional.
+export interface OwnedInput {}
+
+/** Draft 9 B2. @implementedBy otk */
+export interface OwnedResult {
+  items: readonly Handle[];
+  cursor?: string;
+}
+
+/** Draft 9 B2. @implementedBy adapter */
+export interface WhichInput {
+  name: string;
+}
+
+/** Draft 9 B2. @implementedBy otk */
+export interface WhichResult {
+  path?: string;
+}
+
+/** Draft 9 B2. @implementedBy adapter */
+export interface EnvInput {
+  name: string;
+}
+
+/** Draft 9 B2. @implementedBy otk */
+export interface EnvResult {
+  value?: string;
+}
 
 /** Draft 9 B2: process handles are scoped to this instance and epoch.
  * @implementedBy otk
  */
 export interface Process {
   /** Attached process; abort closes stdin and terminates the child. */
-  run(input: ProcessInput, call: Call): Promise<{ handle: Handle }>;
+  run(input: ProcessInput, call: Call): Promise<RunResult>;
   /** Detached process; a shared service is never ended by OTK. */
-  spawn(
-    input: ProcessInput & { shared?: boolean },
-    call: Call,
-  ): Promise<{ handle: Handle }>;
+  spawn(input: SpawnInput, call: Call): Promise<SpawnResult>;
   /** An adopted process may be observed, not signalled. */
-  adopt(input: { pid: number }, call: Call): Promise<{ handle: Handle }>;
-  state(
-    input: { handle: Handle },
-    call: Call,
-  ): Promise<{ state: ProcessState }>;
-  signal(
-    input: { handle: Handle; signal: string },
-    call: Call,
-  ): Promise<Record<string, never>>;
-  output(
-    input: { handle: Handle },
-    call: Call,
-  ): Promise<
-    { stdout: ReadableStream<Uint8Array>; stderr: ReadableStream<Uint8Array> }
-  >;
-  owned(
-    input: Record<string, never>,
-    call: Call,
-  ): Promise<{ items: readonly Handle[]; cursor?: string }>;
-  which(input: { name: string }, call: Call): Promise<{ path?: string }>;
-  env(input: { name: string }, call: Call): Promise<{ value?: string }>;
+  adopt(input: AdoptInput, call: Call): Promise<AdoptResult>;
+  state(input: ProcessStateInput, call: Call): Promise<ProcessStateResult>;
+  signal(input: SignalInput, call: Call): Promise<SignalResult>;
+  output(input: ProcessOutputInput, call: Call): Promise<ProcessOutputResult>;
+  owned(input: OwnedInput, call: Call): Promise<OwnedResult>;
+  which(input: WhichInput, call: Call): Promise<WhichResult>;
+  env(input: EnvInput, call: Call): Promise<EnvResult>;
+}
+
+/** Draft 9 B2. @implementedBy adapter */
+export interface LocalInput {
+  path: string;
+}
+
+/** Draft 9 B2. @implementedBy otk */
+export interface LocalResult {
+  path: string;
+}
+
+/** Draft 9 B2. @implementedBy adapter */
+export interface SharedInput {
+  path: string;
+}
+
+/** Draft 9 B2. @implementedBy otk */
+export interface SharedResult {
+  id?: string;
 }
 
 /** Draft 9 B2 and B4: local bytes are untrusted; opens must not follow links.
  * @implementedBy otk
  */
 export interface Files {
-  local(input: { path: string }, call: Call): Promise<{ path: string }>;
+  local(input: LocalInput, call: Call): Promise<LocalResult>;
   /** Exact-directory storage identity. */
-  shared(input: { path: string }, call: Call): Promise<{ id?: string }>;
+  shared(input: SharedInput, call: Call): Promise<SharedResult>;
 }
+
+/** Draft 9 B2: declared route selector. @implementedBy adapter */
+export interface RouteStateByName {
+  name: string;
+}
+
+/** Draft 9 B2: dynamic route selector. @implementedBy adapter */
+export interface RouteStateByHandle {
+  handle: Handle;
+}
+
+/** Draft 9 B2. @implementedBy otk */
+export interface RouteStateResult {
+  state: RouteState;
+  listen?: string;
+  reach?: string;
+  credential?: string;
+  problem?: ContractFailure;
+}
+
+/** Draft 9 B2. @implementedBy adapter */
+export interface RouteOpenInput {
+  direction: RouteDirection;
+  address?: string;
+  port?: number;
+  hostPort?: number;
+}
+
+/** Draft 9 B2. @implementedBy otk */
+export interface RouteOpenResult {
+  handle: Handle;
+  listen?: string;
+  reach?: string;
+  credential?: string;
+}
+
+/** Draft 9 B2. @implementedBy adapter */
+export interface RouteCloseInput {
+  handle: Handle;
+}
+
+/** Draft 9 B2. @implementedBy otk */
+// deno-lint-ignore no-empty-interface -- additional result fields are optional.
+export interface RouteCloseResult {}
 
 /** Draft 9 B2: declared and dynamic routes of this instance. Never persist reach.
  * @implementedBy otk
  */
 export interface Routes {
   state(
-    input: { name: string } | { handle: Handle },
+    input: RouteStateByName | RouteStateByHandle,
     call: Call,
-  ): Promise<
-    {
-      state: RouteState;
-      listen?: string;
-      reach?: string;
-      credential?: string;
-      problem?: ContractFailure;
-    }
-  >;
-  open(
-    input: {
-      direction: RouteDirection;
-      address?: string;
-      port?: number;
-      hostPort?: number;
-    },
-    call: Call,
-  ): Promise<
-    { handle: Handle; listen?: string; reach?: string; credential?: string }
-  >;
-  close(input: { handle: Handle }, call: Call): Promise<Record<string, never>>;
+  ): Promise<RouteStateResult>;
+  open(input: RouteOpenInput, call: Call): Promise<RouteOpenResult>;
+  close(input: RouteCloseInput, call: Call): Promise<RouteCloseResult>;
+}
+
+/** Draft 9 B2. @implementedBy adapter */
+export interface AllocatePortInput {
+  name: string;
+}
+
+/** Draft 9 B2. @implementedBy otk */
+export interface AllocatePortResult {
+  port: number;
 }
 
 /** Draft 9 B2: present only when the place's network namespace is shared.
  * @implementedBy otk
  */
 export interface Ports {
-  allocate(input: { name: string }, call: Call): Promise<{ port: number }>;
+  allocate(input: AllocatePortInput, call: Call): Promise<AllocatePortResult>;
 }
+
+/** Draft 9 B2. @implementedBy adapter */
+export interface TerminalLaunchInput {
+  argv: readonly string[];
+  env?: Readonly<Record<string, string>>;
+  cwd?: string;
+  term?: string;
+}
+
+/** Draft 9 B2. @implementedBy otk */
+export interface TerminalLaunchResult {
+  launchID: string;
+}
+
+/** Draft 9 B2. @implementedBy adapter */
+export interface TerminalCloseInput {
+  launchID: string;
+}
+
+/** Draft 9 B2. @implementedBy otk */
+// deno-lint-ignore no-empty-interface -- additional result fields are optional.
+export interface TerminalCloseResult {}
 
 /** Draft 9 B2: terminal launches recorded per instance.
  * @implementedBy otk
  */
 export interface Terminal {
-  launch(
-    input: {
-      argv: readonly string[];
-      env?: Readonly<Record<string, string>>;
-      cwd?: string;
-      term?: string;
-    },
-    call: Call,
-  ): Promise<{ launchID: string }>;
-  close(
-    input: { launchID: string },
-    call: Call,
-  ): Promise<Record<string, never>>;
+  launch(input: TerminalLaunchInput, call: Call): Promise<TerminalLaunchResult>;
+  close(input: TerminalCloseInput, call: Call): Promise<TerminalCloseResult>;
 }
 
 /** Draft 9 B2: paths of programs supplied by the place.
