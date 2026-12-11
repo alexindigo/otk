@@ -3,9 +3,7 @@ import { readFile } from "node:fs/promises";
 import { expect } from "../../fixtures/evidence.ts";
 import { deliveryNoticeAction } from "../../pages/delivery-notice.ts";
 import { expectPrompt, promptValue } from "../../support/prompt.ts";
-import {
-  hasSessionNativeWorkPatch as hasNativeWorkInPatch,
-} from "../../../support/inbox-work-patch.ts";
+import { hasSessionWork } from "../../../support/inbox-work-patch.ts";
 import { assertPromptCustody } from "../../../support/prompt-custody.ts";
 import type { ServerFrame } from "@otk/protocol";
 import type { Locator, Page, TestInfo } from "@playwright/test";
@@ -1228,21 +1226,6 @@ test("composer.native-client-wins-idle-handoff", tags, async ({
   isolatedState: state,
   page,
 }) => {
-  // Hold the logical work fact, regardless of the Inbox delivery lane.
-  function hasSessionNativeWorkPatch(frame: ServerFrame, sessionID: string) {
-    if (frame.t === "inbox.selectedEntity") {
-      return frame.sessionID === sessionID &&
-        frame.value?.evidence?.work === true &&
-        frame.value.evidence.nativeRun === true;
-    }
-    if (frame.t !== "inbox.snapshot") {
-      return hasNativeWorkInPatch(frame, sessionID);
-    }
-    return Object.values(frame.inbox.entities ?? {}).some((entity) =>
-      entity.kind === "session" && entity.id === sessionID &&
-      entity.evidence?.work === true && entity.evidence.nativeRun === true
-    );
-  }
   const { id } = await state.native<{ id: string }>("/session", "POST", {
     title: "Competing native send",
   });
@@ -1255,7 +1238,7 @@ test("composer.native-client-wins-idle-handoff", tags, async ({
   await expect.poll(
     () =>
       frames.received.some((frame) =>
-        hasSessionNativeWorkPatch(frame as unknown as ServerFrame, id)
+        hasSessionWork(frame as unknown as ServerFrame, id, "native-run")
       ),
     { message: "Initial session work is published to the browser" },
   ).toBe(true);
@@ -1264,8 +1247,9 @@ test("composer.native-client-wins-idle-handoff", tags, async ({
   await state.release(setup.gate);
   await settledNativeReply(state, id, setupReply);
   await expect(status).toHaveAttribute("data-status", "idle");
+  // Hide work from every Inbox lane, even before native execution is visible.
   frames.hold((frame) =>
-    hasSessionNativeWorkPatch(frame as unknown as ServerFrame, id)
+    hasSessionWork(frame as unknown as ServerFrame, id, "work")
   );
   const external = "Another client started work first.";
   const held = await state.queue(["The other client's turn finished."], "held");
@@ -1278,7 +1262,7 @@ test("composer.native-client-wins-idle-handoff", tags, async ({
   await expect.poll(
     () =>
       frames.held.some(({ frame }) =>
-        hasSessionNativeWorkPatch(frame as unknown as ServerFrame, id)
+        hasSessionWork(frame as unknown as ServerFrame, id, "native-run")
       ),
     { message: "Competing session work is held from the browser" },
   ).toBe(true);
