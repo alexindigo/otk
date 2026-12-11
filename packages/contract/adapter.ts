@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import type { Call } from "./call.ts";
+import type {
+  MessageFact,
+  ModelFact,
+  RequestFact,
+  SelectionFact,
+  SessionFact,
+  WorkspaceFact,
+} from "./facts.ts";
+import type { SessionID } from "./ids.ts";
+import type { Instance } from "./lifecycle.ts";
+import type { OpenValue } from "./values.ts";
+
+/** Draft 9 A5. @implementedBy otk */
+export interface SessionIdentitiesInput {
+  ids: readonly SessionID[];
+}
+
+/** Draft 9 A5. @implementedBy adapter */
+export interface SessionIdentityFact {
+  id: SessionID;
+  workspace?: WorkspaceFact;
+  parentID?: SessionID;
+}
+
+/** Draft 9 A5. @implementedBy adapter */
+export interface SessionIdentitiesResult {
+  items: readonly SessionIdentityFact[];
+}
+
+/** Draft 9 A5. Unknown purposes are ordinary reads. @implementedBy otk */
+export interface SessionGetInput {
+  id: SessionID;
+  purpose?: OpenValue<"send">;
+}
+
+/** Draft 9 A5. @implementedBy adapter */
+export interface SessionGetResult {
+  session: SessionFact;
+}
+
+/** Draft 9 A5. @implementedBy otk */
+export interface SessionsListInput {
+  workspace?: WorkspaceFact;
+  parentID?: SessionID;
+  query?: string;
+  cursor?: string;
+  limit?: number;
+}
+
+/** Draft 9 A5. Unreadable is unavailable, not an empty list. @implementedBy adapter */
+export interface SessionsListResult {
+  items: readonly SessionFact[];
+  cursor?: string;
+}
+
+/** Draft 9 A5. @implementedBy otk */
+export interface SessionChildrenInput {
+  id: SessionID;
+}
+
+/** Draft 9 A5. @implementedBy adapter */
+export interface SessionChildrenResult {
+  items: readonly SessionFact[];
+}
+
+/** Draft 9 A5. @implementedBy adapter */
+export interface SessionReads {
+  identities(
+    input: SessionIdentitiesInput,
+    call: Call,
+  ): Promise<SessionIdentitiesResult>;
+  get(input: SessionGetInput, call: Call): Promise<SessionGetResult>;
+  list(input: SessionsListInput, call: Call): Promise<SessionsListResult>;
+  children(
+    input: SessionChildrenInput,
+    call: Call,
+  ): Promise<SessionChildrenResult>;
+}
+
+/** Draft 9 A5. @implementedBy otk */
+export interface MessagesListInput {
+  id: SessionID;
+  before?: string;
+}
+
+/** Draft 9 A5. @implementedBy adapter */
+export interface MessagesListResult {
+  items: readonly MessageFact[];
+  older?: string;
+}
+
+/** Draft 9 A5. @implementedBy adapter */
+export interface MessageReads {
+  list(input: MessagesListInput, call: Call): Promise<MessagesListResult>;
+}
+
+/** Draft 9 A6 row 1. @implementedBy otk */
+export interface SessionCreateInput {
+  workspace: WorkspaceFact;
+  title?: string;
+  parentID?: SessionID;
+  model?: ModelFact;
+  idempotencyKey: string;
+}
+
+/** Draft 9 A6 row 1. @implementedBy adapter */
+export interface SessionCreateResult {
+  session: SessionFact;
+}
+
+/** Draft 9 A6 row 1. @implementedBy otk */
+export interface SessionCreateFindInput {
+  idempotencyKey: string;
+}
+
+/** Draft 9 A6 row 1. @implementedBy adapter */
+export interface SessionCreateFindResult {
+  session?: SessionFact;
+}
+
+/** Draft 9 A6 row 1. Without create, sessions are read-only. @implementedBy adapter */
+export interface SessionsCreateCapability {
+  create?(input: SessionCreateInput, call: Call): Promise<SessionCreateResult>;
+  /** Absent and unknown are `none`: do not automatically retry an uncertain create. */
+  idempotency?: OpenValue<"native" | "witness" | "none">;
+  /** When absent no witness is offered. */
+  find?(
+    input: SessionCreateFindInput,
+    call: Call,
+  ): Promise<SessionCreateFindResult>;
+}
+
+/** Draft 9 A6 row 2. @implementedBy otk */
+export interface SessionsLiveInput {
+  ids: readonly SessionID[];
+}
+
+/** Draft 9 A6 row 2. @implementedBy adapter */
+// deno-lint-ignore no-empty-interface -- additional result fields are optional.
+export interface SessionsLiveResult {}
+
+/** Draft 9 A6 row 2. When absent OTK re-reads open sessions with bounded backoff. @implementedBy adapter */
+export interface SessionsLiveCapability {
+  hold?(input: SessionsLiveInput, call: Call): Promise<SessionsLiveResult>;
+  release?(input: SessionsLiveInput, call: Call): Promise<SessionsLiveResult>;
+}
+
+/** Draft 9 A6 row 4. An unrecognized part cannot be silently dropped. @implementedBy otk */
+export interface PromptPartInput {
+  kind: OpenValue<"text" | "file" | "agent">;
+  text?: string;
+  source?: OpenValue<"upload" | "path" | "resource" | "history">;
+  name?: string;
+  mime?: string;
+  dataBase64?: string;
+  path?: string;
+  uri?: string;
+  server?: string;
+  message?: string;
+  part?: string;
+}
+
+/** Draft 9 A6 row 4 and A11. @implementedBy otk */
+export interface PromptSendInput {
+  id: SessionID;
+  correlation: string;
+  parts: readonly PromptPartInput[];
+  selection?: SelectionFact;
+  /** Fields explicitly changed; absent retains the legacy selection input semantics. */
+  selectionEdits?: readonly OpenValue<"model" | "agent" | "variant">[];
+  /** Unknown modes are unsupported. */
+  mode?: OpenValue<"normal" | "shell">;
+  /** Unknown delivery modes are unsupported. */
+  delivery?: OpenValue<"queue" | "steer" | "idle">;
+}
+
+/** Draft 9 A6 row 4. Unknown state does not prove admission. @implementedBy adapter */
+export interface PromptReceipt {
+  correlation: string;
+  message?: string;
+  state: OpenValue<"accepted" | "queued" | "started">;
+}
+
+/** Draft 9 A6 row 4. An unknown blocker still means no native effect. @implementedBy adapter */
+export interface PromptBlocked {
+  correlation: string;
+  state: "blocked";
+  blocker: OpenValue<"native-busy" | "selection-needs-idle">;
+}
+
+/** Draft 9 A6 row 4. @implementedBy otk */
+export interface PromptAbortInput {
+  id: SessionID;
+}
+
+/** Draft 9 A6 row 4. @implementedBy adapter */
+// deno-lint-ignore no-empty-interface -- additional result fields are optional.
+export interface PromptAbortResult {}
+
+/** Draft 9 A6 row 4. @implementedBy adapter */
+export interface PromptCapability {
+  /** When absent, read-only. Failure to prove the outcome is `unknown`. */
+  send?(
+    input: PromptSendInput,
+    call: Call,
+  ): Promise<PromptReceipt | PromptBlocked>;
+  /** When absent, no adapter interrupt. */
+  abort?(input: PromptAbortInput, call: Call): Promise<PromptAbortResult>;
+}
+
+/** Draft 9 A6 row 6. @implementedBy otk */
+export interface PermissionsListInput {
+  id: SessionID;
+}
+
+/** Draft 9 A6 row 6. @implementedBy adapter */
+export interface PermissionsListResult {
+  items: readonly RequestFact[];
+}
+
+/** Draft 9 A13. @implementedBy otk */
+export interface PermissionReplyInput {
+  requestID: string;
+  optionId: string;
+  note?: string;
+}
+
+/** Draft 9 A6 row 6. @implementedBy adapter */
+// deno-lint-ignore no-empty-interface -- additional result fields are optional.
+export interface PermissionReplyResult {}
+
+/** Draft 9 A6 row 6. When absent no permission is asked. @implementedBy adapter */
+export interface PermissionsCapability {
+  list?(
+    input: PermissionsListInput,
+    call: Call,
+  ): Promise<PermissionsListResult>;
+  reply?(
+    input: PermissionReplyInput,
+    call: Call,
+  ): Promise<PermissionReplyResult>;
+}
+
+/** Draft 9 A6 row 9. @implementedBy otk */
+export interface SessionCatalogInput {
+  id: SessionID;
+}
+
+/** Draft 9 A14. Unrecognized statuses have no known status. @implementedBy adapter */
+export interface SessionModelFact {
+  ref: ModelFact;
+  name?: string;
+  providerName?: string;
+  status?: OpenValue<"alpha" | "beta" | "active" | "deprecated">;
+}
+
+/** Draft 9 A14. @implementedBy adapter */
+export interface SessionModelDefault {
+  model: ModelFact;
+  purpose?: string;
+}
+
+/** Draft 9 A6 row 9. @implementedBy adapter */
+export interface SessionModelsResult {
+  items: readonly SessionModelFact[];
+  defaults?: readonly SessionModelDefault[];
+}
+
+/** Draft 9 A6 row 9. @implementedBy adapter */
+export interface SessionAgentFact {
+  id: string;
+  name?: string;
+  description?: string;
+  color?: string;
+  model?: ModelFact;
+}
+
+/** Draft 9 A6 row 9. @implementedBy adapter */
+export interface SessionAgentsResult {
+  items: readonly SessionAgentFact[];
+}
+
+/** Draft 9 A6 row 9. An absent list is not offered. @implementedBy adapter */
+export interface SessionCatalogCapability {
+  models?(input: SessionCatalogInput, call: Call): Promise<SessionModelsResult>;
+  agents?(input: SessionCatalogInput, call: Call): Promise<SessionAgentsResult>;
+}
+
+/** Draft 9 A6. Optional; detect each member separately. @implementedBy adapter */
+export interface AdapterCapabilities {
+  readonly "sessions.create"?: SessionsCreateCapability;
+  readonly "sessions.live"?: SessionsLiveCapability;
+  readonly prompt?: PromptCapability;
+  readonly permissions?: PermissionsCapability;
+  readonly "catalogs.session"?: SessionCatalogCapability;
+}
+
+/** Draft 9 A3 and A5: one running instance owns these reads. @implementedBy adapter */
+export interface Adapter extends Instance {
+  readonly sessions: SessionReads;
+  readonly messages: MessageReads;
+  /** When absent, only the required reads and lifecycle are supported. */
+  readonly capabilities?: AdapterCapabilities;
+}
