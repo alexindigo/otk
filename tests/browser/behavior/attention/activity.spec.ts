@@ -44,7 +44,7 @@ test(
       await state.product("permission.reply", {
         sessionID: "tstv1-core",
         requestID: `ask-${n}`,
-        reply: "once",
+        optionId: "once",
       });
     }
     expect((await state.observe<{ pending: number }>()).pending).toBe(0);

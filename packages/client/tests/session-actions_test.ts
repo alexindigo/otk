@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { standardPermissionOptions } from "../../../tests/fixtures/permission-options.ts";
 import { assertEquals, assertMatch, assertRejects } from "@std/assert";
 import * as client from "@otk/client";
 import { entityKey, type PromptPart } from "@otk/protocol";
@@ -1002,6 +1003,7 @@ Deno.test("session actions abort and replies use invocation-current act and neve
         time: 0,
         patterns: [],
         alwaysPatterns: [],
+        options: standardPermissionOptions,
         detail: { kind: "bash", command: "deno task check" },
       },
     });
@@ -1015,13 +1017,13 @@ Deno.test("session actions abort and replies use invocation-current act and neve
   await actions.permission({
     sessionID: "selected",
     requestID: "p",
-    reply: "once",
+    optionId: "once",
   });
   await actions.permission({
     sidecarId: "remote",
     sessionID: "background",
     requestID: "b",
-    reply: "reject",
+    optionId: "reject",
   });
   await actions.question({ requestID: "q", answers: [] });
   await actions.question({ requestID: "q" });
@@ -1032,13 +1034,13 @@ Deno.test("session actions abort and replies use invocation-current act and neve
     ["remote", "permission.reply", {
       sessionID: "selected",
       requestID: "p",
-      reply: "once",
+      optionId: "once",
     }],
     ["remote", "projects.visit", { directory: "/remote", active: true }],
     ["remote", "permission.reply", {
       sessionID: "background",
       requestID: "b",
-      reply: "reject",
+      optionId: "reject",
     }],
     ["remote", "projects.visit", { directory: "/background", active: true }],
     ["remote", "question.reply", { requestID: "q", answers: [] }],

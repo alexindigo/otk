@@ -55,7 +55,7 @@ function connection(terminal?: "succeeded" | "failed") {
 const permission = {
   requestID: "per_1",
   sessionID: "s",
-  reply: "once",
+  optionId: "once",
 } as const;
 
 Deno.test("native dismiss moves typed answers once before dispatch, even across a refusal", async function dismissWithTypedAnswer() {
@@ -159,7 +159,7 @@ Deno.test("conflict feedback during reserved cleanup observes the captured targe
       rpc.start("permission.reply", {
         ...permission,
         sessionID: "tstv1-other",
-        reply: "reject",
+        optionId: "reject",
       });
     } catch (cause) {
       conflict = cause;
@@ -311,7 +311,7 @@ for (const boundary of ["tracker publication", "failure cleanup"] as const) {
         entered = true;
         joined = rpc.start("permission.reply", { ...permission });
         try {
-          rpc.start("permission.reply", { ...permission, reply: "reject" });
+          rpc.start("permission.reply", { ...permission, optionId: "reject" });
         } catch (cause) {
           conflict = cause;
         }
@@ -357,7 +357,7 @@ Deno.test("one native permission admits one settlement across independent caller
   assertStrictEquals(remount, first);
   assertEquals(requests().length, 1);
   await assertRejects(
-    () => rpc.call("permission.reply", { ...permission, reply: "reject" }),
+    () => rpc.call("permission.reply", { ...permission, optionId: "reject" }),
     Error,
   );
   assertEquals(requests().length, 1);
