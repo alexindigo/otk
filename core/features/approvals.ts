@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { HarnessError } from "@otk/harness";
-import { ACTIVITY_PAGE_SIZE, OperationFailure } from "@otk/protocol";
+import {
+  ACTIVITY_PAGE_SIZE,
+  isCancellation,
+  OperationFailure,
+} from "@otk/protocol";
 import {
   type ApprovalDecision,
   type ApprovalSnapshot,
   canAutoApprove,
   type HarnessState,
+  type IndexEntry,
   type OperationContext,
   type PermissionActivityPage,
   type PermissionReply,
@@ -56,6 +61,17 @@ function unconfirmedReply(): OperationFailure {
     "permission.unconfirmed",
     new Error("A previous reply has no confirmed outcome"),
   );
+}
+
+function definitiveRejection(error: unknown): error is OperationFailure {
+  if (
+    !(error instanceof OperationFailure) || error.outcome !== "rejected" ||
+    error.code === "permission.policy-off" || error.code === "session.busy" ||
+    isCancellation(error.cause)
+  ) return false;
+  const status = error.facts?.status;
+  return status !== 408 && status !== 425 && status !== 429 &&
+    (status === undefined || status < 500);
 }
 
 /** Server-owned approvals, independent of browser connections/subscriptions. */
@@ -167,6 +183,7 @@ export class PermissionFeature implements FrameSource {
   #dirty = new Set<string>();
   #journal = new Map<string, "started" | "confirmed" | undefined>();
   #pending = new Map<string, Set<string>>();
+  #manualFallback = new Map<string, Set<string>>();
   #closed = false;
   #scheduled = false;
   #revision = 0;
@@ -202,16 +219,16 @@ export class PermissionFeature implements FrameSource {
       this.#owners.set(this.#default, { capability, ready: true, epoch: 0 });
     }
     this.#policies = store.policies();
-    const observe = (
-      entry: {
-        id: string;
-        deleted?: unknown;
-        attention: { permissions: number };
-      },
-    ) => {
+    const observe = (entry: IndexEntry) => {
       if (!entry.deleted && entry.attention.permissions) {
         this.#asking.add(entry.id);
       } else this.#asking.delete(entry.id);
+      const pending = entry.activity?.permissions;
+      if (pending?.fresh && entry.activityAuthority !== "stale") {
+        for (const id of this.#manualFallback.get(entry.id) ?? []) {
+          if (!pending.keys.includes(id)) this.#clearFallback(entry.id, id);
+        }
+      }
     };
     for (const entry of index.snapshotEntries()) observe(entry);
     this.#stops = [
@@ -326,6 +343,7 @@ export class PermissionFeature implements FrameSource {
     this.#dirty.clear();
     this.#journal.clear();
     this.#pending.clear();
+    this.#manualFallback.clear();
   }
   #publishPolicy(): void {
     if (this.#policyScheduled || this.#closed) return;
@@ -341,6 +359,7 @@ export class PermissionFeature implements FrameSource {
     });
   }
   #retirePolicy(sessionID: string): void {
+    if (this.#manualFallback.delete(sessionID)) this.#publishPolicy();
     if (!this.writes) {
       this.store.setAuto(sessionID, null);
       return;
@@ -395,10 +414,38 @@ export class PermissionFeature implements FrameSource {
     const rule = this.decision(id);
     return rule.enabled ? rule.id : undefined;
   }
-  /** Presentation eligibility, not authorization to dispatch a reply. */
+  /** Policy/readiness status, not permission to show or dispatch an ask. */
   attention(id: string): "human" | "automatic-waiting" | "automatic-eligible" {
     if (!this.decision(id).enabled) return "human";
     return this.#native(id)?.ready ? "automatic-eligible" : "automatic-waiting";
+  }
+  /** Filter the native pending keys, independent of readiness and grace. */
+  manualPermissionKeys(id: string, keys: readonly string[]): readonly string[] {
+    if (!keys.length || !this.decision(id).enabled) return keys;
+    const fallback = this.#manualFallback.get(id);
+    return fallback ? keys.filter((key) => fallback.has(key)) : [];
+  }
+  #markFallback(session: string, id: string): void {
+    if (this.#closed || this.#retirements.get(session)?.pending) return;
+    const entry = this.index.snapshotEntry(session);
+    const pending = entry?.activity?.permissions;
+    if (
+      entry?.deleted ||
+      pending?.fresh && entry?.activityAuthority !== "stale" &&
+        !pending.keys.includes(id) ||
+      this.store.confirmed(session, id)
+    ) return;
+    const fallback = this.#manualFallback.get(session) ?? new Set<string>();
+    if (fallback.has(id)) return;
+    fallback.add(id);
+    this.#manualFallback.set(session, fallback);
+    this.#publishPolicy();
+  }
+  #clearFallback(session: string, id: string): void {
+    const fallback = this.#manualFallback.get(session);
+    if (!fallback?.delete(id)) return;
+    if (!fallback.size) this.#manualFallback.delete(session);
+    this.#publishPolicy();
   }
   /** Only active asks can change presentation when policy or readiness changes. */
   pendingSessions(): Iterable<string> {
@@ -496,6 +543,7 @@ export class PermissionFeature implements FrameSource {
     if (!native) return;
     this.#scans.set(root, state);
     void (async () => {
+      const refusedMissing = new Map<string, PermissionRequest>();
       try {
         while (state.again && !this.#closed && native.ready) {
           state.again = false;
@@ -510,12 +558,24 @@ export class PermissionFeature implements FrameSource {
             this.#closed || generation !== this.#generation ||
             epoch !== native.epoch
           ) {
+            refusedMissing.clear();
             state.again = !this.#closed;
             continue;
           }
           const requests = rows.filter((request) =>
             this.#native(request.sessionID) === native
           );
+          if (native.capability.currentPermissions && refusedMissing.size) {
+            for (const { sessionID, id } of requests) {
+              if (
+                refusedMissing.get(this.#key(sessionID, id))?.sessionID ===
+                  sessionID
+              ) {
+                this.#markFallback(sessionID, id);
+              }
+            }
+          }
+          refusedMissing.clear();
           const keys = new Set(
             requests.map((request) => this.#key(request.sessionID, request.id)),
           );
@@ -557,13 +617,28 @@ export class PermissionFeature implements FrameSource {
             }
             if (this.#attempted.has(key)) continue;
             if (this.#flights.has(key)) continue;
+            const retirement = this.#retirements.get(request.sessionID)?.epoch;
             this.#attempted.add(key);
             try {
               await this.#answer(request, {
                 sessionID: request.sessionID,
                 requestID: request.id,
                 reply: "once",
-              }, rule);
+              }, {
+                rule,
+                rejected: (error) => {
+                  if (
+                    generation !== this.#generation || epoch !== native.epoch ||
+                    retirement !==
+                      this.#retirements.get(request.sessionID)?.epoch
+                  ) return;
+                  if (
+                    error.code === "permission.inventory-changed" ||
+                    error.facts?.status === 404
+                  ) refusedMissing.set(key, request);
+                  else this.#markFallback(request.sessionID, request.id);
+                },
+              });
             } catch (error) {
               if (
                 error instanceof OperationFailure &&
@@ -622,10 +697,14 @@ export class PermissionFeature implements FrameSource {
   async #answer(
     request: PermissionRequest,
     input: PermissionReply,
-    rule?: ApprovalDecision,
+    automatic?: {
+      rule: ApprovalDecision;
+      rejected(error: OperationFailure): void;
+    },
     operation?: OperationContext,
     custody?: { resending: boolean },
   ): Promise<void> {
+    const rule = automatic?.rule;
     const key = this.#key(request.sessionID, request.id);
     if (this.#closed) {
       throw rejectedReply("Server is stopping", operation);
@@ -739,7 +818,8 @@ export class PermissionFeature implements FrameSource {
       try {
         await context?.beforeEffect();
         recheckDispatch();
-        await native.capability.replyPermission(input, context);
+        if (rule) await native.capability.replyPermission(input, context, true);
+        else await native.capability.replyPermission(input, context);
       } catch (error) {
         if (
           !this.#closed && (!context ||
@@ -792,12 +872,18 @@ export class PermissionFeature implements FrameSource {
               ? error
               : "Permission reply failed",
           });
+          if (!context?.signal.aborted && definitiveRejection(error)) {
+            automatic?.rejected(error);
+          }
         }
         throw error;
       }
       // A failed or lost commit acknowledgement is not evidence of a failed
       // native reply. Leave the started record as the no-resend fence.
-      if (!this.#closed) await finish(started.id, { outcome: "confirmed" });
+      if (!this.#closed) {
+        await finish(started.id, { outcome: "confirmed" });
+        this.#clearFallback(request.sessionID, request.id);
+      }
     } finally {
       this.#flights.delete(key);
     }

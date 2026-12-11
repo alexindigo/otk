@@ -2,6 +2,8 @@
 import type { PermissionsCapability } from "@otk/harness";
 import {
   belongsToSession,
+  OperationFailure,
+  type PendingReplyIdentity,
   type PermissionRequest,
   type SessionLookup,
 } from "@otk/protocol";
@@ -24,6 +26,21 @@ export function permissions(
   entry: SessionLookup,
   pending: () => Iterable<PendingPermission>,
 ): PermissionsCapability {
+  async function current(identity: PendingReplyIdentity, signal?: AbortSignal) {
+    const rows = await client.json<RawPermission[]>("/permission", {
+      lane: "control",
+      query: { directory: identity.directory },
+      signal,
+    });
+    const raw = rows.find((row) =>
+      row.id === identity.requestID &&
+      ids.encode(row.sessionID) === identity.sessionID &&
+      (!identity.tool ||
+        row.tool?.callID === identity.tool.callID &&
+          row.tool?.messageID === identity.tool.messageID)
+    );
+    return raw && mapPermission(raw);
+  }
   return {
     pendingReply: {
       identify(id) {
@@ -36,21 +53,7 @@ export function permissions(
             row.tool,
           );
       },
-      async current(identity, signal) {
-        const rows = await client.json<RawPermission[]>("/permission", {
-          lane: "control",
-          query: { directory: identity.directory },
-          signal,
-        });
-        const raw = rows.find((row) =>
-          row.id === identity.requestID &&
-          ids.encode(row.sessionID) === identity.sessionID &&
-          (!identity.tool ||
-            row.tool?.callID === identity.tool.callID &&
-              row.tool?.messageID === identity.tool.messageID)
-        );
-        return raw && mapPermission(raw);
-      },
+      current,
       terminal: (identity, signal) => replyTerminal(client, identity, signal),
     },
     async currentPermissions(sessionID, signal) {
@@ -68,13 +71,15 @@ export function permissions(
         request,
       ) => belongsToSession(request.sessionID, sessionID, entry));
     },
-    async replyPermission(input, operation) {
+    async replyPermission(input, operation, verifySettlement) {
       ids.decode(input.sessionID);
       const asking = [...pending()].find(({ request }) =>
         request.id === input.requestID && request.sessionID === input.sessionID
       );
       const target = asking?.directory ??
         await directory.resolve(input.sessionID);
+      const identity = verifySettlement &&
+        replyIdentity(input.requestID, input.sessionID, target, asking?.tool);
       await client.json(
         `/permission/${encodeURIComponent(input.requestID)}/reply`,
         {
@@ -87,6 +92,27 @@ export function permissions(
           body: { reply: input.reply, message: input.message },
         },
       );
+      if (verifySettlement) {
+        let offered: PermissionRequest | undefined;
+        try {
+          if (!identity) throw new Error("Missing pending permission location");
+          offered = await current(identity, operation?.signal);
+        } catch (cause) {
+          throw new OperationFailure(
+            "unknown",
+            "permission.unconfirmed",
+            cause,
+          );
+        }
+        if (offered) {
+          throw new OperationFailure(
+            "rejected",
+            "permission.still-pending",
+            undefined,
+            { reason: "The native request is still pending after the reply." },
+          );
+        }
+      }
     },
     listPermissions(sessionID, signal) {
       ids.decode(sessionID);

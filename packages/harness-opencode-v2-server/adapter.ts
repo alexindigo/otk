@@ -7,6 +7,7 @@ import { DeliveryBackfill, DeliveryJoin, reviewActivity } from "@otk/harness";
 import {
   type DigestPolicy,
   type DigestPort,
+  EventRefresh,
   type ExternalToolRegistration,
   ExternalToolSignIns,
   type Harness,
@@ -62,7 +63,6 @@ import { type PendingRoute, V2Pending } from "./pending.ts";
 import { V2Prompt, v2PromptDelivery } from "./prompt.ts";
 import { parkedShellResult, V2Shells } from "./shells.ts";
 import { requestFailureRecord } from "./request-failure.ts";
-import { EventRefresh } from "./event-refresh.ts";
 
 export interface OpencodeV2ServerConfig {
   serviceFile: string;

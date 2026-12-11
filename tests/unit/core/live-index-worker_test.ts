@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
+import type { PermissionRequest } from "@otk/protocol";
 import { Finishes } from "@otk/store";
 import { IndexStore } from "../../../core/index/store.ts";
 import { InstanceRegistry } from "../../../core/instances.ts";
@@ -14,7 +15,7 @@ import {
 import { OpencodeV1Adapter } from "@otk/harness-opencode-v1";
 import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
 import { cfg, fixture } from "../../support/config.ts";
-import { test } from "../../support/resources.ts";
+import { resources, test } from "../../support/resources.ts";
 import { testPublication } from "../../support/transcript-publication.ts";
 
 async function within<T>(work: Promise<T>): Promise<T> {
@@ -388,3 +389,392 @@ test("V2 buffered terminal joins its real worker before replay content and readi
     await store.close();
   }
 });
+
+// These cases deliberately send frames only after native readiness. They cover
+// the live parser's backpressure, not the separate bootstrap replay path above.
+const livePacketID = (id: string) => `opcv1-packet-${id}`;
+function liveFrame(type: string, properties = {}) {
+  const raw = JSON.stringify({
+    directory: "/project",
+    payload: { type, properties },
+  });
+  return { text: `data: ${raw}\n\n`, bytes: raw.length * 2 };
+}
+
+function liveCreate(id: string, parent?: string, padding = "") {
+  return liveFrame("session.created", {
+    info: {
+      id: `packet-${id}`,
+      ...(parent && { parentID: `packet-${parent}` }),
+      projectID: "project",
+      directory: "/project",
+      title: id,
+      time: { created: 1, updated: 1 },
+    },
+    padding,
+  });
+}
+
+function liveAsk(id: string) {
+  return liveFrame("permission.asked", {
+    id: "perm-exact",
+    sessionID: `packet-${id}`,
+    permission: "external_directory",
+    patterns: ["/outside/one", "/outside/two"],
+    always: ["/outside/*"],
+    metadata: {},
+    tool: { callID: "call-exact", messageID: "message-exact" },
+  });
+}
+
+async function livePacketFixture() {
+  const root = await fixture(), config = cfg(), index = new IndexStore();
+  config.harness.db = join(root, "native.db");
+  const store = await openApplicationDurableStore({
+    statePath: root,
+    busyms: 0,
+    reads: (q) => ({
+      ownership: sessionOwnershipReads(q),
+      finishes: new Finishes(q),
+    }),
+  });
+  resources().defer("live packet store", () => store.close());
+  const owners = workerOwnership(store, () => {});
+  const reached = Promise.withResolvers<void>();
+  const commit = Promise.withResolvers<void>();
+  const committed = Promise.withResolvers<void>();
+  const acknowledge = Promise.withResolvers<void>();
+  const ready = Promise.withResolvers<void>();
+  const aborted = Promise.withResolvers<void>();
+  const initialRead = Promise.withResolvers<void>();
+  const packets: string[][] = [], order: string[] = [];
+  const creates = new Set<string>();
+  const asks: { id: string; request: PermissionRequest }[] = [];
+  const publicationWaits = new Map<string, PromiseWithResolvers<void>>();
+  function recordPublication(key: string): void {
+    order.push(key);
+    publicationWaits.get(key)?.resolve();
+    publicationWaits.delete(key);
+  }
+  function waitPublication(key: string): Promise<void> {
+    if (order.includes(key)) return Promise.resolve();
+    const wait = publicationWaits.get(key) ?? Promise.withResolvers<void>();
+    publicationWaits.set(key, wait);
+    return wait.promise;
+  }
+  let pulls = 0;
+  let nextRead: PromiseWithResolvers<void> | undefined;
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const encoder = new TextEncoder();
+  bindWorkerHistory(
+    index,
+    {
+      async execute(command, lane) {
+        let held = false;
+        if (command.name === "startupHistory") {
+          const ids = command.input.rows.map(({ id }) => id);
+          if (ids.some((id) => id.startsWith("opcv1-packet-"))) {
+            assertEquals(lane, "interactive");
+            packets.push(ids);
+            order.push(`write:${ids.join(",")}`);
+            held = packets.length === 1;
+          }
+        }
+        if (held) {
+          reached.resolve();
+          await commit.promise;
+        }
+        const result = await store.execute(command, lane);
+        if (held) {
+          committed.resolve();
+          await acknowledge.promise;
+        }
+        return result;
+      },
+    },
+    owners,
+    store.read.finishes,
+  );
+  index.observe((row) => {
+    if (!row.id.startsWith("opcv1-packet-") || creates.has(row.id)) return;
+    creates.add(row.id);
+    recordPublication(`create:${row.id}`);
+  });
+  const publication = testPublication(config.messages);
+  const adapter = new OpencodeV1Adapter(
+    config,
+    publication,
+    (input, options) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/global/health") {
+        return Promise.resolve(Response.json({ version: "1.19.3" }));
+      }
+      if (path === "/global/event") {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            stream = controller;
+            options?.signal?.addEventListener("abort", () => {
+              aborted.resolve();
+              try {
+                controller.close();
+              } catch { /* stream already retired */ }
+            }, { once: true });
+            controller.enqueue(
+              encoder.encode(liveFrame("server.connected").text),
+            );
+          },
+          pull() {
+            pulls++;
+            initialRead.resolve();
+            nextRead?.resolve();
+            nextRead = undefined;
+          },
+        }, { highWaterMark: 0 });
+        return Promise.resolve(new Response(body));
+      }
+      return Promise.resolve(
+        Response.json(path === "/session/status" ? {} : []),
+      );
+    },
+  );
+  const instance = InstanceRegistry.standalone(adapter).default;
+  resources().defer("live packet instance", () => {
+    commit.resolve();
+    acknowledge.resolve();
+    return instance.stop();
+  });
+  await within(startInstance(instance, index, owners, {
+    broadcast() {},
+    // The adapter owns publication.bind; observe the actual routed output.
+    content(id, op) {
+      if (op.op !== "permission.upsert") return;
+      asks.push({ id, request: op.request });
+      recordPublication(`ask:${op.request.id}`);
+    },
+    publishHarness() {},
+    transcriptInvalidated() {},
+    connection() {},
+    instanceConnection(_id, state) {
+      if (state === "connected") ready.resolve();
+    },
+  }));
+  await within(Promise.all([ready.promise, initialRead.promise]));
+  return {
+    index,
+    owner: instance.descriptor.id,
+    packets,
+    order,
+    creates,
+    asks,
+    waitPublication,
+    reached: reached.promise,
+    committed: committed.promise,
+    aborted: aborted.promise,
+    pulls: () => pulls,
+    commit: () => commit.resolve(),
+    acknowledge: () => acknowledge.resolve(),
+    stop: () => instance.stop(),
+    end(frame: ReturnType<typeof liveFrame>) {
+      stream.enqueue(encoder.encode(frame.text));
+      stream.close();
+    },
+    storedOwner: (id: string) => store.read.ownership.get(id),
+    claimForeign: (ids: string[]) =>
+      store.execute({
+        name: "sessionOwners.claim",
+        input: { instance: "foreign", ids, firstSeen: 1 },
+      }),
+    send(...frames: ReturnType<typeof liveFrame>[]) {
+      // The next pull observes transport read-ahead, not publication.
+      assertEquals(nextRead, undefined);
+      const drained = nextRead = Promise.withResolvers<void>();
+      stream.enqueue(encoder.encode(frames.map(({ text }) => text).join("")));
+      return drained.promise;
+    },
+  };
+}
+
+test("V1 live ownership packets publish ordered creates before an exact permission barrier", async function permissionBarrier() {
+  const f = await livePacketFixture();
+  const [z, a, y, b] = ["z", "a", "y", "b"].map(livePacketID);
+  const drained = f.send(
+    liveCreate("z"),
+    liveCreate("a"),
+    liveAsk("a"),
+    liveCreate("y"),
+    liveCreate("b"),
+  );
+  await within(f.reached);
+  assertEquals(f.packets, [[z, a]]);
+  assertEquals(f.storedOwner(z), undefined);
+  f.commit();
+  await within(f.committed);
+  assertEquals(f.storedOwner(z), f.owner);
+  assertEquals(f.storedOwner(a), f.owner);
+  assertEquals(f.index.snapshotEntry(z), undefined);
+  assertEquals(f.index.snapshotEntry(a), undefined);
+  assertEquals(f.order, [`write:${z},${a}`]);
+  assertEquals(f.asks, []);
+
+  f.acknowledge();
+  await within(Promise.all([
+    drained,
+    f.waitPublication("ask:perm-exact"),
+    f.waitPublication(`create:${b}`),
+  ]));
+  assertEquals(f.packets, [[z, a], [y, b]]);
+  assertEquals(f.order, [
+    `write:${z},${a}`,
+    `create:${z}`,
+    `create:${a}`,
+    "ask:perm-exact",
+    `write:${y},${b}`,
+    `create:${y}`,
+    `create:${b}`,
+  ]);
+  assertEquals(f.asks.length, 1);
+  const { time, ...request } = f.asks[0].request;
+  assert(Number.isFinite(time) && time > 0);
+  assertEquals(f.asks[0].id, a);
+  assertEquals(request, {
+    id: "perm-exact",
+    sessionID: a,
+    kind: "external_directory",
+    title: "external_directory",
+    patterns: ["/outside/one", "/outside/two"],
+    alwaysPatterns: ["/outside/*"],
+    toolCall: "call-exact",
+    detail: { kind: "generic", summary: "/outside/one, /outside/two" },
+  });
+});
+
+test("V1 live ownership packets apply mixed child and parent verdicts in source order", async function mixedVerdicts() {
+  const f = await livePacketFixture();
+  const [first, foreignChild, rejected, foreignParent, last, ourParent] = [
+    "first",
+    "foreign-child",
+    "rejected",
+    "foreign-parent",
+    "last",
+    "our-parent",
+  ].map(livePacketID);
+  const drained = f.send(
+    liveCreate("first"),
+    liveCreate("foreign-child", "unused-parent"),
+    liveCreate("rejected", "foreign-parent"),
+    liveCreate("last", "our-parent"),
+  );
+  await within(f.reached);
+  assertEquals(f.packets, [[first, foreignChild, rejected, last]]);
+  // Create the conflicts after planning, so the transaction must return a
+  // mixed verdict rather than the read view filtering the rejected rows early.
+  await within(f.claimForeign([foreignChild, foreignParent]));
+  f.commit();
+  await within(f.committed);
+  assertEquals([...f.creates], []);
+  f.acknowledge();
+  await within(Promise.all([drained, f.waitPublication(`create:${last}`)]));
+  assertEquals([...f.creates], [first, last]);
+  assertEquals(f.index.snapshotEntry(foreignChild), undefined);
+  assertEquals(f.index.snapshotEntry(rejected), undefined);
+  assertEquals(f.index.snapshotEntry(last)?.parentID, ourParent);
+  assertEquals(f.storedOwner(first), f.owner);
+  assertEquals(f.storedOwner(last), f.owner);
+  assertEquals(f.storedOwner(ourParent), f.owner);
+  assertEquals(f.storedOwner(foreignChild), "foreign");
+  assertEquals(f.storedOwner(foreignParent), "foreign");
+  assertEquals(f.storedOwner(rejected), undefined);
+  assertEquals(f.storedOwner(livePacketID("unused-parent")), undefined);
+});
+
+test("V1 live ownership packets flush an idle singleton without more stream traffic", async function idleSingleton() {
+  const f = await livePacketFixture(), id = livePacketID("only");
+  const drained = f.send(liveCreate("only"));
+  await within(f.reached);
+  assertEquals(f.packets, [[id]]);
+  assertEquals([...f.creates], []);
+  f.commit();
+  await within(f.committed);
+  f.acknowledge();
+  await within(Promise.all([drained, f.waitPublication(`create:${id}`)]));
+  assertEquals([...f.creates], [id]);
+});
+
+test("V1 reads split chunks during a held live write and drains the final chunk at EOF", async function splitPacketEOF() {
+  const f = await livePacketFixture();
+  const [first, second, last] = ["first", "second", "last"].map(livePacketID);
+  await within(Promise.all([f.send(liveCreate("first")), f.reached]));
+  // The next pull proves the second chunk was parsed while the first write
+  // was held. Close with another chunk still owed to the parser.
+  await within(f.send(liveCreate("second")));
+  f.end(liveCreate("last"));
+  f.commit();
+  await within(f.committed);
+  assertEquals(f.packets, [[first]]);
+  assertEquals([...f.creates], []);
+
+  f.acknowledge();
+  await within(Promise.all([f.waitPublication(`create:${last}`), f.aborted]));
+  assertEquals(f.packets, [[first], [second, last]]);
+  assertEquals([...f.creates], [first, second, last]);
+});
+
+test("V1 live ownership packets discard publication and their permission tail on cancellation", async function cancelPacket() {
+  const f = await livePacketFixture();
+  const [a, b] = ["a", "b"].map(livePacketID);
+  void f.send(liveCreate("a"), liveCreate("b"), liveAsk("b"));
+  await within(f.reached);
+  f.commit();
+  await within(f.committed);
+  const stopping = f.stop();
+  await within(f.aborted);
+  f.acknowledge();
+  await within(stopping);
+  assertEquals(f.packets, [[a, b]]);
+  assertEquals(f.storedOwner(a), f.owner);
+  assertEquals(f.storedOwner(b), f.owner);
+  assertEquals([...f.creates], []);
+  assertEquals(f.asks, []);
+});
+
+// Exercise each existing bootstrap bound separately; the live packet must
+// respect both even when an entire over-limit run arrives in one read.
+const packetRowsLimit = 128, packetTextLimit = 4 * 1024 * 1024;
+for (const limit of ["rows", "text"] as const) {
+  test(`V1 live ownership packets enforce the ${limit} limit and pause reads until ack`, async function boundedPacket() {
+    const f = await livePacketFixture();
+    const names = Array.from(
+      { length: limit === "rows" ? packetRowsLimit + 1 : 3 },
+      (_, i) => `row-${i}`,
+    );
+    const ids = names.map(livePacketID);
+    const padding = limit === "text" ? "x".repeat(800 * 1024) : "";
+    const frames = names.map((id) => liveCreate(id, undefined, padding));
+    const sizes = new Map(ids.map((id, i) => [id, frames[i].bytes]));
+    const pulls = f.pulls();
+    const drained = f.send(...frames);
+    await within(f.reached);
+    assert(f.packets[0].length > 1);
+    f.commit();
+    await within(f.committed);
+    assertEquals(f.pulls(), pulls);
+    assertEquals(f.packets.length, 1);
+    assertEquals([...f.creates], []);
+    f.acknowledge();
+    await within(Promise.all([
+      drained,
+      f.waitPublication(`create:${ids.at(-1)}`),
+    ]));
+
+    assert(f.packets.length > 1);
+    assertEquals(f.packets.flat(), ids);
+    for (const packet of f.packets) {
+      assert(packet.length <= packetRowsLimit);
+      assert(
+        packet.reduce((bytes, id) => bytes + sizes.get(id)!, 0) <=
+          packetTextLimit,
+      );
+    }
+    assertEquals([...f.creates], ids);
+  });
+}

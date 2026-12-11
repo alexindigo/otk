@@ -24,7 +24,7 @@ export class EventRefresh {
     this.#latest.delete(key);
     this.#pending.delete(key);
   }
-  get pressure() {
+  get pressure(): { pending: number; active?: string; oldestAgeMs: number } {
     return {
       pending: this.#pending.size,
       active: this.#active,

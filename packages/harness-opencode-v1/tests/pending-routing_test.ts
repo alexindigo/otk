@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { type DigestPort, SessionIndex } from "@otk/harness";
+import { type DigestPort, type HarnessSink, SessionIndex } from "@otk/harness";
 import type { ContentOp, SessionMetadata } from "@otk/protocol";
 import { OpencodeV1Adapter } from "../adapter.ts";
 import { sourceRef } from "../records.ts";
@@ -202,13 +202,148 @@ test("known pending input routes publish before a held hydration", async () => {
   }
 });
 
+test("V1 permission publishes while live project discovery is held", async () => {
+  const started = Promise.withResolvers<string>();
+  const release = Promise.withResolvers<void>();
+  const outcome = Promise.withResolvers<"blocked" | "published">();
+  let live = false, joined = false;
+  const f = await routedAdapter(false, {
+    beforeProjectRefresh(directory) {
+      // If the held read is inside the first create handler, the ordered
+      // stream cannot reach the ask: that handler has not reached its join.
+      if (!joined) outcome.resolve("blocked");
+      started.resolve(directory);
+      return release.promise;
+    },
+    joinPublication() {
+      if (live) joined = true;
+      return Promise.resolve();
+    },
+    onContent(op) {
+      if (op.op === "permission.upsert") outcome.resolve("published");
+    },
+  });
+  const command = "printf probe";
+  const create = (id: string) =>
+    f.emit("session.created", {
+      info: {
+        id,
+        directory: "/project",
+        projectID: "p",
+        title: id,
+        version: "1.19.3",
+        time: { created: 1, updated: 1 },
+      },
+    });
+  try {
+    f.index.upsertMetadata(f.parent);
+    f.index.upsertMetadata(f.child);
+    live = true;
+    create("first");
+    assertEquals(await started.promise, "/project");
+    create("second");
+    create("third");
+    f.emit("permission.asked", {
+      id: "permission-under-churn",
+      sessionID: "child",
+      permission: "bash",
+      patterns: [command],
+      always: [],
+      metadata: { command, cwd: "/project" },
+      tool: { messageID: "probe-message", callID: "probe-call" },
+    });
+    assertEquals(
+      await outcome.promise,
+      "published",
+      "the ask must publish before project discovery is released",
+    );
+    assertEquals(
+      ["first", "second", "third"].map((id) =>
+        f.index.getMetadata(`opcv1-${id}`)?.title
+      ),
+      ["first", "second", "third"],
+    );
+    const requests = f.ops.flatMap((op) =>
+      op.op === "permission.upsert" ? [op.request] : []
+    );
+    assertEquals(requests.map(({ time: _time, ...request }) => request), [
+      {
+        id: "permission-under-churn",
+        sessionID: f.child.id,
+        kind: "bash",
+        title: "bash",
+        patterns: [command],
+        alwaysPatterns: [],
+        toolCall: "probe-call",
+        detail: { kind: "bash", command, cwd: "/project" },
+      },
+    ]);
+    assertEquals(
+      await f.adapter.capabilities.permissions!.listPermissions(f.parent.id),
+      requests,
+    );
+    assertEquals(f.index.getMetadata(f.child.id)?.attention.permissions, 1);
+    assertEquals(
+      f.index.getMetadata(f.parent.id)?.attention.childPermissions,
+      1,
+    );
+    assertEquals(f.hydrated, []);
+  } finally {
+    release.resolve();
+    await f.adapter.core.stop();
+  }
+});
+
+test("V1 discovers each live create directory once after settling", async () => {
+  const reads: string[] = [], published: string[] = [];
+  const f = await routedAdapter(false, {
+    beforeProjectRefresh(directory) {
+      reads.push(directory);
+      return Promise.resolve();
+    },
+    projectSeeds() {
+      const directory = reads.at(-1);
+      if (directory) published.push(directory);
+    },
+  });
+  const create = (id: string, directory: string) =>
+    f.emit("session.created", {
+      info: {
+        id,
+        directory,
+        projectID: directory,
+        title: id,
+        time: { created: 1, updated: 1 },
+      },
+    });
+  try {
+    create("first", "/project");
+    await waitFor(() => published.includes("/project"), Boolean, 3000);
+    create("same", "/project");
+    create("different", "/other-project");
+    // Refreshes share one owner. A repeated /project read would run before
+    // this different project's seed publication, not after the assertion.
+    await waitFor(() => published.includes("/other-project"), Boolean, 3000);
+    assertEquals(f.index.getMetadata("opcv1-same")?.directory, "/project");
+    assertEquals(reads, ["/project", "/other-project"]);
+  } finally {
+    await f.adapter.core.stop();
+  }
+});
+
 async function routedAdapter(
   unavailable: boolean,
   {
     beforeHydrate,
+    beforeProjectRefresh,
+    projectSeeds,
+    joinPublication,
     onContent,
   }: {
     beforeHydrate?: () => Promise<void>;
+    beforeProjectRefresh?: (directory: string) => Promise<void>;
+    projectSeeds?: HarnessSink["projectSeeds"];
+    joinPublication?: HarnessSink["joinPublication"];
     onContent?: (op: ContentOp) => void;
   } = {},
 ) {
@@ -241,7 +376,12 @@ async function routedAdapter(
   const digest: DigestPort = {
     start: () => Promise.resolve(),
     stop: () => Promise.resolve(),
-    projects: () => Promise.resolve({ projects: [], hints: [] }),
+    async projects(_connection, _signal, _publish, directory) {
+      if (directory !== undefined && beforeProjectRefresh) {
+        await beforeProjectRefresh(directory);
+      }
+      return { projects: [], hints: [] };
+    },
     catalog: () => Promise.reject(new Error("No population catalog")),
     async hydrate(ids) {
       if (unavailable) {
@@ -332,6 +472,8 @@ async function routedAdapter(
       indexReset: (rows) => index.reset(rows),
       indexUpsert: (row) => index.upsertMetadata(row),
       indexRemove: (id) => index.remove(id),
+      projectSeeds,
+      joinPublication,
       content: (_id, op) => {
         ops.push(op);
         onContent?.(op);

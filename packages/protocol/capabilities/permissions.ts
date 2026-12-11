@@ -9,6 +9,8 @@ export interface PermissionsCapability {
   replyPermission(
     input: PermissionReply,
     operation?: OperationContext,
+    /** Automatic replies must verify native settlement before confirming. */
+    verifySettlement?: true,
   ): Promise<void>;
   listPermissions(
     sessionID: string,

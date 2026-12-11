@@ -8,6 +8,7 @@ import { OtkDb, permissionMigrations, PermissionStore } from "@otk/store";
 import { entityKey, type PermissionActivityPage } from "@otk/protocol";
 import { startApplication } from "../../application.ts";
 import { InboxFeature } from "../../core/features/inbox.ts";
+import { RequestAttention } from "../../core/features/request-attention.ts";
 import { PERMISSION_GRACE_MS } from "../../core/index/entity-states.ts";
 import { InstanceRegistry } from "../../core/instances.ts";
 import { BrowserV2Native } from "../support/browser-native.ts";
@@ -169,8 +170,12 @@ test("@attention @transport a permission ended while OTK was down is not surface
   }
 });
 
-for (const staysPending of [false, true]) {
-  test(`@attention @transport inherited startup approval waits for readiness: pending through grace=${staysPending}`, async () => {
+for (const outcome of [false, true, "rejected", "ack-pending"] as const) {
+  const staysPending = outcome === true;
+  const scenario = typeof outcome === "boolean"
+    ? `pending through grace=${outcome}`
+    : outcome;
+  test(`@attention @transport inherited startup approval waits for readiness: ${scenario}`, async () => {
     const stack = await nativeFixture({ "*": "ask" });
     const { oc, fake } = stack;
     const root = await oc.createSession("Startup approval policy owner");
@@ -219,18 +224,43 @@ for (const staysPending of [false, true]) {
     settings.state.path = state.path;
 
     const releaseReply = Promise.withResolvers<void>();
+    const releaseInventory = Promise.withResolvers<void>();
     const attempts: unknown[] = [], responses: number[] = [];
+    const freshInventories: { id: string; sessionID: string }[][] = [];
+    let freshReadStarted = false;
+    const v2 = oc.kind === "opencode-v2-server";
     const fetcher: typeof fetch = async (input, init) => {
       const request = new Request(input, init);
+      const path = new URL(request.url).pathname;
+      if (
+        outcome === "ack-pending" && responses.length &&
+        request.method === "GET" &&
+        path === (v2 ? "/api/permission/request" : "/permission")
+      ) {
+        freshReadStarted = true;
+        await releaseInventory.promise;
+        // Pass through to native: the pre-reply cache cannot supply this result.
+        const response = await fetch(request);
+        if (response.ok) {
+          const body = await response.clone().json();
+          freshInventories.push(v2 ? body.data : body);
+        }
+        return response;
+      }
       if (
         request.method !== "POST" ||
-        !new URL(request.url).pathname.endsWith(
-          `/permission/${pending.id}/reply`,
-        )
+        !path.endsWith(`/permission/${pending.id}/reply`)
       ) return await fetch(request);
       attempts.push(await request.clone().json());
       await releaseReply.promise;
-      const response = await fetch(request);
+      // Only the original controls send a real reply, to their own fake-LLM ask.
+      const response = outcome === "rejected"
+        ? Response.json({ message: "Fixture refused permission reply" }, {
+          status: 409,
+        })
+        : outcome === "ack-pending"
+        ? v2 ? new Response(null, { status: 204 }) : Response.json(true)
+        : await fetch(request);
       responses.push(response.status);
       return response;
     };
@@ -271,6 +301,7 @@ for (const staysPending of [false, true]) {
     );
     resources().defer("held approval application", async () => {
       releaseReply.resolve();
+      releaseInventory.resolve();
       await app.stop();
     });
     const inbox = app.connections.sources.find((s) =>
@@ -349,18 +380,97 @@ for (const staysPending of [false, true]) {
     ready!();
     await waitFor(() => attempts.length, (count) => count === 1);
     assertHidden();
+    const fenceViews = async () => {
+      const selectedBaseline = client.frames.length;
+      const foreignBaseline = foreign.frames.length;
+      client.lease({
+        directory: oc.directory,
+        selected: helper.id,
+        crumbs: [],
+        rows: [],
+      });
+      foreign.lease({
+        directory: join(oc.root, "foreign"),
+        crumbs: [],
+        rows: [],
+      });
+      await Promise.all([
+        waitFor(
+          () => client.frames.slice(selectedBaseline),
+          (frames) => frames.some((frame) => frame.t === "inbox.snapshot"),
+        ),
+        waitFor(
+          () => foreign.frames.slice(foreignBaseline),
+          (frames) => frames.some((frame) => frame.t === "view.ready"),
+        ),
+      ]);
+    };
     if (staysPending) {
       clock.advanceTo(4 * PERMISSION_GRACE_MS - 1);
       assertHidden();
       assert(!foreignRoute());
       clock.advanceTo(4 * PERMISSION_GRACE_MS);
+      await fenceViews();
+      assertHidden();
+      assert(!foreignRoute(), "An in-flight auto reply must not route abroad");
+      assertEquals(responses, [], "The native reply is still held");
+    }
+    releaseReply.resolve();
+    if (outcome === "rejected" || outcome === "ack-pending") {
+      const attention = app.connections.sources.find((source) =>
+        source instanceof RequestAttention
+      );
+      assert(attention);
+      const kinds = () => attention.attentionOf(helper.id);
+      if (outcome === "ack-pending") {
+        await waitFor(() => freshReadStarted, Boolean);
+        clock.advanceTo(4 * PERMISSION_GRACE_MS);
+        await fenceViews();
+        assertHidden();
+        assert(!foreignRoute(), "The pre-ack cache must not route the ask");
+        assert(!kinds().includes("permission"));
+        assertEquals(freshInventories, []);
+        releaseInventory.resolve();
+        await waitFor(
+          () => freshInventories,
+          (reads) =>
+            reads.some((rows) =>
+              rows.some((row) =>
+                row.id === pending.id && row.sessionID === helper.nativeID
+              )
+            ),
+        );
+      } else {
+        const activity = await waitFor(
+          () =>
+            client.rpc<PermissionActivityPage>("permission.activity", {
+              sessionID: helper.id,
+            }),
+          (page) => page.entries.some((row) => row.outcome === "failed"),
+        );
+        assertEquals(
+          activity.entries.map((row) => [
+            row.request.id,
+            row.source,
+            row.outcome,
+          ]),
+          [[pending.id, "auto", "failed"]],
+        );
+      }
+      assertEquals(await oc.listPermissions(helper.id), [pending]);
+      await waitFor(kinds, (value) => value.includes("permission"));
+      await fenceViews();
+      assertHidden();
+      clock.advanceTo(clock.now() + PERMISSION_GRACE_MS);
       assertEquals(await waitFor(paint, (value) => value.dock), {
         dock: true,
         lamp: "blocked",
       });
       await waitFor(foreignRoute, Boolean);
+      assertEquals(attempts, [v2 ? { decision: "once" } : { reply: "once" }]);
+      assertEquals(responses, [outcome === "rejected" ? 409 : v2 ? 204 : 200]);
+      return;
     }
-    releaseReply.resolve();
     await waitFor(() => oc.listPermissions(helper.id), (rows) => !rows.length);
     const activity = await waitFor(
       () =>

@@ -10,6 +10,7 @@ import type { FrameSource } from "../ws/connections.ts";
 import type { SessionFormFact } from "./forms.ts";
 
 interface AttentionFacts {
+  manualPermissionKeys?(id: string, keys: readonly string[]): readonly string[];
   approvalEnabled?(id: string): boolean;
   sessionForms?(id?: string): Iterable<SessionFormFact>;
   transcriptFinish?(id: string, after: number): number | undefined;
@@ -30,8 +31,8 @@ export class RequestAttention implements FrameSource {
   #stops: (() => void)[];
   constructor(
     readonly index: IndexStore,
-    // Human routing keeps its native inventory. Automatic routing can only
-    // borrow the public request identities released by the shared grace.
+    // Ordinary asks keep native routing. Fallbacks borrow the public request
+    // identities released by the shared grace.
     readonly permissionRoute: (id: string) => false | readonly { id: string }[],
     readonly facts: AttentionFacts = {},
   ) {
@@ -73,11 +74,12 @@ export class RequestAttention implements FrameSource {
       ? undefined
       : entry?.activity;
     const kinds: HydrationAttentionKind[] = [];
-    if (
-      activity?.permissions?.fresh === true &&
-      activity.permissions.keys.length &&
-      !this.facts.approvalEnabled?.(id)
-    ) kinds.push("permission");
+    if (activity?.permissions?.fresh === true) {
+      const keys = activity.permissions.keys;
+      const manual = this.facts.manualPermissionKeys?.(id, keys) ??
+        (this.facts.approvalEnabled?.(id) ? [] : keys);
+      if (manual.length) kinds.push("permission");
+    }
 
     let question = false;
     const formIDs = new Set<string>();

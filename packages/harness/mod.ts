@@ -38,11 +38,14 @@ export { applyStartupChunks, startupHistory } from "./startup-chunks.ts";
 export { DeliveryBackfill } from "./delivery-backfill.ts";
 export { DeliveryJoin } from "./delivery-join.ts";
 export { DeliveryIndex } from "./delivery-index.ts";
+export { EventRefresh } from "./event-refresh.ts";
 /** Harness-neutral lifecycle, session contracts and optional capabilities. */
 export * from "./types.ts";
 export { CapabilityRegistry, requireCapability } from "./registry.ts";
 export {
   type IndexPublicationDependency,
+  type NativeIndexVerdict,
+  type NativeIndexWitness,
   SessionIndex,
   type SessionIndexView,
 } from "./index.ts";

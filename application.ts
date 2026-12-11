@@ -715,10 +715,11 @@ export async function startApplication(
     if (approvals) sources.push(approvals);
     rpc.observeTranscriptMarks = (changed) =>
       inbox.observeTranscriptMarks(changed);
+    const manualPermissionKeys = (id: string, keys: readonly string[]) =>
+      approvals?.manualPermissionKeys(id, keys) ?? keys;
     if (approvals) {
       inbox.approvalAttention(
-        (id, keys) =>
-          approvals.attention(id) === "automatic-waiting" ? [] : keys,
+        manualPermissionKeys,
         (changed) =>
           approvals.listen((frame) => {
             if (frame.t === "approvals") changed();
@@ -748,15 +749,21 @@ export async function startApplication(
     const requestAttention = new RequestAttention(
       index,
       (id) => {
-        const disposition = approvals?.attention(id) ?? "human";
-        if (disposition === "human") return false;
-        return disposition === "automatic-eligible"
-          ? inbox.states.releasedPermissions(id)
-          : [];
+        if (!approvals || approvals.attention(id) === "human") return false;
+        const entry = index.snapshotEntry(id);
+        const pending = entry?.activity?.permissions;
+        if (!pending?.fresh || entry?.activityAuthority === "stale") return [];
+        const eligible = new Set(
+          manualPermissionKeys(id, pending.keys).map(
+            (key) => index.requestID?.(id, "permission", key) ?? key,
+          ),
+        );
+        return inbox.states.releasedPermissions(id).filter(({ id }) =>
+          eligible.has(id)
+        );
       },
       {
-        // Negotiated attention suppresses policy-enabled asks before readiness.
-        approvalEnabled: (id) => !!approvals?.decision(id).enabled,
+        manualPermissionKeys,
         sessionForms: (id) => forms?.sessionForms(id) ?? [],
         transcriptFinish: (id, after) => inbox.transcriptFinish(id, after),
       },

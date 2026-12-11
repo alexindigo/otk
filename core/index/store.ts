@@ -12,6 +12,8 @@ import {
   assertServingTurn,
   type IndexLifetimeDependency,
   type IndexPublicationDependency,
+  type NativeIndexVerdict,
+  type NativeIndexWitness,
   SessionIndex,
   type SessionIndexView,
 } from "@otk/harness";
@@ -266,6 +268,8 @@ export class IndexStore extends SessionIndex {
       ...(writer && {
         admitLive: (witness, current) =>
           this.#admitLive(witness, admission, current, writer),
+        admitLivePacket: (witnesses, current) =>
+          this.#admitLivePacket(witnesses, admission, current, writer),
         publishAcknowledgedCatalog: (entries, merge, current) =>
           this.#publishWorkerCatalog(
             entries.map(tag),
@@ -508,56 +512,89 @@ export class IndexStore extends SessionIndex {
   }
 
   #admitLive(
-    witness: Parameters<NonNullable<SessionIndexView["admitLive"]>>[0],
+    witness: NativeIndexWitness,
     admission: SessionAdmission,
     current: () => boolean,
     writer: StartupHistoryPort,
   ): boolean | Promise<boolean> {
+    const packet = this.#admitLivePacket([witness], admission, current, writer);
+    return typeof packet === "function"
+      ? packet(0)
+      : packet.then((verdict) => verdict(0));
+  }
+
+  #admitLivePacket(
+    witnesses: readonly NativeIndexWitness[],
+    admission: SessionAdmission,
+    current: () => boolean,
+    writer: StartupHistoryPort,
+  ): NativeIndexVerdict | Promise<NativeIndexVerdict> {
     const active = () =>
       current() && admission.active() && this.#historyWriter === writer;
-    if (
-      !active() || !admission.allows(witness.id) ||
-      witness.parentID && !admission.allows(witness.parentID)
-    ) return false;
-    const { directory, ...ownershipWitness } = witness;
+    const rows: StartupHistoryCommand["rows"][number][] = [];
+    const candidates: {
+      source: number;
+      rank: () => boolean | Promise<boolean>;
+    }[] = [];
+    for (const [source, witness] of witnesses.entries()) {
+      if (!active()) return () => false;
+      if (
+        !admission.allows(witness.id) ||
+        witness.parentID && !admission.allows(witness.parentID)
+      ) continue;
+      const { directory: _directory, ...ownershipWitness } = witness;
+      rows.push(ownershipWitness);
+      candidates.push({
+        source,
+        rank: this.#liveRank(witness, admission, active),
+      });
+    }
+    const verdict = (accepted: readonly number[]): NativeIndexVerdict => {
+      const bySource = new Map(accepted.map((index) => {
+        const candidate = candidates[index];
+        return [candidate.source, candidate.rank] as const;
+      }));
+      return (source) => bySource.get(source)?.() ?? false;
+    };
+    const plan = planStartupHistory(
+      { instance: admission.instanceID, firstSeen: Date.now(), rows },
+      (id) => writer.owner(id),
+      (id) => writer.terminal(id),
+    );
+    if (plan.type === "unchanged") return verdict(plan.value.accepted);
+    return writer.write(plan.command, "interactive").then(
+      ({ value, timing }) => {
+        if (!active()) return () => false;
+        for (const { id } of value.conflicts) admission.allows(id);
+        if (!active()) return () => false;
+        writer.apply(value, admission.instanceID);
+        writer.observeCommit?.(timing);
+        return verdict(value.accepted);
+      },
+    );
+  }
+
+  #liveRank(
+    witness: NativeIndexWitness,
+    admission: SessionAdmission,
+    active: () => boolean,
+  ): () => boolean | Promise<boolean> {
+    const { directory, id, parentID } = witness;
     const rank = directory === undefined
       ? undefined
       : this.publicationDependency();
-    const admitRank = (): boolean | Promise<boolean> => {
+    return () => {
       if (!active()) return false;
       if (directory === undefined || !rank) return true;
       const live = () =>
-        active() && rank.current() &&
-        admission.owns(witness.id) &&
-        (!witness.parentID || admission.owns(witness.parentID));
+        active() && rank.current() && admission.owns(id) &&
+        (!parentID || admission.owns(parentID));
       if (!live()) return false;
       if (rank.committed(directory)) return true;
       return rank.admit(new Set([directory]), live).then((accepted) =>
         accepted && live() && rank.committed(directory)
       );
     };
-    const command = {
-      instance: admission.instanceID,
-      firstSeen: Date.now(),
-      rows: [ownershipWitness],
-    };
-    const plan = planStartupHistory(
-      command,
-      (id) => writer.owner(id),
-      (id) => writer.terminal(id),
-    );
-    if (plan.type === "unchanged") {
-      return plan.value.accepted.length > 0 ? admitRank() : false;
-    }
-    return writer.write(plan.command, "interactive").then(
-      ({ value, timing }) => {
-        if (!active()) return false;
-        for (const { id } of value.conflicts) admission.allows(id);
-        writer.apply(value, admission.instanceID);
-        writer.observeCommit?.(timing);
-        return value.accepted.length > 0 ? admitRank() : false;
-      },
-    );
   }
 
   async #publishWorkerHistory(

@@ -66,6 +66,9 @@ export type NativeIndexWitness = {
   directory?: string;
 };
 
+/** After packet acknowledgement, evaluate each row just before handling it. */
+export type NativeIndexVerdict = (row: number) => boolean | Promise<boolean>;
+
 /** The adapter's index port excludes aggregate turn-loader and lease ownership. */
 export type SessionIndexView =
   & Omit<SessionIndex, "turnLoader" | "retainTurns" | "metadataIDs">
@@ -76,6 +79,10 @@ export type SessionIndexView =
       witness: NativeIndexWitness,
       current: () => boolean,
     ): boolean | Promise<boolean>;
+    admitLivePacket?(
+      witnesses: readonly NativeIndexWitness[],
+      current: () => boolean,
+    ): NativeIndexVerdict | Promise<NativeIndexVerdict>;
     publishAcknowledgedCatalog?(
       entries: readonly SessionMetadata[],
       merge: CatalogMerge | undefined,

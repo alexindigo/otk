@@ -35,6 +35,7 @@ export type PendingRoute = {
  * Every request it admits, from a live event or an inventory, is reported. */
 export class V2Pending {
   #settled = new Set<string>();
+  #verifying = new Map<string, { sessionID: string; settled: boolean }>();
   #unlocated = new Map<string, Unlocated>();
   #permissions = new Map<
     string,
@@ -108,17 +109,34 @@ export class V2Pending {
         )
           .filter((x) => belongsToSession(x.sessionID, id, entry));
       },
-      replyPermission: async (input, operation) => {
+      replyPermission: async (input, operation, verifySettlement) => {
         const pending = this.#permissions.get(input.requestID);
         if (!pending) {
           return this.#requireSettlement("permission", input.requestID);
         }
         // The caller may display a root, but the request's asking identity is authoritative.
         const asking = pending.request.sessionID;
+        if (verifySettlement && asking !== input.sessionID) {
+          throw new OperationFailure(
+            "unavailable",
+            "pending-input.unavailable",
+            undefined,
+          );
+        }
+        const identity = verifySettlement &&
+          replyIdentity(
+            input.requestID,
+            asking,
+            pending.location,
+            pending.source,
+          );
+        const witness = identity && { sessionID: asking, settled: false };
+        const client = this.client();
+        if (witness) this.#verifying.set(input.requestID, witness);
         // In native V2, feedback converts a decline into a model correction.
         const message = input.message?.trim();
         try {
-          await client().effect(
+          await client.effect(
             (api) =>
               api.permission.reply({
                 sessionID: ids.decode(asking),
@@ -127,21 +145,67 @@ export class V2Pending {
                 ...(message ? { message } : {}),
               }),
             operation,
-          );
-        } catch (error) {
-          if (
-            !(error instanceof OperationFailure &&
-              error.outcome === "rejected" && error.facts?.status === 404)
-          ) throw error;
-          // A failed POST cannot retire an identity. Its owner re-reads the
-          // native inventory before publishing any absence.
-          throw new OperationFailure(
-            "rejected",
-            "permission.inventory-changed",
-            error,
-          );
+          ).catch((error) => {
+            if (
+              !(error instanceof OperationFailure &&
+                error.outcome === "rejected" && error.facts?.status === 404)
+            ) throw error;
+            // A failed POST cannot retire an identity. Its owner re-reads the inventory.
+            throw new OperationFailure(
+              "rejected",
+              "permission.inventory-changed",
+              error,
+            );
+          });
+          if (identity && witness) {
+            if (witness.settled) return;
+            let offered: { raw: NativePermission } | undefined;
+            try {
+              offered = await this.#rawReplyPermission(
+                identity,
+                operation?.signal,
+                client,
+              );
+            } catch (cause) {
+              if (witness.settled) return;
+              throw new OperationFailure(
+                "unknown",
+                "permission.unconfirmed",
+                cause,
+              );
+            }
+            if (witness.settled) return;
+            // Evidence at the original location cannot answer a replacement.
+            const current = this.#permissions.get(input.requestID);
+            if (
+              current && (current !== pending ||
+                current.location.directory !== identity.directory ||
+                current.location.workspaceID !== identity.workspaceID)
+            ) {
+              throw new OperationFailure(
+                "unknown",
+                "permission.unconfirmed",
+                undefined,
+              );
+            }
+            if (offered) {
+              throw new OperationFailure(
+                "rejected",
+                "permission.still-pending",
+                undefined,
+                {
+                  reason:
+                    "The native request is still pending after the reply.",
+                },
+              );
+            }
+          }
+          this.#settle("permission", input.requestID, ids.decode(asking));
+        } finally {
+          if (witness && this.#verifying.get(input.requestID) === witness) {
+            this.#verifying.delete(input.requestID);
+          }
         }
-        this.settle("permission", input.requestID, ids.decode(asking));
       },
     };
     this.forms = {
@@ -229,9 +293,22 @@ export class V2Pending {
     identity: PendingReplyIdentity,
     signal?: AbortSignal,
   ): Promise<PermissionRequest | undefined> {
+    const result = await this.#rawReplyPermission(identity, signal);
+    if (!result) return;
+    this.#permission(result.location, result.raw);
+    const row = this.#permissions.get(identity.requestID);
+    return row?.request.sessionID === identity.sessionID
+      ? row.request
+      : undefined;
+  }
+  async #rawReplyPermission(
+    identity: PendingReplyIdentity,
+    signal?: AbortSignal,
+    client = this.client(),
+  ) {
     const { requestID, sessionID, directory, workspaceID, tool } = identity;
     const location = { directory, ...(workspaceID ? { workspaceID } : {}) };
-    const client = this.client();
+    this.#assertCurrentClient(client, signal);
     const { data } = await client.read(
       (api) => api.permission.request.list({ location }, { signal }),
       signal,
@@ -245,10 +322,7 @@ export class V2Pending {
         row.source?.id === tool.callID &&
           row.source.messageID === tool.messageID)
     );
-    if (!raw) return;
-    this.#permission(location, raw);
-    const row = this.#permissions.get(requestID);
-    return row?.request.sessionID === sessionID ? row.request : undefined;
+    return raw && { location, raw };
   }
   async #replyQuestionInventory(
     identity: PendingReplyIdentity,
@@ -521,6 +595,14 @@ export class V2Pending {
   }
   /** Explicit native settlement does not depend on the availability of another inventory. */
   settle(kind: "permission" | "form", id: string, native?: string): void {
+    this.#settle(kind, id, native, true);
+  }
+  #settle(
+    kind: "permission" | "form",
+    id: string,
+    native?: string,
+    observed = false,
+  ): void {
     const key = `${kind}:${id}`;
     const existing = kind === "permission"
       ? this.#permissions.get(id)?.request.sessionID
@@ -528,6 +610,11 @@ export class V2Pending {
     const owner = this.#unlocated.get(key)?.raw.sessionID ??
       (existing && kind === "permission" ? ids.decode(existing) : existing);
     if (native && owner && owner !== native) return;
+    const witness = observed && kind === "permission" &&
+      this.#verifying.get(id);
+    if (witness && (native ?? owner) === ids.decode(witness.sessionID)) {
+      witness.settled = true;
+    }
     this.#settled.add(key);
     this.#unlocated.delete(key);
     this.#remove(kind, id);
@@ -605,11 +692,11 @@ export class V2Pending {
   }
   retireSession(native: string): void {
     for (const { kind, raw } of this.#unlocated.values()) {
-      if (raw.sessionID === native) this.settle(kind, raw.id, native);
+      if (raw.sessionID === native) this.#settle(kind, raw.id, native);
     }
     for (const [id, pending] of this.#permissions) {
       if (ids.decode(pending.request.sessionID) === native) {
-        this.settle("permission", id, native);
+        this.#settle("permission", id, native);
       }
     }
     for (const [id, pending] of this.#forms) {
@@ -635,7 +722,7 @@ export class V2Pending {
         !preserve.has(key) &&
         !permissions.some((x) => x.id === key)
       ) {
-        this.settle("permission", key, ids.decode(value.request.sessionID));
+        this.#settle("permission", key, ids.decode(value.request.sessionID));
       }
     }
     for (const raw of permissions) {
@@ -688,7 +775,13 @@ export class V2Pending {
           pending.location.directory === location.directory &&
           pending.location.workspaceID === location.workspaceID &&
           this.#permissions.get(key) === pending && !offered.has(key)
-        ) this.settle("permission", key, ids.decode(pending.request.sessionID));
+        ) {
+          this.#settle(
+            "permission",
+            key,
+            ids.decode(pending.request.sessionID),
+          );
+        }
       }
       for (const row of rows) {
         this.#permission(location, row);
@@ -903,6 +996,7 @@ export class V2Pending {
     }
   }
   clear(): void {
+    this.#verifying.clear();
     this.#unlocated.clear();
     this.#permissions.clear();
     this.#forms.clear();
