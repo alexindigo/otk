@@ -14,6 +14,10 @@ import { resources, tempDir, withResources } from "./resources.ts";
 import { createScale, scaleDiscovery } from "./scale-native.ts";
 import { seedScaleSeen } from "./scale-seen.ts";
 import { SidecarTest } from "./sidecar.ts";
+import {
+  observeTranscriptCancellations,
+  type TranscriptCancellation,
+} from "./transcript-cancellation-witness.ts";
 import { V2SessionScale } from "./v2-session-scale.ts";
 
 /** Run only with the independently verified a4d7cd158 binary as argv[0]. */
@@ -143,12 +147,20 @@ await withResources("browser transcript admission", async () => {
     await Promise.allSettled(scopeResults);
   });
   const active = { current: 0, attention: 0, background: 0, legacy: 0 };
+  const witness = mode === "mixed"
+    ? observeTranscriptCancellations()
+    : undefined;
+  if (witness) {
+    resources().defer("transcript cancellation witness", witness.restore);
+  }
+  const cancellations: TranscriptCancellation[] = [];
   const counts = {
     active,
     peak: { ...active },
     held: 0,
     completed: 0,
     cancelled: 0,
+    ...(witness && { cancellations }),
     started: [] as { id: string; foreground: boolean }[],
     scopes: {
       requested: [] as string[],
@@ -182,7 +194,12 @@ await withResources("browser transcript admission", async () => {
       counts.completed++;
       return page;
     } catch (error) {
-      if (signal?.aborted) counts.cancelled++;
+      if (signal?.aborted) {
+        counts.cancelled++;
+        if (witness) {
+          cancellations.push(witness.record(id, !!opts.foreground, signal));
+        }
+      }
       throw error;
     } finally {
       leave();

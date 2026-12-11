@@ -46,6 +46,10 @@ interface NativeCounts {
   started: { id: string; foreground: boolean }[];
   peak: Record<Lane, number>;
   cancelled: number;
+  readonly cancellations?: readonly {
+    readonly classification: string;
+    readonly liveConsumers: number | "unknown";
+  }[];
   scopes: {
     requested: string[];
     started: string[];
@@ -384,7 +388,18 @@ try {
     ...f.capacity,
     background: modern ? f.capacity.background : 0,
   });
-  assert.equal(counts.cancelled, 0);
+  if (f.mode === "mixed") {
+    assert(counts.cancellations);
+    assert.equal(counts.cancellations.length, counts.cancelled);
+    assert.deepEqual(
+      counts.cancellations.filter((event) =>
+        event.classification !== "last-consumer" || event.liveConsumers !== 0
+      ),
+      [],
+    );
+  } else {
+    assert.equal(counts.cancelled, 0);
+  }
   assert.deepEqual(rejected, []);
   await health();
   console.info(
