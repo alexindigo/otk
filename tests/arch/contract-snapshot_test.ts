@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertStringIncludes } from "@std/assert";
+import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
 import { renderContractSnapshot } from "../../scripts/tests/contract-snapshot.ts";
 import {
   approvedBreaks,
@@ -16,6 +16,28 @@ import {
 function shape(source: string) {
   return snapshotContract(new Map([["fixture.ts", source]]));
 }
+
+Deno.test("contract snapshot: contract methods must use named interfaces for input and result objects", function testNamedMethodObjects() {
+  for (
+    const signature of [
+      "run(input: { value: string }): void",
+      "run(input: Input): { value: string }",
+      "run(input: Input): Promise<{ value: string }>",
+      "run(input: { value: string } | Input): void",
+      "facet: { run(input: Input): Promise<{ value: string }> }",
+    ]
+  ) {
+    const source = `/** @implementedBy otk */
+      export interface Port { ${signature} }`;
+    assertThrows(
+      function snapshotInlineMethod() {
+        snapshotContract(new Map([["packages/contract/port.ts", source]]));
+      },
+      Error,
+      "use a named interface",
+    );
+  }
+});
 
 Deno.test("contract snapshot: sorted exports and members preserve type text, literal spaces, and ownership", function testShape() {
   const source = `

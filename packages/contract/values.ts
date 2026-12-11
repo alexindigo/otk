@@ -3,6 +3,9 @@
 // The string intersection retains known-literal completions without closing the set.
 // Draft 9 G3-G4: each readerFallback describes reading an unknown value.
 
+/** Draft 9 G3: retain known literal completions without closing a value set. */
+export type OpenValue<Known extends string> = Known | (string & {});
+
 /** Draft 9 A9. */
 export const knownInstanceStatuses = [
   "connecting",
