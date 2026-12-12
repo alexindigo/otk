@@ -5,6 +5,7 @@ import type {
   Context,
   CreateReader,
   MessageFact,
+  MessageReads,
   ReaderHost,
   ReaderScanInput,
   RequestFact,
@@ -42,6 +43,61 @@ Deno.test("report facts carry raw text, timing, links and opaque new kinds", fun
   assertEquals(report.snapshot?.messages[0]?.parts[0]?.links, [session]);
   assertEquals(report.snapshot?.messages[0]?.parts[1]?.kind, "example.future");
   assertEquals(approval.options?.[0]?.id, "yes");
+});
+
+Deno.test("transcript reports carry additive end, repair, revert and question evidence", async function testTranscriptEvidence() {
+  const message: MessageFact = {
+    id: "reply",
+    role: "assistant",
+    time: { created: 1 },
+    parts: [],
+    questions: {
+      messageID: "reply",
+      turnID: "prompt",
+      questions: [{ callID: "question", askedAt: 3 }],
+      timing: {
+        start: 1,
+        end: 3,
+        terminal: true,
+        source: "native",
+        busy: [{ start: 1, end: 3 }],
+        waits: [],
+      },
+    },
+  };
+  const key = { message: message.id, part: "text" };
+  const report: TranscriptReport = {
+    session,
+    stream: "s1",
+    ended: [key],
+    final: [{ key, text: "canonical tail", kind: "text" }],
+    invalid: { from: message.id, kind: "tail" },
+    state: {
+      cleared: ["revert"],
+      revertCommitted: { boundaryID: "prompt", at: 3 },
+    },
+  };
+  const reads: MessageReads = {
+    list: function list() {
+      return Promise.resolve({ items: [message] });
+    },
+    get: function get({ id, messageID }) {
+      return Promise.resolve(
+        id === session && messageID === message.id ? { message } : {},
+      );
+    },
+  };
+  assertEquals(report.ended?.[0], key);
+  assertEquals(report.final?.[0]?.text, "canonical tail");
+  assertEquals(report.invalid?.kind, "tail");
+  assertEquals(report.state?.cleared, ["revert"]);
+  assertEquals(report.state?.revertCommitted, { boundaryID: "prompt", at: 3 });
+  assertEquals(
+    (await reads.get!({ id: session, messageID: "reply" }, {
+      signal: new AbortController().signal,
+    })).message?.questions?.questions,
+    [{ callID: "question", askedAt: 3 }],
+  );
 });
 
 Deno.test("registered reader receives setup and a generation-local host", async function testReader() {

@@ -115,9 +115,21 @@ export interface MessagesListResult {
   older?: string;
 }
 
+/** Exact message key for repairing a reported transcript discontinuity. @implementedBy otk */
+export interface MessagesGetInput {
+  id: SessionID;
+  messageID: string;
+}
+
+/** An acquired body, if the adapter can supply it. @implementedBy adapter */
+export interface MessagesGetResult {
+  message?: MessageFact;
+}
+
 /** Draft 9 A5. @implementedBy adapter */
 export interface MessageReads {
   list(input: MessagesListInput, call: Call): Promise<MessagesListResult>;
+  get?(input: MessagesGetInput, call: Call): Promise<MessagesGetResult>;
 }
 
 /** Draft 9 A6 row 1. @implementedBy otk */
