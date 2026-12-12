@@ -460,6 +460,9 @@ async function composed(
   const ledger = new PromptLedger(rpc, index);
   rpc.bindSessions(instances, ownership);
   const lane = {
+    listenSessionEffectSettled() {
+      return function unlistenSessionEffectSettled() {};
+    },
     sessionEffectPending: () => false,
     sessionEffect: (
       _principal: string,
