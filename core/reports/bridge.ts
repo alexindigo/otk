@@ -4,6 +4,9 @@ import type {
   ActivityFact,
   DeliveryFact,
   MessageFact,
+  NativeDirectoryFact,
+  NativeProjectFact,
+  NativeProjectListResult,
   PartFact,
   ProjectsReport,
   ReportAuthority,
@@ -22,6 +25,7 @@ import type {
   TranscriptPartKey,
   TranscriptReport,
   TranscriptSnapshot,
+  WorkEvidenceFact,
 } from "@otk/contract";
 import type {
   HarnessSink,
@@ -29,20 +33,25 @@ import type {
   TextPartIdentity,
   TranscriptIngress,
 } from "@otk/harness";
-import { knownHarnessState, promptTextBlocks } from "@otk/protocol";
+import {
+  knownHarnessState,
+  latestTerminal,
+  promptTextBlocks,
+} from "@otk/protocol";
+import { RequestAttention } from "../features/request-attention.ts";
 import type {
   ContentOp,
+  EvidenceInventory,
   HarnessProblem,
   HarnessState,
   Message,
   Part,
   RunStatus,
   SessionMetadata,
+  SupervisionEvidence,
   ToolCall,
   ToolResult,
 } from "@otk/protocol";
-
-import { RequestAttention } from "../features/request-attention.ts";
 
 type Publication = Pick<
   TranscriptIngress,
@@ -76,6 +85,7 @@ export interface ReportBridgeOptions {
   diagnostic(value: Diagnostic): void;
   readSession?(id: SessionID, signal: AbortSignal): Promise<SessionFact>;
   refreshRequests?(ids: readonly SessionID[]): void;
+  readProjects?(signal: AbortSignal): Promise<NativeProjectListResult>;
 }
 
 type Delivery = Pick<DeliveryFact, "message" | "state">;
@@ -99,10 +109,112 @@ export interface ReportBridge extends ReportPort {
     input: { session: SessionID; correlation: string },
   ): Delivery | undefined;
   requestViews(session: string): RequestUpsert[];
+  mergeListed(items: readonly SessionMetadata[]): SessionMetadata[];
+}
+
+function workEvidence(fact: WorkEvidenceFact): EvidenceInventory {
+  return {
+    keys: fact.keys,
+    fresh: fact.fresh,
+    ...(fact.shellsComplete === undefined
+      ? {}
+      : { shellsComplete: fact.shellsComplete }),
+    ...(fact.terminalShells === undefined
+      ? {}
+      : { terminalShells: fact.terminalShells }),
+    ...(fact.items === undefined ? {} : {
+      items: fact.items.flatMap(function knownItem(item) {
+        const kind = item.kind === "execution"
+          ? "execution" as const
+          : item.kind === "shell"
+          ? "shell" as const
+          : undefined;
+        return kind === undefined ? [] : [{ ...item, kind }];
+      }),
+    }),
+  };
+}
+
+function withoutTerminal(
+  value: SupervisionEvidence | undefined,
+): SupervisionEvidence {
+  const {
+    terminal: _terminal,
+    runID: _runID,
+    outcome: _outcome,
+    terminalOrigin: _origin,
+    terminalObservedLive: _observed,
+    legacyAcknowledgement: _acknowledgement,
+    terminalFailure: _failure,
+    ...rest
+  } = value ?? {};
+  return rest;
+}
+
+function activityEvidence(
+  fact: ActivityFact,
+  current?: SupervisionEvidence,
+): SupervisionEvidence | undefined {
+  const { work, inputs, permissions, completion, delivered, terminal } = fact;
+  if (
+    !work && !inputs && !permissions && !completion && !delivered && !terminal
+  ) return current;
+  const outcome = terminal?.outcome;
+  const origin = terminal?.origin;
+  return {
+    ...(terminal ? withoutTerminal(current) : current),
+    ...(work ? { work: workEvidence(work) } : {}),
+    ...(inputs ? { inputs: workEvidence(inputs) } : {}),
+    ...(permissions ? { permissions: workEvidence(permissions) } : {}),
+    ...(completion ? { completion } : {}),
+    ...(delivered ? { delivered } : {}),
+    ...(terminal
+      ? latestTerminal(current, {
+        terminal: terminal.terminal,
+        runID: terminal.runID,
+        outcome: outcome === "succeeded"
+          ? "succeeded"
+          : outcome === "failed"
+          ? "failed"
+          : outcome === "interrupted"
+          ? "interrupted"
+          : undefined,
+        terminalOrigin: origin === "live"
+          ? "live"
+          : origin === "historical"
+          ? "historical"
+          : undefined,
+        terminalObservedLive: terminal.observedLive,
+        legacyAcknowledgement: terminal.acknowledgement,
+        terminalFailure: terminal.failure,
+      })
+      : {}),
+  };
+}
+
+function activityStatus(
+  state: ActivityFact["state"] | undefined,
+): SessionMetadata["status"] | undefined {
+  if (state === "busy") return "busy";
+  if (state === "retrying") return "retry";
+  if (state === "idle" || state === "ended") return "idle";
+}
+
+function activityError(
+  fact: ActivityFact | undefined,
+  previous?: string,
+): string | undefined {
+  if (fact?.state === "busy") return undefined;
+  if (fact?.state === "ended" && fact.outcome === "error") {
+    return fact.cause ?? previous ?? "Execution failed.";
+  }
+  return previous;
 }
 
 /** Normalize only the legacy presentation; the opaque identity stays intact. */
 export function sessionFactToMetadata(fact: SessionFact): SessionMetadata {
+  const activity = fact.activity && activityEvidence(fact.activity);
+  const error = fact.error ?? activityError(fact.activity);
   return {
     id: fact.id,
     parentID: fact.parentID,
@@ -117,22 +229,48 @@ export function sessionFactToMetadata(fact: SessionFact): SessionMetadata {
     archived: fact.archived ?? false,
     checkoutRoot: fact.checkoutRoot,
     agent: fact.agent,
-    status: fact.activity?.state === "busy"
-      ? "busy"
-      : fact.activity?.state === "retrying"
-      ? "retry"
-      : "idle",
+    status: activityStatus(fact.activity?.state) ?? "idle",
     activityAuthority: fact.activityAuthority === "current"
       ? "current"
       : fact.activityAuthority === "stale"
       ? "stale"
       : "unknown",
     retry: fact.retry,
+    ...(activity ? { activity } : {}),
     attention: {
       permissions: 0,
       questions: 0,
       childPermissions: 0,
       childQuestions: 0,
+      ...(error === undefined ? {} : { error }),
+    },
+  };
+}
+
+function mergeSessionMetadata(
+  current: SessionMetadata | undefined,
+  next: SessionMetadata,
+): SessionMetadata {
+  if (!current) return next;
+  const metadata = current.timeUpdated > next.timeUpdated ? current : next;
+  if (metadata === current) return current;
+  return {
+    ...metadata,
+    ...(current.activity || next.activity
+      ? {
+        activity: {
+          ...withoutTerminal(current.activity),
+          ...withoutTerminal(next.activity),
+          ...latestTerminal(current.activity, next.activity),
+        },
+      }
+      : {}),
+    attention: {
+      ...next.attention,
+      permissions: current.attention.permissions,
+      questions: current.attention.questions,
+      childPermissions: current.attention.childPermissions,
+      childQuestions: current.attention.childQuestions,
     },
   };
 }
@@ -568,6 +706,7 @@ export function createReportBridge(
     diagnostic,
     readSession,
     refreshRequests,
+    readProjects,
   }: ReportBridgeOptions,
 ): ReportBridge {
   let generation: number | undefined;
@@ -581,6 +720,10 @@ export function createReportBridge(
   const messages = new Map<SessionID, Map<string, KnownMessage>>();
   const delivery = new Map<SessionID, Map<string, Delivery>>();
   const pending = new Map<SessionID, RequestState>();
+  const projectsByID = new Map<string, NativeProjectFact>();
+  const directories = new Map<string, NativeDirectoryFact>();
+  let projectRead: Promise<void> | undefined;
+  let projectReadAfter = 0, projectReadAttempts = 0;
   const routeReads = new Map<
     string,
     { task?: Promise<void>; after: number; attempts: number }
@@ -606,6 +749,10 @@ export function createReportBridge(
     routes.abort();
     routes = new AbortController();
     routeReads.clear();
+    projectsByID.clear();
+    directories.clear();
+    projectRead = undefined;
+    projectReadAfter = projectReadAttempts = 0;
     generation = next;
     streams.clear();
     metadata.clear();
@@ -647,6 +794,12 @@ export function createReportBridge(
         stopRequestRoutes = undefined;
       }
       for (const id of owner.sessions) {
+        const indexed = metadata.get(id), view = transcripts.get(id);
+        if (indexed?.stream === stream) {
+          const row = sink.index?.getMetadata(id) ?? indexed.value;
+          indexed.value = { ...row, activityAuthority: "stale" };
+          sink.indexUpsert(indexed.value);
+        }
         const request = pending.get(id);
         if (request) {
           for (const [kind, coverage] of request.coverage) {
@@ -655,11 +808,6 @@ export function createReportBridge(
             }
           }
           projectRequestAttention(id, request);
-        }
-        const indexed = metadata.get(id), view = transcripts.get(id);
-        if (indexed?.stream === stream) {
-          indexed.value = { ...indexed.value, activityAuthority: "stale" };
-          sink.indexUpsert(indexed.value);
         }
         if (!view || view.stream === stream) {
           transcripts.delete(id);
@@ -701,7 +849,11 @@ export function createReportBridge(
   function sessionIndex(input: SessionsReport, stream: Stream): void {
     const upserts = new Map<SessionID, SessionMetadata>();
     for (const fact of input.upsert ?? []) {
-      const value = sessionFactToMetadata(fact);
+      const current = upserts.get(fact.id) ??
+        (sink.index
+          ? sink.index.getMetadata(fact.id)
+          : metadata.get(fact.id)?.value);
+      const value = mergeSessionMetadata(current, sessionFactToMetadata(fact));
       stream.sessions.add(fact.id);
       metadata.set(fact.id, { stream: input.stream, value });
       upserts.set(fact.id, value);
@@ -729,10 +881,27 @@ export function createReportBridge(
     }
     for (const value of upserts.values()) sink.indexUpsert(value);
   }
+  function mergeListed(items: readonly SessionMetadata[]): SessionMetadata[] {
+    synchronizeStart();
+    const index = sink.index;
+    if (!index) return [...items];
+    const rows: SessionMetadata[] = [];
+    index.publicationPacket(function applyList() {
+      for (const next of items) {
+        const previous = index.getMetadata(next.id);
+        const row = mergeSessionMetadata(previous, next);
+        if (row !== previous) sink.indexUpsert(row);
+        const accepted = index.getMetadata(next.id);
+        if (accepted) rows.push(accepted);
+      }
+    });
+    return rows;
+  }
   function sessionActivity(input: ActivityFact[], stream: Stream): void {
     for (const fact of input) {
       const { session, reply, state, outcome } = fact;
       stream.sessions.add(session);
+      projectActivity(fact);
       if (state === "busy" && reply) publication.replyOpened(session, reply);
       if (state === "idle" || state === "ended") {
         if (reply) publication.replyEnded(session, reply);
@@ -746,6 +915,29 @@ export function createReportBridge(
       }
     }
   }
+  function projectActivity(fact: ActivityFact): void {
+    const indexed = metadata.get(fact.session);
+    const row = sink.index
+      ? sink.index.getMetadata(fact.session)
+      : indexed?.value;
+    if (!row || "deleted" in row && row.deleted) return;
+    const activity = activityEvidence(fact, row.activity);
+    const error = activityError(fact, row.attention.error);
+    const status = activityStatus(fact.state) ?? row.status;
+    if (
+      activity === row.activity && error === row.attention.error &&
+      status === row.status
+    ) return;
+    const { error: _previous, ...attention } = row.attention;
+    const value = {
+      ...row,
+      status,
+      ...(activity ? { activity } : {}),
+      attention: { ...attention, ...(error === undefined ? {} : { error }) },
+    };
+    if (indexed) indexed.value = value;
+    sink.indexUpsert(value);
+  }
   function sessionBootstrap(bootstrapped: true | undefined): void {
     if (bootstrapped) sink.bootstrapComplete();
   }
@@ -753,9 +945,13 @@ export function createReportBridge(
     try {
       const stream = accept(input.stream, "sessions");
       if (!stream) return;
-      sessionIndex(input, stream);
-      sessionActivity(input.activity ?? [], stream);
-      requestRoutes.refresh();
+      const publishSessions = function publishSessions() {
+        sessionIndex(input, stream);
+        sessionActivity(input.activity ?? [], stream);
+        requestRoutes.refresh();
+      };
+      if (sink.index) sink.index.publicationPacket(publishSessions);
+      else publishSessions();
       sessionBootstrap(input.bootstrapped);
     } catch (error) {
       log({ report: "sessions", stream: input.stream, error });
@@ -1417,15 +1613,114 @@ export function createReportBridge(
       sink.projectAuthority?.(authority === "current" ? "current" : "unknown");
     }
   }
+
+  function directorySeed(
+    fact: NativeDirectoryFact,
+    authority: ReportAuthority | undefined,
+  ): ProjectSeed {
+    const project = fact.owners.length === 1
+      ? projectsByID.get(fact.owners[0])
+      : undefined;
+    const presentation = project &&
+      { id: project.id, name: project.name, color: project.color };
+    const nativeProject =
+      project?.updated !== undefined && project.topology !== undefined
+        ? { updated: project.updated, topology: project.topology }
+        : undefined;
+    return {
+      directory: fact.directory,
+      ...(presentation ? { presentation } : {}),
+      ...(nativeProject ? { nativeProject } : {}),
+      ...(fact.identity
+        ? {
+          identities: fact.identity.map(function identity(item) {
+            const { inventory, ...identity } = item;
+            return {
+              ...identity,
+              ...(inventory
+                ? {
+                  inventory: inventory.map(function member(item) {
+                    return {
+                      directory: item.directory,
+                      kind: item.kind === "worktree"
+                        ? "worktree" as const
+                        : item.kind === "checkout"
+                        ? "checkout" as const
+                        : "unknown" as const,
+                    };
+                  }),
+                }
+                : {}),
+            };
+          }),
+        }
+        : {}),
+      hasSessions: fact.sessions > 0,
+      sessionCount: fact.sessions,
+      lastActivity: fact.updated ?? null,
+      authority: authority === "current"
+        ? "current"
+        : authority === "stale"
+        ? "stale"
+        : "unknown",
+    };
+  }
+
+  function recoverProject(
+    input: ProjectsReport,
+    project: string,
+    locations: readonly string[],
+  ): void {
+    if (!readProjects) {
+      const affected = new Set(locations);
+      for (const [directory, row] of directories) {
+        if (row.owners.includes(project)) affected.add(directory);
+      }
+      if (affected.size) {
+        for (const directory of affected) {
+          sink.projectDirectoryAuthority?.(directory, "unknown");
+        }
+      } else projectAuthority("unknown");
+      return;
+    }
+    if (projectRead || now() < projectReadAfter) return;
+    const signal = routes.signal;
+    const task = Promise.resolve().then(function read() {
+      return readProjects(signal);
+    }).then(function publishInventory(result) {
+      if (signal.aborted || !streams.has(input.stream)) return;
+      projectReadAttempts = 0;
+      projects({
+        stream: input.stream,
+        upsert: result.projects,
+        directories: {
+          items: result.directories,
+          complete: { authority: "current" },
+        },
+      });
+    }).catch(function failed(error) {
+      if (signal.aborted) return;
+      projectReadAfter = now() +
+        Math.min(5000, 100 * 2 ** Math.min(++projectReadAttempts, 6));
+      log({ report: "project-inventory", error });
+    }).finally(function settle() {
+      if (projectRead === task) projectRead = undefined;
+    });
+    projectRead = task;
+  }
+
   function projects(input: ProjectsReport): void {
     try {
       if (!accept(input.stream, "projects")) return;
-      projectAuthority(input.authority);
+      const authority = input.directories?.complete?.authority ??
+        input.authority;
+      projectAuthority(authority);
       const seeds: ProjectSeed[] = [];
       const metas: Parameters<
         NonNullable<HarnessSink["projectMetadata"]>
       >[0][] = [];
       for (const fact of input.upsert ?? []) {
+        projectsByID.set(fact.id, fact);
         const presentation = {
           id: fact.id,
           name: fact.name,
@@ -1435,7 +1730,11 @@ export function createReportBridge(
           fact.updated !== undefined && fact.topology !== undefined
             ? { updated: fact.updated, topology: fact.topology }
             : undefined;
-        for (const directory of fact.directories ?? []) {
+        for (
+          const directory of input.directories || input.origin !== undefined
+            ? []
+            : fact.directories ?? []
+        ) {
           seeds.push({
             directory,
             presentation,
@@ -1451,8 +1750,30 @@ export function createReportBridge(
         }
         if (nativeProject) metas.push({ presentation, ...nativeProject });
       }
+      for (const fact of input.directories?.items ?? []) {
+        const seed = directorySeed(fact, authority);
+        directories.set(fact.directory, fact);
+        seeds.push(seed);
+      }
       if (seeds.length) sink.projectSeeds?.(seeds);
-      for (const meta of metas) sink.projectMetadata?.(meta, "event");
+      if (authority === "current") {
+        for (const fact of input.directories?.items ?? []) {
+          sink.projectDirectoryAuthority?.(fact.directory, "current");
+        }
+      }
+      for (const meta of metas) {
+        const source = input.origin === "edit" ? "reply" : "event";
+        if (
+          sink.projectMetadata?.(meta, source) === false &&
+          !input.directories?.complete
+        ) {
+          recoverProject(
+            input,
+            meta.presentation.id,
+            projectsByID.get(meta.presentation.id)?.directories ?? [],
+          );
+        }
+      }
     } catch (error) {
       log({ report: "projects", stream: input.stream, error });
     }
@@ -1470,5 +1791,6 @@ export function createReportBridge(
     applyPulledRequests,
     deliveryFor,
     requestViews: listRequestViews,
+    mergeListed,
   };
 }

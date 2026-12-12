@@ -31,6 +31,7 @@ import {
 } from "./ownership.ts";
 import { withHarnessFailure } from "../requests/harness-failure.ts";
 import { ExecutionFailure } from "../requests/failures.ts";
+import { reportedReads } from "../reports/reads.ts";
 
 type Source = {
   core: HarnessCore;
@@ -613,7 +614,12 @@ export class SessionReads {
         ? await this.#guarded(source, parent, listing)
         : await listing();
       signal?.throwIfAborted();
-      if (!source.admission) return page;
+      const reports = reportedReads(source.core);
+      if (!source.admission) {
+        return reports
+          ? { ...page, items: reports.mergeListed(page.items) }
+          : page;
+      }
       if (!source.admission.active()) {
         throw new Error(
           `Session list source ${source.admission.instanceID} retired`,
@@ -630,7 +636,9 @@ export class SessionReads {
       for (const row of items) await this.#found(source, row.id);
       return {
         ...page,
-        items: items.map((row) => owned(row, source.admission)),
+        items: (reports?.mergeListed(items) ?? items).map((row) =>
+          owned(row, source.admission)
+        ),
       };
     };
     return {

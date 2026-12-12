@@ -53,6 +53,11 @@ export interface HarnessSink {
   indexRemove(sessionID: string): void;
   /** Complete scalar catalog/activity authority, independently of digest readiness. */
   projectAuthority?(activity: "current" | "unknown"): void;
+  /** Reported scope authority, independently of ambient project readiness. */
+  projectDirectoryAuthority?(
+    directory: string,
+    authority: "current" | "unknown",
+  ): void;
   /** Join this inventory packet before declaring project authority. The fence
    * remains callable between bounded steps, not just at submission. */
   projectSeeds?(

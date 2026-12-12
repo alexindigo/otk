@@ -225,6 +225,14 @@ export function startInstance(
       authoritySupplied = true;
       index.projectAuthority(value, instanceID);
     },
+    projectDirectoryAuthority: function projectDirectoryAuthority(
+      directory,
+      authority,
+    ) {
+      if (active()) {
+        index.projectDirectoryAuthority(directory, authority, instanceID);
+      }
+    },
     projectSeeds: (values, current = () => true) => {
       return index.projectSeeds(
         values,

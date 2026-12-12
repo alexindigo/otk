@@ -314,7 +314,9 @@ export function hostContractAdapter(
     const group = kind === "permission" ? "permissions" : "questions";
     const port = adapter.capabilities?.[group];
     const owner = bridge;
-    if (!owner || !port?.list || signal.aborted || !isDeclared(`${group}.list`)) {
+    if (
+      !owner || !port?.list || signal.aborted || !isDeclared(`${group}.list`)
+    ) {
       return Promise.resolve();
     }
     const { token } = owner.markRequests({ session: id, kind });
@@ -407,6 +409,12 @@ export function hostContractAdapter(
           )).session;
         },
         refreshRequests,
+        readProjects: adapter.capabilities?.["projects.native"]?.list &&
+          function readProjects(signal) {
+            return contractResult(
+              adapter.capabilities!["projects.native"]!.list!({}, call(signal)),
+            );
+          },
       });
       const input = { environment: next, settings };
       placed = next;

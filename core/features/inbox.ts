@@ -905,6 +905,11 @@ export class InboxFeature implements FrameSource {
       index.observeAuthority((value, instance) => {
         this.summaries.authority(value, instance);
       }),
+      index.observeProjectDirectoryAuthority(
+        (directory, authority, instance) => {
+          this.summaries.directoryAuthority(directory, authority, instance);
+        },
+      ),
       index.observeSeeds((values, instance, current) => {
         if (current) {
           return this.summaries.seedNative(

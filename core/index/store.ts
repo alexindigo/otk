@@ -24,6 +24,11 @@ type ProjectMetadataListener = (
 type StartupFinishes = (
   rows: readonly SessionMetadata[],
 ) => ((tx: StoreWrite) => void) | undefined;
+type ProjectDirectoryAuthorityListener = (
+  directory: string,
+  authority: "current" | "unknown",
+  instance: string,
+) => void;
 export class IndexStore extends SessionIndex {
   requestID?: (
     session: string,
@@ -267,6 +272,22 @@ export class IndexStore extends SessionIndex {
       if (result) pending = result;
     }
     return pending;
+  }
+  #scopeAuthority?: ProjectDirectoryAuthorityListener;
+  observeProjectDirectoryAuthority(
+    listener: ProjectDirectoryAuthorityListener,
+  ): () => void {
+    this.#scopeAuthority = listener;
+    return () => {
+      if (this.#scopeAuthority === listener) this.#scopeAuthority = undefined;
+    };
+  }
+  projectDirectoryAuthority(
+    directory: string,
+    authority: "current" | "unknown",
+    instance = this.defaultInstance,
+  ): void {
+    this.#scopeAuthority?.(directory, authority, instance);
   }
   #projectMetadata?: ProjectMetadataListener;
   observeProjectMetadata(
