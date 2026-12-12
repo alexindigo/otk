@@ -414,7 +414,8 @@ export class InboxFeature implements FrameSource {
       listen: (listener) => this.listen(listener),
       keys: (view) => this.keys(view),
       hydrate: this.hydrate &&
-        ((ids, signal, selected) => this.hydrate!(ids, signal, selected)),
+        ((ids, signal, selected) =>
+          this.hydrate!(ids, signal, { mode: "view", selected })),
     });
   }
   #publication = new InboxPublisher({
@@ -674,7 +675,7 @@ export class InboxFeature implements FrameSource {
     readonly hydrate?: (
       ids: readonly string[],
       signal?: AbortSignal,
-      selected?: string,
+      options?: { mode?: "view"; selected?: string },
     ) => Promise<void>,
     readonly discoveryProject?: (directory: string, active: boolean) => void,
     entityClock?: EntityStates["clock"],

@@ -160,6 +160,7 @@ export function bindInstanceDigests(
       instance.publicationSignal,
     ]);
     let unsubscribe: (() => void) | undefined;
+    let replaying = false;
     const keys = new Set<string>();
     const entry: InboxReplay = {
       signal: replaySignal,
@@ -194,11 +195,14 @@ export function bindInstanceDigests(
     }
     function release() {
       // Completion may race retained reads already in flight for this view.
-      if (entry.reads || replaySignal.aborted) return;
+      if (entry.reads || replaying || replaySignal.aborted) return;
       if (!keys.size) return cleanup();
       if (instance.initialInventoryPending) return;
+      if (!instance.serving) return cleanup();
       // Bootstrap and the socket baseline never join the native replay.
+      replaying = true;
       void Promise.resolve().then(replay).catch((error) => {
+        keys.clear();
         if (!replaySignal.aborted && !isCancellation(error)) {
           diagnostic(
             "warn",
@@ -206,12 +210,17 @@ export function bindInstanceDigests(
             error,
           );
         }
-      }).finally(cleanup);
+      }).finally(() => {
+        replaying = false;
+        release();
+      });
     }
     if (!replaySignal.aborted) {
       views.set(request, entry);
       replaySignal.addEventListener("abort", cleanup, { once: true });
-      unsubscribe = instance.onInitialInventoryComplete(release);
+      if (instance.initialInventoryPending) {
+        unsubscribe = instance.onInitialInventoryComplete(release);
+      }
     }
     return entry;
   }
@@ -219,10 +228,13 @@ export function bindInstanceDigests(
     instance: InstanceRuntime,
     keys: readonly string[],
     requestSignal?: AbortSignal,
-    selected?: string,
+    options?: { mode?: "view"; selected?: string },
   ): Promise<void> {
     const bridge = instance.digest?.bridge;
-    if (!instance.initialInventoryPending || !bridge) {
+    if (
+      !bridge ||
+      (options?.mode !== "view" && !instance.initialInventoryPending)
+    ) {
       return instance.harness.core.hydrate?.(keys, requestSignal);
     }
     const entry = inboxReplay(instance, bridge, requestSignal ?? signal);
@@ -232,6 +244,7 @@ export function bindInstanceDigests(
       await bridge.hydrate(keys, entry.signal, true);
       // A selected view needs its exact route before it attaches. Once native
       // is ready, a cache miss must not fall behind the population walk.
+      const selected = options?.selected;
       if (
         selected && keys.includes(selected) && instance.nativeReady &&
         !index.getMetadata(selected)
@@ -276,7 +289,7 @@ export function bindInstanceDigests(
     async hydrate(
       ids: readonly string[],
       signal?: AbortSignal,
-      selected?: string,
+      options?: { mode?: "view"; selected?: string },
     ) {
       const groups = new Map<InstanceRuntime, string[]>();
       for (const id of ids) {
@@ -290,7 +303,7 @@ export function bindInstanceDigests(
       await Promise.all(
         [...groups].map(async ([instance, keys]) => {
           try {
-            await hydrateInboxOwner(instance, keys, signal, selected);
+            await hydrateInboxOwner(instance, keys, signal, options);
           } catch (error) {
             // A failed worker cannot discard the other owners' inbox state.
             if (instances.size === 1 || signal?.aborted) throw error;
