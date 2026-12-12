@@ -37,7 +37,7 @@ export function sessionAdapterOffers(
   if (!profile) return [];
   const available = instances.filter(function connectedHere(target) {
     return target.status === "connected" &&
-      (target.profileID ?? target.id) === profile;
+      (target.place ?? target.profileID ?? target.id) === profile;
   });
   return available.length > 1
     ? available.map(function offer(target) {

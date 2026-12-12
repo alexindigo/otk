@@ -47,16 +47,29 @@ test("sessions.new-session-adapter-menu", {
   stream.fault({
     ...published!,
     revision: published!.revision + 1,
+    containerSettings: {
+      setting: { program: "other", container: true, template },
+      templates: [{ name: template, error: "Test template" }],
+      restartRequired: false,
+    },
     profiles: [{
       key: profile,
       instance: profile,
       label: "Workbench",
       template,
+      templateLabel: "Workbench",
       scope,
       scopes: [scope],
       status: "running",
       sessions: 1,
       controls: true,
+    }],
+    places: [{
+      id: profile,
+      label: "Workbench",
+      kind: "container",
+      status: "running",
+      epoch: 3,
     }],
     execution: [
       ...published!.execution?.filter(function otherScope(row) {
@@ -67,6 +80,8 @@ test("sessions.new-session-adapter-menu", {
         setting: { mode: "container", template },
         desired,
         targetProfile: profile,
+        parentScope: { kind: "other", id: "other" },
+        label: "Workbench",
       },
     ],
   });
@@ -75,6 +90,7 @@ test("sessions.new-session-adapter-menu", {
     kind: "first",
     label: "Workbench",
     displayName: composition.primary.displayName,
+    place: profile,
     version: "1",
     status: "connected",
     container: { status: "running" },
@@ -98,6 +114,7 @@ test("sessions.new-session-adapter-menu", {
   });
   await expect(button).toBeVisible();
   await expect(button).not.toHaveAttribute("aria-expanded", "false");
+  await verifyUnavailableAdapter(page, state, info, stream, second);
   stream.fault({ t: "harness", state: "connected", target: second });
   await expect(button).toHaveAttribute("aria-expanded", "false");
   await button.focus();
@@ -157,3 +174,69 @@ test("sessions.new-session-adapter-menu", {
     })?.frame.params?.instance;
   }).toBe(second.id);
 });
+
+async function verifyUnavailableAdapter(
+  page: import("@playwright/test").Page,
+  state: import("../../fixtures/test-state.ts").TestState,
+  info: import("@playwright/test").TestInfo,
+  stream: Awaited<ReturnType<typeof wire>>,
+  target: HarnessInstance,
+) {
+  stream.fault({
+    t: "harness",
+    state: "connected",
+    target: {
+      ...target,
+      status: "unavailable",
+      problem: {
+        code: "dependency-missing",
+        text: composition.secondary.missingDependency,
+      },
+    },
+  });
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const programs = page.getByRole("table", { name: "Programs", exact: true });
+  const row = programs.getByText(
+    `${composition.secondary.displayName}: not available here (${composition.secondary.missingDependency})`,
+    { exact: true },
+  );
+  await expect(row).toBeVisible();
+  await expect(row).toHaveCSS(
+    "color",
+    await programs.evaluate(function muted(el) {
+      const probe = document.createElement("span");
+      probe.style.color = "var(--otk-fg-3)";
+      el.append(probe);
+      const color = getComputedStyle(probe).color;
+      probe.remove();
+      return color;
+    }),
+  );
+  await expect(page.locator(".otk-toast")).toHaveCount(0);
+  if (process.env.OTK_CAPTURE_PLACE_STATUS === "1") {
+    await row.scrollIntoViewIfNeeded();
+    await page.screenshot({
+      path: info.outputPath("place-unavailable-dark.png"),
+    });
+    await state.product("prefs.set", { key: "theme", value: "otk-light" });
+    await expect(page.locator("html")).toHaveAttribute(
+      "data-otk-theme",
+      "otk-light",
+    );
+    await expect(row).toBeVisible();
+    await page.screenshot({
+      path: info.outputPath("place-unavailable-linen.png"),
+    });
+    await state.product("prefs.set", { key: "theme", value: "otk-dark" });
+  }
+  await page.getByRole("button", { name: "Close settings", exact: true })
+    .click();
+  const button = page.locator(".otk-breadcrumb-row").getByRole("button", {
+    name: "New session in this task",
+  });
+  await expect(button).toBeVisible();
+  await expect(button).not.toHaveAttribute("aria-expanded", "false");
+  await expect(
+    page.getByRole("menuitem", { name: composition.secondary.menuLabel }),
+  ).toHaveCount(0);
+}

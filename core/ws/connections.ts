@@ -370,6 +370,9 @@ export class Connections {
       ...(descriptor.profileID === undefined
         ? {}
         : { profileID: descriptor.profileID }),
+      ...(instance.container
+        ? { place: descriptor.profileID ?? descriptor.id }
+        : {}),
       kind: descriptor.kind,
       version: harness.core.version,
       status: !instance.container || instance.container.status === "running"
@@ -377,6 +380,11 @@ export class Connections {
         : instance.container.status === "starting"
         ? "connecting"
         : "reconnecting",
+      ...(instance.connectionState === "unavailable" &&
+          instance.connectionProblem &&
+          (!instance.container || instance.container.status === "running")
+        ? { problem: instance.connectionProblem }
+        : {}),
       ...(instance.container ? { container: instance.container } : {}),
       ...(instance.historyPending ? { historyPending: true as const } : {}),
       ...(harness.capabilities.providers

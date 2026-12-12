@@ -204,9 +204,10 @@ export function startInstance(
     capabilitiesChanged: () => {
       if (active()) connections.publishHarness(instanceID);
     },
-    connection: (state) => {
+    connection: function connection(state, problem) {
       if (!active()) return;
       if (state !== "connected") unseenRestored = false;
+      instance.connectionProblem = problem;
       instance.connectionState = state;
       connections.instanceConnection?.(instanceID, state);
       if (state !== "connected") index.projectAuthority("stale", instanceID);

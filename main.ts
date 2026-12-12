@@ -425,6 +425,9 @@ export async function start(
       },
       diagnostic,
       pathPort,
+      function readEpoch(place) {
+        return placeEpochs?.get(place);
+      },
     );
   function v2(instance: Exclude<InstanceDescriptor, { kind: "opencode-v1" }>) {
     const { native } = instance;

@@ -828,13 +828,24 @@ function mixedCheckout(
       return;
     }
     if (adapterCase === "missing") {
-      await ws.wait(function missingDependency(value) {
-        return value.t === "error" && value.code === "dependency-missing" &&
-          value.message === composition.secondary.missingDependency;
-      });
       await ws.wait(function unavailableHere(value) {
-        return value.t === "harness" && value.target?.profileID === one.owner &&
-          value.target?.status === "reconnecting";
+        return value.t === "harness" && value.target?.place === one.owner &&
+          value.target?.status === "unavailable" &&
+          value.target.problem?.code === "dependency-missing" &&
+          value.target.problem.text === composition.secondary.missingDependency;
+      });
+      assert(
+        !ws.frames.some(function missingError(value) {
+          return value.t === "error" && value.code === "dependency-missing";
+        }),
+      );
+      const epoch = readPlaceEpoch(app.statePath, one.owner).epoch;
+      await ws.wait(function publishedPlace(value) {
+        return value.t === "programs" &&
+          !!value.places?.some(function current(place) {
+            return place.id === one.owner && place.kind === "container" &&
+              place.status === "running" && place.epoch === epoch;
+          });
       });
       await ws.close();
       return;
