@@ -111,6 +111,7 @@ export interface TranscriptAppend extends TranscriptPartKey {
 /** Design section 2.3: omit the boundary if all is unreliable. @implementedBy adapter */
 export interface TranscriptInvalid {
   from?: string;
+  kind?: OpenValue<"edit" | "tail" | "compaction">;
 }
 
 /** Design section 2.3: updates for one session on one stream. @implementedBy adapter */
@@ -122,6 +123,11 @@ export interface TranscriptReport {
   remove?: TranscriptRemove;
   append?: TranscriptAppend[];
   ended?: TranscriptPartKey[];
+  final?: {
+    key: TranscriptPartKey;
+    text: string;
+    kind?: OpenValue<"text" | "reasoning">;
+  }[];
   state?: SessionStateFact;
   invalid?: TranscriptInvalid;
   delivered?: DeliveryFact[];
