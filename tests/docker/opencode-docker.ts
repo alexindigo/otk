@@ -1380,6 +1380,53 @@ function otherStatus(frame: ServerFrame): ProgramContainerStatus | undefined {
   }
 }
 
+Deno.test("Docker Start waits for the agent after Stop", () =>
+  withResources("Docker Stop then Start", async () => {
+    const workspaces = join(Deno.env.get("HOME")!, "Projects");
+    await Deno.mkdir(workspaces, { recursive: true });
+    const project = await Deno.makeTempDir({
+      dir: workspaces,
+      prefix: "otk-stop-start-",
+    });
+    resources().defer(
+      "remove Stop/Start checkout",
+      () => Deno.remove(project, { recursive: true }),
+    );
+    const { app } = await dockerSidecar(new FakeLlm(), project);
+    const ws = new WsClient(app.url);
+    await ws.connect(project);
+    const target = { instance: "other" };
+    for (const waitForStopped of [false, true]) {
+      const beforeStop = ws.frames.length;
+      assertEquals(await ws.rpc("programs.container.stop", target), true);
+      if (waitForStopped) {
+        await waitFor(
+          () =>
+            ws.frames.slice(beforeStop).some((frame) =>
+              frame.t === "programs" &&
+              frame.profiles?.some((profile) =>
+                profile.instance === target.instance &&
+                profile.status === "stopped" && profile.controls
+              )
+            ),
+          Boolean,
+        );
+      }
+      const beforeStart = ws.frames.length;
+      assertEquals(await ws.rpc("programs.container.start", target), true);
+      const frames = ws.frames.slice(beforeStart);
+      const result = frames.findIndex((frame) => frame.t === "request.result");
+      assert(result >= 0);
+      // Require the connected publication before Start's result, not after it.
+      const serving = frames.slice(0, result).findLast((frame) =>
+        frame.t === "harness" && frame.target?.id === target.instance
+      );
+      assert(serving?.t === "harness");
+      assertEquals(serving.target?.status, "connected");
+      assertEquals(serving.target?.container?.status, "running");
+    }
+  }));
+
 Deno.test("Docker V2 reattach retries temporary registration failure after OTK restart", () =>
   withResources("Docker V2 registration across OTK restart", async () => {
     assertEquals(Deno.env.get("OTK_DOCKER_TEST_DISPOSABLE"), "1");
