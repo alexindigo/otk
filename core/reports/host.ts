@@ -235,6 +235,13 @@ function modelCatalog({ items, defaults }: SessionModelsResult): ModelCatalog {
   };
 }
 
+function bindLiveDelivery(
+  publication: TranscriptIngress,
+  sink: HarnessSink,
+): void {
+  publication.bind(sink.content);
+}
+
 /** Present one contract instance to the current harness consumer. */
 export function hostContractAdapter(
   options: ContractHostOptions,
@@ -452,6 +459,7 @@ export function hostContractAdapter(
     },
     start(target = options.sink) {
       sink = target;
+      if (target) bindLiveDelivery(publication, target);
       return placeChanged();
     },
     async stop() {

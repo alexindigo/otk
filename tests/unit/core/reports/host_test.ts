@@ -9,7 +9,11 @@ import type {
   SessionID,
 } from "@otk/contract";
 import type { Harness, HarnessSink } from "@otk/harness";
-import { type OperationContext, OperationFailure } from "@otk/protocol";
+import {
+  type ContentOp,
+  type OperationContext,
+  OperationFailure,
+} from "@otk/protocol";
 import { decideDelivery } from "../../../../core/features/prompt-ledger/scheduler.ts";
 import { IndexStore } from "../../../../core/index/store.ts";
 import { hostContractAdapter } from "../../../../core/reports/host.ts";
@@ -62,8 +66,8 @@ function fixture(
     indexRemove(value) {
       calls.push(["remove", value]);
     },
-    content(value, op) {
-      calls.push(["content", value, op]);
+    content(value, op, clock) {
+      calls.push(["content", value, op, clock]);
     },
     bootstrapComplete() {
       calls.push(["ready"]);
@@ -72,7 +76,6 @@ function fixture(
       calls.push(["invalidate", value]);
     },
   };
-  publication.bind(sink.content);
   let stream: string;
   let reporter: ReportPort;
   function declare(names: readonly string[]) {
@@ -1193,6 +1196,39 @@ Deno.test("host checks before start, holds retained sessions and detaches", asyn
   ]);
   await harness.core.stop();
   assertEquals(calls.at(-1), ["stop", { intent: "detach" }]);
+});
+
+Deno.test("host start binds numbered content and the next start rebinds it", async function testLiveDeliveryBinding() {
+  const { harness: { core }, calls, sink, publication } = fixture();
+  const event = {
+    op: "part.upsert",
+    messageID: "reply",
+    part: {
+      kind: "text",
+      id: "text",
+      blocks: [],
+      synthetic: false,
+      source: { kind: "example.text", ref: "ref" },
+    },
+  } satisfies ContentOp;
+  await core.start(sink);
+  publication.publish(id, event);
+  const first = ["content", id, event, publication.replay.clock(id)];
+  assertEquals(calls.at(-1), first);
+  await core.stop();
+
+  const next: Parameters<HarnessSink["content"]>[] = [];
+  await core.start({
+    ...sink,
+    content(...args) {
+      next.push(args);
+    },
+  });
+  const offset = calls.length;
+  publication.publish(id, event);
+  assertEquals(calls.slice(offset), []);
+  assertEquals(next, [[id, event, publication.replay.clock(id)]]);
+  await core.stop();
 });
 
 Deno.test("a hosted adapter detaches and checks again when the place epoch changes", async function hostPlaceEpoch() {
