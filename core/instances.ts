@@ -218,7 +218,7 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
     return this.#resources.get(name)?.status;
   }
 
-  /** A pre-core upgrade worker and its adapter publish for the same lifetime. */
+  /** Publications are valid only for this instance generation's lifetime. */
   publication(): InstancePublication {
     const generation = this.#status === "idle"
       ? this.#generation + 1
@@ -251,14 +251,6 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
     if (this.#status !== "idle" && this.publication().active()) {
       this.transcript?.sessionEnded(id, state);
     }
-  }
-
-  /** Register cleanup before an upgrade can acquire any adapter resource. */
-  startBeforeCore(name: string, resource: StartResource): Promise<void> {
-    if (this.#status !== "idle" || name === "harness") {
-      throw new Error("Cannot prepare an instance resource after core startup");
-    }
-    return this.#acquire(name, resource);
   }
 
   async #acquire(name: string, resource: StartResource): Promise<void> {

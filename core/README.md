@@ -213,12 +213,12 @@ acknowledgement.
 ## Beta.2 startup and upgrade
 
 The release advertises `0.1.0-beta.2` with protocol 17. Before backend startup,
-feature migrations compose receipt storage and the tasks index, then the
-application-owned reference transaction upgrades beta.1 session references to
-derived `opcv1-` identities. Tasks/order, all users' marks, layout/preferences
-and approval history survive; no historical request receipt is invented.
-Operator config and generated auth bytes are not rewritten. The legacy
-`opencode1` config alias remains accepted with one deprecation message.
+feature migrations compose receipt storage and the tasks index. The explicit
+legacy-ID tool upgrades beta.1 session references to `opcv1-` identities.
+Tasks/order, all users' marks, layout/preferences and approval history survive;
+no historical request receipt is invented. Operator config and generated auth
+bytes are not rewritten. The legacy `opencode1` config alias remains accepted
+with one deprecation message.
 
 User state belongs in `otk.db`; derived metadata belongs in the separate
 worker's rebuildable `digest.db`. Background backfill exposes digesting
@@ -416,15 +416,11 @@ store migrations and feature registrations through
 that same composition with `InstanceRegistry.standalone(backend)`. The registry
 holds descriptors and runtimes; shipped boot still selects only
 `instances.default`. A runtime's generation and startup status describe the
-adapter lifetime, not the native connection. The optional fourth `{ upgrades }`
-list runs in order after the user-data schemas are composed and before feature
-construction/backend startup. Only the registered instance that owns a
-transition, running its target kind, can run that upgrade. Plugin storage uses
-the instance ID; existing instances keep their frozen kind-based namespaces
-without rewriting their stored keys. Main injects the native codec into the
-application-owned atomic beta.1 reference upgrade; alternate backends need not
-supply it. The schema runner stays SQL-only. Subprocess fixtures launch
-`main.ts` directly.
+adapter lifetime, not the native connection. Plugin storage uses the instance
+ID; existing instances keep their frozen kind-based namespaces without rewriting
+their stored keys. The schema runner stays SQL-only. Reference rewrites run
+through the [offline migration tools](../tools/migrations/README.md), not
+application startup. Subprocess fixtures launch `main.ts` directly.
 `startCore({ cfg, instances, store, prefs, rpc, staticRoot })` starts that
 backend and the application's reflective Pathfinder HTTP/WS service. Its
 `CoreServer` exposes `server`, `instances`, the default `backend` projection,
@@ -433,14 +429,13 @@ the backend, shuts down HTTP and closes the store; the application owns this
 lifetime.
 
 Before handoff to `startCore`, application owns the store, frame sources and
-instance resources (including any host V2 upgrade worker). Acquisition is
-recorded before it is attempted, so partial startup still rolls back. After
-handoff, core owns those resources even if the HTTP bind or adapter start fails.
-Feature sources, index/prefs/source subscriptions, backend, HTTP listener and
-store are each released even when another cleanup fails; startup and cleanup
-causes are retained. Concurrent stop calls join one idempotent teardown.
-Connections release timers and subscriptions immediately and cannot rearm them
-from a late RPC completion.
+instance resources. Acquisition is recorded before it is attempted, so partial
+startup still rolls back. After handoff, core owns those resources even if the
+HTTP bind or adapter start fails. Feature sources, index/prefs/source
+subscriptions, backend, HTTP listener and store are each released even when
+another cleanup fails; startup and cleanup causes are retained. Concurrent stop
+calls join one idempotent teardown. Connections release timers and subscriptions
+immediately and cannot rearm them from a late RPC completion.
 
 The listener is reserved before backend startup and admits routes only after
 startup completes. Signals installed by the process root cancel startup as well

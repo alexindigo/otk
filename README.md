@@ -187,24 +187,46 @@ any remaining `otk.db-wal`/`otk.db-shm` as one consistent set. The default state
 directory is `~/.local/state/otk/1502`; honor your configured XDG/state path and
 port. Do not copy only a live database file and leave its WAL behind.
 
-Install beta.2 through your chosen channel, then run:
+Install the new OTK binary through your chosen channel. If the state still uses
+bare beta.1 session IDs, run the legacy-ID migration before restarting OTK:
+
+```sh
+otk migrate opencode-v1-legacy-ids --state /path/to/otk-state
+otk migrate opencode-v1-legacy-ids --state /path/to/otk-state --apply
+```
+
+Then run:
 
 ```sh
 systemctl --user daemon-reload
 systemctl --user restart otk.service
 ```
 
-Reload browser tabs for protocol 17. User-data session references migrate
-atomically to `opcv1-` ids, retaining task order, preferences/layout,
-seen/finish marks and approval history. New receipt storage and a tasks index
-are applied through feature migrations; there is no historical receipt backfill.
-The digest backfills in the background, showing **Digesting…** alongside usable
-metadata and live activity. New config leaves come from the complete defaults;
-explicit operator/environment overrides win and neither operator nor auth files
-are rewritten. Never delete `otk.db`, recreate tasks or edit ids by hand to
-upgrade. Downgrade after id migration is unsupported; restore the consistent
-pre-upgrade state/config backup together with beta.1 if you need to return to
-it.
+Reload browser tabs for protocol 17. The explicit migration converts user-data
+session references atomically to `opcv1-` ids, retaining task order,
+preferences/layout, seen/finish marks and approval history. New receipt storage
+and a tasks index are applied through feature migrations; there is no historical
+receipt backfill. The digest backfills in the background, showing **Digesting…**
+alongside usable metadata and live activity. New config leaves come from the
+complete defaults; explicit operator/environment overrides win and neither
+operator nor auth files are rewritten. Never delete `otk.db`, recreate tasks or
+edit ids by hand to upgrade. Downgrade after id migration is unsupported;
+restore the consistent pre-upgrade state/config backup together with beta.1 if
+you need to return to it.
+
+### Move OpenCode V1 references to V2
+
+After OpenCode migrates its native database to V2, stop OTK and preview the
+reference migration. Use the actual state directory and native database path:
+
+```sh
+otk migrate opencode-v1-to-v2 --state /path/to/otk-state --opencode-db /path/to/opencode.db
+```
+
+Check the project roots and the example ID pairs, then repeat with `--apply` to
+write the changes. OTK does not run this migration at startup. The command
+prints the backup path and leaves unproven references unchanged. See
+[offline migration tools](tools/migrations/README.md) for details.
 
 Before uninstalling, run `systemctl --user disable --now otk.service`. Removing
 the executable and unit preserves your user config and state.
@@ -234,12 +256,13 @@ wire protocol 17. An older browser is rejected with a protocol mismatch and must
 reload. Old bare-ID bookmarks show a compatibility notice; choose the session
 again from Sessions or its task to obtain the canonical URL.
 
-Before backend startup, existing `otk.db` task membership, seen/finish marks,
-approval references/journal and saved project locations migrate together in one
-transaction. A conflicting task membership stops startup with the database
-unchanged. The upgrade is repeat-safe and preserves unrelated metadata; a
-downgrade to beta.1 after this migration is unsupported. Back up your OTK state
-before upgrading if you need to retain a beta.1 installation.
+In the explicit legacy-ID migration, existing `otk.db` task membership,
+seen/finish marks, approval references/journal and saved project locations
+migrate together in one transaction. Conflicting task membership stops the
+migration with the references unchanged. The upgrade is repeat-safe and
+preserves unrelated metadata; a downgrade to beta.1 after this migration is
+unsupported. Back up your OTK state before upgrading if you need to retain a
+beta.1 installation.
 
 Session and turn summaries now come from a background worker's independent
 `digest.db` beside `otk.db`. It contains rebuildable metadata, never transcripts
