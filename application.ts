@@ -8,6 +8,7 @@ import {
   Finishes,
   Frecency,
   HeldTranscripts,
+  type OtkDb,
   PermissionStore,
   PlaceEpochsStore,
   PluginStore,
@@ -104,6 +105,10 @@ import { OwnershipMap } from "./core/index/ownership.ts";
 import { PlacementResolver, selectCreateInstance } from "./core/placement.ts";
 import { unavailableContainer } from "./core/features/program-container-runtime.ts";
 import type { StartupPhase } from "./core/startup-phases.ts";
+import {
+  type AdapterRegistration,
+  registerAdapterSettings,
+} from "./core/features/adapters.ts";
 
 export {
   AdapterSettingsStore,
@@ -152,6 +157,11 @@ export async function startApplication(
   staticRoot: string,
   options: {
     store?: OtkDb;
+    adapterSettings?: {
+      store: AdapterSettingsStore;
+      registrations: readonly AdapterRegistration[];
+      applied: ReadonlySet<string>;
+    };
     index?: IndexStore;
     diagnostics?: SectionObserver;
     diagnostic?: DiagnosticSink;
@@ -263,6 +273,18 @@ export async function startApplication(
       digests.interactive,
       (id) => index.getMetadata(id),
     );
+    const adapterSettings = options.adapterSettings;
+    if (adapterSettings) {
+      sources.push(
+        registerAdapterSettings(
+          rpc,
+          adapterSettings.store,
+          cfg.adapters,
+          adapterSettings.registrations,
+          adapterSettings.applied,
+        ),
+      );
+    }
     const principal = () => cfg.auth.username.toLowerCase() || "local";
     const tasks = new Tasks(store);
     const seen = new Seen(store);

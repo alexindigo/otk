@@ -7,6 +7,7 @@ import type {
   QuestionRequest,
 } from "./content.ts";
 import type { HistoryEntry } from "./history.ts";
+import type { AdapterRpcMethods } from "./adapters.ts";
 import type { Preferences } from "./prefs.ts";
 import type { InboxRpcMethods } from "./inbox.ts";
 import type { LayoutRpcMethods } from "./preferences/layout.ts";
@@ -355,6 +356,7 @@ export interface CommandInput {
 /** Wire contracts. Features extend this interface through module augmentation. */
 export interface RpcMethods
   extends
+    AdapterRpcMethods,
     InboxRpcMethods,
     LayoutRpcMethods,
     ModelsRpcMethods,

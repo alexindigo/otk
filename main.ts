@@ -304,7 +304,12 @@ async function compose(
   const registrations = [
     hostAdapterKinds.first,
     hostAdapterKinds.second,
-    containerAdapter,
+    {
+      kind: containerAdapter.kind,
+      label: containerAdapter.displayName,
+      description: containerAdapter.description,
+      runtimeKinds: [containerAdapter.kind],
+    },
   ];
   const settings = new AdapterSettingsStore(store);
   const profiles = new ProfileInstancesStore(store);
@@ -350,25 +355,34 @@ async function compose(
   const containersEnabled = primaryContainerEnabled ||
     secondaryContainerEnabled;
   const instance = selected && describeInstance(cfg, selected, env);
+  const applied = new Set<string>();
+  for (const row of registrations) if (enabled(row.kind)) applied.add(row.kind);
   const index = new IndexStore(diagnostics?.section);
   type ProfileAdapterDescriptor = {
     id: string;
     kind: typeof containerAdapter.kind;
+    adapterKind?: string;
     label: string;
     displayName: string;
     profileID: string;
     upgradeOwner: null;
   };
   type NoHost = { id: "host"; kind: "none" };
+  type AdapterInstanceDescriptor = InstanceDescriptor & {
+    adapterKind?: string;
+  };
   let instances: InstanceRegistry<
-    InstanceDescriptor | ProfileAdapterDescriptor | NoHost
+    AdapterInstanceDescriptor | ProfileAdapterDescriptor | NoHost
   >;
   let profileInstances: ProfileInstancesStore;
   let placeEpochs: PlaceEpochsStore;
   let signing: SigningBroker;
   let signingUid: number;
   function bindProfile(profile: DockerProfile, recorded = false) {
-    const descriptor = describeContainer(cfg.state.path, profile, env);
+    const descriptor = {
+      ...describeContainer(cfg.state.path, profile, env),
+      adapterKind: hostAdapterKinds.second.kind,
+    };
     const primary = primaryContainerEnabled ? v2(descriptor) : undefined;
     let hosted: ReturnType<typeof hostContractAdapter> | undefined;
     const lifecycle = createDockerHarness({
@@ -479,6 +493,7 @@ async function compose(
         {
           id,
           kind: containerAdapter.kind,
+          adapterKind: containerAdapter.kind,
           label: `${
             instanceLabel(descriptor)
           }: ${containerAdapter.displayName}`,
@@ -619,7 +634,7 @@ async function compose(
   }
   if (!instance) {
     instances = new InstanceRegistry<
-      InstanceDescriptor | ProfileAdapterDescriptor | NoHost
+      AdapterInstanceDescriptor | ProfileAdapterDescriptor | NoHost
     >({ id: "host", kind: "none" }, noHarness, undefined, true);
   } else if (instance.kind === "opencode-v1") {
     const digest = new InstanceDigest(
@@ -650,9 +665,9 @@ async function compose(
       diagnostic,
     );
     instances = new InstanceRegistry<
-      InstanceDescriptor | ProfileAdapterDescriptor | NoHost
+      AdapterInstanceDescriptor | ProfileAdapterDescriptor | NoHost
     >(
-      instance,
+      { ...instance, adapterKind: hostAdapterKinds.first.kind },
       backend,
       digest,
       true,
@@ -661,9 +676,9 @@ async function compose(
   } else {
     const { digest, makeInner, transcript } = v2(instance);
     instances = new InstanceRegistry<
-      InstanceDescriptor | ProfileAdapterDescriptor | NoHost
+      AdapterInstanceDescriptor | ProfileAdapterDescriptor | NoHost
     >(
-      instance,
+      { ...instance, adapterKind: hostAdapterKinds.second.kind },
       makeInner(),
       digest,
       true,
@@ -733,6 +748,15 @@ async function compose(
     fromFileUrl(new URL("./web/dist/", import.meta.url)),
     {
       store,
+      adapterSettings: {
+        store: settings,
+        registrations: registrations.map(
+          function adapterRow({ kind, label, description }) {
+            return { kind, label, description };
+          },
+        ),
+        applied,
+      },
       programContainers,
       bindPlaceEpochs(epochs) {
         placeEpochs = epochs;
