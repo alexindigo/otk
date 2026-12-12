@@ -119,6 +119,10 @@ export {
   ProfileInstancesStore,
 } from "./features/profile-instances.ts";
 export {
+  placeEpochsMigrations,
+  PlaceEpochsStore,
+} from "./features/place-epochs.ts";
+export {
   type ContainerPathOverride,
   ContainerPathsStore,
   type ContainerPathTarget,

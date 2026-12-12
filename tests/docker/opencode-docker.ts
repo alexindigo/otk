@@ -466,6 +466,66 @@ function answered(page: MessagePage) {
   return JSON.stringify(page).includes(acpReply);
 }
 
+function readPlaceEpoch(statePath: string, place: string) {
+  using db = new DatabaseSync(join(statePath, "otk.db"), { readOnly: true });
+  const row = db.prepare("SELECT epoch, marker FROM place_epochs WHERE place=?")
+    .get(place);
+  assert(row);
+  return { epoch: Number(row.epoch), marker: String(row.marker) };
+}
+
+async function restartWithStoredHandle(input: {
+  app: SidecarTest;
+  place: string;
+  instance: string;
+  container: string;
+}) {
+  const before = readPlaceEpoch(input.app.statePath, input.place);
+  const container = before.marker.split("@")[0];
+  const call = { signal: AbortSignal.timeout(30_000) };
+  const view = containerEnvironmentView({
+    profile: { key: input.place, home: "/" },
+    instance: input.instance,
+    status() {
+      return { container, epoch: before.epoch };
+    },
+  });
+  const { handle } = await view.facets.process!.run(
+    { argv: ["/bin/true"] },
+    call,
+  );
+  const file = join(input.app.statePath, "test-place-handle");
+  await Deno.writeTextFile(file, handle);
+  await input.app.restart(async function offlineRestart() {
+    await dockerPodman("restart", input.container);
+    assertEquals(readPlaceEpoch(input.app.statePath, input.place), before);
+  });
+  const record = await waitFor(
+    readPlaceEpoch.bind(undefined, input.app.statePath, input.place),
+    function advanced(value) {
+      return value.epoch > before.epoch;
+    },
+  );
+  assertEquals(record.epoch, before.epoch + 1);
+  const [inspected] = JSON.parse(
+    await dockerPodman("inspect", input.container),
+  );
+  assertEquals(record.marker, `${inspected.Id}@${inspected.State.StartedAt}`);
+  const next = containerEnvironmentView({
+    profile: { key: input.place, home: "/" },
+    instance: input.instance,
+    status() {
+      return { container, epoch: record.epoch };
+    },
+  });
+  assertEquals(
+    await next.facets.process!.state({
+      handle: await Deno.readTextFile(file),
+    }, call),
+    { state: "stale" },
+  );
+}
+
 function mixedCheckout(
   remembered: boolean,
   test: Deno.TestContext,
@@ -833,6 +893,30 @@ function mixedCheckout(
       );
       await waitFor(
         readPrompt.bind(undefined, ws, session.id),
+        answered,
+        10_000,
+      );
+      await ws.close();
+      await restartWithStoredHandle({
+        app,
+        place: one.owner,
+        instance: adapter.id,
+        container: oneName,
+      });
+      ws = await connect();
+      assertEquals((await adapterReady(ws, one.owner)).id, adapter.id);
+      const fresh = await ws.rpc<{ session: ContentSession }>(
+        "tasks.createSession",
+        { directory: project, instance: adapter.id },
+      );
+      assertEquals(fresh.session.owner, adapter.id);
+      await ws.rpc("session.prompt", {
+        sessionID: fresh.session.id,
+        mode: "normal",
+        parts: [{ kind: "text", text: "ACP after offline container restart" }],
+      });
+      await waitFor(
+        readPrompt.bind(undefined, ws, fresh.session.id),
         answered,
         10_000,
       );

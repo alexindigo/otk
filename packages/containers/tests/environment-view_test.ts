@@ -281,6 +281,37 @@ Deno.test("unsupported operations and missing python reject with contract failur
   assertEquals(f.spawns, []);
 });
 
+Deno.test("every operation on an old view is fenced except the stale handle read", async function oldViewFence() {
+  const f = fixture();
+  const old = f.view().facets.process!;
+  f.markStarted();
+  const failure = {
+    outcome: "unavailable",
+    code: "stale-epoch",
+    text: "This container has restarted",
+  };
+  assertEquals(
+    await assertRejects(function lookup() {
+      return old.which({ name: "cat" }, call);
+    }),
+    failure,
+  );
+  assertEquals(
+    await assertRejects(function detached() {
+      return old.spawn({ argv: ["cat"] }, call);
+    }),
+    failure,
+  );
+  assertEquals(
+    await assertRejects(function observation() {
+      return old.adopt({ pid: 1 }, call);
+    }),
+    failure,
+  );
+  assertEquals(f.runs.length, 0);
+  assertEquals(f.spawns.length, 0);
+});
+
 Deno.test("abort initiates stdin closure before requesting process-group termination", async function abortOrder() {
   const events: string[] = [];
   const blocked = Promise.withResolvers<void>();
