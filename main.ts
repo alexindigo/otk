@@ -76,6 +76,7 @@ import {
   ProgramContainerRuntime,
 } from "./core/features/program-container-runtime.ts";
 import { operationDiagnostic } from "./core/requests/failures.ts";
+import { tryStateLock } from "./core/state-lock.ts";
 import {
   startupDigestIdle,
   type StartupPhase,
@@ -578,6 +579,11 @@ if (import.meta.main && Deno.args[0] === "bind-legacy-other") {
     const cfg = config();
     diagnostic = diagnosticsLog(cfg.log.level);
     phase("config-loaded");
+    await Deno.mkdir(cfg.state.path, { recursive: true, mode: 0o700 });
+    using stateLock = await tryStateLock(cfg.state.path);
+    if (!stateLock) {
+      throw new Error(`Another OTK is already using ${cfg.state.path}`);
+    }
     app = await start(cfg, undefined, lifetime.signal, diagnostic, phase);
     const roots = cfg.images.roots;
     diagnostic(
