@@ -54,6 +54,10 @@ import { OpencodeV2Test } from "../support/opencode-v2.ts";
 import { ownedProcess } from "../support/process.ts";
 import { encodeBase64 } from "@std/encoding/base64";
 import { WebSocketPeerTransport } from "../../core/peers/websocket.ts";
+import { fakeAcp } from "./fake-acp.ts";
+import composition from "../fixtures/adapter-composition.json" with {
+  type: "json",
+};
 
 async function signingGit(cwd: string, ...args: string[]) {
   const result = await new Deno.Command("git", {
@@ -442,9 +446,28 @@ async function verifyPeerSigning(
   }
 }
 
+async function adapterReady(ws: WsClient, profileID: string, after = 0) {
+  const frame = await ws.wait(function ready(value) {
+    return ws.frames.indexOf(value) >= after && value.t === "harness" &&
+      value.target?.profileID === profileID &&
+      value.target?.status === "connected";
+  });
+  assert(frame.t === "harness" && frame.target);
+  return frame.target;
+}
+
+function readPrompt(ws: WsClient, sessionID: string) {
+  return ws.rpc<MessagePage>("session.messages", { sessionID });
+}
+
+function answered(page: MessagePage) {
+  return JSON.stringify(page).includes("ACP end of turn");
+}
+
 function mixedCheckout(
   remembered: boolean,
   test: Deno.TestContext,
+  adapterCase?: "present" | "missing" | "disabled",
 ): Promise<void> {
   return withResources("multi-harness docker lifetime", async () => {
     assertEquals(Deno.env.get("OTK_DOCKER_TEST_DISPOSABLE"), "1");
@@ -507,12 +530,31 @@ function mixedCheckout(
       }),
     );
     const { claude: _claude, ...template } = SHIPPED_TEMPLATE;
+    let image: string = template.image;
+    if (adapterCase === "present" || adapterCase === "disabled") {
+      image = `localhost/otk-acp-test:${crypto.randomUUID()}`;
+      const root = await tempDir("otk-acp-test-image-");
+      const entry = composition.secondary.executable;
+      await Deno.writeTextFile(join(root, entry), fakeAcp, { mode: 0o755 });
+      await Deno.writeTextFile(
+        join(root, "Containerfile"),
+        `FROM ${template.image}\nCOPY ${entry} /usr/local/bin/${entry}\n`,
+      );
+      await dockerPodman("build", "--tag", image, root);
+      resources().defer(
+        "remove the ACP test image",
+        async function removeImage() {
+          await dockerPodman("rmi", image);
+        },
+      );
+    }
     const templateName = `many-${crypto.randomUUID()}`;
     const templateFile = join(config, `${templateName}.toml`);
     await Deno.writeTextFile(
       templateFile,
       stringify({
         ...template,
+        image,
         name: templateName,
         mounts: [project, shared],
         shared: [],
@@ -527,7 +569,13 @@ function mixedCheckout(
       "remove the test's unique template",
       () => Deno.remove(templateFile),
     );
-    const app = await SidecarTest.start(native, {}, { container: true });
+    const app = await SidecarTest.start(
+      native,
+      adapterCase === "disabled"
+        ? { adapters: { disabled: [composition.secondary.kind] } }
+        : {},
+      { container: true },
+    );
     const install = createHash("sha256").update(app.statePath).digest("hex");
     const podman = dockerPodman;
     const containerIDs = async () =>
@@ -701,6 +749,83 @@ function mixedCheckout(
     assertEquals(parallel.ownerKind, "container-default");
     assertEquals((await containerIDs()).length, 1);
     const oneName = `otk-oc-${one.owner}`;
+    if (adapterCase === "disabled") {
+      await ws.close();
+      ws = await connect();
+      const welcome = await ws.wait(function roster(value) {
+        return value.t === "welcome";
+      });
+      assert(welcome.t === "welcome");
+      assertEquals(
+        welcome.roster?.instances.filter(function secondary(value) {
+          return value.kind === composition.secondary.kind;
+        }),
+        [],
+      );
+      await ws.close();
+      return;
+    }
+    if (adapterCase === "missing") {
+      await ws.wait(function missingDependency(value) {
+        return value.t === "error" && value.code === "dependency-missing" &&
+          value.message === composition.secondary.missingDependency;
+      });
+      await ws.wait(function unavailableHere(value) {
+        return value.t === "harness" && value.target?.profileID === one.owner &&
+          value.target?.status === "reconnecting";
+      });
+      await ws.close();
+      return;
+    }
+    if (adapterCase === "present") {
+      const adapter = await adapterReady(ws, one.owner);
+      const { session } = await ws.rpc<{ session: ContentSession }>(
+        "tasks.createSession",
+        { directory: project, instance: adapter.id },
+      );
+      assertEquals(session.owner, adapter.id);
+      await ws.rpc("session.prompt", {
+        sessionID: session.id,
+        mode: "normal",
+        parts: [{ kind: "text", text: "ACP test prompt" }],
+      });
+      await waitFor(
+        readPrompt.bind(undefined, ws, session.id),
+        answered,
+        10_000,
+      );
+      await ws.close();
+      await app.restart();
+      ws = await connect();
+      assertEquals((await adapterReady(ws, one.owner)).id, adapter.id);
+      await waitFor(
+        readPrompt.bind(undefined, ws, session.id),
+        answered,
+        10_000,
+      );
+      const old = await ws.rpc<MessagePage>("session.messages", {
+        sessionID: one.id,
+      });
+      assertEquals(old.session.owner, one.owner);
+      const after = ws.frames.length;
+      await podman("restart", oneName);
+      const detached = await ws.wait(function retired(value) {
+        return ws.frames.indexOf(value) >= after && value.t === "harness" &&
+          value.target?.id === adapter.id &&
+          value.target?.status === "reconnecting";
+      });
+      assertEquals(
+        (await adapterReady(ws, one.owner, ws.frames.indexOf(detached) + 1)).id,
+        adapter.id,
+      );
+      await waitFor(
+        readPrompt.bind(undefined, ws, session.id),
+        answered,
+        10_000,
+      );
+      await ws.close();
+      return;
+    }
     assertEquals(
       await podman("exec", oneName, "git", "config", "gpg.ssh.program"),
       join(home, ".local/bin/git-ssh-sign"),
@@ -1181,6 +1306,27 @@ function mixedCheckout(
 Deno.test(
   "One OTK serves host and two container programs on one checkout",
   (test) => mixedCheckout(false, test),
+);
+
+Deno.test(
+  "one running profile hosts the default and a fake ACP adapter across restart",
+  function adapterRoundTrip(test) {
+    return mixedCheckout(false, test, "present");
+  },
+);
+
+Deno.test(
+  "one running profile reports the missing adapter dependency",
+  function unavailableAdapter(test) {
+    return mixedCheckout(false, test, "missing");
+  },
+);
+
+Deno.test(
+  "one running profile does not register a disabled adapter kind",
+  function disabledAdapter(test) {
+    return mixedCheckout(false, test, "disabled");
+  },
 );
 Deno.test(
   "Remembered host session survives changing the program execution instance",
