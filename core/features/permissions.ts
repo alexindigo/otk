@@ -8,7 +8,7 @@ import { completionReceipt } from "./session-receipts.ts";
 import { capability as requirePort } from "./session-capability.ts";
 import type { RequestHandles } from "./request-handles.ts";
 import { replyCustody } from "./reply-custody.ts";
-import { hostsReportedReads, reportedReads } from "../reports/reads.ts";
+import { hostsReportedReads, reportedPermissions } from "../reports/reads.ts";
 
 export function register(
   rpc: RpcRegistry,
@@ -38,13 +38,9 @@ export function register(
     params: (p) => sessionID(p)!,
     handler: async (ctx, id) => {
       const target = ctx.sessionTarget(id);
-      const retained = reportedReads(target.harness.core)?.requestViews(id);
       const owner = target.sessionAdmission;
-      const rows = retained
-        ? retained.flatMap(function permission(op) {
-          return op.op === "permission.upsert" ? [op.request] : [];
-        })
-        : await requirePort(target, "permissions").listPermissions(
+      const rows = reportedPermissions(target.harness.core, id) ??
+        await requirePort(target, "permissions").listPermissions(
           id,
           ctx.execution?.signal,
           true,

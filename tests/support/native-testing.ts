@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 /** Native selection for non-browser consumers; protocol shapes stay at this seam. */
-import { testPublication } from "./transcript-publication.ts";
+import { testPublication, withTestReports } from "./transcript-publication.ts";
 import type { Harness } from "@otk/harness";
 import {
   OpencodeV1Adapter,
@@ -113,7 +113,7 @@ export function nativeDigest(
 export function nativeHarness(native: TestNative): Harness {
   const settings = cfg();
   return native.kind === "opencode-v2-server"
-    ? new OpencodeV2ServerAdapter({
+    ? withTestReports(OpencodeV2ServerAdapter, {
       serviceFile: native.serviceFile,
       harness: settings.harness,
       messages: settings.messages,

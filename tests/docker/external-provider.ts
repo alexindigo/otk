@@ -16,7 +16,10 @@ import { standaloneSignInCommand } from "../../main.ts";
 import { dockerPodman } from "../support/opencode-docker.ts";
 import { waitFor } from "../support/opencode.ts";
 import { resources, tempDir } from "../support/resources.ts";
-import { testPublication } from "../support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../support/transcript-publication.ts";
 
 const fakeClaude = `#!/bin/sh
 set -eu
@@ -157,7 +160,7 @@ export async function verifyExternalProvider() {
       statePath: cfg.state.path,
       credentialCommand: standaloneSignInCommand,
       makeInner({ serviceFile }, externalTools) {
-        return new OpencodeV2ServerAdapter({
+        return withTestReports(OpencodeV2ServerAdapter, {
           serviceFile,
           externalTools,
           harness: cfg.harness,

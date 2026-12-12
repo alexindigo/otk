@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../support/transcript-publication.ts";
 import {
   assert,
   assertEquals,
@@ -44,7 +47,8 @@ Deno.test({
         inventories = 0,
         applied = 0;
       const settings = cfg(), counts: number[] = [];
-      const adapter = new OpencodeV2ServerAdapter(
+      const adapter = withTestReports(
+        OpencodeV2ServerAdapter,
         {
           serviceFile: native.serviceFile,
           harness: settings.harness,
@@ -195,7 +199,8 @@ Deno.test({
         publish: () => {},
         diagnostic: () => {},
       });
-      const adapter = new OpencodeV2ServerAdapter(
+      const adapter = withTestReports(
+        OpencodeV2ServerAdapter,
         {
           serviceFile: native.serviceFile,
           harness: settings.harness,
@@ -399,7 +404,8 @@ Deno.test({
         publish: () => {},
         diagnostic: (error) => errors.push(String(error)),
       });
-      const adapter = new OpencodeV2ServerAdapter(
+      const adapter = withTestReports(
+        OpencodeV2ServerAdapter,
         {
           serviceFile: native.serviceFile,
           harness: settings.harness,
@@ -508,7 +514,7 @@ Deno.test({
         "Error: Provider read: The operation has not completed",
       ]);
       // The same demand contract without a usable DB uses native cursor pages.
-      const apiOnly = new OpencodeV2ServerAdapter({
+      const apiOnly = withTestReports(OpencodeV2ServerAdapter, {
         serviceFile: native.serviceFile,
         harness: settings.harness,
         messages: settings.messages,
@@ -623,7 +629,7 @@ Deno.test({
       });
       const index = new IndexStore();
       let bootstraps = 0;
-      const adapter = new OpencodeV2ServerAdapter({
+      const adapter = withTestReports(OpencodeV2ServerAdapter, {
         serviceFile: native.serviceFile,
         harness: settings.harness,
         messages: settings.messages,
@@ -763,7 +769,8 @@ Deno.test({
           (entry.activity?.terminal ?? 0) > (previous?.activity?.terminal ?? 0)
         ) finishes++;
       });
-      const adapter = new OpencodeV2ServerAdapter(
+      const adapter = withTestReports(
+        OpencodeV2ServerAdapter,
         {
           serviceFile: native.serviceFile,
           harness: settings.harness,
@@ -886,7 +893,8 @@ Deno.test({
       const index = new IndexStore();
       let bootstraps = 0, unavailable = 0, staleReads = 0;
       let inventory: "native" | "fail" | "stale" = "native";
-      const adapter = new OpencodeV2ServerAdapter(
+      const adapter = withTestReports(
+        OpencodeV2ServerAdapter,
         {
           serviceFile: native.serviceFile,
           harness: settings.harness,

@@ -278,6 +278,10 @@ function activityError(
 export function sessionFactToMetadata(fact: SessionFact): SessionMetadata {
   const activity = fact.activity && activityEvidence(fact.activity);
   const error = fact.error ?? activityError(fact.activity);
+  const errorState = fact.failure &&
+    (fact.cleared?.includes("failure")
+      ? { revision: fact.failure.revision, observations: [] }
+      : structuredClone(fact.failure));
   return {
     id: fact.id,
     parentID: fact.parentID,
@@ -306,6 +310,7 @@ export function sessionFactToMetadata(fact: SessionFact): SessionMetadata {
       childPermissions: 0,
       childQuestions: 0,
       ...(error === undefined ? {} : { error }),
+      ...(errorState === undefined ? {} : { errorState }),
     },
   };
 }
@@ -1040,7 +1045,10 @@ export function createReportBridge(
         (sink.index
           ? sink.index.getMetadata(fact.id)
           : metadata.get(fact.id)?.value);
-      const row = sessionFactToMetadata(fact);
+      const row = sessionFactToMetadata({
+        ...fact,
+        failure: fact.failure ?? current?.attention.errorState,
+      });
       const merged = mergeSessionMetadata(current, row);
       const value = fact.activity && merged !== current && merged.activity
         ? {
@@ -2450,6 +2458,37 @@ export function createReportBridge(
     }
   }
 
+  /** Project topology is a compatibility projection; population stays exact. */
+  function directorySeedTopology(
+    fact: NativeDirectoryFact,
+  ): ProjectSeed["topology"] {
+    if (fact.owners.length !== 1 || fact.identity?.length !== 1) return;
+    const { repoID, canonicalRoot, inventory } = fact.identity[0];
+    if (
+      repoID !== fact.owners[0] || !canonicalRoot || inventory === undefined
+    ) {
+      return;
+    }
+    const roots = [{ directory: canonicalRoot }, ...inventory];
+    let leafDirectory: string | undefined;
+    for (const { directory: root } of roots) {
+      if (
+        root && (!leafDirectory || root.length > leafDirectory.length) &&
+        (fact.directory === root ||
+          fact.directory.startsWith(root.endsWith("/") ? root : root + "/"))
+      ) leafDirectory = root;
+    }
+    if (!leafDirectory) return;
+    return {
+      repoID,
+      canonicalRoot,
+      leafDirectory,
+      ...(leafDirectory === canonicalRoot
+        ? {}
+        : { parentDirectory: canonicalRoot }),
+    };
+  }
+
   function directorySeed(
     fact: NativeDirectoryFact,
     authority: ReportAuthority | undefined,
@@ -2463,10 +2502,12 @@ export function createReportBridge(
       project?.updated !== undefined && project.topology !== undefined
         ? { updated: project.updated, topology: project.topology }
         : undefined;
+    const topology = directorySeedTopology(fact);
     return {
       directory: fact.directory,
       ...(presentation ? { presentation } : {}),
       ...(nativeProject ? { nativeProject } : {}),
+      ...(topology ? { topology } : {}),
       ...(fact.identity
         ? {
           identities: fact.identity.map(function identity(item) {

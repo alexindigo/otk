@@ -4,7 +4,10 @@ import type { DigestPort, NativeReadLane } from "@otk/harness";
 import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
 import { cfg } from "../../../tests/support/config.ts";
 import { test } from "../../../tests/support/resources.ts";
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../../../tests/support/transcript-publication.ts";
 
 test("V2 identity batches preserve default and background admission", async function v2IdentityAdmission() {
   const { harness, messages } = cfg();
@@ -34,7 +37,8 @@ test("V2 identity batches preserve default and background admission", async func
     deleteIntent: unexpected,
     stop: () => Promise.resolve(),
   };
-  const worker = new OpencodeV2ServerAdapter(
+  const worker = withTestReports(
+    OpencodeV2ServerAdapter,
     config,
     testPublication(messages),
     undefined,
@@ -42,7 +46,11 @@ test("V2 identity batches preserve default and background admission", async func
     unexpected,
     digest,
   );
-  const native = new OpencodeV2ServerAdapter(config, testPublication(messages));
+  const native = withTestReports(
+    OpencodeV2ServerAdapter,
+    config,
+    testPublication(messages),
+  );
   const lanes: NativeReadLane[] = [];
   Object.defineProperty(native.stream, "client", {
     value: {

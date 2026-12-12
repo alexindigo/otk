@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { ContractFailure } from "./failure.ts";
-import type { PublicFailureFact } from "./failure.ts";
+import type { PublicFailureFact, SessionFailureFact } from "./failure.ts";
 import type { SessionID } from "./ids.ts";
 import type { ReportAuthority } from "./report.ts";
 import type { OpenValue, WorkspaceKind } from "./values.ts";
@@ -48,6 +48,9 @@ export interface SessionFact {
   revert?: RevertFact;
   revertCommitted?: { boundaryID: string; at: number };
   error?: string;
+  failure?: SessionFailureFact;
+  /** Omission retains evidence; a named value is explicitly withdrawn. */
+  cleared?: OpenValue<"failure">[];
   activity?: ActivityFact;
   activityAuthority?: ReportAuthority;
   retry?: { attempt: number; message: string; next: number };

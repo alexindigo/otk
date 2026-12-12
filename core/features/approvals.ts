@@ -37,6 +37,7 @@ import {
   readExecution,
 } from "../requests/policies.ts";
 import { projectPath } from "./project-scan.ts";
+import { reportedPermissions } from "../reports/reads.ts";
 
 const policyReceipt = metadataReceipt(
   "approval-policy",
@@ -532,6 +533,11 @@ export class PermissionFeature implements FrameSource {
     ) return;
     return this.#owners.get(instance);
   }
+  #reportedPermissions(id: string): PermissionRequest[] | undefined {
+    const instance = this.#instance(id);
+    const runtime = instance && this.instances?.get(instance);
+    return runtime ? reportedPermissions(runtime.harness.core, id) : undefined;
+  }
   #scanPolicies(instance?: string): void {
     for (const id of this.#asking) {
       if (instance === undefined || this.#instance(id) === instance) {
@@ -620,11 +626,12 @@ export class PermissionFeature implements FrameSource {
             native.capability.currentPermissions;
           const rows = reconcile
             ? await reconcile(root, this.#controller.signal)
-            : await native.capability.listPermissions(
-              root,
-              this.#controller.signal,
-              true,
-            );
+            : this.#reportedPermissions(root) ??
+              await native.capability.listPermissions(
+                root,
+                this.#controller.signal,
+                true,
+              );
           if (
             this.#closed || generation !== this.#generation ||
             epoch !== native.epoch
@@ -758,11 +765,12 @@ export class PermissionFeature implements FrameSource {
     const epoch = native.epoch;
     const requests = verified
       ? [verified]
-      : await native.capability.listPermissions(
-        input.sessionID,
-        operation?.signal,
-        true,
-      );
+      : this.#reportedPermissions(input.sessionID) ??
+        await native.capability.listPermissions(
+          input.sessionID,
+          operation?.signal,
+          true,
+        );
     const request = requests.find((request) =>
       request.id === input.requestID && request.sessionID === input.sessionID
     );

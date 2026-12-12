@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { RequestsReport, SessionID, StreamID } from "@otk/contract";
 import {
   belongsToSession,
   type FormAnswer,
@@ -41,6 +42,55 @@ export type PendingRoute = {
   sessionID: string;
   directory: string;
 };
+/** Convert direct request observations without carrying an OTK recipient route. */
+export function pendingReport(
+  stream: StreamID,
+  id: string,
+  operation: Parameters<V2Pending["changed"]>[1],
+): RequestsReport | undefined {
+  const session = id as SessionID;
+  switch (operation.op) {
+    case "permission.upsert": {
+      const { sessionID: _, kind, options, ...request } = operation.request;
+      return {
+        stream,
+        session,
+        upsert: [{
+          ...request,
+          kind: "permission",
+          fresh: true,
+          permissionKind: kind,
+          options: [...options],
+        }],
+      };
+    }
+    case "question.upsert": {
+      const { sessionID: _, ...request } = operation.request;
+      return { stream, session, upsert: [{ ...request, kind: "question" }] };
+    }
+    case "form.upsert": {
+      const { owner, instance: _, ...request } = operation.request;
+      if (owner.kind !== "session") return;
+      return {
+        stream,
+        session,
+        upsert: [{ ...request, kind: "form", owner: { kind: "session" } }],
+      };
+    }
+    case "permission.remove":
+      return { stream, session, remove: [operation.requestID] };
+    case "form.remove":
+      return { stream, session, remove: [operation.requestID], view: "form" };
+    case "question.remove":
+      return {
+        stream,
+        session,
+        remove: [operation.requestID],
+        view: "question",
+      };
+  }
+}
+
 /** One canonical pending-request owner; routing location stays private to this adapter.
  * Every request it admits, from a live event or an inventory, is reported. */
 export class V2Pending {
@@ -86,6 +136,11 @@ export class V2Pending {
       request: Record<string, unknown>,
     ) => void = () => {},
     readonly routed: (route: PendingRoute, removed?: true) => void = () => {},
+    readonly needsLocation: (
+      sessionID: string,
+      op: Parameters<V2Pending["changed"]>[1],
+    ) => void = function ignoreMissingLocation() {},
+    readonly readClient: () => V2Client = client,
   ) {
     this.permissions = {
       pendingReply: {
@@ -104,19 +159,10 @@ export class V2Pending {
         ids.decode(id);
         signal?.throwIfAborted();
         for (const pending of this.#permissions.values()) {
-          if (
-            !belongsToSession(pending.request.sessionID, id, entry) ||
-            pending.request.kind !== "bash" ||
-            pending.request.detail.kind !== "generic" || !pending.source
-          ) continue;
+          if (!belongsToSession(pending.request.sessionID, id, entry)) continue;
           if (this.#stalePermissions.has(pending.request.id)) continue;
-          const details = pending.details ??= this.#shellDetail(pending, signal)
-            .catch(
-              (error) => {
-                pending.details = undefined;
-                throw error;
-              },
-            );
+          const details = this.enrichPermission(pending.request.id, signal);
+          if (!details) continue;
           if (retained) void details.catch(() => {/* Optional decoration. */});
           else await details;
         }
@@ -454,6 +500,23 @@ export class V2Pending {
     const current = this.#forms.get(id);
     return !!current?.question && current.native === pending.native;
   }
+
+  enrichPermission(
+    id: string,
+    signal?: AbortSignal,
+  ): Promise<void> | undefined {
+    const pending = this.#permissions.get(id);
+    if (
+      !pending?.source || pending.request.kind !== "bash" ||
+      pending.request.detail.kind !== "generic"
+    ) return;
+    return pending.details ??= this.#shellDetail(pending, signal).catch(
+      function retryEnrichment(error) {
+        pending.details = undefined;
+        throw error;
+      },
+    );
+  }
   /** Publish from retained authority when a session's recipient route changes. */
   publishOwners(
     owners: ReadonlySet<string>,
@@ -484,6 +547,29 @@ export class V2Pending {
   }
   *unlocatedOwners(): IterableIterator<string> {
     for (const { raw } of this.#unlocated.values()) yield raw.sessionID;
+  }
+  locateOwner(id: string, location: Location): void {
+    const native = ids.decode(id);
+    for (const input of this.#unlocated.values()) {
+      if (input.raw.sessionID === native) this.#acceptLive(location, input);
+    }
+  }
+  viewIDs(id: string): Record<"permission" | "question" | "form", string[]> {
+    const views = {
+      permission: [] as string[],
+      question: [] as string[],
+      form: [] as string[],
+    };
+    for (const { request } of this.#permissions.values()) {
+      if (request.sessionID === id) views.permission.push(request.id);
+    }
+    for (const { request, question } of this.#forms.values()) {
+      if (request.owner.kind === "session" && request.owner.sessionID === id) {
+        views.form.push(request.id);
+      }
+      if (question?.sessionID === id) views.question.push(question.id);
+    }
+    return views;
   }
   *routes(): IterableIterator<PendingRoute> {
     for (const [id, { request, location }] of this.#permissions) {
@@ -518,7 +604,25 @@ export class V2Pending {
       location = previous.location;
     }
     if (!location) {
-      if (raw.sessionID !== "global") this.#unlocated.set(key, input);
+      if (raw.sessionID !== "global") {
+        this.#unlocated.set(key, input);
+        const id = ids.encode(raw.sessionID);
+        if (kind === "permission") {
+          this.needsLocation(id, {
+            op: "permission.upsert",
+            request: this.#permissionValue(input.raw, undefined),
+          });
+        } else {
+          const { request, question } = this.#formValues(input.raw, "");
+          this.needsLocation(id, { op: "form.upsert", request });
+          if (question) {
+            this.needsLocation(id, {
+              op: "question.upsert",
+              request: question,
+            });
+          }
+        }
+      }
       return;
     }
     this.#unlocated.delete(key);
@@ -541,7 +645,7 @@ export class V2Pending {
     signal?: AbortSignal,
   ): Promise<void> {
     const source = pending.source!;
-    const message = await this.client().read(
+    const message = await this.readClient().read(
       (api) =>
         api.session.message.get({
           sessionID: ids.decode(pending.request.sessionID),
@@ -645,7 +749,8 @@ export class V2Pending {
     const existing = kind === "permission"
       ? this.#permissions.get(id)?.request.sessionID
       : this.#forms.get(id)?.native;
-    const owner = this.#unlocated.get(key)?.raw.sessionID ??
+    const waiting = this.#unlocated.get(key);
+    const owner = waiting?.raw.sessionID ??
       (existing && kind === "permission" ? ids.decode(existing) : existing);
     if (native && owner && owner !== native) return;
     const witness = observed && kind === "permission" &&
@@ -655,6 +760,25 @@ export class V2Pending {
     }
     this.#settled.add(key);
     this.#unlocated.delete(key);
+    if (waiting && owner && !existing) {
+      const sessionID = ids.encode(owner);
+      if (waiting.kind === "permission") {
+        this.needsLocation(sessionID, {
+          op: "permission.remove",
+          requestID: id,
+          sessionID,
+        });
+      } else {
+        this.needsLocation(sessionID, { op: "form.remove", requestID: id });
+        if (this.#formValues(waiting.raw, "").question) {
+          this.needsLocation(sessionID, {
+            op: "question.remove",
+            requestID: id,
+            sessionID,
+          });
+        }
+      }
+    }
     this.#remove(kind, id);
   }
   /** Loaded-directory absence retires routing ownership, not native settlement.
@@ -685,6 +809,13 @@ export class V2Pending {
       if (preserve.has(pending.request.id)) continue;
       if (pending.request.fresh === false) continue;
       pending.request = { ...pending.request, fresh: false };
+      const { owner } = pending.request;
+      if (owner.kind === "session") {
+        this.changed(owner.sessionID, {
+          op: "form.upsert",
+          request: pending.request,
+        });
+      }
       changed = true;
     }
     if (changed) this.#notify();
@@ -864,11 +995,42 @@ export class V2Pending {
       this.#unlocated.delete(`permission:${raw.id}`);
       raw = waiting.raw;
     }
+    const request = this.#permissionValue(raw, location.directory);
+    const previous = this.#permissions.get(raw.id);
+    if (
+      request.detail.kind === "generic" &&
+      previous?.request.detail.kind === "bash" &&
+      previous.source?.id === raw.source?.id &&
+      previous.source?.messageID === raw.source?.messageID
+    ) request.detail = previous.request.detail;
+    if (
+      previous && previous.request.sessionID === request.sessionID &&
+      previous.source?.id === raw.source?.id &&
+      previous.source?.messageID === raw.source?.messageID
+    ) {
+      previous.request = request;
+      previous.location = location;
+      previous.source = raw.source;
+    } else {this.#permissions.set(raw.id, {
+        request,
+        location,
+        source: raw.source,
+      });}
+    this.observed(request.sessionID, raw.id, structuredClone(raw));
+    this.changed(request.sessionID, { op: "permission.upsert", request });
+  }
+
+  #permissionValue(
+    raw: NativePermission,
+    directory: string | undefined,
+  ): PermissionRequest {
     const files = mapFileDiffs(raw.metadata?.files).map((file) => ({
       ...file,
-      ...(file.path ? { path: resolve(location.directory, file.path) } : {}),
+      ...(file.path && directory
+        ? { path: resolve(directory, file.path) }
+        : {}),
     }));
-    const request: PermissionRequest = {
+    return {
       id: raw.id,
       sessionID: ids.encode(raw.sessionID),
       kind: raw.action === "shell" ? "bash" : raw.action,
@@ -894,28 +1056,6 @@ export class V2Pending {
       ...(raw.source ? { toolCall: raw.source.id } : {}),
       time: this.#permissions.get(raw.id)?.request.time ?? Date.now(),
     };
-    const previous = this.#permissions.get(raw.id);
-    if (
-      request.detail.kind === "generic" &&
-      previous?.request.detail.kind === "bash" &&
-      previous.source?.id === raw.source?.id &&
-      previous.source?.messageID === raw.source?.messageID
-    ) request.detail = previous.request.detail;
-    if (
-      previous && previous.request.sessionID === request.sessionID &&
-      previous.source?.id === raw.source?.id &&
-      previous.source?.messageID === raw.source?.messageID
-    ) {
-      previous.request = request;
-      previous.location = location;
-      previous.source = raw.source;
-    } else {this.#permissions.set(raw.id, {
-        request,
-        location,
-        source: raw.source,
-      });}
-    this.observed(request.sessionID, raw.id, structuredClone(raw));
-    this.changed(request.sessionID, { op: "permission.upsert", request });
   }
   replaceForms(
     location: Location,
@@ -957,6 +1097,34 @@ export class V2Pending {
       this.#unlocated.delete(`form:${raw.id}`);
       raw = waiting.raw;
     }
+    const { request, question } = this.#formValues(raw, location.directory);
+    const previous = this.#forms.get(raw.id);
+    this.#forms.set(raw.id, {
+      request,
+      native: raw.sessionID,
+      location,
+      ...(question ? { question } : {}),
+    });
+    if (request.owner.kind === "session") {
+      this.observed(request.owner.sessionID, raw.id, structuredClone(raw));
+      this.changed(request.owner.sessionID, { op: "form.upsert", request });
+    }
+    if (previous?.question && !question) {
+      this.changed(previous.question.sessionID, {
+        op: "question.remove",
+        requestID: raw.id,
+        sessionID: previous.question.sessionID,
+      });
+    }
+    if (question) {
+      this.changed(question.sessionID, {
+        op: "question.upsert",
+        request: question,
+      });
+    }
+  }
+
+  #formValues(raw: NativeForm, directory: string) {
     const fields = raw.fields.map((field) =>
       field.type === "number" || field.type === "integer"
         ? {
@@ -976,9 +1144,9 @@ export class V2Pending {
     const request: FormRequest = {
       id: raw.id,
       owner: raw.sessionID === "global"
-        ? { kind: "location", directory: location.directory }
+        ? { kind: "location", directory }
         : { kind: "session", sessionID: ids.encode(raw.sessionID) },
-      directory: location.directory,
+      directory,
       title: raw.title,
       fields,
     };
@@ -1019,30 +1187,7 @@ export class V2Pending {
         }
         : undefined;
     if (question) request.presentation = "question";
-    const previous = this.#forms.get(raw.id);
-    this.#forms.set(raw.id, {
-      request,
-      native: raw.sessionID,
-      location,
-      ...(question ? { question } : {}),
-    });
-    if (request.owner.kind === "session") {
-      this.observed(request.owner.sessionID, raw.id, structuredClone(raw));
-      this.changed(request.owner.sessionID, { op: "form.upsert", request });
-    }
-    if (previous?.question && !question) {
-      this.changed(previous.question.sessionID, {
-        op: "question.remove",
-        requestID: raw.id,
-        sessionID: previous.question.sessionID,
-      });
-    }
-    if (question) {
-      this.changed(question.sessionID, {
-        op: "question.upsert",
-        request: question,
-      });
-    }
+    return { request, question };
   }
   clear(): void {
     this.#verifying.clear();

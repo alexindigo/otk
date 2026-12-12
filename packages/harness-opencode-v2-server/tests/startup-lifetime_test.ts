@@ -3,9 +3,13 @@ import { assertEquals, assertRejects } from "@std/assert";
 import type { DigestPort, HarnessSink } from "@otk/harness";
 import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
 import { StoppedError } from "@otk/protocol";
+import { reportedReads } from "../../../core/reports/reads.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { bounded } from "../../../tests/support/resources.ts";
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../../../tests/support/transcript-publication.ts";
 
 Deno.test("V2 stop fences stream startup after a held digest bootstrap", async () => {
   const entered = Promise.withResolvers<void>();
@@ -35,7 +39,8 @@ Deno.test("V2 stop fences stream startup after a held digest bootstrap", async (
     read: unexpected,
   };
   const { harness, messages } = cfg();
-  const adapter = new OpencodeV2ServerAdapter(
+  const adapter = withTestReports(
+    OpencodeV2ServerAdapter,
     { serviceFile: "unused", harness, messages },
     testPublication(messages),
     undefined,
@@ -67,6 +72,11 @@ Deno.test("V2 stop fences stream startup after a held digest bootstrap", async (
   let stopping: Promise<void> | undefined;
   try {
     await bounded("digest bootstrap entered", entered.promise);
+    assertEquals([...reportedReads(adapter.core)!.capabilities].sort(), [
+      "forms.feed",
+      "permissions.feed",
+      "questions.feed",
+    ]);
     stopping = adapter.core.stop();
     await bounded("V2 stop while digest readiness is held", stopping);
     assertEquals(events, ["digest.start", "stream.stop", "digest.stop"]);

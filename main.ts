@@ -30,6 +30,7 @@ import {
 } from "@otk/harness-antigravity-acp";
 import type { InstanceID } from "@otk/contract";
 import { hostContractAdapter } from "./core/reports/host.ts";
+import { legacyReportBinding } from "./core/reports/legacy-binding.ts";
 import {
   indexBackground as v1BackgroundIndex,
   OpencodeV1Adapter,
@@ -452,6 +453,7 @@ async function compose(
     const scope: ExecutionScope = profile.owner.kind === "other"
       ? { kind: "other", id: OTHER_CONTAINER_PROGRAM }
       : profile.owner;
+    primary?.publishReads(lifecycle.core);
     const instance = primary
       ? instances.add(descriptor, lifecycle, primary.digest, primary.transcript)
       : new InstanceRuntime(descriptor, lifecycle);
@@ -594,13 +596,28 @@ async function compose(
     }
     let dispatchReportAt = 0;
     const transcript = new TranscriptPublication(cfg.messages);
-    const makeInner = (
+    let readSession: Parameters<typeof legacyReportBinding>[0]["readSession"];
+    let readProjects: Parameters<typeof legacyReportBinding>[0]["readProjects"];
+    const binding = legacyReportBinding({
+      publication: transcript,
+      now: Date.now,
+      diagnostic: function reportDiagnostic(value) {
+        diagnostic("warn", `adapter reports (${instance.id})`, value);
+      },
+      readSession: function getSession(id, signal) {
+        return readSession!(id, signal);
+      },
+      readProjects: function getProjects(signal) {
+        return readProjects!(signal);
+      },
+    });
+    function makeInner(
       _paths?: unknown,
       externalTools?: Parameters<
         Parameters<typeof createDockerHarness>[0]["makeInner"]
       >[1],
-    ) =>
-      new OpencodeV2ServerAdapter(
+    ) {
+      const adapter = new OpencodeV2ServerAdapter(
         {
           serviceFile: native.serviceFile,
           harness: cfg.harness,
@@ -610,6 +627,7 @@ async function compose(
           attachments: cfg.attachments,
           externalTools: externalTools ??
             hostExternalTools(standaloneSignInCommand),
+          report: binding.report,
         },
         transcript,
         "initialService" in native ? native.initialService : undefined,
@@ -629,7 +647,17 @@ async function compose(
         },
         descriptorPhase(instance.id),
       );
-    return { digest, makeInner, transcript };
+      readSession = adapter.readReportedSession.bind(adapter);
+      readProjects = adapter.readProjects.bind(adapter);
+      binding.bind(adapter.core);
+      return adapter;
+    }
+    return {
+      digest,
+      makeInner,
+      transcript,
+      publishReads: binding.publishReads,
+    };
   }
   function descriptorPhase(id: string): StartupPhase | undefined {
     return id === "host" ? phase : undefined;

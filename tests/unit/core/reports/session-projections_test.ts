@@ -176,6 +176,51 @@ Deno.test("list scalars never take authority over live status, retry or error", 
   }
 });
 
+Deno.test("session failure reports retain omitted observations and withdraw them only by name", function testSessionFailure() {
+  const { bridge, stream, index } = sessionProjections();
+  const failure: NonNullable<SessionFact["failure"]> = {
+    revision: 12,
+    currentRequestID: "request",
+    observations: [{
+      id: "observation",
+      source: "http",
+      operation: "shell",
+      message: "Could not save history",
+      kind: "storage",
+      ref: "native",
+      status: 500,
+      requestID: "request",
+      eventID: "event",
+      cleared: false,
+      failure: {
+        code: "history.unavailable",
+        retry: "same-intent",
+        diagnosticID: "diagnostic",
+      },
+    }],
+  };
+  bridge.sessions({ stream, upsert: [{ id: child, updated: 1, failure }] });
+  assertEquals(index.getMetadata(child)?.attention.errorState, failure);
+  bridge.sessions({
+    stream,
+    upsert: [{ id: child, updated: 2, title: "New" }],
+  });
+  assertEquals(index.getMetadata(child)?.attention.errorState, failure);
+  bridge.sessions({
+    stream,
+    upsert: [{ id: child, updated: 1, cleared: ["failure"] }],
+  });
+  assertEquals(index.getMetadata(child)?.attention.errorState, failure);
+  bridge.sessions({
+    stream,
+    upsert: [{ id: child, updated: 2, cleared: ["failure"] }],
+  });
+  assertEquals(index.getMetadata(child)?.attention.errorState, {
+    revision: 12,
+    observations: [],
+  });
+});
+
 Deno.test("named withdrawals clear completion and delivery; omission keeps them", function testWithdrawEvidence() {
   const { bridge, stream, index } = sessionProjections();
   const completion = { pending: ["queued"] };

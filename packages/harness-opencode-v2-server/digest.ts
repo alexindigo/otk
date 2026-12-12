@@ -949,8 +949,6 @@ export class OpencodeV2DigestSink implements DigestSink {
       if (this.#native.fileIdentity() !== this.#native.identity) {
         sourceChanged?.();
         this.#closeCandidate();
-        this.#native.close();
-        this.#native = undefined;
         this.#resetDiscovery();
         return { entries: [], complete: false };
       }
