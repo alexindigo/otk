@@ -411,6 +411,10 @@ export interface PromptPartFact {
   partID?: string;
   path?: string;
   range?: { start: number; end: number };
+  label?: string;
+  size?: number;
+  sidecarID?: string;
+  mention?: { start: number; end: number; text: string };
 }
 
 /** Design section 2.3: only supplied state fields replace their values.
