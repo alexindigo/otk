@@ -641,6 +641,20 @@ Deno.test("stream close marks joined metadata stale without releasing untracked 
   assertEquals(calls.at(-1), ["remove", other]);
 });
 
+Deno.test("closing a mixed stream suspends only its reported transcript", function testMixedStreamClose() {
+  const { bridge, stream, calls } = fixture();
+  bridge.sessions({ stream, upsert: [{ id: session }] });
+  bridge.sessions({ stream, upsert: [{ id: other }] });
+  bridge.transcript({ stream, session, snapshot: { messages: [] } });
+  const beforeClose = calls.length;
+  bridge.close({ stream });
+  assertEquals(calls.slice(beforeClose), [
+    ["upsert", session, "stale"],
+    ["session-ended", session, "idle"],
+    ["upsert", other, "stale"],
+  ]);
+});
+
 Deno.test("transcript cut checkpoints and publishes messages and full part changes", function testTranscriptCut() {
   const { bridge, stream, calls } = fixture();
   bridge.transcript({

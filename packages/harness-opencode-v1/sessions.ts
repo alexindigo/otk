@@ -57,6 +57,8 @@ export function sessions(
     listSessions: lists,
     listMessages: (id, opts, signal) =>
       transcript.page(id, opts.before, signal, opts.publish, opts.foreground),
+    retainArchiveWitness: (id, messageIDs) =>
+      transcript.retainArchiveWitness(id, messageIDs),
     snapshotMessages: (id, opts, signal) =>
       transcript.snapshot(id, opts.before, signal, opts.scope),
     async listChildren(id, signal): Promise<ContentSession[]> {

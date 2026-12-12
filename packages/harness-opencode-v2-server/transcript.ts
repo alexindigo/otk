@@ -6,6 +6,7 @@ import {
 } from "@otk/harness";
 import type {
   DigestPort,
+  HarnessCore,
   ProviderReadOptions,
   TranscriptIngress,
   TranscriptObservation,
@@ -971,8 +972,14 @@ export class Transcript {
       }
     }
     if (!this.#subscriptions.has(id) || this.#lifetime.signal.aborted) {
-      if (!this.#lifetime.signal.aborted && durable) {
-        this.publication.retain(id, event);
+      if (!this.#lifetime.signal.aborted) {
+        const messageID = event.op === "message.upsert"
+          ? event.message.id
+          : "messageID" in event
+          ? event.messageID
+          : undefined;
+        if (messageID !== undefined) this.replay.observeWitness(id, messageID);
+        if (durable) this.publication.retain(id, event);
       }
       this.replay.delivery.record({
         sessionID: id,
@@ -1141,8 +1148,29 @@ export class Transcript {
       this.#releaseSubscriberWork(id);
       const boundary = this.#boundaryUses.get(id);
       if (boundary) boundary.retire = true;
-      else this.#releaseBoundary(id);
+      else this.#releaseViewBoundary(id);
     }
+  }
+
+  #releaseViewBoundary(id: string): void {
+    if (!this.replay.retireView(id)) this.#releaseBoundary(id);
+  }
+
+  retainArchiveWitness(
+    id: string,
+    messageIDs: readonly string[],
+  ): ReturnType<NonNullable<HarnessCore["retainArchiveWitness"]>> {
+    ids.decode(id);
+    const witness = this.replay.retainWitness(id, messageIDs);
+    return {
+      ...witness,
+      release: () => {
+        if (!witness.release() || this.#subscriptions.has(id)) return;
+        const boundary = this.#boundaryUses.get(id);
+        if (boundary) boundary.retire = true;
+        else this.#releaseBoundary(id);
+      },
+    };
   }
 
   /** A page or admitted delivery borrows the baseline, not the live subscription. */
@@ -1172,7 +1200,7 @@ export class Transcript {
     } finally {
       if (--use.count === 0 && this.#boundaryUses.get(id) === use) {
         this.#boundaryUses.delete(id);
-        if (use.retire) this.#releaseBoundary(id);
+        if (use.retire) this.#releaseViewBoundary(id);
       }
     }
   }
@@ -2952,6 +2980,33 @@ export class Transcript {
       throw error;
     }
   }
+  /** Native body changes can bypass the offscreen transcript projector. */
+  #observeArchiveEvent(id: string, event: V2Event): void {
+    const { type, data } = event;
+    const sourceID = event.id?.replace(/^evt_/, "msg_");
+    const messageID = type === "session.message.content.updated"
+      ? text(data.messageID)
+      : /^session\.(step|text|reasoning|tool)\./.test(type)
+      ? text(data.assistantMessageID)
+      : type === "session.inbox.delivered" || type === "session.inbox.cancelled"
+      ? text(data.inboxID)
+      : type.startsWith("session.compaction.")
+      ? this.#compactionID(id, event, sourceID)
+      : type === "session.shell.ended"
+      ? this.#shellRecords.get(id)?.get(text(record(data.shell).id) ?? "")
+        ?.messageID
+      : undefined;
+    if (messageID) this.replay.observeWitness(id, messageID);
+  }
+  #compactionID(id: string, event: V2Event, sourceID?: string) {
+    const known = this.#compactions.get(id);
+    return text(event.data.inputID) ??
+      (event.type.endsWith("started")
+        ? sourceID
+        : known?.status === "running" || event.type.endsWith("failed")
+        ? known?.id ?? sourceID
+        : sourceID);
+  }
   async #event(event: V2Event): Promise<void> {
     if (event.type === "agent.updated" || event.type === "config.updated") {
       this.colors?.reset(event.location?.directory);
@@ -3002,6 +3057,7 @@ export class Transcript {
     const covered = coveredSeq !== undefined &&
       event.durable?.aggregateID === sid && event.durable.seq <= coveredSeq &&
       knownSessionEvent(event.type);
+    if (!covered) this.#observeArchiveEvent(id, event);
     if (
       !covered && event.durable?.aggregateID === sid &&
       Number.isSafeInteger(event.durable.seq)
@@ -3238,12 +3294,7 @@ export class Transcript {
     }
     if (event.type.startsWith("session.compaction.") && sourceID) {
       const known = this.#compactions.get(id),
-        nativeID = text(d.inputID) ??
-          (event.type.endsWith("started")
-            ? sourceID
-            : known?.status === "running" || event.type.endsWith("failed")
-            ? known?.id ?? sourceID
-            : sourceID);
+        nativeID = this.#compactionID(id, event, sourceID)!;
       const status = event.type.endsWith("started")
         ? "running"
         : event.type.endsWith("failed")

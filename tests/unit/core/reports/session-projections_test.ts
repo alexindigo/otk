@@ -140,6 +140,74 @@ Deno.test("session lists use the same admission and freshness merge as reports",
   );
 });
 
+Deno.test("list scalars never take authority over live status, retry or error", function testListScalarActivity() {
+  const { bridge, stream, index } = sessionProjections();
+  const retry = { attempt: 2, message: "Back off", next: 15 };
+  bridge.sessions({
+    stream,
+    upsert: [{
+      id: child,
+      title: "Live",
+      updated: 9,
+      retry,
+      error: "Failed",
+      activityAuthority: "current",
+      activity: { session: child, state: "retrying" },
+    }],
+  });
+  const live = index.getMetadata(child)!;
+  for (const at of [8, 9, 10]) {
+    bridge.mergeListed([{
+      ...live,
+      title: `Scalar ${at}`,
+      timeUpdated: at,
+      status: "idle",
+      activityAuthority: "unknown",
+      retry: undefined,
+      attention: { ...live.attention, error: undefined },
+    }]);
+    const row = index.getMetadata(child)!;
+    assertEquals(row.title, at === 8 ? "Live" : `Scalar ${at}`);
+    assertEquals([row.status, row.retry, row.attention.error], [
+      "retry",
+      retry,
+      "Failed",
+    ]);
+  }
+});
+
+Deno.test("named withdrawals clear completion and delivery; omission keeps them", function testWithdrawEvidence() {
+  const { bridge, stream, index } = sessionProjections();
+  const completion = { pending: ["queued"] };
+  const delivered = { parentID: session, receipt: "proof", terminal: 7 };
+  bridge.sessions({
+    stream,
+    upsert: [{
+      id: child,
+      activity: {
+        session: child,
+        state: "idle",
+        completion,
+        delivered,
+      },
+    }],
+  });
+  bridge.sessions({ stream, activity: [{ session: child, state: "busy" }] });
+  assertEquals(index.getMetadata(child)?.activity, { completion, delivered });
+  bridge.sessions({
+    stream,
+    upsert: [{
+      id: child,
+      activity: {
+        session: child,
+        state: "idle",
+        withdrawn: ["completion", "delivered"],
+      },
+    }],
+  });
+  assertEquals(index.getMetadata(child)?.activity, {});
+});
+
 Deno.test("stream close keeps live index projections and downgrades request authority", function testClosePreservesProjections() {
   const { bridge, stream, index } = sessionProjections(["permissions.list"]);
   bridge.sessions({
@@ -147,6 +215,7 @@ Deno.test("stream close keeps live index projections and downgrades request auth
     upsert: [{ id: session, activityAuthority: "current" }, {
       id: child,
       parentID: session,
+      workspace: { kind: "directory", path: "/fixture" },
       activityAuthority: "current",
     }],
   });
