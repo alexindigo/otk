@@ -10,7 +10,10 @@ import type {
 } from "@otk/contract";
 import type { Harness, HarnessSink } from "@otk/harness";
 import { type OperationContext, OperationFailure } from "@otk/protocol";
+import { decideDelivery } from "../../../../core/features/prompt-ledger/scheduler.ts";
+import { IndexStore } from "../../../../core/index/store.ts";
 import { hostContractAdapter } from "../../../../core/reports/host.ts";
+import { reportedReads } from "../../../../core/reports/reads.ts";
 import { TranscriptPublication } from "../../../../core/transcript-publication.ts";
 
 const id = "tstv1-a" as SessionID;
@@ -284,6 +287,101 @@ function fixture(
   });
   return { harness, calls, sink, setSend, publication, declare };
 }
+
+Deno.test("an empty permissions pull lets a permissions-only adapter hand an after-idle prompt", async function testPermissionsOnlyDelivery() {
+  const index = new IndexStore();
+  const pulls: SessionID[] = [];
+  const pending = Promise.withResolvers<{ items: [] }>();
+  const harness = hostContractAdapter({
+    adapter(report) {
+      return {
+        start() {
+          const { stream } = report.open({});
+          report.sessions({
+            stream,
+            upsert: [{
+              ...session,
+              activity: { session: id, state: "idle" },
+              activityAuthority: "current",
+            }],
+          });
+          return Promise.resolve({});
+        },
+        stop: () => Promise.resolve({}),
+        retire: () => Promise.resolve({}),
+        sessions: {
+          get: () => Promise.resolve({ session }),
+          identities: () => Promise.resolve({ items: [] }),
+          list: () => Promise.resolve({ items: [] }),
+          children: () => Promise.resolve({ items: [] }),
+        },
+        messages: { list: () => Promise.resolve({ items: [] }) },
+        capabilities: {
+          permissions: {
+            list({ id }) {
+              pulls.push(id);
+              return pending.promise;
+            },
+            reply: () => Promise.resolve({}),
+          },
+          prompt: {
+            send: ({ correlation }) =>
+              Promise.resolve({ correlation, state: "accepted" }),
+            abort: () => Promise.resolve({}),
+          },
+          "prompt.delivery": { queue: "after-idle" },
+        },
+      };
+    },
+    registration: { kind: "test" },
+    environment,
+    settings,
+    publication: new TranscriptPublication({
+      replayops: 30,
+      replaybytes: 30000,
+    }),
+    bridgeDeps: { now: () => 10, diagnostic: () => {} },
+  });
+  try {
+    await harness.core.start({
+      index,
+      connection() {},
+      indexReset() {},
+      indexRemove() {},
+      content() {},
+      bootstrapComplete() {},
+      invalidate() {},
+      indexUpsert: (row) => index.upsertMetadata(row),
+    });
+    const { permissions, prompt } = harness.capabilities;
+    assert(permissions && prompt?.delivery);
+    const listed = permissions.listPermissions(
+      id,
+      new AbortController().signal,
+    );
+    pending.resolve({ items: [] });
+    assertEquals(await listed, []);
+    assertEquals(pulls, [id]);
+    const reads = reportedReads(harness.core);
+    assert(reads);
+    assertEquals(reads.requestViews(id), []);
+    const metadata = index.getMetadata(id);
+    assertEquals(metadata?.activityAuthority, "current");
+    assertEquals(metadata?.activity?.permissions, { keys: [], fresh: true });
+    assertEquals(metadata?.activity?.inputs, { keys: [], fresh: true });
+    assertEquals(
+      decideDelivery(
+        { messageID: "m", intent: "queue", state: { phase: "admitted" } },
+        [],
+        prompt.delivery,
+        { connected: true, available: true, metadata },
+      ),
+      { kind: "hand", mode: "idle" },
+    );
+  } finally {
+    await harness.core.stop();
+  }
+});
 
 Deno.test("host advertises complete declared groups and retains their identity", async function testGroupDeclarations() {
   const { harness, sink, declare } = fixture(undefined, true, environment, {

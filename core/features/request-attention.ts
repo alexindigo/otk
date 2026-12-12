@@ -1,10 +1,116 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { IndexEntry, ServerFrame, ViewLease } from "@otk/protocol";
+import type { SessionIndexView } from "@otk/harness";
 import type { IndexStore } from "../index/store.ts";
 import type { FrameSource } from "../ws/connections.ts";
 
+interface DirectRequests {
+  permissions: readonly string[];
+  inputs: readonly string[];
+  permissionsFresh: boolean;
+  inputsFresh: boolean;
+}
+
+/** Materializes reported request evidence on admitted rows, never legacy rows. */
+class ReportedRequestAttention {
+  #requests = new Map<string, DirectRequests>();
+  #touched = new Set<string>();
+  #authority = new Map<string, IndexEntry["activityAuthority"]>();
+  constructor(private readonly index?: SessionIndexView) {}
+
+  update(id: string, facts: DirectRequests): void {
+    this.#requests.set(id, facts);
+    this.#publish();
+  }
+
+  remove(id: string): void {
+    this.#requests.delete(id);
+    this.#authority.delete(id);
+    this.#publish();
+  }
+
+  refresh(): void {
+    this.#publish();
+  }
+
+  clear(): void {
+    this.#requests.clear();
+    this.#touched.clear();
+    this.#authority.clear();
+  }
+
+  #publish(): void {
+    const index = this.index;
+    if (!index) return;
+    const child = new Map<
+      string,
+      { permissions: number; inputs: number; unknown: boolean }
+    >();
+    const touched = new Set(this.#touched);
+    this.#touched = new Set();
+    for (const [id, facts] of this.#requests) {
+      if (!index.getMetadata(id)) continue;
+      touched.add(id);
+      this.#touched.add(id);
+      const path = index.ancestors(id);
+      for (const ancestor of path) {
+        touched.add(ancestor);
+        this.#touched.add(ancestor);
+        const totals = child.get(ancestor) ??
+          { permissions: 0, inputs: 0, unknown: false };
+        totals.permissions += facts.permissions.length;
+        totals.inputs += facts.inputs.length;
+        totals.unknown ||= !facts.permissionsFresh || !facts.inputsFresh;
+        child.set(ancestor, totals);
+      }
+    }
+    for (const id of touched) this.#row(index, id, child.get(id));
+  }
+
+  #row(
+    index: SessionIndexView,
+    id: string,
+    child?: { permissions: number; inputs: number; unknown: boolean },
+  ): void {
+    const row = index.getMetadata(id);
+    if (!row || index.snapshotEntry(id)?.deleted) return;
+    const direct = this.#requests.get(id);
+    const unknown = child?.unknown ||
+      direct && (!direct.permissionsFresh || !direct.inputsFresh);
+    if (!this.#authority.has(id) || row.activityAuthority !== "unknown") {
+      this.#authority.set(id, row.activityAuthority);
+    }
+    const activityAuthority = unknown ? "unknown" : this.#authority.get(id);
+    const attention = {
+      ...row.attention,
+      permissions: direct?.permissions.length ?? 0,
+      questions: direct?.inputs.length ?? 0,
+      childPermissions: child?.permissions ?? 0,
+      childQuestions: child?.inputs ?? 0,
+    };
+    const activity = direct
+      ? {
+        ...row.activity,
+        permissions: {
+          keys: direct.permissions,
+          fresh: direct.permissionsFresh,
+        },
+        inputs: { keys: direct.inputs, fresh: direct.inputsFresh },
+      }
+      : row.activity;
+    if (
+      activityAuthority !== row.activityAuthority ||
+      JSON.stringify(attention) !== JSON.stringify(row.attention) ||
+      JSON.stringify(activity) !== JSON.stringify(row.activity)
+    ) {
+      index.upsertMetadata({ ...row, activityAuthority, activity, attention });
+    }
+  }
+}
+
 /** Pending user requests alone acquire cross-project routing metadata. */
 export class RequestAttention implements FrameSource {
+  static Reported = ReportedRequestAttention;
   #pending = new Set<string>();
   #routes = new Map<
     string,

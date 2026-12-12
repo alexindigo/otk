@@ -20,6 +20,7 @@ import {
 import { completionReceipt } from "./session-receipts.ts";
 import { capability as requirePort } from "./session-capability.ts";
 import type { RequestHandles } from "./request-handles.ts";
+import { hostsReportedReads, reportedReads } from "../reports/reads.ts";
 
 type Partition = {
   runtime?: InstanceRuntime;
@@ -150,14 +151,15 @@ export function register(
   harness: Harness,
   handles?: RequestHandles,
 ): void {
+  const reports = hostsReportedReads(harness.core);
   if (
-    !harness.capabilities.forms && !handles?.qualified &&
+    !reports && !harness.capabilities.forms && !handles?.qualified &&
     !handles?.instances.expandable
   ) return;
   const replied = completionReceipt("form-replied"),
     cancelled = completionReceipt("form-cancelled");
   rpc.register("form.list", {
-    legacyCapability: "forms",
+    legacyCapability: reports ? undefined : "forms",
     execution: readExecution((
       input: { sessionID?: string; directory?: string },
     ) => input),
@@ -168,15 +170,34 @@ export function register(
         : { directory: text(p, "directory")! }),
     }),
     handler: async (ctx, input) => {
+      const session = input.sessionID;
+      const target = session && handles?.qualified
+        ? ctx.sessionTarget(session)
+        : undefined;
+      const retained = session &&
+        reportedReads(target?.harness.core ?? harness.core)?.requestViews(
+          session,
+        );
+      if (retained) {
+        return retained.flatMap(function form(operation) {
+          if (
+            operation.op !== "form.upsert" ||
+            input.directory && operation.request.directory !== input.directory
+          ) return [];
+          return [
+            handles && target?.sessionAdmission
+              ? handles.form(target.sessionAdmission, operation.request)
+              : operation.request,
+          ];
+        });
+      }
       if (!handles?.qualified) {
         return await requirePort({ harness }, "forms").list(
           input,
           ctx.execution?.signal,
         );
       }
-      const targets = input.sessionID
-        ? [ctx.sessionTarget(input.sessionID)]
-        : ctx.instanceTargets();
+      const targets = target ? [target] : ctx.instanceTargets();
       const lists = await Promise.all(targets.map(async (target) => {
         const owner = target.sessionAdmission!;
         const port = target.harness.capabilities.forms;
