@@ -554,6 +554,39 @@ Deno.test("offscreen reports retain raw bytes without numbering a live transcrip
   }
 });
 
+Deno.test("reported opaque revisions deduplicate equality, never rank different tokens", function testRevisionEquality() {
+  const { bridge, stream, calls } = fixture();
+  const scope = { session, stream };
+  const fact = {
+    id: "row",
+    role: "user",
+    revision: "z",
+    time: { created: 1 },
+    parts: [],
+  };
+  bridge.transcript({
+    ...scope,
+    upsert: { messages: [fact, fact, { ...fact, revision: "a" }] },
+  });
+  const part = { id: "part", kind: "text", revision: "z", text: "body" };
+  bridge.transcript({
+    ...scope,
+    upsert: {
+      parts: [part, part, { ...part, revision: "a" }].map(
+        function history(item) {
+          return { message: fact.id, part: item };
+        },
+      ),
+    },
+  });
+  assertEquals(
+    calls.map(function event(call) {
+      return (call[2] as { op: string }).op;
+    }),
+    ["message.upsert", "message.upsert", "part.upsert", "part.upsert"],
+  );
+});
+
 Deno.test("session completeness resets only at current authority", function testSessions() {
   const { bridge, stream, calls } = fixture();
   for (const authority of ["stale", "unknown", "current"]) {
