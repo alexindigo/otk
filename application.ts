@@ -2,6 +2,7 @@
 import { RequestHandles } from "./core/features/request-handles.ts";
 import { registerTaskImages } from "./core/features/task-images.ts";
 import {
+  AdapterSettingsStore,
   CatalogSnapshots,
   Checkouts,
   Finishes,
@@ -104,7 +105,13 @@ import { PlacementResolver, selectCreateInstance } from "./core/placement.ts";
 import { unavailableContainer } from "./core/features/program-container-runtime.ts";
 import type { StartupPhase } from "./core/startup-phases.ts";
 
-export type { PlaceEpochsStore, ProfileInstancesStore };
+export {
+  AdapterSettingsStore,
+  openApplicationStore,
+  ProfileInstancesStore,
+  SessionOwners,
+};
+export type { OtkDb, PlaceEpochsStore };
 
 /** Read startup policy before selecting a backend; release before serving opens storage. */
 export function readProgramContainer(cfg: ServiceConfig, program: string) {
@@ -144,6 +151,7 @@ export async function startApplication(
   instances: InstanceRegistry,
   staticRoot: string,
   options: {
+    store?: OtkDb;
     index?: IndexStore;
     diagnostics?: SectionObserver;
     diagnostic?: DiagnosticSink;
@@ -178,12 +186,12 @@ export async function startApplication(
       await attempt(() => closePreparedStorage?.());
     };
   try {
-    const store = openApplicationStore(cfg.state.path, {
+    const store = options.store ?? openApplicationStore(cfg.state.path, {
       ...cfg.storage,
       diagnostic: (message) => diagnostic("info", message),
     });
     closePreparedStorage = () => store.closeAsync();
-    options.phase?.("otk-store-open-migrated");
+    if (!options.store) options.phase?.("otk-store-open-migrated");
     options.bindPlaceEpochs?.(new PlaceEpochsStore(store));
     options.bindProfileInstances?.(new ProfileInstancesStore(store));
     const index = options.index ?? new IndexStore();

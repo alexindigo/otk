@@ -11,6 +11,10 @@ export {
   WalCheckpointController,
 } from "./wal-checkpoint.ts";
 export {
+  adapterSettingsMigrations,
+  AdapterSettingsStore,
+} from "./features/adapter-settings.ts";
+export {
   type LedgerInput,
   type LedgerRow,
   promptLedgerMigrations,

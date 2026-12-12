@@ -356,6 +356,8 @@ export class Connections {
     if (target && target !== registry?.default) this.publishHarness(instance);
   }
   publishHarness(instance?: string): void {
+    const registry = this.rpc.context.sessionReads.instances;
+    if (instance !== undefined && registry && !registry.get(instance)) return;
     this.broadcast(this.#harnessFrame(instance));
   }
   #describe(instance: InstanceRuntime): HarnessInstance {

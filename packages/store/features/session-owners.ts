@@ -25,6 +25,16 @@ export const sessionOwnersMigrations: FeatureMigrations = {
 export class SessionOwners {
   constructor(readonly db: OtkDb) {}
 
+  instances(): ReadonlySet<string> {
+    const instances = new Set<string>();
+    for (
+      const row of this.db.connection.prepare(
+        "SELECT DISTINCT instance_id FROM session_owners",
+      ).all()
+    ) instances.add(String(row.instance_id));
+    return instances;
+  }
+
   get(id: string): string | undefined {
     return this.db.connection.prepare(
       "SELECT instance_id FROM session_owners WHERE session_id=?",

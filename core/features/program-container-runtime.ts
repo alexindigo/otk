@@ -58,6 +58,7 @@ export interface ContainerPathsPort {
 type ContainerTarget = Extract<DesiredExecution, { mode: "container" }>;
 type Managed = {
   instance: InstanceRuntime;
+  placeOnly?: boolean;
   additional?: readonly InstanceRuntime[];
   lifecycle: ContainerLifecycle;
   scope: ExecutionScope;
@@ -316,9 +317,11 @@ export class ProgramContainerRuntime {
     if (!id) return [];
     const profile = this.#profiles.get(id);
     return profile
-      ? this.#instances(profile).map(function instanceID(owner) {
-        return owner.descriptor.id;
-      })
+      ? (profile.placeOnly
+        ? profile.additional ?? []
+        : this.#instances(profile)).map(function instanceID(owner) {
+          return owner.descriptor.id;
+        })
       : [id];
   }
 
@@ -375,6 +378,11 @@ export class ProgramContainerRuntime {
   bind(lifecycle: LifecyclePort): void {
     this.#life = lifecycle;
     for (const profile of this.#profiles.values()) {
+      if (
+        profile.placeOnly && profile.instance.container?.status === "starting"
+      ) {
+        void lifecycle.attach(profile.instance);
+      }
       for (const instance of this.#instances(profile)) {
         lifecycle.publish(instance);
       }
@@ -601,9 +609,16 @@ export class ProgramContainerRuntime {
           new Error(`Unknown container instance: ${id}`),
         );
       }
-      const key = typeof desired === "string"
+      const adapter = profile.placeOnly
+        ? profile.additional?.find(function selects(owner) {
+          return typeof desired !== "string" ||
+            desired === profile.instance.descriptor.id ||
+            desired === owner.descriptor.id;
+        })
+        : profile.instance;
+      const key = !profile.placeOnly && typeof desired === "string"
         ? desired
-        : profile.instance.descriptor.id;
+        : adapter?.descriptor.id ?? profile.instance.descriptor.id;
       this.#launches.set(key, launch);
       pin?.(key);
       this.#abort.signal.throwIfAborted();
@@ -612,11 +627,17 @@ export class ProgramContainerRuntime {
         void this.#life!.attach(extra);
       }
       this.#abort.signal.throwIfAborted();
-      if (!profile.instance.serving) await profile.lifecycle.startContainer();
-      await awaitServing(profile.instance, {
-        signal: this.#abort.signal,
-        timeoutMs: startServingTimeoutMs,
-      });
+      if (
+        profile.placeOnly
+          ? profile.instance.container?.status !== "running"
+          : !profile.instance.serving
+      ) await profile.lifecycle.startContainer();
+      if (adapter) {
+        await awaitServing(adapter, {
+          signal: this.#abort.signal,
+          timeoutMs: startServingTimeoutMs,
+        });
+      }
       return key;
     }).catch((cause) => {
       if (isCancellation(cause)) throw cause;

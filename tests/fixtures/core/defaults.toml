@@ -19,7 +19,8 @@ path = ""
 [storage]
 busyms = 5000
 [adapters]
-disabled = []
+override = false
+enabled = []
 
 [harness]
 type = "test"
