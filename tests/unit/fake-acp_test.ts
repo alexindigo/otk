@@ -11,7 +11,7 @@ const scenarios = [
   },
   {
     prompt: "ACP fixture: disconnect after prefix",
-    chunks: ["ACP first streamed line\n"],
+    chunks: ["ACP first streamed line\nACP unfinished disconnect tail"],
     disconnects: true,
   },
 ];
@@ -25,9 +25,9 @@ for (const scenario of scenarios) {
         join(home, ".otk-acp-test-sessions.json"),
         JSON.stringify({ [sessionId]: { sessionId, cwd: home } }),
       );
-      await Deno.writeTextFile(join(home, `.otk-acp-release-${sessionId}`), "");
+      await Deno.writeTextFile(join(home, ".otk-acp-transcript-release"), "");
 
-      async function exchange(method: string, params: object) {
+      const exchange = async function exchange(method: string, params: object) {
         const peer = new Deno.Command("python3", {
           args: ["-c", fakeAcp, "acp"],
           env: { HOME: home },
@@ -47,7 +47,7 @@ for (const scenario of scenarios) {
             return JSON.parse(line);
           },
         );
-      }
+      };
 
       const frames = await exchange("session/prompt", {
         sessionId,

@@ -20,10 +20,11 @@ def scripted_reply(prompt, session, cwd, history):
         update(session, 'agent', 'ACP end of turn')
         return
     prefix = 'ACP first streamed line\n'
-    chunks = [prefix]
+    chunks = [prefix + 'ACP unfinished disconnect tail' if mode == 'disconnect' else prefix]
     history.write_text(json.dumps(dict(prompt=prompt, chunks=chunks)))
-    update(session, 'agent', prefix)
-    release = pathlib.Path(cwd) / ('.otk-acp-release-' + session)
+    for chunk in chunks:
+        update(session, 'agent', chunk)
+    release = pathlib.Path(cwd) / '.otk-acp-transcript-release'
     deadline = time.monotonic() + 30
     while not release.exists():
         if time.monotonic() >= deadline:
