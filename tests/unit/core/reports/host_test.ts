@@ -41,6 +41,7 @@ function fixture(
     | typeof environment
     | (() => typeof environment | undefined),
   extra?: AdapterCapabilities,
+  beforeMessages?: () => Promise<void>,
 ) {
   const calls: unknown[][] = [];
   const publication = new TranscriptPublication({
@@ -128,8 +129,9 @@ function fixture(
         },
       },
       messages: {
-        list(input) {
+        async list(input) {
           calls.push(["messages", input]);
+          if (beforeMessages) await beforeMessages();
           report.transcript({
             stream,
             session: id,
@@ -142,7 +144,7 @@ function fixture(
               }],
             },
           });
-          return Promise.resolve({
+          return {
             items: [{
               id: "history",
               role: "user",
@@ -150,7 +152,7 @@ function fixture(
               parts: [{ id: "p", kind: "text", text: "raw" }],
             }],
             older: "back",
-          });
+          };
         },
       },
       capabilities: includeCapabilities
@@ -416,6 +418,49 @@ Deno.test("host advertises complete declared groups and retains their identity",
   assert(harness.capabilities.commands);
   await core.stop();
 });
+
+for (const resubscribe of [false, true]) {
+  Deno.test(`V2 page crosses last unsubscribe (resubscribed: ${resubscribe})`, async function testBorrowedPage() {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const { harness, sink } = fixture(
+      undefined,
+      true,
+      environment,
+      undefined,
+      function beforeMessages() {
+        entered.resolve();
+        return release.promise;
+      },
+    );
+    const { core } = harness;
+    const signal = new AbortController().signal;
+    await core.start(sink);
+    core.subscriptions(id, 1);
+    const pending = core.listMessages(id, {}, signal);
+    try {
+      await entered.promise;
+      core.subscriptions(id, 0);
+      if (resubscribe) core.subscriptions(id, 1);
+      assertEquals(signal.aborted, false);
+      release.resolve();
+      const first = await pending;
+      assertEquals(
+        first.items.map(function getID(item) {
+          return item.id;
+        }),
+        ["history"],
+      );
+      if (!resubscribe) core.subscriptions(id, 1);
+      const next = await core.listMessages(id, {}, signal);
+      assertEquals(next.clock.epoch === first.clock.epoch, resubscribe);
+    } finally {
+      release.resolve();
+      await pending.catch(function failed() {});
+      await core.stop();
+    }
+  });
+}
 
 const ref = { message: "m", part: "p" };
 const oldRef = { messageID: "m", partID: "p" };

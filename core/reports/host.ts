@@ -26,6 +26,7 @@ import {
   compareTranscriptVersion,
   type ContentSession,
   isProgressCode,
+  type MessagePage,
   type ModelCatalog,
   type OperationContext,
   OperationFailure,
@@ -41,7 +42,11 @@ import {
   sessionFactToMetadata,
 } from "./bridge.ts";
 import { encodeContractCheckpoint } from "./checkpoint.ts";
-import { buildMessagePage } from "./message-page.ts";
+import {
+  buildMessagePage,
+  foldCoveredCatchup,
+  pageAgentColors,
+} from "./message-page.ts";
 import {
   directoryWorkspace,
   historyEntry,
@@ -379,6 +384,56 @@ export function hostContractAdapter(
     }
   }
 
+  const captures = new Map<string, { count: number; retire: boolean }>();
+
+  function borrowPage(id: string) {
+    const lifetime = captures.get(id) ?? { count: 0, retire: false };
+    captures.set(id, lifetime);
+    lifetime.count++;
+    return function releasePage() {
+      if (--lifetime.count !== 0 || captures.get(id) !== lifetime) return;
+      captures.delete(id);
+      if (lifetime.retire) publication.resetClock(id);
+    };
+  }
+
+  function changePageDemand(id: string, count: number) {
+    const lifetime = captures.get(id);
+    if (lifetime) lifetime.retire = count === 0;
+    else if (!count) publication.resetClock(id);
+  }
+
+  function publishPageColors(page: MessagePage) {
+    const catalog = adapter.capabilities?.["catalogs.session"]?.agents;
+    if (
+      !catalog || !isDeclared("catalogs.session.agents") ||
+      !page.items.some(function hasAgent(message) {
+        return "agent" in message && !!message.agent;
+      })
+    ) return;
+    const owner = epoch, signal = life.signal, id = page.sessionID;
+    void contractResult(catalog({ id: id as SessionID }, call(signal))).then(
+      function colorsReady({ items }) {
+        if (owner !== epoch || signal.aborted || !publication.subscribed(id)) {
+          return;
+        }
+        const colors = pageAgentColors(page.items, items);
+        if (Object.keys(colors).length) {
+          publication.publish(id, { op: "agent.colors", colors });
+        }
+      },
+      function colorsUnavailable(error) {
+        if (!signal.aborted) {
+          bridgeDeps.diagnostic({
+            report: "transcript.colors",
+            session: id as SessionID,
+            error,
+          });
+        }
+      },
+    );
+  }
+
   function placeChanged(): Promise<void> {
     const pending = synchronizing.then(async function synchronize() {
       const bound = sink;
@@ -470,6 +525,7 @@ export function hostContractAdapter(
     },
     subscriptions(id, count) {
       publication.subscriptions(id, count);
+      changePageDemand(id, count);
       const live = adapter.capabilities?.["sessions.live"];
       const request = { ids: [id as SessionID] };
       const result = count > 0
@@ -551,50 +607,69 @@ export function hostContractAdapter(
         id,
         signal,
         async function readPage() {
-          const session = await core.getSession(id, signal);
-          const version = publication.replay.version(id);
-          const capture = publication.replay.capture(id);
+          const releasePage = borrowPage(id);
           try {
-            const { items, older } = await contractResult(
-              adapter.messages.list(
-                omitUndefined({
-                  id: id as SessionID,
-                  before: opts.before,
-                }),
-                call(signal),
-              ),
-            );
-            signal?.throwIfAborted();
-            if (
-              compareTranscriptVersion(
-                version,
-                publication.replay.version(id),
-              ) !== 0
-            ) {
-              throw new HarnessError(
-                "capture-stale",
-                "Transcript capture was replaced",
+            const session = await core.getSession(id, signal);
+            const version = publication.replay.version(id);
+            const capture = publication.replay.capture(id);
+            try {
+              const hasSnapshot = bridge?.hasTranscriptSnapshot(
+                id as SessionID,
               );
+              const { items, older } = await contractResult(
+                adapter.messages.list(
+                  omitUndefined({
+                    id: id as SessionID,
+                    before: opts.before,
+                  }),
+                  call(signal),
+                ),
+              );
+              signal?.throwIfAborted();
+              if (
+                compareTranscriptVersion(
+                  version,
+                  publication.replay.version(id),
+                ) !== 0
+              ) {
+                throw new HarnessError(
+                  "capture-stale",
+                  "Transcript capture was replaced",
+                );
+              }
+              if (hasSnapshot) publication.checkpoint(id);
+              const sealed = capture.seal();
+              const recovering: Parameters<typeof publication.pageCatchup>[1] =
+                [];
+              const messages = items.map(function message(fact) {
+                const projected = messageFactToMessage(id as SessionID, fact);
+                return hasSnapshot ? publication.overlay(projected) : projected;
+              });
+              const catchup = publication.pageCatchup(
+                sealed.events,
+                recovering,
+              );
+              const folded = hasSnapshot
+                ? foldCoveredCatchup(messages, catchup)
+                : { items: messages };
+              const page = omitUndefined(buildMessagePage({
+                session,
+                ...folded,
+                older,
+                from: capture.from,
+                clock: sealed.clock,
+                version,
+                catchup,
+                recovering,
+              }));
+              opts.publish?.(page);
+              publishPageColors(page);
+              return page;
+            } finally {
+              capture.release();
             }
-            const sealed = capture.seal();
-            const recovering: Parameters<typeof publication.pageCatchup>[1] =
-              [];
-            const page = omitUndefined(buildMessagePage({
-              session,
-              items: items.map(function message(fact) {
-                return messageFactToMessage(id as SessionID, fact);
-              }),
-              older,
-              from: capture.from,
-              clock: sealed.clock,
-              version,
-              catchup: publication.pageCatchup(sealed.events, recovering),
-              recovering,
-            }));
-            opts.publish?.(page);
-            return page;
           } finally {
-            capture.release();
+            releasePage();
           }
         },
       );

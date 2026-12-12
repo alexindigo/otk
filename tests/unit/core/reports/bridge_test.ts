@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import type { SessionID } from "@otk/contract";
 import type { HarnessSink, TranscriptIngress } from "@otk/harness";
 import {
@@ -12,12 +12,16 @@ import {
   snapshotRange,
   snapshotRemovals,
 } from "../../../../core/reports/bridge.ts";
+import { TranscriptPublication } from "../../../../core/transcript-publication.ts";
+import { heldOperation } from "../../../../core/held-transcript-input.ts";
 
 const session = "tstv1-a" as SessionID;
 const other = "tstv1-b" as SessionID;
 
 function fixture(members: string[] = []) {
   const calls: unknown[][] = [];
+  const retirements: unknown[][] = [];
+  const deleting = new Set<string>();
   const sink = {
     connection: function connection(state, problem) {
       calls.push(
@@ -65,11 +69,27 @@ function fixture(members: string[] = []) {
     },
   } satisfies Partial<HarnessSink>;
   const publication = {
+    replay:
+      new TranscriptPublication({ replayops: 8, replaybytes: 4096 }).replay,
+    retain: function retain(id, op) {
+      calls.push(["retain", id, op]);
+    },
     checkpoint: function checkpoint(id) {
       calls.push(["checkpoint", id]);
     },
     publish: function publish(id, op) {
       calls.push(["publish", id, op]);
+    },
+    subscribed: function subscribed() {
+      return true;
+    },
+    observePart: function observePart(_id, _message, part, checkpoint) {
+      const { text, source } = checkpoint();
+      const projected = partFactToPart({ ...part, text }, undefined, 10);
+      if (projected.kind !== "text" && projected.kind !== "reasoning") {
+        throw new Error("expected text checkpoint");
+      }
+      return { ...projected, ...(source ? { source } : {}) };
     },
     open: function open(id, message, part, text) {
       calls.push(["open", id, message, part, text]);
@@ -90,14 +110,20 @@ function fixture(members: string[] = []) {
       calls.push(["reply-ended", id, reply]);
     },
     sessionEnded: function sessionEnded(id, state) {
-      calls.push(["session-ended", id, state]);
+      if (state === "deleted") {
+        deleting.add(id);
+        retirements.push(["session-ended", id, state]);
+      } else calls.push(["session-ended", id, state]);
     },
     invalidate: function invalidate(id) {
       calls.push(["invalid", id]);
       return { sessionID: id, version: { generation: 0, revision: 1 } };
     },
     release: function release(id) {
-      calls.push(["release", id]);
+      (deleting.has(id!) ? retirements : calls).push(["release", id]);
+    },
+    resetClock: function resetClock(id) {
+      retirements.push(["reset-clock", id]);
     },
     observeOutput: function observeOutput(id, message, first, last) {
       calls.push(["output", id, message, first, last]);
@@ -122,8 +148,33 @@ function fixture(members: string[] = []) {
     },
   });
   const { stream } = bridge.open({});
-  return { bridge, stream, calls, advance };
+  return { bridge, stream, calls, advance, retirements };
 }
+
+Deno.test("reported session deletion settles, releases and resets before fencing late reports", function testSessionDeletion() {
+  const { bridge, stream, calls, advance, retirements } = fixture();
+  bridge.sessions({ stream, upsert: [{ id: session }] });
+  bridge.sessions({ stream, remove: [session] });
+  assertEquals(retirements, [
+    ["session-ended", session, "deleted"],
+    ["release", session],
+    ["reset-clock", session],
+  ]);
+  const count = calls.length;
+  bridge.sessions({
+    stream,
+    upsert: [{ id: session }],
+    activity: [{ session, state: "busy", reply: "r" }],
+  });
+  bridge.transcript({ stream, session, snapshot: { messages: [] } });
+  assertEquals(calls.length, count);
+  advance();
+  bridge.sessions({
+    stream: bridge.open({}).stream,
+    upsert: [{ id: session }],
+  });
+  assertEquals(calls.length, count + 1);
+});
 
 Deno.test("unavailable reports publish problems without raising errors", function testStatus() {
   const { bridge, calls } = fixture();
@@ -142,6 +193,153 @@ Deno.test("unavailable reports publish problems without raising errors", functio
     ["connection", "unavailable", { code: "stale", text: "Retrying" }],
     ["connection", "connected"],
   ]);
+});
+
+function liveFixture() {
+  const publication = new TranscriptPublication({
+    replayops: 32,
+    replaybytes: 16384,
+  });
+  const ops: Parameters<TranscriptIngress["publish"]>[1][] = [];
+  publication.bind(function emit(_id, op) {
+    if (op.op !== "part.blocks") ops.push(op);
+  });
+  const bridge = createReportBridge({
+    sink: {
+      invalidate: function invalidate() {},
+      connection: function connection() {},
+      indexReset: function indexReset() {},
+      indexUpsert: function indexUpsert() {},
+      indexRemove: function indexRemove() {},
+      content: function content() {},
+      bootstrapComplete: function bootstrapComplete() {},
+    },
+    publication,
+    now: function now() {
+      return 10;
+    },
+    startGeneration: function startGeneration() {
+      return 1;
+    },
+    diagnostic: function diagnostic() {},
+  });
+  return { bridge, publication, ops, stream: bridge.open({}).stream };
+}
+
+for (const kind of ["text", "reasoning"] as const) {
+  Deno.test(`V2 acquired ${kind} checkpoint cannot consume the live start that owns append source`, function testCheckpointStart() {
+    const { bridge, publication, ops, stream } = liveFixture();
+    const scope = { session, stream };
+    const message = "msg_checkpoint", part = `${message}:${kind}:0`;
+    const fact = { kind, id: part, text: "", time: { start: 3 } };
+    publication.subscriptions(session, 1);
+    try {
+      bridge.transcript({
+        ...scope,
+        upsert: { parts: [{ message, part: fact }] },
+      });
+      bridge.transcript({
+        ...scope,
+        append: [{
+          message,
+          part,
+          offset: 0,
+          text: "Visible before terminal\n",
+        }],
+      });
+      bridge.transcript({
+        ...scope,
+        upsert: { parts: [{ message, part: fact }] },
+      });
+      publication.checkpoint(session);
+      assert(JSON.stringify(ops.at(-1)).includes("Visible before terminal"));
+      const stamp = publication.part(session, message, part)?.stream;
+      assertEquals(stamp?.mode, "appendable");
+      assertEquals(stamp?.recovering ?? false, false);
+    } finally {
+      publication.stop();
+    }
+  });
+}
+
+Deno.test("V2 live terminal text replaces deltas, preserving stable part identity", function testCanonicalEnd() {
+  const { bridge, publication, ops, stream } = liveFixture();
+  const scope = { session, stream };
+  const key = { message: "msg_live", part: "msg_live:text:0" };
+  publication.subscriptions(session, 1);
+  try {
+    bridge.transcript({
+      ...scope,
+      upsert: {
+        parts: [{ message: key.message, part: { kind: "text", id: key.part } }],
+      },
+    });
+    bridge.transcript({
+      ...scope,
+      append: [{ ...key, offset: 0, text: "hello" }],
+    });
+    bridge.transcript({
+      ...scope,
+      ended: [key],
+      final: [{ key, text: "hello world", kind: "text" }],
+    });
+    const last = ops.at(-1);
+    assert(last?.op === "part.upsert" && last.part.kind === "text");
+    assertEquals(
+      JSON.stringify(last.part.blocks).includes("hello world"),
+      true,
+    );
+    assertEquals(
+      JSON.stringify(last.part.blocks).includes("hellohello"),
+      false,
+    );
+    assertEquals(last.part.id, key.part);
+    bridge.transcript({
+      ...scope,
+      append: [{ ...key, offset: 0, text: "not a restart" }],
+    });
+    assertEquals(ops.at(-1), last);
+  } finally {
+    publication.stop();
+  }
+});
+
+Deno.test("offscreen reports retain raw bytes without numbering a live transcript", function testOffscreenRetention() {
+  const { bridge, publication, ops, stream } = liveFixture();
+  const retained: unknown[] = [];
+  publication.bindRetention(function retain(_session, event, existing) {
+    retained.push({ event: heldOperation(event), existing });
+  });
+  const scope = { session, stream };
+  const key = { message: "reply", part: "text" };
+  const clock = publication.replay.clock(session);
+  try {
+    bridge.transcript({
+      ...scope,
+      upsert: {
+        parts: [{ message: key.message, part: { kind: "text", id: key.part } }],
+      },
+    });
+    bridge.transcript({
+      ...scope,
+      append: [{ ...key, offset: 0, text: "prefix " }],
+    });
+    assertEquals(publication.source(key.part, session, key.message), "prefix ");
+    bridge.transcript({
+      ...scope,
+      ended: [key],
+      final: [{ key, text: "prefix suffix" }],
+    });
+    assertEquals(ops, []);
+    assertEquals(publication.replay.clock(session), clock);
+    assert(JSON.stringify(retained.at(-2)).includes("prefix"));
+    assert(JSON.stringify(retained.at(-1)).includes("prefix suffix"));
+    assert(retained.every(function existingOnly(row) {
+      return (row as { existing: boolean }).existing;
+    }));
+  } finally {
+    publication.stop();
+  }
 });
 
 Deno.test("session completeness resets only at current authority", function testSessions() {
@@ -261,6 +459,11 @@ Deno.test("append uses a reported part identity, checks offsets, and settles raw
       { kind: "reasoning", id: "p", time: { start: 1 } },
       "abc",
     ],
+    ["publish", session, {
+      op: "part.upsert",
+      messageID: "m",
+      part: { kind: "reasoning", id: "p", time: { start: 1 }, blocks: [] },
+    }],
     ["append", session, "m", "p", "d"],
     [
       "ended",
@@ -269,6 +472,11 @@ Deno.test("append uses a reported part identity, checks offsets, and settles raw
       { kind: "reasoning", id: "p", time: { start: 1 } },
       "abcd",
     ],
+    ["publish", session, {
+      op: "part.upsert",
+      messageID: "m",
+      part: { kind: "reasoning", id: "p", time: { start: 1 }, blocks: [] },
+    }],
   ]);
   bridge.transcript({
     stream,
@@ -330,7 +538,7 @@ Deno.test("ended before the full part waits for the published identity", functio
       parts: [{ message: "m", part: { id: "p", kind: "text", text: "last" } }],
     },
   });
-  assertEquals(calls.at(-1), ["ended", session, "m", {
+  assertEquals(calls.at(-2), ["ended", session, "m", {
     kind: "text",
     id: "p",
     synthetic: false,
