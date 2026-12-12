@@ -3,6 +3,7 @@ import type { PromptPartInput, PromptReceipt } from "./adapter.ts";
 import type { Call } from "./call.ts";
 import type {
   ModelFact,
+  NativeDirectoryFact,
   NativeProjectFact,
   NativeSourceFact,
   PromptHistoryFact,
@@ -576,6 +577,16 @@ export interface ProjectsNativeEditResult {
   settings: NativeProjectSettingsFact;
 }
 
+/** Full native inventory read. @implementedBy otk */
+// deno-lint-ignore no-empty-interface -- additional input fields are optional.
+export interface NativeProjectListInput {}
+
+/** Native scope facts, not OTK placement. @implementedBy adapter */
+export interface NativeProjectListResult {
+  projects: NativeProjectFact[];
+  directories: NativeDirectoryFact[];
+}
+
 /** Draft 9 A6 row 11. @implementedBy adapter */
 export interface ProjectsNativeCapability {
   /** Draft 9 A6 row 11; legacy `projectEdit.read`. Absent: projects from workspaces. */
@@ -588,6 +599,11 @@ export interface ProjectsNativeCapability {
     input: ProjectsNativeEditInput,
     call: Call,
   ): Promise<ProjectsNativeEditResult>;
+  /** When absent, failed placement leaves project authority unknown. */
+  list?(
+    input: NativeProjectListInput,
+    call: Call,
+  ): Promise<NativeProjectListResult>;
 }
 
 /** Draft 9 A6 row 12. @implementedBy otk */
