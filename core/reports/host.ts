@@ -44,8 +44,12 @@ import {
 import { encodeContractCheckpoint } from "./checkpoint.ts";
 import {
   buildMessagePage,
+  enrichPageTurns,
   foldCoveredCatchup,
   pageAgentColors,
+  pagePrompt,
+  PageQuestionCut,
+  pageTurnBoundaries,
 } from "./message-page.ts";
 import {
   directoryWorkspace,
@@ -384,6 +388,7 @@ export function hostContractAdapter(
       }
     } finally {
       started = false;
+      nativeHolds.clear();
       placed = undefined;
       declaration = undefined;
       cached = undefined;
@@ -392,6 +397,30 @@ export function hostContractAdapter(
   }
 
   const captures = new Map<string, { count: number; retire: boolean }>();
+  const directHolds = new Set<string>(), childHolds = new Set<string>();
+  const nativeHolds = new Set<string>();
+
+  function changeLiveDemand(id: string, held: boolean, owner: Set<string>) {
+    if (held) owner.add(id);
+    else owner.delete(id);
+    const after = directHolds.has(id) || childHolds.has(id);
+    if (nativeHolds.has(id) === after || life.signal.aborted) return;
+    const live = adapter.capabilities?.["sessions.live"];
+    const request = { ids: [id as SessionID] };
+    if (after && isDeclared("sessions.live.hold") && live?.hold) {
+      nativeHolds.add(id);
+    } else if (!after) nativeHolds.delete(id);
+    const result = after
+      ? isDeclared("sessions.live.hold")
+        ? live?.hold?.(request, call())
+        : undefined
+      : isDeclared("sessions.live.release")
+      ? live?.release?.(request, call())
+      : undefined;
+    void result?.catch(function subscriptionFailed(error) {
+      bridgeDeps.diagnostic({ report: "subscriptions", error });
+    });
+  }
 
   function borrowPage(id: string) {
     const lifetime = captures.get(id) ?? { count: 0, retire: false };
@@ -484,6 +513,9 @@ export function hostContractAdapter(
             return item.id === messageID;
           });
         },
+        holdChild: function holdChild(id, held) {
+          changeLiveDemand(id, held, childHolds);
+        },
         refreshRequests,
         readProjects: adapter.capabilities?.["projects.native"]?.list &&
           function readProjects(signal) {
@@ -511,8 +543,15 @@ export function hostContractAdapter(
       await contractResult(adapter.start(input, call()));
       started = true;
       if (isDeclared("sessions.live.hold")) {
+        for (const id of bound.retainedSessions ?? []) directHolds.add(id);
+        const ids = [...new Set([...directHolds, ...childHolds])].filter(
+          function notHeld(id) {
+            return !nativeHolds.has(id);
+          },
+        );
+        for (const id of ids) nativeHolds.add(id);
         await adapter.capabilities?.["sessions.live"]?.hold?.({
-          ids: (bound.retainedSessions ?? []) as readonly SessionID[],
+          ids: ids as SessionID[],
         }, call());
       }
       if (bound.index) {
@@ -547,18 +586,7 @@ export function hostContractAdapter(
     subscriptions(id, count) {
       publication.subscriptions(id, count);
       changePageDemand(id, count);
-      const live = adapter.capabilities?.["sessions.live"];
-      const request = { ids: [id as SessionID] };
-      const result = count > 0
-        ? isDeclared("sessions.live.hold")
-          ? live?.hold?.(request, call())
-          : undefined
-        : isDeclared("sessions.live.release")
-        ? live?.release?.(request, call())
-        : undefined;
-      void result?.catch(function subscriptionFailed(error) {
-        bridgeDeps.diagnostic({ report: "subscriptions", error });
-      });
+      changeLiveDemand(id, count > 0, directHolds);
       if (count > 0 && sink?.index) refreshRequests([id as SessionID]);
     },
     resumeTranscript(id, position) {
@@ -670,29 +698,42 @@ export function hostContractAdapter(
               const recovering =
                 bridge?.recovery(id as SessionID, opts.retryRecovery) ?? [];
               const messages = items.map(function message(fact) {
-                const projected = messageFactToMessage(id as SessionID, fact);
-                return hasSnapshot ? publication.overlay(projected) : projected;
+                return hasSnapshot && bridge
+                  ? publication.overlay(
+                    bridge.projectHeldPageMessage(id as SessionID, fact),
+                  )
+                  : messageFactToMessage(id as SessionID, fact);
               });
               const catchup = publication.pageCatchup(
                 sealed.events,
                 recovering,
               );
-              const folded = hasSnapshot
-                ? foldCoveredCatchup(messages, catchup)
-                : { items: messages };
+              const questions = new PageQuestionCut(
+                items,
+                function reported(body) {
+                  return bridge?.messageQuestions(body);
+                },
+              );
+              const cut = hasSnapshot
+                ? foldCoveredCatchup(messages, catchup, questions)
+                : { items: messages, prompt: pagePrompt(messages) };
               const page = omitUndefined(buildMessagePage({
                 session,
-                ...folded,
+                ...cut,
                 older,
                 from: capture.from,
                 clock: sealed.clock,
                 version,
                 catchup,
                 recovering,
+                questionTurns: questions.turns(cut.items),
+                turns: pageTurnBoundaries(cut.items),
               }));
+              bridge?.attachHelpers(page);
               opts.publish?.(page);
               publishPageColors(page);
-              return page;
+              const entry = sink?.index?.snapshotEntry(id);
+              return enrichPageTurns(page, entry?.digest.turns ?? {});
             } finally {
               capture.release();
             }
