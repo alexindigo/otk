@@ -7,7 +7,6 @@ import {
   Finishes,
   Frecency,
   HeldTranscripts,
-  OtkDb,
   PermissionStore,
   PlaceEpochsStore,
   PluginStore,
@@ -25,6 +24,7 @@ import {
   SigningStore,
   Tasks,
 } from "@otk/store";
+import { openApplicationStore } from "./core/application-store.ts";
 import {
   type CoreServer,
   type DiagnosticSink,
@@ -104,13 +104,12 @@ import { OwnershipMap } from "./core/index/ownership.ts";
 import { PlacementResolver, selectCreateInstance } from "./core/placement.ts";
 import { unavailableContainer } from "./core/features/program-container-runtime.ts";
 import type { StartupPhase } from "./core/startup-phases.ts";
-import { applicationMigrations } from "./core/storage/migrations.ts";
 
 export type { PlaceEpochsStore, ProfileInstancesStore };
 
 /** Read startup policy before selecting a backend; release before serving opens storage. */
 export function readProgramContainer(cfg: ServiceConfig, program: string) {
-  const store = new OtkDb(cfg.state.path, applicationMigrations, {
+  const store = openApplicationStore(cfg.state.path, {
     ...cfg.storage,
     backgroundCheckpoint: false,
   });
@@ -126,7 +125,7 @@ export function readStartupPathMaterializations(
   cfg: ServiceConfig,
   instances: readonly string[],
 ): ReadonlySet<string> {
-  const store = new OtkDb(cfg.state.path, applicationMigrations, {
+  const store = openApplicationStore(cfg.state.path, {
     ...cfg.storage,
     backgroundCheckpoint: false,
   });
@@ -181,7 +180,7 @@ export async function startApplication(
       await attempt(() => closePreparedStorage?.());
     };
   try {
-    const store = new OtkDb(cfg.state.path, applicationMigrations, {
+    const store = openApplicationStore(cfg.state.path, {
       ...cfg.storage,
       diagnostic: (message) => diagnostic("info", message),
     });

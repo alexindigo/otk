@@ -61,6 +61,8 @@ export function classifyPath(path: string): PathClass {
   const segments = path.split("/");
   const file = segments.pop()!;
   if (
+    // Contract addendum 1: separate distribution tools may name adapters.
+    path.startsWith("tools/") ||
     !/\.(?:ts|tsx|js|mjs)$/.test(file) ||
     /[._-]generated\.(?:ts|tsx|js|mjs)$/.test(file) ||
     segments.some(ignoredDirectories.has, ignoredDirectories) ||

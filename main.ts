@@ -652,7 +652,15 @@ export async function start(
     },
   );
 }
-if (import.meta.main && Deno.args[0] === "bind-legacy-other") {
+if (import.meta.main && Deno.args[0] === "migrate") {
+  try {
+    const { runMigrationCommand } = await import("./tools/migrations/cli.ts");
+    Deno.exitCode = await runMigrationCommand(Deno.args.slice(1));
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    Deno.exitCode = 1;
+  }
+} else if (import.meta.main && Deno.args[0] === "bind-legacy-other") {
   try {
     if (Deno.args.length !== 2) {
       throw new Error("Usage: otk bind-legacy-other <absolute-state-dir>");
