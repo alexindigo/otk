@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { type Element, For, Show } from "solid-js";
 import { instanceLabel, type ProgramTemplate } from "@otk/protocol";
-import { otherExecutionScope, type ProgramsReplica } from "@otk/client";
+import {
+  otherExecutionScope,
+  type PlaceInstanceStatus,
+  type ProgramsReplica,
+} from "@otk/client";
 import { containerPathFields, type ExecutionSetting } from "@otk/protocol";
 import type {
   ExecutionProfile,
@@ -12,6 +16,7 @@ import type {
   PublicFailure,
 } from "@otk/protocol";
 import ExecutionList, { ExecutionRow } from "../components/ExecutionList.tsx";
+import ExecutionStatus from "../components/ExecutionStatus.tsx";
 import {
   ExecutionButton,
   executionLabel,
@@ -115,6 +120,7 @@ export function ProgramExecutionSettings(props: {
   templates: readonly ProgramTemplate[];
   connected: boolean;
   showStatus: boolean;
+  instances(place: string): readonly PlaceInstanceStatus[];
   requested?(scope: ExecutionScope): ExecutionSetting | undefined;
   signing?(programID: string): Element;
   onChange(setting: ExecutionSet): void;
@@ -159,6 +165,13 @@ export function ProgramExecutionSettings(props: {
   const status = (profile?: ExecutionProfile, name = true) => (
     <Show when={props.showStatus}>
       <ProfileStatus profile={profile} name={name} />
+      <For
+        each={profile?.instance ? props.instances(profile.instance) : []}
+        keyed={(row) =>
+          row.id}
+      >
+        {(row) => <ExecutionStatus status={row().status} word={row().text} />}
+      </For>
     </Show>
   );
   function followup(profile?: ExecutionProfile) {

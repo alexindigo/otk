@@ -2,6 +2,7 @@
 import {
   type HarnessInstance,
   type HarnessRoster,
+  knownHarnessState,
   type ServerFrame,
   welcomeCapabilities,
 } from "@otk/protocol";
@@ -20,7 +21,7 @@ export function acceptHarnesses(frame: Welcome): HarnessRoster {
     if (!keys.has(id) || keys.size !== instances.length || keys.has("")) {
       throw new TypeError("Invalid harness roster");
     }
-    return frame.roster;
+    return { ...frame.roster, instances: instances.map(normalizeInstance) };
   }
   const { kind, version } = frame.sidecar.harness;
   const capabilities = welcomeCapabilities(frame);
@@ -43,11 +44,16 @@ function check(value: HarnessInstance): string {
   if (
     typeof value.id !== "string" || typeof value.kind !== "string" ||
     typeof value.version !== "string" || typeof value.label !== "string" ||
-    !["connecting", "connected", "reconnecting"].includes(value.status) ||
+    typeof value.status !== "string" ||
     !Array.isArray(value.capabilities) ||
     value.capabilities.some((name) => typeof name !== "string")
   ) throw new TypeError("Invalid harness instance");
   return value.id;
+}
+
+function normalizeInstance(value: HarnessInstance): HarnessInstance {
+  const status = knownHarnessState(value.status);
+  return status === value.status ? value : { ...value, status };
 }
 
 export function updateHarnesses(
@@ -61,9 +67,9 @@ export function updateHarnesses(
       return roster;
     }
   }
-  const target = frame.target ?? {
+  const target = frame.target ? normalizeInstance(frame.target) : {
     ...instance(roster)!,
-    status: frame.state,
+    status: knownHarnessState(frame.state),
     containerTerminal: frame.containerTerminal,
   };
   if (!instance(roster, target.id)) {
@@ -77,4 +83,38 @@ export function updateHarnesses(
       value.id === target.id ? target : value
     ),
   };
+}
+
+const executionStatus = {
+  connected: "running",
+  connecting: "starting",
+  reconnecting: "reconnecting",
+  unavailable: "unavailable",
+} as const;
+
+export type PlaceInstanceStatus = {
+  id: string;
+  text: string;
+  status: typeof executionStatus[keyof typeof executionStatus];
+};
+
+export function placeInstanceStatuses(
+  roster: HarnessRoster | undefined,
+  place: string,
+): PlaceInstanceStatus[] {
+  return roster?.instances.filter(function atPlace(instance) {
+    return instance.place === place;
+  }).map(function describe(instance) {
+    const quiet = instance.status === "unavailable";
+    const status = quiet
+      ? instance.problem?.text
+        ? `not available here (${instance.problem.text})`
+        : "not available here"
+      : instance.status;
+    return {
+      id: instance.id,
+      text: `${instance.displayName ?? instance.label}: ${status}`,
+      status: executionStatus[instance.status],
+    };
+  }) ?? [];
 }

@@ -139,7 +139,11 @@ import ContextMenu from "../components/ContextMenu.tsx";
 import type { SessionContextTarget } from "../features/session-context.ts";
 import DeletedSession from "../components/DeletedSession.tsx";
 import DiscoveredPage from "../components/DiscoveredPage.tsx";
-import { deletedFacts, sessionRunning } from "@otk/client";
+import {
+  deletedFacts,
+  placeInstanceStatuses,
+  sessionRunning,
+} from "@otk/client";
 import { ProgramSigningPort, SigningSettingsPort } from "./signing.tsx";
 import { entityKey } from "@otk/protocol";
 import { contextTarget } from "../components/context-target.ts";
@@ -1766,6 +1770,15 @@ export default function Shell(
                               <>
                                 <ProgramExecutionSettings
                                   programs={resources.programs(LOCAL_SIDECAR)}
+                                  instances={function instances(place) {
+                                    const server = sidecars.state.list.find((
+                                      server,
+                                    ) => server.id === LOCAL_SIDECAR);
+                                    return placeInstanceStatuses(
+                                      server?.roster,
+                                      place,
+                                    );
+                                  }}
                                   signing={(programID) => (
                                     <ProgramSigningPort
                                       owner={localSigning}

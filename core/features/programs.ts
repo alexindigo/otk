@@ -545,6 +545,7 @@ export class ProjectPrograms {
         this.counts,
       )
       : undefined;
+    const places = profiles && this.runtime?.places(profiles);
     const selectedProfiles = new Map(
       profiles?.flatMap((profile) =>
         profile.scopes.map((scope) =>
@@ -565,7 +566,8 @@ export class ProjectPrograms {
       JSON.stringify(programs) !== JSON.stringify(before.programs) ||
       JSON.stringify(members) !== JSON.stringify(before.members) ||
       JSON.stringify(execution) !== JSON.stringify(before.execution) ||
-      JSON.stringify(profiles) !== JSON.stringify(before.profiles);
+      JSON.stringify(profiles) !== JSON.stringify(before.profiles) ||
+      JSON.stringify(places) !== JSON.stringify(before.places);
     const frame: ProgramsFrame = changed
       ? {
         t: "programs",
@@ -575,6 +577,7 @@ export class ProjectPrograms {
         members,
         execution,
         ...(profiles ? { profiles } : {}),
+        ...(places ? { places } : {}),
         ...(containerSettings ? { containerSettings } : {}),
       }
       : before;

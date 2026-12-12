@@ -8,6 +8,7 @@ import {
   type ContainerTemplateStatus,
   FailureCause,
   type HarnessInstance,
+  type HarnessProblem,
   type HarnessState,
   OperationFailure,
   type ProgramContainerStatus,
@@ -137,6 +138,7 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
     for (const listener of this.#servingListeners) listener(serving);
   }
   #connectionState: HarnessState = "connecting";
+  connectionProblem?: HarnessProblem;
   #providerGeneration = randomID();
   get connectionState(): HarnessState {
     return this.#connectionState;

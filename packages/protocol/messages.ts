@@ -32,7 +32,27 @@ export function checkClientFrameSize(serialized: string): void {
     );
   }
 }
-export type HarnessState = "connecting" | "connected" | "reconnecting";
+export type HarnessState =
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "unavailable";
+export interface HarnessProblem {
+  code: string;
+  text: string;
+}
+
+/** Tolerant readers treat future status values as settled and unavailable. */
+export function knownHarnessState(state: string): HarnessState {
+  switch (state) {
+    case "connecting":
+    case "connected":
+    case "reconnecting":
+      return state;
+    default:
+      return "unavailable";
+  }
+}
 /** An instance declaration is scoped to one OTK process and never a capability union. */
 export interface HarnessInstance {
   id: string;
@@ -41,7 +61,9 @@ export interface HarnessInstance {
   label: string;
   displayName?: string;
   profileID?: string;
+  place?: string;
   status: HarnessState;
+  problem?: HarnessProblem;
   container?: import("./programs.ts").ContainerTemplateStatus & {
     status: import("./programs.ts").ProgramContainerStatus;
     failure?: import("./requests.ts").PublicFailure;

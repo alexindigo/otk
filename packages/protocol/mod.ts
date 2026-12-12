@@ -84,6 +84,7 @@ export {
   type ExecutionState,
   OTHER_CONTAINER_PROGRAM,
   OTHER_PROGRAM_ID,
+  type PlaceProjection,
   type Program,
   type ProgramAssign,
   type ProgramContainer,
