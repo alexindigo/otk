@@ -42,6 +42,8 @@ import type {
   ToolResult,
 } from "@otk/protocol";
 
+import { RequestAttention } from "../features/request-attention.ts";
+
 type Publication = Pick<
   TranscriptIngress,
   | "checkpoint"
@@ -68,9 +70,12 @@ type Diagnostic = {
 export interface ReportBridgeOptions {
   sink: HarnessSink;
   publication: Publication;
+  declaredMembers?(): readonly string[];
   now(): number;
   startGeneration(): number;
   diagnostic(value: Diagnostic): void;
+  readSession?(id: SessionID, signal: AbortSignal): Promise<SessionFact>;
+  refreshRequests?(ids: readonly SessionID[]): void;
 }
 
 type Delivery = Pick<DeliveryFact, "message" | "state">;
@@ -80,16 +85,20 @@ interface RequestCut {
   readonly generation: number;
   readonly session: SessionID;
   readonly position: number;
+  readonly kind?: RequestView;
 }
 export interface ReportBridge extends ReportPort {
   readonly capabilities: ReadonlySet<string>;
-  markRequests(input: { session: SessionID }): { token: RequestToken };
+  markRequests(
+    input: { session: SessionID; kind?: RequestView },
+  ): { token: RequestToken };
   applyPulledRequests(
     input: { session: SessionID; items: RequestFact[]; token: RequestToken },
   ): void;
   deliveryFor(
     input: { session: SessionID; correlation: string },
   ): Delivery | undefined;
+  requestViews(session: string): RequestUpsert[];
 }
 
 /** Normalize only the legacy presentation; the opaque identity stays intact. */
@@ -369,6 +378,12 @@ type RequestUpsert = Extract<
   ContentOp,
   { op: "permission.upsert" | "question.upsert" | "form.upsert" }
 >;
+type RequestView = "permission" | "question" | "form";
+const requestViews = ["permission", "question", "form"] as const;
+type RequestRemoval = Extract<
+  ContentOp,
+  { op: "form.remove" | "permission.remove" | "question.remove" }
+>;
 /** The current request wire scopes by session and still uses native handles here. */
 export function requestFactToOp(
   sessionID: SessionID,
@@ -468,10 +483,22 @@ interface Transcript {
   settling: Set<string>;
   invalid: boolean;
 }
+type RequestMark = { position: number; stream: StreamID };
 interface RequestState {
   present: Map<string, RequestUpsert>;
-  live: Map<string, { position: number; stream: StreamID }>;
+  live: Map<string, RequestMark>;
+  removed: Map<string, RequestMark>;
+  coverage: Map<RequestView, { authority: ReportAuthority; stream?: StreamID }>;
   missingOptions: Set<string>;
+}
+
+function initialRequestCoverage(declared: boolean): ReportAuthority {
+  // An unsupported kind is empty by construction, not awaiting inventory.
+  return declared ? "unknown" : "current";
+}
+
+function requestViewKey(kind: string, id: string): string {
+  return `${kind}.upsert:${id}`;
 }
 
 type MessageOrder = Pick<Message, "id" | "time" | "sourceOrder">;
@@ -532,7 +559,16 @@ export function snapshotRemovals(
 }
 
 export function createReportBridge(
-  { sink, publication, now, startGeneration, diagnostic }: ReportBridgeOptions,
+  {
+    sink,
+    publication,
+    declaredMembers,
+    now,
+    startGeneration,
+    diagnostic,
+    readSession,
+    refreshRequests,
+  }: ReportBridgeOptions,
 ): ReportBridge {
   let generation: number | undefined;
   let serial = 0, dropped = 0, position = 0;
@@ -545,8 +581,17 @@ export function createReportBridge(
   const messages = new Map<SessionID, Map<string, KnownMessage>>();
   const delivery = new Map<SessionID, Map<string, Delivery>>();
   const pending = new Map<SessionID, RequestState>();
+  const routeReads = new Map<
+    string,
+    { task?: Promise<void>; after: number; attempts: number }
+  >();
+  let routes = new AbortController();
+  const requestRoutes = new RequestAttention.Reported(sink.index);
+  let stopRequestRoutes: (() => void) | undefined;
   const cuts = new WeakMap<RequestToken, RequestCut>();
   const capabilities = new Set<string>();
+  let declaredRequestKinds = new Set<string>();
+  const requestDeclarationCuts = new Map<string, number>();
 
   function log(value: Diagnostic): void {
     try {
@@ -556,13 +601,21 @@ export function createReportBridge(
   function synchronizeStart(): void {
     const next = startGeneration();
     if (next === generation) return;
+    stopRequestRoutes?.();
+    stopRequestRoutes = undefined;
+    routes.abort();
+    routes = new AbortController();
+    routeReads.clear();
     generation = next;
     streams.clear();
     metadata.clear();
     transcripts.clear();
     delivery.clear();
     pending.clear();
+    requestRoutes.clear();
     capabilities.clear();
+    declaredRequestKinds = readDeclaredRequestKinds();
+    requestDeclarationCuts.clear();
     position = 0;
   }
   function accept(id: StreamID, report: string): Stream | undefined {
@@ -578,6 +631,7 @@ export function createReportBridge(
     try {
       synchronizeStart();
       streams.set(stream, { generation: generation!, sessions: new Set() });
+      stopRequestRoutes ??= sink.index?.observeTopology(replayRequestRoutes);
     } catch (error) {
       log({ report: "open", stream, error });
     }
@@ -588,7 +642,20 @@ export function createReportBridge(
       const owner = accept(stream, "close");
       if (!owner) return;
       streams.delete(stream);
+      if (!streams.size) {
+        stopRequestRoutes?.();
+        stopRequestRoutes = undefined;
+      }
       for (const id of owner.sessions) {
+        const request = pending.get(id);
+        if (request) {
+          for (const [kind, coverage] of request.coverage) {
+            if (coverage.stream === stream) {
+              request.coverage.set(kind, { authority: "unknown" });
+            }
+          }
+          projectRequestAttention(id, request);
+        }
         const indexed = metadata.get(id), view = transcripts.get(id);
         if (indexed?.stream === stream) {
           indexed.value = { ...indexed.value, activityAuthority: "stale" };
@@ -600,6 +667,7 @@ export function createReportBridge(
           publication.release(id);
         }
       }
+      refreshRequests?.([...owner.sessions]);
     } catch (error) {
       log({ report: "close", stream, error });
     }
@@ -617,14 +685,15 @@ export function createReportBridge(
   function statusCapabilities(values: readonly string[] | undefined): void {
     if (values === undefined) return;
     capabilities.clear();
-    for (const value of values) capabilities.add(value);
-    sink.capabilitiesChanged?.();
+    for (const value of values) capabilities.add(value.toLowerCase());
+    updateRequestDeclaration();
   }
   function status(input: StatusReport): void {
     try {
       synchronizeStart();
-      statusProblem(statusState(input));
       statusCapabilities(input.capabilities);
+      statusProblem(statusState(input));
+      if (input.capabilities !== undefined) sink.capabilitiesChanged?.();
     } catch (error) {
       log({ report: "status", error });
     }
@@ -645,6 +714,7 @@ export function createReportBridge(
       messages.delete(id);
       delivery.delete(id);
       pending.delete(id);
+      requestRoutes.remove(id);
       sink.indexRemove(id);
     }
     if (input.complete?.authority === "current") {
@@ -685,6 +755,7 @@ export function createReportBridge(
       if (!stream) return;
       sessionIndex(input, stream);
       sessionActivity(input.activity ?? [], stream);
+      requestRoutes.refresh();
       sessionBootstrap(input.bootstrapped);
     } catch (error) {
       log({ report: "sessions", stream: input.stream, error });
@@ -984,10 +1055,169 @@ export function createReportBridge(
       {
         present: new Map(),
         live: new Map(),
+        removed: new Map(),
+        coverage: new Map(),
         missingOptions: new Set<string>(),
       };
     pending.set(session, state);
     return state;
+  }
+
+  function readDeclaredRequestKinds(): Set<string> {
+    const members = declaredMembers?.() ?? [];
+    return new Set(requestViews.filter(function declared(kind) {
+      const group = `${kind}s`;
+      if (capabilities.has(`${group}.feed`)) return true;
+      return members.some(function belongsToKind(member) {
+        return member.startsWith(`${group}.`);
+      });
+    }));
+  }
+
+  function updateRequestDeclaration(): void {
+    const next = readDeclaredRequestKinds();
+    const changed = requestViews.filter(function changedKind(kind) {
+      return next.has(kind) !== declaredRequestKinds.has(kind);
+    });
+    if (!changed.length) return;
+    declaredRequestKinds = next;
+    const cut = ++position;
+    for (const kind of changed) requestDeclarationCuts.set(kind, cut);
+    for (const [session, state] of pending) {
+      for (const kind of changed) {
+        state.coverage.delete(kind);
+        if (next.has(kind)) continue;
+        const prefix = `${kind}.upsert:`;
+        for (const key of state.live.keys()) {
+          if (key.startsWith(prefix)) state.live.delete(key);
+        }
+        for (const key of state.present.keys()) {
+          if (key.startsWith(prefix)) removeRequest(session, state, key);
+        }
+      }
+      projectRequestAttention(session, state);
+    }
+  }
+
+  function requestIsCurrent(state: RequestState, kind: RequestView): boolean {
+    return (state.coverage.get(kind)?.authority ??
+      initialRequestCoverage(declaredRequestKinds.has(kind))) === "current";
+  }
+
+  function publishRequest(
+    session: string,
+    op: RequestUpsert | RequestRemoval,
+  ): void {
+    const index = sink.index;
+    if (
+      !index ||
+      index.getMetadata(session) && !index.snapshotEntry(session)?.deleted
+    ) {
+      publication.publish(session, op);
+    }
+  }
+
+  function projectRequestAttention(session: string, state: RequestState): void {
+    const permissions = new Set<string>(), inputs = new Set<string>();
+    for (const op of state.present.values()) {
+      if (op.op === "permission.upsert") permissions.add(op.request.id);
+      else if (
+        op.op === "question.upsert" || op.request.owner.kind === "session"
+      ) inputs.add(op.request.id);
+    }
+    requestRoutes.update(session, {
+      permissions: [...permissions],
+      inputs: [...inputs],
+      permissionsFresh: requestIsCurrent(state, "permission"),
+      inputsFresh: requestIsCurrent(state, "form") &&
+        requestIsCurrent(state, "question"),
+    });
+  }
+
+  function replayRequestRoutes(id: string): void {
+    if (startGeneration() !== generation) return;
+    try {
+      for (const session of sink.index?.descendants(id) ?? []) {
+        const state = pending.get(session as SessionID);
+        if (state) projectRequestAttention(session, state);
+        for (const op of state?.present.values() ?? []) {
+          publishRequest(session, op);
+        }
+        if (state?.present.size) {
+          acquireRequestRoute(session, liveStream(state));
+        }
+      }
+    } catch (error) {
+      log({ report: "request-routes", session: id as SessionID, error });
+    }
+  }
+
+  function liveStream(state: RequestState): StreamID | undefined {
+    for (const key of state.present.keys()) {
+      const stream = state.live.get(key)?.stream;
+      if (stream && streams.has(stream)) return stream;
+    }
+  }
+
+  function acquireRequestRoute(
+    session: string,
+    stream: StreamID | undefined,
+  ): void {
+    const index = sink.index;
+    if (!readSession || !index || !stream || !streams.has(stream)) return;
+    const missing = [session, ...index.ancestors(session)].find(
+      function missingRow(id) {
+        return !index.getMetadata(id);
+      },
+    );
+    if (!missing) return;
+    const earlier = routeReads.get(missing);
+    if (earlier?.task || earlier && earlier.after > now()) return;
+    const attempt = {
+      attempts: (earlier?.attempts ?? 0) + 1,
+      after: 0,
+      task: undefined as Promise<void> | undefined,
+    };
+    const signal = routes.signal;
+    routeReads.set(missing, attempt);
+    attempt.task = Promise.resolve().then(function readMissing() {
+      return readSession(missing as SessionID, signal);
+    }).then(function admit(fact) {
+      if (
+        signal.aborted || !accept(stream!, "request-route") ||
+        fact.id !== missing
+      ) return;
+      sessions({ stream: stream!, upsert: [fact] });
+    }).catch(function routeFailed(error) {
+      if (!signal.aborted) {
+        log({ report: "request-route", session: missing as SessionID, error });
+      }
+    }).finally(function settleRoute() {
+      if (routeReads.get(missing) !== attempt) return;
+      if (index.getMetadata(missing)) routeReads.delete(missing);
+      else {
+        attempt.task = undefined;
+        attempt.after = now() +
+          Math.min(5000, 100 * 2 ** Math.min(attempt.attempts, 6));
+      }
+    });
+  }
+
+  function listRequestViews(session: string): RequestUpsert[] {
+    synchronizeStart();
+    const index = sink.index;
+    const result: RequestUpsert[] = [];
+    for (const id of index ? index.descendants(session) : [session]) {
+      if (
+        index && (!index.getMetadata(id) || index.snapshotEntry(id)?.deleted)
+      ) continue;
+      for (
+        const operation of pending.get(id as SessionID)?.present.values() ?? []
+      ) {
+        result.push(structuredClone(operation));
+      }
+    }
+    return result;
   }
   function putRequest(
     session: SessionID,
@@ -1008,69 +1238,120 @@ export function createReportBridge(
         message: "permission request without options",
       });
     }
-    publication.publish(session, op);
-    state.present.set(fact.id, op);
+    state.present.set(requestViewKey(fact.kind, fact.id), op);
+    publishRequest(session, op);
   }
   function removeRequest(
     session: SessionID,
     state: RequestState,
-    requestID: string,
+    key: string,
   ): void {
-    const prior = state.present.get(requestID);
+    const prior = state.present.get(key);
     if (!prior) return;
-    const op: Extract<
-      ContentOp,
-      { op: "form.remove" | "permission.remove" | "question.remove" }
-    > = prior.op === "form.upsert" ? { op: "form.remove", requestID } : {
-      op: prior.op === "permission.upsert"
-        ? "permission.remove"
-        : "question.remove",
-      requestID,
-      sessionID: session,
-    };
-    publication.publish(session, op);
-    state.present.delete(requestID);
+    const requestID = prior.request.id;
+    const op: RequestRemoval = prior.op === "form.upsert"
+      ? { op: "form.remove", requestID }
+      : {
+        op: prior.op === "permission.upsert"
+          ? "permission.remove"
+          : "question.remove",
+        requestID,
+        sessionID: session,
+      };
+    state.present.delete(key);
+    publishRequest(session, op);
   }
-  function requests(input: RequestsReport): void {
+  function declaredRequestReport(
+    input: RequestsReport,
+  ): RequestsReport | undefined {
+    const undeclared = new Set<string>();
+    const upsert = input.upsert?.filter(function declared(fact) {
+      if (declaredRequestKinds.has(fact.kind)) return true;
+      undeclared.add(fact.kind);
+      return false;
+    });
+    let complete = input.complete;
+    if (
+      complete?.kind !== undefined && !declaredRequestKinds.has(complete.kind)
+    ) {
+      undeclared.add(complete.kind);
+      complete = undefined;
+    }
+    if (!undeclared.size) return input;
+    log({
+      report: "requests",
+      session: input.session,
+      stream: input.stream,
+      message: `undeclared request kinds: ${[...undeclared].join(", ")}`,
+    });
+    if (upsert?.length || complete || input.remove?.length) {
+      return { ...input, upsert, complete };
+    }
+  }
+
+  function requests(report: RequestsReport): void {
     try {
-      const stream = accept(input.stream, "requests");
+      const stream = accept(report.stream, "requests");
       if (!stream) return;
+      const input = declaredRequestReport(report);
+      if (!input) return;
       const { session } = input;
       stream.sessions.add(session);
       const state = requestState(session);
       const mark = { stream: input.stream, position: ++position };
       for (const fact of input.upsert ?? []) {
-        state.live.set(fact.id, mark);
+        state.live.set(requestViewKey(fact.kind, fact.id), mark);
         putRequest(session, state, fact);
       }
       for (const id of input.remove ?? []) {
-        state.live.set(id, mark);
-        removeRequest(session, state, id);
-      }
-      if (input.complete?.authority === "current") {
-        const ids = new Set(input.complete.ids);
-        for (const id of state.present.keys()) {
-          if (state.live.get(id)?.stream !== input.stream) continue;
-          state.live.set(id, mark);
-          if (!ids.has(id)) removeRequest(session, state, id);
+        state.removed.set(id, mark);
+        for (const [key, op] of state.present) {
+          if (op.request.id === id) removeRequest(session, state, key);
         }
       }
+      const complete = input.complete;
+      if (complete) {
+        for (const kind of requestViews) {
+          if (
+            declaredRequestKinds.has(kind) &&
+            (complete.kind === undefined || complete.kind === kind)
+          ) {
+            state.coverage.set(kind, {
+              authority: complete.authority,
+              stream: input.stream,
+            });
+          }
+        }
+      }
+      if (complete?.authority === "current") {
+        const ids = new Set(complete.ids);
+        for (const [key, op] of state.present) {
+          if (
+            complete.kind !== undefined && op.op !== `${complete.kind}.upsert`
+          ) continue;
+          if (state.live.get(key)?.stream !== input.stream) continue;
+          state.live.set(key, mark);
+          if (!ids.has(op.request.id)) removeRequest(session, state, key);
+        }
+      }
+      if (state.present.size) acquireRequestRoute(session, input.stream);
+      projectRequestAttention(session, state);
     } catch (error) {
       log({
         report: "requests",
-        stream: input.stream,
-        session: input.session,
+        stream: report.stream,
+        session: report.session,
         error,
       });
     }
   }
   function markRequests(
-    { session }: Parameters<ReportBridge["markRequests"]>[0],
+    { session, kind }: Parameters<ReportBridge["markRequests"]>[0],
   ): { token: RequestToken } {
     const token = {} as RequestToken;
     try {
       synchronizeStart();
-      cuts.set(token, { session, generation: generation!, position });
+      cuts.set(token, { session, generation: generation!, position, kind });
     } catch (error) {
       log({ report: "markRequests", session, error });
     }
@@ -1078,11 +1359,21 @@ export function createReportBridge(
   }
   function changedAfter(
     state: RequestState,
+    key: string,
     id: string,
     token: RequestCut,
   ): boolean {
-    const hit = state.live.get(id);
-    return !!hit && hit.position > token.position && streams.has(hit.stream);
+    return [state.live.get(key), state.removed.get(id)].some(
+      function liveAfter(hit) {
+        return !!hit && hit.position > token.position &&
+          streams.has(hit.stream);
+      },
+    );
+  }
+  function pullCovers(cut: RequestCut, kind: string): boolean {
+    return (cut.kind === undefined || cut.kind === kind) &&
+      declaredRequestKinds.has(kind) &&
+      cut.position >= (requestDeclarationCuts.get(kind) ?? 0);
   }
   function applyPulledRequests(
     { session, items, token }: Parameters<
@@ -1096,19 +1387,27 @@ export function createReportBridge(
         return;
       }
       const state = requestState(session);
-      const ids = new Set(items.map(function id(fact) {
-        return fact.id;
+      const keys = new Set(items.map(function requestKey(fact) {
+        return requestViewKey(fact.kind, fact.id);
       }));
-      for (const id of state.present.keys()) {
-        if (!ids.has(id) && !changedAfter(state, id, cut)) {
-          removeRequest(session, state, id);
+      for (const [key, op] of state.present) {
+        if (!pullCovers(cut, op.op.slice(0, -".upsert".length))) continue;
+        if (!keys.has(key) && !changedAfter(state, key, op.request.id, cut)) {
+          removeRequest(session, state, key);
         }
       }
       for (const fact of items) {
-        if (!changedAfter(state, fact.id, cut)) {
+        if (!pullCovers(cut, fact.kind)) continue;
+        if (
+          !changedAfter(state, requestViewKey(fact.kind, fact.id), fact.id, cut)
+        ) {
           putRequest(session, state, fact);
         }
       }
+      if (cut.kind && pullCovers(cut, cut.kind)) {
+        state.coverage.set(cut.kind, { authority: "current" });
+      }
+      projectRequestAttention(session, state);
     } catch (error) {
       log({ report: "applyPulledRequests", session, error });
     }
@@ -1170,5 +1469,6 @@ export function createReportBridge(
     markRequests,
     applyPulledRequests,
     deliveryFor,
+    requestViews: listRequestViews,
   };
 }

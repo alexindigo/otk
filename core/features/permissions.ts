@@ -8,6 +8,7 @@ import { completionReceipt } from "./session-receipts.ts";
 import { capability as requirePort } from "./session-capability.ts";
 import type { RequestHandles } from "./request-handles.ts";
 import { replyCustody } from "./reply-custody.ts";
+import { hostsReportedReads, reportedReads } from "../reports/reads.ts";
 
 export function register(
   rpc: RpcRegistry,
@@ -15,8 +16,9 @@ export function register(
   reply?: PermissionReplyJournal,
   handles?: RequestHandles,
 ): void {
+  const reports = hostsReportedReads(harness.core);
   if (
-    !harness.capabilities.permissions && !handles?.qualified &&
+    !reports && !harness.capabilities.permissions && !handles?.qualified &&
     !handles?.instances.expandable
   ) return;
   const receipt = completionReceipt("permission-replied");
@@ -31,14 +33,22 @@ export function register(
     journal: reply,
   });
   rpc.register("permission.list", {
-    legacyCapability: "permissions",
+    legacyCapability: reports ? undefined : "permissions",
     execution: readExecution((id: string) => ({ sessionID: id })),
     params: (p) => sessionID(p)!,
     handler: async (ctx, id) => {
       const target = ctx.sessionTarget(id);
+      const retained = reportedReads(target.harness.core)?.requestViews(id);
       const owner = target.sessionAdmission;
-      const port = requirePort(target, "permissions");
-      const rows = await port.listPermissions(id, ctx.execution?.signal, true);
+      const rows = retained
+        ? retained.flatMap(function permission(op) {
+          return op.op === "permission.upsert" ? [op.request] : [];
+        })
+        : await requirePort(target, "permissions").listPermissions(
+          id,
+          ctx.execution?.signal,
+          true,
+        );
       return handles?.qualified && owner
         ? rows.filter((row) => owner.owns(row.sessionID)).map((row) => ({
           ...row,

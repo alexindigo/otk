@@ -8,14 +8,16 @@ import { capability } from "./session-capability.ts";
 import type { RequestHandles } from "./request-handles.ts";
 import { pendingRead } from "./pending-read.ts";
 import { replyCustody } from "./reply-custody.ts";
+import { hostsReportedReads, reportedReads } from "../reports/reads.ts";
 
 export function register(
   rpc: RpcRegistry,
   harness: Harness,
   handles?: RequestHandles,
 ): void {
+  const reports = hostsReportedReads(harness.core);
   if (
-    !harness.capabilities.questions && !handles?.qualified &&
+    !reports && !harness.capabilities.questions && !handles?.qualified &&
     !handles?.instances.expandable
   ) return;
   const answered = completionReceipt("question-replied"),
@@ -61,16 +63,21 @@ export function register(
     }, receipt);
   };
   rpc.register("question.list", {
-    legacyCapability: "questions",
+    legacyCapability: reports ? undefined : "questions",
     execution: readExecution((id: string) => ({ sessionID: id }), true),
     params: (p) => sessionID(p)!,
     handler: async (ctx, id) => {
       const target = ctx.sessionTarget(id);
-      const rows = await pendingRead(
-        ctx,
-        target,
-        (signal) => capability(target, "questions").listQuestions(id, signal),
-      );
+      const retained = reportedReads(target.harness.core)?.requestViews(id);
+      const rows = retained
+        ? retained.flatMap(function question(op) {
+          return op.op === "question.upsert" ? [op.request] : [];
+        })
+        : await pendingRead(
+          ctx,
+          target,
+          (signal) => capability(target, "questions").listQuestions(id, signal),
+        );
       const owner = target.sessionAdmission;
       return handles?.qualified && owner
         ? rows.filter((row) => owner.owns(row.sessionID)).map((row) => ({

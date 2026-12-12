@@ -16,7 +16,7 @@ import {
 const session = "tstv1-a" as SessionID;
 const other = "tstv1-b" as SessionID;
 
-function fixture() {
+function fixture(members: string[] = []) {
   const calls: unknown[][] = [];
   const sink = {
     connection: function connection(state, problem) {
@@ -110,6 +110,7 @@ function fixture() {
   const bridge = createReportBridge({
     sink: sink as HarnessSink,
     publication,
+    declaredMembers: () => members,
     now: function now() {
       return 10;
     },
@@ -363,7 +364,7 @@ Deno.test("native delivery is bounded by session and stream, independent of repl
 });
 
 Deno.test("a pulled list cannot remove or re-add a request changed after its cut", function testPull() {
-  const { bridge, stream, calls } = fixture();
+  const { bridge, stream, calls } = fixture(["questions.list"]);
   const ask = { kind: "question", id: "gone", questions: [] };
   bridge.requests({ stream, session, upsert: [ask] });
   const { token } = bridge.markRequests({ session });
@@ -389,7 +390,7 @@ Deno.test("a pulled list cannot remove or re-add a request changed after its cut
 });
 
 Deno.test("a pull replaces pre-cut pending requests and ignores a prior start's token", function testPullReplacement() {
-  const { bridge, stream, calls, advance } = fixture();
+  const { bridge, stream, calls, advance } = fixture(["questions.list"]);
   bridge.requests({
     stream,
     session,
@@ -551,7 +552,7 @@ Deno.test("request facts project the legacy V2 permission category and defaults"
 });
 
 Deno.test("the bridge preserves offered permission options, including unknown kinds", function testOfferedPermissionOptions() {
-  const { bridge, calls, stream } = fixture();
+  const { bridge, calls, stream } = fixture(["permissions.list"]);
   const options = [
     { id: "one", label: "Allow once", kind: "allow_once" },
     { id: "two", label: "Continue differently", kind: "vendor.future" },
@@ -579,7 +580,7 @@ Deno.test("the bridge preserves offered permission options, including unknown ki
 });
 
 Deno.test("the bridge logs missing permission options once per request", function testMissingPermissionOptionsDiagnostic() {
-  const { bridge, calls, stream } = fixture();
+  const { bridge, calls, stream } = fixture(["permissions.list"]);
   const item = { id: "req", kind: "permission" };
   bridge.requests({ stream, session, upsert: [item] });
   bridge.requests({ stream, session, remove: [item.id] });

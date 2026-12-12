@@ -38,7 +38,6 @@ import {
   messageFactToMessage,
   type ReportBridge,
   type ReportBridgeOptions,
-  requestFactToOp,
   sessionFactToMetadata,
 } from "./bridge.ts";
 import { encodeContractCheckpoint } from "./checkpoint.ts";
@@ -58,6 +57,7 @@ import {
   type Declare,
   declaredMembers,
 } from "./legacy-capabilities.ts";
+import { bindReportedReads } from "./reads.ts";
 
 export interface ContractHostOptions {
   adapter(report: ReportPort): Adapter;
@@ -262,6 +262,7 @@ export function hostContractAdapter(
   let cached:
     | { key: string; capabilities: Harness["capabilities"] }
     | undefined;
+  const requestPulls = new Map<string, Promise<void>>();
   const report: ReportPort = {
     open(value) {
       return bridge?.open(value) ?? { stream: "inactive" };
@@ -302,8 +303,60 @@ export function hostContractAdapter(
     return hostedCall(signal, operation, bridgeDeps.diagnostic);
   }
 
+  function pullRequests(
+    id: SessionID,
+    kind: "permission" | "question",
+    signal = life.signal,
+  ): Promise<void> {
+    const key = `${kind}:${id}`;
+    const pending = requestPulls.get(key);
+    if (pending) return pending;
+    const group = kind === "permission" ? "permissions" : "questions";
+    const port = adapter.capabilities?.[group];
+    const owner = bridge;
+    if (!owner || !port?.list || signal.aborted || !isDeclared(`${group}.list`)) {
+      return Promise.resolve();
+    }
+    const { token } = owner.markRequests({ session: id, kind });
+    const task = contractResult(port.list({ id }, call(signal))).then(
+      function apply({ items }) {
+        if (!signal.aborted) {
+          owner.applyPulledRequests({ session: id, token, items: [...items] });
+        }
+      },
+    ).finally(function settle() {
+      if (requestPulls.get(key) === task) requestPulls.delete(key);
+    });
+    requestPulls.set(key, task);
+    return task;
+  }
+
+  function refreshRequests(ids: readonly SessionID[]): void {
+    const signal = life.signal;
+    void (async function refresh() {
+      for (const id of new Set(ids)) {
+        if (signal.aborted) break;
+        try {
+          await Promise.all([
+            pullRequests(id, "permission", signal),
+            pullRequests(id, "question", signal),
+          ]);
+        } catch (error) {
+          if (!signal.aborted) {
+            bridgeDeps.diagnostic({
+              report: "requests-pull",
+              session: id,
+              error,
+            });
+          }
+        }
+      }
+    })();
+  }
+
   async function detach() {
     life.abort();
+    requestPulls.clear();
     try {
       if (started) {
         await contractResult(adapter.stop(
@@ -344,9 +397,16 @@ export function hostContractAdapter(
         ...bridgeDeps,
         sink: bound,
         publication,
+        declaredMembers: currentDeclaredMembers,
         startGeneration: function startGeneration() {
           return epoch;
         },
+        async readSession(id, signal) {
+          return (await contractResult(
+            adapter.sessions.get({ id }, call(signal)),
+          )).session;
+        },
+        refreshRequests,
       });
       const input = { environment: next, settings };
       placed = next;
@@ -370,6 +430,14 @@ export function hostContractAdapter(
         await adapter.capabilities?.["sessions.live"]?.hold?.({
           ids: (bound.retainedSessions ?? []) as readonly SessionID[],
         }, call());
+      }
+      if (bound.index) {
+        refreshRequests([
+          ...(bound.retainedSessions ?? []),
+          ...bound.index.snapshotEntries().map(function id(row) {
+            return row.id;
+          }),
+        ] as SessionID[]);
       }
     });
     synchronizing = pending.catch(function retainQueue() {});
@@ -406,6 +474,7 @@ export function hostContractAdapter(
       void result?.catch(function subscriptionFailed(error) {
         bridgeDeps.diagnostic({ report: "subscriptions", error });
       });
+      if (count > 0 && sink?.index) refreshRequests([id as SessionID]);
     },
     resumeTranscript(id, position) {
       return omitUndefined(publication.replay.since(id, position));
@@ -567,10 +636,12 @@ export function hostContractAdapter(
     },
   };
 
+  function currentDeclaredMembers(): string[] {
+    return declaredMembers(adapter.capabilities ?? {}, declaration);
+  }
+
   function isDeclared(member: string): boolean {
-    return declaredMembers(adapter.capabilities ?? {}, declaration).includes(
-      member,
-    );
+    return currentDeclaredMembers().includes(member);
   }
 
   function legacyCapabilitiesFor(
@@ -676,25 +747,14 @@ export function hostContractAdapter(
         declared("permissions.list") && declared("permissions.reply") && {
         permissions: {
           async listPermissions(id, signal) {
-            const session = id as SessionID;
-            const active = bridge,
-              token = active?.markRequests({ session }).token;
-            const { items } = await contractResult(
-              permissions.list!({ id: session }, call(signal)),
+            await pullRequests(id as SessionID, "permission", signal);
+            return (bridge?.requestViews(id) ?? []).flatMap(
+              function permission(op) {
+                return op.op === "permission.upsert"
+                  ? [omitUndefined(op.request)]
+                  : [];
+              },
             );
-            if (token) {
-              active?.applyPulledRequests({
-                session,
-                items: [...items],
-                token,
-              });
-            }
-            return items.flatMap(function permission(item) {
-              const op = requestFactToOp(session, item, bridgeDeps.now());
-              return op?.op === "permission.upsert"
-                ? [omitUndefined(op.request)]
-                : [];
-            });
           },
           async replyPermission(input, operation) {
             const { requestID, optionId, message: note } = input;
@@ -744,6 +804,9 @@ export function hostContractAdapter(
     return capabilities;
   }
 
+  bindReportedReads(core, function activeReports() {
+    return placed ? bridge : undefined;
+  });
   return {
     core,
     placeChanged,
