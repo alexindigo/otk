@@ -2,7 +2,7 @@
 import { tooltip } from "./tooltip.ts";
 import { choicePaint, unsettled } from "./Unsettled.tsx";
 import "./PreferenceControls.css" with { type: "text" };
-import { type Element, For, onCleanup, Show } from "solid-js";
+import { createUniqueId, type Element, For, onCleanup, Show } from "solid-js";
 import type { ActionControl, ActionOutcome } from "@otk/client";
 import {
   type PreferenceKey,
@@ -121,6 +121,7 @@ export function PreferenceSegments<T extends string>(props: {
 /** A Settings toggle reflects its published value, not the browser's intent. */
 export function SettingsToggle(props: {
   label: string;
+  note?: string;
   name?: string;
   tooltip: string;
   checked: boolean;
@@ -130,6 +131,7 @@ export function SettingsToggle(props: {
   onChange(value: boolean, restore: () => void): void;
 }): Element {
   const paint = () => unsettled(choicePaint(!!props.unsettled));
+  const id = `settings-toggle-${createUniqueId()}`;
   return (
     <label
       class={["otk-preference-toggle", paint()?.class]}
@@ -139,6 +141,8 @@ export function SettingsToggle(props: {
       <Checkbox
         name={props.name}
         role={props.role}
+        aria-labelledby={props.note ? id : undefined}
+        aria-describedby={props.note ? `${id}-note` : undefined}
         tooltip={props.tooltip}
         checked={props.checked}
         disabled={props.disabled}
@@ -150,9 +154,14 @@ export function SettingsToggle(props: {
           props.onChange(value, restore);
         }}
       />
-      <span class="otk-control-label">
+      <span class="otk-control-label" id={props.note ? id : undefined}>
         {props.label}
       </span>
+      <Show when={props.note}>
+        <span class="otk-preference-toggle-note otk-muted" id={`${id}-note`}>
+          {props.note}
+        </span>
+      </Show>
     </label>
   );
 }

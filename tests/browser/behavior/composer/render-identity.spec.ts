@@ -1054,6 +1054,23 @@ async function eventMatrix(
     }),
   );
 
+  const adapterItems = captured("adapters").at(-1)?.items ?? [];
+  // Change a saved adapter choice while Settings is closed. The running
+  // adapters stay unchanged until restart, so no transcript nodes are owned.
+  add("adapters", function adaptersFrame(i) {
+    return {
+      t: "adapters",
+      items: [...adapterItems, {
+        kind: "busy-witness-adapter",
+        label: "Render witness adapter",
+        description: "Exercises saved adapter settings.",
+        enabled: i % 2 === 0,
+        applied: false,
+        locked: false,
+      }],
+    };
+  });
+
   const expected = {
     "session.outbox": true,
     "index.patch": true,
@@ -1085,6 +1102,7 @@ async function eventMatrix(
     "frecency.patch": true,
     "projects.order": true,
     "programs": true,
+    "adapters": true,
     "execution.conflict": true,
     "signing": true,
     "signing.conflict": true,

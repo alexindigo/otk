@@ -741,6 +741,8 @@ export const registration = {
   core: 1,
   kind: "antigravity-acp",
   displayName: "Antigravity",
+  description:
+    "Starts an Antigravity agent in containers where it is installed.",
   sessionCodes: { mint: "agyv1", accept: ["agyv1"] },
   check: checkDependencies,
   create: function create(context: Context): Adapter {

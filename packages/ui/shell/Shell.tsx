@@ -114,6 +114,8 @@ import Prompt from "../components/Prompt.tsx";
 import { WaitingExecutionNotice } from "../components/ExecutionNotice.tsx";
 import { ComposerFrame } from "../components/ComposerTakeovers.tsx";
 import Settings from "../components/Settings.tsx";
+import AdapterSettings from "../features/adapter-settings.tsx";
+import { adapterInstanceStatuses, noAppliedAdapters } from "@otk/client";
 import Setup from "../components/Setup.tsx";
 import type { ThemeEngine } from "../theme/engine.ts";
 import Toasts from "../components/Toasts.tsx";
@@ -249,6 +251,15 @@ export default function Shell(
     fail: reportModelRecencyFailure,
   });
   const settings = () => navigation.state.settings;
+  function adaptersOff() {
+    return noAppliedAdapters(resources.adapterSettings(LOCAL_SIDECAR));
+  }
+  function adapterStatuses(kind: string) {
+    return adapterInstanceStatuses(
+      resources.server(LOCAL_SIDECAR)?.roster,
+      kind,
+    );
+  }
   const localSigning = resources.signing(LOCAL_SIDECAR);
   createEffect(
     () => settings() && resources.connected(LOCAL_SIDECAR),
@@ -615,6 +626,12 @@ export default function Shell(
     });
   const historyBack = historyControl("back"),
     historyForward = historyControl("forward");
+  const openAdapterSettings = commands.control("settings.open", undefined, {
+    target: { label: "Adapter settings" },
+    shown: settings,
+    unshown: "Settings did not open.",
+    recovery: "Try opening Settings again.",
+  });
   onCleanup(
     commands.register({
       id: "settings.open",
@@ -1237,6 +1254,10 @@ export default function Shell(
                                   onFollow={navigation.followMembership}
                                   taskEdit={actions.taskEdit}
                                   createOffer={navigation.createOffer}
+                                  openAdapterSettings={owner.sidecarId ===
+                                        LOCAL_SIDECAR && adaptersOff()
+                                    ? openAdapterSettings
+                                    : undefined}
                                   onCreateSession={navigation.dispatchCreate}
                                   actions={resources.taskActions(owner)}
                                 />
@@ -1397,7 +1418,19 @@ export default function Shell(
                                         <PaneHero
                                           title="Open Terminal Kit"
                                           signal="rest"
-                                          readout="Choose a project to supervise its sessions."
+                                          readout={adaptersOff()
+                                            ? "No adapter is on yet."
+                                            : "Choose a project to supervise its sessions."}
+                                          action={adaptersOff()
+                                            ? (
+                                              <ActionButton
+                                                action={openAdapterSettings}
+                                                appearance="cta-label"
+                                              >
+                                                Open Settings
+                                              </ActionButton>
+                                            )
+                                            : undefined}
                                         />
                                       </PaneState>
                                     </div>
@@ -1746,6 +1779,19 @@ export default function Shell(
                     }
                   >
                     <Settings
+                      adapters={
+                        <Show when={resources.adapterSettings(LOCAL_SIDECAR)}>
+                          {(items) => (
+                            <AdapterSettings
+                              items={items()}
+                              statuses={adapterStatuses}
+                              pending={resources.pendingAdapter}
+                              connected={resources.connected(LOCAL_SIDECAR)}
+                              set={resources.setAdapter}
+                            />
+                          )}
+                        </Show>
+                      }
                       appearance={
                         <>
                           <VisualSettings

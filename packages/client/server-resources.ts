@@ -7,6 +7,7 @@ import {
   type Signing,
 } from "./signing.ts";
 import type {
+  AdapterSetting,
   CapabilityName,
   IndexEntry,
   Preferences,
@@ -134,6 +135,9 @@ export interface ProjectSettingsSession {
   dispose(): void;
 }
 export interface ServerResources {
+  adapterSettings(id: string): readonly AdapterSetting[] | undefined;
+  pendingAdapter(kind: string): boolean | undefined;
+  setAdapter(kind: string, enabled: boolean): Promise<void>;
   providerControls(
     id: string,
     scope?: ProviderDialogTarget,
@@ -413,6 +417,44 @@ export function createServerResources(o: {
   ) => void | (() => void);
 }): ServerResources {
   const factory = o.factory ?? createState;
+  const adapters = factory({
+    servers: {} as Record<string, readonly AdapterSetting[] | undefined>,
+    pending: {} as Record<string, boolean | undefined>,
+  });
+  function adapterSettings(id: string) {
+    return adapters.state.servers[id];
+  }
+  function pendingAdapter(kind: string) {
+    return adapters.state.pending[kind];
+  }
+  async function setAdapter(kind: string, enabled: boolean) {
+    const row = adapterSettings(LOCAL_SIDECAR)?.find(function matches(item) {
+      return item.kind === kind;
+    });
+    if (
+      !row || row.locked || pendingAdapter(kind) !== undefined ||
+      !connected(LOCAL_SIDECAR)
+    ) return;
+    adapters.update(function request(draft) {
+      draft.pending[kind] = enabled;
+    });
+    try {
+      await sidecars.connection(LOCAL_SIDECAR).rpc.call("adapters.set", {
+        kind,
+        enabled,
+      });
+    } catch (cause) {
+      o.reportOperation?.(
+        operationFailure(cause, {
+          facts: { actionLabel: "Saving adapter setting" },
+        }),
+      );
+    } finally {
+      adapters.update(function settle(draft) {
+        delete draft.pending[kind];
+      });
+    }
+  }
   const shellLayout = createShellLayout({
     factory,
     storage: o.layoutStorage,
@@ -1170,6 +1212,16 @@ export function createServerResources(o: {
   );
   const receive = (id: string, frame: ServerFrame): boolean => {
     if (stopped) return false;
+    if (frame.t === "adapters") {
+      const items = frame.items;
+      adapters.update(function replace(draft) {
+        draft.servers[id] = items;
+      });
+    } else if (frame.t === "welcome") {
+      adapters.update(function reset(draft) {
+        delete draft.servers[id];
+      });
+    }
     if (frame.t === "signing" || frame.t === "welcome") {
       signing(id).receive(frame);
     }
@@ -1295,6 +1347,9 @@ export function createServerResources(o: {
       : undefined;
   }
   const api: ServerResources = {
+    adapterSettings,
+    pendingAdapter,
+    setAdapter,
     projectExecutionTarget({ sidecarId, directory }) {
       const id = projectOrder(sidecarId).slot(directory)?.id;
       const replica = programs(sidecarId);

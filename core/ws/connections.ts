@@ -337,6 +337,9 @@ export class Connections {
       ...(descriptor.profileID === undefined
         ? {}
         : { profileID: descriptor.profileID }),
+      ...(descriptor.adapterKind === undefined
+        ? {}
+        : { adapterKind: descriptor.adapterKind }),
       ...(instance.container
         ? { place: descriptor.profileID ?? descriptor.id }
         : {}),

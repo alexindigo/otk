@@ -105,16 +105,37 @@ export function placeInstanceStatuses(
   return roster?.instances.filter(function atPlace(instance) {
     return instance.place === place;
   }).map(function describe(instance) {
-    const quiet = instance.status === "unavailable";
-    const status = quiet
-      ? instance.problem?.text
-        ? `not available here (${instance.problem.text})`
-        : "not available here"
-      : instance.status;
-    return {
-      id: instance.id,
-      text: `${instance.displayName ?? instance.label}: ${status}`,
-      status: executionStatus[instance.status],
-    };
+    return describeInstanceStatus(instance);
   }) ?? [];
+}
+
+export function adapterInstanceStatuses(
+  roster: HarnessRoster | undefined,
+  kind: string,
+): PlaceInstanceStatus[] {
+  return roster?.instances.filter(function forAdapter(instance) {
+    return instance.adapterKind === kind;
+  }).map(function atPlace(instance) {
+    return describeInstanceStatus(
+      instance,
+      instance.place ? instance.label : "Host",
+    );
+  }) ?? [];
+}
+
+function describeInstanceStatus(
+  instance: HarnessInstance,
+  label = instance.displayName ?? instance.label,
+): PlaceInstanceStatus {
+  const quiet = instance.status === "unavailable";
+  const status = quiet
+    ? instance.problem?.text
+      ? `not available here (${instance.problem.text})`
+      : "not available here"
+    : instance.status;
+  return {
+    id: instance.id,
+    text: `${label}: ${status}`,
+    status: executionStatus[instance.status],
+  };
 }

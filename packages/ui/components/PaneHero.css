@@ -5,7 +5,8 @@
     "context" minmax(var(--line-prose), auto)
     "title" auto
     "signal" auto
-    "readout" auto / minmax(0, 1fr);
+    "readout" auto
+    "action" auto / minmax(0, 1fr);
   padding-inline: var(--composer-content-inset, var(--space-4));
 }
 .otk-pane-hero > * {
@@ -33,4 +34,9 @@
 }
 .otk-pane-hero-readout {
   grid-area: readout;
+}
+.otk-pane-hero > .otk-pane-hero-action {
+  grid-area: action;
+  justify-self: start;
+  margin-block-start: var(--space-3);
 }

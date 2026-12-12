@@ -33,6 +33,7 @@ export * from "./usage.ts";
 export * from "./prefs.ts";
 export * from "./preferences.ts";
 export * from "./rpc.ts";
+export * from "./adapters.ts";
 export * from "./prompt-outbox.ts";
 export * from "./prompt-ledger.ts";
 export * from "./selection-plan.ts";
