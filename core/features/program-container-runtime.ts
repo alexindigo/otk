@@ -80,6 +80,38 @@ export const unavailableContainer = (cause: unknown) =>
     },
   );
 
+// Match the Docker registration default for InstancePorts.readyTimeout
+// (packages/harness-opencode-docker/instance.ts:166-176, 763-774).
+const startServingTimeoutMs = 60_000;
+
+export async function awaitServing(
+  instance: InstanceRuntime,
+  { signal, timeoutMs }: { signal: AbortSignal; timeoutMs: number },
+): Promise<void> {
+  signal.throwIfAborted();
+  if (instance.serving) return;
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  const unsubscribe = instance.onServingChange(
+    function servingChanged(serving) {
+      if (serving) resolve();
+    },
+  );
+  const abort = () => reject(signal.reason);
+  signal.addEventListener("abort", abort, { once: true });
+  const timer = setTimeout(function servingTimedOut() {
+    reject(unavailableContainer(
+      new Error(`Container ${instance.descriptor.id} has not connected`),
+    ));
+  }, timeoutMs);
+  try {
+    await promise;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", abort);
+    unsubscribe();
+  }
+}
+
 /** A profile's identity is fixed; its recipe only changes by explicit action. */
 export class ProgramContainerRuntime {
   #profiles = new Map<string, Managed>();
@@ -528,11 +560,10 @@ export class ProgramContainerRuntime {
       await this.#life!.attach(profile.instance);
       this.#abort.signal.throwIfAborted();
       if (!profile.instance.serving) await profile.lifecycle.startContainer();
-      if (!profile.instance.serving) {
-        throw unavailableContainer(
-          new Error(`Container ${key} has not connected`),
-        );
-      }
+      await awaitServing(profile.instance, {
+        signal: this.#abort.signal,
+        timeoutMs: startServingTimeoutMs,
+      });
       return key;
     }).catch((cause) => {
       if (isCancellation(cause)) throw cause;

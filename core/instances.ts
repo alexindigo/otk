@@ -78,9 +78,19 @@ type TranscriptPort = Pick<
 
 /** One adapter lifetime, irrespective of native connect/reconnect state. */
 export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
-  container?: ContainerState;
+  #container?: ContainerState;
+  #servingListeners = new Set<(serving: boolean) => void>();
   #maintenance = false;
   #effects = new Map<string, string>();
+
+  get container(): ContainerState | undefined {
+    return this.#container;
+  }
+  set container(state: ContainerState | undefined) {
+    const wasServing = this.serving;
+    this.#container = state;
+    this.#notifyServingChange(wasServing);
+  }
 
   trackNativeEffect(owner: string, sessionID?: string): () => void {
     this.#effects.set(owner, sessionID ?? owner);
@@ -115,6 +125,15 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
         this.container.status === "running" &&
           this.connectionState === "connected");
   }
+  onServingChange(listener: (serving: boolean) => void): () => void {
+    this.#servingListeners.add(listener);
+    return () => this.#servingListeners.delete(listener);
+  }
+  #notifyServingChange(wasServing: boolean): void {
+    const serving = this.serving;
+    if (wasServing === serving) return;
+    for (const listener of this.#servingListeners) listener(serving);
+  }
   #connectionState: HarnessState = "connecting";
   #providerGeneration = randomID();
   get connectionState(): HarnessState {
@@ -122,9 +141,11 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
   }
   set connectionState(state: HarnessState) {
     if (this.#connectionState === state) return;
+    const wasServing = this.serving;
     if (this.#connectionState === "connected") this.settleTranscript();
     this.#connectionState = state;
     this.#providerGeneration = randomID();
+    this.#notifyServingChange(wasServing);
   }
   /** Dialog authority, invalidated at native connection boundaries as well as process restarts. */
   get providerGeneration(): string {
@@ -236,9 +257,11 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
   }
 
   retirePublications(): void {
+    const wasServing = this.serving;
     this.settleTranscript();
     this.#inventoryListeners.clear();
     this.#publicationLifetime.abort();
+    this.#notifyServingChange(wasServing);
   }
 
   settleTranscript(): void {
@@ -283,6 +306,7 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
       if (this.status === "starting") this.#status = "started";
     } catch (error) {
       if (this.status === "starting") {
+        const wasServing = this.serving;
         this.settleTranscript();
         this.#status = "failed";
         const reason = error instanceof FailureCause ||
@@ -300,6 +324,7 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
             ),
           },
         );
+        this.#notifyServingChange(wasServing);
       }
       throw error;
     }
