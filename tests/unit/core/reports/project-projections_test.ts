@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { assertEquals, assertObjectMatch } from "@std/assert";
+import type { NativeProjectListResult } from "@otk/contract";
+import type { ProjectSeed } from "@otk/harness";
+import { IndexStore } from "../../../../core/index/store.ts";
+import { ProjectSummaries } from "../../../../core/index/project-summaries.ts";
+import { createReportBridge } from "../../../../core/reports/bridge.ts";
+import { TranscriptPublication } from "../../../../core/transcript-publication.ts";
+
+function reportedProjects(
+  readProjects?: () => Promise<NativeProjectListResult>,
+) {
+  const summaries = new ProjectSummaries(
+    () => ({ seen: 0, finish: 0 }),
+    () => {},
+  );
+  const seeds: ProjectSeed[] = [];
+  const index = new IndexStore();
+  index.observe(function updateSummary(entry) {
+    summaries.entry(entry);
+  });
+  const publication = new TranscriptPublication({
+    replayops: 30,
+    replaybytes: 30000,
+  });
+  const bridge = createReportBridge({
+    publication,
+    now: () => 10,
+    startGeneration: () => 1,
+    diagnostic: () => {},
+    readProjects,
+    sink: {
+      index,
+      connection() {},
+      indexReset() {},
+      indexUpsert(row) {
+        index.upsertMetadata(row);
+      },
+      indexRemove() {},
+      content() {},
+      bootstrapComplete() {},
+      invalidate() {},
+      projectAuthority: (authority) => summaries.authority(authority),
+      projectSeeds(rows) {
+        seeds.push(...rows);
+        summaries.seed(rows);
+      },
+      projectMetadata: (project, origin) => summaries.metadata(project, origin),
+      projectDirectoryAuthority: (directory, authority) =>
+        summaries.directoryAuthority(
+          directory,
+          authority,
+          summaries.identity.legacyInstance,
+        ),
+    },
+  });
+  const { stream } = bridge.open({});
+  return { bridge, stream, summaries, seeds, index };
+}
+
+Deno.test("reported directory population retains exact checkout identity and known empty worktrees", function testDirectoryPopulation() {
+  const { bridge, stream, seeds, summaries, index } = reportedProjects();
+  const identity = {
+    source: "native",
+    repoID: "repo",
+    canonicalRoot: "/repo",
+    inventory: [{ directory: "/tree", kind: "worktree" as const }],
+  };
+  bridge.projects({
+    stream,
+    upsert: [{ id: "repo", name: "Repo", updated: 1, topology: "inventory" }],
+    directories: {
+      complete: { authority: "current" },
+      items: [
+        {
+          directory: "/repo",
+          sessions: 45,
+          updated: 9,
+          owners: ["repo"],
+          identity: [{ ...identity, recordedRoot: "/repo" }],
+        },
+        {
+          directory: "/tree/nested",
+          sessions: 1,
+          updated: 42,
+          owners: ["repo"],
+          identity: [{ ...identity, recordedRoot: "/tree" }],
+        },
+        {
+          directory: "/tree",
+          sessions: 0,
+          owners: ["repo"],
+          identity: [{ ...identity, recordedRoot: "/tree" }],
+        },
+        { directory: "/unassigned", sessions: 1, updated: 2, owners: [] },
+      ],
+    },
+  });
+  const byScope = new Map(seeds.map((seed) => [seed.directory, seed]));
+  const nested = byScope.get("/tree/nested")!, empty = byScope.get("/tree")!;
+  assertEquals([
+    nested.hasSessions,
+    nested.sessionCount,
+    nested.lastActivity,
+    nested.authority,
+  ], [true, 1, 42, "current"]);
+  assertEquals([empty.hasSessions, empty.sessionCount, empty.lastActivity], [
+    false,
+    0,
+    null,
+  ]);
+  assertEquals(byScope.get("/repo")?.sessionCount, 45);
+  assertEquals(
+    index.snapshotEntries().length,
+    0,
+    "startup cannot hydrate idle population",
+  );
+  const leaf = summaries.identity.leaf("/tree/nested");
+  assertEquals(leaf, "/tree");
+  assertObjectMatch(summaries.identity.topology(leaf)!, {
+    repoID: "repo",
+    canonicalRoot: "/repo",
+    leafDirectory: "/tree",
+    parentDirectory: "/repo",
+  });
+  assertEquals(summaries.identity.topology("/tree")?.leafDirectory, "/tree");
+  const root = summaries.identity.topology("/repo")!;
+  assertEquals([
+    root.repoID,
+    root.canonicalRoot,
+    root.leafDirectory,
+    root.parentDirectory,
+  ], ["repo", "/repo", "/repo", undefined]);
+  assertEquals(summaries.values.get("/unassigned")?.sessionCount, 1);
+  assertEquals(summaries.values.get("/unassigned")?.authority, "current");
+});
+
+Deno.test("rejected project metadata coalesces inventory reads and installs them as current", async function testPlacementRepair() {
+  let reads = 0;
+  const pending = Promise.withResolvers<NativeProjectListResult>();
+  const { bridge, stream, summaries } = reportedProjects(function read() {
+    reads++;
+    return pending.promise;
+  });
+  const update = {
+    stream,
+    origin: "event",
+    upsert: [{ id: "repo", name: "Renamed", updated: 2, topology: "changed" }],
+  } as const;
+  bridge.projects({ ...update, upsert: [...update.upsert] });
+  bridge.projects({ ...update, upsert: [...update.upsert] });
+  await Promise.resolve();
+  assertEquals(reads, 1);
+  pending.resolve({
+    projects: [...update.upsert],
+    directories: [{ directory: "/repo", owners: ["repo"], sessions: 1 }],
+  });
+  await pending.promise;
+  await Promise.resolve();
+  await Promise.resolve();
+  assertEquals(summaries.values.get("/repo")?.presentation?.name, "Renamed");
+  assertEquals(summaries.values.get("/repo")?.authority, "current");
+});
+
+Deno.test("rejected placement without a list invalidates only that directory", function testUnknownScope() {
+  const { bridge, stream, summaries } = reportedProjects();
+  bridge.projects({
+    stream,
+    upsert: [{ id: "repo", updated: 1, topology: "before" }],
+    directories: {
+      complete: { authority: "current" },
+      items: [
+        { directory: "/repo", owners: ["repo"], sessions: 1 },
+        { directory: "/other", owners: [], sessions: 1 },
+      ],
+    },
+  });
+  bridge.projects({
+    stream,
+    origin: "edit",
+    upsert: [{ id: "repo", updated: 2, topology: "after" }],
+  });
+  assertEquals(summaries.values.get("/repo")?.authority, "unknown");
+  assertEquals(summaries.values.get("/other")?.authority, "current");
+});
+
+Deno.test("a rejected project edit marks a shared directory unknown without branding its other owner", function testSharedDirectoryAuthority() {
+  const { bridge, stream, summaries } = reportedProjects();
+  bridge.projects({
+    stream,
+    directories: {
+      complete: { authority: "current" },
+      items: [
+        { directory: "/shared", owners: ["a", "b"], sessions: 2 },
+        { directory: "/unrelated", owners: [], sessions: 1 },
+      ],
+    },
+  });
+  assertEquals(summaries.values.get("/shared")?.presentation, undefined);
+  bridge.projects({
+    stream,
+    origin: "edit",
+    upsert: [{ id: "a", name: "A", updated: 2, topology: "new" }],
+  });
+  assertEquals(summaries.values.get("/shared")?.authority, "unknown");
+  assertEquals(summaries.values.get("/shared")?.sessionCount, 2);
+  assertEquals(summaries.values.get("/unrelated")?.authority, "current");
+});
