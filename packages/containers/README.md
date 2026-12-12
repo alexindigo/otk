@@ -1,4 +1,4 @@
-# @otk/harness-opencode-docker
+# @otk/containers
 
 Owns one rootless Podman container around the stock OpenCode V2 harness. OTK
 starts it, waits for authenticated readiness, supplies the stock adapter with a

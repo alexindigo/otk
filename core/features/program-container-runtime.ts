@@ -82,7 +82,7 @@ export const unavailableContainer = (cause: unknown) =>
   );
 
 // Match the Docker registration default for InstancePorts.readyTimeout
-// (packages/harness-opencode-docker/instance.ts:166-176, 763-774).
+// (packages/containers/instance.ts:166-176, 763-774).
 const startServingTimeoutMs = 60_000;
 
 export async function awaitServing(

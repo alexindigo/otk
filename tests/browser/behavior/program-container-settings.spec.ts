@@ -423,7 +423,7 @@ realContainerTest?.(
     info.setTimeout(240_000);
 
     // The Node browser suite does not import product implementation. Match the
-    // exact image and OpenCode pins in harness-opencode-docker/templates.ts;
+    // exact image and OpenCode pins in packages/containers/templates.ts;
     // omit Claude, and bind the actual checkout at its own absolute path.
     const template = "project-path-witness";
     const containerVersion = "2.2.6";

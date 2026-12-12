@@ -165,11 +165,11 @@ recovery** and OTK leaves it untouched.
 The shipped Docker template uses Debian, OpenCode 2.2.6 and Claude Code.
 Settings lists templates without editing them. Add TOML files to
 `$XDG_CONFIG_HOME/otk/templates/` (or `~/.config/otk/templates/`). See the
-[template example and fields](packages/harness-opencode-docker/README.md).
-Workspaces and shared config are live, read-write directories at the same paths
-in and out of the container. The private container home keeps native data and
-logins separate. The terminal panel opens host shells by default and also offers
-**New terminal in container**.
+[template example and fields](packages/containers/README.md). Workspaces and
+shared config are live, read-write directories at the same paths in and out of
+the container. The private container home keeps native data and logins separate.
+The terminal panel opens host shells by default and also offers **New terminal
+in container**.
 
 Use **Settings > Providers** on an OpenCode V2 server to connect a provider,
 sign into an MCP server, or manage saved accounts. Credentials stay in the

@@ -9,7 +9,7 @@ import {
   type DockerProfile,
   runPodman,
   SHIPPED_TEMPLATE,
-} from "@otk/harness-opencode-docker";
+} from "@otk/containers";
 import {
   opencodeV2ReadCodecs,
   OpencodeV2ServerAdapter,
