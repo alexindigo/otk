@@ -160,6 +160,7 @@ export function bindInstanceDigests(
       instance.publicationSignal,
     ]);
     let unsubscribe: (() => void) | undefined;
+    let replaying = false;
     const keys = new Set<string>();
     const entry: InboxReplay = {
       signal: replaySignal,
@@ -194,11 +195,14 @@ export function bindInstanceDigests(
     }
     function release() {
       // Completion may race retained reads already in flight for this view.
-      if (entry.reads || replaySignal.aborted) return;
+      if (entry.reads || replaying || replaySignal.aborted) return;
       if (!keys.size) return cleanup();
       if (instance.initialInventoryPending) return;
+      if (!instance.serving) return cleanup();
       // Bootstrap and the socket baseline never join the native replay.
+      replaying = true;
       void Promise.resolve().then(replay).catch((error) => {
+        keys.clear();
         if (!replaySignal.aborted && !isCancellation(error)) {
           diagnostic(
             "warn",
@@ -206,12 +210,17 @@ export function bindInstanceDigests(
             error,
           );
         }
-      }).finally(cleanup);
+      }).finally(() => {
+        replaying = false;
+        release();
+      });
     }
     if (!replaySignal.aborted) {
       views.set(request, entry);
       replaySignal.addEventListener("abort", cleanup, { once: true });
-      unsubscribe = instance.onInitialInventoryComplete(release);
+      if (instance.initialInventoryPending) {
+        unsubscribe = instance.onInitialInventoryComplete(release);
+      }
     }
     return entry;
   }
@@ -219,9 +228,10 @@ export function bindInstanceDigests(
     instance: InstanceRuntime,
     keys: readonly string[],
     requestSignal?: AbortSignal,
+    mode?: "view",
   ): Promise<void> {
     const bridge = instance.digest?.bridge;
-    if (!instance.initialInventoryPending || !bridge) {
+    if (!bridge || (mode !== "view" && !instance.initialInventoryPending)) {
       return instance.harness.core.hydrate?.(keys, requestSignal);
     }
     const entry = inboxReplay(instance, bridge, requestSignal ?? signal);
@@ -266,7 +276,11 @@ export function bindInstanceDigests(
     },
     owner,
     attention: (id: string) => digestFor(id)?.attention(id),
-    async hydrate(ids: readonly string[], signal?: AbortSignal) {
+    async hydrate(
+      ids: readonly string[],
+      signal?: AbortSignal,
+      mode?: "view",
+    ) {
       const groups = new Map<InstanceRuntime, string[]>();
       for (const id of ids) {
         const key = owner(id);
@@ -279,7 +293,7 @@ export function bindInstanceDigests(
       await Promise.all(
         [...groups].map(async ([instance, keys]) => {
           try {
-            await hydrateInboxOwner(instance, keys, signal);
+            await hydrateInboxOwner(instance, keys, signal, mode);
           } catch (error) {
             // A failed worker cannot discard the other owners' inbox state.
             if (instances.size === 1 || signal?.aborted) throw error;
