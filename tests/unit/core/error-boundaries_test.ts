@@ -76,7 +76,7 @@ test("permission reply validates original literals before capability or journal 
           : undefined,
       );
       for (
-        const reply of [
+        const optionId of [
           ["once"],
           ["always"],
           ["reject"],
@@ -91,22 +91,22 @@ test("permission reply validates original literals before capability or journal 
             rpc.dispatch("permission.reply", {
               sessionID: "tstv1-s",
               requestID: "r",
-              reply,
+              optionId,
             }),
           HarnessError,
           "Invalid permission reply",
         );
       }
       assertEquals(received, []);
-      for (const reply of ["once", "always", "reject"]) {
+      for (const optionId of ["once", "always", "reject"]) {
         await rpc.dispatch("permission.reply", {
           sessionID: "tstv1-s",
           requestID: "r",
-          reply,
+          optionId,
         });
       }
       assertEquals(
-        received.map((value) => value.reply),
+        received.map((value) => value.optionId),
         ["once", "always", "reject"],
       );
       received.length = 0;

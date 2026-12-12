@@ -275,7 +275,7 @@ test("attention.delivered-native-helpers-stay-clear-after-sidecar-restart", {
     await state.product("permission.reply", {
       sessionID: pending.id,
       requestID: permissionID,
-      reply: "once",
+      optionId: "once",
     });
     await expect.poll(async () =>
       JSON.stringify(

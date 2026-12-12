@@ -32,7 +32,7 @@ for (const kind of ["permission", "question", "form"] as const) {
         ? rpc.start("permission.reply", {
           sessionID,
           requestID: "native-request",
-          reply: "once",
+          optionId: "once",
         }, options)
         : kind === "question"
         ? rpc.start("question.reply", {
@@ -58,7 +58,7 @@ for (const kind of ["permission", "question", "form"] as const) {
             ? rpc.call("permission.reply", {
               sessionID,
               requestID: "native-request",
-              reply: "reject",
+              optionId: "reject",
             }, otherView)
             : kind === "question"
             ? rpc.call("question.reply", {
@@ -116,7 +116,7 @@ Deno.test("new local failure stays visible without settling older owned work", (
     const operation = rpc.start("permission.reply", {
       sessionID,
       requestID: "pending-request",
-      reply: "once",
+      optionId: "once",
     });
     owner.fail(
       new RequestFailure({

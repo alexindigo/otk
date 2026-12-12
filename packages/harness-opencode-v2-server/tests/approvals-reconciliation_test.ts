@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { standardPermissionOptions } from "../../../tests/fixtures/permission-options.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { assertEquals, assertRejects } from "@std/assert";
 import { OtkDb, permissionMigrations, PermissionStore } from "@otk/store";
@@ -97,6 +98,7 @@ test("proven undispatched retries back off, survive snapshots and stop after thr
     time: 1,
     patterns: ["file.ts"],
     alwaysPatterns: [],
+    options: standardPermissionOptions,
     detail: { kind: "generic", summary: "file.ts" },
   };
   const times: number[] = [];
@@ -157,6 +159,7 @@ test("startup pending permission waits for native readiness and is answered exac
     time: 1,
     patterns: ["file.ts"],
     alwaysPatterns: [],
+    options: standardPermissionOptions,
     detail: { kind: "generic", summary: "file.ts" },
   };
   let ready = false, attempts = 0, lists = 0;
@@ -219,6 +222,7 @@ test("unavailable auto replies retry only after connection readiness; real refus
     time: 1,
     patterns: ["file.ts"],
     alwaysPatterns: [],
+    options: standardPermissionOptions,
     detail: { kind: "generic", summary: "file.ts" },
   };
   let attempts = 0;
@@ -293,6 +297,7 @@ test("uncertain automatic delivery is never retried after reconnect", async () =
     time: 1,
     patterns: ["file.ts"],
     alwaysPatterns: [],
+    options: standardPermissionOptions,
     detail: { kind: "generic", summary: "file.ts" },
   };
   let attempts = 0;
@@ -345,6 +350,7 @@ test("automatic refusal is attempted once per identity across changed details, a
     time: 1,
     patterns: ["printf exact"],
     alwaysPatterns: [],
+    options: standardPermissionOptions,
     detail: { kind: "bash", command: "printf exact" },
   };
   let attempts = 0, lists = 0, present = true;

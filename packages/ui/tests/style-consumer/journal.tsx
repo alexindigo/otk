@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { standardPermissionOptions } from "../../../../tests/fixtures/permission-options.ts";
 import type { PermissionRequest } from "@otk/protocol";
 import PermissionSummary from "../../components/PermissionSummary.tsx";
 import PermissionActivity from "../../components/PermissionActivity.tsx";
@@ -10,6 +11,7 @@ const request: PermissionRequest = {
   time: 1720000000000,
   patterns: ["src/*", "tests/*"],
   alwaysPatterns: [],
+  options: standardPermissionOptions,
   detail: {
     kind: "edit",
     files: [{

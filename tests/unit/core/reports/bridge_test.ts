@@ -524,6 +524,7 @@ Deno.test("request facts project the legacy V2 permission category and defaults"
         title: "bash",
         patterns: ["echo hello"],
         alwaysPatterns: [],
+        options: [],
         detail: { kind: "bash", command: "echo hello" },
         time: 9,
         toolCall: undefined,
@@ -543,6 +544,67 @@ Deno.test("request facts project the legacy V2 permission category and defaults"
   assertEquals(
     requestFactToOp(session, { id: "u", kind: "vendor.future" }, 9),
     undefined,
+  );
+});
+
+Deno.test("the bridge preserves offered permission options, including unknown kinds", function testOfferedPermissionOptions() {
+  const { bridge, calls, stream } = fixture();
+  const options = [
+    { id: "one", label: "Allow once", kind: "allow_once" },
+    { id: "two", label: "Continue differently", kind: "vendor.future" },
+  ];
+  bridge.requests({
+    stream,
+    session,
+    upsert: [{ id: "req", kind: "permission", options }],
+  });
+  assertEquals(calls, [["publish", session, {
+    op: "permission.upsert",
+    request: {
+      id: "req",
+      sessionID: session,
+      kind: "generic",
+      title: "generic",
+      toolCall: undefined,
+      patterns: [],
+      alwaysPatterns: [],
+      options,
+      detail: { kind: "generic", summary: "generic" },
+      time: 10,
+    },
+  }]]);
+});
+
+Deno.test("the bridge logs missing permission options once per request", function testMissingPermissionOptionsDiagnostic() {
+  const { bridge, calls, stream } = fixture();
+  const item = { id: "req", kind: "permission" };
+  bridge.requests({ stream, session, upsert: [item] });
+  bridge.requests({ stream, session, remove: [item.id] });
+  const { token } = bridge.markRequests({ session });
+  bridge.applyPulledRequests({ session, items: [item], token });
+  bridge.requests({
+    stream,
+    session,
+    upsert: [{ ...item, id: "different" }],
+  });
+  assertEquals(
+    calls.filter(function isDiagnostic([label]) {
+      return label === "diagnostic";
+    }),
+    [
+      ["diagnostic", {
+        report: "requests",
+        session,
+        requestID: "req",
+        message: "permission request without options",
+      }],
+      ["diagnostic", {
+        report: "requests",
+        session,
+        requestID: "different",
+        message: "permission request without options",
+      }],
+    ],
   );
 });
 
