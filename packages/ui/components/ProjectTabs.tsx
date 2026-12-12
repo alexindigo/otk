@@ -25,6 +25,8 @@ import {
   Show,
 } from "solid-js";
 import TitleEditor, { TitleFeedback, TitleLabel } from "./TitleEditor.tsx";
+import Menu from "./surface/Menu.tsx";
+import MenuItem from "./surface/MenuItem.tsx";
 import type {
   ContentSession,
   InboxSnapshot,
@@ -663,17 +665,53 @@ export default function ProjectTabs(props: {
         <div class="otk-crumb-primary">
           <Show when={!discoveredSelected() && props.createOffer()}>
             {(offer) => (
-              <ActionButton
-                class="otk-icon-button otk-new-session"
-                label={offer().label}
-                tooltip={hints.title("session.new", offer().label)}
-                action={action(() => props.onCreateSession(offer().intent))}
-                onFeedback={taskNavigation().pending
-                  ? (outcome) => report(outcome.feedback)
-                  : undefined}
+              <Show
+                when={offer().adapters}
+                fallback={
+                  <ActionButton
+                    class="otk-icon-button otk-new-session"
+                    label={offer().label}
+                    tooltip={hints.title("session.new", offer().label)}
+                    action={action(() => props.onCreateSession(offer().intent))}
+                    onFeedback={taskNavigation().pending
+                      ? (outcome) => report(outcome.feedback)
+                      : undefined}
+                  >
+                    <PlusIcon />
+                  </ActionButton>
+                }
               >
-                <PlusIcon />
-              </ActionButton>
+                <Menu
+                  label="New session"
+                  title="New session"
+                  triggerLabel={offer().label}
+                  triggerClass="otk-icon-button otk-new-session"
+                  trigger={<PlusIcon />}
+                  dismissOnAction
+                >
+                  <For
+                    each={offer().adapters}
+                    keyed={function adapterID(choice) {
+                      return choice.instance;
+                    }}
+                  >
+                    {function adapter(choice) {
+                      return (
+                        <MenuItem
+                          kind="plain"
+                          label={choice().label}
+                          action={action(function chooseAdapter() {
+                            return props.onCreateSession({
+                              ...offer().intent,
+                              instance: choice().instance,
+                            });
+                          })}
+                        />
+                      );
+                    }}
+                  </For>
+                </Menu>
+              </Show>
             )}
           </Show>
           <Show
