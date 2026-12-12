@@ -1,0 +1,14 @@
+{
+  "primary": {
+    "displayName": "OpenCode",
+    "menuLabel": "New session (OpenCode)"
+  },
+  "secondary": {
+    "package": "@otk/harness-antigravity-acp",
+    "kind": "antigravity-acp",
+    "displayName": "Antigravity",
+    "menuLabel": "New session (Antigravity)",
+    "executable": "agy",
+    "missingDependency": "agy is not installed here."
+  }
+}

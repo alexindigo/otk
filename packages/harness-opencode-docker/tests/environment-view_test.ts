@@ -14,7 +14,7 @@ const decoder = new TextDecoder();
 const pgid = 42;
 const call = { signal: new AbortController().signal };
 
-function fixture() {
+function fixture(missing = 1) {
   const output = Promise.withResolvers<Deno.CommandStatus>();
   const input: unknown[] = [];
   const runs: (readonly string[])[] = [];
@@ -36,7 +36,7 @@ function fixture() {
         ? "/home/test\n"
         : "";
       return Promise.resolve({
-        code: stdout || args.includes(processSignaller) ? 0 : 1,
+        code: stdout || args.includes(processSignaller) ? 0 : missing,
         stdout,
         stderr: "",
       });
@@ -94,6 +94,14 @@ function fixture() {
     spawns,
   };
 }
+
+Deno.test("dash command lookup reports a missing executable without treating other exec failures as missing", async function dashWhich() {
+  const process = fixture(127).view().facets.process!;
+  assertEquals(await process.which({ name: "missing" }, call), {});
+  await assertRejects(function missingLookupProgram() {
+    return process.env({ name: "X" }, call);
+  });
+});
 
 Deno.test("container view has epoch/home and uses argv for lookups and stdin for exec input", async function environmentArgv() {
   const f = fixture();

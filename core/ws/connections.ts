@@ -329,6 +329,12 @@ export class Connections {
     return {
       id: descriptor.id,
       label: instanceLabel(descriptor),
+      ...(descriptor.displayName === undefined
+        ? {}
+        : { displayName: descriptor.displayName }),
+      ...(descriptor.profileID === undefined
+        ? {}
+        : { profileID: descriptor.profileID }),
       kind: descriptor.kind,
       version: harness.core.version,
       status: !instance.container || instance.container.status === "running"

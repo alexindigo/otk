@@ -19,6 +19,8 @@ import {
   PluginStore,
   Prefs,
   prefsMigrations,
+  profileInstancesMigrations,
+  ProfileInstancesStore,
   programsMigrations,
   ProgramStore,
   Projects,
@@ -123,6 +125,8 @@ import { PlacementResolver } from "./core/placement.ts";
 import { unavailableContainer } from "./core/features/program-container-runtime.ts";
 import type { StartupPhase } from "./core/startup-phases.ts";
 
+export type { ProfileInstancesStore };
+
 /** Read startup policy before selecting a backend; release before serving opens storage. */
 export function readProgramContainer(cfg: ServiceConfig, program: string) {
   const store = new OtkDb(cfg.state.path, [programsMigrations], cfg.storage);
@@ -147,6 +151,7 @@ export async function startApplication(
     sources?: readonly FrameSource[];
     environment?: Readonly<Record<string, string>>;
     programContainers?: ProgramContainerRuntime;
+    bindProfileInstances?: (instances: ProfileInstancesStore) => void;
     phase?: StartupPhase;
     signingBroker?: (broker: SigningBroker) => Promise<void>;
   } = {},
@@ -177,6 +182,7 @@ export async function startApplication(
       frecencyMigrations,
       projectsMigrations,
       programsMigrations,
+      profileInstancesMigrations,
       checkoutsMigrations,
       signingMigrations,
       tasksMigrations,
@@ -198,6 +204,7 @@ export async function startApplication(
       diagnostic: (message) => diagnostic("info", message),
     });
     options.phase?.("otk-store-open-migrated");
+    options.bindProfileInstances?.(new ProfileInstancesStore(store));
     const index = options.index ?? new IndexStore();
     const ownership = new OwnershipMap(new SessionOwners(store), diagnostic);
     const heldTranscripts = new HeldTranscriptWindow(

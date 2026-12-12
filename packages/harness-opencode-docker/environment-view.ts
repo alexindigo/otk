@@ -204,13 +204,14 @@ export function containerEnvironmentView({
   async function readValue(
     args: string[],
     call: Call,
+    notFound = 1,
   ): Promise<string | undefined> {
     active(call);
     const result = await runner.run(execArgs(container, args), {
       signal: call.signal,
     });
     active(call);
-    if (result.code === 1) return undefined;
+    if (result.code === 1 || result.code === notFound) return undefined;
     if (result.code !== 0) {
       throw unavailable(
         "process-lookup",
@@ -224,6 +225,7 @@ export function containerEnvironmentView({
     const path = await readValue(
       ["sh", "-c", 'command -v "$1"', "sh", name],
       call,
+      127, // Debian's dash returns 127 for an unresolved command name.
     );
     return path ? { path } : {};
   }

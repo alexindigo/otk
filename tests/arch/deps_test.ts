@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import composition from "../fixtures/adapter-composition.json" with {
+  type: "json",
+};
 import { assert, assertEquals } from "@std/assert";
 import { dependencySpecifiers, Source, sourceInventory } from "./analysis.ts";
 import { dependencyBypasses } from "./bypasses.ts";
@@ -1020,8 +1023,10 @@ Deno.test("final application entries compose public kit modules and keep reflect
   );
   assertEquals(
     imports(await read("main.ts")).filter((name) => name?.startsWith("@otk/")),
-    // V0 adds a second selected native adapter; application remains the root.
+    // composition list (contract P7(a))
     [
+      composition.secondary.package,
+      "@otk/contract",
       "@otk/harness-opencode-v1",
       "@otk/harness-opencode-v2-server",
       "@otk/harness-opencode-docker",
