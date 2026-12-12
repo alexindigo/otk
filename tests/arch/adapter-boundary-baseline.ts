@@ -19,7 +19,8 @@ export const adapterBoundaryBaseline: readonly BaselineEntry[] = [
   { path: "core/terminals/daemon.ts", rule: "name", count: 3 },
   { path: "harness-selection.ts", rule: "import", count: 3 },
   { path: "harness-selection.ts", rule: "name", count: 34 },
-  { path: "main.ts", rule: "import", count: 3 },
+  // composition list (contract P7(a))
+  { path: "main.ts", rule: "import", count: 4 },
   { path: "main.ts", rule: "name", count: 40 },
   { path: "packages/client/discovery.ts", rule: "name", count: 3 },
   { path: "packages/client/execution-owner.ts", rule: "name", count: 1 },

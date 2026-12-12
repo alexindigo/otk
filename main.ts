@@ -8,7 +8,14 @@ import {
   isCancellation,
   type ServiceConfig,
 } from "./core/mod.ts";
-import { readProgramContainer, startApplication } from "./application.ts";
+import {
+  type ProfileInstancesStore,
+  readProgramContainer,
+  startApplication,
+} from "./application.ts";
+import { registration as containerAdapter } from "@otk/harness-antigravity-acp";
+import type { InstanceID } from "@otk/contract";
+import { hostContractAdapter } from "./core/reports/host.ts";
 import {
   OpencodeV1Adapter,
   opencodeV1ReadCodecs,
@@ -54,6 +61,7 @@ import {
 } from "@otk/harness-opencode-docker";
 import {
   type ExecutionScope,
+  instanceLabel,
   OperationFailure,
   OTHER_CONTAINER_PROGRAM,
   type ProgramTemplate,
@@ -226,12 +234,24 @@ export async function start(
   phase?.("harness-selected");
   const instance = describeInstance(cfg, selected, env);
   const index = new IndexStore(diagnostics?.section);
-  let instances: InstanceRegistry<InstanceDescriptor>;
+  type ProfileAdapterDescriptor = {
+    id: string;
+    kind: typeof containerAdapter.kind;
+    label: string;
+    displayName: string;
+    profileID: string;
+    upgradeOwner: null;
+  };
+  let instances: InstanceRegistry<
+    InstanceDescriptor | ProfileAdapterDescriptor
+  >;
+  let profileInstances: ProfileInstancesStore;
   let signing: SigningBroker;
   let signingUid: number;
   function bindProfile(profile: DockerProfile, recorded = false) {
     const descriptor = describeContainer(cfg.state.path, profile, env);
     const { digest, makeInner, transcript } = v2(descriptor);
+    let hosted: ReturnType<typeof hostContractAdapter> | undefined;
     const lifecycle = createDockerHarness({
       config: descriptor.docker,
       statePath: cfg.state.path,
@@ -278,14 +298,76 @@ export async function start(
         },
       },
       log: (level, message) => diagnostic(level, message),
-      status: (status, cause) =>
-        programContainers.publishStatus(descriptor.id, status, cause),
+      status(status, cause) {
+        programContainers.publishStatus(descriptor.id, status, cause);
+        void hosted?.placeChanged().catch(function failed(error) {
+          operationDiagnostic(
+            diagnostic,
+            "instance.attach",
+            crypto.randomUUID(),
+            error,
+          );
+        });
+      },
     });
     const scope: ExecutionScope = profile.owner.kind === "other"
       ? { kind: "other", id: OTHER_CONTAINER_PROGRAM }
       : profile.owner;
+    const instance = instances.add(descriptor, lifecycle, digest, transcript);
+    const additional = [];
+    if (!cfg.adapters.disabled.includes(containerAdapter.kind)) {
+      const id = profileInstances.instanceFor(
+        profile.key,
+        containerAdapter.kind,
+      );
+      const publication = new TranscriptPublication(cfg.messages);
+      hosted = hostContractAdapter({
+        registration: containerAdapter,
+        environment: function environment() {
+          return lifecycle.environmentView(id);
+        },
+        settings: {},
+        publication,
+        adapter(report) {
+          return containerAdapter.create({
+            instanceID: id as InstanceID,
+            report,
+            log({ text }) {
+              diagnostic("info", text);
+            },
+          });
+        },
+        bridgeDeps: {
+          now: Date.now,
+          diagnostic({ report, error }) {
+            operationDiagnostic(
+              diagnostic,
+              `instance.report (${report})`,
+              crypto.randomUUID(),
+              error,
+            );
+          },
+        },
+      });
+      additional.push(instances.add(
+        {
+          id,
+          kind: containerAdapter.kind,
+          label: `${
+            instanceLabel(descriptor)
+          }: ${containerAdapter.displayName}`,
+          displayName: containerAdapter.displayName,
+          profileID: profile.key,
+          upgradeOwner: null,
+        },
+        hosted,
+        undefined,
+        publication,
+      ));
+    }
     return programContainers.add({
-      instance: instances.add(descriptor, lifecycle, digest, transcript),
+      instance,
+      additional,
       lifecycle,
       scope,
       generation: profile.generation,
@@ -430,7 +512,9 @@ export async function start(
         digest.bridge,
         diagnostic,
       );
-      instances = new InstanceRegistry<InstanceDescriptor>(
+      instances = new InstanceRegistry<
+        InstanceDescriptor | ProfileAdapterDescriptor
+      >(
         instance,
         backend,
         digest,
@@ -441,7 +525,9 @@ export async function start(
     })()
     : (() => {
       const { digest, makeInner, transcript } = v2(instance);
-      instances = new InstanceRegistry<InstanceDescriptor>(
+      instances = new InstanceRegistry<
+        InstanceDescriptor | ProfileAdapterDescriptor
+      >(
         instance,
         makeInner(),
         digest,
@@ -510,14 +596,6 @@ export async function start(
   } catch (error) {
     programContainers.legacyNeedsRecovery(error);
   }
-  for (const profile of recorded) {
-    try {
-      bindProfile(profile, true);
-    } catch (error) {
-      invalid(profile.key, error);
-    }
-  }
-  programContainers.projectLegacyFailure(instances!);
   phase?.("instances-discovered");
   return await startApplication(
     cfg,
@@ -525,6 +603,17 @@ export async function start(
     fromFileUrl(new URL("./web/dist/", import.meta.url)),
     {
       programContainers,
+      bindProfileInstances(store) {
+        profileInstances = store;
+        for (const profile of recorded) {
+          try {
+            bindProfile(profile, true);
+          } catch (error) {
+            invalid(profile.key, error);
+          }
+        }
+        programContainers.projectLegacyFailure(instances);
+      },
       upgrades,
       index,
       diagnostics: diagnostics?.section,

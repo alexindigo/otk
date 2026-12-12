@@ -48,9 +48,9 @@ import { buildMessagePage } from "./message-page.ts";
 export interface ContractHostOptions {
   adapter(report: ReportPort): Adapter;
   registration: Pick<Registration, "kind" | "check">;
-  environment: EnvironmentView;
+  environment: EnvironmentView | (() => EnvironmentView | undefined);
   settings: Settings;
-  sink: HarnessSink;
+  sink?: HarnessSink;
   publication: TranscriptIngress;
   bridgeDeps: Pick<ReportBridgeOptions, "now" | "diagnostic">;
 }
@@ -226,14 +226,18 @@ function modelCatalog({ items, defaults }: SessionModelsResult): ModelCatalog {
 }
 
 /** Present one contract instance to the current harness consumer. */
-export function hostContractAdapter(options: ContractHostOptions): Harness {
+export function hostContractAdapter(
+  options: ContractHostOptions,
+): Harness & { placeChanged(): Promise<void> } {
   const { environment, settings, registration, publication, bridgeDeps } =
     options;
-  const input = { environment, settings };
   let generation = crypto.randomUUID(), epoch = 0, runtimeVersion = "unknown";
   let life = new AbortController();
   let bridge: ReportBridge | undefined;
   let started = false;
+  let sink = options.sink;
+  let placed: EnvironmentView | undefined;
+  let synchronizing = Promise.resolve();
   const report: ReportPort = {
     open(value) {
       return bridge?.open(value) ?? { stream: "inactive" };
@@ -267,23 +271,52 @@ export function hostContractAdapter(options: ContractHostOptions): Harness {
     return hostedCall(signal, operation, bridgeDeps.diagnostic);
   }
 
-  const core: HarnessCore = {
-    kind: registration.kind,
-    get version() {
-      return runtimeVersion;
-    },
-    async start(sink = options.sink) {
+  async function detach() {
+    life.abort();
+    try {
+      if (started) {
+        await contractResult(adapter.stop(
+          { intent: "detach" },
+          hostedCall(
+            new AbortController().signal,
+            undefined,
+            bridgeDeps.diagnostic,
+          ),
+        ));
+      }
+    } finally {
+      started = false;
+      placed = undefined;
+      epoch++;
+    }
+  }
+
+  function placeChanged(): Promise<void> {
+    const pending = synchronizing.then(async function synchronize() {
+      const bound = sink;
+      if (!bound) return;
+      const next = typeof environment === "function"
+        ? environment()
+        : environment;
+      if (next?.id === placed?.id && next?.epoch === placed?.epoch) return;
+      if (placed) await detach();
+      if (!next || sink !== bound) {
+        bound.connection("reconnecting");
+        return;
+      }
       life = new AbortController();
       generation = crypto.randomUUID();
       epoch++;
       bridge ??= createReportBridge({
         ...bridgeDeps,
-        sink,
+        sink: bound,
         publication,
         startGeneration: function startGeneration() {
           return epoch;
         },
       });
+      const input = { environment: next, settings };
+      placed = next;
       const outcome = await registration.check?.(input, call());
       if (outcome && outcome.state !== "present") {
         const missing = outcome.state === "missing";
@@ -300,30 +333,28 @@ export function hostContractAdapter(options: ContractHostOptions): Harness {
       }
       await contractResult(adapter.start(input, call()));
       started = true;
-      const live = adapter.capabilities?.["sessions.live"];
-      await live?.hold?.({
-        ids: (sink.retainedSessions ?? []) as readonly SessionID[],
+      await adapter.capabilities?.["sessions.live"]?.hold?.({
+        ids: (bound.retainedSessions ?? []) as readonly SessionID[],
       }, call());
+    });
+    synchronizing = pending.catch(function retainQueue() {});
+    return pending;
+  }
+
+  const core: HarnessCore = {
+    kind: registration.kind,
+    get version() {
+      return runtimeVersion;
+    },
+    start(target = options.sink) {
+      sink = target;
+      return placeChanged();
     },
     async stop() {
+      sink = undefined;
       life.abort();
-      try {
-        if (started) {
-          await contractResult(
-            adapter.stop(
-              { intent: "detach" },
-              hostedCall(
-                new AbortController().signal,
-                undefined,
-                bridgeDeps.diagnostic,
-              ),
-            ),
-          );
-        }
-      } finally {
-        started = false;
-        epoch++;
-      }
+      await synchronizing;
+      await detach();
     },
     subscriptions(id, count) {
       publication.subscriptions(id, count);
@@ -477,6 +508,7 @@ export function hostContractAdapter(options: ContractHostOptions): Harness {
 
   return {
     core,
+    placeChanged,
     get capabilities(): Harness["capabilities"] {
       const { prompt, permissions, "catalogs.session": catalog } =
         adapter.capabilities ?? {};

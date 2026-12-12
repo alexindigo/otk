@@ -26,7 +26,7 @@ export {
   type PathOverride,
 } from "./path-overrides.ts";
 export { SHIPPED_TEMPLATE } from "./templates.ts";
-export { createDockerHarness } from "./harness.ts";
+export { createDockerHarness, dockerDisplayName } from "./harness.ts";
 export type { DockerLifecycle } from "./harness.ts";
 export { NeedsRecovery, recordedDockerConfig } from "./snapshot.ts";
 export { dockerPaths } from "./instance.ts";
