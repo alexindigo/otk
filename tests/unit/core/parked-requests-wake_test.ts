@@ -538,3 +538,99 @@ test("a session's native ordering permission is visible while another effect hol
     await coordinator.stop();
   }
 });
+
+async function assertSessionEffectSettlement() {
+  const sessionID = "tstv1-session";
+  const messageID = ascendingID("msg");
+  const releaseNative = Promise.withResolvers<void>();
+  const harness = stub({
+    prompt: {
+      async prompt() {
+        await releaseNative.promise;
+        return { messageID, state: "queued" };
+      },
+      abort: () => Promise.resolve(),
+    },
+  });
+  const { registry, coordinator, request, events, close } = await setup(
+    harness,
+  );
+  const signal = new AbortController().signal;
+  const releaseFirst = Promise.withResolvers<void>();
+  const releaseLast = Promise.withResolvers<void>();
+  const firstStarted = Promise.withResolvers<void>();
+  const lastStarted = Promise.withResolvers<void>();
+  const settlements: { principal: string; id: string; pending: boolean }[] = [];
+  function recordSettlement(principal: string, id: string): void {
+    settlements.push({
+      principal,
+      id,
+      pending: coordinator.sessionEffectPending(principal, id),
+    });
+  }
+
+  try {
+    coordinator.listenSessionEffectSettled(recordSettlement);
+    const first = coordinator.sessionEffect(
+      "local",
+      sessionID,
+      signal,
+      function holdFirst() {
+        firstStarted.resolve();
+        return releaseFirst.promise;
+      },
+    );
+    await firstStarted.promise;
+    const last = coordinator.sessionEffect(
+      "local",
+      sessionID,
+      signal,
+      function holdLast() {
+        lastStarted.resolve();
+        return releaseLast.promise;
+      },
+    );
+    releaseFirst.resolve();
+    await first;
+    await lastStarted.promise;
+    assertEquals(coordinator.sessionEffectPending("local", sessionID), true);
+    assertEquals(settlements, []);
+
+    releaseLast.resolve();
+    await last;
+    await coordinator.idle();
+    const settled = { principal: "local", id: sessionID, pending: false };
+    assertEquals(settlements, [settled]);
+
+    registerPrompt(registry);
+    const ref = await request("session.prompt", {
+      sessionID,
+      messageID,
+      mode: "normal",
+      parts: [{ kind: "text", text: "once" }],
+    });
+    assertEquals(coordinator.sessionEffectPending("local", sessionID), true);
+    assertEquals(settlements, [settled]);
+    releaseNative.resolve();
+    await coordinator.idle();
+    const result = events.find((event) =>
+      event.t === "request.result" && event.ref.id === ref.id
+    );
+    assert(result?.t === "request.result");
+    assertEquals(result.outcome, {
+      ok: true,
+      result: { messageID, state: "queued" },
+    });
+    assertEquals(settlements, [settled, settled]);
+  } finally {
+    releaseFirst.resolve();
+    releaseLast.resolve();
+    releaseNative.resolve();
+    await close();
+  }
+}
+
+test(
+  "session effect settlement is visible only after the last ordered effect",
+  assertSessionEffectSettlement,
+);
