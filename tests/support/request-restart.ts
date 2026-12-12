@@ -10,6 +10,7 @@ import { otkEndpoint } from "./bound-endpoint.ts";
 import { ownedProcess } from "./process.ts";
 import { resources, tempDir } from "./resources.ts";
 import { WsClient } from "./ws-client.ts";
+import { nativeAdapterEnv } from "./config.ts";
 
 /** Same real-process proof for source and the off-source shipped executable. */
 export async function qualifyRequestRestart(compiled: boolean): Promise<void> {
@@ -91,7 +92,10 @@ export async function qualifyRequestRestart(compiled: boolean): Promise<void> {
         !key.startsWith("OTK_")
       ),
     );
-    Object.assign(env, { OTK_CONFIG: config, TMPDIR: Deno.env.get("TMPDIR")! });
+    Object.assign(env, nativeAdapterEnv, {
+      OTK_CONFIG: config,
+      TMPDIR: Deno.env.get("TMPDIR")!,
+    });
     if (sourceCache) env.DENO_DIR = sourceCache;
     if (f.oc.kind === "opencode-v2-server") {
       Object.assign(env, f.oc.discoveryEnv, { XDG_STATE_HOME: discovery });

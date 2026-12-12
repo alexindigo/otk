@@ -30,7 +30,8 @@ path = "" # OTK_STATE_PATH — empty means XDG state home/otk/<port>
 busyms = 5000 # OTK_STORAGE_BUSYMS — user-data SQLite lock wait in milliseconds; nonnegative safe integer
 
 [adapters]
-disabled = []
+override = false # OTK_ADAPTERS_OVERRIDE - when true, use enabled instead of Settings
+enabled = [] # OTK_ADAPTERS_ENABLED - registered kinds; an empty override forces all off
 
 [harness]
 type = "auto" # OTK_HARNESS_TYPE - local V2 service first; V1 URL only without a registration

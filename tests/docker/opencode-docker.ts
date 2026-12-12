@@ -631,9 +631,15 @@ function mixedCheckout(
     );
     const app = await SidecarTest.start(
       native,
-      adapterCase === "disabled"
-        ? { adapters: { disabled: [composition.secondary.kind] } }
-        : {},
+      {
+        adapters: {
+          override: true,
+          enabled: [
+            ...composition.hostKinds,
+            ...(adapterCase === "disabled" ? [] : [composition.secondary.kind]),
+          ],
+        },
+      },
       { container: true },
     );
     const install = createHash("sha256").update(app.statePath).digest("hex");

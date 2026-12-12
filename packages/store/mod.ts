@@ -2,6 +2,10 @@
 /** SQLite storage and caller-composed feature migrations, without app policy. */
 export { OtkDb, type StoreWrite } from "./db.ts";
 export {
+  adapterSettingsMigrations,
+  AdapterSettingsStore,
+} from "./features/adapter-settings.ts";
+export {
   type LedgerInput,
   type LedgerRow,
   promptLedgerMigrations,
