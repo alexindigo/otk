@@ -343,6 +343,22 @@ export class TranscriptPublication implements TranscriptIngress {
     return this.part(id, messageID, part.id)!;
   }
 
+  replaceFullPoint(
+    id: string,
+    messageID: string,
+    part: TextPartIdentity,
+    { text, source }: TextCheckpoint,
+  ): StreamingTextPart {
+    this.#text.epoch(id, this.replay.clock(id).epoch);
+    this.#text.replaceFullPoint(
+      id,
+      messageID,
+      { ...part, ...(source ? { source } : {}), blocks: [] },
+      text,
+    );
+    return this.part(id, messageID, part.id)!;
+  }
+
   part(
     id: string,
     messageID: string,

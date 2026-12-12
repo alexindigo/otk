@@ -68,6 +68,13 @@ export interface TranscriptIngress {
     checkpoint: () => TextCheckpoint,
     ended?: boolean,
   ): StreamingTextPart;
+  /** An acquired point exposes all its text but remains replacement-only. */
+  replaceFullPoint(
+    id: string,
+    messageID: string,
+    part: TextPartIdentity,
+    checkpoint: TextCheckpoint,
+  ): StreamingTextPart;
   part(
     id: string,
     messageID: string,

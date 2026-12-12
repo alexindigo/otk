@@ -341,6 +341,7 @@ export async function start(
           });
         },
         bridgeDeps: {
+          recoveryPolicy: cfg.messages,
           now: Date.now,
           diagnostic({ report, error }) {
             operationDiagnostic(

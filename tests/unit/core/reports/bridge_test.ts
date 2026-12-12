@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
-import type { SessionID } from "@otk/contract";
+import { markdown } from "@otk/content";
+import type { MessageFact, SessionID } from "@otk/contract";
 import type { HarnessSink, TranscriptIngress } from "@otk/harness";
+import type { ContentOp } from "@otk/protocol";
 import {
   createReportBridge,
   harnessStatusFor,
@@ -91,6 +93,9 @@ function fixture(members: string[] = []) {
       }
       return { ...projected, ...(source ? { source } : {}) };
     },
+    replaceFullPoint: function replaceFullPoint() {
+      throw new Error("expected live reports only");
+    },
     open: function open(id, message, part, text) {
       calls.push(["open", id, message, part, text]);
       return { ...part, blocks: [] };
@@ -125,6 +130,10 @@ function fixture(members: string[] = []) {
     resetClock: function resetClock(id) {
       retirements.push(["reset-clock", id]);
     },
+    disconnect: function disconnect() {
+      calls.push(["disconnect"]);
+    },
+    discardText: function discardText() {},
     observeOutput: function observeOutput(id, message, first, last) {
       calls.push(["output", id, message, first, last]);
     },
@@ -195,13 +204,17 @@ Deno.test("unavailable reports publish problems without raising errors", functio
   ]);
 });
 
-function liveFixture() {
+function liveFixture(
+  readRepair?: Parameters<typeof createReportBridge>[0]["readRepair"],
+) {
   const publication = new TranscriptPublication({
     replayops: 32,
     replaybytes: 16384,
   });
   const ops: Parameters<TranscriptIngress["publish"]>[1][] = [];
-  publication.bind(function emit(_id, op) {
+  const frames: { op: ContentOp; epoch?: string }[] = [];
+  publication.bind(function emit(_id, op, clock) {
+    frames.push({ op, epoch: clock?.epoch });
     if (op.op !== "part.blocks") ops.push(op);
   });
   const bridge = createReportBridge({
@@ -214,6 +227,8 @@ function liveFixture() {
       content: function content() {},
       bootstrapComplete: function bootstrapComplete() {},
     },
+    readRepair,
+    recoveryPolicy: { recoveryconcurrency: 1, recoverypending: 4 },
     publication,
     now: function now() {
       return 10;
@@ -223,7 +238,7 @@ function liveFixture() {
     },
     diagnostic: function diagnostic() {},
   });
-  return { bridge, publication, ops, stream: bridge.open({}).stream };
+  return { bridge, publication, ops, frames, stream: bridge.open({}).stream };
 }
 
 for (const kind of ["text", "reasoning"] as const) {
@@ -304,6 +319,203 @@ Deno.test("V2 live terminal text replaces deltas, preserving stable part identit
   }
 });
 
+Deno.test("keyed repair Retry publishes the full unfinished replacement before ready", async function testRepairRetry() {
+  const prefix: MessageFact = {
+    id: "reply",
+    role: "assistant",
+    time: { created: 1 },
+    parts: [{ id: "prefix", kind: "text", text: "trusted prefix" }],
+  };
+  const repaired: MessageFact = {
+    ...prefix,
+    parts: [...prefix.parts, { id: "missing", kind: "text", text: "repaired" }],
+  };
+  const first = Promise.withResolvers<MessageFact>();
+  const retry = Promise.withResolvers<MessageFact>();
+  const reads: [SessionID, string][] = [];
+  const { bridge, publication, ops, stream } = liveFixture(
+    function read(id, messageID) {
+      reads.push([id, messageID]);
+      return reads.length === 1 ? first.promise : retry.promise;
+    },
+  );
+  const scope = { session, stream };
+  const recovery = { messageID: prefix.id, partID: "missing" };
+  publication.subscriptions(session, 1);
+  try {
+    bridge.transcript({ ...scope, snapshot: { messages: [prefix] } });
+    const live = ops.at(-1);
+    assert(
+      live?.op === "message.upsert" && live.message.parts[0]?.kind === "text",
+    );
+    assertEquals(live.message.parts[0].blocks, []);
+
+    bridge.transcript({
+      ...scope,
+      append: [{
+        message: prefix.id,
+        part: "missing",
+        offset: 4,
+        text: "tail",
+      }],
+    });
+    assertEquals(bridge.recovery(session), [
+      { ...recovery, generation: 1, state: "recovering" },
+    ]);
+    first.reject(new Error("keyed repair failed"));
+    await first.promise.catch(function ignoreFailure() {});
+    for (let read = 0; read < 2; read++) {
+      assertEquals(bridge.recovery(session), [
+        { ...recovery, generation: 1, state: "unavailable" },
+      ]);
+    }
+    assertEquals(reads, [[session, prefix.id]]);
+
+    assertEquals(bridge.recovery(session, true), [
+      { ...recovery, generation: 2, state: "recovering" },
+    ]);
+    assertEquals(reads, [[session, prefix.id], [session, prefix.id]]);
+    const cut = ops.length;
+    retry.resolve(repaired);
+    await retry.promise;
+
+    const [body, ready] = ops.slice(cut);
+    assert(body?.op === "message.upsert" && body.message.role === "assistant");
+    assertEquals(body.message.id, prefix.id);
+    assertEquals(body.message.time.completed, undefined);
+    assert(!body.message.terminal);
+    assertEquals(
+      body.message.parts.map(function id(part) {
+        return part.id;
+      }),
+      ["prefix", "missing"],
+    );
+    assertEquals(ready, {
+      op: "stream.recovery",
+      ...recovery,
+      generation: 2,
+      state: "ready",
+    });
+    for (const [index, part] of body.message.parts.entries()) {
+      assert(part.kind === "text");
+      const text = repaired.parts[index].text!;
+      assertEquals(part.blocks, markdown(text));
+      assertEquals(part.stream?.sourceLength, text.length);
+      assertEquals(part.stream?.mode, "replace");
+    }
+    assertEquals(bridge.recovery(session), []);
+
+    const checkpoint = ops.length;
+    publication.checkpoint(session);
+    assertEquals(
+      ops.slice(checkpoint),
+      body.message.parts.map(function event(part): typeof ops[number] {
+        return {
+          op: "part.upsert",
+          messageID: prefix.id,
+          part,
+          lastOutput: undefined,
+        };
+      }),
+    );
+  } finally {
+    first.resolve(repaired);
+    retry.resolve(repaired);
+    await bridge.stopTranscript();
+    publication.stop();
+  }
+});
+
+Deno.test("keyed repair leaves live buffers intact for duplicate and stale bodies", async function testRepairAdmission() {
+  const key = { message: "reply", part: "text" };
+  const prefix: MessageFact = {
+    id: key.message,
+    role: "assistant",
+    revision: "current",
+    time: { created: 1 },
+    parts: [{ id: key.part, kind: "text", text: "" }],
+  };
+  const terminal: MessageFact = {
+    ...prefix,
+    revision: "final",
+    time: { created: 1, completed: 11 },
+    runStatus: { turnID: key.message, state: "done", at: 11, attempt: 2 },
+    parts: [{ id: key.part, kind: "text", text: "Canonical at completion" }],
+  };
+  const stale: MessageFact = {
+    ...terminal,
+    revision: "stale",
+    runStatus: { ...terminal.runStatus!, attempt: 1 },
+  };
+  const reads = [prefix, stale, terminal].map(function gate() {
+    return Promise.withResolvers<MessageFact>();
+  });
+  let next = 0;
+  const { bridge, publication, ops, stream } = liveFixture(function read() {
+    return reads[next++].promise;
+  });
+  const scope = { session, stream };
+  publication.subscriptions(session, 1);
+  try {
+    bridge.sessions({
+      stream,
+      activity: [{ session, state: "busy", reply: key.message, attempt: 2 }],
+    });
+    bridge.transcript({ ...scope, snapshot: { messages: [prefix] } });
+    const trusted = "Complete line\nTrusted tail";
+    bridge.transcript({
+      ...scope,
+      append: [{ ...key, offset: 0, text: trusted }],
+    });
+    bridge.transcript({
+      ...scope,
+      append: [{ ...key, offset: 100, text: "gap" }],
+    });
+    const live = publication.part(session, key.message, key.part);
+    assertEquals(live?.stream?.mode, "appendable");
+
+    for (const [index, body] of [prefix, stale].entries()) {
+      const cut = ops.length;
+      reads[index].resolve(body);
+      await reads[index].promise;
+      const recovery = {
+        messageID: key.message,
+        partID: key.part,
+        generation: index + 1,
+        state: "unavailable" as const,
+      };
+      assertEquals(ops.slice(cut), [{ op: "stream.recovery", ...recovery }]);
+      assertEquals(publication.source(key.part, session, key.message), trusted);
+      assertEquals(publication.part(session, key.message, key.part), live);
+      assertEquals(bridge.recovery(session, true), [{
+        ...recovery,
+        generation: index + 2,
+        state: "recovering",
+      }]);
+      // The previous read releases the slot in its finally continuation.
+      await Promise.resolve();
+      assertEquals(next, index + 2);
+    }
+
+    const cut = ops.length;
+    reads[2].resolve(terminal);
+    await reads[2].promise;
+    const [body, ready] = ops.slice(cut);
+    assert(body?.op === "message.upsert" && body.message.role === "assistant");
+    assertEquals(body.message.time.completed, terminal.time.completed);
+    const part = body.message.parts[0];
+    assert(part.kind === "text");
+    assertEquals(part.blocks, markdown(terminal.parts[0].text!));
+    assertEquals(part.stream, undefined);
+    assert(ready?.op === "stream.recovery" && ready.state === "ready");
+    assertEquals(publication.part(session, key.message, key.part), undefined);
+  } finally {
+    for (const read of reads) read.resolve(terminal);
+    await bridge.stopTranscript();
+    publication.stop();
+  }
+});
+
 Deno.test("offscreen reports retain raw bytes without numbering a live transcript", function testOffscreenRetention() {
   const { bridge, publication, ops, stream } = liveFixture();
   const retained: unknown[] = [];
@@ -378,14 +590,11 @@ Deno.test("session activity and bootstrap use the matching legacy calls", functi
   ]);
 });
 
-Deno.test("stream close releases joined sessions and an earlier start is fenced", function testStream() {
+Deno.test("stream close marks joined metadata stale without releasing untracked transcript state, and an earlier start is fenced", function testStream() {
   const { bridge, stream, calls, advance } = fixture();
   bridge.sessions({ stream, upsert: [{ id: session }] });
   bridge.close({ stream });
-  assertEquals(calls.slice(-2), [["upsert", session, "stale"], [
-    "release",
-    session,
-  ]]);
+  assertEquals(calls.at(-1), ["upsert", session, "stale"]);
   const old = bridge.open({}).stream;
   advance();
   const current = bridge.open({}).stream;
@@ -514,17 +723,179 @@ Deno.test("transcript state and invalidation keep the existing publication route
     },
     invalid: { from: "m" },
   });
+  assertEquals(calls.slice(1, 3), [["invalid", session], ["notify", session]]);
   assertEquals(
-    calls.slice(0, 4).map(function op(call) {
+    calls.filter(function published(call) {
+      return call[0] === "publish";
+    }).map(function op(call) {
       return (call[2] as { op: string }).op;
     }),
     ["session.selection", "session.revert", "todo.set", "diff.set"],
   );
-  assertEquals(calls.slice(4), [
+  assertEquals(calls.slice(6), [
     ["repair", session, { kind: "message", messageID: "m" }],
     ["invalid", session],
     ["notify", session],
   ]);
+});
+
+Deno.test("report reconnect flushes the old tail and accepts appends only after the session's next snapshot", function testReportReconnect() {
+  const { bridge, publication, ops, stream } = liveFixture();
+  const scope = { session, stream };
+  const key = { message: "reply", part: "text" };
+  const part = { kind: "text", id: key.part };
+  publication.subscriptions(session, 1);
+  try {
+    bridge.transcript({
+      ...scope,
+      upsert: { parts: [{ message: key.message, part }] },
+    });
+    bridge.transcript({
+      ...scope,
+      append: [{ ...key, text: "prefix\ntail", offset: 0 }],
+    });
+    bridge.status({ state: "reconnecting" });
+    assertEquals(
+      bridge.recovery(session).map(function state(entry) {
+        return entry.state;
+      }),
+      ["recovering"],
+    );
+    bridge.transcript({
+      ...scope,
+      append: [{ ...key, text: "late", offset: 11 }],
+    });
+    assertEquals(
+      publication.source(key.part, session, key.message),
+      "prefix\ntail",
+    );
+    const replacement = bridge.open({}).stream;
+    bridge.transcript({
+      session,
+      stream: replacement,
+      snapshot: {
+        messages: [{
+          id: key.message,
+          role: "assistant",
+          time: { created: 1 },
+          parts: [{ ...part, text: "prefix\ntail" }],
+        }],
+      },
+    });
+    assertEquals(bridge.recovery(session), []);
+    bridge.transcript({
+      session,
+      stream: replacement,
+      append: [{ ...key, text: "prefix\ntail resumed\n", offset: 0 }],
+    });
+    assertEquals(
+      publication.source(key.part, session, key.message),
+      "prefix\ntail resumed\n",
+    );
+    assert(ops.some(function ready(op) {
+      return op.op === "stream.recovery" && op.state === "ready";
+    }));
+  } finally {
+    publication.stop();
+  }
+});
+
+Deno.test("unscoped report invalidation flushes live text on the old epoch before close", function testInvalidationFlush() {
+  const { bridge, publication, frames, stream } = liveFixture();
+  const key = { message: "reply", part: "text" };
+  publication.subscriptions(session, 1);
+  try {
+    bridge.transcript({
+      session,
+      stream,
+      upsert: {
+        parts: [{ message: key.message, part: { kind: "text", id: key.part } }],
+      },
+      append: [{ ...key, text: "prefix\nunfinished tail", offset: 0 }],
+    });
+    const epoch = publication.replay.clock(session).epoch;
+    const cut = frames.length;
+    bridge.transcript({ session, stream, invalid: {} });
+    const tail = frames.slice(cut).find(function flushed(frame) {
+      return frame.op.op === "part.blocks" &&
+        JSON.stringify(frame.op.blocks).includes("unfinished tail");
+    });
+    assertEquals(tail?.epoch, epoch);
+    assert(tail?.op.op === "part.blocks");
+    assertEquals(tail.op.stream.epoch, epoch);
+    assert(publication.replay.clock(session).epoch !== epoch);
+  } finally {
+    publication.stop();
+  }
+});
+
+Deno.test("V2 stale completed page cannot retire a newer retry or restore its finish marker", function testStaleCompletion() {
+  const { bridge, publication, ops, stream } = liveFixture();
+  const scope = { session, stream };
+  const reply = "msg_retry_snapshot";
+  const current = {
+    id: reply,
+    role: "assistant",
+    time: { created: 1 },
+    terminal: true,
+    parts: [],
+  };
+  publication.subscriptions(session, 1);
+  try {
+    bridge.transcript({ ...scope, snapshot: { messages: [current] } });
+    bridge.sessions({
+      stream,
+      activity: [{
+        session,
+        reply,
+        state: "ended",
+        outcome: "error",
+        attempt: 1,
+        cause: "old attempt",
+      }],
+    });
+    assertEquals(ops.at(-1), { op: "session.error", error: "old attempt" });
+    bridge.sessions({
+      stream,
+      activity: [{ session, reply, state: "busy", attempt: 2, at: 3 }],
+    });
+    const restart = ops.at(-1);
+    assert(
+      restart?.op === "message.upsert" && restart.restart &&
+        restart.message.role === "assistant",
+    );
+    assertEquals(restart.message.terminal, false);
+    bridge.transcript({ ...scope, upsert: { messages: [current] } });
+    bridge.sessions({
+      stream,
+      activity: [{
+        session,
+        reply,
+        state: "ended",
+        outcome: "error",
+        cause: "old attempt",
+      }],
+    });
+    assertEquals(ops.at(-1), restart);
+    bridge.transcript({
+      ...scope,
+      upsert: {
+        parts: [{ message: reply, part: { id: "part", kind: "text" } }],
+      },
+    });
+    bridge.transcript({
+      ...scope,
+      append: [{
+        message: reply,
+        part: "part",
+        offset: 0,
+        text: "new attempt\n",
+      }],
+    });
+    assert(JSON.stringify(ops.at(-1)).includes("new attempt"));
+  } finally {
+    publication.stop();
+  }
 });
 
 Deno.test("ended before the full part waits for the published identity", function testDeferredPartEnd() {
