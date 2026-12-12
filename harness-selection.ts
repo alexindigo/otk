@@ -15,6 +15,7 @@ import {
   dockerConfig,
   dockerConfigForProfile,
   dockerDigestPath,
+  dockerDisplayName,
   dockerPaths,
   type DockerProfile,
   legacyDockerProfile,
@@ -55,6 +56,7 @@ export type InstanceDescriptor = Readonly<
   | {
     id: string;
     kind: "opencode-in-docker";
+    displayName?: string;
     docker: DockerConfig;
     profile: DockerProfile;
     native: RegisteredNative;
@@ -124,6 +126,7 @@ export function describeContainer(
   return {
     id: profile.key,
     kind: "opencode-in-docker",
+    displayName: dockerDisplayName,
     docker,
     profile,
     native: { serviceFile: activeServiceFile, db },

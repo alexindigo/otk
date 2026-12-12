@@ -6,6 +6,9 @@ import {
 } from "@otk/harness-opencode-docker";
 import { describeInstance } from "../../harness-selection.ts";
 import { cfg } from "../support/config.ts";
+import composition from "../fixtures/adapter-composition.json" with {
+  type: "json",
+};
 
 const env = { HOME: "/operator", XDG_DATA_HOME: "/operator/data" };
 const state = { path: "/sidecar/state" };
@@ -111,6 +114,7 @@ Deno.test("Docker Other instance descriptor snapshot", () => {
     {
       id: "other",
       kind: "opencode-in-docker",
+      displayName: composition.primary.displayName,
       docker,
       profile: {
         key: "other",
