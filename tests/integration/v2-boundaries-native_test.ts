@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../support/transcript-publication.ts";
 import { assert, assertEquals } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import { createTranscriptProjection } from "@otk/client";
@@ -131,7 +134,8 @@ async function observe(
     projection = createTranscriptProjection(),
     connections: string[] = [],
     errors: unknown[] = [];
-  const adapter = new OpencodeV2ServerAdapter(
+  const adapter = withTestReports(
+    OpencodeV2ServerAdapter,
     {
       serviceFile: native.serviceFile,
       harness: config.harness,

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../support/transcript-publication.ts";
 import { assertEquals } from "@std/assert";
 import { type DigestPort, SessionIndex } from "@otk/harness";
 import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
@@ -74,7 +77,7 @@ test("V2 stale work stops counting, metadata cannot revive clocks, and shutdown 
       pid: 42,
     }),
   );
-  const adapter = new OpencodeV2ServerAdapter({
+  const adapter = withTestReports(OpencodeV2ServerAdapter, {
     serviceFile,
     harness: settings.harness,
     messages: settings.messages,
@@ -453,7 +456,8 @@ test("V2 a shell ending before its owner snapshot is still imported as terminal 
       pid: 42,
     }),
   );
-  const adapter = new OpencodeV2ServerAdapter(
+  const adapter = withTestReports(
+    OpencodeV2ServerAdapter,
     { serviceFile, harness: settings.harness, messages: settings.messages },
     testPublication(settings.messages),
     undefined,

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { ActivityFact, SessionFact, SessionID } from "@otk/contract";
 import {
   type ContentSession,
   latestTerminal,
@@ -143,5 +144,95 @@ export function metadata(raw: SessionFacts): SessionMetadata {
       childPermissions: 0,
       childQuestions: 0,
     },
+  };
+}
+
+/** Adapter-native scalars and evidence only, never admitted attention counts. */
+export function reportedSession(row: SessionMetadata): SessionFact {
+  const id = row.id as SessionID;
+  const evidence = row.activity;
+  const failure = row.attention.errorState;
+  const withdrawn: NonNullable<ActivityFact["withdrawn"]> = [];
+  if (evidence && "completion" in evidence && !evidence.completion) {
+    withdrawn.push("completion");
+  }
+  if (evidence && "delivered" in evidence && !evidence.delivered) {
+    withdrawn.push("delivered");
+  }
+  const activity: ActivityFact = {
+    session: id,
+    state: row.status === "retry" ? "retrying" : row.status,
+    ...(evidence?.work ? { work: evidence.work } : {}),
+    ...(evidence?.terminal
+      ? {
+        terminal: {
+          terminal: evidence.terminal,
+          runID: evidence.runID,
+          outcome: evidence.outcome,
+          origin: evidence.terminalOrigin,
+          observedLive: evidence.terminalObservedLive,
+          acknowledgement: evidence.legacyAcknowledgement,
+          failure: evidence.terminalFailure,
+        },
+      }
+      : {}),
+    ...(evidence?.completion
+      ? {
+        completion: {
+          ...evidence.completion,
+          pending: [...evidence.completion.pending],
+          continuation: evidence.completion.continuation &&
+            [...evidence.completion.continuation],
+        },
+      }
+      : {}),
+    ...(evidence?.delivered
+      ? {
+        delivered: {
+          ...evidence.delivered,
+          parentID: evidence.delivered.parentID as SessionID,
+        },
+      }
+      : {}),
+    ...(withdrawn.length ? { withdrawn } : {}),
+  };
+  return {
+    id,
+    parentID: row.parentID as SessionID | undefined,
+    workspace: { kind: "directory", path: row.directory },
+    nativeProject: row.projectID,
+    title: row.title,
+    created: row.timeCreated,
+    updated: row.timeUpdated,
+    archived: row.archived,
+    checkoutRoot: row.checkoutRoot,
+    agent: row.agent,
+    activityAuthority: row.activityAuthority,
+    retry: row.retry,
+    error: row.attention.error,
+    ...(failure
+      ? {
+        failure: structuredClone(failure),
+        ...(!failure.observations.length && !failure.currentRequestID
+          ? { cleared: ["failure"] }
+          : {}),
+      }
+      : {}),
+    activity,
+  };
+}
+
+/** Legacy keyed reads still return a ContentSession in this slice. */
+export function reportedSessionRead(row: ContentSession): SessionFact {
+  return {
+    id: row.id as SessionID,
+    parentID: row.parentID as SessionID | undefined,
+    workspace: { kind: "directory", path: row.directory },
+    nativeProject: row.projectID,
+    title: row.title,
+    created: row.time.created,
+    updated: row.time.updated,
+    archived: row.archived,
+    error: row.error,
   };
 }

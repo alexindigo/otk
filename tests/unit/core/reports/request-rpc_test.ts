@@ -7,6 +7,7 @@ import { register as permissions } from "../../../../core/features/permissions.t
 import { register as questions } from "../../../../core/features/questions.ts";
 import { IndexStore } from "../../../../core/index/store.ts";
 import { hostContractAdapter } from "../../../../core/reports/host.ts";
+import { reportedPermissions } from "../../../../core/reports/reads.ts";
 import { TranscriptPublication } from "../../../../core/transcript-publication.ts";
 import { RpcRegistry } from "../../../../core/ws/registry.ts";
 
@@ -105,6 +106,12 @@ Deno.test("the browser RPC registry serves descendant report views without nativ
       },
     });
     await admitted.promise;
+    assertEquals(
+      reportedPermissions(harness.core, root)?.map(function request(row) {
+        return row.id;
+      }),
+      ["per_route"],
+    );
     for (
       const [method, expected] of [["permission.list", "per_route"], [
         "question.list",

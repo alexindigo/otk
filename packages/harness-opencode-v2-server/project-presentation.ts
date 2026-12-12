@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { CatalogProject, CatalogRepository } from "@otk/protocol";
+import type { NativeProjectFact, NativeProjectListResult } from "@otk/contract";
 import type { V2Client } from "./client.ts";
-import { projectMetadata } from "@otk/harness";
+import {
+  type ProjectMetadata,
+  projectMetadata,
+  type ProjectSeed,
+} from "@otk/harness";
 
 /** Native avatar variants resolved at the plugin boundary, not in shared UI. */
 export const projectColors: Readonly<Record<string, string>> = {
@@ -33,6 +38,75 @@ export function nativeProjectMetadata(project: Record<string, unknown>) {
     });
     return { id, name, color };
   });
+}
+
+export function reportedProject(update: ProjectMetadata): NativeProjectFact {
+  return {
+    ...update.presentation,
+    updated: update.updated,
+    topology: update.topology,
+  };
+}
+
+/** Only inventory publications can establish the placement witness for events. */
+export class V2ProjectInventory {
+  readonly #fingerprints = new Map<string, string>();
+
+  observe(projects: readonly NativeProjectFact[], directory?: string): void {
+    if (directory === undefined) this.clear();
+    for (const { id, topology } of projects) {
+      if (topology === undefined) this.#fingerprints.delete(id);
+      else this.#fingerprints.set(id, topology);
+    }
+  }
+
+  needsRefresh(update: ProjectMetadata | undefined): boolean {
+    return update === undefined ||
+      this.#fingerprints.get(update.presentation.id) !== update.topology;
+  }
+
+  clear(): void {
+    this.#fingerprints.clear();
+  }
+}
+
+/** The legacy digest read still supplies seeds; preserve unknown populations. */
+export function reportedProjects(
+  seeds: readonly ProjectSeed[],
+): NativeProjectListResult {
+  const projects = new Map<string, NativeProjectFact>();
+  const directories: NativeProjectListResult["directories"] = [];
+  for (const seed of seeds) {
+    const owners = new Set(
+      seed.identities?.map(function nativeID(fact) {
+        return fact.repoID;
+      }),
+    );
+    if (seed.presentation) {
+      const id = seed.presentation.id;
+      const earlier = projects.get(id);
+      projects.set(id, {
+        ...seed.presentation,
+        ...seed.nativeProject,
+        directories: [...earlier?.directories ?? [], seed.directory],
+      });
+      owners.add(id);
+    }
+    directories.push({
+      directory: seed.directory,
+      owners: [...owners],
+      ...(seed.sessionCount === null || seed.authority !== "current"
+        ? { sessions: 0, populationUnknown: true }
+        : { sessions: seed.sessionCount }),
+      updated: seed.lastActivity ?? undefined,
+      identity: seed.identities?.map(function nativeIdentity(identity) {
+        const { source, repoID, canonicalRoot, recordedRoot, inventory } =
+          identity;
+        return { source, repoID, canonicalRoot, recordedRoot, inventory };
+      }),
+    });
+  }
+  return { projects: [...projects.values()], directories };
 }
 export function projectPresentation(project: NativeProject): CatalogProject {
   const color = project.icon?.color;

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../support/transcript-publication.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
 import { EntityStates } from "../../core/index/entity-states.ts";
@@ -33,7 +36,7 @@ Deno.test({
       }, () => {});
       const roster = () => states.get(entityKey("session", target.id))?.shells;
       let boots = 0;
-      const adapter = new OpencodeV2ServerAdapter({
+      const adapter = withTestReports(OpencodeV2ServerAdapter, {
         serviceFile: native.serviceFile,
         harness: settings.harness,
         messages: settings.messages,

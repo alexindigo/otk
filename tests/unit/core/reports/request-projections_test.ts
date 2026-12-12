@@ -545,7 +545,7 @@ Deno.test("keyed route acquisition reads a missing owner and grandparent but not
   const stop = index.observeTopology(function onRoute(id) {
     if (id === root) complete.resolve();
   });
-  const { bridge, stream, recipients } = requestProjections(
+  const { bridge, stream, operations, recipients } = requestProjections(
     index,
     function read(id) {
       reads.push(id);
@@ -569,6 +569,12 @@ Deno.test("keyed route acquisition reads a missing owner and grandparent but not
   stop();
   assertEquals(reads, [child, root]);
   assertEquals(recipients.at(-1), [child, parent, root]);
+  for (const kind of ["permission.upsert", "question.upsert"] as const) {
+    const last = operations.findLastIndex(function wasPublished(op) {
+      return op.op === kind;
+    });
+    assertEquals(recipients[last], [child, parent, root]);
+  }
   assertEquals(index.getMetadata(root)?.attention.childPermissions, 1);
   assertEquals(index.getMetadata(root)?.attention.childQuestions, 1);
   assertEquals(

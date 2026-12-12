@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../support/transcript-publication.ts";
 import { assert, assertEquals } from "@std/assert";
 import type { ProviderReadPort } from "@otk/harness";
 import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
@@ -12,7 +15,8 @@ Deno.test("V2 catalogs accept a transient read port without assuming digest life
       Promise.reject(new Error("Construction must not read native data")),
     release: () => {},
   };
-  const adapter = new OpencodeV2ServerAdapter(
+  const adapter = withTestReports(
+    OpencodeV2ServerAdapter,
     {
       serviceFile: "/unused",
       harness: settings.harness,

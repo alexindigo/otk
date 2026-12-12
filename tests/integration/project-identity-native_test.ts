@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../support/transcript-publication.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { OperationFailure } from "@otk/protocol";
 import { DatabaseSync } from "node:sqlite";
@@ -160,7 +163,8 @@ test(`native ${nativeVersion}: project names reach summaries and survive restart
       publish() {},
     });
     const adapter = oc instanceof OpencodeV2Test
-      ? new OpencodeV2ServerAdapter(
+      ? withTestReports(
+        OpencodeV2ServerAdapter,
         {
           serviceFile: oc.serviceFile,
           harness: settings.harness,

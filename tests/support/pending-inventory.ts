@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "./transcript-publication.ts";
+import { testPublication, withTestReports } from "./transcript-publication.ts";
 import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
 import { type HarnessSink, SessionIndex } from "@otk/harness";
 import { cfg } from "./config.ts";
@@ -175,7 +175,8 @@ export async function pendingInventoryFixture(root: string) {
       pid: 42,
     }),
   );
-  const adapter = new OpencodeV2ServerAdapter(
+  const adapter = withTestReports(
+    OpencodeV2ServerAdapter,
     { serviceFile, harness: settings.harness, messages: settings.messages },
     testPublication(settings.messages),
     undefined,
