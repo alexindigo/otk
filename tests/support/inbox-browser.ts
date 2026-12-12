@@ -2,14 +2,9 @@
 import { fromFileUrl, join } from "@std/path";
 import type { Capabilities, Harness, HarnessSink } from "@otk/harness";
 import type { ContentSession, IndexEntry, Message } from "@otk/protocol";
-import {
-  OtkDb,
-  permissionMigrations,
-  programsMigrations,
-  projectsMigrations,
-  tasksMigrations,
-} from "@otk/store";
+import type { OtkDb } from "@otk/store";
 import { startApplication } from "../../application.ts";
+import { openApplicationStore } from "../../core/application-store.ts";
 import { InstanceRegistry } from "../../core/instances.ts";
 import { cfg } from "./config.ts";
 import { resources } from "./resources.ts";
@@ -29,12 +24,10 @@ export async function seedInboxBrowserFixture(
   initialize: FixtureInitialize,
   entries: IndexEntry[],
 ): Promise<void> {
-  const store = new OtkDb(settings.state.path, [
-    projectsMigrations,
-    programsMigrations,
-    tasksMigrations,
-    permissionMigrations,
-  ], settings.storage);
+  const store = openApplicationStore(settings.state.path, {
+    ...settings.storage,
+    backgroundCheckpoint: false,
+  });
   try {
     await initialize(store, entries);
   } finally {
@@ -285,7 +278,7 @@ export async function inboxBrowserFixture(
     const harness = backend();
     const id = "standalone", kind = harness.core.kind;
     return new InstanceRegistry(
-      { id, kind, pluginNamespace: kind, upgradeOwner: id },
+      { id, kind, pluginNamespace: kind },
       harness,
     );
   };

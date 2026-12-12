@@ -40,6 +40,9 @@ import { cfg } from "../support/config.ts";
 import { AuthState } from "../../core/auth/state.ts";
 import { WsClient } from "../support/ws-client.ts";
 import { RemainingMeasurements } from "../support/remaining-measurements.ts";
+import migrationFixture from "../fixtures/reference-migration.json" with {
+  type: "json",
+};
 
 test("compiled beta.2 contracts upgrade beta.1 off-source and publish real catalogs, keyed tasks and prompt outcomes", async () => {
   const root = await tempDir("compiled-beta2-");
@@ -82,6 +85,11 @@ test("compiled beta.2 contracts upgrade beta.1 off-source and publish real catal
   await native.restart();
   const state = join(root, "state");
   const original = await beta1State(state, session.nativeID);
+  const migration = await new Deno.Command(binary, {
+    args: ["migrate", migrationFixture.legacy, "--state", state, "--apply"],
+    cwd: root,
+  }).output();
+  assertEquals(migration.code, 0, new TextDecoder().decode(migration.stderr));
   const authPath = join(state, "auth.toml"), authConfig = cfg();
   authConfig.state.path = state;
   authConfig.auth.type = "";

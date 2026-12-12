@@ -97,7 +97,6 @@ import {
   terminalTransportFailure,
 } from "./core/features/terminals.ts";
 import { operationDiagnostic } from "./core/requests/failures.ts";
-import type { SessionReferenceUpgrade } from "./core/features/session-ids.ts";
 import { bindInstanceDigests } from "./core/digest/runtime.ts";
 import { digestProgressSource } from "./core/features/digest-progress.ts";
 import { OwnershipMap } from "./core/index/ownership.ts";
@@ -145,7 +144,6 @@ export async function startApplication(
   instances: InstanceRegistry,
   staticRoot: string,
   options: {
-    upgrades?: readonly SessionReferenceUpgrade[];
     index?: IndexStore;
     diagnostics?: SectionObserver;
     diagnostic?: DiagnosticSink;
@@ -212,16 +210,6 @@ export async function startApplication(
     index.requestID = (session, kind, id) =>
       requestHandles.observedID(index.sessionInstance(session), kind, id);
     options.signal?.throwIfAborted();
-    for (const upgrade of options.upgrades ?? []) {
-      const owner = instances.get(upgrade.owner);
-      if (
-        owner?.descriptor.upgradeOwner !== upgrade.owner ||
-        owner.descriptor.kind !== upgrade.kind
-      ) continue;
-      await upgrade.run(store, owner);
-      options.signal?.throwIfAborted();
-    }
-    options.phase?.("reference-upgrades-complete");
     const pluginStorage = new PluginStore(store);
     const catalogSnapshots = new CatalogSnapshots(store);
     const helperStartLabels = new HelperStartLabels(
