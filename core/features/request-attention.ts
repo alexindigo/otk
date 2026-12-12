@@ -9,78 +9,101 @@ interface DirectRequests {
   inputs: readonly string[];
   permissionsFresh: boolean;
   inputsFresh: boolean;
+  /** Inventory and live keys are independent; only inventory proves absence. */
+  freshPermissions?: readonly string[];
+  livePermissions?: readonly string[];
+  freshInputs?: readonly string[];
+  evidence?: boolean;
+}
+
+interface ChildRequests {
+  permissions: number;
+  inputs: number;
+  unknown: number;
 }
 
 /** Materializes reported request evidence on admitted rows, never legacy rows. */
 class ReportedRequestAttention {
-  #requests = new Map<string, DirectRequests>();
-  #touched = new Set<string>();
+  #requests = new Map<string, { facts: DirectRequests; path: string[] }>();
+  #child = new Map<string, ChildRequests>();
   #authority = new Map<string, IndexEntry["activityAuthority"]>();
   constructor(private readonly index?: SessionIndexView) {}
 
   update(id: string, facts: DirectRequests): void {
-    this.#requests.set(id, facts);
-    this.#publish();
+    this.#replace(id, facts);
   }
 
   remove(id: string): void {
-    this.#requests.delete(id);
+    this.#replace(id, undefined);
     this.#authority.delete(id);
-    this.#publish();
   }
 
-  refresh(): void {
-    this.#publish();
+  refresh(id: string, authority: IndexEntry["activityAuthority"]): void {
+    this.#authority.set(id, authority);
+    this.reproject(id);
+  }
+
+  /** Restore request evidence after a row write, without recording authority. */
+  reproject(id: string): void {
+    if (this.#requests.has(id)) this.#row(id, false);
   }
 
   clear(): void {
     this.#requests.clear();
-    this.#touched.clear();
+    this.#child.clear();
     this.#authority.clear();
   }
 
-  #publish(): void {
+  #replace(id: string, facts: DirectRequests | undefined): void {
     const index = this.index;
     if (!index) return;
-    const child = new Map<
-      string,
-      { permissions: number; inputs: number; unknown: boolean }
-    >();
-    const touched = new Set(this.#touched);
-    this.#touched = new Set();
-    for (const [id, facts] of this.#requests) {
-      if (!index.getMetadata(id)) continue;
-      touched.add(id);
-      this.#touched.add(id);
-      const path = index.ancestors(id);
-      for (const ancestor of path) {
-        touched.add(ancestor);
-        this.#touched.add(ancestor);
-        const totals = child.get(ancestor) ??
-          { permissions: 0, inputs: 0, unknown: false };
-        totals.permissions += facts.permissions.length;
-        totals.inputs += facts.inputs.length;
-        totals.unknown ||= !facts.permissionsFresh || !facts.inputsFresh;
-        child.set(ancestor, totals);
-      }
+    const before = this.#requests.get(id);
+    if (before) this.#apply(before.path, before.facts, -1);
+    const path = facts && index.getMetadata(id) ? index.ancestors(id) : [];
+    if (facts) {
+      this.#requests.set(id, { facts, path });
+      this.#apply(path, facts, 1);
+    } else {
+      this.#requests.delete(id);
     }
-    for (const id of touched) this.#row(index, id, child.get(id));
+    for (const affected of new Set([id, ...before?.path ?? [], ...path])) {
+      this.#row(affected);
+    }
   }
 
-  #row(
-    index: SessionIndexView,
-    id: string,
-    child?: { permissions: number; inputs: number; unknown: boolean },
-  ): void {
+  #apply(path: string[], facts: DirectRequests, delta: number): void {
+    for (const ancestor of path) {
+      const totals = this.#child.get(ancestor) ??
+        { permissions: 0, inputs: 0, unknown: 0 };
+      totals.permissions += delta * facts.permissions.length;
+      totals.inputs += delta * facts.inputs.length;
+      if (!facts.permissionsFresh || !facts.inputsFresh) {
+        totals.unknown += delta;
+      }
+      if (totals.permissions || totals.inputs || totals.unknown) {
+        this.#child.set(ancestor, totals);
+      } else this.#child.delete(ancestor);
+    }
+  }
+
+  #row(id: string, recordAuthority = true): void {
+    const index = this.index!;
+    const child = this.#child.get(id);
     const row = index.getMetadata(id);
     if (!row || index.snapshotEntry(id)?.deleted) return;
-    const direct = this.#requests.get(id);
+    const direct = this.#requests.get(id)?.facts;
     const unknown = child?.unknown ||
       direct && (!direct.permissionsFresh || !direct.inputsFresh);
-    if (!this.#authority.has(id) || row.activityAuthority !== "unknown") {
+    const hasAuthority = this.#authority.has(id);
+    if (
+      recordAuthority && (!hasAuthority || row.activityAuthority !== "unknown")
+    ) {
       this.#authority.set(id, row.activityAuthority);
     }
-    const activityAuthority = unknown ? "unknown" : this.#authority.get(id);
+    const authority = hasAuthority
+      ? this.#authority.get(id)
+      : row.activityAuthority;
+    const activityAuthority = unknown ? "unknown" : authority;
     const attention = {
       ...row.attention,
       permissions: direct?.permissions.length ?? 0,
@@ -88,14 +111,22 @@ class ReportedRequestAttention {
       childPermissions: child?.permissions ?? 0,
       childQuestions: child?.inputs ?? 0,
     };
-    const activity = direct
+    const activity = direct && direct.evidence !== false
       ? {
         ...row.activity,
         permissions: {
-          keys: direct.permissions,
-          fresh: direct.permissionsFresh,
+          keys: [
+            ...new Set([
+              ...direct.freshPermissions ?? direct.permissions,
+              ...direct.livePermissions ?? [],
+            ]),
+          ],
+          fresh: direct.permissionsFresh || !!direct.livePermissions?.length,
         },
-        inputs: { keys: direct.inputs, fresh: direct.inputsFresh },
+        inputs: {
+          keys: direct.freshInputs ?? direct.inputs,
+          fresh: direct.inputsFresh,
+        },
       }
       : row.activity;
     if (

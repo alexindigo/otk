@@ -120,6 +120,8 @@ export interface ActivityFact {
   };
   terminal?: TerminalEvidenceFact;
   delivered?: DeliveryReceiptFact;
+  /** Omitted evidence is retained; these named values are explicitly withdrawn. */
+  withdrawn?: OpenValue<"delivered" | "completion">[];
   ext?: FactExtension;
 }
 
@@ -601,6 +603,7 @@ export interface RequestFact {
   questionID?: string;
   directory?: string;
   fields?: FormFieldFact[];
+  fresh?: boolean;
   ext?: FactExtension;
 }
 
@@ -635,6 +638,8 @@ export interface NativeDirectoryIdentityFact {
 export interface NativeDirectoryFact {
   directory: string;
   sessions: number;
+  /** Population is unknown; ignore sessions and updated, but retain identity. */
+  populationUnknown?: true;
   updated?: number;
   owners: string[];
   identity?: NativeDirectoryIdentityFact[];

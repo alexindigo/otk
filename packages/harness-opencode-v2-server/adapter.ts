@@ -738,6 +738,8 @@ export class OpencodeV2ServerAdapter implements Harness {
           ),
         );
       },
+      retainArchiveWitness: (id, messageIDs) =>
+        this.transcript.retainArchiveWitness(id, messageIDs),
       snapshotMessages: (id, input, signal) =>
         this.transcript.snapshot(id, input.before, signal, input.scope),
       createSession: async (input, operation) => {

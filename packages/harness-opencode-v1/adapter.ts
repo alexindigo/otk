@@ -1423,7 +1423,7 @@ export class OpencodeV1Adapter implements Harness {
     if (!count) this.#records.release(ids.decode(id));
     if (!count) this.#selectionIntents.release(ids.decode(id));
     if (!count) this.#releaseRevert(id);
-    if (!count) this.#transcript.release(id);
+    if (!count) this.#transcript.releaseView(id);
   }
   #directory(id: string): string | undefined {
     return this.#index.getMetadata(id)?.directory;
@@ -2533,7 +2533,14 @@ export class OpencodeV1Adapter implements Harness {
       : p.sessionID ?? (p.info as Info)?.sessionID ??
         (p.part as RawPart)?.sessionID;
     if (typeof nativeID === "string" && type.startsWith("message.")) {
-      this.#transcript.changed(ids.encode(nativeID));
+      const id = ids.encode(nativeID);
+      this.#transcript.changed(id);
+      const messageID = type === "message.updated"
+        ? (p.info as Info | undefined)?.id
+        : (p.part as RawPart | undefined)?.messageID ?? p.messageID;
+      if (typeof messageID === "string") {
+        this.publication.replay.observeWitness(id, messageID);
+      }
     }
     if (this.digest && typeof nativeID === "string") {
       const id = ids.encode(nativeID), revision = ++this.#digestRevision;

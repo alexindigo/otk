@@ -58,6 +58,48 @@ function reportedProjects(
   return { bridge, stream, summaries, seeds, index };
 }
 
+Deno.test("unknown directory population keeps identity, and a scoped refresh does not settle other directories", function testScopedPopulation() {
+  const { bridge, stream, seeds } = reportedProjects();
+  const identity = [{
+    source: "native",
+    repoID: "repo",
+    canonicalRoot: "/work",
+  }];
+  bridge.projects({
+    stream,
+    directoryScope: ["/work", "/known"],
+    directories: {
+      items: [
+        {
+          directory: "/work",
+          owners: ["repo"],
+          identity,
+          sessions: 7,
+          updated: 1,
+          populationUnknown: true,
+        },
+        { directory: "/known", sessions: 0, owners: [] },
+        { directory: "/other", sessions: 1, owners: [] },
+      ],
+      complete: { authority: "current" },
+    },
+  });
+  const [unknown, known, other] = seeds;
+  assertEquals([
+    unknown.hasSessions,
+    unknown.sessionCount,
+    unknown.lastActivity,
+    unknown.authority,
+  ], [undefined, null, null, "unknown"]);
+  assertObjectMatch(unknown.identities![0], identity[0]);
+  assertEquals([known.hasSessions, known.sessionCount, known.authority], [
+    false,
+    0,
+    "current",
+  ]);
+  assertEquals(other.authority, "unknown");
+});
+
 Deno.test("reported directory population retains exact checkout identity and known empty worktrees", function testDirectoryPopulation() {
   const { bridge, stream, seeds, summaries, index } = reportedProjects();
   const identity = {

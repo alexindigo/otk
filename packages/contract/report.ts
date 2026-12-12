@@ -148,6 +148,8 @@ export interface RequestsReport {
   session: SessionID;
   upsert?: RequestFact[];
   remove?: string[];
+  /** Restricts a removal to one view; omission removes all views of each ID. */
+  view?: OpenValue<"form" | "question">;
   complete?: RequestsComplete;
 }
 
@@ -170,6 +172,8 @@ export interface ProjectsReport {
     items: NativeDirectoryFact[];
     complete?: { authority: ReportAuthority };
   };
+  /** When present, directory completeness applies only to these directories. */
+  directoryScope?: string[];
 }
 
 /** Design section 2, draft 9 A7: one-way, synchronous reports; never throws.

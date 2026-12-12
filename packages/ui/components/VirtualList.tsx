@@ -6,6 +6,7 @@ import ScrollRegion from "./ScrollRegion.tsx";
 import ContentSlot from "./ContentSlot.tsx";
 import { isCancellation, type TranscriptPaintWitness } from "@otk/protocol";
 import { intersectsViewport } from "./transcript-paint.ts";
+import { retainMountedRows } from "./virtual-list-lifetime.ts";
 import {
   createWindow,
   reconcileKeyed,
@@ -211,6 +212,9 @@ export default function VirtualList(props: {
   );
   const [top, setTop] = createSignal(0), [height, setHeight] = createSignal(0);
   let tailDemand: { local: number; viewportHeight: number } | undefined;
+  let projectedTop: number | undefined, retainingFootprint = false;
+  const [footprintRevision, refreshFootprint] = createSignal(0);
+  const dataKeys = createMemo(() => new Set(props.keys));
   const [version, setVersion] = createSignal(0),
     [ready, setReady] = createSignal(false);
   const [focus, setFocus] = createSignal<string>(),
@@ -550,6 +554,7 @@ export default function VirtualList(props: {
     // An opening with no acquired root prefix is not demand for the head.
     if (demand === null) return;
     const root = viewport(), viewportHeight = windowGeometry.height(root);
+    projectedTop = typeof demand === "number" ? demand : demand?.top;
     let local: number;
     if (typeof demand === "number") {
       // At the tail a mounted descendant can be taller than its pending
@@ -599,7 +604,12 @@ export default function VirtualList(props: {
         remaining === 0 ? available : remaining,
       ),
     );
-    if (untrack(top) === start && untrack(height) === size) return false;
+    if (untrack(top) === start && untrack(height) === size) {
+      // Native geometry can move past an incumbent even when the clipped
+      // prefix interval has not changed. Recheck only while one is retained.
+      if (retainingFootprint) refreshFootprint((revision) => revision + 1);
+      return false;
+    }
     setTop(start);
     setHeight(size);
     return true;
@@ -635,7 +645,7 @@ export default function VirtualList(props: {
     () => ({ keys: props.keys, ready: ready(), pins: pins() }),
     ({ keys, ready, pins }) => {
       if (!ready) return;
-      const next = [...keys], included = new Set(keys), held = new Set(pins);
+      const next = [...keys], included = dataKeys(), held = new Set(pins);
       for (
         const key of currentKeys ?? []
       ) {
@@ -713,21 +723,58 @@ export default function VirtualList(props: {
       }
     },
   );
-  const demand = () => {
+  const demand = (retained: readonly string[] = []) => {
     void version();
     return model.range(
       top(),
       height(),
       props.overscan ?? (borrowed ? 0 : LIST_OVERSCAN),
-      pins(),
+      [...pins(), ...retained],
     );
   };
-  const layout = createMemo((previous?: WindowLayout) =>
-    windowLayout(model, demand(), previous)
-  );
-  const [painted, publishPainted] = createStore(untrack(layout));
-  let priorLayout = untrack(layout);
-  createEffect(layout, (next) => {
+  function connectedFootprint(key: string) {
+    const element = elements.get(key);
+    if (element?.isConnected && container.contains(element)) {
+      return windowGeometry.bounds(element);
+    }
+  }
+  function demandedViewport() {
+    const root = viewport(), rect = windowGeometry.bounds(root);
+    // Opening/Follow can demand a prospective scroll position. Project the
+    // native clip, not the prefix interval capped by unmeasured row sizes.
+    const shift = projectedTop === undefined
+      ? 0
+      : projectedTop - windowGeometry.position(root);
+    const top = rect.top + windowGeometry.inset(root) + shift;
+    return {
+      top,
+      bottom: top + windowGeometry.height(root),
+      left: rect.left,
+      right: rect.right,
+    };
+  }
+  let priorLayout: WindowLayout = windowLayout(model, untrack(demand));
+  const [painted, publishPainted] = createStore(priorLayout);
+  createEffect(() => {
+    void footprintRevision();
+    return { observed: demand(), live: dataKeys() };
+  }, ({ observed, live }) => {
+    // At the existing keyed DOM publication cut, a retiring row still has
+    // its real footprint. This preserves its lifetime, not a measurement or
+    // lease: admission, measurement completion and consumers use demand().
+    const retained = retainMountedRows(
+      priorLayout.range.visibleKeys,
+      observed.visibleKeys,
+      live,
+      connectedFootprint,
+      demandedViewport,
+    );
+    retainingFootprint = retained.length > 0;
+    const next = windowLayout(
+      model,
+      retainingFootprint ? demand(retained) : observed,
+      priorLayout,
+    );
     if (priorLayout === next) return;
     const previous = priorLayout;
     priorLayout = next;
