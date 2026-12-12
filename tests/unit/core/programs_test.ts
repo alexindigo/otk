@@ -213,6 +213,45 @@ test("execution publishes owner kind even when the explicit setting equals its d
   }
 });
 
+test("placement keeps the first profile instance as default and retains all old owners", function allProfileOwners() {
+  const registry = new InstanceRegistry({ id: "host", kind: "stub" }, stub());
+  const runtime = new ProgramContainerRuntime(
+    "debian",
+    [],
+    undefined,
+    function unused() {
+      return Promise.reject(new Error("unexpected creation"));
+    },
+  );
+  const scope = { kind: "program", id: "work" } as const;
+  const first = registry.add({ id: "first", kind: "stub" }, stub());
+  const second = registry.add({ id: "second", kind: "fake" }, stub());
+  const selected = { mode: "container", scope, template: "debian" } as const;
+  function idle() {
+    return Promise.resolve();
+  }
+  runtime.add({
+    instance: first,
+    additional: [second],
+    lifecycle: { startContainer: idle, stopContainer: idle },
+    scope,
+    template: selected.template,
+    generation: 1,
+  });
+  runtime.policy(function selectContainer() {
+    return selected;
+  });
+  assertEquals(runtime.instanceFor(selected), "first");
+  assertEquals(runtime.instancesFor(selected), ["first", "second"]);
+  runtime.publishStatus("first", "running");
+  assertEquals(second.container?.status, "running");
+  runtime.policy(function selectHost() {
+    return { mode: "host" };
+  });
+  assertEquals(first.container?.existingSessionsOnly, true);
+  assertEquals(second.container?.existingSessionsOnly, true);
+});
+
 test("execution profile publications follow lifecycle and retain old containers after a policy change", async () => {
   const harness = stub();
   const instances = new InstanceRegistry({ id: "host", kind: "stub" }, harness);

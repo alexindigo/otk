@@ -1,8 +1,23 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { OperationFailure } from "@otk/protocol";
+
+export function selectCreateInstance(
+  requested: string | undefined,
+  fallback: string,
+  placed: readonly string[],
+  connected?: (id: string) => boolean,
+): string {
+  if (requested === undefined) return fallback;
+  if (placed.includes(requested) && connected?.(requested)) return requested;
+  throw new OperationFailure("rejected", "instance.unavailable", undefined, {
+    reason: "That adapter is not available in this container right now",
+  });
+}
 
 export type PlacementScope = Readonly<{
   directory: string;
   projectID?: string;
+  instance?: string;
   waitFor?: Extract<
     import("@otk/protocol").DesiredExecution,
     { mode: "container" }

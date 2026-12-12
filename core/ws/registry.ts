@@ -20,7 +20,11 @@ import {
   type SessionAdmission,
 } from "../index/ownership.ts";
 import { SessionReads } from "../index/session-reads.ts";
-import { PlacementResolver, type PlacementScope } from "../placement.ts";
+import {
+  PlacementResolver,
+  type PlacementScope,
+  selectCreateInstance,
+} from "../placement.ts";
 import { OperationFailure } from "@otk/protocol";
 import {
   captureReadConnection,
@@ -152,6 +156,9 @@ export class RpcRegistry {
       store,
       sessionTarget: (id) => this.#target(id),
       placedTarget: (scope, execution) => {
+        if (scope.instance !== undefined && !execution?.instanceID) {
+          selectCreateInstance(scope.instance, "", []);
+        }
         const id = execution?.instanceID ??
           this.#sessions?.placement.resolve(scope);
         if (id && !execution?.instanceID) execution?.pinInstance?.(id);
