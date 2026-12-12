@@ -28,7 +28,7 @@ import {
   loadDockerProfile,
   recordedDockerProfiles,
   SHIPPED_TEMPLATE,
-} from "@otk/harness-opencode-docker";
+} from "@otk/containers";
 import type { HarnessSink } from "@otk/harness";
 import { TerminalSocket } from "@otk/client";
 import { DatabaseSync } from "node:sqlite";

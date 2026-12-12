@@ -62,7 +62,7 @@ import {
   TemplatePathEditError,
   validateContainerPaths,
   writeTemplatePaths,
-} from "@otk/harness-opencode-docker";
+} from "@otk/containers";
 import {
   type ExecutionScope,
   instanceLabel,
