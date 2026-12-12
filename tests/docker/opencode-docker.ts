@@ -20,6 +20,7 @@ import {
 } from "@otk/protocol";
 import { opencodeV2SessionID as ids } from "@otk/harness-opencode-v2-server";
 import {
+  containerEnvironmentView,
   createDockerHarness,
   createDockerProfile,
   dockerConfigForProfile,
@@ -1192,6 +1193,94 @@ Deno.test("Providers sign in over real callbacks in isolated Podman and host mod
 Deno.test("Claude Agent signs in through the selected container's own terminal", () =>
   withResources("external provider browser", verifyExternalProvider));
 
+Deno.test("container place streams all bytes without publishing process env in Podman metadata", function verifyPrivateByteStream() {
+  return withResources(
+    "container place byte stream",
+    async function verifyPipe() {
+      assertEquals(Deno.env.get("OTK_DOCKER_TEST_DISPOSABLE"), "1");
+      const name = `otk-place-test-${crypto.randomUUID()}`;
+      const container = await dockerPodman(
+        "run",
+        "-d",
+        "--name",
+        name,
+        SHIPPED_TEMPLATE.image,
+        "sleep",
+        "infinity",
+      );
+      resources().defer(
+        "remove byte stream container",
+        async function removeFixture() {
+          await dockerPodman("rm", "-f", "--time=0", container);
+        },
+      );
+      const process = containerEnvironmentView({
+        profile: { key: name, home: "/root" },
+        status() {
+          return { container, epoch: 1 };
+        },
+      }).facets.process!;
+      const sentinel = crypto.randomUUID();
+      const { stdin, stdout, stderr } = await process.pipe!({
+        argv: [
+          "python3",
+          "-c",
+          "import os, sys; print(os.environ['OTK_PLACE_SENTINEL'], flush=True); sys.stdout.buffer.write(sys.stdin.buffer.read())",
+        ],
+        env: { OTK_PLACE_SENTINEL: sentinel },
+        cwd: "/",
+      }, { signal: AbortSignal.timeout(30_000) });
+      const received = new Response(stdout).arrayBuffer();
+      const diagnostics = new Response(stderr).text();
+      const payload = new Uint8Array(256);
+      for (let byte = 0; byte < payload.length; byte++) payload[byte] = byte;
+      try {
+        const inspect = await dockerPodman("inspect", container);
+        const [record] = JSON.parse(inspect);
+        assert(!inspect.includes(sentinel));
+        assertEquals(record.ExecIDs?.length, 1);
+        const [execID] = record.ExecIDs;
+        const graphRoot = await dockerPodman(
+          "info",
+          "--format",
+          "{{.Store.GraphRoot}}",
+        );
+        const decoder = new TextDecoder();
+        let found = false;
+        for (const state of [graphRoot, join(graphRoot, "libpod")]) {
+          for await (const file of Deno.readDir(state)) {
+            if (
+              !file.isFile ||
+              !/^(?:db\.sql(?:-wal)?|bolt_state\.db)$/.test(file.name)
+            ) continue;
+            const data = decoder.decode(
+              await Deno.readFile(join(state, file.name)),
+            );
+            found ||= data.includes(execID);
+            assert(
+              !data.includes(sentinel),
+              "exec metadata contained the environment sentinel",
+            );
+          }
+        }
+        assert(
+          found,
+          "expected the live exec session in the runtime's state files",
+        );
+      } finally {
+        const writer = stdin.getWriter();
+        await writer.write(payload);
+        await writer.close();
+      }
+      const bytes = new Uint8Array(await received);
+      const expected = new TextEncoder().encode(`${sentinel}\n`);
+      assertEquals(bytes.slice(0, expected.length), expected);
+      assertEquals(bytes.slice(expected.length), payload);
+      assertEquals(await diagnostics, "");
+    },
+  );
+});
+
 Deno.test("Saved Other container policy and passive views do not run Podman containers", () =>
   withResources("passive startup with saved Other policy", async () => {
     const project = await tempDir("passive-container-policy-");
@@ -1236,6 +1325,85 @@ Deno.test("Saved Other container policy and passive views do not run Podman cont
       "Saved Other container policy, welcome and passive reads: 0 Podman container creations",
     );
   }));
+
+Deno.test("container place abort sends TERM and kills a child that ignores it", function verifyContainerAbort() {
+  return withResources(
+    "container place abort",
+    async function verifyTermAndKill() {
+      assertEquals(Deno.env.get("OTK_DOCKER_TEST_DISPOSABLE"), "1");
+      const key = `otk-place-abort-${crypto.randomUUID()}`;
+      const container = await dockerPodman(
+        "run",
+        "-d",
+        "--name",
+        key,
+        SHIPPED_TEMPLATE.image,
+        "sleep",
+        "infinity",
+      );
+      resources().defer(
+        "remove abort container",
+        async function removeFixture() {
+          await dockerPodman("rm", "-f", "--time=0", container);
+        },
+      );
+      const process = containerEnvironmentView({
+        profile: { key, home: "/root" },
+        status() {
+          return { container, epoch: 1 };
+        },
+      }).facets.process!;
+      for (const ignore of [false, true]) {
+        const controller = new AbortController();
+        const attached = await process.pipe!({
+          argv: [
+            "python3",
+            "-c",
+            [
+              "import signal",
+              "def term(*_):",
+              "    print('TERM received', flush=True)",
+              ignore ? "    return" : "    raise SystemExit()",
+              "signal.signal(signal.SIGTERM, term)",
+              "print('ready', flush=True)",
+              "while True: signal.pause()",
+            ].join("\n"),
+          ],
+          cwd: "/",
+        }, { signal: controller.signal });
+        const diagnostics = new Response(attached.stderr).text();
+        const stdout = attached.stdout.getReader();
+        try {
+          assertEquals(
+            new TextDecoder().decode((await stdout.read()).value),
+            "ready\n",
+          );
+        } finally {
+          controller.abort();
+        }
+        await waitFor(
+          function state() {
+            return process.state({ handle: attached.handle }, {
+              signal: AbortSignal.timeout(2_000),
+            });
+          },
+          function exited(value) {
+            return value.state === "exited";
+          },
+          12_000,
+        );
+        assertEquals(
+          new TextDecoder().decode((await stdout.read()).value),
+          "TERM received\n",
+        );
+        assertEquals((await stdout.read()).done, true);
+        stdout.releaseLock();
+        if (!ignore) assertEquals(await diagnostics, "");
+        else await diagnostics;
+      }
+    },
+  );
+});
 
 Deno.test("Two profiles from one template launch together on distinct published ports", () =>
   withResources("parallel Docker profiles", async () => {
