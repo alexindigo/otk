@@ -22,23 +22,23 @@ interface ActivePart {
   timer?: ReturnType<typeof setTimeout>;
 }
 
-/** Stop before the unterminated line, including a CR split across chunks. */
-function publishLines(active: ActivePart, final = false): boolean {
+/** A live batch stops before the unterminated line, including a split CR. */
+function publishLines(active: ActivePart, releaseTail = false): boolean {
   const raw = active.recovering
     ? active.stream.text.slice(0, active.trustedLength)
     : active.stream.text;
   const from = active.lineBatch.text.length;
   const lf = raw.lastIndexOf("\n");
   const cr = raw.length > 1 ? raw.lastIndexOf("\r", raw.length - 2) : -1;
-  const end = final || active.shell.kind !== "text"
+  const end = releaseTail || active.shell.kind !== "text"
     ? raw.length
     : Math.max(lf, cr) + 1;
   if (end > from) {
     active.lineBatch.append(raw.slice(from, end));
-    active.released = final;
+    active.released = releaseTail;
     return true;
   }
-  if (!final || active.released) return false;
+  if (!releaseTail || active.released) return false;
   const changed = pendingMarkdown(active) !== undefined;
   active.released = true;
   return changed;
@@ -165,7 +165,33 @@ export class StreamBuffers {
     text: string,
     replacement = false,
   ): void {
+    this.#upsert(
+      sessionID,
+      messageID,
+      part,
+      text,
+      replacement ? "replace" : "appendable",
+    );
+  }
+  /** Release a complete acquired point without granting append authority. */
+  replaceFullPoint(
+    sessionID: string,
+    messageID: string,
+    part: StreamingPart,
+    text: string,
+  ): void {
+    this.#upsert(sessionID, messageID, part, text, "full-point");
+  }
+  #upsert(
+    sessionID: string,
+    messageID: string,
+    part: StreamingPart,
+    text: string,
+    mode: "appendable" | "replace" | "full-point",
+  ): void {
     const now = Date.now();
+    const replacement = mode !== "appendable";
+    const fullPoint = mode === "full-point";
     if (!replacement) {
       this.beginReply(sessionID, messageID);
       this.observeOutput(sessionID, messageID, now);
@@ -185,7 +211,10 @@ export class StreamBuffers {
         replacement && (!active.replacement && !active.recovering ||
           text.length < active.trustedLength)
       ) return;
-      if (replacement && !active.recovering && text === active.stream.text) {
+      if (
+        replacement && !active.recovering && text === active.stream.text &&
+        (!fullPoint || active.released)
+      ) {
         active.shell = shell;
         return;
       }
@@ -200,7 +229,7 @@ export class StreamBuffers {
         active.trustedLength = text.length;
       }
       active.shell = shell;
-      publishLines(active);
+      publishLines(active, fullPoint);
       active.version = ++this.#version;
       active.generation = ++this.#generation;
       active.published = active.version;
@@ -221,7 +250,7 @@ export class StreamBuffers {
         replacement,
         released: false,
       };
-      publishLines(next);
+      publishLines(next, fullPoint);
       this.#parts.set(part.id, next);
     }
   }

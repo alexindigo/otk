@@ -71,7 +71,10 @@ export interface ContractHostOptions {
   settings: Settings;
   sink?: HarnessSink;
   publication: TranscriptIngress;
-  bridgeDeps: Pick<ReportBridgeOptions, "now" | "diagnostic">;
+  bridgeDeps: Pick<
+    ReportBridgeOptions,
+    "now" | "diagnostic" | "recoveryPolicy"
+  >;
 }
 
 function hostedCall(
@@ -362,9 +365,13 @@ export function hostContractAdapter(
   }
 
   async function detach() {
+    publication.ownerLost();
     life.abort();
     requestPulls.clear();
     try {
+      await bridge?.stopTranscript();
+      publication.stop();
+      publication.resetClock();
       if (started) {
         await contractResult(adapter.stop(
           { intent: "detach" },
@@ -398,6 +405,7 @@ export function hostContractAdapter(
   }
 
   function changePageDemand(id: string, count: number) {
+    if (!count) bridge?.releaseViewer(id as SessionID);
     const lifetime = captures.get(id);
     if (lifetime) lifetime.retire = count === 0;
     else if (!count) publication.resetClock(id);
@@ -462,6 +470,19 @@ export function hostContractAdapter(
           return (await contractResult(
             adapter.sessions.get({ id }, call(signal)),
           )).session;
+        },
+        async readRepair(id, messageID, signal) {
+          if (adapter.messages.get) {
+            return (await contractResult(
+              adapter.messages.get({ id, messageID }, call(signal)),
+            )).message;
+          }
+          const { items } = await contractResult(
+            adapter.messages.list({ id }, call(signal)),
+          );
+          return items.find(function byMessage(item) {
+            return item.id === messageID;
+          });
         },
         refreshRequests,
         readProjects: adapter.capabilities?.["projects.native"]?.list &&
@@ -567,7 +588,14 @@ export function hostContractAdapter(
           call(signal),
         ),
       );
-      return sessionWithRevert(result.session);
+      const fact = purpose === "send"
+        ? result.session
+        : bridge?.observeSessionRevert(
+          result.session,
+          publication.subscribed(id) ||
+            !!bridge.hasTranscriptSnapshot(id as SessionID),
+        ) ?? result.session;
+      return sessionWithRevert(fact);
     },
     async listSessions({ directory, parentID, query, before, limit }, signal) {
       const admitted = generation;
@@ -639,8 +667,8 @@ export function hostContractAdapter(
               }
               if (hasSnapshot) publication.checkpoint(id);
               const sealed = capture.seal();
-              const recovering: Parameters<typeof publication.pageCatchup>[1] =
-                [];
+              const recovering =
+                bridge?.recovery(id as SessionID, opts.retryRecovery) ?? [];
               const messages = items.map(function message(fact) {
                 const projected = messageFactToMessage(id as SessionID, fact);
                 return hasSnapshot ? publication.overlay(projected) : projected;
