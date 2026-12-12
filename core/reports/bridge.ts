@@ -30,6 +30,7 @@ import type {
 import type {
   HarnessSink,
   ProjectSeed,
+  StreamingTextPart,
   TextPartIdentity,
   TranscriptIngress,
 } from "@otk/harness";
@@ -57,7 +58,11 @@ type Publication = Pick<
   TranscriptIngress,
   | "checkpoint"
   | "publish"
+  | "retain"
+  | "replay"
+  | "subscribed"
   | "open"
+  | "observePart"
   | "append"
   | "partEnded"
   | "replyOpened"
@@ -65,6 +70,7 @@ type Publication = Pick<
   | "sessionEnded"
   | "invalidate"
   | "release"
+  | "resetClock"
   | "observeOutput"
 >;
 type Diagnostic = {
@@ -110,6 +116,7 @@ export interface ReportBridge extends ReportPort {
   ): Delivery | undefined;
   requestViews(session: string): RequestUpsert[];
   mergeListed(items: readonly SessionMetadata[]): SessionMetadata[];
+  hasTranscriptSnapshot(id: SessionID): boolean;
 }
 
 function workEvidence(fact: WorkEvidenceFact): EvidenceInventory {
@@ -610,7 +617,10 @@ interface TrackedPart {
   text: string;
   open: boolean;
   applied: Map<number, string>;
+  settled?: StreamingTextPart;
 }
+type FinalParts = NonNullable<TranscriptReport["final"]>;
+type FinalPart = FinalParts[number];
 interface Stream {
   generation: number;
   sessions: Set<SessionID>;
@@ -618,8 +628,9 @@ interface Stream {
 interface Transcript {
   stream: StreamID;
   parts: Map<string, TrackedPart>;
-  settling: Set<string>;
+  settling: Map<string, FinalPart | undefined>;
   invalid: boolean;
+  snapshot: boolean;
 }
 type RequestMark = { position: number; stream: StreamID };
 interface RequestState {
@@ -718,6 +729,8 @@ export function createReportBridge(
   >();
   const transcripts = new Map<SessionID, Transcript>();
   const messages = new Map<SessionID, Map<string, KnownMessage>>();
+  const endedParts = new Map<SessionID, Set<string>>();
+  const deleted = new Set<SessionID>();
   const delivery = new Map<SessionID, Map<string, Delivery>>();
   const pending = new Map<SessionID, RequestState>();
   const projectsByID = new Map<string, NativeProjectFact>();
@@ -757,6 +770,9 @@ export function createReportBridge(
     streams.clear();
     metadata.clear();
     transcripts.clear();
+    messages.clear();
+    endedParts.clear();
+    deleted.clear();
     delivery.clear();
     pending.clear();
     requestRoutes.clear();
@@ -849,6 +865,7 @@ export function createReportBridge(
   function sessionIndex(input: SessionsReport, stream: Stream): void {
     const upserts = new Map<SessionID, SessionMetadata>();
     for (const fact of input.upsert ?? []) {
+      if (deleted.has(fact.id)) continue;
       const current = upserts.get(fact.id) ??
         (sink.index
           ? sink.index.getMetadata(fact.id)
@@ -859,12 +876,11 @@ export function createReportBridge(
       upserts.set(fact.id, value);
     }
     for (const id of input.remove ?? []) {
+      if (deleted.has(id)) continue;
       upserts.delete(id);
       stream.sessions.delete(id);
       metadata.delete(id);
-      transcripts.delete(id);
-      messages.delete(id);
-      delivery.delete(id);
+      retireDeletedTranscript(id);
       pending.delete(id);
       requestRoutes.remove(id);
       sink.indexRemove(id);
@@ -880,6 +896,16 @@ export function createReportBridge(
       sink.indexReset(rows);
     }
     for (const value of upserts.values()) sink.indexUpsert(value);
+  }
+  function retireDeletedTranscript(id: SessionID): void {
+    deleted.add(id);
+    publication.sessionEnded(id, "deleted");
+    publication.release(id);
+    publication.resetClock(id);
+    transcripts.delete(id);
+    messages.delete(id);
+    endedParts.delete(id);
+    delivery.delete(id);
   }
   function mergeListed(items: readonly SessionMetadata[]): SessionMetadata[] {
     synchronizeStart();
@@ -900,6 +926,7 @@ export function createReportBridge(
   function sessionActivity(input: ActivityFact[], stream: Stream): void {
     for (const fact of input) {
       const { session, reply, state, outcome } = fact;
+      if (deleted.has(session)) continue;
       stream.sessions.add(session);
       projectActivity(fact);
       if (state === "busy" && reply) publication.replyOpened(session, reply);
@@ -960,29 +987,67 @@ export function createReportBridge(
   function key(message: string, part: string): string {
     return JSON.stringify([message, part]);
   }
+  function publishTranscript(
+    session: SessionID,
+    event: Parameters<Publication["publish"]>[1],
+  ): void {
+    if (publication.subscribed(session)) {
+      publication.publish(session, event);
+      return;
+    }
+    publication.retain(session, event);
+    publication.replay.delivery.record({
+      sessionID: session,
+      operation: event.op,
+      state: "unsubscribed",
+      ...(event.op === "message.upsert" ? { messageID: event.message.id } : {}),
+    });
+  }
   function track(
+    session: SessionID,
     view: Transcript,
     message: string,
     fact: PartFact,
     projected: Part,
-  ): void {
+  ): Part {
     const id = key(message, fact.id);
     if (projected.kind !== "text" && projected.kind !== "reasoning") {
       view.parts.delete(id);
-      return;
+      return projected;
     }
     const { blocks: _blocks, ...identity } = projected;
+    const ended = endedParts.get(session)?.has(id) ?? false;
+    const previous = view.parts.get(id);
+    if (ended && previous?.settled) return previous.settled;
+    const projectedPart = publication.observePart(
+      session,
+      message,
+      identity,
+      function checkpoint() {
+        return { text: fact.text ?? "", source: projected.source };
+      },
+      ended,
+    );
+    if (previous?.open && projectedPart.stream?.mode === "appendable") {
+      return projectedPart;
+    }
     view.parts.set(id, {
       identity,
       text: fact.text ?? "",
       open: false,
       applied: new Map(),
     });
+    return projectedPart;
   }
   function knownMessages(session: SessionID): Map<string, KnownMessage> {
     let known = messages.get(session);
     if (!known) messages.set(session, known = new Map());
     return known;
+  }
+  function hasTranscriptSnapshot(session: SessionID): boolean {
+    synchronizeStart();
+    const view = transcripts.get(session);
+    return view?.snapshot === true && !view.invalid;
   }
   function publishMessage(
     session: SessionID,
@@ -991,7 +1056,13 @@ export function createReportBridge(
   ): void {
     const message = messageFactToMessage(session, fact);
     for (let i = 0; i < fact.parts.length; i++) {
-      track(view, fact.id, fact.parts[i], message.parts[i]);
+      message.parts[i] = track(
+        session,
+        view,
+        fact.id,
+        fact.parts[i],
+        message.parts[i],
+      );
     }
     if (
       fact.time.firstOutput !== undefined || fact.time.lastOutput !== undefined
@@ -1003,14 +1074,9 @@ export function createReportBridge(
         fact.time.lastOutput,
       );
     }
-    publication.publish(session, { op: "message.upsert", message });
+    publishTranscript(session, { op: "message.upsert", message });
     for (const part of message.parts) {
-      if (view.settling.has(key(message.id, part.id))) {
-        transcriptEnded(session, view, [{
-          message: message.id,
-          part: part.id,
-        }]);
-      }
+      settleTrackedPart(session, view, message.id, part.id);
     }
     const known = knownMessages(session);
     const parts = known.get(message.id)?.parts ?? new Set<string>();
@@ -1025,6 +1091,7 @@ export function createReportBridge(
   function transcriptSnapshot(input: TranscriptReport, view: Transcript): void {
     if (!input.snapshot) return;
     view.invalid = false;
+    view.snapshot = true;
     const removals = snapshotRemovals(
       messages.get(input.session) ?? new Map(),
       input.snapshot,
@@ -1045,16 +1112,19 @@ export function createReportBridge(
       publishMessage(input.session, fact, view);
     }
     for (const { message, part } of input.upsert?.parts ?? []) {
-      const projected = partFactToPart(part, undefined, now());
-      track(view, message, part, projected);
-      publication.publish(input.session, {
+      const projected = track(
+        input.session,
+        view,
+        message,
+        part,
+        partFactToPart(part, undefined, now()),
+      );
+      publishTranscript(input.session, {
         op: "part.upsert",
         messageID: message,
         part: projected,
       });
-      if (view.settling.has(key(message, part.id))) {
-        transcriptEnded(input.session, view, [{ message, part: part.id }]);
-      }
+      settleTrackedPart(input.session, view, message, part.id);
       const known = knownMessages(input.session);
       const owner = known.get(message) ??
         { id: message, parts: new Set<string>() };
@@ -1064,7 +1134,7 @@ export function createReportBridge(
     for (const { message, part } of input.remove?.parts ?? []) {
       view.parts.delete(key(message, part));
       view.settling.delete(key(message, part));
-      publication.publish(input.session, {
+      publishTranscript(input.session, {
         op: "part.remove",
         messageID: message,
         partID: part,
@@ -1077,12 +1147,12 @@ export function createReportBridge(
           view.parts.delete(id);
         }
       }
-      for (const id of view.settling) {
+      for (const id of view.settling.keys()) {
         if (id.startsWith(`[${JSON.stringify(message)},`)) {
           view.settling.delete(id);
         }
       }
-      publication.publish(input.session, {
+      publishTranscript(input.session, {
         op: "message.remove",
         messageID: message,
       });
@@ -1102,16 +1172,26 @@ export function createReportBridge(
   ): void {
     for (const append of appends) {
       if (view.invalid) return;
-      const part = view.parts.get(key(append.message, append.part));
+      const partKey = key(append.message, append.part);
+      const part = view.parts.get(partKey);
       if (part?.applied.get(append.offset) === append.text) continue;
-      if (part && append.offset === part.text.length) {
+      if (
+        part && !endedParts.get(session)?.has(partKey) &&
+        append.offset === (part.open ? part.text.length : 0)
+      ) {
         if (!part.open) {
-          publication.open(
+          const seed = publication.open(
             session,
             append.message,
             part.identity,
-            part.text + append.text,
+            append.text,
           );
+          part.text = "";
+          publishTranscript(session, {
+            op: "part.upsert",
+            messageID: append.message,
+            part: seed,
+          });
         } else if (
           !publication.append(session, append.message, append.part, append.text)
         ) {
@@ -1131,19 +1211,68 @@ export function createReportBridge(
       log({ report: "transcript.append", stream: view.stream, session });
     }
   }
+  function settleTrackedPart(
+    session: SessionID,
+    view: Transcript,
+    message: string,
+    part: string,
+  ): void {
+    const id = key(message, part);
+    if (!view.settling.has(id)) return;
+    const final = view.settling.get(id);
+    transcriptEnded(session, view, [{ message, part }], final ? [final] : []);
+  }
   function transcriptEnded(
     session: SessionID,
     view: Transcript,
     ended: TranscriptPartKey[],
+    final: FinalParts = [],
   ): void {
-    for (const { message, part } of ended) {
-      const id = key(message, part);
-      const tracked = view.parts.get(id);
+    const finals = new Map(final.map(function finalKey(value) {
+      return [key(value.key.message, value.key.part), value];
+    }));
+    const ends = new Map(ended.map(function endKey(value) {
+      return [key(value.message, value.part), value];
+    }));
+    for (const [id, value] of finals) ends.set(id, value.key);
+    for (const [id, { message, part }] of ends) {
+      const canonical = finals.get(id);
+      let tracked = view.parts.get(id);
+      if (
+        !tracked &&
+        (canonical?.kind === "text" || canonical?.kind === "reasoning")
+      ) {
+        const identity = canonical.kind === "text"
+          ? { kind: "text" as const, id: part, synthetic: false }
+          : { kind: "reasoning" as const, id: part, time: { start: now() } };
+        tracked = {
+          identity,
+          text: canonical.text,
+          open: false,
+          applied: new Map(),
+        };
+        view.parts.set(id, tracked);
+      }
       if (!tracked) {
-        view.settling.add(id);
+        view.settling.set(id, canonical);
         continue;
       }
-      publication.partEnded(session, message, tracked.identity, tracked.text);
+      tracked.text = canonical?.text ?? tracked.text;
+      const finished = publication.partEnded(
+        session,
+        message,
+        tracked.identity,
+        tracked.text,
+      );
+      tracked.settled = finished;
+      let retired = endedParts.get(session);
+      if (!retired) endedParts.set(session, retired = new Set());
+      retired.add(id);
+      publishTranscript(session, {
+        op: "part.upsert",
+        messageID: message,
+        part: finished,
+      });
       view.settling.delete(id);
       tracked.open = false;
     }
@@ -1213,7 +1342,7 @@ export function createReportBridge(
     try {
       const stream = accept(input.stream, "transcript");
       const { session } = input;
-      if (!stream) return;
+      if (!stream || deleted.has(session)) return;
       stream.sessions.add(session);
       let view = transcripts.get(session);
       if (view && view.stream !== input.stream && !input.snapshot) return;
@@ -1222,15 +1351,16 @@ export function createReportBridge(
         view = {
           stream: input.stream,
           parts: new Map(),
-          settling: new Set(),
+          settling: new Map(),
           invalid: false,
+          snapshot: false,
         };
         transcripts.set(session, view);
       }
       transcriptSnapshot(input, view);
       transcriptChanges(input, view);
       transcriptAppend(session, view, input.append ?? []);
-      transcriptEnded(session, view, input.ended ?? []);
+      transcriptEnded(session, view, input.ended ?? [], input.final);
       transcriptState(input);
       if (input.invalid) {
         view.invalid = true;
@@ -1792,5 +1922,6 @@ export function createReportBridge(
     deliveryFor,
     requestViews: listRequestViews,
     mergeListed,
+    hasTranscriptSnapshot,
   };
 }
