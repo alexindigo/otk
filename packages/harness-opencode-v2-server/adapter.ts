@@ -13,6 +13,7 @@ import type {
   AdapterCapabilities,
   Admission,
   Call,
+  Files,
   Instance,
   MessageReads,
   MessagesSnapshotCapability,
@@ -69,6 +70,7 @@ import { V2SessionLists } from "./session-lists.ts";
 import { applyStartupChunks } from "./startup-chunks.ts";
 import { V2Catalogs } from "./catalogs.ts";
 import { Transcript } from "./transcript.ts";
+import { readNativeTranscriptPosition } from "./native-transcript-position.ts";
 import { errorText } from "./classify.ts";
 import { revertSession, sessionActions } from "./session-actions.ts";
 import { readSessionActivity, withSessionActivity } from "./recency.ts";
@@ -88,6 +90,8 @@ import { apiImageAttachment } from "./task-images.ts";
 
 export interface OpencodeV2ServerConfig {
   serviceFile: string;
+  /** This service's own database in the start environment, if host-mappable. */
+  nativeDbPath?: string;
   harness: {
     requestms: number;
     reconnectmax: number;
@@ -132,7 +136,11 @@ function transcriptRead<T>(
 /** Managed-service connection, native identity and capability composition. */
 export class OpencodeV2ServerAdapter implements Adapter {
   readonly start: Instance["start"] = async (input, call) => {
-    await this.#start(call, input.retainedSessions);
+    await this.#start(
+      call,
+      input.environment.facets.files,
+      input.retainedSessions,
+    );
     return {};
   };
   readonly stop: Instance["stop"] = async () => {
@@ -251,7 +259,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
   readonly pending: V2Pending;
   readonly prompts: V2Prompt;
   readonly #shells = new V2Shells();
-  #run?: object;
+  #run?: { files?: Files };
   #retainedSessions: readonly SessionID[] = [];
   #stopping?: Promise<void>;
   #reportStream?: StreamID;
@@ -394,6 +402,20 @@ export class OpencodeV2ServerAdapter implements Adapter {
         stream: () => this.#reportStream,
       },
       client: () => this.stream.readClient,
+      sequence: async (
+        input: { sessionID: string; messageID?: string },
+        lifetime: AbortSignal,
+      ) => {
+        const path = config.nativeDbPath, files = this.#run?.files;
+        const generation = this.stream.readSignal;
+        if (!path || !files || !generation) return;
+        const signal = AbortSignal.any([lifetime, generation]);
+        return await readNativeTranscriptPosition(
+          { path, files, admission: config.admission },
+          input,
+          signal,
+        );
+      },
       policy: config.messages,
       digest,
       recoveredFailure: (
@@ -661,13 +683,14 @@ export class OpencodeV2ServerAdapter implements Adapter {
   }
   async #start(
     { signal }: Call,
+    files: Files | undefined,
     retainedSessions: readonly SessionID[] = [],
   ): Promise<void> {
     signal.throwIfAborted();
     if (this.#run || this.#stopping) {
       throw new HarnessError("started", "Harness is already started");
     }
-    const run = this.#run = {};
+    const run = this.#run = { files };
     this.#readerConnected = false;
     this.#retainedSessions = retainedSessions;
     const { digest, config } = this;
@@ -1095,8 +1118,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
           },
         };
         const message = requestFailureRecord(id, failure);
-        // Resolving the retained record's native anchor borrows the digest
-        // scheduler. Release the interactive turn just as for native I/O.
+        // Release the interactive turn while awaiting native I/O admission.
         const retained = this.transcript.failure(message, operation?.signal);
         await (operation?.wait ? operation.wait(retained) : retained);
         const part = message.parts[0];
@@ -1885,9 +1907,12 @@ export class OpencodeV2ServerAdapter implements Adapter {
       await this.#errors.retainHistory(
         requestOwner,
         `${event.type}:${identity}`,
+        // Retain a delivered outcome even if its native position is no longer
+        // available. The lookup borrows the current generation independently.
         () => this.transcript.event(event),
       );
-    } else await this.transcript.event(event);
+      signal.throwIfAborted();
+    } else await this.transcript.event(event, signal);
     const shell = this.#shells.event(event);
     if (shell) {
       this.#queueMetadata(

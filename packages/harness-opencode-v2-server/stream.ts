@@ -127,6 +127,9 @@ export class V2Stream {
   get readClient(): V2Client {
     return this.#readClient ?? this.client;
   }
+  get readSignal(): AbortSignal | undefined {
+    return (this.#readClient ?? this.#client)?.signal;
+  }
   start(): Promise<void> {
     if (this.#lifetime || this.#stopping) {
       return Promise.reject(new Error("Harness is already started"));

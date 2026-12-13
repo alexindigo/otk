@@ -2816,8 +2816,9 @@ export class Transcript {
    * page merging and live publication rather than a second session error store. */
   async failure(
     message: Message,
-    signal: AbortSignal = this.#lifetime.signal,
+    parent: AbortSignal = this.#lifetime.signal,
   ): Promise<void> {
+    const signal = AbortSignal.any([parent, this.#lifetime.signal]);
     const key = requestKey(message.id);
     const previous = await this.requests.get(message.sessionID, key);
     signal.throwIfAborted();
@@ -3141,17 +3142,18 @@ export class Transcript {
     id: string,
     type: string,
     messageID: string | undefined,
+    signal: AbortSignal,
   ): Promise<void> {
     if (type === "session.revert.cleared") await this.requests.cutoff(id, null);
     if (type === "session.revert.staged" && messageID) {
       let seq: number | undefined;
       try {
-        seq = await this.#sequence(id, messageID);
+        seq = await this.#sequence(id, messageID, signal);
       } catch (error) {
-        this.#lifetime.signal.throwIfAborted();
+        signal.throwIfAborted();
         this.options.diagnostic(error);
       }
-      this.#lifetime.signal.throwIfAborted();
+      signal.throwIfAborted();
       await this.requests.cutoff(id, seq ?? null);
     }
     if (type === "session.revert.committed") {
@@ -3174,20 +3176,15 @@ export class Transcript {
   }
   async #sequence(
     id: string,
-    messageID?: string,
-    signal = this.#lifetime.signal,
+    messageID: string | undefined,
+    signal: AbortSignal,
   ): Promise<number | undefined> {
     signal.throwIfAborted();
-    const input = { sessionID: id, ...(messageID ? { messageID } : {}) };
-    if (this.options.sequence) {
-      return await this.options.sequence(input, signal);
-    }
-    if (!this.options.digest) return;
-    return (await this.options.digest.read("opcv2.request.anchor", input, {
-      owner: `v2-request-anchor:${id}`,
-      priority: "attention",
-      signal,
-    })).seq;
+    const input = {
+      sessionID: id,
+      ...(messageID === undefined ? {} : { messageID }),
+    };
+    return await this.options.sequence?.(input, signal);
   }
   #announce(id: string, outcome: Message, position: RequestPosition): void {
     if (!this.#subscriptions.has(id) || this.#lifetime.signal.aborted) return;
@@ -3327,10 +3324,17 @@ export class Transcript {
       }),
     );
   }
-  async event(event: V2Event): Promise<void> {
+  async event(
+    event: V2Event,
+    parent?: AbortSignal,
+  ): Promise<void> {
+    const lifetime = this.#lifetime.signal;
+    const signal = parent ? AbortSignal.any([parent, lifetime]) : lifetime;
     try {
-      await this.#event(event);
+      parent?.throwIfAborted();
+      await this.#event(event, signal);
     } catch (error) {
+      parent?.throwIfAborted();
       const sid = text(event.data.sessionID);
       if (sid && sid !== "global") this.#repairHistory(ids.encode(sid));
       throw error;
@@ -3366,7 +3370,7 @@ export class Transcript {
         ? known?.id ?? sourceID
         : sourceID);
   }
-  async #event(event: V2Event): Promise<void> {
+  async #event(event: V2Event, signal: AbortSignal): Promise<void> {
     if (event.type === "agent.updated" || event.type === "config.updated") {
       this.colors?.reset(event.location?.directory);
     }
@@ -3476,7 +3480,7 @@ export class Transcript {
         requestID = text(d.requestID) ?? text(request.id);
       if (!requestID) return;
       const previous = await this.requests.get(id, requestID);
-      this.#lifetime.signal.throwIfAborted();
+      signal.throwIfAborted();
       if (event.type === "permission.asked" || event.type === "form.created") {
         await this.requests.observe({ id: requestID, sessionID: id, request });
       } else if (
@@ -3489,6 +3493,8 @@ export class Transcript {
           requestID,
           requestOutcome(event, id, requestID, previous?.request),
           previous,
+          undefined,
+          signal,
         );
       }
       return;
@@ -3516,6 +3522,8 @@ export class Transcript {
         outcome.id,
         outcome,
         previous,
+        undefined,
+        signal,
       );
       if (live) {
         live.raw.retry = {
@@ -3553,6 +3561,7 @@ export class Transcript {
         id,
         event.type,
         text(record(revert).messageID),
+        signal,
       );
       if (event.type === "session.revert.committed") {
         this.#confirmRevert(id, event);
@@ -3586,6 +3595,8 @@ export class Transcript {
         outcome.id,
         outcome,
         await this.requests.get(id, outcome.id),
+        undefined,
+        signal,
       );
       this.#repairHistory(id, text(d.messageID) ?? text(d.assistantMessageID));
       return;

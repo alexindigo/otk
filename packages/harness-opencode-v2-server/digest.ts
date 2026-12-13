@@ -1462,10 +1462,6 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
         await this.#ensure(input.sessionID, signal, false);
         return await this.transcript.facts(input, signal);
       },
-      "opcv2.request.anchor": async (input, signal) => {
-        await this.#ensure(input.sessionID, signal, false);
-        return this.transcript.sequence(input.sessionID, input.messageID);
-      },
       "opcv2.transcript.head": async (input, signal) => {
         const connection = this.#connection;
         const { client, native } = await this.source.prepare(signal);

@@ -172,7 +172,8 @@ The foundation connection owner composes staged capabilities. Catalogs are
 selected when explicit `digest` and `catalogs` policies are supplied. The
 application worker port can be injected as the fifth constructor argument;
 standalone API integrations use the same neutral scheduler and read-admission
-owners. No history database is opened in the serving isolate.
+owners. Native history pages stay with the worker; the adapter only opens the
+optional host-mapped native database for scalar request anchor probes.
 
 `V2Catalogs` borrows the shared `DirectoryCatalogs` owner. Per-kind
 warm/consumer demand is independent of passive subscriptions; warm reads yield
@@ -371,7 +372,11 @@ outcome carries a plugin position `{after, rank, basis}`: the session
 aggregate's last durable sequence delivered before it, and its delivery rank
 inside that gap. A per-connection watermark gives `after` directly; without one,
 the first later durable event of that session proves it (`seq - 1`), and until
-then one keyed `max(seq)` probe through the worker channel bounds it. With no
+then one session-scoped latest-sequence probe bounds it. The adapter resolves
+its owned database path through the current environment's `files.local` facet
+and opens it read-only under the optional foreground admission lease. Staged
+reverts use the same probe with an exact message ID. The host mapping, not the
+worker's source proof, establishes which database the adapter may open. With no
 sequence evidence the record is placed by its native clock. The projected order
 `after + rank/(rank+1)` lies strictly between native sequences. Pages honour the
 staged revert cutoff; a committed revert retires observations at or after its

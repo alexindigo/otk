@@ -92,7 +92,6 @@ function jsonCodec<
     | "opcv2.transcript"
     | "opcv2.transcript.head"
     | "opcv2.message.prefetch"
-    | "opcv2.request.anchor"
     | "opcv2.helper.progress",
 >(): ProviderReadCodec<K> {
   return {
@@ -129,7 +128,6 @@ export const transcriptReadCodecs: ProviderReadCodecs = {
   "opcv2.transcript": jsonCodec<"opcv2.transcript">(),
   "opcv2.transcript.head": jsonCodec<"opcv2.transcript.head">(),
   "opcv2.message.prefetch": jsonCodec<"opcv2.message.prefetch">(),
-  "opcv2.request.anchor": jsonCodec<"opcv2.request.anchor">(),
 };
 function questionCalls(
   content: readonly unknown[],
@@ -666,21 +664,6 @@ export class TranscriptReads {
       turns.push(...steps.reverse());
     }
     return turns;
-  }
-  /** One index probe of native sequence: the latest message, or one message.
-   * No body, no population. Absent without a source-proven database. */
-  sequence(sessionID: string, messageID?: string): { seq?: number } {
-    const sql = this.native();
-    if (!sql) return {};
-    const sid = ids.decode(sessionID),
-      row = messageID
-        ? sql.prepare(
-          "SELECT seq FROM session_message WHERE session_id=? AND id=?",
-        ).get(sid, messageID)
-        : sql.prepare(
-          "SELECT seq FROM session_message WHERE session_id=? ORDER BY seq DESC LIMIT 1",
-        ).get(sid);
-    return row ? { seq: Number(row.seq) } : {};
   }
   head(
     sessionID: string,
