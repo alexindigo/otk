@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { fromFileUrl } from "@std/path";
+import type { PromptHistoryFact, PromptPartFact } from "@otk/contract";
 import type { HistoryEntry, PromptPart } from "@otk/protocol";
 export interface StoredPart {
   id?: string;
@@ -18,6 +19,21 @@ export interface StoredPart {
     text?: { value?: string };
   };
   state?: { input?: { command?: string } };
+}
+
+function historyPartFact(part: PromptPart): PromptPartFact {
+  if (part.kind !== "file" || part.source !== "path") return part;
+  const { range, ...file } = part;
+  if (!range) return file;
+  const { start, end } = range;
+  return end === undefined
+    ? { ...file, from: start }
+    : { ...file, range: { start, end } };
+}
+
+/** Preserve the difference between a bounded range and a native start-only URL. */
+export function historyEntryFact(entry: HistoryEntry): PromptHistoryFact {
+  return { ...entry, parts: entry.parts.map(historyPartFact) };
 }
 /** One mapper for SQL batches and API fallback. Inline uploads become references. */
 export function historyEntry(

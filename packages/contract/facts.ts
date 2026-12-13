@@ -497,6 +497,8 @@ export interface PromptPartFact {
   size?: number;
   sidecarID?: string;
   mention?: { start: number; end: number; text: string };
+  /** Start-only range: without `range`, read from this line to the end. */
+  from?: number;
 }
 
 /** Design section 2.3: only supplied state fields replace their values.
@@ -611,8 +613,6 @@ export interface RequestFact {
   directory?: string;
   fields?: FormFieldFact[];
   fresh?: boolean;
-  presentation?: OpenValue<"question">;
-  questionID?: string;
   ext?: FactExtension;
 }
 

@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { ReportPort, SessionID } from "@otk/contract";
-import type { HarnessCore, SessionIndexView } from "@otk/harness";
+import type {
+  HarnessCore,
+  SessionIndexView,
+  TranscriptIngress,
+} from "@otk/harness";
 import {
   createReportBridge,
   type ReportBridge,
@@ -26,9 +30,14 @@ function boundStream<T extends { stream: string }>(
 
 /** Holds a legacy instance's report port before its own scoped start sink exists. */
 export function legacyReportBinding(
-  options: Omit<ReportBridgeOptions, "sink" | "startGeneration"> & {
-    publication: PagePublication;
-  },
+  options:
+    & Omit<ReportBridgeOptions, "sink" | "startGeneration" | "publication">
+    & {
+      publication:
+        & ReportBridgeOptions["publication"]
+        & PagePublication
+        & Pick<TranscriptIngress, "bind" | "ownerLost" | "stop">;
+    },
 ) {
   let bridge: ReportBridge | undefined;
   let worker: SessionIndexView | undefined;
@@ -111,6 +120,11 @@ export function legacyReportBinding(
       if (bridge) return await start.call(core, sink);
       const epoch = ++generation;
       worker = sink.index;
+      if (!readPage) {
+        options.publication.bind(function deliver(id, op, clock) {
+          if (epoch === generation) sink.content(id, op, clock);
+        });
+      }
       const next = createReportBridge({
         ...options,
         legacyPackets: !readPage,
@@ -133,8 +147,13 @@ export function legacyReportBinding(
     };
     core.stop = function stopReporting() {
       if (stopping) return stopping;
+      if (!readPage) options.publication.ownerLost();
       stopping = stop.call(core).finally(async function stopped() {
         await bridge?.stopTranscript();
+        if (!readPage) {
+          options.publication.stop();
+          options.publication.resetClock();
+        }
         bridge?.dispose();
         bridge = undefined;
         worker = undefined;
