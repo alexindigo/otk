@@ -113,7 +113,8 @@ import {
   ProgramExecutionSettings,
 } from "../features/program-container-settings.tsx";
 import { ProviderSettings } from "../features/provider-settings.tsx";
-import SessionView, { transcriptStatus } from "../components/SessionView.tsx";
+import SessionView from "../components/SessionView.tsx";
+import { transcriptStatus } from "../components/transcript-status.ts";
 import Prompt from "../components/Prompt.tsx";
 import { WaitingExecutionNotice } from "../components/ExecutionNotice.tsx";
 import { ComposerFrame } from "../components/ComposerTakeovers.tsx";
@@ -687,6 +688,7 @@ export default function Shell(
       loading: session.state.loading,
       paging: session.state.paging,
       continuity: session.state.continuity,
+      messageIDs: session.transcript?.state.messageIDs,
       transcript: session.transcript,
     });
   const initialLoad = () => {

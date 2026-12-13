@@ -119,9 +119,12 @@ export * from "./prompt-view.ts";
 export * from "./send-outcome.ts";
 export { projectGroup } from "./inbox.ts";
 export {
+  applyAuthoritativeHeldPreview,
   createTranscript,
+  shouldJoinNewestRead,
   type TranscriptOwner,
   type TranscriptState,
+  type TranscriptSyncState,
 } from "./transcript.ts";
 export * from "./transcripts.ts";
 export * from "./transcript-projection.ts";

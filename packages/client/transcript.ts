@@ -108,6 +108,35 @@ export interface TranscriptGapState extends CoverageGap {
 }
 
 export type TranscriptPresence = "unknown" | "empty" | "messages";
+export type TranscriptSyncState = "idle" | "cached" | "live";
+
+/** Whether ensure() must join the in-flight or required newest-read lifetime
+ * instead of walking older() cursors (e.g. while holding a clockless preview). */
+export function shouldJoinNewestRead(input: {
+  loading: boolean;
+  missing: boolean;
+  syncState: TranscriptSyncState;
+  fetching: boolean;
+  resuming: boolean;
+}): boolean {
+  return input.loading || input.missing || input.syncState === "cached" ||
+    input.fetching || input.resuming;
+}
+
+/** Replace any clockless cached preview with the server's authoritative held
+ * window, pruning retired rows while preserving browser-held Sends. */
+export function applyAuthoritativeHeldPreview(
+  projection: Pick<TranscriptProjection, "reconcile" | "retain">,
+  items: readonly Message[],
+): boolean {
+  if (!items.length) {
+    projection.retain(new Set());
+    return false;
+  }
+  projection.reconcile(items);
+  projection.retain(new Set(items.map((item) => item.id)));
+  return true;
+}
 
 export function mergeQuestionTurns(
   retained: MessagePage["questionTurns"],
@@ -158,6 +187,8 @@ export interface TranscriptState {
   exhausted: boolean;
   /** Missing baselines retain live operations until a successful recovery. */
   continuity: "loading" | "ready" | "missing";
+  /** Clockless previews ("cached") paint immediately while awaiting live sync. */
+  syncState: TranscriptSyncState;
   /** A retained boundary allows painting last-good bodies, not live reads. */
   retainedPreview?: true;
   error?: FailureValue;
@@ -701,6 +732,7 @@ export function createTranscript(
     paging: false,
     exhausted: false,
     continuity: "ready",
+    syncState: "idle",
     view: "content",
   });
   const binding = factory({ revision: 0 });
@@ -1257,6 +1289,7 @@ export function createTranscript(
     page: MessagePage,
     replay: readonly ClockedContent[],
     cause: NewestCause,
+    clearLoad = false,
   ) => {
     const { items, session: info } = page;
     const live = [...buffer, ...page.catchup].flatMap(({ clock, event }) =>
@@ -1339,6 +1372,8 @@ export function createTranscript(
       draft.content = content;
       draft.loading = false;
       draft.continuity = "ready";
+      draft.syncState = "live";
+      if (clearLoad) draft.load = undefined;
     });
     if (info) reportNotices(info);
     // Head repair's caller will run the batch. Otherwise only an on-screen
@@ -1393,16 +1428,18 @@ export function createTranscript(
       fetching = false;
       reconcileSuperseded(result, painted ?? consumed);
     };
+    const hasCachedPreview = !hasBaseline && state.syncState === "cached" &&
+      state.messageIDs.length > 0;
     fetching = true;
     buffer = [];
     bufferBytes = 0;
     missing = false;
     setState((draft) => {
-      draft.loading = true;
+      draft.loading = !(hasCachedPreview && !recovering);
       draft.paging = false;
       draft.continuity = recovering
         ? "missing"
-        : hasBaseline
+        : hasBaseline || hasCachedPreview
         ? "ready"
         : "loading";
       draft.error = undefined;
@@ -1434,9 +1471,8 @@ export function createTranscript(
         boundaryRead.deliver = undefined;
         boundaryRead.prompt = page.prompt?.id;
       }
-      if (page.load && !coverage(page.load)) {
-        throw new Error("Invalid message coverage");
-      }
+      const acceptedCoverage = page.load ? coverage(page.load) : false;
+      const clearLoad = !acceptedCoverage && !boundaryRead?.streamed;
       const witness = {
         owner: readOwner(page.session.owner),
         version: page.version,
@@ -1485,7 +1521,7 @@ export function createTranscript(
       // If bodies painted early, subsequent metadata retirement compares with
       // the body that actually painted, not the earlier admission baseline.
       painted = { ...witness, clock: nextClock };
-      reconcileNewest(page, replay, cause);
+      reconcileNewest(page, replay, cause, clearLoad);
       recoveryAttempted = false;
       queueMicrotask(reserve);
       deliveryDiagnostics.record({
@@ -1669,6 +1705,7 @@ export function createTranscript(
       draft.content = attach(emptyContent());
       draft.loading = !!selection;
       draft.continuity = selection ? "loading" : "ready";
+      draft.syncState = "idle";
       draft.paging = false;
       draft.error = undefined;
       if (deleted?.deleted) {
@@ -1683,6 +1720,7 @@ export function createTranscript(
         };
         draft.loading = false;
         draft.continuity = "ready";
+        draft.syncState = "live";
       }
     });
     if (selection && !deleted?.deleted) {
@@ -1705,10 +1743,11 @@ export function createTranscript(
     pending: NonNullable<typeof boundaryRead>,
   ) => {
     if (
-      !fetching || view === "deleted" || !held.items.length ||
+      !fetching || view === "deleted" ||
       held.items.some(({ sessionID }) => sessionID !== target.sessionID)
     ) return;
     if (hasBaseline) {
+      if (!held.items.length) return;
       // The boundary certifies a read-only preview of the accepted projection.
       // Held bodies have no clock and cannot replace it or settle recovery.
       if (
@@ -1722,11 +1761,13 @@ export function createTranscript(
       }
       return;
     }
+    if (!held.items.length && state.syncState !== "cached") return;
     setState((draft) => {
-      projection.reconcile(held.items);
+      const painted = applyAuthoritativeHeldPreview(projection, held.items);
       draft.content = attach(contentMetadata(draft.content));
-      draft.loading = false;
-      draft.continuity = "ready";
+      draft.syncState = painted ? "cached" : "idle";
+      draft.loading = !painted;
+      draft.continuity = painted ? "ready" : "loading";
     });
   };
   let retainedWindow = false;
@@ -2010,26 +2051,30 @@ export function createTranscript(
       const cancelled = Promise.withResolvers<never>();
       const abort = () => cancelled.reject(signal!.reason);
       signal?.addEventListener("abort", abort, { once: true });
-      let releaseWait: (() => void) | undefined;
       let observed = false;
       try {
         while (!ended() && (state.loading || missing || !ready())) {
+          signal?.throwIfAborted();
+          if (state.pageError) throw feedbackError(state.pageError);
           let work: Promise<void>;
-          if (state.loading) {
-            work = new Promise((resolve) => {
-              releaseWait = subscribe(() => {
-                if (!state.loading || ended()) resolve();
-              });
-            });
-          } else if (state.exhausted && !missing) {
+          if (
+            shouldJoinNewestRead({
+              loading: state.loading,
+              missing,
+              syncState: state.syncState,
+              fetching,
+              resuming,
+            })
+          ) {
+            // A clockless cached or held preview is not acquired coverage. Join
+            // its newest-read lifetime instead of spinning on older().
+            work = owner.latest(signal);
+          } else if (state.exhausted) {
             throw missingMessage();
-          } else if (missing) work = owner.latest(signal);
-          else if (!state.gaps.length && acquired.next != null && !inFlight) {
+          } else if (!state.gaps.length && acquired.next != null && !inFlight) {
             work = paginate(undefined, undefined, ready);
           } else work = owner.older();
           await Promise.race([work, cancelled.promise]);
-          releaseWait?.();
-          releaseWait = undefined;
           if (state.pageError) throw feedbackError(state.pageError);
         }
         if (ended()) {
@@ -2038,7 +2083,6 @@ export function createTranscript(
         signal?.throwIfAborted();
         observed = true;
       } finally {
-        releaseWait?.();
         signal?.removeEventListener("abort", abort);
         releasePin();
         // The resolving consumer uses the body next. Normal retention can
@@ -2070,8 +2114,9 @@ export function createTranscript(
             state.continuity === "ready"
           ) {
             finish();
-          } else if (!fetching && state.error) {
-            finish(feedbackError(state.error));
+          } else if (!fetching && (state.pageError || state.error)) {
+            const failure = state.pageError || state.error;
+            if (failure) finish(feedbackError(failure));
           }
         };
         release = subscribe(inspect);
@@ -2080,7 +2125,9 @@ export function createTranscript(
         // may need a fresh *older continuation*, not another newest body read.
         // Missing authority uses the same generation-fenced recovery owner as
         // initial selection and reconnect. Cancelling a waiter never cancels it.
-        if (selected && missing && !fetching) void reacquireNewest("latest");
+        if (
+          selected && (missing || (!hasBaseline && !resuming)) && !fetching
+        ) void reacquireNewest("latest");
         inspect();
       });
     },
@@ -2545,9 +2592,8 @@ export function createTranscript(
           if (outcome.kind === "failed") throw outcome.reason;
           const page = outcome.value;
           if (boundaryRead) boundaryRead.deliver = undefined;
-          if (page.load && !coverage(page.load)) {
-            throw new Error("Invalid message coverage");
-          }
+          const acceptedCoverage = page.load ? coverage(page.load) : false;
+          const clearLoad = !acceptedCoverage && !boundaryRead?.streamed;
           if (
             page.sessionID !== target.sessionID ||
             page.from.epoch !== page.clock.epoch ||
@@ -2660,6 +2706,7 @@ export function createTranscript(
               : undefined;
             publishGaps(draft);
             draft.paging = again;
+            if (clearLoad) draft.load = undefined;
           });
           if (!page.load || page.load.state === "complete") {
             readStage("ready", progressGeneration, page.items.length);
