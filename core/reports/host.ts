@@ -172,8 +172,11 @@ function contentSession(fact: SessionFact): ContentSession {
 
 function sessionWithRevert(fact: SessionFact): ContentSession {
   const { revert, revertCommitted } = fact;
+  const { error, errorState } = sessionFactToMetadata(fact).attention;
   return omitUndefined({
     ...contentSession(fact),
+    error,
+    errorState,
     revert: revert?.boundaryID !== undefined
       ? {
         boundaryID: revert.boundaryID,
@@ -488,12 +491,15 @@ export function hostContractAdapter(
 
   const captures = new Map<string, { count: number; retire: boolean }>();
   const directHolds = new Set<string>(), childHolds = new Set<string>();
+  const archiveHolds = new Set<string>();
+  const archiveCounts = new Map<string, number>();
   const nativeHolds = new Set<string>();
 
   function changeLiveDemand(id: string, held: boolean, owner: Set<string>) {
     if (held) owner.add(id);
     else owner.delete(id);
-    const after = directHolds.has(id) || childHolds.has(id);
+    const after = directHolds.has(id) || childHolds.has(id) ||
+      archiveHolds.has(id);
     if (nativeHolds.has(id) === after || life.signal.aborted) return;
     const live = adapter.capabilities?.["sessions.live"];
     const request = { ids: [id as SessionID] };
@@ -528,6 +534,47 @@ export function hostContractAdapter(
     const lifetime = captures.get(id);
     if (lifetime) lifetime.retire = count === 0;
     else if (!count) publication.resetClock(id);
+  }
+
+  function retainArchiveWitness(id: string, messageIDs: readonly string[]) {
+    const start = generation;
+    const startSignal = life.signal;
+    startSignal.throwIfAborted();
+    const replay = publication.replay;
+    const epoch = replay.clock(id).epoch;
+    const witness = replay.retainWitness(id, messageIDs);
+    const releasePage = borrowPage(id);
+    archiveCounts.set(id, (archiveCounts.get(id) ?? 0) + 1);
+    changeLiveDemand(id, true, archiveHolds);
+    const signal = AbortSignal.any([startSignal, witness.signal]);
+    let retained = true;
+    function release() {
+      if (!retained) return;
+      retained = false;
+      signal.removeEventListener("abort", release);
+      witness.release();
+      const count = archiveCounts.get(id)! - 1;
+      if (count) archiveCounts.set(id, count);
+      else {
+        archiveCounts.delete(id);
+        changeLiveDemand(id, false, archiveHolds);
+        if (!publication.subscribed(id)) changePageDemand(id, 0);
+      }
+      releasePage();
+    }
+    signal.addEventListener("abort", release, { once: true });
+    if (signal.aborted) release();
+    return {
+      signal,
+      matches(
+        snapshotEpoch: string,
+        revisions: Readonly<Record<string, number>>,
+      ) {
+        return retained && generation === start && snapshotEpoch === start &&
+          witness.matches(epoch, revisions);
+      },
+      release,
+    };
   }
 
   function publishPageColors(page: MessagePage) {
@@ -747,6 +794,7 @@ export function hostContractAdapter(
         omitUndefined({
           workspace: { kind: "directory", path: directory },
           parentID: parentID == null ? undefined : parentID as SessionID,
+          rootsOnly: parentID === null ? true : undefined,
           query,
           cursor: before,
           limit,
@@ -764,7 +812,9 @@ export function hostContractAdapter(
       return {
         items: omitUndefined(items.map(sessionFactToMetadata)),
         older: result.cursor ?? null,
-        generation: admitted,
+        generation: result.sourceGeneration === undefined
+          ? admitted
+          : JSON.stringify([admitted, result.sourceGeneration]),
       };
     },
     async listChildren(id, signal) {
@@ -781,6 +831,7 @@ export function hostContractAdapter(
       session: function getSession(id, signal) {
         return core.getSession(id, signal);
       },
+      presentSession: sessionWithRevert,
       read: function read(id, before, signal) {
         return contractResult(
           adapter.messages.list(omitUndefined({ id, before }), call(signal)),
@@ -792,6 +843,13 @@ export function hostContractAdapter(
         return sink?.index?.snapshotEntry(id)?.digest.turns ?? {};
       },
     }),
+    get retainArchiveWitness() {
+      return isDeclared("messages.snapshot.snapshot") &&
+          isDeclared("sessions.live.hold") &&
+          isDeclared("sessions.live.release")
+        ? retainArchiveWitness
+        : undefined;
+    },
     get snapshotMessages() {
       const port = adapter.capabilities?.["messages.snapshot"];
       if (!port?.snapshot || !isDeclared("messages.snapshot.snapshot")) {
@@ -893,12 +951,15 @@ export function hostContractAdapter(
         !isDeclared("sessions.create.find")
       ) return undefined;
       return async function findTaskCreateMarker(
-        _directory: string,
+        directory: string,
         idempotencyKey: string,
         signal: AbortSignal,
       ) {
         const { session } = await contractResult(
-          create!.find!({ idempotencyKey }, call(signal)),
+          create!.find!({
+            idempotencyKey,
+            workspace: { kind: "directory", path: directory },
+          }, call(signal)),
         );
         return session?.id;
       };

@@ -22,7 +22,8 @@ import type {
 import type { SectionObserver } from "../diagnostics.ts";
 import { joinReaderWorker } from "./reader-join.ts";
 import { prepareReaderSetup } from "./reader-setup.ts";
-import type { BackgroundIndexCapability } from "@otk/contract";
+import type { BackgroundIndexCapability, Storage } from "@otk/contract";
+import { openInstanceStorage } from "./reader-storage.ts";
 
 export interface DigestBridgeOptions {
   /** Runtime identity for tracing, never a provider or cache key. */
@@ -66,6 +67,14 @@ type Command = ToWorker extends infer T
   : never;
 /** Serving-isolate transport only. All native and derived SQLite stays in the worker. */
 export class DigestBridge implements DigestPort {
+  #adapterArea?: ReturnType<typeof openInstanceStorage>;
+  get adapterStorage(): Storage {
+    if (this.#stop) throw new StoppedError("Digest bridge is stopped");
+    return (this.#adapterArea ??= openInstanceStorage(
+      this.options.statePath,
+      this.options.provider,
+    )).storage;
+  }
   #progress: import("@otk/protocol").ProgressFacts[] = [];
   #progressListeners = new Set<
     (values: import("@otk/protocol").ProgressFacts[]) => void
@@ -1077,6 +1086,8 @@ export class DigestBridge implements DigestPort {
     return this.#stop ??= this.#close();
   }
   async #close(): Promise<void> {
+    this.#adapterArea?.close();
+    this.#adapterArea = undefined;
     this.#opening?.abort(new StoppedError("Digest bridge stopped"));
     clearTimeout(this.#retry);
     this.#retry = undefined;

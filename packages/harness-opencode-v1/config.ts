@@ -5,10 +5,9 @@ import type {
   HelperSummary,
   IndexEntry,
   MessagePolicy,
-  SessionMetadata,
 } from "@otk/protocol";
 import type { DigestPolicy } from "@otk/harness";
-import type { ReportPort } from "@otk/contract";
+import type { Admission, Context, ReportPort } from "@otk/contract";
 
 /** Native adapter inputs, independent of sidecar configuration/auth/state. */
 export interface OpencodeV1Config {
@@ -32,8 +31,9 @@ export type OpencodeV1AdapterConfig = OpencodeV1Config & {
   digest: DigestPolicy;
   catalogs: { concurrency: number; statconcurrency: number; pending: number };
   report: ReportPort;
+  admission?: Admission;
+  context?: Pick<Context, "storage">;
   digestReadback?: {
-    hydrated(id: string): SessionMetadata | undefined;
     helper(id: string): HelperSummary | undefined;
     observeHelper(notify: (id: string) => void): (() => void) | undefined;
     turns(id: string): IndexEntry["digest"]["turns"] | undefined;

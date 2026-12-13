@@ -1,7 +1,38 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
-import { openReaderStorage } from "../../../core/digest/reader-storage.ts";
+import {
+  openInstanceStorage,
+  openReaderStorage,
+} from "../../../core/digest/reader-storage.ts";
+import { tempDir, test } from "../../support/resources.ts";
+
+test("adapter and reader share a durable namespace unique to the instance", async function testInstanceStorage() {
+  const root = await tempDir("reader-instance-");
+  const statePath = join(root, "first");
+  const reader = openInstanceStorage(statePath, "test-reader");
+  const adapter = openInstanceStorage(statePath, "test-reader");
+  const other = openInstanceStorage(join(root, "second"), "test-reader");
+  const call = { signal: new AbortController().signal };
+  const key = "native-session/test";
+  try {
+    try {
+      await reader.storage.put(
+        { key, value: { id: "test", title: "Native" } },
+        call,
+      );
+    } finally {
+      reader.close();
+    }
+    assertEquals(await adapter.storage.get({ key }, call), {
+      value: { id: "test", title: "Native" },
+    });
+    assertEquals(await other.storage.get({ key }, call), {});
+  } finally {
+    adapter.close();
+    other.close();
+  }
+});
 
 Deno.test("reader records survive generation close inside their own area", async function testStorage() {
   const root = await Deno.makeTempDir();

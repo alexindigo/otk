@@ -35,6 +35,7 @@ import type {
 import type {
   MessageFact,
   ModelFact,
+  QuestionStepFact,
   RequestFact,
   SelectionFact,
   SessionFact,
@@ -78,6 +79,8 @@ export interface SessionGetResult {
 export interface SessionsListInput {
   workspace?: WorkspaceFact;
   parentID?: SessionID;
+  /** Select roots at the source, before taking a page. */
+  rootsOnly?: boolean;
   query?: string;
   cursor?: string;
   limit?: number;
@@ -87,6 +90,8 @@ export interface SessionsListInput {
 export interface SessionsListResult {
   items: readonly SessionFact[];
   cursor?: string;
+  /** Changes when the native list replaces its pagination authority. */
+  sourceGeneration?: string;
 }
 
 /** Draft 9 A5. @implementedBy otk */
@@ -123,6 +128,23 @@ export interface MessagesListInput {
 export interface MessagesListResult {
   items: readonly MessageFact[];
   older?: string;
+  page?: MessagePageFacts;
+}
+
+/** Native evidence acquired with a page, including records outside the body page. @implementedBy adapter */
+export interface MessagePageFacts {
+  session?: SessionFact;
+  activePrompt?: SelectionFact & { messageID: string };
+  replyRanges?: readonly ReplyRangeFact[];
+  questionSteps?: readonly QuestionStepFact[];
+}
+
+/** Native reply coverage. @implementedBy adapter */
+export interface ReplyRangeFact {
+  turnID: string;
+  firstID?: string;
+  lastID?: string;
+  complete: boolean;
 }
 
 /** Exact message key for repairing a reported transcript discontinuity. @implementedBy otk */
@@ -159,6 +181,7 @@ export interface SessionCreateResult {
 /** Draft 9 A6 row 1. @implementedBy otk */
 export interface SessionCreateFindInput {
   idempotencyKey: string;
+  workspace?: WorkspaceFact;
 }
 
 /** Draft 9 A6 row 1. @implementedBy adapter */

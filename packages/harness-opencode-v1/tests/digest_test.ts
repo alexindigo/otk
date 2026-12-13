@@ -13,6 +13,8 @@ import {
 import type { DigestDelta, SessionMetadata } from "@otk/protocol";
 import type { DigestPublication } from "@otk/harness";
 import { tempDir, test } from "../../../tests/support/resources.ts";
+import type { Storage } from "@otk/contract";
+import { hydratedFacts } from "../hydrated-facts.ts";
 
 const policy = {
   batch: 2,
@@ -27,6 +29,51 @@ const policy = {
   retryms: 10,
   busyms: 100,
 };
+
+test("V1 reader persists native hydration and removes a deleted witness", async function testNativeHydratedFacts() {
+  const records = new Map<string, unknown>();
+  const storage: Storage = {
+    get({ key }) {
+      return Promise.resolve({ value: records.get(key) });
+    },
+    put({ key, value }) {
+      records.set(key, structuredClone(value));
+      return Promise.resolve({});
+    },
+    delete({ key }) {
+      records.delete(key);
+      return Promise.resolve({});
+    },
+    scan() {
+      throw new Error("Hydration must not scan the instance store");
+    },
+    batch({ writes }) {
+      for (const write of writes) {
+        if (write.kind === "delete") records.delete(write.key);
+        else records.set(write.key, structuredClone(write.value));
+      }
+      return Promise.resolve({});
+    },
+  };
+  const f = await fixture(undefined, undefined, storage);
+  const signal = new AbortController().signal;
+  const id = "opcv1-ses_one";
+  try {
+    await f.sink.hydrate([id], signal);
+    f.restart();
+    const adapter = hydratedFacts(storage);
+    const row = await adapter.read(id, signal);
+    assertEquals([row?.directory, row?.title, row?.timeUpdated], [
+      "/p",
+      "One",
+      2,
+    ]);
+    await f.sink.deleted(0, id, 1);
+    assertEquals(await adapter.read(id, signal), undefined);
+  } finally {
+    f.close();
+  }
+});
 
 for (const authority of ["sql", "api"] as const) {
   const admit = async (
@@ -418,6 +465,7 @@ test("accepted deletion is durable without inventory, idempotent, generation-fen
 async function fixture(
   wait?: <T>(readiness: Promise<T>) => Promise<T>,
   admission?: (signal: AbortSignal) => Promise<() => void>,
+  records?: Storage,
 ) {
   const root = await tempDir("native-digest-");
   const path = join(root, "native.db");
@@ -645,7 +693,7 @@ async function fixture(
         throw new Error(`Unexpected native request ${path}`);
       }) as typeof fetch,
       (path) => new CountedDb(path),
-      { wait, admission },
+      { wait, admission, records },
     );
   let sink = create();
   const seed = (

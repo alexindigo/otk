@@ -79,10 +79,6 @@ export function legacyReportBinding(
   // Temporary worker and transcript reads. The reporting adapter never holds the
   // scoped index or sees its request, hierarchy or publication operations.
   const digestReadback = {
-    hydrated(id: string) {
-      const row = worker?.getMetadata(id);
-      if (row && !row.deleted) return row;
-    },
     helper(id: string) {
       return worker?.helper(id);
     },

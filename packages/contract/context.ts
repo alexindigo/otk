@@ -2,6 +2,7 @@
 import type { Call } from "./call.ts";
 import type { InstanceID } from "./ids.ts";
 import type { ReportPort } from "./report.ts";
+import type { OpenValue } from "./values.ts";
 
 /** Draft 9 A4: opaque until catalog snapshot members are defined.
  * @implementedBy otk
@@ -138,6 +139,21 @@ export interface Policy {
   budget(input: BudgetInput, call: Call): BudgetResult;
 }
 
+/** Shared native I/O admission. @implementedBy adapter */
+export interface AdmissionAcquireInput {
+  lane: OpenValue<"foreground" | "background">;
+}
+
+/** A granted permit; release after the exchange settles. @implementedBy otk */
+export interface AdmissionLease {
+  release(): void;
+}
+
+/** OTK owns the permits shared by the adapter and its background reader. @implementedBy otk */
+export interface Admission {
+  acquire(input: AdmissionAcquireInput, call: Call): Promise<AdmissionLease>;
+}
+
 /** Draft 9 A4. @implementedBy adapter */
 export interface LogInput {
   text: string;
@@ -159,4 +175,5 @@ export interface Context {
   readonly http?: Http;
   readonly clock?: Clock;
   readonly policy?: Policy;
+  readonly admission?: Admission;
 }

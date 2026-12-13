@@ -28,7 +28,7 @@ export interface NativeRequestOptions {
   query?: Record<string, string | number | undefined>;
   signal?: AbortSignal;
   classification?: "read" | "effect" | "stream";
-  operation?: OperationContext;
+  operation?: Pick<OperationContext, "signal" | "beforeEffect" | "wait">;
   maxResponseBytes?: number;
 }
 export class NativeRequestFailure extends OperationFailure {

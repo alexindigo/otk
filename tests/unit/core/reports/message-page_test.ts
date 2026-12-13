@@ -59,6 +59,28 @@ Deno.test("reported question anchors keep native call order and prompt associati
   );
 });
 
+Deno.test("contract page question evidence includes steps beyond the acquired bodies", function testOffPageQuestionSteps() {
+  const cut = new PageQuestionCut([], function noReplacement() {}, [{
+    messageID: "off-page",
+    turnID: "prompt",
+    timing: {
+      start: 1,
+      end: 2,
+      terminal: true,
+      source: "native",
+      busy: [],
+      waits: [],
+    },
+    questions: [{ callID: "outside" }],
+  }]);
+  assertEquals(
+    cut.turns([])?.map(function anchors(turn) {
+      return [turn.turnID, turn.firstID, turn.lastID, turn.calls];
+    }),
+    [["prompt", "off-page", "off-page", ["outside"]]],
+  );
+});
+
 Deno.test("reported page and task card share the helper summary; later scalar enrichment keeps acquired bodies", function testPageEnrichment() {
   const id = session.id as SessionID, child = "tstv1-child" as SessionID;
   const reply = messageFactToMessage(id, {

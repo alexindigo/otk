@@ -43,7 +43,7 @@ import { DigestProgress } from "./progress.ts";
 import { diagnosticsLog } from "../diagnostics-log.ts";
 import { openProviderArea, providerAreaPath } from "./provider-area.ts";
 import { ReaderExecution, resolveReader } from "./reader-execution.ts";
-import { openReaderStorage } from "./reader-storage.ts";
+import { openInstanceStorage } from "./reader-storage.ts";
 import { sessionFactToMetadata } from "../reports/bridge.ts";
 import {
   providerReaderMembers,
@@ -76,7 +76,7 @@ let scheduler: DigestScheduler | undefined,
 let policy: Extract<ToWorker, { t: "start" }>["policy"];
 let contractReader: ReaderExecution | undefined;
 let readerMembers: ReadonlySet<string>;
-let readerStorage: ReturnType<typeof openReaderStorage> | undefined;
+let readerStorage: ReturnType<typeof openInstanceStorage> | undefined;
 let readCodecs: ProviderReadCodecs = {};
 let isolatedReads: ReadonlySet<keyof ProviderReadKinds> | undefined;
 const lifetime = new AbortController();
@@ -679,6 +679,7 @@ async function start(
         },
         {
           wait,
+          records: readerStorage!.storage,
           requestTranscript: (id) => {
             const row = store!.summary([id])[0];
             if (row?.deleted_at) return;
@@ -779,12 +780,12 @@ async function start(
       post({ t: "storage", run: run!, id: 0, state })
     );
     post({ t: "storage", run: run!, id: 0, state: processStorage.status() });
+    readerStorage = openInstanceStorage(message.statePath, selected.key);
     sink = create();
     connection = message.connection ?? 0;
     sink.connection(connection);
     const selectedSink = sink;
     const dataDir = providerAreaPath(message.statePath, selected.key);
-    readerStorage = openReaderStorage(dataDir);
     let discovered: SessionMetadata[] = [];
     let completeInventory: ReadonlySet<string> | undefined;
     let inventoryCut: Map<string, number> | undefined;

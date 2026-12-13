@@ -60,6 +60,7 @@ async function recording(
   diagnostic = diagnosticsLog("info"),
   replaybytes?: number,
   retainedSessions: readonly string[] = [],
+  retainedTerminalSessions: readonly string[] = [],
 ) {
   const settings = cfg();
   if (recoverypending !== undefined) {
@@ -128,6 +129,7 @@ async function recording(
   await adapter.core.start({
     index,
     retainedSessions,
+    retainedTerminalSessions,
     connection: (state) => connections.push(state),
     indexReset: (entries) => {
       index.reset(entries);
@@ -887,6 +889,7 @@ test("retained reconnect source reconciles missed bytes at terminal authority", 
 
 test("held V1 reply resumes from a snapshot before buffered reconnect appends", async function testHeldReconnectSnapshot() {
   const held: string[] = [];
+  const terminals = ["opcv1-other"];
   const reads: string[] = [];
   const part = {
     id: "text",
@@ -910,6 +913,7 @@ test("held V1 reply resumes from a snapshot before buffered reconnect appends", 
     undefined,
     undefined,
     held,
+    terminals,
   );
   try {
     record.send("message.updated", { info: info() });
@@ -919,7 +923,7 @@ test("held V1 reply resumes from a snapshot before buffered reconnect appends", 
       record.buffers.source(part.id, "opcv1-root", part.messageID),
       cut,
     );
-    held.push("opcv1-root");
+    held.push("opcv1-root", ...terminals);
     record.disconnect();
     await wait(() => record.streams() === 2);
     record.send("server.connected");

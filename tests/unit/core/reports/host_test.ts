@@ -2671,7 +2671,7 @@ Deno.test("contract hosting: creation and marker witness use the same task key",
     },
     {
       name: "sessions.create.find",
-      input: { idempotencyKey: "task-marker" },
+      input: { idempotencyKey: "task-marker", workspace },
       signal: op.signal,
     },
   ]);
@@ -2836,6 +2836,95 @@ Deno.test("host treats absent checks as present but refuses missing and unknown 
   }
 });
 
+Deno.test("host keeps selection and reply coverage that come from outside the body page", async function testPageFacts() {
+  const { harness, sink } = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    function list() {
+      return Promise.resolve({
+        items: [],
+        older: "next",
+        page: {
+          session: { ...session, title: "Page title" },
+          activePrompt: {
+            messageID: "prompt-outside-page",
+            model: { provider: "p", model: "m" },
+          },
+          replyRanges: [{
+            turnID: "prompt-outside-page",
+            firstID: "first",
+            lastID: "last",
+            complete: true,
+          }],
+        },
+      });
+    },
+  );
+  await harness.core.start(sink);
+  try {
+    const page = await harness.core.listMessages(id, {});
+    assertEquals(page.items, []);
+    assertEquals(page.older, "next");
+    assertEquals(page.session.title, "Page title");
+    assertEquals(page.prompt, {
+      id: "prompt-outside-page",
+      model: { provider: "p", model: "m" },
+    });
+    assertEquals(page.turns["prompt-outside-page"].boundary, {
+      turnID: "prompt-outside-page",
+      firstID: "first",
+      lastID: "last",
+      complete: true,
+    });
+  } finally {
+    await harness.core.stop();
+  }
+});
+
+Deno.test("host archive witness remains held after the viewer leaves", async function testArchiveWitness() {
+  const holds: string[] = [];
+  const f = fixture(undefined, true, environment, {
+    "sessions.live": {
+      hold({ ids }) {
+        if (ids.includes(child)) holds.push("hold");
+        return Promise.resolve({});
+      },
+      release({ ids }) {
+        if (ids.includes(child)) holds.push("release");
+        return Promise.resolve({});
+      },
+    },
+    "messages.snapshot": {
+      snapshot() {
+        throw new Error("A validation read must not fetch bodies");
+      },
+    },
+  });
+  const { core } = f.harness;
+  await core.start(f.sink);
+  try {
+    const records = ["record"];
+    core.subscriptions(child, 1);
+    const witness = core.retainArchiveWitness!(child, records);
+    const page = await core.snapshotMessages!(child, {
+      scope: { messageIDs: records, validate: true },
+    });
+    core.subscriptions(child, 0);
+    assert(witness.matches(page.clock.epoch, page.revisions!));
+    assertEquals(holds, ["hold"]);
+    f.publication.publish(child, { op: "message.remove", messageID: "record" });
+    assert(!witness.matches(page.clock.epoch, page.revisions!));
+    witness.release();
+    witness.release();
+    assertEquals(holds, ["hold", "release"]);
+  } finally {
+    await core.stop();
+  }
+});
+
 Deno.test("host converts the required reads and captures the publication during message listing", async function testRequiredReads() {
   const { harness, calls, sink } = fixture();
   const { core } = harness;
@@ -2869,6 +2958,7 @@ Deno.test("host converts the required reads and captures the publication during 
   assertEquals(list.older, "next");
   assertEquals(calls.at(-1), ["list", {
     workspace,
+    rootsOnly: true,
     query: "Exam",
     cursor: "token",
     limit: 4,

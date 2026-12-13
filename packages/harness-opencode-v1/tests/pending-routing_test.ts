@@ -11,6 +11,8 @@ import { sourceRef } from "../records.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
+import type { Storage } from "@otk/contract";
+import { hydratedFacts } from "../hydrated-facts.ts";
 
 /** One adapter whose routing metadata is current or unavailable. */
 test("V1 storage failure cannot veto permission or question retirement", async () => {
@@ -172,20 +174,48 @@ async function routedAdapter(unavailable: boolean) {
   const hydrated: string[] = [],
     ops: ContentOp[] = [],
     diagnostics: string[] = [];
+  const records = new Map<string, unknown>();
+  const factStorage: Storage = {
+    get({ key }) {
+      return Promise.resolve({ value: records.get(key) });
+    },
+    put({ key, value }) {
+      records.set(key, structuredClone(value));
+      return Promise.resolve({});
+    },
+    delete({ key }) {
+      records.delete(key);
+      return Promise.resolve({});
+    },
+    scan() {
+      throw new Error("Routing metadata is hydrated by exact key");
+    },
+    batch({ writes }) {
+      for (const write of writes) {
+        if (write.kind === "delete") records.delete(write.key);
+        else records.set(write.key, structuredClone(write.value));
+      }
+      return Promise.resolve({});
+    },
+  };
+  const nativeFacts = hydratedFacts(factStorage);
   const digest: DigestPort = {
     start: () => Promise.resolve(),
     stop: () => Promise.resolve(),
     projects: () => Promise.resolve({ projects: [], hints: [] }),
     catalog: () => Promise.reject(new Error("No population catalog")),
-    hydrate(ids) {
+    async hydrate(ids, signal) {
       if (unavailable) {
         return Promise.reject(new Error("Metadata unavailable"));
       }
-      for (const id of ids) {
+      const rows = ids.map(function nativeSession(id) {
+        return id === child.id ? child : parent;
+      });
+      await nativeFacts.remember(rows, signal ?? new AbortController().signal);
+      for (const [i, id] of ids.entries()) {
         hydrated.push(id);
-        index.upsertMetadata(id === child.id ? child : parent);
+        index.upsertMetadata(rows[i]);
       }
-      return Promise.resolve();
     },
     read: ((kind) => {
       if (kind === "supervision.terminals") return Promise.resolve([]);
@@ -214,7 +244,7 @@ async function routedAdapter(unavailable: boolean) {
   let stream!: ReadableStreamDefaultController<Uint8Array>, ready = false;
   const adapter = withTestReports(
     OpencodeV1Adapter,
-    cfg(),
+    { ...cfg(), context: { storage: factStorage } },
     testPublication(cfg().messages),
     (input, init) => {
       const path = new URL(String(input)).pathname;

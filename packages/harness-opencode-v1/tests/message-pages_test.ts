@@ -15,6 +15,7 @@ import type { PrefetchPage } from "../message-prefetch.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
 import type { SessionErrorState } from "@otk/protocol";
 import { sessionErrorMessage } from "@otk/protocol";
+import type { SessionID } from "@otk/contract";
 
 Deno.test("V1 warm point and page metadata borrow current errors without reacquiring cached native info", async () => {
   const settings = cfg();
@@ -671,6 +672,36 @@ function fixture() {
     },
   };
 }
+
+Deno.test("V1 contract page retains the active prompt outside the older page", async function testContractPagePrompt() {
+  const { adapter } = fixture();
+  const call = { signal: new AbortController().signal };
+  const id = "opcv1-s" as SessionID;
+  const head = await adapter.messages.list({ id }, call);
+  assertEquals(head.page?.session?.id, id);
+  assertEquals(head.items[0].parts[0].text, "Real prompt");
+  assertEquals(head.page?.activePrompt?.messageID, "m19");
+  const tail = await adapter.messages.list({ id, before: head.older }, call);
+  assertEquals(
+    tail.items.map(function idOf(item) {
+      return item.id;
+    }),
+    [
+      "m00",
+      "m01",
+      "m02",
+      "m03",
+      "m04",
+      "m05",
+      "m06",
+      "m07",
+      "m08",
+      "m09",
+    ],
+  );
+  assertEquals(tail.older, undefined);
+  assertEquals(tail.page?.activePrompt?.messageID, "m19");
+});
 
 Deno.test("transcript pages retain exact native continuation and reuse initial session metadata", async () => {
   const f = fixture();

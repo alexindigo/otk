@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Call, Storage } from "@otk/contract";
 import { OtkDb, pluginStorageMigrations, PluginStore } from "@otk/store";
+import { providerAreaPath } from "./provider-area.ts";
 
-/** Open the reader's own data area, never the serving or digest stores. */
+/** Instance state paths are exclusive; each reader uses its instance's area. */
+export function openInstanceStorage(statePath: string, reader: string) {
+  return openReaderStorage(providerAreaPath(statePath, reader));
+}
+
+/** Open the shared adapter/reader record area, never the serving index. */
 export function openReaderStorage(dataDir: string): {
   storage: Storage;
   close(): void;

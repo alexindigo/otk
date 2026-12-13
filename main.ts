@@ -17,6 +17,7 @@ import {
 import { registration as containerAdapter } from "@otk/harness-antigravity-acp";
 import type { InstanceID } from "@otk/contract";
 import { hostContractAdapter } from "./core/reports/host.ts";
+import { hostedAdmission } from "./core/reports/admission.ts";
 import { legacyReportBinding } from "./core/reports/legacy-binding.ts";
 import {
   indexBackground as v1BackgroundIndex,
@@ -580,6 +581,14 @@ export async function start(
           harness: instance.native,
           report: binding.report,
           digestReadback: binding.digestReadback,
+          context: {
+            get storage() {
+              return digest.bridge.adapterStorage;
+            },
+          },
+          admission: hostedAdmission(
+            digest.bridge.admission.bind(digest.bridge),
+          ),
         },
         transcript,
         fetch,

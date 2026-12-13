@@ -10,6 +10,7 @@ import type {
   ReplyBoundary,
 } from "@otk/protocol";
 import type { ProviderReadPort } from "./provider-reads.ts";
+import type { QuestionStep } from "./question-turns.ts";
 /** Inclusive oldest message under the source's collection creation clock. */
 export interface DigestBoundary {
   messageID: string;
@@ -19,6 +20,7 @@ export interface TranscriptMetadata {
   prompt?: LatestPrompt;
   boundaries: ReplyBoundary[];
   questionTurns?: readonly QuestionTurnBoundary[];
+  questionSteps?: readonly QuestionStep[];
   cutoffCreated?: number;
 }
 export interface DigestPolicy {

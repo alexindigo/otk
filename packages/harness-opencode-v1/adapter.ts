@@ -19,10 +19,12 @@ import type { SessionMetadata as IndexEntry } from "@otk/protocol";
 import type {
   Call,
   MessageFact,
+  MessageReads,
   NativeProjectListResult,
   ReportedCapabilityName,
   SessionFact,
   SessionID,
+  SessionReads,
   SessionsLiveInput,
   SessionsLiveOutcomesResult,
   StreamID,
@@ -90,7 +92,7 @@ import { prompt, v1PromptDelivery } from "./prompt.ts";
 import { submissionID } from "./submission-id.ts";
 import { files } from "./files.ts";
 import { mapQuestion, questions } from "./questions.ts";
-import { sessions } from "./sessions.ts";
+import { sessionReads, sessions } from "./sessions.ts";
 import { AgentColors, agents } from "./agents.ts";
 import { modelCatalogOrigin, models } from "./models.ts";
 import { usage } from "./usage.ts";
@@ -116,9 +118,9 @@ import {
   projectFacts,
   questionFact,
   sessionFact,
-  sessionReadFact,
 } from "./report-facts.ts";
 import { V1SessionCache } from "./session-cache.ts";
+import { hydratedFacts } from "./hydrated-facts.ts";
 import { Transcript } from "./transcript.ts";
 import { catalogEventTypes, DirectoryCatalogs } from "./catalogs.ts";
 import { CatalogExecutor } from "./catalog-executor.ts";
@@ -168,6 +170,16 @@ export class OpencodeV1Adapter implements Harness {
     this.catalogs.bindSnapshots(snapshots);
   };
   readonly core: HarnessCore;
+  readonly sessions: SessionReads;
+  readonly messages: MessageReads = {
+    list: async ({ id, before }, { signal }) => {
+      await this.#errors.retryHistory(id);
+      return await this.#transcript.readPageFacts(id, before, signal);
+    },
+    get: async ({ id, messageID }, { signal }) => ({
+      message: await this.readReportedMessage(id, messageID, signal),
+    }),
+  };
   readonly capabilities: Readonly<Capabilities>;
   readonly warmSelectedModels?: Harness["warmSelectedModels"];
   readonly kind = "opencode-v1";
@@ -249,7 +261,14 @@ export class OpencodeV1Adapter implements Harness {
       cfg.harness,
       fetcher,
       undefined,
-      digest?.admission
+      cfg.admission
+        ? async function acquire(signal, lane) {
+          const lease = await cfg.admission!.acquire({
+            lane: lane === "interactive" ? "foreground" : lane,
+          }, { signal });
+          return lease.release;
+        }
+        : digest?.admission
         ? (signal, lane) => digest.admission!(signal, lane)
         : !digest
         ? (signal, lane) => this.#catalogExecutor!.admission(signal, lane)
@@ -576,6 +595,33 @@ export class OpencodeV1Adapter implements Harness {
       retained: (id, before, limit) =>
         this.#retention.page(id, before, limit).map(recordReference),
     });
+    const listSessions: HarnessCore["listSessions"] = async (input, signal) => {
+      const value = await this.#catalogReads.read("sessions.list", input, {
+        owner: `session-list:${crypto.randomUUID()}`,
+        priority: "user",
+        signal,
+      });
+      for (const entry of value.items) {
+        const current = this.#cache.row(entry.id);
+        this.#sink.session(
+          current
+            ? {
+              ...entry,
+              status: current.status,
+              retry: current.retry,
+              attention: current.attention,
+            }
+            : entry,
+        );
+      }
+      return value;
+    };
+    this.sessions = sessionReads(
+      this.client,
+      directory,
+      this.#transcript,
+      listSessions,
+    );
     this.core = sessions(
       this.client,
       directory,
@@ -591,27 +637,7 @@ export class OpencodeV1Adapter implements Harness {
         resumeTranscript: (id, from) => this.publication.replay.since(id, from),
       },
       this.#transcript,
-      async (input, signal) => {
-        const value = await this.#catalogReads.read("sessions.list", input, {
-          owner: `session-list:${crypto.randomUUID()}`,
-          priority: "user",
-          signal,
-        });
-        for (const entry of value.items) {
-          const current = this.#cache.row(entry.id);
-          this.#sink.session(
-            current
-              ? {
-                ...entry,
-                status: current.status,
-                retry: current.retry,
-                attention: current.attention,
-              }
-              : entry,
-          );
-        }
-        return value;
-      },
+      listSessions,
     );
     const listMessages = this.core.listMessages.bind(this.core);
     this.core.listMessages = async (id, input, signal) => {
@@ -634,7 +660,7 @@ export class OpencodeV1Adapter implements Harness {
         if (missing.length && digest?.hydrate) {
           await digest.hydrate(missing, signal);
           signal.throwIfAborted();
-          this.#rememberHydrated(missing);
+          await this.#rememberHydrated(missing, signal);
         } else if (missing.length) {
           for (const id of missing) {
             const raw = await this.client.json<Session>(
@@ -1096,9 +1122,14 @@ export class OpencodeV1Adapter implements Harness {
     this.#cache.remember(entry, fact);
     return fact;
   }
-  #rememberHydrated(ids: Iterable<string>): void {
+  async #rememberHydrated(
+    ids: Iterable<string>,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const facts = hydratedFacts(this.cfg.context?.storage);
     for (const id of ids) {
-      const row = this.cfg.digestReadback?.hydrated(id);
+      const row = await facts.read(id, signal);
+      signal.throwIfAborted();
       if (!row) continue;
       const current = this.#cache.row(id);
       this.#remember(
@@ -1170,7 +1201,7 @@ export class OpencodeV1Adapter implements Harness {
     id: SessionID,
     signal: AbortSignal,
   ): Promise<SessionFact> {
-    return sessionReadFact(await this.core.getSession(id, signal));
+    return (await this.sessions.get({ id }, { signal })).session;
   }
   async readProjects(signal: AbortSignal): Promise<NativeProjectListResult> {
     const inventory = await this.digest?.projects?.(this.#connection, signal);
@@ -1786,7 +1817,7 @@ export class OpencodeV1Adapter implements Harness {
     sessionID: string,
     operation: Parameters<Launch>[1],
     path: string,
-    options: Parameters<Client["request"]>[1],
+    options: Parameters<Launch>[3],
   ): ReturnType<Launch> {
     if (this.#stopped) throw new HarnessError("stopped", "Harness is stopped");
     this.#admitFailureTurn(sessionID);
@@ -2045,8 +2076,13 @@ export class OpencodeV1Adapter implements Harness {
     }
   }
   async #snapshotHeldTranscripts(controller: AbortController): Promise<void> {
+    const terminalRetained = new Set(this.#target.retainedTerminalSessions);
     for (const id of new Set(this.#target.retainedSessions ?? [])) {
       if (!this.#current(controller)) return;
+      // Unseen terminal outcomes retain scalar evidence, not transcript bodies.
+      if (terminalRetained.has(id) && !this.publication.subscribed(id)) {
+        continue;
+      }
       try {
         const page = await this.#messages.page(
           id,
@@ -2156,7 +2192,7 @@ export class OpencodeV1Adapter implements Harness {
         true,
       );
       if (!this.#current(controller)) return;
-      this.#rememberHydrated(demanded);
+      await this.#rememberHydrated(demanded, controller.signal);
       for (const id of demanded) {
         const entry = this.#cache.row(id);
         if (entry) entries.set(id, entry);

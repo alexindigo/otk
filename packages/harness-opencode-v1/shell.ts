@@ -14,7 +14,9 @@ export type Launch = (
   sessionID: string,
   operation: NonNullable<ErrorRequest["operation"]>,
   path: string,
-  options: Parameters<Client["request"]>[1],
+  options: Parameters<Client["request"]>[1] & {
+    operation?: Parameters<ShellCapability["shell"]>[1];
+  },
 ) => NativeLaunch | void;
 
 /** Every successful receipt requires native admission, even without a request owner. */

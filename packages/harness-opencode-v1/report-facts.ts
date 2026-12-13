@@ -2,6 +2,7 @@
 import type {
   ActivityFact,
   NativeProjectListResult,
+  PromptPartFact,
   RequestFact,
   SessionFact,
   SessionID,
@@ -107,6 +108,7 @@ export function sessionFact(row: SessionMetadata): SessionFact {
 }
 
 export function sessionReadFact(row: ContentSession): SessionFact {
+  const revert = row.revert;
   return {
     id: row.id as SessionID,
     parentID: row.parentID as SessionID | undefined,
@@ -117,7 +119,30 @@ export function sessionReadFact(row: ContentSession): SessionFact {
     updated: row.time.updated,
     archived: row.archived,
     error: row.error,
+    failure: row.errorState,
+    selection: row.selection,
+    revert: revert && {
+      ...revert,
+      prompt: revert.prompt && {
+        ...revert.prompt,
+        parts: revert.prompt.parts.map(historyPartFact),
+      },
+    },
+    revertCommitted: row.revertCommitted,
   };
+}
+
+function historyPartFact(
+  part: NonNullable<
+    NonNullable<ContentSession["revert"]>["prompt"]
+  >["parts"][number],
+): PromptPartFact {
+  if (part.kind !== "file" || part.source !== "path") return part;
+  const { range, ...file } = part;
+  if (!range) return file;
+  return range.end === undefined
+    ? { ...file, from: range.start }
+    : { ...file, range: { start: range.start, end: range.end } };
 }
 
 export function permissionFact(
