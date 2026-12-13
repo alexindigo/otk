@@ -28,10 +28,10 @@ export interface NativeHeadInput {
   messageID?: string;
 }
 
-export async function withNativeTranscriptDb<T>(
+export async function withNativeFile<T>(
   source: NativeTranscriptSource,
   signal: AbortSignal,
-  read: (sql: DatabaseSync, path: string) => T,
+  read: (path: string) => T,
   unavailable?: (error: unknown) => T,
   lane: "foreground" | "background" = "foreground",
 ): Promise<T> {
@@ -52,23 +52,41 @@ export async function withNativeTranscriptDb<T>(
   });
   try {
     signal.throwIfAborted();
-    let sql: DatabaseSync;
-    try {
-      sql = new DatabaseSync(path, { readOnly: true });
-    } catch (error) {
-      signal.throwIfAborted();
-      if (!unavailable) throw error;
-      return unavailable(error);
-    }
-    try {
-      return read(sql, path);
-    } finally {
-      sql.close();
-    }
+    return read(path);
   } finally {
     lease?.release();
     signal.throwIfAborted();
   }
+}
+
+export function withNativeTranscriptDb<T>(
+  source: NativeTranscriptSource,
+  signal: AbortSignal,
+  read: (sql: DatabaseSync, path: string) => T,
+  unavailable?: (error: unknown) => T,
+  lane: "foreground" | "background" = "foreground",
+): Promise<T> {
+  return withNativeFile(
+    source,
+    signal,
+    function readFile(path) {
+      let sql: DatabaseSync;
+      try {
+        sql = new DatabaseSync(path, { readOnly: true });
+      } catch (error) {
+        signal.throwIfAborted();
+        if (!unavailable) throw error;
+        return unavailable(error);
+      }
+      try {
+        return read(sql, path);
+      } finally {
+        sql.close();
+      }
+    },
+    unavailable,
+    lane,
+  );
 }
 
 /** One scalar probe of the host-mapped native DB, never a body or inventory read. */

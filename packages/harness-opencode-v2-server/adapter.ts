@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { projectEditor } from "./project-edit.ts";
+import { readLocalProjects } from "./local-projects.ts";
+import { V2ProjectSeeds } from "./project-seeds.ts";
 import { V2Providers } from "./providers.ts";
 import type { ClaudeExternalRuntime } from "./claude-external.ts";
 import {
@@ -790,8 +792,36 @@ export class OpencodeV2ServerAdapter implements Adapter {
     if (stream) this.config.report.close({ stream });
   }
 
+  #projectSeeds = new V2ProjectSeeds();
   async readProjects(signal: AbortSignal): Promise<NativeProjectListResult> {
-    const result = await this.digest?.projects?.(this.#generation, signal);
+    return await this.#readProjectScope(signal);
+  }
+
+  async #readProjectScope(
+    signal: AbortSignal,
+    directory?: string,
+    generation = this.#generation,
+  ): Promise<NativeProjectListResult> {
+    const path = this.config.nativeDbPath;
+    if (path) {
+      const native = this.#nativeTranscript(signal);
+      return await readLocalProjects(
+        this.#projectSeeds,
+        this.stream.readClient,
+        path,
+        native?.source,
+        signal,
+        this.config.digest?.batch ?? 64,
+        this.diagnostic,
+        directory,
+      );
+    }
+    const result = await this.digest?.projects?.(
+      generation,
+      signal,
+      undefined,
+      directory,
+    );
     return reportedProjects(result?.projects ?? []);
   }
 
@@ -968,12 +998,11 @@ export class OpencodeV2ServerAdapter implements Adapter {
   }
 
   #reportProjects(
-    seeds: Parameters<typeof reportedProjects>[0],
+    { projects, directories }: NativeProjectListResult,
     directory?: string,
   ): void {
     const stream = this.#reportStream;
     if (!stream) return;
-    const { projects, directories } = reportedProjects(seeds);
     this.#projectInventory.observe(projects, directory);
     this.config.report.projects({
       stream,
@@ -1517,7 +1546,6 @@ export class OpencodeV2ServerAdapter implements Adapter {
       signal,
       "background",
     );
-    await this.digest?.projects?.(generation, signal);
     const locations = await client.read(
       (api) => api.debug.location.list({ signal }),
       signal,
@@ -1528,7 +1556,11 @@ export class OpencodeV2ServerAdapter implements Adapter {
     const directories = new Set(
       locations.map((location) => location.directory),
     );
-    const projects = await this.digest?.projects?.(generation, signal);
+    const projects = await this.#readProjectScope(
+      signal,
+      undefined,
+      generation,
+    );
     this.phase?.("v2-projects-and-shells-read");
     const inventories: (() => void)[] = [];
     const coverage = new Set<string>();
@@ -1680,7 +1712,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
         await transcriptCommit?.();
       }
       this.phase?.("v2-transcript-resync-committed");
-      this.#reportProjects(projects?.projects ?? []);
+      this.#reportProjects(projects);
       this.phase?.("v2-project-seeds-published");
       await applyStartupChunks(
         sessions,
@@ -1975,15 +2007,10 @@ export class OpencodeV2ServerAdapter implements Adapter {
   ): void {
     for (const directory of new Set(directories)) {
       this.#refresh?.request(`project:${directory}`, async (current) => {
-        if (!this.digest?.projects) return;
-        const result = await this.digest.projects(
-          generation,
-          signal,
-          undefined,
-          directory,
-        );
+        if (!this.config.nativeDbPath && !this.digest?.projects) return;
+        const result = await this.#readProjectScope(signal, directory);
         if (current() && generation === this.#generation) {
-          this.#reportProjects(result.projects, directory);
+          this.#reportProjects(result, directory);
         }
       });
     }

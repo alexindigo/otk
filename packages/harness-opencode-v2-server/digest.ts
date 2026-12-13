@@ -1,8 +1,4 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  nativeProjectMetadata,
-  projectPresentation,
-} from "./project-presentation.ts";
 import type { DatabaseSync } from "node:sqlite";
 import type {
   MessagesGetInput,
@@ -86,10 +82,7 @@ import {
   retainedRequestMessage,
   V2RequestRetention,
 } from "./request-retention.ts";
-import {
-  type NativeProjectTopology,
-  V2ProjectTopology,
-} from "./project-topology.ts";
+import { V2ProjectSeeds } from "./project-seeds.ts";
 
 export interface V2NativeConfig {
   serviceFile: string;
@@ -213,7 +206,7 @@ export class OpencodeV2DigestSink implements DigestSink {
   #projects?: Awaited<
     ReturnType<import("./client.ts").OpenCodeClient["project"]["list"]>
   >;
-  #projectDirectories = new Set<string>();
+  readonly #projectSeeds = new V2ProjectSeeds();
   #activeDirectories = new Set<string>();
   #discoveryRevision = 0;
   #discoveryPosition?: { updated: number; id: string };
@@ -1038,160 +1031,29 @@ export class OpencodeV2DigestSink implements DigestSink {
     directory?: string,
   ): Promise<{ projects: ProjectSeed[]; hints?: string[] }> {
     const connection = this.#connection,
-      { client, projects: reported } = await this.#prepare(signal, true);
-    const inventory: NativeProjectTopology[] = [];
-    for (const project of reported) {
-      this.#check(signal, connection);
-      try {
-        let worktrees = this.#native?.worktrees(
-          project.id,
-          "",
-          this.policy.batch,
-        );
-        if (worktrees) {
-          let page = worktrees;
-          while (page.length === this.policy.batch) {
-            await this.#yield(signal);
-            this.#check(signal, connection);
-            page = this.#native!.worktrees(
-              project.id,
-              page.at(-1)!.directory,
-              this.policy.batch,
-            )!;
-            worktrees.push(...page);
+      { client, db, projects: reported } = await this.#prepare(signal, true);
+    const projects = await this.#projectSeeds.read(
+      {
+        client,
+        reported,
+        read: db ? (select) => select(db) : undefined,
+        identity: "opencode-v2:" + this.config.db,
+        batch: this.policy.batch,
+        check: () => {
+          this.#check(signal, connection);
+          if (
+            db && (this.#native !== db || db.identity !== db.fileIdentity())
+          ) {
+            throw new Error("Native project source changed");
           }
-        } else {worktrees = await client.read(
-            (api) => api.worktree.list({ projectID: project.id }, { signal }),
-            signal,
-            "background",
-          );}
-        inventory.push({ ...project, worktrees });
-      } catch (error) {
-        this.#check(signal, connection);
-        this.storage.diagnostic(undefined, error);
-        inventory.push({ ...project });
-      }
-      await this.#yield(signal);
-    }
-    const topology = new V2ProjectTopology(inventory);
-    const roots = new Set(topology.roots());
-    const projects: ProjectSeed[] = [];
-    const append = async (rows: ProjectSeed[]) => {
-      this.#check(signal, connection);
-      rows = rows.map((row) => {
-        const owners = new Set(
-          row.identities?.map((identity) => identity.repoID),
-        );
-        const owner = owners.size === 1
-          ? inventory.find((project) => owners.has(project.id))
-          : undefined;
-        if (!owner) return row;
-        const { id, name, color } = projectPresentation(owner);
-        const native = nativeProjectMetadata({ ...owner });
-        return {
-          ...row,
-          presentation: { id, name, color },
-          ...(native
-            ? {
-              nativeProject: {
-                updated: native.updated,
-                topology: native.topology,
-              },
-            }
-            : {}),
-        };
-      });
-      for (const row of rows) this.#projectDirectories.add(row.directory);
-      projects.push(...rows);
-      await publish?.(rows);
-      await this.#yield(signal);
-    };
-    if (!this.#native) {
-      // Unknown population is not an empty catalog and must not trigger enumeration.
-      const rows = (directory === undefined
-        ? [...new Set([...roots, ...this.#projectDirectories])]
-        : [directory]).map((directory) => ({
-          directory,
-          identities: inventory.flatMap((project) =>
-            project.canonical === directory || project.worktrees?.some((row) =>
-                row.directory === directory
-              )
-              ? topology.facts(
-                directory,
-                project.id,
-                "opencode-v2:" + this.config.db,
-                "",
-              )
-              : []
-          ),
-          // Without SQL, only exact inventory roots establish native ownership.
-          // A retained nested scope is unknown, not a retired relationship.
-          topology: roots.has(directory) && inventory.every((row) =>
-              row.worktrees !== undefined
-            )
-            ? topology.root(directory)
-            : undefined,
-          sessionCount: null,
-          lastActivity: null,
-          authority: "unknown" as const,
-        }));
-      for (let at = 0; at < rows.length; at += this.policy.batch) {
-        await append(rows.slice(at, at + this.policy.batch));
-      }
-      return { projects };
-    }
-    let after = "";
-    for (;;) {
-      this.#check(signal, connection);
-      const rows = this.#native.projects(after, this.policy.batch, directory)
-        .map(
-          ({ projectID, owners, ...row }) => ({
-            ...row,
-            identities: owners.flatMap((owner) =>
-              topology.facts(
-                row.directory,
-                owner.projectID,
-                "opencode-v2:" + this.config.db,
-                owner.path,
-              )
-            ),
-            topology: topology.resolve(row.directory, projectID),
-          }),
-        );
-      if (!rows.length) break;
-      await append(rows);
-      after = rows.at(-1)!.directory;
-    }
-    const populated = new Set(projects.map((row) => row.directory));
-    const empty =
-      (directory === undefined
-        ? [...new Set([...roots, ...this.#projectDirectories])]
-        : [directory]).filter((root) => !populated.has(root)).map((
-          directory,
-        ): ProjectSeed => ({
-          directory,
-          identities: inventory.flatMap((project) =>
-            project.canonical === directory ||
-              project.worktrees?.some((row) => row.directory === directory)
-              ? topology.facts(
-                directory,
-                project.id,
-                "opencode-v2:" + this.config.db,
-                "",
-              )
-              : []
-          ),
-          topology: inventory.every((row) => row.worktrees !== undefined)
-            ? topology.root(directory)
-            : undefined,
-          hasSessions: false,
-          sessionCount: 0,
-          lastActivity: null,
-          authority: "current",
-        }));
-    for (let at = 0; at < empty.length; at += this.policy.batch) {
-      await append(empty.slice(at, at + this.policy.batch));
-    }
+        },
+        yieldTurn: () => this.#yield(signal),
+        diagnostic: (error) => this.storage.diagnostic(undefined, error),
+      },
+      signal,
+      directory,
+      publish,
+    );
     return { projects };
   }
   catalog(
