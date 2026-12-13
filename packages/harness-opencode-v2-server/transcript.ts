@@ -3396,6 +3396,12 @@ export class Transcript {
     if (messageID) {
       if (this.#reports) this.#reports.transcript(id, { changed: [messageID] });
       else this.replay.observeWitness(id, messageID);
+    } else if (
+      this.#reports &&
+      /^session\.(step\.|tool\.(called|success|failed)$|usage\.updated|compaction\.|inbox\.delivered)/
+        .test(type)
+    ) {
+      this.#reports.transcript(id, { changed: [] });
     }
   }
   #compactionID(id: string, event: V2Event, sourceID?: string) {

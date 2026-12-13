@@ -50,6 +50,10 @@ import {
   type TerminalEvidence,
 } from "@otk/protocol";
 import { type DiscoveredService, discoverV2 } from "./discovery.ts";
+import {
+  type DeliveryObservation,
+  DeliveryObservations,
+} from "./delivery-observations.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { type V2Event, V2Stream } from "./stream.ts";
 import {
@@ -244,6 +248,10 @@ export class OpencodeV2ServerAdapter implements Adapter {
   };
   readonly capabilities: AdapterCapabilities;
   readonly digest?: DigestPort;
+  readonly #deliveryObservations = new DeliveryObservations(
+    () => this.config.storage,
+  );
+  readonly #deliveryWrites = new Set<Promise<void>>();
   readonly catalogs?: V2Catalogs;
   readonly stream: V2Stream;
   readonly providers: V2Providers;
@@ -520,19 +528,22 @@ export class OpencodeV2ServerAdapter implements Adapter {
       config.report.status({ changed: ["providers"] })
     );
     const stream = this.stream;
-    const images: Parameters<typeof contractReads>[3] = digest && {
-      async attachment(input, signal) {
-        const client = stream.readClient;
-        const [item] = await apiImageAttachment(
-          new Messages(() => client),
-          client.service.version,
-          input,
-          config.attachments?.maxbytes ?? input.maxBytes,
-          signal,
-        );
-        return item?.part ?? null;
-      },
-    };
+    const nativeReads = !!(config.nativeDbPath || digest);
+    const images: Parameters<typeof contractReads>[3] = nativeReads
+      ? {
+        async attachment(input, signal) {
+          const client = stream.readClient;
+          const [item] = await apiImageAttachment(
+            new Messages(() => client),
+            client.service.version,
+            input,
+            config.attachments?.maxbytes ?? input.maxBytes,
+            signal,
+          );
+          return item?.part ?? null;
+        },
+      }
+      : undefined;
     const projectEdit = projectEditor(
       () => this.stream.client,
       (project) => {
@@ -662,7 +673,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
         ...contractReads(
           this.transcript,
           this.catalogs,
-          !!digest,
+          nativeReads,
           images,
           config.nativeDbPath && config.attachments
             ? localHistory(
@@ -745,7 +756,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
       if (this.#run !== run) {
         throw new StoppedError("Opencode V2 bootstrap stopped");
       }
-      this.phase?.("digest-worker-online");
+      if (digest) this.phase?.("digest-worker-online");
       await Promise.race([this.stream.start(), cancelled.promise]);
       signal.throwIfAborted();
     } catch (error) {
@@ -777,6 +788,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     await stream;
     await this.#activityReview;
     await this.#refresh?.stop();
+    await Promise.all(this.#deliveryWrites);
     await this.transcript.stop();
     await this.digest?.stop();
     await this.prompts.stop();
@@ -1105,15 +1117,28 @@ export class OpencodeV2ServerAdapter implements Adapter {
   #observeDelivery(
     parentID: string,
     revision: number,
-    witness?: import("@otk/harness").DeliveryWitness,
+    witness?: DeliveryObservation["witness"],
     refresh = false,
   ): void {
-    this.digest?.observe(this.#generation, [{
-      sessionID: parentID,
-      revision,
-      reason: "delivery",
-      delivery: witness ? { witnesses: [witness] } : { refresh },
-    }]);
+    if (this.digest) {
+      this.digest.observe(this.#generation, [{
+        sessionID: parentID,
+        revision,
+        reason: "delivery",
+        delivery: witness ? { witnesses: [witness] } : { refresh },
+      }]);
+      return;
+    }
+    const signal = this.stream.readSignal;
+    if (!signal || signal.aborted) return;
+    const write = this.#deliveryObservations.remember({
+      parentID: parentID as SessionID,
+      ...(witness && { witness }),
+      ...(refresh && { refresh: true as const }),
+    }, signal).catch((error) => {
+      if (!signal.aborted) this.stream.reconnect(error);
+    }).finally(() => this.#deliveryWrites.delete(write));
+    this.#deliveryWrites.add(write);
   }
   #sessionErrors<T extends ContentSession>(value: T): T {
     const errorState = this.#errors.snapshot(value.id);

@@ -20,6 +20,7 @@ import type {
   SessionsListInput,
   Settings,
   Storage,
+  TranscriptReport,
   UsageReadInput,
 } from "@otk/contract";
 import {
@@ -112,6 +113,8 @@ export interface ContractHostOptions {
   settings: Settings;
   sink?: HarnessSink;
   publication: TranscriptIngress;
+  /** The instance owns worker shutdown, including across placement detach. */
+  startDigest?(): Promise<void>;
   digest?:
     & Pick<
       import("@otk/harness").DigestPort,
@@ -125,6 +128,7 @@ export interface ContractHostOptions {
       readerStatus?(ready: boolean, replace?: boolean): void;
       observeRemoval?(id: string, metadata?: SessionMetadata): void;
       observeMetadata?(row: SessionMetadata, previous?: SessionMetadata): void;
+      observeTranscript?(report: TranscriptReport): void;
       withRemovalIntent?(
         id: string,
         remove: () => Promise<void>,
@@ -425,6 +429,7 @@ export function hostContractAdapter(
   let life = new AbortController();
   let bridge: ReportBridge | undefined;
   let started = false;
+  let digestConnected = false, replaceDigestSetup = false;
   let reader: ReaderGenerations | undefined;
   let sink = options.sink;
   let placed: EnvironmentView | undefined;
@@ -483,7 +488,12 @@ export function hostContractAdapter(
       bridge.status(value);
       if (!reader && options.digest?.readerStatus) {
         if (value.state === "connected" || value.readerSetupChanged) {
-          options.digest.readerStatus(true, value.readerSetupChanged);
+          options.digest.readerStatus(
+            true,
+            value.readerSetupChanged || replaceDigestSetup || undefined,
+          );
+          digestConnected = true;
+          replaceDigestSetup = false;
         } else if (value.state === "reconnecting") {
           options.digest.readerStatus(false);
         }
@@ -609,6 +619,11 @@ export function hostContractAdapter(
   async function detach() {
     publication.ownerLost();
     life.abort();
+    if (options.startDigest && digestConnected) {
+      options.digest?.readerStatus?.(false);
+      replaceDigestSetup = true;
+      digestConnected = false;
+    }
     requestPulls.clear();
     try {
       await bridge?.stopTranscript();
@@ -634,6 +649,23 @@ export function hostContractAdapter(
       declaration = undefined;
       cached = undefined;
       epoch++;
+    }
+  }
+
+  async function startDigest(signal: AbortSignal): Promise<void> {
+    const start = options.startDigest;
+    if (!start) return;
+    signal.throwIfAborted();
+    const cancelled = Promise.withResolvers<never>();
+    function abort() {
+      cancelled.reject(signal.reason);
+    }
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      await Promise.race([start(), cancelled.promise]);
+      signal.throwIfAborted();
+    } finally {
+      signal.removeEventListener("abort", abort);
     }
   }
 
@@ -823,6 +855,9 @@ export function hostContractAdapter(
         },
         retainRemoval: options.digest?.observeRemoval?.bind(options.digest),
         observeMetadata: options.digest?.observeMetadata?.bind(options.digest),
+        observeTranscript: options.digest?.observeTranscript?.bind(
+          options.digest,
+        ),
         readProjects: adapter.capabilities?.["projects.native"]?.list &&
           function readProjects(signal) {
             return contractResult(
@@ -854,6 +889,7 @@ export function hostContractAdapter(
             call(),
           );
         }
+        await startDigest(life.signal);
         const retainedSessions = adapter.capabilities?.["sessions.live"]
             ?.retainedInventory
           ? (bound.retainedSessions ?? []).filter(acceptsSession)

@@ -73,6 +73,10 @@ import {
 } from "@otk/harness";
 import { scanDeliveries } from "./delivery.ts";
 import {
+  type DeliveryObservation,
+  DeliveryObservations,
+} from "./delivery-observations.ts";
+import {
   type ScalarMessage,
   scalarMessage,
   TranscriptReads,
@@ -182,6 +186,7 @@ type TerminalScan = ReaderSource & {
 type DeliveryWork = {
   witnesses: Map<string, DeliveryWitness>;
   refresh: boolean;
+  observations?: string[];
   after?: string;
   retired?: true;
   preferHistory?: boolean;
@@ -203,6 +208,9 @@ export class OpencodeV2DigestSink implements DigestSink {
   #terminalScan?: TerminalScan;
   #deliverySource?: ReaderSource;
   #deliveryWork = new Map<string, DeliveryWork>();
+  readonly #deliveryObservations = new DeliveryObservations(
+    () => this.readiness.records,
+  );
   #projects?: Awaited<
     ReturnType<import("./client.ts").OpenCodeClient["project"]["list"]>
   >;
@@ -357,11 +365,25 @@ export class OpencodeV2DigestSink implements DigestSink {
   }
 
   observeDelivery(dirty: DirtySession): void {
-    const work = this.#deliveryWork.get(dirty.sessionID) ?? {
+    const { sessionID, delivery } = dirty;
+    const work = this.#observeDelivery(
+      sessionID,
+      delivery?.witnesses ?? [],
+      delivery?.refresh === true || !delivery,
+    );
+    this.#deliveryWork.set(sessionID, work);
+  }
+
+  #observeDelivery(
+    parentID: string,
+    witnesses: readonly DeliveryWitness[],
+    refresh: boolean,
+  ): DeliveryWork {
+    const work = this.#deliveryWork.get(parentID) ?? {
       witnesses: new Map(),
       refresh: false,
     };
-    for (const witness of dirty.delivery?.witnesses ?? []) {
+    for (const witness of witnesses) {
       const key = JSON.stringify([witness.id, witness.call]);
       if (
         work.witnesses.has(key) || work.witnesses.size < this.policy.maxpending
@@ -369,8 +391,34 @@ export class OpencodeV2DigestSink implements DigestSink {
         work.witnesses.set(key, witness);
       } else work.refresh = true;
     }
-    work.refresh ||= dirty.delivery?.refresh === true || !dirty.delivery;
-    this.#deliveryWork.set(dirty.sessionID, work);
+    work.refresh ||= refresh;
+    return work;
+  }
+
+  async #loadDeliveryObservations(
+    limit: number,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    if (this.#deliveryWork.size) return false;
+    const records = await this.#deliveryObservations.pending(limit, signal);
+    signal.throwIfAborted();
+    const invalid: string[] = [];
+    for (const { key, observation } of records) {
+      if (!observation) invalid.push(key);
+      else this.#queueDeliveryObservation(key, observation);
+    }
+    await this.#deliveryObservations.retire(invalid, signal);
+    return records.length > 0;
+  }
+
+  #queueDeliveryObservation(key: string, item: DeliveryObservation): void {
+    const work = this.#observeDelivery(
+      item.parentID,
+      item.witness ? [item.witness] : [],
+      !!item.refresh,
+    );
+    (work.observations ??= []).push(key);
+    this.#deliveryWork.set(item.parentID, work);
   }
 
   async #proveReaderSource(
@@ -401,7 +449,8 @@ export class OpencodeV2DigestSink implements DigestSink {
     signal: AbortSignal,
     sourceChanged: () => void,
   ): Promise<{ report?: ReaderReportInput; done: boolean }> {
-    if (!this.#deliveryWork.size) return { done: true };
+    const loaded = await this.#loadDeliveryObservations(limit, signal);
+    if (!this.#deliveryWork.size) return { done: !loaded };
     let cut = this.#deliverySource;
     if (cut) await this.#proveReaderSource(cut, signal, sourceChanged);
     else {
@@ -417,10 +466,14 @@ export class OpencodeV2DigestSink implements DigestSink {
         registration: this.#registration!,
       };
     }
-    return this.#scanDeliveryWork(cut.native, limit);
+    return await this.#scanDeliveryWork(cut.native, limit, signal);
   }
 
-  #scanDeliveryWork(native: V2NativeDb, limit: number) {
+  async #scanDeliveryWork(
+    native: V2NativeDb,
+    limit: number,
+    signal: AbortSignal,
+  ): Promise<{ report?: ReaderReportInput; done: boolean }> {
     const next = this.#deliveryWork.entries().next();
     if (next.done) return { done: true };
     const [parentID, work] = next.value;
@@ -447,11 +500,15 @@ export class OpencodeV2DigestSink implements DigestSink {
       }
       work.after = page.after;
     }
-    if (work.witnesses.size || work.after !== undefined || work.refresh) {
+    const pending = work.witnesses.size || work.after !== undefined ||
+      work.refresh;
+    if (pending) {
       this.#deliveryWork.set(parentID, work);
+    } else {
+      await this.#deliveryObservations.retire(work.observations ?? [], signal);
     }
     return {
-      done: this.#deliveryWork.size === 0,
+      done: this.#deliveryWork.size === 0 && !work.observations?.length,
       report: { sessions: this.#deliveryFacts(native, page) },
     };
   }
@@ -499,9 +556,16 @@ export class OpencodeV2DigestSink implements DigestSink {
     }
 
     let rows: SessionMetadata[];
+    if (cut.preferDelivery && !cut.ancestors.size) {
+      await this.#loadDeliveryObservations(limit, signal);
+      this.#check(signal, cut.connection);
+    }
     if (cut.preferDelivery && this.#deliveryWork.size && !cut.ancestors.size) {
       cut.preferDelivery = false;
-      return { ...this.#scanDeliveryWork(native, limit), done: false };
+      return {
+        ...await this.#scanDeliveryWork(native, limit, signal),
+        done: false,
+      };
     }
     cut.preferDelivery = true;
     if (cut.ancestors.size) {

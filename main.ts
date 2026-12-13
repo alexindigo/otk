@@ -490,7 +490,7 @@ export async function start(
         "initialService" in native ? native.initialService : undefined,
         (error) => diagnostic("warn", `opencode V2 (${instance.id})`, error),
         fetch,
-        digest.bridge,
+        undefined,
         (pressure) => {
           diagnostics?.dispatch?.(pressure, instance.id);
           diagnostics?.section(
@@ -543,6 +543,10 @@ export async function start(
         publication: transcript,
         externalTools: toolSignIns,
         digest: digest.bridge,
+        async startDigest() {
+          await digest.bridge.start();
+          descriptorPhase(instance.id)?.("digest-worker-online");
+        },
         adapterStorage: () => digest.bridge.adapterStorage,
         adapter(report, ports) {
           hostedReport = report;

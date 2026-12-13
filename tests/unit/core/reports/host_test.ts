@@ -62,6 +62,7 @@ function fixture(
   },
   reader?: Parameters<typeof hostContractAdapter>[0]["reader"],
   digest?: ContractHostOptions["digest"],
+  startDigest?: ContractHostOptions["startDigest"],
 ) {
   const calls: unknown[][] = [];
   const publication = new TranscriptPublication({
@@ -310,6 +311,7 @@ function fixture(
     publication,
     reader,
     digest,
+    startDigest,
     bridgeDeps: {
       recoveryPolicy: reads?.message
         ? { recoveryconcurrency: 1, recoverypending: 4 }
@@ -3479,6 +3481,68 @@ Deno.test("host brackets native removal and retains the reported tombstone witho
       f.calls.filter(([kind]) => kind === "remove" || kind === "upsert"),
       [],
     );
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
+Deno.test("a placement can stop waiting for the instance worker without starting the adapter", async function testWorkerBootstrapCancellation() {
+  const entered = Promise.withResolvers<void>();
+  const worker = Promise.withResolvers<void>();
+  const f = fixture(
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    function startDigest() {
+      entered.resolve();
+      return worker.promise;
+    },
+  );
+  const start = assertRejects(() => f.harness.core.start(f.sink));
+  await entered.promise;
+  await f.harness.core.stop();
+  await start;
+  worker.resolve();
+  assertEquals(f.calls.some(([kind]) => kind === "start"), false);
+});
+
+Deno.test("the instance reader is parked on detach and replaced once for a new placement", async function testReaderReplacementOnPlacement() {
+  const states: unknown[][] = [];
+  let place: typeof environment | undefined = environment;
+  const f = fixture(
+    undefined,
+    undefined,
+    () => place,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      readerStatus(ready, replace) {
+        states.push([ready, replace]);
+      },
+      scope() {},
+      release() {},
+      hydrate() {
+        return Promise.resolve();
+      },
+    },
+    () => Promise.resolve(),
+  );
+  await f.harness.core.start(f.sink);
+  try {
+    place = undefined;
+    await f.harness.placeChanged();
+    place = { ...environment, epoch: environment.epoch + 1 };
+    await f.harness.placeChanged();
+    assertEquals(states, [[true, undefined], [false, undefined], [true, true]]);
   } finally {
     await f.harness.core.stop();
   }

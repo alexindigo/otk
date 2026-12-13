@@ -813,7 +813,11 @@ async function start(
     );
     post({ t: "storage", run: run!, id: 0, state: processStorage.status() });
     readerStorage = await sqliteRetry(
-      () => openInstanceStorage(message.statePath, selected.key),
+      () =>
+        openInstanceStorage(message.statePath, selected.key, {
+          busy: policy,
+          wait,
+        }),
       lifetime.signal,
       policy,
       wait,
@@ -1281,6 +1285,10 @@ function handle(message: ToWorker): void {
   if (message.t === "reader.disconnected") {
     readerReady = false;
     readerInventoryLifetime?.abort();
+    return;
+  }
+  if (message.t === "reader.storage.changed") {
+    startReaderInventory?.();
     return;
   }
   if (message.t === "projects.evidence") {

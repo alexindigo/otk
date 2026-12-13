@@ -35,6 +35,7 @@ import type {
   SessionIdentitiesInput,
   SessionIdentitiesResult,
   Storage,
+  TranscriptReport,
   UsageReadInput,
 } from "@otk/contract";
 import type { ReaderReadResult } from "./reader-generations.ts";
@@ -118,7 +119,26 @@ export class DigestBridge implements DigestPort {
     return (this.#adapterArea ??= openInstanceStorage(
       this.options.statePath,
       this.options.provider,
+      {
+        committed: () => this.#wakeReader(),
+        busy: this.options.policy,
+      },
     )).storage;
+  }
+  #readerWakeScheduled = false;
+
+  #wakeReader(): void {
+    if (!this.options.managedReader || !this.#running || !this.#readerReady) {
+      return;
+    }
+    if (this.#readerWakeScheduled) return;
+    this.#readerWakeScheduled = true;
+    queueMicrotask(() => {
+      this.#readerWakeScheduled = false;
+      if (this.#running && this.#readerReady) {
+        this.#post({ t: "reader.storage.changed" });
+      }
+    });
   }
   #progress: import("@otk/protocol").ProgressFacts[] = [];
   #progressListeners = new Set<
@@ -151,7 +171,7 @@ export class DigestBridge implements DigestPort {
   #start?: Promise<void>;
   #stop?: Promise<void>;
   #dirty = new Map<string, QueuedDirty>();
-  #metadataRevision = 0;
+  #reportRevision = 0;
   #dirtyScheduled = false;
   #dirtyInFlight = false;
   #fineKeys = 0;
@@ -1178,9 +1198,43 @@ export class DigestBridge implements DigestPort {
     ) return;
     this.observe(this.#connection, [{
       sessionID: row.id,
-      revision: ++this.#metadataRevision,
+      revision: ++this.#reportRevision,
       reason: "metadata",
     }]);
+  }
+
+  observeTranscript(report: TranscriptReport): void {
+    if (!this.options.managedReader) return;
+    const ids = new Set(report.changed ?? []);
+    for (const id of report.endedReplies ?? []) ids.add(id);
+    const tools = new Set(report.changed ?? []);
+    for (const { message, part } of report.upsert?.parts ?? []) {
+      if (part.kind !== "tool") continue;
+      ids.add(message);
+      tools.add(message);
+    }
+    const changes: DirtySession[] = [];
+    const affectsIndex = report.changed !== undefined || ids.size > 0 ||
+      report.invalid !== undefined;
+    if (!affectsIndex && !tools.size) return;
+    const revision = ++this.#reportRevision, sessionID = report.session;
+    if (affectsIndex) {
+      changes.push({
+        sessionID,
+        revision,
+        reason: "messages",
+        messages: report.invalid ? undefined : [...ids],
+      });
+    }
+    if (tools.size) {
+      changes.push({
+        sessionID,
+        revision,
+        reason: "helper",
+        messages: [...tools],
+      });
+    }
+    this.observe(this.#connection, changes);
   }
   attention(sessionID: string): void {
     this.observe(this.#connection, [{

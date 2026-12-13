@@ -78,6 +78,47 @@ Deno.test("accepted native metadata only schedules derived work after a changed 
   ]);
 });
 
+Deno.test("native transcript reports schedule exact changed keys and invalidate unknown ranges", function reportTranscriptChanges() {
+  const owner = new DigestBridge({
+    statePath: "/unused",
+    provider: "test",
+    managedReader: true,
+    policy: cfg().digest,
+    publish() {},
+  });
+  const session = "tstv1-affected" as SessionID;
+  const base = { stream: "test", session };
+  const observed: unknown[] = [];
+  owner.observe = (connection, dirty) => observed.push([connection, dirty]);
+  owner.observeTranscript({
+    ...base,
+    snapshot: { messages: [] },
+  });
+  owner.observeTranscript({
+    ...base,
+    changed: ["m", "m"],
+    endedReplies: ["end"],
+  });
+  owner.observeTranscript({ ...base, invalid: { kind: "compaction" } });
+  assertEquals(observed, [
+    [0, [
+      {
+        sessionID: session,
+        revision: 1,
+        reason: "messages",
+        messages: ["m", "end"],
+      },
+      { sessionID: session, revision: 1, reason: "helper", messages: ["m"] },
+    ]],
+    [0, [{
+      sessionID: session,
+      revision: 2,
+      reason: "messages",
+      messages: undefined,
+    }]],
+  ]);
+});
+
 test("accepted deletions survive a worker restart, coalesce in bounded batches and keep current OTK intent authority without provider health", async () => {
   const root = await tempDir("deletion-channel-");
   let online = true;

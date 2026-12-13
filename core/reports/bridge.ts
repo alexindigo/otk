@@ -119,6 +119,7 @@ export interface ReportBridgeOptions {
   formsChanged?(): void;
   retainRemoval?(id: SessionID, metadata?: SessionMetadata): void;
   observeMetadata?(row: SessionMetadata, previous?: SessionMetadata): void;
+  observeTranscript?(report: TranscriptReport): void;
   readProjects?(signal: AbortSignal): Promise<NativeProjectListResult>;
   holdChild?(id: SessionID, held: boolean): void;
   readRepair?(
@@ -925,6 +926,7 @@ export function createReportBridge(
     formsChanged,
     retainRemoval,
     observeMetadata,
+    observeTranscript,
     readProjects,
     readRepair,
     recoveryPolicy,
@@ -2323,6 +2325,7 @@ export function createReportBridge(
       const stream = accept(input.stream, "transcript");
       const { session } = input;
       if (!stream || deleted.has(session)) return;
+      observeTranscript?.(input);
       stream.sessions.add(session);
       let view = transcripts.get(session);
       if (view && view.stream !== input.stream && !input.snapshot) return;
