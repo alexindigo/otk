@@ -45,7 +45,10 @@ import type {
 } from "./index.ts";
 import { createInbox, type InboxModel, projectHierarchy } from "./inbox.ts";
 import { LocalCache } from "./local-cache.ts";
-import { MetadataHydrator } from "./metadata-hydrator.ts";
+import {
+  deliveredProjectTasks,
+  MetadataHydrator,
+} from "./metadata-hydrator.ts";
 import {
   createProjectProjection,
   type ProjectProjectionRow,
@@ -579,10 +582,28 @@ export function createServerResources(o: {
       programs: programReplicas.get(id)?.snapshot?.(),
     });
   };
-  const syncHydrator = (id: string) => {
+  const syncHydrator = (
+    id: string,
+    snapshot?: Extract<ServerFrame, { t: "inbox.snapshot" }>,
+  ) => {
     const model = inboxes.get(id);
     const conn = sidecars.connection(id);
     if (!model?.state.ready || !conn.principal || !attached(id)) return;
+    if (snapshot) {
+      // The snapshot carries every task of its view's directory; scheduling
+      // must not re-read what was just delivered.
+      const summaries = snapshot.inbox.summaries ?? {};
+      hydrator(id).deliver(
+        summaries,
+        deliveredProjectTasks({
+          summaries,
+          tasks: snapshot.inbox.tasks,
+          covered: snapshot.epoch === conn.viewEpoch
+            ? conn.viewDirectory
+            : undefined,
+        }),
+      );
+    }
     hydrator(id).sync({
       summaries: model.state.inbox.summaries ?? {},
       tasks: model.state.inbox.tasks,
@@ -1350,9 +1371,8 @@ export function createServerResources(o: {
       frame.t === "projects.order" || frame.t === "programs"
     ) {
       persistRoster(id);
-      if (frame.t === "inbox.snapshot" || frame.t === "inbox.summaries") {
-        syncHydrator(id);
-      }
+      if (frame.t === "inbox.snapshot") syncHydrator(id, frame);
+      else if (frame.t === "inbox.summaries") syncHydrator(id);
     }
     if (o.approvalStorage !== undefined) settingChoices(id).receive(frame);
     if (frame.t === "digest.progress") {
