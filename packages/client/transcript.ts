@@ -79,6 +79,8 @@ import {
   type TranscriptProjection,
   type TranscriptReply,
 } from "./transcript-projection.ts";
+import { reconcileKeyed } from "./reconcile-keyed.ts";
+import type { LocalCache } from "./local-cache.ts";
 
 function promptAfter(
   previous: LatestPrompt | undefined,
@@ -136,6 +138,68 @@ export function applyAuthoritativeHeldPreview(
   projection.reconcile(items);
   projection.retain(new Set(items.map((item) => item.id)));
   return true;
+}
+
+/** Snapshot the newest committed, materialized messages for LocalCache storage. */
+export function newestCommittedWindow(
+  projection: Pick<
+    TranscriptProjection,
+    "state" | "committed" | "materialized"
+  >,
+  limit = MESSAGE_WINDOW_SIZE,
+): Message[] {
+  const ids = projection.state.messageIDs.filter((id) =>
+    projection.committed(id) && projection.materialized(id)
+  );
+  const slice = ids.length > limit ? ids.slice(-limit) : ids;
+  return slice.map((id) => projection.state.messagesByID[id]);
+}
+
+export interface CachedPreviewMergePlan {
+  mode: "reconcile" | "replace";
+  items: readonly Message[];
+  removed: string[];
+}
+
+/** Reconcile a clockless cached preview with the first authoritative newest
+ * MessagePage:
+ * - Overlap (or page.older === null): reconcile in place via reconcileKeyed
+ *   and remove held rows >= oldest(page.items) absent from page.items (reverts).
+ * - Zero overlap with page.older !== null: replace the window cleanly with
+ *   page.items (no disjoint gap islands). */
+export function planCachedPreviewMerge(
+  held: readonly Message[],
+  page: Pick<MessagePage, "items" | "older">,
+): CachedPreviewMergePlan {
+  if (!held.length) {
+    return { mode: "reconcile", items: [...page.items], removed: [] };
+  }
+  const pageIDs = new Set(page.items.map((message) => message.id));
+  const heldIDs = new Set(held.map((message) => message.id));
+  const overlaps = page.items.some((message) => heldIDs.has(message.id));
+  if (page.older === null || overlaps) {
+    const lower = page.items[0];
+    const removed: string[] = [];
+    for (const row of held) {
+      if (
+        !pageIDs.has(row.id) &&
+        (page.older === null ||
+          (lower !== undefined && compareMessages(row, lower) >= 0))
+      ) {
+        removed.push(row.id);
+      }
+    }
+    return {
+      mode: "reconcile",
+      items: reconcileKeyed(held, page.items, (message) => message.id),
+      removed,
+    };
+  }
+  return {
+    mode: "replace",
+    items: [...page.items],
+    removed: held.map((message) => message.id),
+  };
 }
 
 export function mergeQuestionTurns(
@@ -233,6 +297,8 @@ export interface TranscriptOwner {
     listener: (part: ToolPart) => void,
   ): () => void;
   temperature(value: Temperature, retained?: boolean): void;
+  seedCachedPreview?(items: readonly Message[], asScreen?: boolean): void;
+  clearCachedPreview?(): void;
   selected(value: boolean): void;
   viewport(value: TranscriptRange | undefined): void;
   ensure(messageID: string, signal?: AbortSignal): Promise<void>;
@@ -297,6 +363,7 @@ export function createTranscript(
   retireScope?: (scope: string) => void,
   reportOperation?: import("./failure-features.ts").OperationReportPort,
   verdicts?: SessionVerdicts,
+  cache?: LocalCache,
 ): TranscriptOwner {
   // This transcript owns its read failures (plan decision 3): one notice
   // cause per failure kind, retired when a read of this session succeeds.
@@ -1309,6 +1376,7 @@ export function createTranscript(
     const held = projection.messages().filter((message) =>
       projection.committed(message.id)
     );
+    const wasCachedPreview = !hasBaseline && held.length > 0;
     const pageIDs = new Set(items.map((message) => message.id));
     const recovering = state.recovering.filter((value) =>
       !pageIDs.has(value.messageID)
@@ -1330,8 +1398,18 @@ export function createTranscript(
     uninterruptedLive = true;
     creation = false;
     setState((draft) => {
-      const { deleted } = acquired.head(page, held, { same });
-      projection.reconcile(items, page);
+      const deleted = wasCachedPreview
+        ? (() => {
+          const merge = planCachedPreviewMerge(held, page);
+          acquired.head(page, held, { same: false });
+          projection.reconcile(merge.items, page);
+          return merge.removed;
+        })()
+        : (() => {
+          const { deleted } = acquired.head(page, held, { same });
+          projection.reconcile(items, page);
+          return deleted;
+        })();
       let content: ContentState = attach({
         ...contentMetadata(draft.content),
         revert: info.revert || null,
@@ -1375,6 +1453,15 @@ export function createTranscript(
       draft.syncState = "live";
       if (clearLoad) draft.load = undefined;
     });
+    if (
+      cache && view !== "deleted" &&
+      !entry(target.sidecarId, target.sessionID)?.deleted
+    ) {
+      const snapshot = newestCommittedWindow(projection, MESSAGE_WINDOW_SIZE);
+      if (snapshot.length) {
+        void cache.saveTranscript(target.sessionID, snapshot);
+      }
+    }
     if (info) reportNotices(info);
     // Head repair's caller will run the batch. Otherwise only an on-screen
     // transcript bridges automatically, after newest waiters can settle.
@@ -1686,6 +1773,14 @@ export function createTranscript(
     fetching = false;
     hasBaseline = false;
     uninterruptedLive = false;
+    const cachedItems = selection && !deleted?.deleted &&
+        verdicts?.refused(selection) === undefined
+      ? (cache?.transcript(selection.sessionID)?.items ??
+        (!force && state.syncState === "cached" && state.messageIDs.length
+          ? newestCommittedWindow(projection, MESSAGE_WINDOW_SIZE)
+          : undefined))
+      : undefined;
+    const paintCached = !!cachedItems?.length;
     setState((draft) => {
       draft.selection = selection;
       draft.catalogReady = true;
@@ -1700,12 +1795,14 @@ export function createTranscript(
       draft.latestPrompt = undefined;
       // Window lifetime changes do not turn projected local sends into native
       // input. Replace only the native window; pending entries survive it.
-      projection.reset([]);
+      projection.reset(paintCached ? cachedItems! : []);
       publishGaps(draft);
       draft.content = attach(emptyContent());
-      draft.loading = !!selection;
-      draft.continuity = selection ? "loading" : "ready";
-      draft.syncState = "idle";
+      draft.loading = !!selection && !paintCached;
+      draft.continuity = selection
+        ? (paintCached ? "ready" : "loading")
+        : "ready";
+      draft.syncState = paintCached ? "cached" : "idle";
       draft.paging = false;
       draft.error = undefined;
       if (deleted?.deleted) {
@@ -1728,6 +1825,18 @@ export function createTranscript(
       if (verdicts?.refused(selection) !== undefined) {
         void reacquireNewest("open");
         return;
+      }
+      if (!paintCached && cache) {
+        const openGeneration = generation;
+        void cache.loadTranscript(selection.sessionID).then((loaded) => {
+          if (
+            generation === openGeneration && !hasBaseline &&
+            state.syncState === "idle" && view !== "deleted" &&
+            loaded?.items.length
+          ) {
+            owner.seedCachedPreview?.(loaded.items);
+          }
+        });
       }
       connection(selection.sidecarId).subscribe(
         selection.sessionID,
@@ -1984,10 +2093,38 @@ export function createTranscript(
         toolListeners.delete(observer);
       };
     },
+    seedCachedPreview(items, asScreen = false) {
+      if (
+        hasBaseline || view === "deleted" || state.syncState !== "idle" ||
+        !items.length
+      ) return;
+      setState((draft) => {
+        applyAuthoritativeHeldPreview(projection, items);
+        draft.content = attach(contentMetadata(draft.content));
+        draft.syncState = "cached";
+        draft.loading = false;
+        draft.continuity = "ready";
+        if (asScreen) draft.temperature = "screen";
+      });
+    },
+    clearCachedPreview() {
+      if (hasBaseline || state.syncState !== "cached") return;
+      setState((draft) => {
+        applyAuthoritativeHeldPreview(projection, []);
+        draft.content = attach(contentMetadata(draft.content));
+        draft.syncState = "idle";
+        draft.loading = !!selected;
+        draft.continuity = selected ? "loading" : "ready";
+      });
+    },
     temperature(value, retained = false) {
       const retentionChanged = retainedWindow !== retained;
       retainedWindow = retained;
       if (value === state.temperature) {
+        if (value !== "cold" && !selected) {
+          open(target);
+          return;
+        }
         if (retentionChanged && value !== "cold") {
           trim();
           reserve();
@@ -1999,6 +2136,20 @@ export function createTranscript(
         draft.temperature = value;
       });
       if (value === "cold") {
+        // Only on transition to cold (never while warm + retained) persist the
+        // newest window into LocalCache's in-memory LRU + IndexedDB store.
+        if (
+          cache && hasBaseline && view !== "deleted" &&
+          !entry(target.sidecarId, target.sessionID)?.deleted
+        ) {
+          const snapshot = newestCommittedWindow(
+            projection,
+            MESSAGE_WINDOW_SIZE,
+          );
+          if (snapshot.length) {
+            void cache.saveTranscript(target.sessionID, snapshot);
+          }
+        }
         readProgress.stop();
         projection.releaseCommittedSends();
         open();
@@ -2196,6 +2347,7 @@ export function createTranscript(
       const known = indexed ? entry(sidecarId, target.sessionID) : undefined;
       if (known?.deleted) {
         // The tab's choice survives cooling, but not deletion of a cold body.
+        void cache?.deleteTranscript(target.sessionID);
         interaction.clear();
         retireScope?.(scope);
       }

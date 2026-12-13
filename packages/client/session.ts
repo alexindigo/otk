@@ -135,6 +135,9 @@ export function createSession(
   disclosures?: import("./disclosure.ts").Disclosures,
   retireTranscriptScope?: (scope: string) => void,
   reportOperation?: import("./failure-features.ts").OperationReportPort,
+  localCache?: (
+    server: string,
+  ) => import("./local-cache.ts").LocalCache | undefined,
 ): ClientSession {
   const store = factory<SessionState>({
     content: emptyContent(),
@@ -160,6 +163,7 @@ export function createSession(
     disclosures,
     retireScope: retireTranscriptScope,
     reportOperation,
+    localCache,
   });
   let selected: Selection | undefined, resource: TranscriptOwner | undefined;
   let release: (() => void) | undefined,

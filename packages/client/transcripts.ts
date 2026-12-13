@@ -14,6 +14,7 @@ import type { IndexChanges } from "./index.ts";
 import { createTranscript, type TranscriptOwner } from "./transcript.ts";
 import { createSessionVerdicts } from "./session-verdicts.ts";
 import { createState, type StateFactory } from "./state.ts";
+import type { LocalCache } from "./local-cache.ts";
 
 export type {
   TranscriptGapState,
@@ -67,9 +68,34 @@ export interface TranscriptsOwner {
     scope?: import("@otk/protocol").MessageSnapshotScope,
   ): Promise<import("@otk/protocol").MessagePage>;
   receive(sidecar: string, frame: ServerFrame, accepted: boolean): void;
+  clearCachedPreviews?(sidecar: string): void;
   attachServer(sidecar: string): void;
   removeServer(sidecar: string): void;
   stop(): void;
+}
+
+/** Admission policy for queued transcript body reads: selected owns reserved
+ * slot 1, while attention sessions warm one at a time in reserved slot 2. */
+export function canAdmitTranscriptJob(input: {
+  limit: number | undefined;
+  active: number;
+  activeAttention: number;
+  isSelected: boolean;
+  isAttentionOnly: boolean;
+  reserveForSelected: boolean;
+}): boolean {
+  if (input.limit === undefined || input.active >= input.limit) return false;
+  if (input.isSelected) return true;
+  if (input.isAttentionOnly) {
+    if (input.activeAttention >= 1) return false;
+    if (
+      input.limit >= 2 && input.reserveForSelected &&
+      input.active >= input.limit - 1
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 const key = (target: BodyTarget) =>
   sessionKey(target.sidecarId, target.sessionID);
@@ -109,6 +135,7 @@ export function createTranscripts(o: {
   clock?: TranscriptClock;
   changes?(server: string): IndexChanges | undefined;
   entities?(server: string): import("./entity-state.ts").EntityStateStore;
+  localCache?(server: string): LocalCache | undefined;
 }): TranscriptsOwner {
   const clock = o.clock ?? systemClock;
   const resources = new Map<
@@ -117,7 +144,13 @@ export function createTranscripts(o: {
   >();
   const scopes = new Map<string, Scope>(),
     policies = new Map<string, MessagePolicy>();
-  const queue: Job[] = [], active = new Map<string, number>();
+  const attentionSessions = new Map<string, string[]>(),
+    attentionSet = new Map<string, Set<string>>(),
+    principals = new Map<string, string>();
+  const queue: Job[] = [],
+    active = new Map<string, number>(),
+    activeAttention = new Map<string, number>(),
+    activeSelected = new Map<string, number>();
   const queued = new Map<string, number>(),
     priorities = new Map<string, number>();
   let demand: TranscriptDemand = { sessions: [] },
@@ -154,11 +187,36 @@ export function createTranscripts(o: {
       })
     ) return;
     queue.sort((a, b) => rank(a.id) - rank(b.id) || a.order - b.order);
+    const selectedID = demand.selected && key(demand.selected);
     for (let i = 0; i < queue.length;) {
       const job = queue[i],
         server = job.target.sidecarId,
-        limit = policy(server)?.concurrency;
-      if (limit === undefined || (active.get(server) ?? 0) >= limit) {
+        limit = policy(server)?.concurrency,
+        activeCount = active.get(server) ?? 0;
+      if (limit === undefined || activeCount >= limit) {
+        i++;
+        continue;
+      }
+      const isSelected = selectedID !== undefined && job.id === selectedID;
+      const serverAttention = !isSelected
+        ? attentionSet.get(server)
+        : undefined;
+      const isAttentionOnly = !!serverAttention &&
+        !scopeWarm.has(job.id) &&
+        serverAttention.has(job.target.sessionID) &&
+        !(supervision.get(server)?.retained.has(job.target.sessionID) ?? false);
+      const reserveForSelected = demand.selected?.sidecarId === server &&
+        (activeSelected.get(server) ?? 0) === 0;
+      if (
+        !canAdmitTranscriptJob({
+          limit,
+          active: activeCount,
+          activeAttention: activeAttention.get(server) ?? 0,
+          isSelected,
+          isAttentionOnly,
+          reserveForSelected,
+        })
+      ) {
         i++;
         continue;
       }
@@ -170,8 +228,20 @@ export function createTranscripts(o: {
         continue;
       }
       active.set(server, (active.get(server) ?? 0) + 1);
+      if (isSelected) {
+        activeSelected.set(server, (activeSelected.get(server) ?? 0) + 1);
+      }
+      if (isAttentionOnly) {
+        activeAttention.set(server, (activeAttention.get(server) ?? 0) + 1);
+      }
       void job.run().then(job.resolve, job.reject).finally(() => {
         active.set(server, (active.get(server) ?? 1) - 1);
+        if (isSelected) {
+          activeSelected.set(server, (activeSelected.get(server) ?? 1) - 1);
+        }
+        if (isAttentionOnly) {
+          activeAttention.set(server, (activeAttention.get(server) ?? 1) - 1);
+        }
         pump();
       });
     }
@@ -226,31 +296,65 @@ export function createTranscripts(o: {
           o.retireScope,
           o.reportOperation,
           verdicts,
+          o.localCache?.(target.sidecarId),
         ),
       };
       resources.set(key(target), value);
     }
     return value.owner;
   };
+  const clearCachedPreviews = (server: string) => {
+    for (const value of resources.values()) {
+      if (value.target.sidecarId === server) {
+        value.owner.clearCachedPreview?.();
+      }
+    }
+  };
   const applyTemperature = (target: BodyTarget) => {
-    const id = key(target);
+    const server = target.sidecarId, sessionID = target.sessionID;
+    const id = sessionKey(server, sessionID);
     const selected = demand.selected && id === key(demand.selected);
     // Standalone transcript consumers without an entity source keep the legacy
     // scope contract. The application installs the same entity port for every
     // sidecar and adds selection to those canonical verdicts.
     const retained = !!o.entities && (selected ||
-      supervision.get(target.sidecarId)?.retained.has(target.sessionID));
+      supervision.get(server)?.retained.has(sessionID));
+    const attention = attentionSet.get(server)?.has(sessionID) ?? false;
     if (
-      o.entry(target.sidecarId, target.sessionID)?.deleted ||
+      o.entry(server, sessionID)?.deleted ||
       !selected && verdicts.refused(target) !== undefined
     ) {
       resources.get(id)?.owner.temperature("cold", false);
       return;
     }
     if (
-      (selected || retained || scopeWarm.has(id)) && policy(target.sidecarId)
+      (selected || retained || attention || scopeWarm.has(id)) &&
+      policy(server)
     ) {
       resource(target).temperature(selected ? "screen" : "warm", !!retained);
+    } else if (selected && !policy(server)) {
+      // Cold boot before welcome: paint cached transcript on frame 0 without
+      // admitting network reads until welcome delivers messagePolicy.
+      const cache = o.localCache?.(server);
+      if (cache) {
+        if (cache.principal) principals.set(server, cache.principal);
+        const hit = cache.transcript(sessionID);
+        if (hit?.items.length) {
+          resource(target).seedCachedPreview?.(hit.items, true);
+        } else {
+          const owner = resource(target);
+          const expectedPrincipal = cache.principal;
+          void cache.loadTranscript(sessionID).then((loaded) => {
+            if (
+              stopped || !loaded?.items.length ||
+              cache.principal !== expectedPrincipal ||
+              !demand.selected || key(demand.selected) !== id ||
+              policy(server)
+            ) return;
+            owner.seedCachedPreview?.(loaded.items, true);
+          });
+        }
+      }
     } else resources.get(id)?.owner.temperature("cold", false);
   };
   const attachServer = (server: string) => {
@@ -357,6 +461,17 @@ export function createTranscripts(o: {
         warm.set(key(target), target);
       }
     }
+    for (const [sidecarId, list] of attentionSessions) {
+      for (const [index, sessionID] of list.entries()) {
+        const target = { sidecarId, sessionID };
+        const id = key(target);
+        warm.set(id, target);
+        priorities.set(
+          id,
+          Math.min(rank(id), -Number.MAX_SAFE_INTEGER + index),
+        );
+      }
+    }
     if (demand.selected && selectedID) {
       warm.set(selectedID, demand.selected);
       priorities.set(selectedID, -Infinity);
@@ -445,7 +560,28 @@ export function createTranscripts(o: {
         : undefined;
       const ids = changes && new Set(changes.ids);
       if (frame.t === "welcome") {
+        const nextPrincipal = frame.requests?.principal;
+        const prevPrincipal = principals.get(server);
+        if (
+          nextPrincipal !== undefined && prevPrincipal !== undefined &&
+          prevPrincipal !== nextPrincipal
+        ) {
+          clearCachedPreviews(server);
+        }
+        if (nextPrincipal !== undefined) principals.set(server, nextPrincipal);
         policies.set(server, messagePolicy(frame.messages));
+      }
+      if (frame.t === "inbox.snapshot") {
+        const list = (frame.inbox.attention ?? []).map((item) =>
+          item.sessionID
+        );
+        if (list.length) {
+          attentionSessions.set(server, list);
+          attentionSet.set(server, new Set(list));
+        } else {
+          attentionSessions.delete(server);
+          attentionSet.delete(server);
+        }
       }
       if (
         frame.t === "transcript.resume" ||
@@ -470,12 +606,19 @@ export function createTranscripts(o: {
           ) value.owner.receive(server, frame);
         }}
       if (
-        frame.t === "welcome" || (indexed && (!changes || changes.structural))
+        frame.t === "welcome" || frame.t === "inbox.snapshot" ||
+        (indexed && (!changes || changes.structural))
       ) reconcile();
     },
+    clearCachedPreviews,
     removeServer(server) {
       supervision.get(server)?.release();
       supervision.delete(server);
+      attentionSessions.delete(server);
+      attentionSet.delete(server);
+      principals.delete(server);
+      activeAttention.delete(server);
+      activeSelected.delete(server);
       for (const [id, value] of resources) {
         if (value.target.sidecarId === server) {
           value.owner.stop();
@@ -497,6 +640,11 @@ export function createTranscripts(o: {
       stopped = true;
       for (const state of supervision.values()) state.release();
       supervision.clear();
+      attentionSessions.clear();
+      attentionSet.clear();
+      principals.clear();
+      activeAttention.clear();
+      activeSelected.clear();
       scopeWarm.clear();
       if (timer !== undefined) clock.clear(timer);
       for (const value of resources.values()) value.owner.stop();

@@ -309,6 +309,7 @@ export function createShellState(
     disclosures,
     (scope) => panel.retire(scope),
     o.reportOperation,
+    (id) => resources.localCache?.(id),
   );
   const [workNow, setWorkNow] = createSignal<number>();
   const workClock = createLiveClock(setWorkNow);
