@@ -85,6 +85,13 @@ test("real native helper summaries decorate pages, removals patch only progress 
     await server.stop();
     server = undefined;
     const db = new DatabaseSync(join(path, "digest.db"), { readOnly: true });
+    const [area] = Array.from(Deno.readDirSync(join(path, "readers")));
+    using reader = new DatabaseSync(
+      join(path, "readers", area.name, "digest.db"),
+      {
+        readOnly: true,
+      },
+    );
     try {
       assertEquals(
         db.prepare("SELECT tool_count FROM digest_helpers WHERE session_id=?")
@@ -92,13 +99,13 @@ test("real native helper summaries decorate pages, removals patch only progress 
         0,
       );
       assertEquals(
-        db.prepare(
+        reader.prepare(
           "SELECT count(*) n FROM opcv1_helper_tools WHERE session_id=?",
         ).get(child.id)?.n,
         0,
       );
       assert(
-        db.prepare("PRAGMA table_info(opcv1_messages)").all().some((row) =>
+        reader.prepare("PRAGMA table_info(opcv1_messages)").all().some((row) =>
           row.name === "variant"
         ),
       );

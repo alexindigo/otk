@@ -217,9 +217,10 @@ for (
       assertEquals(foreign.status, 404);
       const error = await foreign.json();
       if (v2) assertEquals(error._tag, "MessageNotFoundError");
-      using digest = new DatabaseSync(join(server.statePath, "digest.db"), {
-        readOnly: true,
-      });
+      using digest = new DatabaseSync(
+        join(server.statePath, "readers", nativeKind, "digest.db"),
+        { readOnly: true },
+      );
       const table = nativeKind === "opencode-v2-server"
         ? "opcv2_transcript_image"
         : "opcv1_transcript_image";

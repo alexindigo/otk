@@ -36,6 +36,7 @@ import {
   type PromptInput,
   type PromptReceipt,
 } from "@otk/protocol";
+import { ReaderGenerations } from "../digest/reader-generations.ts";
 import {
   createReportBridge,
   messageFactToMessage,
@@ -76,7 +77,7 @@ import { hostedCatalogs } from "./hosted-catalogs.ts";
 
 export interface ContractHostOptions {
   adapter(report: ReportPort): Adapter;
-  registration: Pick<Registration, "kind" | "check">;
+  registration: Pick<Registration, "kind" | "check" | "reader">;
   environment: EnvironmentView | (() => EnvironmentView | undefined);
   settings: Settings;
   sink?: HarnessSink;
@@ -84,6 +85,10 @@ export interface ContractHostOptions {
   bridgeDeps: Pick<
     ReportBridgeOptions,
     "now" | "diagnostic" | "recoveryPolicy"
+  >;
+  reader?: Omit<
+    ConstructorParameters<typeof ReaderGenerations>[0],
+    "name" | "capability" | "diagnostic"
   >;
 }
 
@@ -290,6 +295,7 @@ export function hostContractAdapter(
   let life = new AbortController();
   let bridge: ReportBridge | undefined;
   let started = false;
+  let reader: ReaderGenerations | undefined;
   let sink = options.sink;
   let placed: EnvironmentView | undefined;
   let synchronizing = Promise.resolve();
@@ -345,6 +351,7 @@ export function hostContractAdapter(
         runtimeVersion = value.runtimeVersion;
       }
       bridge.status(value);
+      if (value.readerSetupChanged) replaceReader();
       if (
         value.changed?.includes("providers") && isDeclared("providers.list") &&
         !life.signal.aborted
@@ -429,6 +436,26 @@ export function hostContractAdapter(
     })();
   }
 
+  function replaceReader(): void {
+    void reader?.replace().catch(readerFailure);
+  }
+
+  function readerFailure(error: unknown): void {
+    bridgeDeps.diagnostic({ report: "reader", error });
+  }
+
+  async function read<T>(
+    member: string,
+    input: unknown,
+    context: Call,
+    fallback: () => Promise<T>,
+  ): Promise<T> {
+    const active = reader;
+    if (!active) return await fallback();
+    const result = await active.read({ member, input }, context.signal);
+    return result.served ? result.value as T : await fallback();
+  }
+
   async function detach() {
     publication.ownerLost();
     life.abort();
@@ -437,6 +464,9 @@ export function hostContractAdapter(
       await bridge?.stopTranscript();
       publication.stop();
       publication.resetClock();
+      const previous = reader;
+      reader = undefined;
+      await previous?.stop();
       if (started) {
         await contractResult(adapter.stop(
           { intent: "detach" },
@@ -607,6 +637,16 @@ export function hostContractAdapter(
       }
       await contractResult(adapter.start(input, call()));
       started = true;
+      const capability = adapter.capabilities?.["index.background"];
+      if (registration.reader && capability && options.reader) {
+        reader = new ReaderGenerations({
+          ...options.reader,
+          name: registration.reader,
+          capability,
+          diagnostic: readerFailure,
+        });
+        replaceReader();
+      }
       if (isDeclared("sessions.live.hold")) {
         for (const id of bound.retainedSessions ?? []) directHolds.add(id);
         const ids = [...new Set([...directHolds, ...childHolds])].filter(
@@ -1074,6 +1114,7 @@ export function hostContractAdapter(
       }),
       ...additionalCapabilities(ports, declared, {
         call,
+        read,
         result: contractResult,
         session: sessionWithRevert,
         now: bridgeDeps.now,

@@ -13,6 +13,7 @@ import type { SessionListPage } from "@otk/protocol";
 import type { DigestPressure } from "../../core/digest/protocol.ts";
 import { DigestBridge } from "../../core/digest/bridge.ts";
 import { InboxFeature } from "../../core/features/inbox.ts";
+import { providerAreaPath } from "../../core/digest/provider-area.ts";
 import {
   type ProviderReadKinds,
   type ProviderReadOptions,
@@ -485,6 +486,7 @@ test("@load @sessions @messages metadata demand stops newest-first at its bounda
     bridge.scope(owner, { sessions: [], pendingPage });
   }
   let derived: DatabaseSync | undefined;
+  let reader: DatabaseSync | undefined;
   try {
     bridge.discoveryProject("/inactive", false);
     // The fixture's HTTP hold does not fence direct SQLite reads.
@@ -499,8 +501,12 @@ test("@load @sessions @messages metadata demand stops newest-first at its bounda
     derived = new DatabaseSync(join(statePath, "digest.db"), {
       readOnly: true,
     });
+    reader = new DatabaseSync(
+      join(providerAreaPath(statePath, bridge.options.provider), "digest.db"),
+      { readOnly: true },
+    );
     const messages = () =>
-      derived!.prepare(
+      reader!.prepare(
         "SELECT message_id FROM opcv1_messages WHERE session_id='opcv1-ses_idle0' ORDER BY time_created DESC,message_id DESC",
       ).all().map((r) => r.message_id);
     const waitForRows = (expected: string[]) =>
@@ -526,7 +532,7 @@ test("@load @sessions @messages metadata demand stops newest-first at its bounda
     const extendedRows = [...firstRows, "msg_4", "msg_3"];
     assertEquals(await waitForRows(extendedRows), extendedRows);
     assertEquals(
-      derived.prepare(
+      reader.prepare(
         "SELECT complete_revision FROM opcv1_scan WHERE session_id='opcv1-ses_idle0'",
       ).get()?.complete_revision,
       null,
@@ -576,6 +582,7 @@ test("@load @sessions @messages metadata demand stops newest-first at its bounda
     );
   } finally {
     derived?.close();
+    reader?.close();
     await bridge.stop();
   }
 });
