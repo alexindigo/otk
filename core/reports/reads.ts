@@ -26,6 +26,20 @@ export function reportedPermissions(
   });
 }
 
+/** Positive evidence is usable at once; an empty projection proves absence
+ * only once the scope's permission coverage is complete. Undefined tells the
+ * caller to read native instead of acting on unproven absence. */
+export function provenReportedPermissions(
+  core: HarnessCore,
+  id: string,
+): PermissionRequest[] | undefined {
+  const rows = reportedPermissions(core, id);
+  if (!rows) return;
+  return rows.length || reportedReads(core)?.requestsCovered(id, "permission")
+    ? rows
+    : undefined;
+}
+
 /** A hosted adapter can answer retained reads even without legacy write ports. */
 export function hostsReportedReads(core: HarnessCore): boolean {
   return reporting.has(core);
