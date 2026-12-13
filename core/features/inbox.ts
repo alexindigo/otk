@@ -578,6 +578,14 @@ export class InboxFeature implements FrameSource {
     return !!this.#opened.get(this.user)?.has(id) &&
       (!task || !this.#tasks.get(task)?.closed);
   }
+  /** Keyed metadata from the retained open projection, not worktree history. */
+  *openTaskEntries(): Iterable<IndexMetadata> {
+    for (const id of this.#opened.get(this.user)?.keys() ?? []) {
+      if (!this.index.hierarchy.node(id)?.taskID) continue;
+      const entry = this.index.getMetadata(id);
+      if (entry) yield entry;
+    }
+  }
   /** The last committed Inbox finish still unseen by this principal. */
   transcriptFinish(id: string, after: number): number | undefined {
     const time = this.#finishes.get(id);

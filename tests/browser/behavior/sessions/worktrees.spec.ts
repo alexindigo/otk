@@ -1,9 +1,69 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
+import { wire } from "../../fixtures/wire.ts";
 import { activity, viewByUrl, visibleOnScreen } from "../../pages/sessions.ts";
 
 test.use({ profile: "contract-sessions-worktrees" });
+test("sessions.project-default-reads-its-open-worktree-task-member", {
+  tag: ["@sessions", "@projects", "@contracts"],
+}, async ({ isolatedState: state, page }) => {
+  const directory = state.directory;
+  const sessionID = "tstv1-worktree-1", closed = "tstv1-otk";
+  const task = await state.product("tasks.create", {
+    directory,
+    name: "Task on the main checkout",
+    sessions: [sessionID, closed],
+  });
+  for (const id of [sessionID, "tstv1-worktree-0"]) {
+    await state.product("sessions.opened", { sessionID: id, opened: true });
+  }
+  await state.product("sessions.opened", { sessionID: closed, opened: false });
+  const stream = await wire(page);
+  for (const preferred of [undefined, sessionID]) {
+    await test.step(
+      preferred ? "remembered member" : "open fallback",
+      async () => {
+        await page.goto("about:blank");
+        await state.product("layout.location", {
+          sidecarId: "local",
+          directory,
+          ...(preferred ? { sessionID: preferred } : {}),
+        });
+        await page.goto(state.url);
+        const start = stream.sent.length;
+        await page.locator(
+          `.otk-project-row[data-project=${
+            JSON.stringify(directory)
+          }] .otk-project-open`,
+        ).click();
+        const requests = () =>
+          stream.sent.slice(start).map(({ frame }) => frame);
+        const navigation = () =>
+          requests().find(({ method }) => method === "navigation.default")
+            ?.params;
+        await expect.poll(() => navigation()?.directory).toBe(directory);
+        expect(navigation()?.preferred).toBe(preferred);
+        await expect.soft(page).toHaveURL(new RegExp(`${sessionID}$`));
+        await expect.soft(page.locator(`[data-tab=${JSON.stringify(task.id)}]`))
+          .toHaveAttribute("aria-selected", "true");
+        await expect.soft(
+          page.getByRole("region", { name: "Transcript", exact: true }),
+        ).toHaveAttribute("aria-busy", "false");
+        // The fixture also supervises a busy session; count reads of the
+        // selected member, not unrelated background transcript demand.
+        const reads = requests().filter(({ method, params }) =>
+          method === "session.messages" && params?.sessionID === sessionID
+        );
+        expect.soft(reads.map(({ params }) => ({
+          sessionID: params?.sessionID,
+          before: params?.before,
+        }))).toEqual([{ sessionID, before: undefined }]);
+      },
+    );
+  }
+});
+
 test("sessions.worktree-hierarchy-leaf-archive-auto-return-and-rail-geometry", {
   tag: ["@sessions", "@projects", "@attention", "@visual", "@contracts"],
 }, async ({ isolatedState: state, page }, info) => {

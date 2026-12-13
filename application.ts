@@ -446,6 +446,7 @@ export async function startApplication(
         entries: (directory) => index.catalog(directory),
         status: (id) => inbox.navigationStatus(id),
         open: (id) => inbox.sessionIsOpen(id),
+        openTaskEntries: () => inbox.openTaskEntries(),
         openMark: (id) => inbox.sessionOpenMark(id),
         owner(id) {
           const owner = ownership.get(id);
