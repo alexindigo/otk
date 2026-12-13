@@ -131,7 +131,10 @@ export class Connections {
   readonly contentDelivery = new ContentDeliveryDiagnostics("fanout");
   #connections = new Set<Connection>();
   #counts = new Map<string, number>();
-  #bound = new Map<string, HarnessCore>();
+  #bound = new Map<
+    string,
+    Pick<HarnessCore, "subscriptions" | "resumeTranscript">
+  >();
   #paintWitnesses = new Set<string>();
   /** Last-subscriber transport handover; explicit unsubscribe is immediate. */
   #handovers = new Map<string, ReturnType<typeof setTimeout>>();

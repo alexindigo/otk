@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { HarnessError, requireCapability } from "@otk/harness";
-import type { CapabilityName, OperationContext } from "@otk/protocol";
+import type {
+  CapabilityName,
+  ContentSession,
+  OperationContext,
+} from "@otk/protocol";
 import type { RequestRecord } from "@otk/store";
 import { foreignSession } from "../index/ownership.ts";
+import { qualifySession } from "../index/session-history.ts";
 import { type MetadataReceipt, nativeEffect } from "../requests/policies.ts";
 import type { RpcContext, SessionTarget } from "../ws/registry.ts";
 
@@ -62,10 +67,17 @@ export async function sessionEffect<R>(
     }
     if (!admission.claim(row.id, row.parentID)) foreignSession();
   }
-  return await nativeEffect(ctx, (operation) => {
+  const result = await nativeEffect(ctx, (operation) => {
     check();
     return run(operation);
   }, receipt);
+  // Only session-valued effects carry a revert record; receipts stay native.
+  return result && typeof result === "object" && "revert" in result
+    ? qualifySession(
+      admission?.instanceID,
+      result as R & Pick<ContentSession, "revert">,
+    )
+    : result;
 }
 
 /** Recover against the admitted session, never a mutable view or placement. */
