@@ -9,6 +9,7 @@ import {
 } from "@otk/store";
 import {
   type DiagnosticSink,
+  type HarnessState,
   type Preferences,
   StoppedError,
 } from "@otk/protocol";
@@ -39,6 +40,7 @@ import type { HeldTranscriptWindow } from "./features/held-transcripts.ts";
 import type { HelperStartLabels } from "./features/helper-start-labels.ts";
 import type { WebSocketPeerTransport } from "./peers/websocket.ts";
 import type { StartupPhase } from "./startup-phases.ts";
+import { publishAfterJoin } from "./ready-join.ts";
 import { heldOperation, rawHeldContent } from "./held-transcript-input.ts";
 
 export interface CoreOptions {
@@ -145,7 +147,9 @@ export function startInstance(
         allowUnownedRetained && ownership.get(id) === undefined,
     );
   let unseenRestored = false;
-  async function restoreUnseen(current: () => boolean): Promise<void> {
+  /** Undefined when nothing retained needs restoring, so readiness stays
+   * synchronous; otherwise the restoration readiness must join. */
+  function restoreUnseen(current: () => boolean): Promise<void> | undefined {
     const digest = instance.digest?.bridge;
     if (unseenRestored || !digest) return;
     const owners = sources.filter((source) => source.restoreUnseenProjects);
@@ -155,19 +159,31 @@ export function startInstance(
     ).filter((id) => !index.getMetadata(id));
     if (!ids.length) return;
     const signal = instance.publicationSignal;
-    const rows = await digest.read("identity.batch", {
-      ids,
-      persistedFirst: true,
-    }, {
-      owner: `unseen-projects:${instanceID}`,
-      priority: "user",
-      signal,
-    });
-    for (const source of owners) {
-      if (!current() || signal.aborted) return;
-      await source.restoreUnseenProjects!(instanceID, rows, current);
+    return (async () => {
+      const rows = await digest.read("identity.batch", {
+        ids,
+        persistedFirst: true,
+      }, {
+        owner: `unseen-projects:${instanceID}`,
+        priority: "user",
+        signal,
+      });
+      for (const source of owners) {
+        if (!current() || signal.aborted) return;
+        await source.restoreUnseenProjects!(instanceID, rows, current);
+      }
+      unseenRestored = current();
+    })();
+  }
+  let connectionEdge = 0;
+  /** Browsers, startup phases and the per-instance state see the edge. */
+  function publishConnection(state: HarnessState): void {
+    connections.instanceConnection?.(instanceID, state);
+    if (state !== "connected") index.projectAuthority("stale", instanceID);
+    if (index.defaultInstance === instanceID) connections.connection(state);
+    if (state === "connected" && index.defaultInstance === instanceID) {
+      phase?.("native-ready");
     }
-    unseenRestored = current();
   }
   let authoritySupplied = false;
   const wakeWhenReady = () => {
@@ -210,17 +226,24 @@ export function startInstance(
     },
     connection: function connection(state, problem) {
       if (!active()) return;
+      const edge = ++connectionEdge;
       instance.connectionProblem = problem;
       if (state !== "connected") unseenRestored = false;
       instance.connectionState = state;
-      connections.instanceConnection?.(instanceID, state);
-      if (state !== "connected") index.projectAuthority("stale", instanceID);
-      if (index.defaultInstance === instanceID) connections.connection(state);
-      if (state === "connected") {
-        if (index.defaultInstance === instanceID) phase?.("native-ready");
-        void restoreUnseen(() =>
-          active() && instance.connectionState === "connected"
-        ).catch(() => {});
+      if (state !== "connected") {
+        unseenRestored = false;
+        publishConnection(state);
+      } else {
+        // Retained unseen summaries are part of the ready cut: their native
+        // restoration reads join before readiness is published, not after.
+        const current = () =>
+          active() && edge === connectionEdge &&
+          instance.connectionState === "connected";
+        void publishAfterJoin(
+          restoreUnseen(current),
+          current,
+          () => publishConnection(state),
+        );
       }
       wakeWhenReady();
     },

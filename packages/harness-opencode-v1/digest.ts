@@ -96,6 +96,9 @@ export function indexBackground(
 /** Injected derived-file port. SQL is used only for this sink's private tables. */
 export interface OpencodeV1DigestStorage {
   sql: Pick<DatabaseSync, "prepare">;
+  /** The host digest's saved placements (`digest_sessions`), read-only.
+   * Provider-owned tables stay in `sql`; absent means one shared database. */
+  placements?: Pick<DatabaseSync, "prepare">;
   transaction<T>(run: () => T): T;
   read(id: string): DigestSnapshot | undefined;
   turn(id: string, turn: string): Derived<UsageSummary> | undefined;
@@ -511,7 +514,7 @@ export class OpencodeV1DigestSink implements DigestSink {
       "identity.batch": ({ ids, persistedFirst, destination }, signal) =>
         persistedFirst
           ? persistedProjectIdentities(
-            this.storage.sql,
+            this.storage.placements ?? this.storage.sql,
             ids,
             this.policy.batch,
             (missing) => this.identities(missing, signal),
