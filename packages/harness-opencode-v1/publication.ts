@@ -33,15 +33,11 @@ export function connectionPublication(
     indexReset: (entries) => {
       if (!signal.aborted) sink.indexReset(entries);
     },
-    indexUpsert: (entry, current = () => true) => {
-      if (!signal.aborted) {
-        return sink.indexUpsert(entry, () => !signal.aborted && current());
-      }
+    indexUpsert: (entry) => {
+      if (!signal.aborted) sink.indexUpsert(entry);
     },
-    indexRemove: (id, current = () => true) => {
-      if (!signal.aborted && current()) {
-        return sink.indexRemove(id, () => !signal.aborted && current());
-      }
+    indexRemove: (id) => {
+      if (!signal.aborted) sink.indexRemove(id);
     },
     content: (id, event, clock) => {
       if (!signal.aborted) sink.content(id, event, clock);
@@ -52,10 +48,6 @@ export function connectionPublication(
     heldRepair: (id, target) => {
       if (!signal.aborted) sink.heldRepair?.(id, target);
     },
-    ...(sink.joinPublication && {
-      joinPublication: (current: () => boolean, ready?: boolean) =>
-        sink.joinPublication!(() => !signal.aborted && current(), ready),
-    }),
     historyStarted: () => {
       if (!signal.aborted) sink.historyStarted?.();
     },

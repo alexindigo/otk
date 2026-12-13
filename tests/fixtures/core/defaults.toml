@@ -36,9 +36,6 @@ concurrency = 4
 
 [index]
 days = 30
-[hydration]
-recentSessionsPerProject = 10
-tasksPageSize = 50
 [catalogs]
 concurrency = 2
 statconcurrency = 8

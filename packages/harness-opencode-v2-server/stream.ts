@@ -67,13 +67,6 @@ export interface StreamPorts {
     generation: number,
     replay?: boolean,
   ): void | Promise<void>;
-  /** Worker composition joins the parser-held overflow before ready too. */
-  joinReplayTail?(): boolean;
-  joinPublication?(
-    signal: AbortSignal,
-    generation: number,
-    ready?: boolean,
-  ): Promise<void> | undefined;
   connected(client: V2Client, generation: number): void;
   disconnected(generation: number): void;
   diagnostic(error: unknown): void;
@@ -271,7 +264,6 @@ export class V2Stream {
     const reporting = this.ports.dispatch
       ? setInterval(report, 1000)
       : undefined;
-    let replayTail: V2Event | undefined;
     const process = async (event: V2Event, replay: boolean) => {
       signal.throwIfAborted();
       if (event.id && seen.has(event.id)) return;
@@ -305,8 +297,6 @@ export class V2Stream {
       }
       try {
         await process(event, replay);
-        const retention = this.ports.joinPublication?.(signal, generation);
-        if (retention) await retention;
         signal.throwIfAborted();
         handled++;
       } finally {
@@ -386,23 +376,12 @@ export class V2Stream {
           const commit = await this.ports.resync(client, signal, generation);
           signal.throwIfAborted();
           await commit();
-          do {
-            while (queue.length || replayTail) {
-              const pending = queue.shift() ?? replayTail!;
-              if (pending === replayTail) replayTail = undefined;
-              else {
-                queuedBytes -= new TextEncoder().encode(JSON.stringify(pending))
-                  .byteLength;
-              }
-              await apply(pending, Date.now(), true);
-            }
-            const retention = this.ports.joinPublication?.(
-              signal,
-              generation,
-              true,
-            );
-            if (retention) await retention;
-          } while (queue.length || replayTail);
+          while (queue.length) {
+            const pending = queue.shift()!;
+            queuedBytes -= new TextEncoder().encode(JSON.stringify(pending))
+              .byteLength;
+            await apply(pending, Date.now(), true);
+          }
           signal.throwIfAborted();
           booted = true;
           ready();
@@ -428,13 +407,8 @@ export class V2Stream {
       ) {
         pause();
         try {
-          if (this.ports.joinReplayTail?.()) {
-            replayTail = event;
-            await bootstrap;
-          } else {
-            await bootstrap;
-            await apply(event);
-          }
+          await bootstrap;
+          await apply(event);
         } finally {
           touch();
         }

@@ -10,14 +10,10 @@ function viewIdentities(value: unknown): string[] {
 }
 
 export function viewLease(raw: Record<string, unknown>): ViewLease {
-  const watermark = raw.attentionWatermark;
   if (
     !Number.isSafeInteger(raw.epoch) || Number(raw.epoch) < 0 ||
     raw.directory !== undefined && typeof raw.directory !== "string" ||
     raw.selected !== undefined && !isSessionID(raw.selected) ||
-    watermark !== undefined &&
-      (typeof watermark !== "number" || !Number.isSafeInteger(watermark) ||
-        watermark < 0) ||
     raw.historyNeighbors !== undefined &&
       (!Array.isArray(raw.historyNeighbors) ||
         raw.historyNeighbors.length > 2) ||
@@ -29,7 +25,6 @@ export function viewLease(raw: Record<string, unknown>): ViewLease {
     epoch: Number(raw.epoch),
     directory: raw.directory as string | undefined,
     selected: raw.selected as string | undefined,
-    attentionWatermark: watermark,
     crumbs: viewIdentities(raw.crumbs),
     rows: viewIdentities(raw.rows),
     references: raw.references === undefined

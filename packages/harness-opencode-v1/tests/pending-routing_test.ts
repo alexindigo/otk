@@ -206,18 +206,10 @@ test("V1 permission publishes while live project discovery is held", async () =>
   const started = Promise.withResolvers<string>();
   const release = Promise.withResolvers<void>();
   const outcome = Promise.withResolvers<"blocked" | "published">();
-  let live = false, joined = false;
   const f = await routedAdapter(false, {
     beforeProjectRefresh(directory) {
-      // If the held read is inside the first create handler, the ordered
-      // stream cannot reach the ask: that handler has not reached its join.
-      if (!joined) outcome.resolve("blocked");
       started.resolve(directory);
       return release.promise;
-    },
-    joinPublication() {
-      if (live) joined = true;
-      return Promise.resolve();
     },
     onContent(op) {
       if (op.op === "permission.upsert") outcome.resolve("published");
@@ -238,7 +230,6 @@ test("V1 permission publishes while live project discovery is held", async () =>
   try {
     f.index.upsertMetadata(f.parent);
     f.index.upsertMetadata(f.child);
-    live = true;
     create("first");
     assertEquals(await started.promise, "/project");
     create("second");
@@ -337,13 +328,11 @@ async function routedAdapter(
     beforeHydrate,
     beforeProjectRefresh,
     projectSeeds,
-    joinPublication,
     onContent,
   }: {
     beforeHydrate?: () => Promise<void>;
     beforeProjectRefresh?: (directory: string) => Promise<void>;
     projectSeeds?: HarnessSink["projectSeeds"];
-    joinPublication?: HarnessSink["joinPublication"];
     onContent?: (op: ContentOp) => void;
   } = {},
 ) {
@@ -473,7 +462,6 @@ async function routedAdapter(
       indexUpsert: (row) => index.upsertMetadata(row),
       indexRemove: (id) => index.remove(id),
       projectSeeds,
-      joinPublication,
       content: (_id, op) => {
         ops.push(op);
         onContent?.(op);

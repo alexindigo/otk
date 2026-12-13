@@ -10,7 +10,6 @@ import {
   MAX_SESSION_LIST_SIZE,
   MESSAGE_PAGE_SIZE,
   type MessagePage,
-  RECENT_MESSAGE_HEAD_SIZE,
   SESSION_LIST_SIZE,
   type SessionListInput,
   type SessionListPage,
@@ -21,6 +20,7 @@ import { projectPath } from "./project-scan.ts";
 import {
   localExecution,
   localWrite,
+  metadataReceipt,
   nativeEffect,
   nativeExecution,
   readExecution,
@@ -39,9 +39,22 @@ import type { HeldTranscriptWindow } from "./held-transcripts.ts";
 import { rawHeldPage } from "../held-transcript-input.ts";
 import { sessionMissing } from "../index/session-reads.ts";
 import type { HelperStartLabels } from "./helper-start-labels.ts";
-import { missingAcknowledgedReceipt } from "../storage/held-transcript-commands.ts";
-import { acknowledgedCreatedSession } from "./created-session-commands.ts";
-import type { InboxFeature } from "./inbox.ts";
+
+declare module "@otk/protocol" {
+  interface RequestReceipts {
+    "session-missing-acknowledged": boolean;
+  }
+}
+
+const missingAcknowledgedReceipt = metadataReceipt(
+  "session-missing-acknowledged",
+  (value) => {
+    if (typeof value !== "boolean") {
+      throw new TypeError("Invalid acknowledgement receipt");
+    }
+    return value;
+  },
+);
 
 export function register(
   rpc: RpcRegistry,
@@ -52,7 +65,6 @@ export function register(
   admitDiscovered?: (roots: readonly SessionMetadata[]) => void,
   held?: HeldTranscriptWindow,
   helperStartLabels?: HelperStartLabels,
-  inbox?: Pick<InboxFeature, "headAncestors" | "prepareHeadAncestors">,
 ): void {
   const generation = crypto.randomUUID();
   const begin = (
@@ -255,16 +267,10 @@ export function register(
     params: parseList,
     handler: serveList,
   });
-  async function finish(
+  function finish(
     ctx: RpcContext,
     value: ContentSession,
-  ): Promise<ContentSession> {
-    if (ctx.execution?.localCommand) {
-      await acknowledgedCreatedSession(
-        ctx.execution.localCommand({ name: "session.create", input: {} }),
-      );
-      return value;
-    }
+  ): ContentSession {
     return !created ? value : ctx.execution
       ? ctx.execution.local((tx) => {
         created(value.directory, tx);
@@ -332,13 +338,10 @@ export function register(
   });
   // A notice dismissal is stored on its cause: this Directory verdict.
   rpc.register("sessions.acknowledgeMissing", {
-    execution: {
-      ...localExecution(
-        (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
-        missingAcknowledgedReceipt,
-      ),
-      durable: "sessions.acknowledgeMissing",
-    },
+    execution: localExecution(
+      (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
+      missingAcknowledgedReceipt,
+    ),
     params: (p) => {
       const revision = text(p, "revision");
       if (!revision || !/^\d+$/.test(revision)) {
@@ -349,15 +352,6 @@ export function register(
     handler: (ctx, { sessionID, revision }) => {
       const instanceID = held &&
         ctx.sessionTarget(sessionID).sessionAdmission?.instanceID;
-      if (ctx.execution?.localCommand) {
-        return ctx.execution.localCommand({
-          name: "sessions.acknowledgeMissing",
-          input: {
-            session: instanceID ? { instanceID, sessionID } : undefined,
-            generation: Number(revision),
-          },
-        }).then(({ value }) => value);
-      }
       return localWrite(
         ctx,
         (tx) =>
@@ -425,19 +419,6 @@ export function register(
           : undefined;
         const generation = key ? held?.directory.generation(key) : undefined;
         const newest = p.before === undefined;
-        const recentHead = newest && ctx.request?.hydration === 1;
-        const decoratePage = (page: MessagePage): MessagePage => {
-          const decorated = helperStartLabels?.page(page) ?? page;
-          return recentHead && inbox
-            ? {
-              ...decorated,
-              ancestors: inbox.headAncestors(
-                p.sessionID,
-                ctx.request?.indexRevision,
-              ),
-            }
-            : decorated;
-        };
         const requireCurrent = () => {
           signal?.throwIfAborted();
           if (
@@ -467,11 +448,7 @@ export function register(
         const load = begin(
           ctx,
           { kind: "session-messages", sessionID: p.sessionID },
-          {
-            kind: "page",
-            before: p.before,
-            limit: recentHead ? RECENT_MESSAGE_HEAD_SIZE : MESSAGE_PAGE_SIZE,
-          },
+          { kind: "page", before: p.before, limit: MESSAGE_PAGE_SIZE },
           {
             kind: "message-page",
             page: null,
@@ -489,14 +466,12 @@ export function register(
           },
         );
         let published = false;
-        let retention: Promise<void> | undefined;
         const page = await ctx.sessionReads.listMessages(p.sessionID, {
           before: p.before,
           foreground: ctx.execution?.admission === undefined
             ? undefined
             : ctx.execution.admission === "interactive",
           retryRecovery: p.retryRecovery,
-          ...(recentHead ? { recentHead: true as const } : {}),
           publish: function publishNewestPage(page) {
             requireCurrent();
             published = true;
@@ -515,17 +490,12 @@ export function register(
                 },
                 data: {
                   kind: "message-page",
-                  page: decoratePage(page),
+                  page: helperStartLabels?.page(page) ?? page,
                 },
               });
             }
-            const committed = retainNewest(page);
-            if (committed) {
-              retention = committed.then(sendAcknowledgedPage);
-              // The adapter's synchronous callback is not a promise owner.
-              // The handler joins it below before settling the read.
-              void retention.catch(() => {});
-            } else sendAcknowledgedPage();
+            retainNewest(page);
+            sendAcknowledgedPage();
           },
         }, signal).catch((reason) => {
           if (!(reason instanceof TranscriptReadRace) || !p.readOutcome) {
@@ -537,7 +507,6 @@ export function register(
             owner: { sessionID: p.sessionID, instanceID },
           });
         });
-        if (retention) await retention;
         requireCurrent();
         if ("kind" in page) {
           return {
@@ -545,19 +514,9 @@ export function register(
             load: { ...load, revision: 2, state: "complete" as const },
           };
         }
-        if (!published) {
-          const committed = retainNewest(page);
-          if (committed) {
-            await committed;
-            requireCurrent();
-          }
-        }
-        if (recentHead && inbox) {
-          await inbox.prepareHeadAncestors(p.sessionID, signal);
-          requireCurrent();
-        }
+        if (!published) retainNewest(page);
         return {
-          ...decoratePage(page),
+          ...(helperStartLabels?.page(page) ?? page),
           load: {
             ...load,
             generation:
@@ -631,8 +590,7 @@ export function register(
         (p: { directory: string }) => ({ directory: p.directory }),
         createdReceipt,
       ),
-      durable: "session.create",
-      recover: async (ctx, record, execution) => {
+      recover: (ctx, record, execution) => {
         if (record.receipt_kind !== createdReceipt.kind) {
           return Promise.resolve({
             state: "pending",
@@ -649,7 +607,7 @@ export function register(
           state: "complete",
           result: record.state === "succeeded"
             ? value
-            : await finish({ ...ctx, execution }, value),
+            : finish({ ...ctx, execution }, value),
         });
       },
     },

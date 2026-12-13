@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { OtkDb, type StoreWrite } from "../db.ts";
-import type { StoreQueries } from "../wal-reader.ts";
-import { connectionReadQueries } from "./read-projections.ts";
+import type { OtkDb } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
 
 export const checkoutsMigrations: FeatureMigrations = {
@@ -24,7 +22,7 @@ export const checkoutsMigrations: FeatureMigrations = {
   }],
 };
 /** Durable native affiliation, not rebuildable digest data or user policy. */
-export type CheckoutRecord = {
+export interface CheckoutRecord {
   source: string;
   repoID: string;
   scope: string;
@@ -38,53 +36,32 @@ export type CheckoutRecord = {
    * the checkout is removed. Absent until known; may be UNKNOWN_REPOSITORY.
    */
   repository?: string;
-};
-export type CheckoutAuthority = {
+}
+export interface CheckoutAuthority {
   sources: readonly string[];
   scopes: readonly {
     source: string;
     scope: string;
     owners: readonly string[];
   }[];
-};
-export type CheckoutRemote = {
+}
+export interface CheckoutRemote {
   repository: string;
   remote: string | null;
   owner?: string;
   firstSeen: number;
   readAt: number;
-};
-export type CheckoutRemoteAnchor = {
+}
+export interface CheckoutRemoteAnchor {
   remote: string;
   repository: string;
-};
-export type CheckoutWrite = {
-  records: readonly CheckoutRecord[];
-  authority?: CheckoutAuthority;
-  remotes?: readonly CheckoutRemote[];
-  anchors?: readonly CheckoutRemoteAnchor[];
-  departures?: readonly CheckoutRemoteAnchor[];
-};
+}
 export class Checkouts {
-  readonly #queries: StoreQueries;
-  readonly #writer?: OtkDb;
-  constructor(source: OtkDb | StoreQueries) {
-    const writer = source instanceof OtkDb ? source : undefined;
-    this.#writer = writer;
-    this.#queries = writer
-      ? connectionReadQueries(writer.connection)
-      : source as StoreQueries;
-  }
-  get db(): OtkDb {
-    if (!this.#writer) {
-      throw new Error("Use the durable worker to change checkouts");
-    }
-    return this.#writer;
-  }
+  constructor(readonly db: OtkDb) {}
   list(): CheckoutRecord[] {
-    return this.#queries.all(
+    return this.db.connection.prepare(
       "SELECT * FROM checkout_history ORDER BY source,repo,scope",
-    ).map((row) => ({
+    ).all().map((row) => ({
       source: String(row.source),
       repoID: String(row.repo),
       scope: String(row.scope),
@@ -97,18 +74,18 @@ export class Checkouts {
     }));
   }
   authority(): CheckoutAuthority | undefined {
-    const row = this.#queries.get(
+    const row = this.db.connection.prepare(
       "SELECT sources FROM checkout_authority WHERE id=1",
-    );
+    ).get();
     if (!row) return;
     const scopes = new Map<
       string,
       { source: string; scope: string; owners: string[] }
     >();
     for (
-      const row of this.#queries.all(
+      const row of this.db.connection.prepare(
         "SELECT source,scope,repo FROM checkout_scope_owners ORDER BY source,scope,repo",
-      )
+      ).all()
     ) {
       const source = String(row.source),
         scope = String(row.scope),
@@ -123,9 +100,9 @@ export class Checkouts {
     };
   }
   remotes(): CheckoutRemote[] {
-    return this.#queries.all(
+    return this.db.connection.prepare(
       "SELECT * FROM checkout_remotes ORDER BY repository",
-    ).map((row) => ({
+    ).all().map((row) => ({
       repository: String(row.repository),
       remote: row.remote === null ? null : String(row.remote),
       ...(row.owner === null ? {} : { owner: String(row.owner) }),
@@ -134,17 +111,17 @@ export class Checkouts {
     }));
   }
   anchors(): CheckoutRemoteAnchor[] {
-    return this.#queries.all(
+    return this.db.connection.prepare(
       "SELECT * FROM checkout_remote_anchors ORDER BY remote",
-    ).map((row) => ({
+    ).all().map((row) => ({
       remote: String(row.remote),
       repository: String(row.repository),
     }));
   }
   departures(): CheckoutRemoteAnchor[] {
-    return this.#queries.all(
+    return this.db.connection.prepare(
       "SELECT repository,remote FROM checkout_remote_departures ORDER BY repository",
-    ).map((row) => ({
+    ).all().map((row) => ({
       remote: String(row.remote),
       repository: String(row.repository),
     }));
@@ -156,7 +133,6 @@ export class Checkouts {
     remotes: readonly CheckoutRemote[] = [],
     anchors: readonly CheckoutRemoteAnchor[] = [],
     departures?: readonly CheckoutRemoteAnchor[],
-    tx?: StoreWrite,
   ): void {
     this.db.write(() => {
       const statement = this.db.connection.prepare(
@@ -219,6 +195,6 @@ export class Checkouts {
           insert.run(departure.repository, departure.remote);
         }
       }
-    }, tx);
+    });
   }
 }

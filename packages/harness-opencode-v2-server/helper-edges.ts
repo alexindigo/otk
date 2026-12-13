@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { DurablePluginStorage, PluginStorage } from "@otk/harness";
+import type { PluginStorage } from "@otk/harness";
 import { optionalSessionID } from "./ids.ts";
 import { toolChild } from "./tool-interpretation.ts";
 
@@ -13,15 +13,10 @@ const key = (parent: string, message: string, call: string) =>
  * the native edge, never the tool body, child transcript or progress summary. */
 export class HelperEdges {
   #storage?: PluginStorage;
-  #durable?: DurablePluginStorage;
   constructor(readonly diagnostic: (cause: unknown) => void) {}
 
   bind(storage: PluginStorage): void {
     this.#storage = storage;
-  }
-
-  bindDurable(storage: DurablePluginStorage): void {
-    this.#durable = storage;
   }
 
   #access<T>(run: (storage: PluginStorage) => T): T | undefined {
@@ -33,39 +28,20 @@ export class HelperEdges {
     }
   }
 
-  observe(
-    parent: string,
-    message: string,
-    call: string,
-    metadata: unknown,
-  ): void | Promise<void> {
+  observe(parent: string, message: string, call: string, metadata: unknown) {
     const child = optionalSessionID(toolChild(metadata));
     if (!child || child === parent) return;
-    const edge = key(parent, message, call);
-    if (this.#durable) {
-      if (this.#durable.get(edge) === child) return;
-      return this.#durable.batch([{ op: "put", key: edge, value: child }]);
-    }
     this.#access((storage) => {
+      const edge = key(parent, message, call);
       if (storage.get(edge) !== child) storage.set(edge, child);
     });
   }
 
   child(parent: string, message: string, call: string): string | undefined {
-    const edge = key(parent, message, call);
-    return this.#durable
-      ? this.#durable.get(edge)
-      : this.#access((storage) => storage.get(edge));
+    return this.#access((storage) => storage.get(key(parent, message, call)));
   }
 
-  retire(
-    parent: string,
-    message?: string,
-    call?: string,
-  ): void | Promise<void> {
-    if (this.#durable) {
-      return this.#retireDurable(this.#durable, parent, message, call);
-    }
+  retire(parent: string, message?: string, call?: string): void {
     this.#access((storage) => {
       if (message !== undefined && call !== undefined) {
         const edge = key(parent, message, call);
@@ -81,26 +57,5 @@ export class HelperEdges {
         });
       }
     });
-  }
-
-  async #retireDurable(
-    storage: DurablePluginStorage,
-    parent: string,
-    message?: string,
-    call?: string,
-  ): Promise<void> {
-    if (message !== undefined && call !== undefined) {
-      const edge = key(parent, message, call);
-      if (storage.get(edge) !== undefined) {
-        await storage.batch([{ op: "delete", key: edge }]);
-      }
-      return;
-    }
-    const scope = prefix(parent, message);
-    for (;;) {
-      const rows = storage.scan({ prefix: scope, limit: 32 });
-      if (!rows.length) return;
-      await storage.batch(rows.map(({ key }) => ({ op: "delete", key })));
-    }
   }
 }

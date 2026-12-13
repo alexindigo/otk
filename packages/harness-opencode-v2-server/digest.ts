@@ -37,13 +37,8 @@ import {
   type ProviderReaders,
   type SessionIdentity,
   sessionListReadCodec,
-  type SessionMetadataPage,
-  SessionMetadataPager,
-  type SessionMetadataPageRequest,
-  sessionMetadataReadCodec,
   type TranscriptMetadata,
   TurnTimingAccumulator,
-  unprovenSessionMetadata,
 } from "@otk/harness";
 import {
   type V2Client,
@@ -140,7 +135,6 @@ export const opencodeV2ReadCodecs: import("@otk/harness").ProviderReadCodecs = {
   "opcv2.upgrade": upgradeReadCodec,
   "identity.batch": identityReadCodec,
   "sessions.list": sessionListReadCodec,
-  "sessions.metadata": sessionMetadataReadCodec,
 };
 
 type PreparedV2 = {
@@ -157,7 +151,6 @@ export class OpencodeV2DigestSink implements DigestSink {
   readonly readers: ProviderReaders;
   readonly #transcripts: OpencodeV2TranscriptDigestSink;
   readonly #lists = new V2SessionLists();
-  readonly #metadataPager = new SessionMetadataPager();
   #candidate?: V2NativeDb;
   get #native(): V2NativeDb | undefined {
     return this.#projects ? this.#candidate : undefined;
@@ -364,8 +357,6 @@ export class OpencodeV2DigestSink implements DigestSink {
             (missing) => this.identities(missing, signal),
           )
           : this.identities(ids, signal),
-      "sessions.metadata": (input, signal) =>
-        this.#readSessionMetadata(input, signal),
       "sessions.list": async (input, signal) => {
         const result = await this.#list(input, signal);
         await this.#remember(result.items, signal);
@@ -632,38 +623,6 @@ export class OpencodeV2DigestSink implements DigestSink {
   ): Promise<void> {
     await this.#wait(new Promise<void>((resolve) => setTimeout(resolve, 0)));
     this.#check(signal, connection);
-  }
-  async #readSessionMetadata(
-    input: SessionMetadataPageRequest,
-    signal: AbortSignal,
-  ): Promise<SessionMetadataPage> {
-    const connection = this.#connection;
-    const refresh = input.cursor === undefined;
-    const retire = refresh
-      ? this.#metadataPager.retireOnProofFailure()
-      : undefined;
-    let proven = false;
-    try {
-      const { db, source } = await this.#prepare(signal, { refresh });
-      this.#check(signal, connection);
-      if (!db || db !== this.#native || source !== this.#source) {
-        return unprovenSessionMetadata();
-      }
-      proven = true;
-      const result = this.#metadataPager.read(
-        input,
-        db,
-        JSON.stringify([connection, source, this.#registration]),
-        ids.decode,
-        (scope, beforeID, limit) => db.sessionMetadata(scope, beforeID, limit),
-      );
-      this.#check(signal, connection);
-      return result;
-    } finally {
-      if (!proven && !signal.aborted && connection === this.#connection) {
-        retire?.();
-      }
-    }
   }
   #list(
     input: import("@otk/protocol").SessionListInput,

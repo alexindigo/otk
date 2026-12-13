@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { OtkDb, type StoreWrite } from "../db.ts";
+import type { OtkDb, StoreWrite } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
-import type { StoreQueries } from "../wal-reader.ts";
 import { key, mergeRecords, MetadataChanges } from "./metadata.ts";
-import { connectionReadQueries } from "./read-projections.ts";
 export const projectsMigrations: FeatureMigrations = {
   feature: "projects",
   migrations: [{
@@ -20,47 +18,22 @@ export const projectsMigrations: FeatureMigrations = {
     sql: new URL("./migrations/projects/004.sql", import.meta.url),
   }],
 };
-export type ProjectRecord = {
+export interface ProjectRecord {
   directory: string;
   added: boolean;
   inactive: boolean;
   lastVisit: number;
   inactiveAt?: number;
-};
-export type ProjectChange = {
+}
+export interface ProjectChange {
   user: string;
   upsert: ProjectRecord[];
   remove: string[];
-};
+}
 export class Projects extends MetadataChanges<ProjectChange> {
-  readonly #users = new Set<string>();
-  readonly #writer?: OtkDb;
-  readonly #queries: StoreQueries;
-  constructor(
-    source: OtkDb | StoreQueries,
-    readonly now: () => number = Date.now,
-  ) {
-    const writer = source instanceof OtkDb ? source : undefined;
-    super(writer);
-    this.#writer = writer;
-    this.#queries = source instanceof OtkDb
-      ? connectionReadQueries(source.connection)
-      : source;
-  }
-  get db(): OtkDb {
-    if (!this.#writer) {
-      throw new Error("Use the durable worker to change projects");
-    }
-    return this.#writer;
-  }
-  pendingChanges(tx: StoreWrite): ProjectChange[] {
-    return this.pendingMetadata(tx);
-  }
-  publishCommitted(change: ProjectChange): void {
-    if (this.#writer) {
-      throw new Error("Direct projects publish in their transaction");
-    }
-    this.changed(change);
+  #users = new Set<string>();
+  constructor(readonly db: OtkDb, readonly now: () => number = Date.now) {
+    super(db);
   }
   protected override changeKey(value: ProjectChange): string {
     return value.user;
@@ -116,23 +89,23 @@ export class Projects extends MetadataChanges<ProjectChange> {
     }, tx);
   }
   list(user: string): ProjectRecord[] {
-    return this.#queries.all(
+    return this.db.connection.prepare(
       "SELECT * FROM projects WHERE user=? ORDER BY directory",
-      key(user),
-    ).map((r) => this.#record(r));
+    ).all(key(user)).map((r) => this.#record(r));
   }
   get(user: string, directory: string): ProjectRecord {
-    const record = this.find(user, directory);
+    const query = this.db.connection.prepare(
+      "SELECT * FROM projects WHERE user=? AND directory=?",
+    );
+    const record = query.get(key(user), key(directory));
     if (!record) throw new Error("Unknown project");
-    return record;
+    return this.#record(record);
   }
   /** Membership lookup without discovering or creating a user project. */
   find(user: string, directory: string): ProjectRecord | undefined {
-    const record = this.#queries.get(
+    const record = this.db.connection.prepare(
       "SELECT * FROM projects WHERE user=? AND directory=?",
-      key(user),
-      key(directory),
-    );
+    ).get(key(user), key(directory));
     return record ? this.#record(record) : undefined;
   }
   activate(user: string, directory: string, tx?: StoreWrite): void {
@@ -184,13 +157,13 @@ export class Projects extends MetadataChanges<ProjectChange> {
     }, tx);
   }
   users(): string[] {
-    return this.#queries.all("SELECT DISTINCT user FROM projects")
-      .map((r) => String(r.user));
+    return this.db.connection.prepare("SELECT DISTINCT user FROM projects")
+      .all().map((r) => String(r.user));
   }
   policies(): { user: string; directory: string; inactive: boolean }[] {
-    return this.#queries.all(
+    return this.db.connection.prepare(
       "SELECT user,directory,inactive FROM projects",
-    ).map((r) => ({
+    ).all().map((r) => ({
       user: String(r.user),
       directory: String(r.directory),
       inactive: !!r.inactive,

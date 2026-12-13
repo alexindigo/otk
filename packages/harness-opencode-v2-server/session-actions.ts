@@ -147,7 +147,7 @@ export function sessionActions(ports: {
   observeResult(
     client: V2Client,
     operation?: OperationContext,
-  ): (raw: NativeSession) => Promise<void>;
+  ): (raw: NativeSession) => void | Promise<void>;
   removed(
     client: V2Client,
     id: string,

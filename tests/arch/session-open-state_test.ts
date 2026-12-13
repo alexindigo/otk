@@ -489,6 +489,52 @@ function taskRetainRequiresExplicit(source: Source): boolean {
     );
 }
 
+function directTaskReopenValid(source: Source, call: Call): boolean {
+  const owner = source.function(call);
+  if (
+    owner?.type !== "FunctionDeclaration" || owner.id?.name !== "reopenTask"
+  ) return false;
+  if (
+    !guardedBy(
+      source,
+      call,
+      (node) => reads(source, node, owner.params[3], "retain"),
+    )
+  ) return false;
+  const options = rpcOptions(source, "tasks.open");
+  const handler = options && ownField(source, options, "handler");
+  if (handler?.type !== "ArrowFunctionExpression") return false;
+  const explicitParam = parameterField(handler.params[1], "explicit");
+  const callers = source.calls("reopenTask");
+  if (!callers.length) return false;
+  return callers.every((caller) => {
+    const input = caller.arguments[3];
+    const retain = input && ownField(source, input, "retain");
+    return retain !== undefined && (
+      reads(source, retain, explicitParam, "explicit") ||
+      retain.type === "LogicalExpression" && retain.operator === "&&" &&
+        reads(source, retain.left, explicitParam, "explicit")
+    );
+  });
+}
+
+function directAddedProjectPlacement(source: Source, call: Call): boolean {
+  const place = source.function(call);
+  if (place?.type !== "FunctionDeclaration" || place.id?.name !== "place") {
+    return false;
+  }
+  const parent = source.parent.get(place);
+  const owner = parent && source.function(parent);
+  if (
+    owner?.type !== "ClassPrivateMethod" ||
+    owner.key.id.name !== "completeAddedProject"
+  ) return false;
+  const third = source.value(call.arguments[2]);
+  return third?.type === "BooleanLiteral" && third.value &&
+    reads(source, call.arguments[3], place.params[0]) &&
+    source.calls("create").some((create) => source.function(create) === place);
+}
+
 function writerViolations(
   source: Source,
   worker = false,
@@ -523,15 +569,18 @@ function writerViolations(
       continue;
     }
     if (
-      !worker && path === inbox && third?.type === "Identifier" &&
-      third.name === "opened"
+      !worker && path === inbox && (
+        third?.type === "Identifier" && third.name === "opened" ||
+        directAddedProjectPlacement(source, call)
+      )
     ) {
-      continue; // validated boolean in the sessions.opened protocol owner
+      continue;
     }
     if (
       path === inboxTasks && third?.type === "BooleanLiteral" &&
       (!third.value ||
-        guardedBy(source, call, (n) => source.name(n) === "p.explicit"))
+        guardedBy(source, call, (n) => source.name(n) === "p.explicit") ||
+        directTaskReopenValid(source, call))
     ) continue;
     if (
       path === navigation &&

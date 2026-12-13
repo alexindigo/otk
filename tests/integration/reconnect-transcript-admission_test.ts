@@ -35,7 +35,7 @@ async function openPeer(url: string, view: ViewLease) {
     const { credit } = inbox.receive(JSON.parse(raw.toString()));
     if (credit !== undefined) peer.send({ t: "inbox.applied", credit });
   });
-  // The browser negotiates replay and Inbox credit, but not scoped hydration.
+  // The browser negotiates replay and Inbox credit.
   peer.send({
     t: "hello",
     protocol: PROTOCOL_VERSION,
@@ -47,7 +47,6 @@ async function openPeer(url: string, view: ViewLease) {
   const welcome = await peer.wait((frame) => frame.t === "welcome");
   assert(welcome.t === "welcome");
   assert(welcome.transcriptResume && welcome.transcriptReadOutcomes);
-  assertEquals(welcome.hydration, undefined);
   await peer.wait((frame) =>
     frame.t === "harness" && frame.state === "connected"
   );

@@ -43,11 +43,7 @@ import {
   digestRowFloor,
   type QuestionStep,
   questionTurnBoundaries,
-  type SessionMetadataPage,
-  SessionMetadataPager,
-  type SessionMetadataPageRequest,
   TurnTimingAccumulator,
-  unprovenSessionMetadata,
 } from "@otk/harness";
 import { questionStep } from "./turn-timing.ts";
 import { partClocks, timingEvidence } from "./turn-timing.ts";
@@ -281,7 +277,6 @@ export class OpencodeV1DigestSink implements DigestSink {
   #discoveryAPICursor?: string;
   #discoveryAPIComplete = false;
   #apiGeneration = crypto.randomUUID();
-  readonly #metadataPager = new SessionMetadataPager();
   readonly wait: <T>(readiness: Promise<T>, join?: boolean) => Promise<T>;
   readonly retryable: (error: unknown) => boolean;
   constructor(
@@ -398,8 +393,6 @@ export class OpencodeV1DigestSink implements DigestSink {
         this.#readTerminals(after, signal),
       "supervision.terminalsByID": ({ ids }, signal) =>
         this.#readTerminals(ids, signal),
-      "sessions.metadata": (input, signal) =>
-        this.#readSessionMetadata(input, signal),
       "opcv1.message.prefetch": async (input, signal) => {
         const page = await this.#messages.page(
           input.sessionID,
@@ -1244,91 +1237,6 @@ export class OpencodeV1DigestSink implements DigestSink {
     // population catalog; bounded point authority can establish this source.
     if (matches) this.#nativeVerified = true;
     return matches ? native : undefined;
-  }
-  async #readSessionMetadata(
-    input: SessionMetadataPageRequest,
-    signal: AbortSignal,
-  ): Promise<SessionMetadataPage> {
-    signal.throwIfAborted();
-    const native = this.#native, generation = this.#apiGeneration;
-    const retire = input.cursor === undefined
-      ? this.#metadataPager.retireOnProofFailure()
-      : undefined;
-    let proven = false;
-    try {
-      if (
-        this.#closed || !native || native.fileIdentity() !== native.identity
-      ) {
-        return unprovenSessionMetadata();
-      }
-      if (retire) {
-        const matches = await this.#proveSessionMetadata(
-          native,
-          generation,
-          signal,
-        );
-        signal.throwIfAborted();
-        if (!matches || !this.#isSessionMetadataSource(native, generation)) {
-          return unprovenSessionMetadata();
-        }
-      }
-      proven = true;
-      const result = this.#metadataPager.read(
-        input,
-        native,
-        generation,
-        ids.decode,
-        (scope, beforeID, limit) =>
-          native.sessionMetadata(scope, beforeID, limit),
-      );
-      return native.fileIdentity() === native.identity
-        ? result
-        : unprovenSessionMetadata();
-    } finally {
-      if (!proven && !signal.aborted && generation === this.#apiGeneration) {
-        retire?.();
-      }
-    }
-  }
-  #isSessionMetadataSource(
-    native: DigestNativeDb,
-    generation: string,
-  ): boolean {
-    return !this.#closed && native === this.#native &&
-      generation === this.#apiGeneration &&
-      native.fileIdentity() === native.identity;
-  }
-  async #proveSessionMetadata(
-    native: DigestNativeDb,
-    generation: string,
-    signal: AbortSignal,
-  ): Promise<boolean> {
-    // The V1 timestamp-only HTTP continuation loses equal-time rows. Use
-    // one metadata sample to prove the DB, never to enumerate the catalog.
-    const sample = await this.#client.json<Session[]>(
-      "/experimental/session",
-      { lane: "background", query: { limit: 1, archived: "true" }, signal },
-    );
-    signal.throwIfAborted();
-    if (
-      !this.#isSessionMetadataSource(native, generation) ||
-      !Array.isArray(sample) || sample.length > 1 ||
-      (sample.length === 1 && !sample[0])
-    ) return false;
-    const first = sample[0];
-    const proof = native.sessionMetadata(
-      first
-        ? { kind: "session", sessionID: ids.encode(first.id) }
-        : { kind: "all" },
-      undefined,
-      1,
-    );
-    const candidate = proof[0];
-    return first
-      ? !!candidate && candidate.directory === first.directory &&
-        candidate.projectID === first.projectID &&
-        candidate.timeCreated === first.time.created
-      : proof.length === 0;
   }
   async #apiCatalog(signal: AbortSignal): Promise<SessionMetadata[]> {
     const result: SessionMetadata[] = [];

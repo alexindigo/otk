@@ -33,7 +33,7 @@ import {
   containerPathKey,
   containerTemplatePaths,
   createDockerHarness,
-  createMaterializedDockerProfile,
+  createDockerProfile,
   dockerConfigForProfile,
   type DockerProfile,
   editPathOverrides,
@@ -76,7 +76,6 @@ import {
   ProgramContainerRuntime,
 } from "./core/features/program-container-runtime.ts";
 import { operationDiagnostic } from "./core/requests/failures.ts";
-import { readStartupPathMaterializations } from "./core/storage/durable-store.ts";
 import {
   startupDigestIdle,
   type StartupPhase,
@@ -301,13 +300,12 @@ export async function start(
       templates.map(programTemplate),
       undefined,
       async ({ scope, template }, generation, signal, paths) => {
-        if (!paths) throw new Error("Container path storage is not ready");
         const choice = findTemplate(template);
         let recipe = choice.template;
         try {
           const candidate = applyPathOverrides(
             recipe,
-            paths.overrides,
+            paths?.overrides ?? [],
             normalizePath,
           );
           await validateContainerPaths(
@@ -321,15 +319,15 @@ export async function start(
           // disappeared or the new template conflicts. Explicit Start reports
           // the current validation error before launch or Podman mutation.
         }
-        const profile = await createMaterializedDockerProfile(
+        const profile = await createDockerProfile(
           recipe,
           scope,
           generation,
           cfg.state.path,
           env,
-          { signal, materialize: paths.materialize },
         );
         signal.throwIfAborted();
+        paths?.materialize(profile.key);
         return bindProfile(profile);
       },
       diagnostic,
@@ -473,12 +471,6 @@ export async function start(
     cfg.state.path,
     env,
     invalid,
-    (instances) =>
-      readStartupPathMaterializations(
-        cfg.state.path,
-        cfg.storage.busyms,
-        instances,
-      ),
   ).catch((error) => {
     invalid("profiles", error);
     return [];

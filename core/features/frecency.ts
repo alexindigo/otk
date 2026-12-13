@@ -13,7 +13,6 @@ import {
   preparedLocalResultExecution,
   readExecution,
 } from "../requests/policies.ts";
-import { acknowledgedPreferenceValue } from "../storage/preference-acks.ts";
 
 const bumpReceipt = metadataReceipt("frecency-bumped", (value) => {
   if (
@@ -61,32 +60,19 @@ export function register(
     },
   });
   rpc.register("frecency.bump", {
-    execution: {
-      ...preparedLocalResultExecution(
-        (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
-        bumpReceipt,
-        () => null,
-      ),
-      durable: "frecency.completeBump",
-    },
+    execution: preparedLocalResultExecution(
+      (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
+      bumpReceipt,
+      () => null,
+    ),
     // Path validation stays after authoritative session lookup, as before.
     params: (p) => ({ sessionID: sessionID(p)!, value: p }),
     async handler(ctx, p) {
       const directory = await ctx.sessionDirectory(p.sessionID);
       const path = text(p.value, "path")!;
-      if (ctx.execution?.localCommand) {
-        await acknowledgedPreferenceValue(
-          ctx.execution.localCommand({
-            name: "frecency.completeBump",
-            input: { directory, path },
-          }),
-          frecency.options.invalid,
-        );
-      } else {
-        localWrite(ctx, (tx) => {
-          return { time: frecency.bump(directory, path, tx) };
-        }, bumpReceipt);
-      }
+      localWrite(ctx, (tx) => {
+        return { time: frecency.bump(directory, path, tx) };
+      }, bumpReceipt);
       return null;
     },
   });

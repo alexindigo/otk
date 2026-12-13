@@ -20,8 +20,6 @@ import type {
   RequestProgress,
   RequestRef,
   RequestWindow,
-  RpcMethod,
-  RpcResult,
   ServerFrame,
   ViewLease,
 } from "@otk/protocol";
@@ -29,8 +27,8 @@ import type { ReceiptKey, RequestRecord, Requests } from "@otk/store";
 import type { RequestLifetime, RpcRegistry } from "../ws/registry.ts";
 import type {
   PreparedRequest,
-  RegisteredRpcExecutionPolicy,
   RequestExecution,
+  RpcExecutionPolicy,
 } from "./types.ts";
 import { ExecutionFailure, publicFailure } from "./failures.ts";
 import {
@@ -44,18 +42,6 @@ import {
   RoutedHarnessFailure,
 } from "./harness-failure.ts";
 import { storageProblem } from "@otk/store";
-import {
-  completeLocalTransaction,
-  encodeReceiptFields,
-} from "./local-completion.ts";
-import { DurableStorageRequests, volatileReceipt } from "./storage.ts";
-import {
-  type DurableRequestRepository,
-  type LocalCommand,
-  type LocalCommandResult,
-  matchesLocalCommand,
-  unknownReceiptWrite,
-} from "./durable-repository.ts";
 import {
   type ReadDelivery,
   type ReadScheduleEvent,
@@ -78,12 +64,8 @@ export type RequestRepository = Pick<
   | "windowInfo"
   | "activeCount"
 >;
-export interface RequestResultContext {
-  /** The admitted method owns the result type; this context never goes on wire. */
-  resultFor<M extends RpcMethod>(method: M): RpcResult<M> | undefined;
-}
 export interface RequestRecipient {
-  send(event: RequestEvent, context?: RequestResultContext): void;
+  send(event: RequestEvent): void;
   lease: RequestLifetime;
 }
 interface Attachment {
@@ -95,7 +77,7 @@ interface Attachment {
 interface Entry {
   record: RequestRecord;
   ref: RequestRef;
-  policy: RegisteredRpcExecutionPolicy<never, unknown>;
+  policy: RpcExecutionPolicy<never, unknown>;
   lane: RequestLane;
   prepared?: PreparedRequest;
   controller: AbortController;
@@ -119,13 +101,11 @@ interface Entry {
   readAdmitted?: boolean;
   parked?: { harnessID: string; after: number; native: boolean };
   queue?: string;
-  writes?: Promise<void>;
-  writeFailure?: { cause: unknown };
   restarted?: true;
 }
 export interface CoordinatorOptions {
   registry: RpcRegistry;
-  receipts: RequestRepository | DurableStorageRequests;
+  receipts: RequestRepository;
   policy: RequestPolicy;
   clock?: () => number;
   diagnostic?: (id: string, cause: unknown, operation?: string) => void;
@@ -135,7 +115,6 @@ export interface CoordinatorOptions {
 }
 const identity = (key: ReceiptKey) =>
   JSON.stringify([key.principal, key.client_id, key.intent_key]);
-const intentAdmissionKey = (id: string) => `intent:${id}`;
 const keyOf = (principal: string, ref: RequestRef): ReceiptKey => ({
   principal,
   client_id: ref.clientID,
@@ -206,8 +185,6 @@ export class RequestCoordinator {
   #resultBytes = 0;
   #maintenance?: MapIterator<Entry>;
   #storagePending = new Set<Entry>();
-  #unknownWrites = new Set<string>();
-  #sweep?: Promise<number>;
   /** Received user operations by [principal, kind, target], then by receipt. */
   #operations = new Map<string, Map<string, OperationAttention>>();
   #operationListeners = new Set<
@@ -227,10 +204,8 @@ export class RequestCoordinator {
       return fetchTier({
         kind: "content",
         session,
-        attention: !current && registry.attentionKinds(
-              demand.sessionID,
-              view?.attentionWatermark,
-            ).length > 0,
+        attention: !current &&
+          registry.attentionKinds(demand.sessionID).length > 0,
       }, {
         currentSession: current ? session : undefined,
       })?.reservation ?? "legacy";
@@ -245,25 +220,6 @@ export class RequestCoordinator {
     ],
   });
   constructor(readonly options: CoordinatorOptions) {}
-  /** Each call owns one background page, never a batch holding a permit. */
-  async scheduleBackground<T>(
-    owner: Pick<RequestLifetime, "id" | "signal">,
-    method: string,
-    semanticKey: string,
-    run: (signal: AbortSignal) => Promise<T>,
-  ): Promise<T> {
-    this.#shutdown.signal.throwIfAborted();
-    return await this.#transcripts.background(
-      {
-        connection: owner.id,
-        method,
-        variant: semanticKey,
-        signal: AbortSignal.any([owner.signal, this.#shutdown.signal]),
-      },
-      () => {},
-      run,
-    ) as T;
-  }
   transcriptFactsChanged(recipient?: RequestRecipient): void {
     if (recipient) this.#transcriptReceipts.get(recipient)?.pump();
     this.#transcripts.factsChanged();
@@ -405,17 +361,14 @@ export class RequestCoordinator {
     if ((ready?.edge ?? 0) > parked.after) this.#resume(entry, true);
   }
   #settleParked(entry: Entry, failure: unknown): void {
-    if (entry.writes || this.#storagePending.has(entry)) return;
-    const finish = () => {
+    if (this.#storagePending.has(entry)) return;
+    try {
+      this.#fail(entry, failure);
       entry.prepared = undefined;
       this.#retire(entry);
-    };
-    const settled = this.#fail(entry, failure);
-    if (settled) {
-      this.#track(
-        settled.then(finish, (error) => this.#writeProblem(entry, error)),
-      );
-    } else finish();
+    } catch (error) {
+      this.#writeProblem(entry, error);
+    }
   }
   /** Publish a definite no-dispatch result before the failed owner is retired. */
   settleNativeUnavailable(harnessID: string): void {
@@ -643,116 +596,26 @@ export class RequestCoordinator {
     entry: Entry,
     patch: ReceiptPatch,
     committed?: () => void,
-  ): void | Promise<void> {
-    const next = (record: RequestRecord) => {
-      const values = typeof patch === "function" ? patch(record) : patch;
-      if (values) return { ...values, updated_at: this.#now() };
-    };
-    const receipts = this.options.receipts;
-    if (
-      receipts instanceof DurableStorageRequests &&
-      !volatileReceipt(entry.record.execution)
-    ) {
-      return this.#writeReceipt(
-        entry,
-        async function transitionReceipt(durable, record) {
-          const changes = next(record);
-          if (!changes) return;
-          const stored = await durable.transition(record, record.seq, changes);
-          return { record: stored, value: undefined };
-        },
-        committed,
-      );
-    }
-    const changes = next(entry.record);
-    if (changes) {
-      const repo = receipts instanceof DurableStorageRequests
-        ? receipts.reads
-        : receipts;
-      entry.record = repo.transition(entry.record, entry.record.seq, changes);
-      this.#observe(entry);
-      committed?.();
-    }
-  }
-  /** One write tail per intent, independent of execution and native-order turns. */
-  #writeReceipt<T>(
-    entry: Entry,
-    write: (
-      durable: DurableRequestRepository,
-      record: RequestRecord,
-    ) => Promise<{ record: RequestRecord; value: T } | undefined>,
-    committed?: () => void,
-  ): Promise<T | undefined> {
-    const receipts = this.options.receipts;
-    if (!(receipts instanceof DurableStorageRequests)) {
-      throw new Error("Durable writer required");
-    }
-    const predecessor = entry.writes;
-    const result = Promise.resolve(predecessor).then(async () => {
-      try {
-        if (entry.writeFailure) throw entry.writeFailure.cause;
-        const current = receipts.get(entry.record);
-        if (!current || this.#refresh(entry, current)) throw new ReceiptRace();
-        const ack = await write(receipts.durable, entry.record);
-        if (!ack) return;
-        entry.record = ack.record;
-        this.#observe(entry);
-        if (!this.#stopped) committed?.();
-        return ack.value;
-      } catch (error) {
-        if (unknownReceiptWrite(error)) {
-          this.#unknownWrites.add(identity(entry.record));
-          entry.writeFailure ??= { cause: error };
-        } else if (
-          error instanceof ReceiptRace ||
-          !storageProblem(error) && this.#refresh(entry)
-        ) {
-          const race = new ReceiptRace();
-          entry.writeFailure ??= { cause: race };
-          throw race;
-        }
-        throw error;
-      }
-    });
-    const tail = result.then(() => {}, () => {});
-    entry.writes = tail;
-    this.#track(tail);
-    void tail.then(() => {
-      if (entry.writes === tail) entry.writes = undefined;
-    });
-    return result;
-  }
-  #track<T>(job: Promise<T>): Promise<T> {
-    const tracked = job.then(() => {}, () => {});
-    this.#jobs.add(tracked);
-    void tracked.then(() => this.#jobs.delete(tracked));
-    return job;
+  ): void {
+    const values = typeof patch === "function" ? patch(entry.record) : patch;
+    if (!values) return;
+    entry.record = this.options.receipts.transition(
+      entry.record,
+      entry.record.seq,
+      { ...values, updated_at: this.#now() },
+    );
+    this.#observe(entry);
+    committed?.();
   }
   #writeProblem(entry: Entry, error: unknown): void {
     if (error instanceof ReceiptRace) return;
     if (storageProblem(error)) this.#storagePending.add(entry);
     this.#executionFailure(entry, error);
   }
-  #detachWrite(entry: Entry, write: void | Promise<void>): void {
-    if (write) {
-      this.#track(write.catch((cause) => {
-        entry.writeFailure ??= { cause };
-        this.#writeProblem(entry, cause);
-      }));
-    }
-  }
-  async #awaitWrite<T>(entry: Entry, write: Promise<T>): Promise<T> {
-    this.#yield(entry);
-    const value = await write;
-    if (!entry.waiting && !this.#stopped && !entry.controller.signal.aborted) {
-      await this.#acquire(entry, entry.queue);
-    }
-    return value;
-  }
   /** Metadata-only writes advance the durable sequence too. Advance the
    * recipient cursor without requiring a replay of the original request. */
-  #checkpoint(entry: Entry, patch: ReceiptPatch): void | Promise<void> {
-    return this.#transition(entry, patch, () => {
+  #checkpoint(entry: Entry, patch: ReceiptPatch): void {
+    this.#transition(entry, patch, () => {
       for (const [recipient, { ref }] of entry.recipients) {
         this.#snapshot(entry, recipient, ref, true);
       }
@@ -770,32 +633,10 @@ export class RequestCoordinator {
     }
     return true;
   }
-  #send(
-    recipient: RequestRecipient,
-    event: RequestEvent,
-    method: string,
-  ): void {
-    if (event.t !== "request.result") {
-      recipient.send(event);
-      return;
-    }
-    recipient.send(event, {
-      resultFor<M extends RpcMethod>(expected: M): RpcResult<M> | undefined {
-        if (method === expected && event.outcome.ok) {
-          // The registry erased the result type when it prepared this method.
-          return event.outcome.result as RpcResult<M>;
-        }
-      },
-    });
-  }
   #emit(entry: Entry, event: RequestEvent): void {
     for (const [recipient, attachment] of entry.recipients) {
       try {
-        this.#send(
-          recipient,
-          { ...event, ref: attachment.ref },
-          entry.record.method,
-        );
+        recipient.send({ ...event, ref: attachment.ref });
       } catch {
         this.#detachEntry(entry, recipient);
       } finally {
@@ -863,7 +704,7 @@ export class RequestCoordinator {
         record.state === "failed" ||
         record.state === "released" && record.error_code !== null
       ) {
-        this.#send(recipient, {
+        recipient.send({
           t: "request.result",
           ref,
           seq: record.seq,
@@ -884,14 +725,14 @@ export class RequestCoordinator {
               },
             },
           },
-        }, record.method);
+        });
       } else if (entry.result) {
-        this.#send(recipient, {
+        recipient.send({
           t: "request.result",
           ref,
           seq: record.seq,
           outcome: entry.result.outcome,
-        }, record.method);
+        });
       } else if (!terminal(record)) {
         recipient.send({
           t: "request.progress",
@@ -999,28 +840,7 @@ export class RequestCoordinator {
           this.options.bootstrap,
         );
         const key = keyOf(principal, ref);
-        const id = identity(key);
-        if (this.#unknownWrites.has(id)) continue;
         const record = this.options.receipts.get(key);
-        if (
-          !record && control.t === "request.resume" &&
-          this.options.receipts instanceof DurableStorageRequests
-        ) {
-          const admitting = this.#admissions.get(intentAdmissionKey(id));
-          if (admitting) {
-            // Don't send input-required while this exact intent may be about
-            // to become durable. Other items in this resume batch can proceed.
-            this.#track(admitting.then(async () => {
-              if (!this.#stopped && !recipient.lease.signal.aborted) {
-                await this.accept(principal, {
-                  t: "request.resume",
-                  items: [item as { ref: RequestRef; after: number }],
-                }, recipient);
-              }
-            }));
-            continue;
-          }
-        }
         const lease = control.t === "request.release"
           ? this.#leases.get(identity(keyOf(principal, ref)))?.get(recipient)
           : undefined;
@@ -1096,21 +916,14 @@ export class RequestCoordinator {
     }
     const ref = requestRef(control.ref, this.options.bootstrap);
     const key = keyOf(principal, ref);
-    const intentID = identity(key);
-    const workerBacked = this.options.receipts instanceof
-      DurableStorageRequests;
     let admission: { ready?: Promise<void>; release(): void } | undefined;
-    let intent: typeof admission;
     let receiptTicket: TranscriptReceiptTicket | undefined;
     let releaseAdmission: (() => void) | undefined;
     let failureScope: { sessionID?: string; directory?: string } | undefined;
     try {
-      const policy = this.options.registry.admissionPolicy(control.method);
       const limit = this.options.policy.inputbytes;
       const selected = view?.selected;
       const target = { method: control.method, selected };
-      const intentKey = intentAdmissionKey(intentID);
-      if (workerBacked && policy) intent = this.#admission(intentKey);
       const prepared = this.options.registry.prepare(
         control.method,
         control.params,
@@ -1177,7 +990,7 @@ export class RequestCoordinator {
         !this.options.bootstrap
       ) {
         receiptTicket = this.#transcriptReceiptQueue(principal, recipient)
-          .register(targetSession, intent?.ready);
+          .register(targetSession);
         fingerprint = await hash(canonical);
         receiptTicket.fingerprintReady();
         // Let the existing stopped-coordinator check handle shutdown; a
@@ -1192,7 +1005,6 @@ export class RequestCoordinator {
         [fingerprint] = await Promise.all([
           hash(canonical),
           admission.ready,
-          intent?.ready,
         ]);
       }
       if (reloadable(prepared.execution) && recipient.lease.signal.aborted) {
@@ -1208,13 +1020,6 @@ export class RequestCoordinator {
           old.window_id !== ref.window ||
           (old.origin ?? undefined) !== ref.origin)
       ) throw new ExecutionFailure({ code: "request.conflict", retry: "none" });
-      if (
-        workerBacked && (!old || !terminal(old)) &&
-        prepared.execution.durability.kind === "unsupported"
-      ) {
-        throw new ExecutionFailure({ code: "request.policy", retry: "none" });
-      }
-      if (this.#unknownWrites.has(intentID)) return;
       const now = this.#now(),
         window = this.options.receipts.windowInfo(ref.window);
       if (!old && (!window || window.expires_at <= now)) {
@@ -1257,10 +1062,7 @@ export class RequestCoordinator {
         diagnostic_id: null,
         error_facts: null,
       };
-      const result = this.options.receipts.admit(record);
-      const admitted = result instanceof Promise
-        ? await this.#track(result)
-        : result;
+      const admitted = this.options.receipts.admit(record);
       if (this.#stopped) return;
       const entry = this.#entry(admitted.record, ref, prepared.execution, lane);
       if (entry.policy.kind === "native" && !terminal(entry.record)) {
@@ -1300,11 +1102,6 @@ export class RequestCoordinator {
         this.#resume(entry);
       }
     } catch (cause) {
-      if (workerBacked && unknownReceiptWrite(cause)) {
-        this.#unknownWrites.add(intentID);
-        this.#failure(cause, control.method, failureScope, ref.origin);
-        return;
-      }
       recipient.send({
         t: "request.rejected",
         ref,
@@ -1313,7 +1110,6 @@ export class RequestCoordinator {
     } finally {
       releaseAdmission?.();
       admission?.release();
-      intent?.release();
       receiptTicket?.release();
     }
   }
@@ -1399,10 +1195,6 @@ export class RequestCoordinator {
     queue?: string,
     recovering = false,
   ): RequestExecution {
-    const workerBacked = this.options.receipts instanceof
-      DurableStorageRequests;
-    const awaitAck = (write: void | Promise<void>) =>
-      write && this.#awaitWrite(entry, write);
     return {
       admission: admissionClass(entry.lane),
       principal: entry.record.principal,
@@ -1417,18 +1209,14 @@ export class RequestCoordinator {
       },
       pinInstance: (instanceID) => {
         entry.controller.signal.throwIfAborted();
-        const pinned = awaitAck(this.#checkpoint(entry, (record) => {
+        this.#checkpoint(entry, (record) => {
           if (record.scope_instance === instanceID) return;
           if (
             entry.policy.kind !== "native" || record.scope_instance ||
             record.dispatched_at !== null || terminal(record)
           ) throw new Error("Cannot change a native receipt's instance");
           return { scope_instance: instanceID };
-        }));
-        // Direct callers receive void. The durable port must be awaited before
-        // native preparation. The fence also sees a failed pin if one is ignored.
-        this.#detachWrite(entry, pinned);
-        return pinned;
+        });
       },
       key: {
         clientID: entry.ref.clientID,
@@ -1442,20 +1230,16 @@ export class RequestCoordinator {
           : {}),
       },
       signal: entry.controller.signal,
-      progress: (value) =>
-        this.#detachWrite(entry, this.#progress(entry, value)),
+      progress: (value) => this.#progress(entry, value),
       wait: async <T>(ready: Promise<T>): Promise<T> => {
         if (entry.waiting++ === 0) {
           this.#yield(entry);
-          this.#detachWrite(
-            entry,
-            this.#progress(entry, {
-              phase: "waiting",
-              // Yielding I/O is not evidence that the backend is unavailable.
-              // Keep action-specific pending copy until actual liveness evidence.
-              code: "working",
-            }),
-          );
+          this.#progress(entry, {
+            phase: "waiting",
+            // Yielding I/O is not evidence that the backend is unavailable.
+            // Keep action-specific pending copy until actual liveness evidence.
+            code: "working",
+          });
         }
         try {
           return await ready;
@@ -1466,18 +1250,13 @@ export class RequestCoordinator {
           ) {
             await this.#acquire(entry, queue);
             entry.controller.signal.throwIfAborted();
-            await awaitAck(
-              this.#progress(entry, { phase: "running", code: "working" }),
-            );
+            this.#progress(entry, { phase: "running", code: "working" });
           }
         }
       },
-      beforeEffect: async () => {
+      beforeEffect: () => {
         entry.controller.signal.throwIfAborted();
-        if (workerBacked && (recovering || entry.policy.kind !== "native")) {
-          throw new ExecutionFailure({ code: "request.policy", retry: "none" });
-        }
-        await awaitAck(this.#checkpoint(entry, (record) => {
+        this.#checkpoint(entry, (record) => {
           entry.controller.signal.throwIfAborted();
           if (terminal(record)) throw new ReceiptRace();
           if (record.dispatched_at !== null) return;
@@ -1485,21 +1264,23 @@ export class RequestCoordinator {
             dispatched_at: this.#now(),
             owner_run: this.#run,
           };
-        }));
+        });
         entry.controller.signal.throwIfAborted();
+        return Promise.resolve();
       },
       ...(recovering && entry.restarted && entry.policy.kind === "native" &&
         entry.policy.custody && {
-        claimPendingReplyRecovery: async (witness) => {
-          await awaitAck(this.#checkpoint(entry, (record) => {
+        claimPendingReplyRecovery: (witness) => {
+          this.#checkpoint(entry, (record) => {
             entry.controller.signal.throwIfAborted();
             if (terminal(record)) throw new ReceiptRace();
             return claimPendingReply(record, witness, this.#run, this.#now());
-          }));
+          });
           entry.controller.signal.throwIfAborted();
+          return Promise.resolve();
         },
       }),
-      checkpoint: async (kind, receipt) => {
+      checkpoint: (kind, receipt) => {
         if (!entry.policy.checkpoint) {
           throw new Error("Checkpoint encoder not registered");
         }
@@ -1507,20 +1288,17 @@ export class RequestCoordinator {
         if (kind !== encoded.kind) {
           throw new TypeError("Checkpoint kind mismatch");
         }
-        await awaitAck(this.#checkpoint(
+        this.#checkpoint(
           entry,
           (record) =>
             terminal(record)
               ? undefined
               : this.#receipt(entry.policy.checkpoint!(receipt)),
-        ));
+        );
         entry.controller.signal.throwIfAborted();
+        return Promise.resolve();
       },
       local: (run, encode) => {
-        const receipts = this.options.receipts;
-        if (receipts instanceof DurableStorageRequests) {
-          throw new ExecutionFailure({ code: "request.policy", retry: "none" });
-        }
         if (
           entry.policy.kind !== "local" &&
           entry.policy.kind !== "prepared-local" &&
@@ -1530,62 +1308,43 @@ export class RequestCoordinator {
         ) {
           throw new Error("Not a local execution");
         }
-        const result = this.options.registry.context.directStore().write((tx) =>
-          completeLocalTransaction(
-            tx,
-            run,
-            encode,
-            (receipt, value) =>
-              entry.policy.completion
-                ? entry.policy.completion(receipt)
-                : entry.policy.receipt(value, entry.record),
-            (patch, scope) =>
-              receipts.transition(
-                entry.record,
-                entry.record.seq,
-                { ...patch, updated_at: this.#now() },
-                scope,
-              ),
-          )
+        const result = this.options.registry.context.directStore().write(
+          (tx) => {
+            const value = run(tx);
+            const receipt = encode(value);
+            const verified = entry.policy.completion
+              ? entry.policy.completion(receipt)
+              : entry.policy.receipt(value, entry.record);
+            if (canonicalRequest(receipt) !== canonicalRequest(verified)) {
+              throw new Error("Receipt encoder mismatch");
+            }
+            const record = this.options.receipts.transition(
+              entry.record,
+              entry.record.seq,
+              {
+                state: "succeeded",
+                ...this.#receipt(receipt),
+                updated_at: this.#now(),
+              },
+              tx,
+            );
+            return { record, value };
+          },
         );
         entry.record = result.record;
         this.#observe(entry);
         return result.value;
       },
-      ...(workerBacked && {
-        localCommand: <C extends LocalCommand>(command: C) =>
-          this.#completeCommand(entry, command),
-      }),
     };
-  }
-  async #completeCommand<C extends LocalCommand>(
-    entry: Entry,
-    command: C,
-  ): Promise<LocalCommandResult<C>> {
-    const durability = entry.policy.durability;
-    if (
-      durability.kind !== "named-completion" ||
-      durability.command !== command.name ||
-      !matchesLocalCommand(entry.record.method, command.name)
-    ) {
-      throw new ExecutionFailure({ code: "request.policy", retry: "none" });
-    }
-    const result = await this.#awaitWrite(
-      entry,
-      this.#writeReceipt(entry, async function completeEffect(durable, record) {
-        entry.controller.signal.throwIfAborted();
-        if (terminal(record)) throw new ReceiptRace();
-        const ack = await durable.complete(command, record, record.seq);
-        return { record: ack.record, value: ack };
-      }),
-    );
-    entry.controller.signal.throwIfAborted();
-    return result!;
   }
   #receipt(
     receipt: ReceiptData,
   ): Pick<RequestRecord, "receipt_kind" | "receipt_json"> {
-    return encodeReceiptFields(receipt);
+    const encoded: { kind: string; value: unknown } = receipt;
+    return {
+      receipt_kind: encoded.kind,
+      receipt_json: canonicalRequest(encoded.value),
+    };
   }
   #read(
     entry: Entry,
@@ -1716,14 +1475,8 @@ export class RequestCoordinator {
   }
   #schedule(entry: Entry, recover: boolean, afterWake = false): void {
     if (
-      entry.work || this.#stopped || this.#storagePending.has(entry) ||
-      this.#unknownWrites.has(identity(entry.record))
+      entry.work || this.#stopped || this.#storagePending.has(entry)
     ) return;
-    if (
-      this.options.receipts instanceof DurableStorageRequests &&
-      entry.policy.durability.kind === "unsupported"
-    ) return;
-    entry.writeFailure = undefined;
     if (entry.parked?.native && !afterWake) return;
     if (entry.target && !terminal(entry.record)) {
       if (
@@ -1813,19 +1566,16 @@ export class RequestCoordinator {
         const startTimer = () =>
           entry.timer = setTimeout(() => {
             try {
-              if (!entry.writes && this.#refresh(entry)) return;
+              if (this.#refresh(entry)) return;
               if (!terminal(entry.record)) {
-                this.#detachWrite(
-                  entry,
-                  this.#progress(entry, {
-                    phase: entry.record.dispatched_at === null
-                      ? "waiting"
-                      : "reconciling",
-                    code: entry.record.dispatched_at === null
-                      ? "working"
-                      : "checking-outcome",
-                  }),
-                );
+                this.#progress(entry, {
+                  phase: entry.record.dispatched_at === null
+                    ? "waiting"
+                    : "reconciling",
+                  code: entry.record.dispatched_at === null
+                    ? "working"
+                    : "checking-outcome",
+                });
               }
             } catch (error) {
               if (storageProblem(error)) this.#storagePending.add(entry);
@@ -1900,18 +1650,15 @@ export class RequestCoordinator {
             return;
           }
           if (!scheduled && !terminal(entry.record)) {
-            const running = this.#progress(entry, {
+            this.#progress(entry, {
               phase: "running",
               code: "working",
             });
-            if (running) await this.#awaitWrite(entry, running);
             entry.controller.signal.throwIfAborted();
           }
           const result = scheduled && owner && ownership
             ? await this.#read(entry, owner, startTimer, execution, ownership)
             : await entry.prepared.run(execution, this.#lifetime(entry, owner));
-          if (entry.writes) await entry.writes;
-          if (entry.writeFailure) throw entry.writeFailure.cause;
           if (this.#stopped || entry.record.state === "released") return;
           ownership?.throwIfAborted();
           if (
@@ -1919,12 +1666,11 @@ export class RequestCoordinator {
               entry.policy.kind === "prepared-local") &&
             entry.record.state !== "succeeded"
           ) throw new Error("Local handler omitted atomic completion");
-          await this.#complete(entry, result);
+          this.#complete(entry, result);
         } catch (error) {
           if (this.#stopped || entry.record.state === "released") return;
           this.#yield(entry);
-          if (entry.writes) await entry.writes;
-          const cause = entry.writeFailure?.cause ?? error;
+          const cause = error;
           if (cause instanceof ReceiptRace) return;
           if (ownership?.aborted) {
             await this.#progress(entry, {
@@ -1938,10 +1684,6 @@ export class RequestCoordinator {
             // The durable state is authoritative. A failed commit is not a
             // terminal result, and trying to persist that failure can fail too.
             this.#storagePending.add(entry);
-            failure();
-            return;
-          }
-          if (unknownReceiptWrite(cause)) {
             failure();
             return;
           }
@@ -2019,10 +1761,7 @@ export class RequestCoordinator {
         }
       },
     ).catch((error) => {
-      if (
-        storageProblem(error) || unknownReceiptWrite(error) ||
-        error instanceof ReceiptRace
-      ) {
+      if (storageProblem(error) || error instanceof ReceiptRace) {
         this.#writeProblem(entry, error);
       } else throw error;
     });
@@ -2096,16 +1835,15 @@ export class RequestCoordinator {
     const next = wasFirst ? this.#targetHead(target) : undefined;
     if (next) this.#schedule(next, false);
   }
-  async #complete(entry: Entry, result: unknown): Promise<void> {
+  #complete(entry: Entry, result: unknown): void {
     if (!terminal(entry.record)) {
-      const completed = this.#transition(entry, (record) => {
+      this.#transition(entry, (record) => {
         const receipt = entry.policy.receipt(result, record);
         return {
           state: "succeeded",
           ...(receipt ? this.#receipt(receipt) : {}),
         };
       });
-      if (completed) await this.#awaitWrite(entry, completed);
     }
     if (entry.record.state !== "succeeded" || this.#stopped) return;
     const taskProjection = entry.policy.taskProjection?.(entry.record);
@@ -2220,10 +1958,7 @@ export class RequestCoordinator {
   storageRecovered(): void {
     if (this.#stopped) return;
     for (const entry of [...this.#storagePending]) {
-      if (
-        entry.work || entry.writes ||
-        this.#unknownWrites.has(identity(entry.record))
-      ) continue;
+      if (entry.work) continue;
       try {
         const current = this.options.receipts.get(entry.record);
         if (!current) {
@@ -2253,9 +1988,8 @@ export class RequestCoordinator {
       this.#retire(entry);
     }
   }
-  maintenance(): number | Promise<number> {
+  maintenance(): number {
     if (this.#stopped) return 0;
-    if (this.#sweep) return this.#sweep;
     // The recovery edge may arrive while a job is still unwinding, or a
     // receipt read can fail without producing another availability edge.
     if (!this.options.registry.availability.status().degraded) {
@@ -2276,12 +2010,7 @@ export class RequestCoordinator {
         this.#retire(entry);
       }
     }
-    const swept = this.options.receipts.sweep(now, limit);
-    if (!(swept instanceof Promise)) return swept;
-    this.#sweep = this.#track(swept.finally(() => {
-      this.#sweep = undefined;
-    }));
-    return this.#sweep;
+    return this.options.receipts.sweep(now, limit);
   }
   async stop(): Promise<void> {
     this.#stopped = true;
@@ -2299,16 +2028,14 @@ export class RequestCoordinator {
     await this.idle();
     for (const entry of this.#entries.values()) {
       if (!terminal(entry.record) && entry.record.dispatched_at !== null) {
-        if (this.#unknownWrites.has(identity(entry.record))) continue;
         try {
-          entry.writeFailure = undefined;
-          await this.#transition(entry, {
+          this.#transition(entry, {
             state: "reconciling",
             progress_code: "checking-outcome",
           });
         } catch (error) {
           if (
-            !storageProblem(error) && !unknownReceiptWrite(error) &&
+            !storageProblem(error) &&
             !(error instanceof ReceiptRace)
           ) throw error;
         }
@@ -2320,7 +2047,6 @@ export class RequestCoordinator {
     this.#ready.clear();
     this.#operations.clear();
     this.#storagePending.clear();
-    this.#unknownWrites.clear();
     this.#resultBytes = 0;
   }
 }

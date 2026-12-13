@@ -48,14 +48,9 @@ export interface HarnessSink {
   error?(value: { code: string; message: string }): void;
   /** Scoped consumers reconcile only the supplied rows; absence is not deletion. */
   indexReset(entries: SessionMetadata[]): void;
-  indexUpsert:
-    | ((entry: SessionMetadata, current?: () => boolean) => void)
-    | ((entry: SessionMetadata, current?: () => boolean) => Promise<void>);
-  /** Authoritative deletion, not cache eviction. Legacy callbacks may ignore
-   * the result; worker publishers return the exact installation work. */
-  indexRemove:
-    | ((sessionID: string, current?: () => boolean) => void)
-    | ((sessionID: string, current?: () => boolean) => Promise<void>);
+  indexUpsert(entry: SessionMetadata): void;
+  /** Authoritative deletion, not cache eviction. */
+  indexRemove(sessionID: string): void;
   /** Complete scalar catalog/activity authority, independently of digest readiness. */
   projectAuthority?(activity: "current" | "unknown"): void;
   /** Join this inventory packet before declaring project authority. The fence
@@ -77,9 +72,6 @@ export interface HarnessSink {
   ): void;
   /** An authoritative change without a renderable replacement yet. */
   heldRepair?(sessionID: string, target: HeldRepair): void;
-  /** Worker composition only. Join the current parser packet's retained
-   * writes; a ready boundary also flushes coalesced native source tails. */
-  joinPublication?(current: () => boolean, ready?: boolean): Promise<void>;
   /** This generation has a historical backlog; native readiness is separate. */
   historyStarted?(): void;
   bootstrapComplete(): void;
@@ -235,20 +227,11 @@ export interface HarnessCore {
     input: import("@otk/protocol").SessionListInput,
     signal?: AbortSignal,
   ): Promise<import("./session-lists.ts").SessionListResult>;
-  /** The adapter declares that its metadata reader can prove scalar coverage. */
-  readonly metadataCoverage?: true;
-  /** Background scalar coverage, without transcript work or row publication. */
-  listSessionMetadata?(
-    page: import("./session-metadata.ts").SessionMetadataPageRequest,
-    signal?: AbortSignal,
-  ): Promise<import("./session-metadata.ts").SessionMetadataPage>;
   listChildren(id: string, signal?: AbortSignal): Promise<ContentSession[]>;
   listMessages(
     id: string,
     opts: {
       before?: MessageCursor;
-      /** Internal mode selected by core, never an RPC parameter. */
-      recentHead?: true;
       retryRecovery?: boolean;
       foreground?: boolean;
       publish?(page: MessagePage): void;
@@ -276,16 +259,11 @@ export interface HarnessCore {
   ): Promise<ContentSession>;
 }
 export interface Harness {
-  /** This producer joins admission and retention at its own parser boundary. */
-  readonly acknowledgedPublication?: true;
   catalogSnapshots?(
     snapshots: import("./directory-catalogs.ts").DirectoryCatalogSnapshots,
   ): void;
   /** Composition injects this plugin's isolated, semantics-free storage before start. */
   storage?(storage: import("./plugin-storage.ts").PluginStorage): void;
-  durableStorage?(
-    storage: import("./plugin-storage.ts").DurablePluginStorage,
-  ): Promise<void>;
   readonly core: HarnessCore;
   readonly capabilities: Readonly<Capabilities>;
   /** In-process only: retain isolated model work for an admitted selection. */

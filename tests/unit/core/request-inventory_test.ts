@@ -240,7 +240,6 @@ test("metadata feature registrations declare local atomic recovery and volatile 
     "signing.state",
     "navigation.default",
     "inbox.get",
-    "hydration.check",
     "projects.list",
     "projects.scan",
     "tasks.list",
@@ -552,7 +551,6 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "layout.tree",
     "navigation.default",
     "inbox.get",
-    "hydration.check",
     "projects.list",
     "projects.add",
     "project.settings",
@@ -594,7 +592,6 @@ test("the shipped registry inventory matches all feature conformance rows and ev
   ];
   // These are speculative/acquisition-only, not the result of a user control.
   const background = new Set([
-    "hydration.check",
     "tasks.list",
     "sessions.identities",
     "prefs.get",
@@ -610,13 +607,6 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     const descriptions = createRequestMetadata();
     assertEquals(descriptions.methods().sort(), rows.sort());
     const counts: Record<string, number> = {};
-    const createdSession = new Set([
-      "session.create",
-      "session.fork",
-      "tasks.createSession",
-      "projects.add",
-    ]);
-    const nativeCompletions = new Set<string>();
     for (const method of rpc.methods()) {
       const policy = rpc.policy(method);
       assert(policy, method);
@@ -638,30 +628,8 @@ test("the shipped registry inventory matches all feature conformance rows and ev
         background.has(method) ? "background" : "interactive",
         method,
       );
-      if (policy.kind === "native") {
-        assertEquals(
-          policy.durability,
-          createdSession.has(method)
-            ? { kind: "named-completion", command: method }
-            : { kind: "receipt-fenced" },
-          method,
-        );
-        if (policy.durability.kind === "named-completion") {
-          nativeCompletions.add(policy.durability.command);
-        }
-      } else if (policy.kind === "read" || policy.kind === "lease") {
-        assertEquals(policy.durability, { kind: "volatile" }, method);
-      }
       if (method === "execution.paths.edit") {
         assertEquals(policy.kind, "local");
-        assertEquals(policy.durability, {
-          kind: "named-completion",
-          command: method,
-        });
-      }
-      if (method === "hydration.check") {
-        assertEquals(policy.kind, "read", method);
-        assertEquals(policy.receipt({}), undefined, method);
       }
       if (method === "tasks.moveSession") {
         // Verify the new receipt policy by name, without changing the count
@@ -679,9 +647,8 @@ test("the shipped registry inventory matches all feature conformance rows and ev
         method,
       );
     }
-    assertEquals(nativeCompletions, createdSession);
     assertEquals(counts, {
-      read: 55,
+      read: 54,
       native: 33,
       local: 39,
       "prepared-local": 13,

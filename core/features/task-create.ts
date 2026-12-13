@@ -15,12 +15,6 @@ import { projectPath } from "./project-scan.ts";
 import { pendingTaskCreate, placedTaskCreate } from "./inbox-receipts.ts";
 import { receiptTarget } from "./placed-target.ts";
 import {
-  acknowledgedCreatedSession,
-  type ForkPlacement,
-  placeCreatedTask,
-  requireCreatedTaskMatch,
-} from "./created-session-commands.ts";
-import {
   admitCreated,
   decodeCreatedSession,
   encodeCreatedSession,
@@ -33,7 +27,7 @@ export function taskCreate(
   index: IndexStore,
   principal: () => string,
   activate: (directory: string, tx: StoreWrite) => void,
-  requests?: Pick<Requests, "taskCreateReservations" | "pendingTaskCreate">,
+  requests?: Requests,
   taskProjection?: (
     ids: string[],
     roots: string[],
@@ -61,22 +55,36 @@ export function taskCreate(
     },
     tx: StoreWrite,
   ) => {
-    if (destination.reopen) {
-      requireCreatedTaskMatch(
-        index.hierarchy.repository(session.directory) ===
-          index.hierarchy.repository(destination.directory),
+    const { directory, taskID, name, reopen } = destination;
+    const before = taskID ? tasks.get(taskID) : undefined;
+    const matches = reopen
+      ? index.hierarchy.repository(session.directory) ===
+        index.hierarchy.repository(directory)
+      : session.directory === directory;
+    if (
+      session.parentID || !matches || before && before.directory !== directory
+    ) {
+      throw new HarnessError(
+        "params",
+        "Created session does not match the captured task",
       );
     }
-    const result = placeCreatedTask(
-      tasks,
-      seen,
+    let task = before
+      ? tasks.addSession(before.id, session.id, tx)
+      : tasks.create(directory, name ?? (session.title || "New task"), [
+        session.id,
+      ], tx);
+    if (task.closed && reopen) {
+      task = tasks.reopen(task.id, task.closeRevision ?? 0, session.id, tx);
+    }
+    seen.setOpened(
       ctx.execution?.principal ?? principal(),
-      session,
-      destination,
+      session.id,
+      true,
       tx,
     );
     activate(session.directory, tx);
-    return result;
+    return { task, session };
   };
   return {
     pending,
@@ -91,7 +99,7 @@ export function taskCreate(
         );
         await (ctx.execution?.wait?.(ready) ?? ready);
       }
-      function resolveDestination(session: ContentSession): ForkPlacement {
+      const destination = (session: ContentSession) => {
         const membership = hierarchy.node(sourceID)?.membership;
         if (!membership || membership.kind === "pending") {
           throw new HarnessError(
@@ -103,28 +111,18 @@ export function taskCreate(
           return { directory: session.directory };
         }
         const task = tasks.get(membership.taskID);
-        requireCreatedTaskMatch(
-          hierarchy.repository(session.directory) ===
-            hierarchy.repository(task.directory),
-        );
         return {
           directory: task.directory,
           taskID: task.id,
           reopen: true as const,
         };
-      }
+      };
       // Do not dispatch a native fork before the source's task is known.
       if (hierarchy.node(sourceID)?.ancestry !== "complete") {
         throw new HarnessError("params", "Fork source ancestry is unavailable");
       }
-      return function preparePlacement(session: ContentSession) {
-        const placement = resolveDestination(session);
-        return {
-          placement,
-          place: (tx: StoreWrite) =>
-            placeSession(ctx, session, placement, tx).session,
-        };
-      };
+      return (session: ContentSession, tx: StoreWrite) =>
+        placeSession(ctx, session, destination(session), tx).session;
     },
     register(rpc: RpcRegistry) {
       rpc.register("tasks.createSession", {
@@ -136,7 +134,6 @@ export function taskCreate(
                 : { directory: p.directory },
             placedTaskCreate,
           ),
-          durable: "tasks.createSession",
           checkpoint: pendingTaskCreate.validate,
           taskProjection(record) {
             const result = placedTaskCreate.restore(record);
@@ -175,23 +172,13 @@ export function taskCreate(
                 }
               }
               if (session) {
-                const admitted = await admitCreated(target, session);
-                if (!receipt.confirmed && execution.localCommand) {
-                  await execution.checkpoint(
-                    pendingTaskCreate.kind,
-                    pendingTaskCreate.encode({
-                      ...receipt,
-                      confirmed: encodeCreatedSession(admitted),
-                    }),
-                  );
-                }
                 return {
                   state: "complete",
-                  result: await place(
+                  result: place(
                     { ...ctx, execution },
                     record.scope_resource ?? undefined,
                     receipt.directory,
-                    admitted,
+                    admitCreated(target, session),
                     receipt.name,
                     receipt.key,
                   ),
@@ -259,7 +246,7 @@ export function taskCreate(
               execution,
             )
             : ctx.placedTarget({ directory }, execution);
-          await execution?.requireNativeReady?.(target);
+          execution?.requireNativeReady?.(target);
           const current = taskID ? tasks.get(taskID) : undefined;
           if (
             current?.closed || current?.closeRevision !== before?.closeRevision
@@ -282,7 +269,7 @@ export function taskCreate(
             { directory, correlation },
             execution,
           );
-          const session = await admitCreated(
+          const session = admitCreated(
             target,
             await (execution?.wait?.(creating) ?? creating),
           );
@@ -301,7 +288,7 @@ export function taskCreate(
           return place(ctx, taskID, directory, session, name, receipt.key);
         },
       });
-      async function place(
+      function place(
         ctx: RpcContext,
         taskID: string | undefined,
         directory: string,
@@ -309,19 +296,11 @@ export function taskCreate(
         name: string | undefined,
         key: string,
       ) {
-        const result = ctx.execution?.localCommand
-          ? {
-            task: (await acknowledgedCreatedSession(ctx.execution.localCommand({
-              name: "tasks.createSession",
-              input: {},
-            }))).task,
-            session,
-          }
-          : localWrite(
-            ctx,
-            (tx) => placeSession(ctx, session, { taskID, directory, name }, tx),
-            placedTaskCreate,
-          );
+        const result = localWrite(
+          ctx,
+          (tx) => placeSession(ctx, session, { taskID, directory, name }, tx),
+          placedTaskCreate,
+        );
         reservations.delete(key);
         return result;
       }

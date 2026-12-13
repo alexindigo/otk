@@ -46,16 +46,6 @@ export class PromptLedgerFiles {
     }
   }
 
-  /** Only call after the serving reader has advanced past the retired row. */
-  async removeAcknowledged(reference: string): Promise<void> {
-    if (!ownedName.test(reference)) return;
-    try {
-      await Deno.remove(join(this.#root, reference));
-    } catch (error) {
-      if (!(error instanceof Deno.errors.NotFound)) throw error;
-    }
-  }
-
   collect(live: ReadonlySet<string>): void {
     try {
       for (const entry of Deno.readDirSync(this.#root)) {

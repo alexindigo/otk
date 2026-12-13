@@ -828,11 +828,6 @@ async function eventMatrix(
     }),
   );
   add("forms.pending", () => ({ t: "forms.pending", requests: [] }));
-  add("hydration.attention", () => ({
-    t: "hydration.attention",
-    epoch: latest("view.ready").epoch,
-    sessions: [],
-  }));
   add(
     "harness",
     () => ({
@@ -1163,7 +1158,6 @@ async function eventMatrix(
     "approval.activity": true,
     "approvals": true,
     "forms.pending": true,
-    "hydration.attention": true,
     "harness": true,
     "providers.changed": true,
     "frecency.patch": true,

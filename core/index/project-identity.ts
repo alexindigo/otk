@@ -17,7 +17,6 @@ import type {
   CheckoutRecord,
   CheckoutRemote,
   CheckoutRemoteAnchor,
-  CheckoutWrite,
 } from "@otk/store";
 
 const key = (r: Pick<CheckoutRecord, "source" | "repoID" | "scope">) =>
@@ -396,35 +395,12 @@ export class ProjectIdentity {
     return candidate?.generation === this.#generation;
   }
 
-  /** Direct composition uses the same candidate as the worker path, without
+  /** Direct composition uses the same candidate as the prepared path, without
    * opening a second owner or separating its transaction from publication. */
   finishPreparedLearn(plan: PreparedProjectIdentityLearn): IdentityChange {
     const prepared = this.#preparedLearn.get(plan);
     this.#preparedLearn.delete(plan);
     return this.#saveAcceptance(prepared?.acceptance);
-  }
-
-  preparedWrite(plan: PreparedProjectIdentityLearn): CheckoutWrite | undefined {
-    const prepared = this.#preparedLearn.get(plan);
-    if (prepared?.generation !== this.#generation || !prepared.acceptance) {
-      return;
-    }
-    const [records, authority, remotes, anchors, departures] =
-      prepared.acceptance.save;
-    return { records, authority, remotes, anchors, departures };
-  }
-
-  acknowledgePreparedLearn(plan: PreparedProjectIdentityLearn): IdentityChange {
-    const prepared = this.#preparedLearn.get(plan);
-    this.#preparedLearn.delete(plan);
-    if (!prepared || prepared.generation !== this.#generation) {
-      throw new Error(
-        "Committed project identity did not match its prepared generation",
-      );
-    }
-    return prepared.acceptance
-      ? this.#publishAcceptance(prepared.acceptance)
-      : unchanged();
   }
 
   /** A private topology view lets dependent projections prepare without
@@ -508,27 +484,6 @@ export class ProjectIdentity {
       yield;
     }
     return facts;
-  }
-
-  /** A prepared candidate is single-use. The caller must join this operation
-   * with other identity mutations, and recover from any stale committed ack. */
-  async commitPreparedLearn(
-    plan: PreparedProjectIdentityLearn,
-    submit: (value: CheckoutWrite) => Promise<unknown>,
-  ): Promise<IdentityChange | undefined> {
-    const prepared = this.#preparedLearn.get(plan);
-    this.#preparedLearn.delete(plan);
-    if (!prepared || prepared.generation !== this.#generation) return;
-    const candidate = prepared.acceptance;
-    if (!candidate) return unchanged();
-    const [records, authority, remotes, anchors, departures] = candidate.save;
-    await submit({ records, authority, remotes, anchors, departures });
-    if (candidate.generation !== this.#generation) {
-      throw new Error(
-        "Committed project seed requires identity reconciliation",
-      );
-    }
-    return this.#publishAcceptance(candidate);
   }
 
   *#prepareLearn(
@@ -1443,19 +1398,6 @@ export class ProjectIdentity {
       : rows?.length
       ? "unknown"
       : undefined;
-  }
-  /** Exact checkout aliases, including contributors whose runtime is offline. */
-  *nativeScopes(
-    directory: string,
-  ): IterableIterator<{ instance: string; directory: string }> {
-    for (const row of this.#leaves.get(directory) ?? []) {
-      if (row.source !== gitSource) {
-        yield {
-          instance: this.#contributor(row.source)[0],
-          directory: row.scope,
-        };
-      }
-    }
   }
   memberships(directory: string) {
     return (this.#leaves.get(directory) ?? []).filter((r) =>

@@ -5,7 +5,6 @@ import {
   ascendingID,
   type DirectoryCatalogKinds,
   type FormRequest,
-  type LoadCoverage,
   OperationFailure,
   type ProjectDefault,
   type QuestionRequest,
@@ -163,121 +162,6 @@ test("socket transcript admission shares duplicates and reserves current capacit
     gate.release();
     await Promise.allSettled(results);
     await Promise.all([old.close(), current.close()]);
-    await f.stop();
-  }
-});
-
-test("a server finish after the lease watermark reserves attention only for the declaring socket", async () => {
-  const f = await nativeFixture();
-  const { oc, fake } = f;
-  const warm = await oc.createSession("Held explicit legacy body");
-  const finished = await oc.createSession("Finished during disconnect");
-  const paths: string[] = [];
-  const gate = heldNativeLanes(oc, (url) => {
-    if (url.href.includes(finished.nativeID)) paths.push(url.pathname);
-  });
-  const app = await f.sidecar({
-    harness: { url: gate.url, ...gate.harness },
-    requests: { maxpending: 1 },
-  });
-  const legacy = new WsClient(app.url), modern = new WsClient(app.url);
-  const results: Promise<unknown>[] = [];
-  let stage = "initialization";
-  const queue = (peer: WsClient, id: string) => {
-    const result = peer.rpc<{ load: LoadCoverage }>("session.messages", {
-      sessionID: id,
-    });
-    results.push(result);
-    void result.catch(() => {});
-    return result;
-  };
-  try {
-    const attentionWatermark = Date.now();
-    modern.lease({
-      directory: oc.directory,
-      rows: [finished.id],
-      crumbs: [],
-      attentionWatermark,
-    });
-    await Promise.all([legacy.connect(), modern.connect()]);
-    await modern.wait((frame) =>
-      frame.t === "harness" && frame.state === "connected"
-    );
-    fake.queue({ chunks: ["Finished while you were away."] });
-    stage = "native finish publication";
-    await oc.prompt(finished.id, "Finish this session.");
-    await waitFor(
-      async () =>
-        (await modern.rpc<Record<string, number>>("sessions.finishes", {}))[
-          finished.id
-        ] ?? 0,
-      (time) => time > attentionWatermark,
-    );
-    gate.arm("native-digest", warm.nativeID);
-    stage = "explicit legacy native read held";
-    const held = queue(legacy, warm.id);
-    await waitFor(gate.observe, (state) => state?.pending === true);
-    const oldFinish = queue(legacy, finished.id);
-    stage = "modern finish admitted and read while the legacy body stays held";
-    const newFinish = await queue(modern, finished.id);
-    assertEquals(gate.observe()?.pending, true);
-    assertEquals(
-      legacy.frames.filter((frame) => frame.t === "request.accepted").length,
-      1,
-    );
-    assertEquals(
-      legacy.frames.filter((frame) => frame.t === "request.result"),
-      [],
-    );
-    gate.release();
-    stage = "legacy settlement";
-    const { load: { id: oldLoadID, ...oldLoad }, ...oldTranscript } =
-      await oldFinish;
-    const { load: { id: newLoadID, ...newLoad }, ...newTranscript } = newFinish;
-    assert(oldLoadID && newLoadID && oldLoadID !== newLoadID);
-    assertEquals(oldLoad, newLoad);
-    assertEquals(oldTranscript, newTranscript);
-    await held;
-    assertEquals(
-      legacy.frames.filter((frame) => frame.t === "request.accepted").length,
-      2,
-    );
-    const keys = legacy.frames.flatMap((frame) =>
-      frame.t === "request.accepted" && !frame.replayed ? [frame.ref.key] : []
-    );
-    assertEquals(new Set(keys).size, 2);
-    assertEquals(
-      legacy.frames.flatMap((frame) =>
-        frame.t === "request.result" ? [frame.ref.key] : []
-      ),
-      keys,
-    );
-    assertEquals(
-      [...legacy.frames, ...modern.frames].filter((frame) =>
-        frame.t === "request.rejected"
-      ),
-      [],
-    );
-  } catch (cause) {
-    const admission = (peer: WsClient) =>
-      peer.frames.filter((frame) =>
-        frame.t === "request.accepted" || frame.t === "request.progress" ||
-        frame.t === "request.rejected"
-      ).slice(-12);
-    throw new Error(
-      JSON.stringify({
-        stage,
-        hold: gate.observe(),
-        paths,
-        modern: admission(modern),
-        legacy: admission(legacy),
-      }),
-      { cause },
-    );
-  } finally {
-    gate.release();
-    await Promise.allSettled(results);
-    await Promise.all([legacy.close(), modern.close()]);
     await f.stop();
   }
 });
@@ -1249,8 +1133,6 @@ test("Inbox and visible session list settle beside queued deduplicated backgroun
     policy: { ...policy, maxpending: 1 },
   });
   const events: RequestEvent[] = [], consumer = recipient(events);
-  const scopeEdges: string[] = [];
-  const scopeReads: Promise<string>[] = [];
   await coordinator.start();
   const clientID = crypto.randomUUID();
   const request = (method: string, params: unknown) => {
@@ -1280,20 +1162,6 @@ test("Inbox and visible session list settle beside queued deduplicated backgroun
       request("probe.read", { value: "queued" }),
     ];
     await Promise.all(queued.map(({ submitted }) => submitted));
-    for (const key of ["projectTasks:/fixture", "taskSessions:current"]) {
-      const result = coordinator.scheduleBackground(
-        consumer.lease,
-        "fixture.scope",
-        key,
-        (signal) => {
-          signal.throwIfAborted();
-          scopeEdges.push(key);
-          return Promise.resolve(key);
-        },
-      );
-      scopeReads.push(result);
-      void result.catch(() => {});
-    }
     const interactive = [
       request("inbox.get", {}),
       request("sessions.list", {}),
@@ -1306,17 +1174,11 @@ test("Inbox and visible session list settle beside queued deduplicated backgroun
       ).length, (count) => count === 2);
     assertEquals(new Set(controls), new Set(["inbox.get", "sessions.list"]));
     assertEquals(background, ["held"]);
-    assertEquals(scopeEdges, []);
     assertEquals(
       events.filter((event) => queued.some(({ key }) => event.ref.key === key)),
       [],
     );
     release.resolve();
-    assertEquals(await Promise.all(scopeReads), [
-      "projectTasks:/fixture",
-      "taskSessions:current",
-    ]);
-    assertEquals(scopeEdges, ["projectTasks:/fixture", "taskSessions:current"]);
     await coordinator.idle();
     assertEquals(background, ["held", "queued"]);
     assertEquals(events.filter((event) => event.t === "request.rejected"), []);
@@ -1336,7 +1198,6 @@ test("Inbox and visible session list settle beside queued deduplicated backgroun
   } finally {
     release.resolve();
     await coordinator.stop();
-    await Promise.allSettled(scopeReads);
     db.close();
   }
 });

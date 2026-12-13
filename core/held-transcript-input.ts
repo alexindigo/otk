@@ -88,39 +88,6 @@ export function heldOperation(input: RawHeldContent): HeldOperation {
   return input[raw];
 }
 
-/** Strip the process-local ownership brand for internal worker transport. */
-export function packHeldContent(input: RawHeldContent): string {
-  return JSON.stringify(input[raw]);
-}
-
-export function unpackHeldContent(input: string): RawHeldContent {
-  return { [raw]: JSON.parse(input) as HeldOperation };
-}
-
-export function packHeldPage(input: RawHeldPage): string {
-  return JSON.stringify({
-    older: input.older,
-    rows: input[raw].map(({ message, unresolved }) => ({
-      message,
-      unresolved: [...unresolved],
-    })),
-  });
-}
-
-export function unpackHeldPage(input: string): RawHeldPage {
-  const { older, rows } = JSON.parse(input) as {
-    older: RawHeldPage["older"];
-    rows: { message: Message; unresolved: [number, string][] }[];
-  };
-  return {
-    older,
-    [raw]: rows.map(({ message, unresolved }) => ({
-      message,
-      unresolved: new Map(unresolved),
-    })),
-  };
-}
-
 export function heldPageItems(
   input: RawHeldPage,
   previous: Message[],

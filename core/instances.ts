@@ -191,9 +191,6 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
   get initialInventoryPending(): boolean {
     return !!this.digest && !this.#initialInventory;
   }
-  get initialInventoryComplete(): boolean {
-    return this.#initialInventory;
-  }
   get historyPending(): boolean {
     return this.#historyPending;
   }

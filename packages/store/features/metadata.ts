@@ -40,13 +40,6 @@ export class MetadataChanges<T = void> extends Changes<T> {
   protected mergeChanges(_before: T, after: T): T {
     return after;
   }
-  /** The worker returns the same coalesced facts as direct post-commit listeners. */
-  protected pendingMetadata(tx: StoreWrite): T[] {
-    return Array.from(
-      this.#pending.get(tx)?.values() ?? [],
-      ({ value }) => structuredClone(value),
-    );
-  }
   protected override changed(value: T, tx?: StoreWrite): void {
     if (!tx) return super.changed(value);
     const key = this.changeKey(value);

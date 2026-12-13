@@ -1,181 +1,29 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { OtkDb, StoreQueries, StoreWrite } from "@otk/store";
+import type { OtkDb } from "@otk/store";
 import { isSessionID } from "@otk/protocol";
 import type { InstanceRuntime } from "../instances.ts";
-import type {
-  SessionReferenceGeneration,
-  SessionReferenceUpgradeInput,
-} from "./session-reference-commands.ts";
 
 /** Boot-time transition, not a permission to infer ownership from a codec. */
 export type SessionReferenceUpgrade = Readonly<{
   owner: string;
   kind: string;
   run(store: OtkDb, owner: InstanceRuntime): void | Promise<void>;
-  runDurable?(ports: {
-    queries: StoreQueries;
-    authority: SessionReferenceGeneration;
-    write(input: SessionReferenceUpgradeInput): Promise<unknown>;
-  }, owner: InstanceRuntime): void | Promise<void>;
 }>;
-
-/** The startup lifetime is the authority the worker must recognize. */
-export function referenceUpgradeAuthority(
-  owner: InstanceRuntime,
-): SessionReferenceGeneration | undefined {
-  const { id, kind, upgradeOwner } = owner.descriptor;
-  if (
-    id !== "host" || upgradeOwner !== "host" ||
-    kind !== "opencode-v1" && kind !== "opencode-v2-server"
-  ) return;
-  const publication = owner.publication();
-  if (!publication.active()) return;
-  return { instanceID: "host", kind, generation: publication.generation };
-}
-
-export const v1ReferenceMarker = "opencode-v1-session-ids";
-
-export function sessionReferenceMarker(store: StoreQueries, name: string) {
-  return store.get(
-    "SELECT version FROM session_reference_upgrades WHERE name=?",
-    name,
-  );
-}
-
-export function sessionReferenceQueries(db: OtkDb["connection"]): StoreQueries {
-  return {
-    get: (sql, ...args) => db.prepare(sql).get(...args),
-    all: (sql, ...args) => db.prepare(sql).all(...args),
-  };
-}
-
-export type ReferenceConversion = (value: string, field: string) => string;
-type ReferenceLocation = (location: Record<string, unknown>) => boolean;
-
-export function visitLayoutReferences(
-  layout: Record<string, unknown>,
-  convert: ReferenceConversion,
-  location?: ReferenceLocation,
-  diagnose?: (field: string) => void,
-): boolean {
-  if (layout.projectLocations === undefined) return false;
-  if (!Array.isArray(layout.projectLocations)) {
-    diagnose?.("prefs.shellLayout.projectLocations");
-    return false;
-  }
-  let changed = false;
-  for (const [i, row] of layout.projectLocations.entries()) {
-    const field = `prefs.shellLayout.projectLocations[${i}].sessionID`;
-    if (!row || typeof row !== "object" || typeof row.sessionID !== "string") {
-      diagnose?.(field);
-      continue;
-    }
-    if (location && !location(row)) continue;
-    const next = convert(row.sessionID, field);
-    if (next !== row.sessionID) {
-      row.sessionID = next;
-      changed = true;
-    }
-  }
-  return changed;
-}
-
-function visitPermissionReference(
-  value: Record<string, unknown>,
-  field: string,
-  convert: ReferenceConversion,
-  diagnose?: (field: string) => void,
-) {
-  if (typeof value.sessionID !== "string") {
-    diagnose?.(`${field}.sessionID`);
-    return false;
-  }
-  const next = convert(value.sessionID, `${field}.sessionID`);
-  if (next === value.sessionID) return false;
-  value.sessionID = next;
-  return true;
-}
-
-export function sessionReferenceObject(raw: unknown) {
-  if (typeof raw !== "string") return;
-  let value: unknown;
-  try {
-    value = JSON.parse(raw);
-  } catch {
-    return;
-  }
-  if (value && typeof value === "object" && !Array.isArray(value)) {
-    return value as Record<string, unknown>;
-  }
-}
-
-/** Read the base rewrite's allowlist, without granting ownership to any ID. */
-export function collectSessionReferences(
-  store: StoreQueries,
-  collect: ReferenceConversion,
-  location?: ReferenceLocation,
-  includePermissionRequests = true,
-): void {
-  for (
-    const { id } of store.all(
-      "SELECT session AS id FROM task_sessions UNION SELECT session FROM session_seen UNION SELECT session FROM session_finishes UNION SELECT session FROM permission_auto UNION SELECT session FROM permission_activity UNION SELECT owner FROM permission_activity WHERE owner IS NOT NULL UNION SELECT session FROM permission_activity_family",
-    )
-  ) collect(String(id), "session-reference");
-  if (includePermissionRequests) {
-    for (
-      const { request } of store.all("SELECT request FROM permission_activity")
-    ) {
-      const value = sessionReferenceObject(request);
-      if (value) {
-        visitPermissionReference(value, "permission_activity.request", collect);
-      }
-    }
-  }
-  const layout = sessionReferenceObject(
-    store.get("SELECT value FROM prefs WHERE key='shellLayout'")?.value,
-  );
-  if (layout) visitLayoutReferences(layout, collect, location);
-}
 
 /** The historic unscoped reference tables describe the legacy host transition. */
 export function createOpencodeV1Upgrade(
   legacy: (value: string) => string,
 ): SessionReferenceUpgrade {
-  const upgrade = createSessionReferenceUpgrade(legacy);
   return {
     owner: "host",
     kind: "opencode-v1",
-    run: (store) => upgrade(store),
-    async runDurable({ queries, authority, write }, owner) {
-      if (sessionReferenceMarker(queries, v1ReferenceMarker)) return;
-      const publication = owner.publication();
-      if (
-        !publication.active() || publication.generation !== authority.generation
-      ) return;
-      await write({
-        owner: authority,
-        mapping: planOpencodeV1ReferenceMapping(queries, legacy),
-      });
-    },
+    run: createSessionReferenceUpgrade(legacy),
   };
-}
-
-export function planOpencodeV1ReferenceMapping(
-  queries: StoreQueries,
-  legacy: (value: string) => string,
-): readonly (readonly [string, string])[] {
-  const mappings = new Map<string, string>();
-  collectSessionReferences(queries, (id) => {
-    const target = legacy(id);
-    if (id !== target) mappings.set(id, target);
-    return id;
-  });
-  return [...mappings];
 }
 
 interface UpgradeOptions {
   /** Provider transitions cannot infer browser-side server ownership from native IDs. */
-  location?: ReferenceLocation;
+  location?(location: Record<string, unknown>): boolean;
   /** Independent native upgrades do not reuse the beta.1 marker. */
   name?: string;
   /** A proven provider transition must reject aliases, not merge identities. */
@@ -195,18 +43,19 @@ interface UpgradeOptions {
 export function createSessionReferenceUpgrade(
   legacy: (value: string) => string,
   options: UpgradeOptions = {},
-): (store: OtkDb, tx?: StoreWrite) => void {
+): (store: OtkDb) => void {
   const diagnose = options.diagnose ??
     ((field) =>
       console.warn(`Session ID upgrade: retained unconvertible ${field}`));
-  return (store, tx) => {
-    if (tx === undefined) store.transaction(rewrite);
-    else store.write(rewrite, tx);
-
-    function rewrite(): void {
+  return (store) =>
+    store.transaction(() => {
       const db = store.connection;
-      const name = options.name ?? v1ReferenceMarker;
-      if (sessionReferenceMarker(sessionReferenceQueries(db), name)) return;
+      const name = options.name ?? "opencode-v1-session-ids";
+      if (
+        db.prepare(
+          "SELECT version FROM session_reference_upgrades WHERE name=?",
+        ).get(name)
+      ) return;
       const conversions = new Map<string, string>();
       const sources = new Map<string, string>();
       const convert = (value: string, field: string): string => {
@@ -231,12 +80,20 @@ export function createSessionReferenceUpgrade(
         field: string,
         change: (value: Record<string, unknown>) => boolean,
       ): string => {
-        const value = sessionReferenceObject(raw);
-        if (!value) {
+        let value: unknown;
+        try {
+          value = JSON.parse(raw);
+        } catch {
           diagnose(field);
           return raw;
         }
-        return change(value) ? JSON.stringify(value) : raw;
+        if (!value || typeof value !== "object" || Array.isArray(value)) {
+          diagnose(field);
+          return raw;
+        }
+        return change(value as Record<string, unknown>)
+          ? JSON.stringify(value)
+          : raw;
       };
       // Stage validated memberships first: UNIQUE must never choose a surviving task.
       db.exec(
@@ -326,11 +183,16 @@ export function createSessionReferenceUpgrade(
         ).all()
       ) {
         const field = `permission_activity.request[${row.id}]`;
-        const request = json(
-          String(row.request),
-          field,
-          (value) => visitPermissionReference(value, field, convert, diagnose),
-        );
+        const request = json(String(row.request), field, (value) => {
+          if (typeof value.sessionID !== "string") {
+            diagnose(`${field}.sessionID`);
+            return false;
+          }
+          const next = convert(value.sessionID, `${field}.sessionID`);
+          if (next === value.sessionID) return false;
+          value.sessionID = next;
+          return true;
+        });
         activity.run(
           convert(String(row.session), "permission_activity.session"),
           row.owner === null
@@ -369,8 +231,32 @@ export function createSessionReferenceUpgrade(
         const value = json(
           String(layout.value),
           "prefs.shellLayout",
-          (value) =>
-            visitLayoutReferences(value, convert, options.location, diagnose),
+          (value) => {
+            if (value.projectLocations === undefined) return false;
+            if (!Array.isArray(value.projectLocations)) {
+              diagnose("prefs.shellLayout.projectLocations");
+              return false;
+            }
+            let changed = false;
+            for (const [i, location] of value.projectLocations.entries()) {
+              const field =
+                `prefs.shellLayout.projectLocations[${i}].sessionID`;
+              if (
+                !location || typeof location !== "object" ||
+                typeof location.sessionID !== "string"
+              ) {
+                diagnose(field);
+                continue;
+              }
+              if (options.location && !options.location(location)) continue;
+              const next = convert(location.sessionID, field);
+              if (next !== location.sessionID) {
+                location.sessionID = next;
+                changed = true;
+              }
+            }
+            return changed;
+          },
         );
         if (value !== layout.value) {
           db.prepare("UPDATE prefs SET value=? WHERE key='shellLayout'").run(
@@ -385,6 +271,5 @@ export function createSessionReferenceUpgrade(
         name,
         (options.now ?? Date.now)(),
       );
-    }
-  };
+    });
 }

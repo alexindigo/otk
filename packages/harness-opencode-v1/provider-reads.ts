@@ -12,7 +12,6 @@ import {
   type ProviderReadCodecs,
   type ProviderReadKinds,
   sessionListReadCodec,
-  sessionMetadataReadCodec,
 } from "@otk/harness";
 import { messagePrefetchCodec } from "./message-prefetch.ts";
 
@@ -31,7 +30,6 @@ export const opencodeV1ReadCodecs: ProviderReadCodecs = {
   "opcv1.message.prefetch": messagePrefetchCodec,
   "identity.batch": identityReadCodec,
   "sessions.list": sessionListReadCodec,
-  "sessions.metadata": sessionMetadataReadCodec,
   "message.clock": clockReadCodec,
   "history.list": arrayReadCodec(),
   "history.entries": arrayReadCodec(),

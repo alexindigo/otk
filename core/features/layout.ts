@@ -14,7 +14,6 @@ import { HarnessError } from "@otk/harness";
 import type { Prefs, StoreWrite } from "@otk/store";
 import type { RpcRegistry } from "../ws/registry.ts";
 import { localExecution, localWrite } from "../requests/policies.ts";
-import { acknowledgedPreferenceValue } from "../storage/preference-acks.ts";
 import { preferencesReceipt } from "./prefs.ts";
 import type { NavigationDefault } from "./navigation-default.ts";
 import { readExecution } from "../requests/policies.ts";
@@ -180,116 +179,72 @@ export function register(
   }
   const receipt = preferencesReceipt(prefs.options);
   rpc.register("layout.patch", {
-    execution: {
-      ...localExecution(() => ({ resource: "layout" }), receipt),
-      durable: "layout.patch",
-    },
+    execution: localExecution(() => ({ resource: "layout" }), receipt),
     params: parseLayoutPatch,
     handler: (ctx, { patch, revision, fields }) =>
-      ctx.execution?.localCommand
-        ? acknowledgedPreferenceValue(
-          ctx.execution.localCommand({
-            name: "layout.patch",
-            input: { params: { ...patch, expectedLayout: revision } },
-          }),
-          prefs.options.invalid,
-        )
-        : localWrite(
-          ctx,
-          (tx) =>
-            writeLayoutPatch(
-              prefs,
-              tx,
-              patch,
-              revision,
-              fields,
-              ctx.execution?.key,
-            ),
-          receipt,
-        ),
+      localWrite(
+        ctx,
+        (tx) =>
+          writeLayoutPatch(
+            prefs,
+            tx,
+            patch,
+            revision,
+            fields,
+            ctx.execution?.key,
+          ),
+        receipt,
+      ),
   });
   // Like locations, project disclosure is one keyed intent, not a stale map.
   rpc.register("layout.project", {
-    execution: {
-      ...localExecution(() => ({ resource: "layout" }), receipt),
-      durable: "layout.project",
-    },
+    execution: localExecution(() => ({ resource: "layout" }), receipt),
     params: parseProjectDisclosure,
     handler: (ctx, { revision, ...params }) =>
-      ctx.execution?.localCommand
-        ? acknowledgedPreferenceValue(
-          ctx.execution.localCommand({
-            name: "layout.project",
-            input: { params: { ...params, expectedLayout: revision } },
-          }),
-          prefs.options.invalid,
-        )
-        : localWrite(
-          ctx,
-          (tx) =>
-            writeProjectDisclosure(
-              prefs,
-              tx,
-              { ...params, revision },
-              ctx.execution?.key,
-            ),
-          receipt,
-        ),
+      localWrite(
+        ctx,
+        (tx) =>
+          writeProjectDisclosure(
+            prefs,
+            tx,
+            { ...params, revision },
+            ctx.execution?.key,
+          ),
+        receipt,
+      ),
   });
   rpc.register("layout.tree", {
-    execution: {
-      ...localExecution(() => ({ resource: "layout" }), receipt),
-      durable: "layout.tree",
-    },
+    execution: localExecution(() => ({ resource: "layout" }), receipt),
     params: parseTreeDisclosure,
     handler: (ctx, { revision, ...params }) =>
-      ctx.execution?.localCommand
-        ? acknowledgedPreferenceValue(
-          ctx.execution.localCommand({
-            name: "layout.tree",
-            input: { params: { ...params, expectedLayout: revision } },
-          }),
-          prefs.options.invalid,
-        )
-        : localWrite(
-          ctx,
-          (tx) =>
-            writeTreeDisclosure(
-              prefs,
-              tx,
-              { ...params, revision },
-              ctx.execution?.key,
-            ),
-          receipt,
-        ),
+      localWrite(
+        ctx,
+        (tx) =>
+          writeTreeDisclosure(
+            prefs,
+            tx,
+            { ...params, revision },
+            ctx.execution?.key,
+          ),
+        receipt,
+      ),
   });
   // A project-location intent merges at the same persisted layout owner. An old
   // browser snapshot must never replace another project's newer location.
   rpc.register("layout.location", {
-    execution: {
-      ...localExecution(
-        (location: { directory: string }) => ({
-          directory: location.directory,
-          resource: "layout",
-        }),
-        receipt,
-      ),
-      durable: "layout.location",
-    },
+    execution: localExecution(
+      (location: { directory: string }) => ({
+        directory: location.directory,
+        resource: "layout",
+      }),
+      receipt,
+    ),
     params: parseProjectLocation,
     handler: (ctx, location) =>
-      ctx.execution?.localCommand
-        ? acknowledgedPreferenceValue(
-          ctx.execution.localCommand({
-            name: "layout.location",
-            input: { params: location },
-          }),
-          prefs.options.invalid,
-        )
-        : localWrite(
-          ctx,
-          (tx) => writeProjectLocation(prefs, tx, location),
-          receipt,
-        ),
+      localWrite(
+        ctx,
+        (tx) => writeProjectLocation(prefs, tx, location),
+        receipt,
+      ),
   });
 }

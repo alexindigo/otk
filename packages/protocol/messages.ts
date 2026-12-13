@@ -4,10 +4,8 @@ import type { IndexEntry, IndexOp } from "./index.ts";
 import type { Preferences } from "./prefs.ts";
 import type { ShellLayoutCommits } from "./preferences/layout.ts";
 import type { InboxBaseline, InboxOp } from "./inbox.ts";
-import type { HydrationAttentionFrame } from "./hydration.ts";
 import type { CatalogChunk, CatalogPublication } from "./catalogs.ts";
 import type { AttachmentPolicy } from "./policies/attachments.ts";
-import type { HydrationSettings } from "./hydration-settings.ts";
 import type { ApprovalSnapshot } from "./approvals.ts";
 import type {
   ContentClock,
@@ -71,7 +69,6 @@ export type ClientFrame =
     t: "hello";
     protocol: number;
     view?: import("./view.ts").ViewLease;
-    hydration?: 1;
     transcriptResume?: true;
     socketHeartbeat?: true;
     inboxFlow?: true;
@@ -94,7 +91,6 @@ export type ServerFrame = ServerMessage & {
 };
 type ServerMessage =
   | RequestEvent
-  | HydrationAttentionFrame
   | import("./prompt-outbox.ts").OutboxFrame
   | import("./project-order.ts").ProjectOrderFrame
   | import("./programs.ts").ProgramsFrame
@@ -107,14 +103,12 @@ type ServerMessage =
   | {
     t: "welcome";
     protocol: number;
-    hydration?: 1;
     /** This peer acknowledges each installed view after publishing its baselines. */
     viewAcknowledgements?: true;
     transcriptResume?: true;
     transcriptReadOutcomes?: true;
     inboxFlow?: true;
     messages: MessagePolicy;
-    hydrationSettings?: HydrationSettings;
     attachments?: AttachmentPolicy & { uploadbytes: number };
     roster?: HarnessRoster;
     requests: {

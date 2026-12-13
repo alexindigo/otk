@@ -3,16 +3,16 @@ import type { RequestRecord } from "@otk/store";
 import type { RpcContext, SessionTarget } from "../ws/registry.ts";
 
 /** A pre-dispatch retry also retains a previously selected instance. */
-export async function pinTarget(
+export function pinTarget(
   ctx: RpcContext,
   select: () => SessionTarget,
-): Promise<SessionTarget> {
+): SessionTarget {
   if (ctx.execution?.instanceID) {
     return ctx.instanceTarget(ctx.execution.instanceID);
   }
   const target = select();
   if (target.sessionAdmission) {
-    await ctx.execution?.pinInstance?.(target.sessionAdmission.instanceID);
+    ctx.execution?.pinInstance?.(target.sessionAdmission.instanceID);
   }
   return target;
 }

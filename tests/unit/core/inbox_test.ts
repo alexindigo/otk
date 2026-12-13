@@ -7,6 +7,7 @@ import {
   OtkDb,
   programsMigrations,
   ProgramStore,
+  ProjectOrderStore,
   Projects,
   projectsMigrations,
   ProjectTemplates,
@@ -16,10 +17,11 @@ import {
   Tasks,
   tasksMigrations,
 } from "@otk/store";
-import type { HydrationScope, IndexEntry, ServerFrame } from "@otk/protocol";
+import type { Harness } from "@otk/harness";
+import type { IndexEntry, ServerFrame } from "@otk/protocol";
 import { InboxFeature } from "../../../core/features/inbox.ts";
-import { RequestAttention } from "../../../core/features/request-attention.ts";
 import { IndexStore } from "../../../core/index/store.ts";
+import { RpcRegistry } from "../../../core/ws/registry.ts";
 import { fixture } from "../../support/config.ts";
 import { ManualClock } from "../../support/manual-clock.ts";
 
@@ -75,386 +77,6 @@ test("An Inbox view publishes summary suffixes only after its baseline", async (
     assertEquals(summaries[0].from, baseline.summaryRevision);
   } finally {
     view.close?.();
-    feature.close();
-    db.close();
-  }
-});
-
-test("Scoped Inbox pages pin all three cuts during a sliced capture", async () => {
-  const db = new OtkDb(await fixture(), [
-    projectsMigrations,
-    tasksMigrations,
-    seenMigrations,
-    finishesMigrations,
-    projectTemplatesMigrations,
-  ], { busyms: 5000 });
-  const stores = {
-    projects: new Projects(db),
-    tasks: new Tasks(db),
-    seen: new Seen(db),
-    finishes: new Finishes(db),
-    templates: new ProjectTemplates(db),
-  };
-  const feature = new InboxFeature(
-    stores,
-    new IndexStore(),
-    "alice",
-    () => Promise.resolve([]),
-    undefined,
-    1,
-  );
-  const turns = new Set<() => void>();
-  const step = () => {
-    const next = turns.values().next();
-    assert(!next.done, "Expected a scheduled hydration turn");
-    turns.delete(next.value);
-    next.value();
-  };
-  const drain = () => {
-    while (turns.size) step();
-  };
-  feature.configureHydration({
-    inventoryComplete: () => true,
-    schedule: (run) => {
-      turns.add(run);
-      return () => {
-        turns.delete(run);
-      };
-    },
-  });
-  const frames: ServerFrame[] = [];
-  feature.listen((frame) => frames.push(frame));
-  let indexRevision = 21;
-  const scope = { kind: "projectTasks", project: "/p" } as const;
-  const currentIndex = () => indexRevision;
-  const check = (validator?: string) =>
-    feature.checkHydration(
-      { scopes: [{ scope, validator }] },
-      undefined,
-      currentIndex,
-    );
-  try {
-    stores.projects.add("alice", scope.project);
-    const first = stores.tasks.create(scope.project, "First", []);
-    const second = stores.tasks.create(scope.project, "Second", []);
-    feature.summaries.locationForms({ "/other": 1 });
-    const warm = check();
-    step();
-    assertEquals((await warm).results, [{ scope, kind: "unconfirmed" }]);
-    drain();
-
-    const inbox = frames.findLast((frame) => frame.t === "inbox.patch");
-    const summary = frames.findLast((frame) => frame.t === "inbox.summaries");
-    assert(inbox && summary);
-    assert(inbox.revision > 0 && summary.revision > 0);
-    const originalCut = {
-      inbox: { generation: inbox.generation, revision: inbox.revision },
-      indexRevision,
-      summary: summary.revision,
-    };
-
-    const pending = check();
-    step();
-    await Promise.resolve();
-    assertEquals(turns.size, 1, "The second row is waiting for capture");
-    indexRevision++;
-    const published = Promise.withResolvers<
-      Extract<ServerFrame, { t: "inbox.summaries" }>
-    >();
-    const stop = feature.listen((frame) => {
-      if (frame.t === "inbox.summaries") published.resolve(frame);
-    });
-    feature.summaries.locationForms({ "/other": 2 });
-    const laterSummary = await published.promise;
-    stop();
-    assertEquals(laterSummary.from, summary.revision);
-    assert(laterSummary.revision > originalCut.summary);
-    assertEquals(laterSummary.generation, originalCut.inbox.generation);
-    drain();
-    const result = (await pending).results[0];
-    assert(result.kind === "changed");
-    assertEquals(result.page.rows.map(({ id }) => id), [first.id, second.id]);
-    assertEquals(result.page.asOf, originalCut);
-
-    const recheck = check(result.page.validator);
-    step();
-    assertEquals((await recheck).results, [{ scope, kind: "unchanged" }]);
-    const refreshed = check();
-    step();
-    await Promise.resolve();
-    drain();
-    const latest = (await refreshed).results[0];
-    assert(latest.kind === "changed");
-    assertEquals(latest.page.asOf.summary, laterSummary.revision);
-    assertEquals(latest.page.validator, result.page.validator);
-    assertEquals(latest.page.rows, result.page.rows);
-    assertEquals(feature.headAncestors("not-admitted", currentIndex).asOf, {
-      inbox: latest.page.asOf.inbox,
-      indexRevision,
-    });
-  } finally {
-    feature.close();
-    db.close();
-  }
-});
-
-test("Scoped Inbox attention joins fresh human asks and committed finish times once", async () => {
-  const db = new OtkDb(await fixture(), [
-    projectsMigrations,
-    tasksMigrations,
-    seenMigrations,
-    finishesMigrations,
-    projectTemplatesMigrations,
-  ], { busyms: 5000 });
-  const stores = {
-    projects: new Projects(db),
-    tasks: new Tasks(db),
-    seen: new Seen(db),
-    finishes: new Finishes(db),
-    templates: new ProjectTemplates(db),
-  };
-  const index = new IndexStore();
-  const feature = new InboxFeature(
-    stores,
-    index,
-    "alice",
-    () => Promise.resolve([]),
-  );
-  const metadata = (id: string): IndexEntry => ({
-    id,
-    projectID: "native",
-    directory: "/p",
-    title: id,
-    timeCreated: 1,
-    timeUpdated: 1_000,
-    archived: false,
-    status: "idle",
-    attention: {
-      permissions: 1,
-      questions: 1,
-      childPermissions: 0,
-      childQuestions: 0,
-    },
-    digest: { state: "digesting", revision: 0, turns: {} },
-  });
-  const request = { keys: ["input"], fresh: true };
-  const approvalEnabled = (id: string) => id === "auto";
-  const attention = new RequestAttention(
-    index,
-    (id) => approvalEnabled(id) ? [] : false,
-    {
-      approvalEnabled,
-      sessionForms: () => [
-        { sessionID: "form", id: "input" },
-        { sessionID: "ask", id: "input", presentation: "question" },
-      ],
-      transcriptFinish: (id, after) => feature.transcriptFinish(id, after),
-    },
-  );
-  try {
-    stores.finishes.observe("tie", 20);
-    stores.finishes.observe("seen", 25);
-    stores.finishes.observe("deleted", 26);
-    stores.finishes.observe("updated", 19);
-    stores.seen.acknowledge("alice", "seen", 25);
-    index.upsert(metadata("deleted"));
-    index.applyDigest({
-      id: "deleted",
-      revision: 1,
-      summary: { state: "ready", revision: 1 },
-      turns: { upsert: {}, remove: [] },
-      deleted: { at: 27, how: "provider" },
-    });
-    index.upsert({
-      ...metadata("ask"),
-      activity: { permissions: request, inputs: request },
-    });
-    index.upsert({ ...metadata("auto"), activity: { permissions: request } });
-    index.upsert({ ...metadata("form"), activity: { inputs: request } });
-    index.upsert({
-      ...metadata("stale"),
-      activityAuthority: "stale",
-      activity: { inputs: request },
-    });
-    feature.approvalAttention(
-      (id, keys) => id === "auto" ? [] : keys,
-      () => () => {},
-      () => attention.pendingIDs(),
-    );
-    feature.configureHydration({
-      inventoryComplete: () => false,
-      attention,
-    });
-    stores.finishes.observe("updated", 30);
-    stores.finishes.observe("ask", 31);
-    const view = (attentionWatermark?: number) => ({
-      epoch: 7,
-      crumbs: [],
-      rows: [],
-      attentionWatermark,
-    });
-    const read = (mark?: number) => feature.openHydration!(() => view(mark));
-    const first = read();
-    assertEquals(first.initialFrame!(), {
-      t: "hydration.attention",
-      sessions: [
-        { sessionID: "ask", kinds: ["permission", "question"] },
-        { sessionID: "form", kinds: ["form"] },
-      ],
-    });
-    assertEquals(first.snapshot, undefined);
-    assertEquals(read(20).initialFrame!(), {
-      t: "hydration.attention",
-      sessions: [
-        { sessionID: "ask", kinds: ["permission", "question", "finished"] },
-        { sessionID: "form", kinds: ["form"] },
-        { sessionID: "updated", kinds: ["finished"] },
-      ],
-    });
-  } finally {
-    attention.close();
-    feature.close();
-    db.close();
-  }
-});
-
-test("Inbox hydration projects owner metadata and fences incomplete inventory", async () => {
-  const db = new OtkDb(await fixture(), [
-    projectsMigrations,
-    tasksMigrations,
-    seenMigrations,
-    finishesMigrations,
-    projectTemplatesMigrations,
-    programsMigrations,
-  ], { busyms: 5000 });
-  const stores = {
-    projects: new Projects(db),
-    tasks: new Tasks(db),
-    seen: new Seen(db),
-    finishes: new Finishes(db),
-    templates: new ProjectTemplates(db),
-    programs: new ProgramStore(db),
-  };
-  const index = new IndexStore();
-  const feature = new InboxFeature(
-    stores,
-    index,
-    "alice",
-    () => Promise.resolve(["/discovered"]),
-  );
-  let complete = false;
-  const turns = new Set<() => void>();
-  feature.configureHydration({
-    inventoryComplete: () => complete,
-    schedule: (step) => {
-      turns.add(step);
-      return () => {
-        turns.delete(step);
-      };
-    },
-  });
-  const runTurns = () => {
-    for (const step of turns) {
-      turns.delete(step);
-      step();
-    }
-  };
-  const read = (scopes: { scope: HydrationScope; validator?: string }[]) => {
-    const result = feature.checkHydration({ scopes }, undefined, () => 42);
-    runTurns();
-    return result;
-  };
-  try {
-    await Promise.resolve();
-    stores.projects.add("alice", "/p");
-    const projectID = feature.projectOrder.store.alias("alice", "/p")!;
-    const program = feature.programs!.create("alice", {
-      name: "Workspace",
-      projects: [projectID],
-    });
-    const task = stores.tasks.create("/p", "Task", ["root"]);
-    const metadata = {
-      id: "root",
-      projectID: "native",
-      directory: "/p",
-      title: "Root",
-      timeCreated: 1,
-      timeUpdated: 2,
-      archived: false,
-      status: "idle" as const,
-      attention: {
-        permissions: 0,
-        questions: 0,
-        childPermissions: 0,
-        childQuestions: 0,
-      },
-    };
-    index.upsertMetadata(metadata);
-    index.upsertMetadata({
-      ...metadata,
-      id: "child",
-      parentID: "root",
-      directory: "/discovered",
-      timeUpdated: 3,
-    });
-    const scopes: HydrationScope[] = [
-      { kind: "programsAndProjects" },
-      { kind: "projectTasks", project: "/p" },
-      { kind: "tasksPage", project: "/p", size: 1 },
-      { kind: "taskSessions", task: task.id },
-      { kind: "recentSessions", project: "/discovered", n: 1 },
-    ];
-    const missing = {
-      scope: { kind: "projectTasks", project: "/missing" },
-    } as const;
-    assertEquals((await read([missing])).results[0].kind, "unconfirmed");
-    complete = true;
-    const requests = scopes.map((scope) => ({ scope }));
-    assertEquals(
-      (await read(requests)).results.map(({ kind }) => kind),
-      scopes.map(() => "unconfirmed"),
-    );
-    const results = (await read(requests)).results;
-    const pages = results.flatMap((result) =>
-      result.kind === "changed" ? [result.page] : []
-    );
-    assertEquals(pages.map((page) => page.rows.map(({ id }) => id)), [
-      [program, "/discovered", "/p"],
-      [task.id],
-      [task.id],
-      ["child", "root"],
-      ["child", task.id],
-    ]);
-    const project = pages[0].rows.find((row) => row.id === "/p");
-    if (project?.kind !== "project") throw new Error("Expected project");
-    assertEquals(project.value.membership?.program, program);
-    assertEquals(pages[4].asOf.indexRevision, 42);
-    const session = pages[4].rows[0];
-    if (session.kind !== "session") {
-      throw new Error("Expected body-free session");
-    }
-    assertEquals(session.value.session.hierarchy?.taskID, task.id);
-    assertEquals("digest" in session.value.session, false);
-    assertEquals((await read([missing])).results[0].kind, "gone");
-    const verified = pages.map(({ scope, validator }) => ({
-      scope,
-      validator,
-    }));
-    assertEquals(
-      (await read(verified)).results.map(({ kind }) => kind),
-      scopes.map(() => "unchanged"),
-    );
-    stores.tasks.sessions(task.id, []);
-    const changed = (await read([verified[3], verified[4]])).results;
-    assertEquals(
-      changed.map((result) =>
-        result.kind === "changed"
-          ? result.page.rows.map(({ id }) => id)
-          : result.kind
-      ),
-      [[], ["child"]],
-    );
-  } finally {
     feature.close();
     db.close();
   }
@@ -744,6 +366,143 @@ test("metadata eviction preserves membership in every task, including out-of-win
     assertEquals(frames.length, 0);
     stop();
   } finally {
+    feature.close();
+    db.close();
+  }
+});
+
+test("project rank commits before a reset row enters the aggregate index", async () => {
+  const db = new OtkDb(await fixture(), [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+  ], { busyms: 5000 });
+  const order = new ProjectOrderStore(db);
+  const stores = {
+    projects: new Projects(db),
+    order,
+    tasks: new Tasks(db),
+    seen: new Seen(db),
+    finishes: new Finishes(db),
+    templates: new ProjectTemplates(db),
+  };
+  const index = new IndexStore();
+  const row = {
+    id: "tstv1-rank-fence",
+    directory: "/rank-before-index",
+    projectID: "project",
+    title: "row",
+    archived: false,
+    status: "idle" as const,
+    timeCreated: 1,
+    timeUpdated: 2,
+    attention: {
+      permissions: 0,
+      questions: 0,
+      childPermissions: 0,
+      childQuestions: 0,
+    },
+  };
+  const next = {
+    ...row,
+    id: "tstv1-rank-fence-next",
+    directory: "/a-rank-before-index",
+  };
+  const feature = new InboxFeature(
+    stores,
+    index,
+    "local",
+    () => Promise.resolve([]),
+  );
+  let sawRankAtPublication: boolean | undefined;
+  const stop = index.listen((frame) => {
+    const containsRow = frame.t === "index.snapshot"
+      ? frame.entries.some(({ id }) => id === row.id)
+      : frame.t === "index.patch" &&
+        frame.ops.some((op) => op.op === "upsert" && op.entry.id === row.id);
+    if (containsRow) {
+      sawRankAtPublication = order.list("local").some(({ directories }) =>
+        directories.includes(row.directory)
+      );
+    }
+  });
+  try {
+    index.reset([row, next]);
+    assertEquals(
+      sawRankAtPublication,
+      true,
+      "the first index event carrying the row must see its rank committed",
+    );
+    assertEquals(
+      order.list("local").map(({ root }) => root).sort(),
+      [next.directory, row.directory],
+    );
+    assertEquals(index.snapshotEntry(row.id)?.directory, row.directory);
+  } finally {
+    stop();
+    feature.close();
+    db.close();
+  }
+});
+
+test("first saved project has committed rank before Inbox patch and baseline publication", async () => {
+  const path = "/first-saved-project";
+  const db = new OtkDb(await fixture(), [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+  ], { busyms: 5000 });
+  const order = new ProjectOrderStore(db);
+  const stores = {
+    projects: new Projects(db),
+    order,
+    tasks: new Tasks(db),
+    seen: new Seen(db),
+    finishes: new Finishes(db),
+    templates: new ProjectTemplates(db),
+  };
+  const feature = new InboxFeature(
+    stores,
+    new IndexStore(),
+    "local",
+    () => Promise.resolve([]),
+  );
+  const patchRanks: (string | undefined)[] = [];
+  const stop = feature.listen((frame) => {
+    if (
+      frame.t === "inbox.patch" &&
+      frame.ops.some((op) =>
+        op.op === "project.upsert" && op.project.directory === path
+      )
+    ) patchRanks.push(order.alias("local", path));
+  });
+  try {
+    const rpc = new RpcRegistry({} as Harness, db);
+    feature.register(rpc);
+    await rpc.dispatch("projects.inactive", {
+      directory: path,
+      inactive: true,
+    });
+    const saved = stores.projects.find("local", path);
+    const rank = order.alias("local", path);
+    assert(saved?.inactive);
+    assert(rank);
+    const { inbox } = await feature.baseline();
+    assertEquals(
+      inbox.projects.find((project) => project.directory === path),
+      saved,
+    );
+    assertEquals(
+      feature.get().projects.find((project) => project.directory === path),
+      saved,
+    );
+    assertEquals(patchRanks, [rank]);
+  } finally {
+    stop();
     feature.close();
     db.close();
   }

@@ -23,14 +23,12 @@ import type {
   ContentOp,
   HarnessInstance,
   HarnessState,
-  HydrationSettings,
   IndexEntry,
   MessagePolicy,
   Preferences,
   ProgramsFrame,
   ProjectOrderFrame,
   RequestControl,
-  RequestEvent,
   RequestRef,
   ServerFrame,
   TranscriptInvalidation,
@@ -46,7 +44,6 @@ import type { SectionObserver } from "../diagnostics.ts";
 import type {
   RequestCoordinator,
   RequestRecipient,
-  RequestResultContext,
 } from "../requests/coordinator.ts";
 import { startupFramePhase, type StartupPhase } from "../startup-phases.ts";
 import { ExecutionFailure, publicFailure } from "../requests/failures.ts";
@@ -64,15 +61,13 @@ interface Connection {
   inbox: InboxDelivery;
   welcomed: boolean;
   principal: string;
-  hydration?: 1;
   transcriptResume?: true;
-  rosterFramesReleased?: true;
   orderRevision?: number;
   programsRevision?: number;
   sessions: Set<string>;
   view: ViewLease;
   index: IndexView;
-  sources: FrameSource[];
+  sources: readonly FrameSource[];
   close(): void;
 }
 export interface FrameSource {
@@ -102,15 +97,9 @@ export interface FrameSource {
     id: string,
     entries: () => ReadonlySet<string>,
   ): FrameSource;
-  /** A configured alternate socket projection, selected only after hello. */
-  openHydration?(view: () => ViewLease): FrameSource;
   keys?(view: ViewLease): readonly string[];
   project?(entry: IndexEntry, view: ViewLease): IndexEntry;
   snapshot?(signal?: AbortSignal): ServerFrame | Promise<ServerFrame>;
-  /** One synchronous frame on negotiated scoped hello, before snapshots. */
-  initialFrame?(): ServerFrame;
-  /** Scoped view demand after its synchronous initial frame; publishes via owners. */
-  prepareView?(signal: AbortSignal): Promise<void>;
   inboxSnapshot?(
     signal: AbortSignal,
     publish: (wire: InboxWire) => void,
@@ -127,7 +116,6 @@ export interface ConnectionRequests {
   requested?: () => void;
   phase?: StartupPhase;
   attachments?: import("@otk/protocol").AttachmentPolicy;
-  hydrationSettings?: HydrationSettings;
   projectOrder?: {
     readonly revision: number;
     frame(user: string): ProjectOrderFrame;
@@ -212,7 +200,7 @@ export class Connections {
       }
       for (const source of sources) {
         source.connection?.(this.harnessState);
-        if (source.open || source.openHydration) continue;
+        if (source.open) continue;
         this.#stops.push(source.listen((frame) => {
           if (frame.t === "forms.pending" || frame.t === "approvals") {
             this.requests.coordinator.transcriptFactsChanged();
@@ -241,10 +229,7 @@ export class Connections {
     }
   }
   #flushProjectFrames(connection: Connection): void {
-    if (
-      !connection.welcomed || !connection.open() ||
-      (connection.hydration === 1 && !connection.rosterFramesReleased)
-    ) {
+    if (!connection.welcomed || !connection.open()) {
       return;
     }
     const prepare = <T extends ProjectOrderFrame | ProgramsFrame>(
@@ -284,24 +269,7 @@ export class Connections {
       this.#flushProjectFrames(connection);
     }
   }
-  #sendRequestEvent(
-    connection: Connection,
-    event: RequestEvent,
-    context?: RequestResultContext,
-  ): void {
-    const releaseRoster = connection.hydration === 1 &&
-      !connection.rosterFramesReleased &&
-      context?.resultFor("hydration.check")?.results.some(({ scope, kind }) =>
-          scope.kind === "programsAndProjects" &&
-          (kind === "changed" || kind === "unchanged" || kind === "unconfirmed")
-        ) === true;
-    this.#send(connection, event, releaseRoster);
-  }
-  #send(
-    connection: Connection,
-    frame: ServerFrame,
-    releaseRoster = false,
-  ): void {
+  #send(connection: Connection, frame: ServerFrame): void {
     if (
       this.#connections.has(connection) &&
       connection.open()
@@ -322,11 +290,6 @@ export class Connections {
         connection.orderRevision = frame.revision;
       } else if (frame.t === "programs") {
         connection.programsRevision = frame.revision;
-      }
-      if (releaseRoster) {
-        // The correlated answer has been sent; release the current authority.
-        connection.rosterFramesReleased = true;
-        this.#flushProjectFrames(connection);
       }
     }
   }
@@ -538,14 +501,9 @@ export class Connections {
         dispose();
       }
     };
-    const recoverInbox = () => {
-      // Scoped peers have no Inbox baseline to cover the dropped suffix.
-      if (c.hydration === 1) retire("Inbox delivery overflow");
-      else void snapshots(true);
-    };
     const inbox = new InboxDelivery({
       wake: () => c.outbox.bulkAvailable(),
-      rebaseline: recoverInbox,
+      rebaseline: () => void snapshots(true),
       watchCredit: () => {
         const timer = setTimeout(
           () => retire("Inbox credit unavailable"),
@@ -582,11 +540,7 @@ export class Connections {
     c.index = new IndexView(
       this.index,
       () => c.view,
-      (view) =>
-        this.sources.flatMap((source, i) =>
-          (source.openHydration && c.hydration === 1 ? c.sources[i] : source)
-            ?.keys?.(view) ?? []
-        ),
+      (view) => this.sources.flatMap((source) => source.keys?.(view) ?? []),
       (frame, rows) => {
         this.#send(c, frame);
         for (const source of c.sources) source.entriesChanged?.(rows);
@@ -599,33 +553,25 @@ export class Connections {
     );
     releases.add(() => c.index.close());
     const socketID = crypto.randomUUID();
-    const scopedSources = new Set<FrameSource>();
-    const bindSource = (n: number, source: FrameSource) => {
-      c.sources[n] = source;
+    const leaseView = () => c.view;
+    const entries = () => c.index.ids();
+    c.sources = this.sources.map((source) =>
+      source.open?.(leaseView, socketID, entries) ?? source
+    );
+    for (let n = 0; n < c.sources.length; n++) {
+      if (!this.sources[n].open) continue;
+      const source = c.sources[n];
       releases.add(source.listen((frame) => {
         if (!c.welcomed) return;
         c.index.refresh();
         this.#send(c, { ...frame, epoch: c.view.epoch });
       }));
       if (source.close) releases.add(() => source.close!());
-    };
-    const leaseView = () => c.view;
-    const entries = () => c.index.ids();
-    for (const [n, source] of this.sources.entries()) {
-      c.sources[n] = source;
-      if (source.openHydration || !source.open) continue;
-      bindSource(n, source.open(leaseView, socketID, entries));
     }
-    let viewPreparation: AbortController | undefined;
-    const snapshots = async (onlyInbox = false, { hello = false } = {}) => {
+    const snapshots = async (onlyInbox = false) => {
       const epoch = c.view.epoch;
-      const preparation = !onlyInbox && scopedSources.size
-        ? new AbortController()
-        : undefined;
-      if (!onlyInbox) viewPreparation = preparation;
       const current = () =>
-        !controller.signal.aborted && !preparation?.signal.aborted &&
-        c.view.epoch === epoch;
+        !controller.signal.aborted && c.view.epoch === epoch;
       let stagedLegacy = false, legacySent = false, othersInstalled = false;
       const ready = () => {
         if (
@@ -648,14 +594,6 @@ export class Connections {
         );
       };
       try {
-        if (hello) {
-          for (const source of scopedSources) {
-            if (!source.initialFrame) continue;
-            const frame = source.initialFrame();
-            if (!current()) return;
-            this.#send(c, { ...frame, epoch });
-          }
-        }
         for (const source of c.sources) {
           if (source.inboxSnapshot) {
             await source.inboxSnapshot(controller.signal, (wire) => {
@@ -670,16 +608,6 @@ export class Connections {
           if (frame.t === "inbox.snapshot") {
             offer([JSON.stringify({ ...frame, epoch })]);
           } else this.#send(c, { ...frame, epoch });
-        }
-        if (preparation) {
-          for (const source of scopedSources) {
-            if (!current()) return;
-            if (source.prepareView) {
-              await source.prepareView(preparation.signal);
-            }
-          }
-          if (!current()) return;
-          this.index.flush();
         }
         othersInstalled = true;
         ready();
@@ -706,12 +634,8 @@ export class Connections {
     };
     const lease = {
       id: socketID,
-      get hydration() {
-        return c.hydration;
-      },
       view: leaseView,
       entries,
-      indexRevision: () => c.index.revision,
       signal: controller.signal,
       firstPage(sessionID: string) {
         const generation = selectionGeneration;
@@ -731,7 +655,7 @@ export class Connections {
       publish: (frame: ServerFrame) => this.#send(c, frame),
     };
     const recipient: RequestRecipient = {
-      send: (event, context) => this.#sendRequestEvent(c, event, context),
+      send: (event) => this.#send(c, event),
       lease,
     };
     let principal = "", welcoming = false;
@@ -759,7 +683,6 @@ export class Connections {
       clearTimeout(silenceDeadline);
       clearInterval(ping);
       controller.abort();
-      viewPreparation?.abort();
       this.requests.coordinator.detach(recipient);
       const errors: unknown[] = [];
       for (const release of releases) {
@@ -827,37 +750,21 @@ export class Connections {
           principal = c.principal = this.requests.identity();
           const identity = await requestFingerprint(`principal:${principal}`);
           if (!this.#connections.has(c)) return;
-          const reads = this.rpc.context.sessionReads;
-          const scopedHydration = frame.hydration === 1 &&
-            reads.supportsMetadataCoverage();
-          for (const [n, source] of this.sources.entries()) {
-            if (!source.openHydration) continue;
-            if (scopedHydration) {
-              const scoped = source.openHydration(leaseView);
-              bindSource(n, scoped);
-              scopedSources.add(scoped);
-              c.hydration = 1;
-            } else if (source.open) {
-              bindSource(n, source.open(leaseView, socketID, entries));
-            }
-          }
           this.requests.requested?.();
           selectionGeneration++;
           changed();
           this.index.flush();
           c.welcomed = true;
           clearTimeout(helloDeadline);
-          const registry = reads.instances;
+          const registry = this.rpc.context.sessionReads.instances;
           this.#send(c, {
             t: "welcome",
             protocol: PROTOCOL_VERSION,
             viewAcknowledgements: true,
             transcriptReadOutcomes: true,
-            ...(c.hydration ? { hydration: c.hydration } : {}),
             ...(inbox.credited ? { inboxFlow: true } : {}),
             ...(c.transcriptResume ? { transcriptResume: true } : {}),
             messages: this.messages,
-            hydrationSettings: this.requests.hydrationSettings,
             ...(registry
               ? {
                 roster: {
@@ -903,7 +810,7 @@ export class Connections {
           this.#send(c, this.#harnessFrame());
           c.index.snapshot();
           this.#send(c, this.#prefsFrame());
-          await snapshots(false, { hello: true });
+          await snapshots();
           return;
         }
         if (frame.t === "pong") return;
@@ -953,8 +860,6 @@ export class Connections {
           const next = viewLease(raw);
           this.requests.requested?.();
           if (next.epoch <= c.view.epoch) return;
-          // The keyed owner may replay startup misses after prepareView settles.
-          viewPreparation?.abort();
           this.index.flush();
           if (next.selected !== c.view.selected) {
             selectionGeneration++;

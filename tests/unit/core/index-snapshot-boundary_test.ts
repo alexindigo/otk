@@ -10,7 +10,6 @@ import {
   canonicalRequest,
   INBOX_PACKET_BYTES,
   isInboxBulk,
-  parseHydrationCheck,
   PROTOCOL_VERSION,
   requestFingerprint,
   type RequestRef,
@@ -21,12 +20,6 @@ import {
 } from "@otk/protocol";
 import { OtkDb, Prefs, prefsMigrations, requestsMigrations } from "@otk/store";
 import { requestServices } from "../../support/core-request-services.ts";
-import {
-  hydrationGroupKey,
-  type HydrationRecord,
-  InboxHydration,
-} from "../../../core/features/inbox-hydration.ts";
-import { readExecution } from "../../../core/requests/policies.ts";
 import type {
   ConnectionRequests,
   FrameSource,
@@ -58,22 +51,15 @@ const metadata: SessionMetadata = {
   },
 };
 
-type MetadataReader = Pick<
-  Harness["core"],
-  "metadataCoverage" | "listSessionMetadata"
->;
-
 async function connectionFixture(
   sources: readonly FrameSource[] = [],
   transport: Partial<ConnectionRequests> = {},
-  coverage: MetadataReader = {},
 ) {
   const db = new OtkDb(await fixture(), [prefsMigrations, requestsMigrations], {
     busyms: 5000,
   });
   const backend: Harness = {
     core: {
-      ...coverage,
       kind: "test",
       version: "1",
       start: () => Promise.resolve(),
@@ -322,8 +308,6 @@ test("the legacy socket paces Inbox against bufferedAmount without moving view r
   }
 });
 
-const retainedScope = { kind: "projectTasks", project: "/p" } as const;
-
 function overflowInbox() {
   let revision = 0, discovered: string[] = [];
   const generation = "overflow-fixture";
@@ -335,7 +319,6 @@ function overflowInbox() {
   const version = () => ({ generation, revision });
   const source: FrameSource = {
     listen,
-    openHydration: () => ({ listen }),
     open: (view) => ({
       listen,
       inboxSnapshot: (_signal, publish) => {
@@ -392,126 +375,6 @@ async function overflowHeldBulk(
   return `/overflow/5/${payload}`;
 }
 
-async function checkRetainedScope(
-  peer: ReturnType<typeof attachPeer>,
-  clientID: string,
-  validator?: string,
-) {
-  const welcome = await peer.waitFrame((frame) => frame.t === "welcome");
-  assert(welcome.t === "welcome");
-  assertEquals(welcome.hydration, 1);
-  const ref = {
-    id: crypto.randomUUID(),
-    key: crypto.randomUUID(),
-    clientID,
-    window: welcome.requests.window.id,
-  };
-  await peer.send({
-    t: "request",
-    ref,
-    method: "hydration.check",
-    params: { scopes: [{ scope: retainedScope, validator }] },
-  });
-  const reply = await peer.waitFrame((frame) =>
-    (frame.t === "request.result" || frame.t === "request.rejected") &&
-    frame.ref.key === ref.key
-  );
-  assert(
-    reply.t === "request.result" && reply.outcome.ok,
-    JSON.stringify(reply),
-  );
-  await peer.send({ t: "request.received", refs: [{ ref, seq: reply.seq }] });
-  return (reply.outcome.result as RpcResult<"hydration.check">).results[0];
-}
-
-test("scoped Inbox overflow retires the socket and reattachment checks the retained validator without a baseline", async () => {
-  const inbox = overflowInbox();
-  const f = await connectionFixture([inbox.source], {}, {
-    metadataCoverage: true,
-    listSessionMetadata: () =>
-      Promise.resolve({ rows: [], coverage: "proven" }),
-  });
-  const task = {
-    id: "kept",
-    directory: "/p",
-    name: "Kept",
-    order: 0,
-    sessions: [],
-  };
-  const row: HydrationRecord = {
-    kind: "task",
-    id: task.id,
-    instance: null,
-    updatedAt: 1,
-    value: { task },
-    memberships: [{ group: hydrationGroupKey(retainedScope), orderKey: "1" }],
-  };
-  const turns = new Set<() => void>();
-  let reads = 0;
-  const hydration = new InboxHydration({
-    rows: () => [row].values(),
-    record: () => {
-      reads++;
-      return row;
-    },
-    authority: () => "current",
-    cut: () => ({
-      inbox: inbox.version(),
-      indexRevision: f.index.rev,
-      summary: 0,
-    }),
-    schedule: (step) => {
-      turns.add(step);
-      return () => turns.delete(step);
-    },
-    sliceRows: 8,
-  });
-  const hello = { t: "hello", protocol: PROTOCOL_VERSION, hydration: 1 };
-  const clientID = crypto.randomUUID();
-  try {
-    f.rpc.register("hydration.check", {
-      execution: readExecution(() => ({ resource: "inbox-hydration" })),
-      params: parseHydrationCheck,
-      handler: (ctx, params) => hydration.check(params, ctx.execution?.signal),
-    });
-    await f.send(hello);
-    assertEquals(await checkRetainedScope(f, clientID), {
-      kind: "unconfirmed",
-      scope: retainedScope,
-    });
-    for (const turn of turns) {
-      turns.delete(turn);
-      turn();
-    }
-    const retained = await checkRetainedScope(f, clientID);
-    assert(retained.kind === "changed");
-    assertEquals(retained.page.rows.map((row) => row.id), [task.id]);
-    const before = reads;
-
-    // Dispose must release the scoped lease even before the transport's close event.
-    f.holdCloseEvent();
-    await overflowHeldBulk(f, inbox);
-    assertEquals(f.closes, [4001]);
-    assertEquals(inbox.listeners.size, 0);
-    assertEquals(f.frames.filter(isInboxBulk), []);
-
-    const next = f.attach();
-    await next.send(hello);
-    assertEquals(
-      await checkRetainedScope(next, clientID, retained.page.validator),
-      { kind: "unchanged", scope: retainedScope },
-    );
-    assertEquals(reads, before);
-    const delta = { ...inbox.publish("/later"), epoch: 1 };
-    assertEquals(await next.waitFrame(isInboxBulk), delta);
-    assertEquals(next.frames.filter(isInboxBulk), [delta]);
-    assertEquals(next.closes, []);
-  } finally {
-    hydration.close();
-    await f.close();
-  }
-});
-
 test("legacy Inbox overflow rebaselines and resumes deltas on the same socket", async () => {
   const inbox = overflowInbox();
   const f = await connectionFixture([inbox.source]);
@@ -519,7 +382,6 @@ test("legacy Inbox overflow rebaselines and resumes deltas on the same socket", 
     await f.send({ t: "hello", protocol: PROTOCOL_VERSION });
     const welcome = await f.waitFrame((frame) => frame.t === "welcome");
     assert(welcome.t === "welcome");
-    assertEquals(welcome.hydration, undefined);
     await f.waitFrame((frame) => frame.t === "view.ready");
     const baseline = f.frames.find(isInboxBulk);
     assert(baseline?.t === "inbox.snapshot");
@@ -693,107 +555,6 @@ test("a rejected current view baseline retires its connection, but an overtaken 
       [1, 3],
     );
   } finally {
-    await f.close();
-  }
-});
-
-test("a standalone metadata reader without a declaration does not support scoped hydration", async () => {
-  const f = await connectionFixture([], {}, {
-    listSessionMetadata: () =>
-      Promise.resolve({ rows: [], coverage: "unproven" }),
-  });
-  try {
-    assertEquals(
-      f.connections.rpc.context.sessionReads.supportsMetadataCoverage(),
-      false,
-    );
-  } finally {
-    await f.close();
-  }
-});
-
-test("scoped attention precedes preparation and retired preparations cannot acknowledge readiness", async () => {
-  const started = Promise.withResolvers<AbortSignal>();
-  const overtaken = Promise.withResolvers<void>();
-  const closingStarted = Promise.withResolvers<AbortSignal>();
-  const closing = Promise.withResolvers<void>();
-  let attentionBeforePrepare = false;
-  const f = await connectionFixture(
-    [{
-      listen: () => () => {},
-      openHydration: (view) => ({
-        listen: () => () => {},
-        initialFrame: () => ({ t: "hydration.attention", sessions: [] }),
-        prepareView: (signal) => {
-          switch (view().epoch) {
-            case 1:
-              attentionBeforePrepare = f.frames.some((frame) =>
-                frame.t === "hydration.attention" && frame.epoch === 1
-              );
-              started.resolve(signal);
-              return overtaken.promise;
-            case 3:
-              closingStarted.resolve(signal);
-              return closing.promise;
-            default:
-              return Promise.resolve();
-          }
-        },
-      }),
-    }],
-    {},
-    {
-      metadataCoverage: true,
-      // This case does not seed any native metadata.
-      listSessionMetadata: () =>
-        Promise.resolve({ rows: [], coverage: "proven" }),
-    },
-  );
-  const replace = (epoch: number) =>
-    f.send({ t: "view", epoch, crumbs: [], rows: [] });
-  const ready = () =>
-    f.frames.flatMap((frame) => frame.t === "view.ready" ? [frame.epoch] : []);
-  try {
-    assertEquals(
-      f.connections.rpc.context.sessionReads.supportsMetadataCoverage(),
-      true,
-    );
-    const hello = f.send({
-      t: "hello",
-      protocol: PROTOCOL_VERSION,
-      hydration: 1,
-    });
-    const initial = await Promise.race([
-      started.promise,
-      hello.then(() => null),
-    ]);
-    assertEquals(attentionBeforePrepare, true);
-    assertEquals(ready(), []);
-    await replace(2);
-    assertEquals(initial?.aborted, true);
-    overtaken.resolve();
-    await hello;
-    assertEquals(ready(), [2]);
-
-    const last = replace(3);
-    const closingSignal = await Promise.race([
-      closingStarted.promise,
-      last.then(() => null),
-    ]);
-    f.connections.close();
-    assertEquals(closingSignal?.aborted, true);
-    closing.resolve();
-    await last;
-    assertEquals(ready(), [2]);
-    assertEquals(
-      f.frames.flatMap((frame) =>
-        frame.t === "hydration.attention" ? [frame.epoch] : []
-      ),
-      [1],
-    );
-  } finally {
-    overtaken.resolve();
-    closing.resolve();
     await f.close();
   }
 });

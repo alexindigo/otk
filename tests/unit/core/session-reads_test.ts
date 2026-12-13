@@ -474,8 +474,6 @@ test("session reads partition by owner, preserve request order and never probe u
     await startInstance(second, app.index, app.ownership, app.connections);
     host.sink.indexReset([row("a", 2), row("c", 1)]);
     other.sink.indexReset([helper, root]);
-    await host.sink.joinPublication?.(() => true);
-    await other.sink.joinPublication?.(() => true);
     client = await socket(app.server.addr.port);
     const rpc = app.connections.rpc;
     const rows = await rpc.dispatch("sessions.identities", {
@@ -640,7 +638,6 @@ test("socket subscription counts bind at admission and release only the actual o
     assertEquals(other.calls, []);
     other.sink.indexUpsert(pending);
     other.sink.indexUpsert(row("abandoned", 1));
-    await other.sink.joinPublication?.(() => true);
     await Promise.resolve();
     assertEquals(other.calls, [["subscriptions", pending.id, 2]]);
     a.send({ t: "unsubscribe", sessionID: pending.id });

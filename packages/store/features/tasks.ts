@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { OtkDb, type StoreWrite } from "../db.ts";
+import type { OtkDb, StoreWrite } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
-import type { StoreQueries } from "../wal-reader.ts";
 import { key, mergeRecords, MetadataChanges, ordered } from "./metadata.ts";
-import { connectionReadQueries } from "./read-projections.ts";
 export const tasksMigrations: FeatureMigrations = {
   feature: "tasks",
   migrations: [{
@@ -32,28 +30,8 @@ export interface TaskChange {
   remove: string[];
 }
 export class Tasks extends MetadataChanges<TaskChange> {
-  readonly #writer?: OtkDb;
-  readonly #queries: StoreQueries;
-  constructor(source: OtkDb | StoreQueries) {
-    const writer = source instanceof OtkDb ? source : undefined;
-    super(writer);
-    this.#writer = writer;
-    this.#queries = writer
-      ? connectionReadQueries(writer.connection)
-      : source as StoreQueries;
-  }
-  get db(): OtkDb {
-    if (!this.#writer) throw new Error("Use the durable worker to write tasks");
-    return this.#writer;
-  }
-  pendingChanges(tx: StoreWrite): TaskChange[] {
-    return this.pendingMetadata(tx);
-  }
-  publishCommitted(change: TaskChange): void {
-    if (this.#writer) {
-      throw new Error("Direct tasks publish in their transaction");
-    }
-    this.changed(change);
+  constructor(readonly db: OtkDb) {
+    super(db);
   }
   protected override mergeChanges(
     before: TaskChange,
@@ -62,10 +40,9 @@ export class Tasks extends MetadataChanges<TaskChange> {
     return mergeRecords(before, after, (task) => task.id);
   }
   #read(where: string, params: string[]): TaskRecord[] {
-    const tasks = this.#queries.all(
+    const tasks = this.db.connection.prepare(
       `SELECT t.*,v.close_revision,v.closed,v.reopen_session FROM tasks t LEFT JOIN task_visibility v ON v.task=t.id ${where} ORDER BY t.position,t.id`,
-      ...params,
-    ).map((r) => ({
+    ).all(...params).map((r) => ({
       id: String(r.id),
       directory: String(r.directory),
       name: String(r.name),
@@ -76,10 +53,9 @@ export class Tasks extends MetadataChanges<TaskChange> {
       ...(r.reopen_session ? { reopenSession: String(r.reopen_session) } : {}),
     }));
     const byID = new Map(tasks.map((task) => [task.id, task]));
-    const members = this.#queries.all(
+    const members = this.db.connection.prepare(
       `SELECT s.task,s.session FROM task_sessions s JOIN tasks t ON t.id=s.task ${where} ORDER BY s.task,s.position,s.session`,
-      ...params,
-    );
+    ).all(...params);
     for (const row of members) {
       byID.get(String(row.task))!.sessions.push(String(row.session));
     }
@@ -102,19 +78,17 @@ export class Tasks extends MetadataChanges<TaskChange> {
     ]);
   }
   owner(session: string): string | undefined {
-    const row = this.#queries.get(
+    const row = this.db.connection.prepare(
       "SELECT task FROM task_sessions WHERE session=?",
-      key(session),
-    );
+    ).get(key(session));
     return row ? String(row.task) : undefined;
   }
   owners(sessions: readonly string[]): Record<string, string> {
     if (!sessions.length) return {};
     return Object.fromEntries(
-      this.#queries.all(
+      this.db.connection.prepare(
         "SELECT session,task FROM task_sessions WHERE session IN (SELECT value FROM json_each(?))",
-        JSON.stringify(sessions.map(key)),
-      ).map((
+      ).all(JSON.stringify(sessions.map(key))).map((
         r,
       ) => [String(r.session), String(r.task)]),
     );

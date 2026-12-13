@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertThrows } from "@std/assert";
 import type { ProjectSeed } from "@otk/harness";
 import { Checkouts, checkoutsMigrations, OtkDb } from "@otk/store";
 import { ProjectIdentity } from "../../../core/index/project-identity.ts";
@@ -652,26 +652,21 @@ Deno.test("a failed synchronous checkout save leaves a prepared seed change unpu
   assertEquals(owner.revision, 0);
 });
 
-Deno.test("prepared project identity is published only after its durable command resolves", async function waitForSeedAcknowledgement() {
+Deno.test("prepared project identity is published only when finishPreparedLearn runs", async function finishPreparedSeed() {
   const owner = new ProjectIdentity();
   const plan =
     (await owner.prepareLearn([selfClaim("/candidate", "candidate")]))!;
-  const ack = Promise.withResolvers<void>();
-  const commit = owner.commitPreparedLearn(plan, function submitSeed(value) {
-    assertEquals(value.records.map((record) => record.repoID), ["candidate"]);
-    return ack.promise;
-  });
   assertEquals(owner.records(), []);
   assertEquals(owner.revision, 0);
-  ack.resolve();
-  await commit;
+  const change = owner.finishPreparedLearn(plan);
+  assertEquals(change.directories.has("/candidate"), true);
   assertEquals(owner.topology("/candidate")?.repoID, "candidate");
-  assertEquals(
-    await owner.commitPreparedLearn(plan, function rejectReplay() {
-      throw new Error("seed command submitted twice");
-    }),
-    undefined,
-  );
+  const revision = owner.revision;
+  assertEquals(owner.finishPreparedLearn(plan), {
+    repos: new Set<string>(),
+    directories: new Set<string>(),
+  });
+  assertEquals(owner.revision, revision);
 });
 
 Deno.test("private prepared topology lets rank work see candidates without advancing project authority", async function previewProjectSeedTopology() {
@@ -687,15 +682,17 @@ Deno.test("private prepared topology lets rank work see candidates without advan
   assertEquals(owner.topology("/seed-view"), undefined);
 });
 
-Deno.test("failed seed acknowledgement cannot install prepared project identity", async function noSeedOnFailure() {
-  const owner = new ProjectIdentity();
+Deno.test("failed checkout save cannot install prepared project identity", async function noSeedOnFailure() {
+  const owner = new ProjectIdentity({
+    list: () => [],
+    save: () => {
+      throw new Error("commit failed");
+    },
+  });
   const plan =
     (await owner.prepareLearn([selfClaim("/candidate", "candidate")]))!;
-  await assertRejects(
-    () =>
-      owner.commitPreparedLearn(plan, function failSeed() {
-        return Promise.reject(new Error("commit failed"));
-      }),
+  assertThrows(
+    () => owner.finishPreparedLearn(plan),
     Error,
     "commit failed",
   );

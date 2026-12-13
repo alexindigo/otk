@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { OtkDb, type StoreWrite } from "../db.ts";
+import type { OtkDb, StoreWrite } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
-import type { StoreQueries } from "../wal-reader.ts";
-import { connectionReadQueries } from "./read-projections.ts";
 
 export const savedBranchesMigrations: FeatureMigrations = {
   feature: "saved-branches",
@@ -82,21 +80,7 @@ export function sameBranchWitness(
 /** Owns durable manifests and bounded, unreachable-until-published record chunks. */
 export class SavedBranches {
   readonly #listeners = new Set<(scope: BranchScope, id: string) => void>();
-  readonly #writer?: OtkDb;
-  readonly #queries: StoreQueries;
-  constructor(source: OtkDb | StoreQueries) {
-    this.#writer = source instanceof OtkDb ? source : undefined;
-    this.#queries = this.#writer
-      ? connectionReadQueries(this.#writer.connection)
-      : source as StoreQueries;
-  }
-
-  get db(): OtkDb {
-    if (!this.#writer) {
-      throw new Error("Use the durable worker to save branches");
-    }
-    return this.#writer;
-  }
+  constructor(readonly db: OtkDb) {}
 
   listen(listener: (scope: BranchScope, id: string) => void): () => void {
     this.#listeners.add(listener);
@@ -110,10 +94,9 @@ export class SavedBranches {
   }
 
   #row(scope: BranchScope, id: string): BranchRow | undefined {
-    return this.#queries.get(
+    return this.db.connection.prepare(
       `SELECT ${fields} FROM saved_branches WHERE ${key}`,
-      ...args(scope, id),
-    ) as BranchRow | undefined;
+    ).get(...args(scope, id)) as BranchRow | undefined;
   }
 
   #staging(scope: BranchScope, id: string): BranchRow {
@@ -130,10 +113,9 @@ export class SavedBranches {
     limit: number,
     after?: Pick<BranchSummary, "created" | "id">,
   ): BranchSummary[] {
-    return (this.#queries.all(
-      `SELECT ${fields} FROM saved_branches
+    return (this.db.connection.prepare(`SELECT ${fields} FROM saved_branches
       WHERE principal=? AND profile=? AND session=? AND kind=1 AND (? IS NULL OR (created,id)<(?,?))
-      ORDER BY created DESC,id DESC LIMIT ?`,
+      ORDER BY created DESC,id DESC LIMIT ?`).all(
       scope.principal,
       scope.profile,
       session,
@@ -163,12 +145,11 @@ export class SavedBranches {
   }
 
   #copies(scope: BranchScope, session: string, boundary: string): BranchRow[] {
-    return this.#queries.all(
-      `SELECT ${fields} FROM saved_branches
+    return this.db.connection.prepare(`SELECT ${fields} FROM saved_branches
       WHERE principal=? AND profile=? AND session=? AND boundary=?
         AND CASE WHEN json_valid(witness) THEN
           kind=1 OR (kind=2 AND json_extract(witness,'$.deleted')=1) ELSE 0 END
-      ORDER BY kind,created,id`,
+      ORDER BY kind,created,id`).all(
       scope.principal,
       scope.profile,
       session,
@@ -265,12 +246,9 @@ export class SavedBranches {
     data: Uint8Array,
   ): boolean {
     if (this.#row(scope, id)?.kind !== 0) return false;
-    const row = this.#queries.get(
+    const row = this.db.connection.prepare(
       `SELECT payload FROM saved_branch_chunks WHERE ${key} AND ordinal=? AND offset=?`,
-      ...args(scope, id),
-      ordinal,
-      offset,
-    );
+    ).get(...args(scope, id), ordinal, offset);
     const existing = row?.payload;
     return existing instanceof Uint8Array && existing.length === data.length &&
       existing.every((byte, i) => byte === data[i]);
@@ -281,13 +259,10 @@ export class SavedBranches {
     legacyKey: string,
     digest: string,
   ): { id: string; state: "staging" | "published" | "retired" } | undefined {
-    const row = this.#queries.get(
+    const row = this.db.connection.prepare(
       "SELECT id,kind FROM saved_branches WHERE principal=? AND profile=? AND legacy_key=? AND legacy_digest=?",
-      scope.principal,
-      scope.profile,
-      legacyKey,
-      digest,
-    );
+    )
+      .get(scope.principal, scope.profile, legacyKey, digest);
     if (row) {
       return {
         id: String(row.id),
@@ -399,14 +374,11 @@ export class SavedBranches {
     ) {
       return;
     }
-    const row = this.#queries.get(
+    const row = this.db.connection.prepare(
       `SELECT payload,type,offset+length(payload)=bytes AS last
       FROM saved_branch_chunks JOIN saved_branch_records USING(principal,profile,id,ordinal)
       WHERE ${key} AND ordinal=? AND offset=?`,
-      ...args(scope, id),
-      ordinal,
-      offset,
-    );
+    ).get(...args(scope, id), ordinal, offset);
     if (row) {
       return {
         type: String(row.type),
@@ -447,7 +419,7 @@ export class SavedBranches {
     }, tx);
   }
 
-  reclaim(scope: BranchScope, id: string, tx?: StoreWrite): boolean {
+  reclaim(scope: BranchScope, id: string): boolean {
     return this.db.write(() => {
       if (this.#row(scope, id)?.kind !== 2) return false;
       const chunks = this.db.connection.prepare(
@@ -460,6 +432,6 @@ export class SavedBranches {
         (SELECT ordinal FROM saved_branch_records WHERE ${key} ORDER BY ordinal LIMIT 32)`,
       ).run(...args(scope, id), ...args(scope, id));
       return records.changes !== 0;
-    }, tx);
+    });
   }
 }

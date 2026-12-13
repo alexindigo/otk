@@ -9,7 +9,6 @@ import type {
 import type { HistoryEntry } from "./history.ts";
 import type { Preferences } from "./prefs.ts";
 import type { InboxRpcMethods } from "./inbox.ts";
-import type { HydrationRpcMethods } from "./hydration.ts";
 import type { LayoutRpcMethods } from "./preferences/layout.ts";
 import type { ModelsRpcMethods } from "./models.ts";
 import type { UsageRpcMethods } from "./usage.ts";
@@ -357,7 +356,6 @@ export interface CommandInput {
 export interface RpcMethods
   extends
     InboxRpcMethods,
-    HydrationRpcMethods,
     LayoutRpcMethods,
     ModelsRpcMethods,
     UsageRpcMethods,

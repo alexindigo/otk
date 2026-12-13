@@ -4,8 +4,6 @@ import {
   cachedStatements,
   type QuestionStep,
   questionTurnBoundaries,
-  type SessionMetadataScope,
-  sessionMetadataWhere,
 } from "@otk/harness";
 import type { SessionMetadata } from "@otk/protocol";
 import type { SessionIdentity } from "@otk/harness";
@@ -14,7 +12,6 @@ import {
   nativeMetadata as metadata,
   runningDirectories,
   sessionProjection,
-  sessionScalarProjection,
   terminalSessions,
 } from "./db-hints.ts";
 import { promptEvidenceSQL } from "./records.ts";
@@ -134,22 +131,6 @@ export class DigestNativeDb {
         sessionProjection(this.db)
       } FROM session s WHERE id>? ORDER BY id LIMIT ?`,
     ).all(after, limit).map(metadata);
-  }
-  sessionMetadata(
-    scope: SessionMetadataScope,
-    beforeID: string | undefined,
-    limit: number,
-  ): SessionMetadata[] {
-    const { where, values } = sessionMetadataWhere(scope, beforeID, ids.decode);
-    const rows = this.db.prepare(
-      `SELECT ${sessionScalarProjection(this.db)} FROM session s ${where}
-       ORDER BY s.id DESC LIMIT ?`,
-    ).all(...values, limit).map((row) => ({
-      ...metadata(row),
-      activityAuthority: "unknown" as const,
-    }));
-    this.observe?.("session-metadata", { limit, rows: rows.length });
-    return rows;
   }
   /** Ownership proofs read the API's current identities, not an older paged list. */
   listSessions(

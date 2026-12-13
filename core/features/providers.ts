@@ -61,7 +61,7 @@ async function providerDialog(
   ctx: RpcContext,
   { instance, generation, principal }: ProviderDialogTarget,
 ) {
-  const target = await pinTarget(ctx, () => providerTarget(ctx, instance));
+  const target = pinTarget(ctx, () => providerTarget(ctx, instance));
   const captured = target.providerGeneration;
   const user = ctx.execution?.principal;
   // Welcome exposes the opaque principal, not the coordinator's username.
@@ -90,7 +90,7 @@ async function providerDialog(
     }
   };
   check();
-  await ctx.execution?.requireNativeReady?.(target);
+  ctx.execution?.requireNativeReady?.(target);
   return { target, current, check };
 }
 
@@ -121,7 +121,7 @@ interface Attempt {
   owner: string | undefined;
   target: SessionTarget;
   current(): boolean;
-  record(): void | Promise<void>;
+  record(): void;
   retire(): void;
 }
 
@@ -179,19 +179,11 @@ async function prepareSignInTerminal(
   };
 }
 
-export type ProviderSignInHistory = Pick<ProviderSignIns, "methods"> & {
-  record(
-    instance: string,
-    provider: string,
-    method: string,
-  ): void | Promise<void>;
-};
-
 export function registerProviders(
   rpc: RpcRegistry,
   _harness?: Harness,
   terminals?: TerminalHost,
-  history?: ProviderSignInHistory,
+  history?: ProviderSignIns,
 ): FrameSource {
   const attempts = new Map<string, Attempt>();
   const starts = new Map<string, AbortController>();
@@ -398,7 +390,7 @@ export function registerProviders(
         "host";
       const record = () => {
         if (input.kind !== "tool") {
-          return history?.record(
+          history?.record(
             instanceID,
             input.integrationID,
             input.kind === "key" ? "key" : input.methodID,
@@ -431,8 +423,7 @@ export function registerProviders(
         handle = await (ctx.execution?.wait?.(start) ?? start);
       }
       if (!handle) {
-        const recorded = record();
-        if (recorded) await recorded;
+        record();
         return null;
       }
       const request = ctx.request;
@@ -483,10 +474,7 @@ export function registerProviders(
       const entry = owned(ctx, p.id);
       const status = await entry.handle.status(ctx.execution?.signal);
       if (!entry.current()) unavailable();
-      if (status === "complete") {
-        const recorded = entry.record();
-        if (recorded) await recorded;
-      }
+      if (status === "complete") entry.record();
       if (status !== "pending") entry.retire();
       return status;
     },
@@ -506,7 +494,7 @@ export function registerProviders(
         });
       }
       if (target.sessionAdmission) {
-        await ctx.execution?.pinInstance?.(target.sessionAdmission.instanceID);
+        ctx.execution?.pinInstance?.(target.sessionAdmission.instanceID);
       }
       await ctx.execution?.beforeEffect();
       owned(ctx, p.id);
@@ -523,9 +511,7 @@ export function registerProviders(
       const entry = attempts.get(p.id);
       if (!entry || entry.owner !== ctx.execution?.principal) return null;
       if (entry.target.sessionAdmission) {
-        await ctx.execution?.pinInstance?.(
-          entry.target.sessionAdmission.instanceID,
-        );
+        ctx.execution?.pinInstance?.(entry.target.sessionAdmission.instanceID);
       }
       entry.retire();
       await ctx.execution?.beforeEffect();

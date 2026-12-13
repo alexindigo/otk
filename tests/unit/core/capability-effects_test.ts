@@ -3,7 +3,6 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { RequestFailure } from "@otk/client";
 import type { Harness } from "@otk/harness";
 import { startApplication } from "../../../application.ts";
-import { claimProvenSession } from "../../../core/index/ownership.ts";
 import { InstanceRegistry } from "../../../core/instances.ts";
 import { startInstance } from "../../../core/service.ts";
 import { WsClient } from "../../support/ws-client.ts";
@@ -96,9 +95,7 @@ test("capability effects use the owner rather than the registered default port",
   const ws = new WsClient(`http://127.0.0.1:${app.server.addr.port}`);
   try {
     await startInstance(runtime, app.index, app.ownership, app.connections);
-    assert(
-      await claimProvenSession(app.ownership.scope(runtime.publication()), id),
-    );
+    assert(app.ownership.scope(runtime.publication()).claim(id));
     await ws.connect();
     assertEquals(await ws.rpc("session.prompt", prompt), null);
     assertEquals(await ws.rpc("session.abort", { sessionID: id }), null);

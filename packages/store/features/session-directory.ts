@@ -1,21 +1,19 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { OtkDb, type StoreWrite } from "../db.ts";
-import type { StoreQueries } from "../wal-reader.ts";
-import { connectionReadQueries } from "./read-projections.ts";
+import type { OtkDb, StoreWrite } from "../db.ts";
 
-export type SessionDirectoryKey = {
+export interface SessionDirectoryKey {
   instanceID: string;
   sessionID: string;
-};
+}
 
 /** A session's lifetime as the Directory knows it. `live` includes a session
  * never seen; whether it exists is proven by the reads that use it. */
-export type DirectoryVerdict = {
+export interface DirectoryVerdict {
   state: "live" | "deleted" | "missing";
   generation: number;
   /** A notice about this verdict was dismissed. */
   acknowledged?: true;
-};
+}
 
 /** Durable native lifetimes. A resurrection never reuses a pre-delete token.
  * `deleted` comes only from the accepted index; `missing` only from native's
@@ -24,22 +22,8 @@ export class SessionDirectory {
   // Missing keys, loaded once: positive evidence arrives on every list row,
   // and only a missing session needs a write.
   #missing?: Set<string>;
-  readonly #writer?: OtkDb;
-  readonly #queries: StoreQueries;
 
-  constructor(source: OtkDb | StoreQueries) {
-    if (source instanceof OtkDb) {
-      this.#writer = source;
-      this.#queries = connectionReadQueries(source.connection);
-    } else this.#queries = source;
-  }
-
-  get db(): OtkDb {
-    if (!this.#writer) {
-      throw new Error("Use the durable worker to write session verdicts");
-    }
-    return this.#writer;
-  }
+  constructor(readonly db: OtkDb) {}
 
   #missingSet(): Set<string> {
     return this.#missing ??= new Set(
@@ -48,13 +32,11 @@ export class SessionDirectory {
   }
 
   verdict({ instanceID, sessionID }: SessionDirectoryKey): DirectoryVerdict {
-    const row = this.#queries.get(
+    const row = this.db.connection.prepare(
       `SELECT generation, deleted, missing, acknowledged
        FROM session_directory_generations
        WHERE instance_id=? AND session_id=?`,
-      instanceID,
-      sessionID,
-    );
+    ).get(instanceID, sessionID);
     const generation = Number(row?.generation ?? 0);
     return {
       state: row?.deleted ? "deleted" : row?.missing ? "missing" : "live",
@@ -81,7 +63,7 @@ export class SessionDirectory {
     deleted: boolean,
     tx?: StoreWrite,
   ): void {
-    this.db.write((scope) => {
+    this.db.write(() => {
       const table = this.db.connection;
       if (deleted) {
         table.prepare(
@@ -98,24 +80,17 @@ export class SessionDirectory {
            WHERE instance_id=? AND session_id=? AND (deleted=1 OR missing=1)`,
         ).run(instanceID, sessionID);
       }
-      if (!deleted) {
-        this.db.afterCommit(
-          scope,
-          () =>
-            this.#missingSet().delete(directoryKey({ instanceID, sessionID })),
-        );
-      }
     }, tx);
+    if (!deleted) {
+      this.#missingSet().delete(directoryKey({ instanceID, sessionID }));
+    }
   }
 
   /** Native said the session does not exist. Returns whether this ended a
    * live lifetime; a deleted session keeps its deletion. */
-  missing(
-    { instanceID, sessionID }: SessionDirectoryKey,
-    tx?: StoreWrite,
-  ): boolean {
+  missing({ instanceID, sessionID }: SessionDirectoryKey): boolean {
     let changed = 0;
-    this.db.write((scope) => {
+    this.db.write(() => {
       changed = Number(
         this.db.connection.prepare(
           `INSERT INTO session_directory_generations
@@ -126,25 +101,19 @@ export class SessionDirectory {
            WHERE deleted=0 AND missing=0`,
         ).run(instanceID, sessionID).changes,
       );
-      if (changed > 0) {
-        this.db.afterCommit(
-          scope,
-          () => this.#missingSet().add(directoryKey({ instanceID, sessionID })),
-        );
-      }
-    }, tx);
+    });
+    if (changed > 0) {
+      this.#missingSet().add(directoryKey({ instanceID, sessionID }));
+    }
     return changed > 0;
   }
 
   /** Native showed the session again. Returns whether this reopened it. */
-  found(
-    { instanceID, sessionID }: SessionDirectoryKey,
-    tx?: StoreWrite,
-  ): boolean {
+  found({ instanceID, sessionID }: SessionDirectoryKey): boolean {
     const cached = directoryKey({ instanceID, sessionID });
-    if (tx === undefined && !this.#missingSet().has(cached)) return false;
+    if (!this.#missingSet().has(cached)) return false;
     let changed = 0;
-    this.db.write((scope) => {
+    this.db.write(() => {
       changed = Number(
         this.db.connection.prepare(
           `UPDATE session_directory_generations
@@ -152,20 +121,14 @@ export class SessionDirectory {
            WHERE instance_id=? AND session_id=? AND missing=1 AND deleted=0`,
         ).run(instanceID, sessionID).changes,
       );
-      this.db.afterCommit(scope, () => this.#missingSet().delete(cached));
-    }, tx);
+    });
+    this.#missingSet().delete(cached);
     return changed > 0;
   }
 
   /** Whether native has called this session missing in any instance; a
    * memory check, so a caller can skip owner lookups for every other row. */
   isMissing(sessionID: string): boolean {
-    if (!this.#writer) {
-      return !!this.#queries.get(
-        "SELECT 1 FROM session_directory_generations WHERE session_id=? AND missing=1 AND deleted=0 LIMIT 1",
-        sessionID,
-      );
-    }
     for (const key of this.#missingSet()) {
       if ((JSON.parse(key) as string[])[1] === sessionID) return true;
     }
@@ -193,10 +156,10 @@ export class SessionDirectory {
 
   /** Every session native has said does not exist. */
   missingKeys(): SessionDirectoryKey[] {
-    return this.#queries.all(
+    return this.db.connection.prepare(
       `SELECT instance_id, session_id FROM session_directory_generations
        WHERE missing=1 AND deleted=0`,
-    ).map((row) => ({
+    ).all().map((row) => ({
       instanceID: String(row.instance_id),
       sessionID: String(row.session_id),
     }));

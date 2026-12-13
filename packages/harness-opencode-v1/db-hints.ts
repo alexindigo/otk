@@ -81,18 +81,6 @@ export function sessionProjection(db: DatabaseSync): string {
   },${marker} AS task_create_marker`;
 }
 
-/** Session columns only; terminal evidence belongs to supervision. */
-export function sessionScalarProjection(db: DatabaseSync): string {
-  const columns = new Set(
-    db.prepare("PRAGMA table_info(session)").all().map((row) => row.name),
-  );
-  const agent = columns.has("agent") ? "s.agent" : "NULL AS agent";
-  const marker = columns.has("metadata")
-    ? `json_extract(s.metadata,'$."otk.task-create"')`
-    : "NULL";
-  return `s.id,s.parent_id,s.directory,s.project_id,s.title,s.time_created,s.time_updated,s.time_archived,${agent},${marker} AS task_create_marker`;
-}
-
 /** Bounded positive terminal inventory, never bodies or unfinished candidates. */
 export function terminalSessions(
   db: DatabaseSync,

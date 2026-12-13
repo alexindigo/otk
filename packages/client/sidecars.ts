@@ -7,7 +7,6 @@ import type {
   ExecutionProfile,
   HarnessRoster,
   HarnessState,
-  HydrationSettings,
   ServerFrame,
 } from "@otk/protocol";
 import { apiBase, bootstrapRequestMetadata, normalizeBase } from "./auth.ts";
@@ -53,8 +52,6 @@ export interface SidecarState extends SidecarSpec {
   /** Changes on each welcomed transport connection, including reconnects. */
   connectionVersion?: number;
   defaults?: PublicDefaults;
-  /** Server configuration from this sidecar's current accepted welcome. */
-  hydrationSettings?: HydrationSettings;
 }
 export const LOCAL_SIDECAR = "local";
 export function readSidecars(
@@ -191,12 +188,6 @@ export function createSidecars(
           setState((draft) => {
             const item = draft.list.find((item) => item.id === spec.id);
             if (item) item.defaults = value;
-          });
-        },
-        hydrationSettings(value) {
-          setState((draft) => {
-            const item = draft.list.find((item) => item.id === spec.id);
-            if (item) item.hydrationSettings = value;
           });
         },
         status(status, error, authType, feedback) {

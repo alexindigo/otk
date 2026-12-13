@@ -1,36 +1,20 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { productionSources, Source } from "./analysis.ts";
 import { property, type t } from "./syntax.ts";
 
-// The generic SQLite implementation is not a serving-thread connection entry
-// point. The runner owns the concrete constructor, not its composing entry.
-const writerEntry = "packages/store/writer-runner.ts";
-const workerRoot = "core/storage/durable-worker.ts";
+const sqliteOwner = "packages/store/sqlite.ts";
+const otkDbOwner = "packages/store/db.ts";
 
-function durableWriterViolations(text: string, path: string): string[] {
-  if (!/(OtkDb|SqliteDb|node:sqlite|runWriterWorker)/.test(text)) return [];
+function sqliteOwnerViolations(text: string, path: string): string[] {
+  if (!/node:sqlite/.test(text)) return [];
   const source = new Source(text, path);
   return source.all.flatMap((node) => {
-    if (node.type !== "NewExpression" && node.type !== "CallExpression") {
-      return [];
-    }
+    if (node.type !== "NewExpression") return [];
     const imported = source.imported(node.callee);
-    if (node.type === "CallExpression") {
-      return imported?.name === "runWriterWorker" && path !== workerRoot
-        ? [
-          `${path}:${node.loc?.start.line}: writer runner must start only in the worker entry`,
-        ]
-        : [];
-    }
-    if (imported?.name === "OtkDb" && path !== writerEntry) {
-      return [
-        `${path}:${node.loc?.start.line}: only the worker may open otk.db for writing`,
-      ];
-    }
     if (
       imported?.module === "node:sqlite" && imported.name === "DatabaseSync" &&
-      path !== "packages/store/sqlite.ts" && !readOnlyConstructor(node)
+      path !== sqliteOwner && !readOnlyConstructor(node)
     ) {
       return [
         `${path}:${node.loc?.start.line}: direct SQLite readers must be read-only`,
@@ -53,22 +37,10 @@ function readOnlyConstructor(node: t.NewExpression): boolean {
     access[0].value.value;
 }
 
-Deno.test("durable writer audit detects aliased and namespace constructors", () => {
-  const text = `import {OtkDb as Db} from "@otk/store";
-import * as store from "@otk/store";
-new Db("/state");
-new store.OtkDb("/state");
-function unrelated(Db: new () => object) { return new Db(); }`;
-  assertEquals(durableWriterViolations(text, "application.ts"), [
-    "application.ts:3: only the worker may open otk.db for writing",
-    "application.ts:4: only the worker may open otk.db for writing",
-  ]);
-});
-
-Deno.test("production constructs the durable writer only in its worker", async () => {
+Deno.test("packages/store/sqlite.ts is the sole writable DatabaseSync owner", async () => {
   const violations = [];
   for (const [path, text] of await productionSources()) {
-    violations.push(...durableWriterViolations(text, path));
+    violations.push(...sqliteOwnerViolations(text, path));
   }
   assertEquals(violations, []);
 });
@@ -78,18 +50,34 @@ Deno.test("raw SQLite reader cannot inherit writable defaults", () => {
 new Sql("otk.db", { readOnly: true });
 new Sql("otk.db");
 new Sql("otk.db", { readOnly: true, ...options });`;
-  assertEquals(durableWriterViolations(text, "application.ts"), [
+  assertEquals(sqliteOwnerViolations(text, "application.ts"), [
     "application.ts:3: direct SQLite readers must be read-only",
     "application.ts:4: direct SQLite readers must be read-only",
   ]);
 });
 
-Deno.test("serving code cannot invoke the writer runtime as a function", () => {
-  const text = `import {runWriterWorker as own} from "@otk/store";
-const run = own;
-run(definition);`;
-  assertEquals(durableWriterViolations(text, "application.ts"), [
-    "application.ts:3: writer runner must start only in the worker entry",
-  ]);
-  assertEquals(durableWriterViolations(text, workerRoot), []);
+Deno.test("SqliteDb and OtkDb configure WAL, synchronous=NORMAL, and backgroundCheckpoint", async () => {
+  const sqliteText = await Deno.readTextFile(sqliteOwner);
+  assert(
+    sqliteText.includes("PRAGMA journal_mode=WAL"),
+    `${sqliteOwner}: SqliteDb must enable WAL mode`,
+  );
+  assert(
+    sqliteText.includes('filename === "otk.db"') &&
+      sqliteText.includes("PRAGMA synchronous=NORMAL"),
+    `${sqliteOwner}: otk.db must configure PRAGMA synchronous=NORMAL`,
+  );
+  assert(
+    sqliteText.includes("WalCheckpointController") &&
+      sqliteText.includes("shouldSpawnCheckpointWorker"),
+    `${sqliteOwner}: SqliteDb must wire the off-thread WAL checkpoint controller`,
+  );
+
+  const dbText = await Deno.readTextFile(otkDbOwner);
+  assert(
+    dbText.includes(
+      "backgroundCheckpoint: options.backgroundCheckpoint ?? true",
+    ),
+    `${otkDbOwner}: OtkDb must default backgroundCheckpoint to true`,
+  );
 });

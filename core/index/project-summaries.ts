@@ -80,7 +80,7 @@ export class ProjectSummaries {
   >();
   #repoSessions = new Map<string, Set<string>>();
   #projects = new Map<string, Map<string, IndexMetadata>>();
-  #residents = new Map<string, Map<string, Map<string, number>>>();
+  #residents = new Map<string, Map<string, number>>();
   /** Inventory facts only; attention is read from the entity-state owner. */
   #facts = new Map<string, { time: number }>();
   #totals = new Map<string, Map<string, Population>>();
@@ -136,20 +136,6 @@ export class ProjectSummaries {
   }
   sessionLeaf(entry: IndexMetadata): string {
     return this.leaf(entry.directory, entry.projectID, this.instance(entry.id));
-  }
-  /** Borrow the exact native sources of this leaf, not its repository rollup. */
-  *sessionScopes(
-    leaf: string,
-  ): IterableIterator<{ instance: string; directory: string }> {
-    yield* this.identity.nativeScopes(leaf);
-    for (
-      const { instance, directory } of this.#leafSeeds.get(leaf)?.values() ?? []
-    ) {
-      yield { instance, directory };
-    }
-    for (const [instance, scopes] of this.#residents.get(leaf) ?? []) {
-      for (const directory of scopes.keys()) yield { instance, directory };
-    }
   }
   #seedLeaf(seed: SeedContributor): string {
     return this.leaf(seed.directory, undefined, seed.instance);
@@ -636,13 +622,9 @@ export class ProjectSummaries {
     sign: 1 | -1,
   ): void {
     const rows = this.#projects.get(leaf) ?? new Map();
-    const owners = this.#residents.get(leaf) ??
-      new Map<string, Map<string, number>>();
-    const scopes = owners.get(instance) ?? new Map<string, number>();
-    const count = (scopes.get(entry.directory) ?? 0) + sign;
-    if (count) scopes.set(entry.directory, count);
-    else scopes.delete(entry.directory);
-    if (scopes.size) owners.set(instance, scopes);
+    const owners = this.#residents.get(leaf) ?? new Map<string, number>();
+    const count = (owners.get(instance) ?? 0) + sign;
+    if (count) owners.set(instance, count);
     else owners.delete(instance);
     if (owners.size) this.#residents.set(leaf, owners);
     else this.#residents.delete(leaf);

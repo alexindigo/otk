@@ -15,7 +15,11 @@ import {
   type ProgramTemplate,
   type TemplatePathEdit,
 } from "@otk/protocol";
-import type { ContainerPathOverride, ContainerPathTarget } from "@otk/store";
+import type {
+  ContainerPathOverride,
+  ContainerPathsStore,
+  ContainerPathTarget,
+} from "@otk/store";
 import type { InstanceRegistry, InstanceRuntime } from "../instances.ts";
 import { operationDiagnostic, publicFailure } from "../requests/failures.ts";
 
@@ -24,15 +28,6 @@ interface ContainerLifecycle {
   stopContainer(): Promise<void>;
   applyContainerTemplate?(): Promise<void>;
   currentTemplateChanges?(): Promise<ContainerTemplateStatus>;
-}
-
-interface ExecutionPathsPort {
-  list(target: ContainerPathTarget): readonly ContainerPathOverride[];
-  materialize(
-    scope: ExecutionScope,
-    instance: string,
-    values: readonly ContainerPathOverride[],
-  ): Promise<void>;
 }
 
 export interface ContainerPathsPort {
@@ -96,7 +91,7 @@ export class ProgramContainerRuntime {
   lifecycle?: ContainerLifecycle;
   #status?: ProgramContainerStatus;
   #listeners = new Set<() => void>();
-  #paths?: ExecutionPathsPort;
+  #paths?: ContainerPathsStore;
   #templates: readonly ProgramTemplate[];
   #pathWrites: Promise<unknown> = Promise.resolve();
 
@@ -110,7 +105,7 @@ export class ProgramContainerRuntime {
       signal: AbortSignal,
       paths?: {
         overrides: readonly ContainerPathOverride[];
-        materialize(instance: string): Promise<void>;
+        materialize(instance: string): void;
       },
     ) => Promise<Managed>,
     readonly diagnostic?: DiagnosticSink,
@@ -124,7 +119,7 @@ export class ProgramContainerRuntime {
     return this.#templates;
   }
 
-  bindPaths(paths: ExecutionPathsPort): void {
+  bindPaths(paths: ContainerPathsStore): void {
     this.#paths = paths;
   }
 
@@ -233,7 +228,7 @@ export class ProgramContainerRuntime {
     commit: (
       target: ContainerPathTarget,
       values: readonly ContainerPathOverride[],
-    ) => Promise<void>,
+    ) => void,
   ): Promise<void> {
     const before = this.#pathFingerprints();
     const port = this.pathPort!;
@@ -256,7 +251,7 @@ export class ProgramContainerRuntime {
         reason: "Container changed; select its current row and try again",
       });
     }
-    await commit(target, values);
+    commit(target, values);
     await this.#reloadPathFacts(before);
   }
 
@@ -485,7 +480,7 @@ export class ProgramContainerRuntime {
    * activation; a pinned receipt or existing session only names its owner. */
   start(
     desired: ContainerTarget | string,
-    pin?: (id: string) => void | Promise<void>,
+    pin?: (id: string) => void,
   ): Promise<string> {
     this.#abort.signal.throwIfAborted();
     if (
@@ -510,8 +505,8 @@ export class ProgramContainerRuntime {
     const key = id ?? JSON.stringify([desired]);
     const previous = this.#launches.get(key);
     if (previous) {
-      return previous.then(async (id) => {
-        await pin?.(id);
+      return previous.then((id) => {
+        pin?.(id);
         return id;
       });
     }
@@ -528,7 +523,7 @@ export class ProgramContainerRuntime {
       }
       const key = profile.instance.descriptor.id;
       this.#launches.set(key, launch);
-      await pin?.(key);
+      pin?.(key);
       this.#abort.signal.throwIfAborted();
       await this.#life!.attach(profile.instance);
       this.#abort.signal.throwIfAborted();

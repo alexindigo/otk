@@ -33,32 +33,23 @@ async function viewLeaseFixture(capabilities?: Capabilities) {
     },
   );
   const publisher = sink, index = publisher?.index;
-  if (
-    !publisher?.joinPublication || !index?.publishAcknowledgedCatalog ||
-    !index.publishDigest
-  ) {
-    throw new Error(
-      "View lease fixture needs the acknowledged native publisher",
-    );
+  if (!publisher || !index) {
+    throw new Error("View lease fixture needs the native publisher");
   }
   const erase = publisher.indexRemove.bind(publisher);
-  const join = publisher.joinPublication.bind(publisher);
-  const catalog = index.publishAcknowledgedCatalog.bind(index);
-  const digest = index.publishDigest.bind(index);
-  const current = () => true;
-  async function publishCatalog(rows: SessionMetadata[]) {
-    // Bulk catalog rows share ownership/rank admission and join lifetime writes.
+  function publishCatalog(rows: SessionMetadata[]) {
     const packetSize = 128;
     for (let at = 0; at < rows.length; at += packetSize) {
-      await catalog(rows.slice(at, at + packetSize), undefined, current);
+      index!.upsertCatalog(rows.slice(at, at + packetSize));
     }
+    return Promise.resolve();
   }
-  async function remove(id: string) {
-    await erase(id);
-    await join(current);
+  function remove(id: string) {
+    erase(id);
+    return Promise.resolve();
   }
   function publishDigest(delta: DigestIndexDelta) {
-    return digest(delta, current);
+    return Promise.resolve(index!.applyDigest(delta));
   }
   return { ...app, publishCatalog, publishDigest, remove };
 }

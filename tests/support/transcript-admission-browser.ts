@@ -4,6 +4,7 @@ import { join, resolve } from "@std/path";
 import { FETCH_SLOTS } from "@otk/protocol";
 import { OtkDb } from "@otk/store";
 import WebSocket from "ws";
+import type { RpcRegistry } from "../../core/ws/registry.ts";
 import { start } from "../../main.ts";
 import { beta2Migrations } from "./beta1-state.ts";
 import { cfg } from "./config.ts";
@@ -19,6 +20,15 @@ import {
   type TranscriptCancellation,
 } from "./transcript-cancellation-witness.ts";
 import { V2SessionScale } from "./v2-session-scale.ts";
+
+declare module "@otk/protocol" {
+  interface RpcMethods {
+    "fixture.scope": {
+      params: { scope: string };
+      result: { scope: string; rows: { id: string; title: string }[] };
+    };
+  }
+}
 
 /** Run only with the independently verified a4d7cd158 binary as argv[0]. */
 await withResources("browser transcript admission", async () => {
@@ -75,7 +85,6 @@ await withResources("browser transcript admission", async () => {
   }
   const app = await start(config);
   resources().defer("candidate", () => app.stop());
-  assert(app.requests.options.registry.methods().includes("hydration.check"));
   const base = `http://127.0.0.1:${app.server.addr.port}`;
   const legacyPage = serveLegacyPage(legacy.url, base);
   const rows = native.manifest.sessions.filter((row) =>
@@ -205,31 +214,69 @@ await withResources("browser transcript admission", async () => {
       leave();
     }
   };
+  const scopePages = new Map(scopes.map((page) => [page.scope, page]));
+  const registry: RpcRegistry = app.requests.options.registry;
+  registry.register("fixture.scope", {
+    params: (raw) => ({ scope: String(raw.scope) }),
+    execution: {
+      kind: "read",
+      scope: () => ({}),
+      receipt: () => undefined,
+      recover: () => Promise.resolve({ state: "reload" as const }),
+    },
+    handler: async (ctx, { scope }) => {
+      const page = scopePages.get(scope);
+      assert(page, `Unknown fixture scope ${scope}`);
+      counts.scopes.started.push(page.scope);
+      const leave = enter("background");
+      try {
+        await waitForRelease(unlockScope.promise, ctx.execution?.signal);
+        return page;
+      } finally {
+        leave();
+      }
+    },
+  });
   function requestScopes() {
     assertEquals(mode, "mixed");
     assertEquals(counts.scopes.requested, []);
+    const clientID = crypto.randomUUID();
+    const window = app.requests.window().id;
     for (const page of scopes) {
       counts.scopes.requested.push(page.scope);
-      const result = app.requests.scheduleBackground(
+      const done = Promise.withResolvers<void>();
+      const ref = {
+        id: crypto.randomUUID(),
+        key: crypto.randomUUID(),
+        clientID,
+        window,
+      };
+      const submitted = app.requests.accept("local", {
+        t: "request",
+        ref,
+        method: "fixture.scope",
+        params: { scope: page.scope },
+      }, {
         lease,
-        "fixture.scope",
-        page.scope,
-        async (signal) => {
-          counts.scopes.started.push(page.scope);
-          const leave = enter("background");
-          try {
-            await waitForRelease(unlockScope.promise, signal);
-            return page;
-          } finally {
-            leave();
+        send(event) {
+          if (event.t === "request.result") {
+            if (event.outcome.ok) {
+              counts.scopes.settled.push(
+                event.outcome.result as (typeof scopes)[number],
+              );
+            } else {
+              counts.scopes.failed.push(JSON.stringify(event.outcome.error));
+            }
+            done.resolve();
+          } else if (event.t === "request.rejected") {
+            counts.scopes.failed.push(JSON.stringify(event.error));
+            done.resolve();
           }
         },
-      ).then((settled) => {
-        counts.scopes.settled.push(settled);
-      }, (error) => {
+      }).then(() => done.promise, (error) => {
         counts.scopes.failed.push(String(error));
       });
-      scopeResults.push(result);
+      scopeResults.push(submitted);
     }
   }
   const probe = serve(

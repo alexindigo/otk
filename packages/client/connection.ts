@@ -3,7 +3,6 @@ import { browserStorage, tryStorageOperation } from "./browser-storage.ts";
 import {
   clientRequestPolicyFrom,
   createRequestMetadata,
-  hydrationSettingsFrom,
   instanceLabel,
   messagePolicy,
   PROTOCOL_VERSION,
@@ -13,7 +12,6 @@ import type {
   ClientFrame,
   ClientRequestPolicy,
   HarnessRoster,
-  HydrationSettings,
   MessagePolicy,
   RequestControl,
   ServerFrame,
@@ -64,7 +62,6 @@ interface SocketAttachment {
   recovered: boolean;
   welcome?: {
     identity: ServerIdentity & { instance: string };
-    hydrationSettings?: HydrationSettings;
   };
 }
 
@@ -142,7 +139,6 @@ export type ConnectionState =
 export interface ConnectionSink {
   harnesses?(value: HarnessRoster): void;
   defaults?(value: PublicDefaults): void;
-  hydrationSettings?(value: HydrationSettings | undefined): void;
   continuity?(state: ServerContinuity): void;
   status(
     state: ConnectionState,
@@ -405,9 +401,6 @@ export class SidecarConnection {
   get messages(): MessagePolicy | undefined {
     return this.#messages ?? this.options.messages;
   }
-  get hydrationSettings(): HydrationSettings | undefined {
-    return this.#attachment?.welcome?.hydrationSettings;
-  }
   constructor(
     baseUrl: string,
     readonly sink: ConnectionSink,
@@ -669,16 +662,11 @@ export class SidecarConnection {
               build: frame.sidecar.build,
               instance: frame.sidecar.instance,
             },
-            hydrationSettings: hydrationSettingsFrom(frame.hydrationSettings),
           };
           attachment.confirmsViews = frame.viewAcknowledgements;
           if (!current()) return;
           this.#welcomed = true;
           this.#principal = frame.requests.principal;
-          if (this.hydrationSettings) {
-            this.sink.hydrationSettings?.(this.hydrationSettings);
-          }
-          if (!current()) return;
           this.#publishHarnesses(harnesses);
           this.http.policy(this.#policy);
           this.#reconcileView();
@@ -930,7 +918,6 @@ export class SidecarConnection {
     this.#grace = undefined;
   }
   #retire(): void {
-    const hadHydrationSettings = this.hydrationSettings !== undefined;
     this.#selectionGeneration++;
     this.#page = "waiting";
     this.#attachment = undefined;
@@ -950,7 +937,6 @@ export class SidecarConnection {
       socket.onopen = socket.onmessage = socket.onclose = null;
       socket.close();
     }
-    if (hadHydrationSettings) this.sink.hydrationSettings?.(undefined);
   }
   #refuseAttachment(
     reason: Extract<UpdateReason, "protocol" | "welcome">,

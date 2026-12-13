@@ -15,7 +15,6 @@ import {
   requestsMigrations,
   seenMigrations,
   sessionOwnersMigrations,
-  type StoreQueries,
 } from "@otk/store";
 import {
   IndexStore,
@@ -97,14 +96,14 @@ test("current plugin schema reopens in the legacy scope and isolates new same-ki
     ] as const
   ) {
     const backend = harness({ kind });
-    backend.durableStorage = async (storage) => {
+    backend.storage = (storage) => {
       assertEquals(storage.get("same/key"), expected, id);
       assertEquals(
         storage.scan({ prefix: "", limit: 10 }),
         expected === undefined ? [] : [{ key: "same/key", value: expected }],
       );
       if (write !== undefined) {
-        await storage.batch([{ op: "put", key: "same/key", value: write }]);
+        storage.transaction(() => storage.set("same/key", write));
       }
     };
     const app = await startApplication(
@@ -134,9 +133,8 @@ test("application awaits upgrades in order only for the registered transition ow
       return Promise.resolve();
     },
   });
-  backend.durableStorage = () => {
+  backend.storage = () => {
     events.push("storage");
-    return Promise.resolve();
   };
   const instances = new InstanceRegistry({
     id: "host",
@@ -149,10 +147,7 @@ test("application awaits upgrades in order only for the registered transition ow
       {
         owner: "host",
         kind,
-        run() {
-          throw new Error("Expected worker-backed startup");
-        },
-        async runDurable(_ports: unknown, owner: InstanceRuntime) {
+        async run(_store: OtkDb, owner: InstanceRuntime) {
           assertStrictEquals(owner, instances.default);
           await Promise.resolve();
           events.push("first");
@@ -176,9 +171,6 @@ test("application awaits upgrades in order only for the registered transition ow
         owner: "host",
         kind,
         run() {
-          throw new Error("Expected worker-backed startup");
-        },
-        runDurable() {
           events.push("second");
         },
       },
@@ -210,7 +202,7 @@ for (
     const events: string[] = [];
     const lifetime = new AbortController();
     const failure = new Error(`${phase} failed`);
-    let db: StoreQueries | undefined;
+    let db: OtkDb | undefined;
     let workerStop: Promise<void> | undefined;
     const digest = {
       start() {
@@ -226,7 +218,7 @@ for (
       stop() {
         return workerStop ??= Promise.resolve().then(() => {
           assert(
-            db?.get("SELECT 1 AS open")?.open === 1,
+            db?.connection.prepare("SELECT 1 AS open").get()?.open === 1,
             "shared store closed before worker join",
           );
           events.push("worker:stopped");
@@ -257,15 +249,15 @@ for (
       upgradeOwner: "host",
     }, backend);
     const runtime = instances.default;
-    backend.durableStorage = () => {
+    backend.storage = () => {
       assertEquals(
-        db?.get("SELECT session FROM session_seen")?.session,
+        db?.connection.prepare("SELECT session FROM session_seen").get()
+          ?.session,
         "opcv2-ses_one",
       );
       events.push("composition:storage");
       if (phase === "composition") throw failure;
       if (phase === "abort") lifetime.abort(failure);
-      return Promise.resolve();
     };
     const occupied = phase === "bind"
       ? Deno.listen({ hostname: "127.0.0.1", port: 0 })
@@ -286,11 +278,8 @@ for (
           {
             owner: "host",
             kind: "opencode-v2-server",
-            run() {
-              throw new Error("Expected worker-backed startup");
-            },
-            runDurable({ queries }) {
-              db = queries;
+            run(store) {
+              db = store;
             },
           },
           createOpencodeV2Upgrade({
@@ -330,7 +319,7 @@ for (
     } finally {
       occupied?.close();
     }
-    assertThrows(() => db!.get("SELECT 1"));
+    assertThrows(() => db!.connection.prepare("SELECT 1").get());
     const backendAttempted = phase === "backend" || phase === "stop";
     assertEquals(runtime.generation, backendAttempted ? 1 : 0);
     assertEquals(runtime.status, "stopped");
@@ -400,7 +389,6 @@ test("single harness application RPC methods and welcome wire", async () => {
       "frecency.bump",
       "frecency.list",
       "history.messages",
-      "hydration.check",
       "images.list",
       "inbox.get",
       "layout.location",
@@ -469,7 +457,6 @@ test("single harness application RPC methods and welcome wire", async () => {
       viewAcknowledgements: true,
       transcriptReadOutcomes: true,
       messages: settings.messages,
-      hydrationSettings: settings.hydration,
       attachments: { ...settings.attachments, uploadbytes: MAX_UPLOAD_BYTES },
       requests: {
         policy: clientRequestPolicy(settings),

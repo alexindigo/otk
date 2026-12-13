@@ -11,13 +11,10 @@ import { SessionReads } from "../../../core/index/session-reads.ts";
 import type { SessionAdmission } from "../../../core/index/ownership.ts";
 import { ExecutionFailure } from "../../../core/requests/failures.ts";
 
-Deno.test("provisional absence writes nothing and settled absence waits for a directory acknowledgement", async function joinDirectoryVerdict() {
+Deno.test("provisional absence writes nothing and settled absence records missing in the directory", async function joinDirectoryVerdict() {
   const f = setup([]);
-  const begun = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
   try {
     let pending = true;
-    let writes = 0;
     const reads = new SessionReads(
       () => ({
         core: f.core,
@@ -29,37 +26,17 @@ Deno.test("provisional absence writes nothing and settled absence waits for a di
       undefined,
       undefined,
       f.directory,
-      {
-        async missing(key) {
-          writes++;
-          begun.resolve();
-          await release.promise;
-          f.directory.missing(key);
-          return f.directory.verdict(key);
-        },
-        async found(key) {
-          await Promise.resolve();
-          f.directory.found(key);
-          return f.directory.verdict(key);
-        },
-      },
     );
+    const key = { instanceID: f.scope.instanceID, sessionID: "absent" };
     await assertRejects(() => reads.getSession("absent"));
-    assertEquals(writes, 0);
+    assertEquals(f.directory.verdict(key).state, "live");
     pending = false;
-    const read = assertRejects(
+    await assertRejects(
       () => reads.getSession("absent"),
       ExecutionFailure,
     );
-    await begun.promise;
-    const key = { instanceID: f.scope.instanceID, sessionID: "absent" };
-    assertEquals(f.directory.verdict(key).state, "live");
-    release.resolve();
-    await read;
     assertEquals(f.directory.verdict(key).state, "missing");
-    assertEquals(writes, 1);
   } finally {
-    release.resolve();
     f.close();
   }
 });

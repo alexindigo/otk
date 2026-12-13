@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertThrows } from "@std/assert";
+import { canonicalRequest, type ReceiptData } from "@otk/protocol";
 import { parseReplyCustody } from "../../../core/features/reply-custody.ts";
 import { ExecutionFailure } from "../../../core/requests/failures.ts";
-import { encodeReceiptFields } from "../../../core/requests/local-completion.ts";
 import { claimPendingReply } from "../../../core/requests/pending-reply-fence.ts";
+
+function encodeReceiptFields(receipt: ReceiptData) {
+  const encoded: { kind: string; value: unknown } = receipt;
+  return {
+    receipt_kind: encoded.kind,
+    receipt_json: canonicalRequest(encoded.value),
+  };
+}
 
 const identity = {
   requestID: "que_1",

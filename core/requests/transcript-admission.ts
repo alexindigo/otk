@@ -10,7 +10,7 @@ interface SocketDemand {
 export interface TranscriptDemand extends SocketDemand {
   sessionID: string;
   variant: string;
-  view?(): Pick<ViewLease, "selected" | "attentionWatermark"> | undefined;
+  view?(): Pick<ViewLease, "selected"> | undefined;
 }
 
 interface BackgroundDemand extends SocketDemand {

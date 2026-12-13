@@ -25,16 +25,7 @@ import {
   type ProjectMoveTarget,
   type TemplatePathEdit,
 } from "@otk/protocol";
-import {
-  type Checkouts,
-  type OtkDb,
-  ProgramStore,
-  type ProjectOrderStore,
-  type Requests,
-  type SigningStore,
-  type StoreWrite,
-  type WriterRegistry,
-} from "@otk/store";
+import type { ProgramStore, ProjectOrderStore, StoreWrite } from "@otk/store";
 import type { ProgramContainerRuntime } from "./program-container-runtime.ts";
 import type { ProjectIdentity } from "../index/project-identity.ts";
 import {
@@ -48,27 +39,11 @@ import {
 import { object, text } from "../ws/params.ts";
 import type { PlacementScope } from "../placement.ts";
 import type { RpcRegistry } from "../ws/registry.ts";
-import { acknowledgedExecution } from "../storage/program-acks.ts";
-import {
-  programChangedReceipt as changed,
-  type ProgramChanges,
-  programCommandCompletion,
-  type ProgramCompletionCommands,
-  programCreatedReceipt as created,
-  type ProgramMaintenanceCommands,
-  type ProgramOwnerEvidence,
-} from "../storage/program-commands.ts";
-import type { ProjectOrderAdmission } from "./project-order-admission.ts";
 
-type ProgramMaintenance = (
-  command: {
-    [K in keyof ProgramMaintenanceCommands]: {
-      name: K;
-      input: ProgramMaintenanceCommands[K]["input"];
-    };
-  }[keyof ProgramMaintenanceCommands],
-) => Promise<unknown>;
-
+const changed = metadataReceipt("program-changed", (value) => {
+  if (value !== true) throw new TypeError("Invalid program change receipt");
+  return true;
+});
 const editedTemplatePaths = metadataReceipt(
   "template-paths-edited",
   (value) => {
@@ -79,6 +54,12 @@ const editedTemplatePaths = metadataReceipt(
     return { revision };
   },
 );
+const created = metadataReceipt("program-created", (value) => {
+  if (typeof value !== "string" || !value) {
+    throw new TypeError("Invalid created program receipt");
+  }
+  return value;
+});
 const other: ExecutionScope = { kind: "other", id: OTHER_CONTAINER_PROGRAM };
 const inherit: ExecutionSetting = { mode: "inherit" };
 const executionKey = ({ kind, id }: { kind: string; id: string }): string =>
@@ -205,10 +186,7 @@ export class ProjectPrograms {
   #stops: (() => void)[];
   constructor(
     readonly store: ProgramStore,
-    readonly order: Pick<
-      ProjectOrderStore,
-      "alias" | "list" | "listen" | "move" | "root"
-    >,
+    readonly order: ProjectOrderStore,
     readonly identity:
       & Pick<ProjectIdentity, "owner">
       & Partial<Pick<ProjectIdentity, "topology" | "listen">>,
@@ -225,7 +203,6 @@ export class ProjectPrograms {
     readonly explicitHostSessions?: (
       projectFor: (directory: string) => string | undefined,
     ) => ReadonlyMap<string, number>,
-    readonly maintenance?: ProgramMaintenance,
   ) {
     this.#stops = [
       store.listen(({ user }) => this.#publish(user)),
@@ -233,39 +210,23 @@ export class ProjectPrograms {
         this.#containerPolicy();
         for (const user of this.#frames.keys()) this.#publish(user);
       }),
+      order.listen(({ user, removed }) => {
+        this.#reconcile(user, removed);
+      }),
     ];
-    // Durable composition joins rank and identity at their publication edge.
-    // Neither listener may start another write while applying a writer ack.
-    if (!maintenance) {
-      this.#stops.push(order.listen(({ user, removed }) => {
-        this.#reconcileDirect(user, removed);
-      }));
-    }
-    if (!maintenance && identity.listen) {
+    if (identity.listen) {
       this.#stops.push(identity.listen((directories) => {
         for (const user of this.#frames.keys()) {
           if (
             [...directories].some((directory) => order.alias(user, directory))
           ) {
-            this.#reconcileDirect(user);
+            this.#reconcile(user);
           }
         }
       }));
     }
     if (runtime) {
-      runtime.bindPaths({
-        list(target) {
-          return store.paths.list(target);
-        },
-        async materialize(scope, instance, values) {
-          if (maintenance) {
-            await maintenance({
-              name: "programs.paths.materialize",
-              input: { scope, instance, values },
-            });
-          } else store.paths.materialize(scope, instance, values);
-        },
-      });
+      runtime.bindPaths(store.paths);
       this.#containerPolicy();
       this.#stops.push(runtime.listen(() => this.#publishAll()));
     }
@@ -357,12 +318,8 @@ export class ProjectPrograms {
     this.frame(user);
     return this.#groups.get(user)!;
   }
-  identityChanged(user: string): void | Promise<void> {
-    if (!this.maintenance) return this.#reconcileDirect(user);
-    return this.maintenance({
-      name: "programs.reconcile",
-      input: { user, removed: [], owners: this.#ownerEvidence(user) },
-    }).then(() => undefined);
+  identityChanged(user: string): void {
+    this.#reconcile(user);
   }
   placementScope(user: string, input: PlacementScope): ExecutionScope {
     const root = this.identity.topology?.(input.directory)?.canonicalRoot;
@@ -407,13 +364,26 @@ export class ProjectPrograms {
     survivor: string,
     tx: StoreWrite,
   ): void {
-    const conflict = mergeProjectExecutionPolicy(
-      this.store,
-      retired,
-      survivor,
-      tx,
-    );
-    if (!conflict) return;
+    const scope = { kind: "project", id: retired } as const;
+    const droppedPaths = this.store.paths.list({ scope });
+    const keptPaths = this.store.paths.list({
+      scope: { kind: "project", id: survivor },
+    });
+    this.store.paths.replace({ scope }, [], tx);
+    const discardedChoice = this.store.policies.execution(scope);
+    const pathsConflict = !!droppedPaths.length &&
+      JSON.stringify(droppedPaths) !== JSON.stringify(keptPaths);
+    if (!discardedChoice && !pathsConflict) return;
+    const discarded = discardedChoice ?? inherit;
+    const kept =
+      this.store.policies.execution({ kind: "project", id: survivor }) ??
+        inherit;
+    this.store.policies.setExecution(scope, inherit, tx);
+    if (
+      !pathsConflict && discarded.mode === kept.mode &&
+      (discarded.mode !== "container" ||
+        kept.mode === "container" && discarded.template === kept.template)
+    ) return;
     const notice: ExecutionConflict = {
       t: "execution.conflict",
       survivor,
@@ -425,19 +395,16 @@ export class ProjectPrograms {
       retiredName: this.frame(user).execution?.find(({ scope: s }) =>
         s.kind === "project" && s.id === retired
       )?.label,
-      ...conflict,
+      kept,
+      discarded,
+      ...(pathsConflict ? { pathsConflict: true as const } : {}),
     };
     this.store.db.afterCommit(tx, () => {
       for (const listener of this.#conflicts) listener(notice);
     });
   }
-  #reconcileDirect(user: string, removed: readonly string[] = []): void {
-    const missing = missingProgramOwners(
-      this.store,
-      this.order,
-      user,
-      () => this.#ownerEvidence(user),
-    );
+  #reconcile(user: string, removed: readonly string[] = []): void {
+    const missing = this.#missingOwners(user);
     if (removed.length || missing.length) {
       this.store.db.write((tx) => {
         if (removed.length) this.store.forget(user, removed, tx);
@@ -446,21 +413,17 @@ export class ProjectPrograms {
     }
     this.#publish(user);
   }
-  #ownerEvidence(user: string): ProgramOwnerEvidence {
-    return this.order.list(user).flatMap(({ root }) => {
+  #missingOwners(user: string): string[] {
+    if (!this.store.auto(user)) return [];
+    const known = new Set(this.store.list(user).map((p) => p.owner));
+    const chosen = this.store.members(user);
+    const missing = new Set<string>();
+    for (const { id, root } of this.order.list(user)) {
+      if (chosen.has(id)) continue;
       const owner = this.identity.owner(root);
-      const repository = this.identity.topology?.(root)?.canonicalRoot ?? root;
-      return owner ? [{ root, repository, owner }] : [];
-    });
-  }
-  #ensureOwners(user: string, tx: StoreWrite): void {
-    ensureProgramOwners(
-      this.store,
-      this.order,
-      user,
-      () => this.#ownerEvidence(user),
-      tx,
-    );
+      if (owner && !known.has(owner)) missing.add(owner);
+    }
+    return [...missing];
   }
   #publish(user: string): ProgramsFrame {
     const before = this.#frames.get(user);
@@ -633,19 +596,35 @@ export class ProjectPrograms {
     }
     return frame;
   }
+  #projectIDs(user: string, ids: readonly string[]): void {
+    if (!ids.length) return;
+    const known = new Set(this.order.list(user).map(({ id }) => id));
+    if (ids.some((id) => !known.has(id))) throw new Error("Unknown project");
+  }
   create(user: string, params: ProgramCreate, tx?: StoreWrite): string {
-    return this.store.db.write(
-      (scope) => createProgram(this.store, this.order, user, params, scope),
-      tx,
-    );
+    return this.store.db.write((scope) => {
+      this.#projectIDs(user, params.projects ?? []);
+      const id = this.store.create(user, params.name, scope);
+      for (const project of params.projects ?? []) {
+        this.store.assign(user, project, id, scope);
+      }
+      return id;
+    }, tx);
   }
   rename(user: string, id: string, name: string, tx?: StoreWrite): void {
     this.store.rename(user, id, name, tx);
   }
   delete(user: string, id: string, tx?: StoreWrite): void {
     this.store.db.write((scope) => {
-      deleteProgram(this.store, user, id, scope);
-      this.#ensureOwners(user, scope);
+      const row = this.store.list(user).find((p) =>
+        p.id === id && !p.dismissed
+      );
+      if (!row) throw new Error("Unknown program");
+      if (row.owner) this.store.dismiss(user, id, scope);
+      else this.store.remove(user, id, scope);
+      for (const owner of this.#missingOwners(user)) {
+        this.store.ensureAuto(user, owner, scope);
+      }
     }, tx);
   }
   move(
@@ -657,40 +636,32 @@ export class ProjectPrograms {
     this.store.move(user, id, target, tx);
   }
   assign(user: string, params: ProgramAssign, tx?: StoreWrite): void {
-    this.store.db.write(
-      (scope) =>
-        assignProgram(
-          this.store,
-          this.order,
-          user,
-          params,
-          () => this.#ensureOwners(user, scope),
-          scope,
-        ),
-      tx,
-    );
+    this.store.db.write((scope) => {
+      this.#projectIDs(user, [params.project]);
+      if (params.program === null) this.unassign(user, params.project, scope);
+      else this.store.assign(user, params.project, params.program, scope);
+      if ("before" in params && params.before !== undefined) {
+        this.order.move(user, params.project, { before: params.before }, scope);
+      }
+      if ("after" in params && params.after !== undefined) {
+        this.order.move(user, params.project, { after: params.after }, scope);
+      }
+    }, tx);
   }
-  unassign(
-    user: string,
-    project: string,
-    tx?: StoreWrite,
-  ): void | Promise<void> {
-    if (this.maintenance) {
-      if (tx) throw new Error("Program unassign cannot borrow a serving write");
-      return this.maintenance({
-        name: "programs.unassign",
-        input: { user, project, owners: this.#ownerEvidence(user) },
-      }).then(() => undefined);
-    }
+  unassign(user: string, project: string, tx?: StoreWrite): void {
     this.store.db.write((scope) => {
       this.store.unassign(user, project, scope);
-      this.#ensureOwners(user, scope);
+      for (const owner of this.#missingOwners(user)) {
+        this.store.ensureAuto(user, owner, scope);
+      }
     }, tx);
   }
   setAuto(user: string, value: boolean, tx?: StoreWrite): void {
     this.store.db.write((scope) => {
       this.store.setAuto(user, value, scope);
-      this.#ensureOwners(user, scope);
+      for (const owner of this.#missingOwners(user)) {
+        this.store.ensureAuto(user, owner, scope);
+      }
     }, tx);
   }
 
@@ -716,10 +687,16 @@ export class ProjectPrograms {
     };
     const scope = () => ({ resource: "programs" });
     const createdResult = (id: string) => ({ id, ...projected() });
-    const requireScope = (
-      owner: string,
-      target: Pick<ExecutionScope, "kind" | "id">,
-    ) => requireExecutionScope(this.store, this.order, owner, target);
+    const requireScope = (owner: string, target: ExecutionScope) => {
+      if (
+        target.kind === "program" && !this.store.hasActive(owner, target.id)
+      ) {
+        throw new HarnessError("params", "Unknown program");
+      }
+      if (target.kind === "project" && !this.order.root(owner, target.id)) {
+        throw new HarnessError("params", "Unknown project");
+      }
+    };
     const saveExecution = (
       target: ExecutionScope,
       setting: ExecutionSetting,
@@ -741,10 +718,7 @@ export class ProjectPrograms {
       },
     });
     rpc.register("execution.set", {
-      execution: {
-        ...localResultExecution(scope, changed, saved),
-        durable: "execution.set",
-      },
+      execution: localResultExecution(scope, changed, saved),
       params: (p) => {
         const target = executionScope(p.scope);
         let setting: ExecutionSetting;
@@ -761,22 +735,13 @@ export class ProjectPrograms {
           );}
         return { target, setting };
       },
-      handler: async (ctx, { target, setting }) => {
-        if (ctx.execution?.localCommand) {
-          await acknowledgedExecution(ctx.execution.localCommand({
-            name: "execution.set",
-            input: { target, setting },
-          }));
-        } else {localWrite(ctx, (tx) =>
-            saveExecution(target, setting, tx), changed);}
+      handler: (ctx, { target, setting }) => {
+        localWrite(ctx, (tx) => saveExecution(target, setting, tx), changed);
         return saved();
       },
     });
     rpc.register("programs.create", {
-      execution: {
-        ...localResultExecution(scope, created, createdResult),
-        durable: "programs.create",
-      },
+      execution: localResultExecution(scope, created, createdResult),
       params(p): ProgramCreate {
         const { projects } = p;
         if (
@@ -788,59 +753,35 @@ export class ProjectPrograms {
         }
         return { name: text(p, "name")!, projects };
       },
-      handler: async (ctx, p) =>
+      handler: (ctx, p) =>
         createdResult(
-          ctx.execution?.localCommand
-            ? (await ctx.execution.localCommand({
-              name: "programs.create",
-              input: { name: p.name, projects: p.projects && [...p.projects] },
-            })).value
-            : localWrite(ctx, (tx) => this.create(user(), p, tx), created),
+          localWrite(ctx, (tx) => this.create(user(), p, tx), created),
         ),
     });
     rpc.register("programs.rename", {
-      execution: {
-        ...localResultExecution(scope, changed, projected),
-        durable: "programs.rename",
-      },
+      execution: localResultExecution(scope, changed, projected),
       params: (p) => ({ id: text(p, "id")!, name: text(p, "name")! }),
-      handler: async (ctx, p) => {
-        if (ctx.execution?.localCommand) {
-          await ctx.execution.localCommand({
-            name: "programs.rename",
-            input: p,
-          });
-        } else {localWrite(ctx, (tx) => {
-            this.rename(user(), p.id, p.name, tx);
-            return true as const;
-          }, changed);}
+      handler: (ctx, p) => {
+        localWrite(ctx, (tx) => {
+          this.rename(user(), p.id, p.name, tx);
+          return true as const;
+        }, changed);
         return projected();
       },
     });
     rpc.register("programs.delete", {
-      execution: {
-        ...localResultExecution(scope, changed, projected),
-        durable: "programs.delete",
-      },
+      execution: localResultExecution(scope, changed, projected),
       params: (p) => text(p, "id")!,
-      handler: async (ctx, id) => {
-        if (ctx.execution?.localCommand) {
-          await ctx.execution.localCommand({
-            name: "programs.delete",
-            input: { id, owners: this.#ownerEvidence(user()) },
-          });
-        } else {localWrite(ctx, (tx) => {
-            this.delete(user(), id, tx);
-            return true as const;
-          }, changed);}
+      handler: (ctx, id) => {
+        localWrite(ctx, (tx) => {
+          this.delete(user(), id, tx);
+          return true as const;
+        }, changed);
         return projected();
       },
     });
     rpc.register("programs.move", {
-      execution: {
-        ...localResultExecution(scope, changed, projected),
-        durable: "programs.move",
-      },
+      execution: localResultExecution(scope, changed, projected),
       params(p): ProgramMove {
         const target = moveTarget(p);
         if (!target) {
@@ -848,69 +789,42 @@ export class ProjectPrograms {
         }
         return { id: text(p, "id")!, ...target };
       },
-      handler: async (ctx, p) => {
-        if (ctx.execution?.localCommand) {
-          const target = "before" in p
-            ? { before: p.before }
-            : { after: p.after };
-          await ctx.execution.localCommand({
-            name: "programs.move",
-            input: { id: p.id, target },
-          });
-        } else {localWrite(ctx, (tx) => {
-            this.move(user(), p.id, p, tx);
-            return true as const;
-          }, changed);}
+      handler: (ctx, p) => {
+        localWrite(ctx, (tx) => {
+          this.move(user(), p.id, p, tx);
+          return true as const;
+        }, changed);
         return projected();
       },
     });
     rpc.register("programs.assign", {
-      execution: {
-        ...localResultExecution(scope, changed, assigned),
-        durable: "programs.assign",
-      },
+      execution: localResultExecution(scope, changed, assigned),
       params: (p): ProgramAssign => ({
         project: text(p, "project")!,
         program: p.program === null ? null : text(p, "program")!,
         ...moveTarget(p),
       }),
-      handler: async (ctx, p) => {
-        if (ctx.execution?.localCommand) {
-          await ctx.execution.localCommand({
-            name: "programs.assign",
-            input: {
-              ...p,
-              owners: p.program === null ? this.#ownerEvidence(user()) : [],
-            },
-          });
-        } else {localWrite(ctx, (tx) => {
-            this.assign(user(), p, tx);
-            return true as const;
-          }, changed);}
+      handler: (ctx, p) => {
+        localWrite(ctx, (tx) => {
+          this.assign(user(), p, tx);
+          return true as const;
+        }, changed);
         return assigned();
       },
     });
     rpc.register("programs.auto", {
-      execution: {
-        ...localResultExecution(scope, changed, saved),
-        durable: "programs.auto",
-      },
+      execution: localResultExecution(scope, changed, saved),
       params(p) {
         if (typeof p.value !== "boolean") {
           throw new HarnessError("params", "Expected a boolean value");
         }
         return p.value;
       },
-      handler: async (ctx, value) => {
-        if (ctx.execution?.localCommand) {
-          await ctx.execution.localCommand({
-            name: "programs.auto",
-            input: { value, owners: value ? this.#ownerEvidence(user()) : [] },
-          });
-        } else {localWrite(ctx, (tx) => {
-            this.setAuto(user(), value, tx);
-            return true as const;
-          }, changed);}
+      handler: (ctx, value) => {
+        localWrite(ctx, (tx) => {
+          this.setAuto(user(), value, tx);
+          return true as const;
+        }, changed);
         return saved();
       },
     });
@@ -939,30 +853,19 @@ export class ProjectPrograms {
           ),
       });
       rpc.register("execution.paths.edit", {
-        execution: {
-          ...localResultExecution(scope, changed, saved),
-          durable: "execution.paths.edit",
-        },
+        execution: localResultExecution(scope, changed, saved),
         params: executionPathEdit,
         async handler(ctx, edit) {
           const pending = pathRuntime.serializePathWrite(() =>
-            pathRuntime.editExecutionPaths(
-              edit,
-              async function commitPaths(target, values) {
-                if (ctx.execution?.localCommand) {
-                  await acknowledgedExecution(ctx.execution.localCommand({
-                    name: "execution.paths.edit",
-                    input: { target, values },
-                  }));
-                } else {
-                  localWrite(ctx, (tx) => {
-                    if ("scope" in target) requireScope(user(), target.scope);
-                    thisStore.paths.replace(target, values, tx);
-                    return true as const;
-                  }, changed);
-                }
-              },
-            )
+            pathRuntime.editExecutionPaths(edit, (target, values) => {
+              if ("scope" in target) {
+                requireScope(user(), target.scope as ExecutionScope);
+              }
+              localWrite(ctx, (tx) => {
+                thisStore.paths.replace(target, values, tx);
+                return true as const;
+              }, changed);
+            })
           );
           await (ctx.execution?.wait?.(pending) ?? pending);
           return saved();
@@ -970,10 +873,7 @@ export class ProjectPrograms {
       });
     }
     rpc.register("programs.container", {
-      execution: {
-        ...localResultExecution(scope, changed, saved),
-        durable: "programs.container",
-      },
+      execution: localResultExecution(scope, changed, saved),
       params(p): ProgramContainer {
         if (
           p.program !== OTHER_CONTAINER_PROGRAM ||
@@ -990,17 +890,12 @@ export class ProjectPrograms {
           template: templateName(p),
         };
       },
-      handler: async (ctx, setting) => {
-        if (ctx.execution?.localCommand) {
-          await ctx.execution.localCommand({
-            name: "programs.container",
-            input: setting,
-          });
-        } else {localWrite(ctx, (tx) =>
-            saveExecution(other, {
-              mode: setting.container ? "container" : "host",
-              template: setting.template,
-            }, tx), changed);}
+      handler: (ctx, setting) => {
+        localWrite(ctx, (tx) =>
+          saveExecution(other, {
+            mode: setting.container ? "container" : "host",
+            template: setting.template,
+          }, tx), changed);
         return saved();
       },
     });
@@ -1098,360 +993,4 @@ export class ProjectPrograms {
       }
     }
   }
-}
-
-/** The WAL ack publisher borrows notification ports, not mutation access. */
-export interface ProgramAckPort {
-  readonly policies: { publishCommitted(): void };
-  publishCommitted(change: { user: string }): void;
-}
-
-/** Read the Programs-owned facts for this transaction, after the effect. */
-export type ProgramChangeFacts = (tx: StoreWrite) => ProgramChanges;
-
-function missingProgramOwners(
-  programs: ProgramStore,
-  order: Pick<ProjectOrderStore, "list">,
-  user: string,
-  owners: () => ProgramOwnerEvidence,
-): string[] {
-  if (!programs.auto(user)) return [];
-  const known = new Set(programs.list(user).map((row) => row.owner));
-  const chosen = programs.members(user);
-  const evidence = new Map(owners().map(({ root, owner }) => [root, owner]));
-  const missing: string[] = [];
-  for (const { id, root } of order.list(user)) {
-    const owner = chosen.has(id) ? undefined : evidence.get(root);
-    if (owner && !known.has(owner)) {
-      missing.push(owner);
-      known.add(owner);
-    }
-  }
-  return missing;
-}
-
-function ensureProgramOwners(
-  programs: ProgramStore,
-  order: Pick<ProjectOrderStore, "list">,
-  user: string,
-  owners: () => ProgramOwnerEvidence,
-  tx: StoreWrite,
-): void {
-  for (const owner of missingProgramOwners(programs, order, user, owners)) {
-    programs.ensureAuto(user, owner, tx);
-  }
-}
-
-function deleteProgram(
-  programs: ProgramStore,
-  user: string,
-  id: string,
-  tx: StoreWrite,
-): void {
-  const row = programs.list(user).find((p) => p.id === id && !p.dismissed);
-  if (!row) throw new Error("Unknown program");
-  if (row.owner) programs.dismiss(user, id, tx);
-  else programs.remove(user, id, tx);
-}
-
-function assignProgram(
-  programs: ProgramStore,
-  order: Pick<ProjectOrderStore, "root" | "move">,
-  user: string,
-  params: ProgramAssign,
-  ensure: () => void,
-  tx: StoreWrite,
-): void {
-  if (!order.root(user, params.project)) throw new Error("Unknown project");
-  if (params.program === null) {
-    programs.unassign(user, params.project, tx);
-    ensure();
-  } else programs.assign(user, params.project, params.program, tx);
-  if ("before" in params && params.before !== undefined) {
-    order.move(user, params.project, { before: params.before }, tx);
-  }
-  if ("after" in params && params.after !== undefined) {
-    order.move(user, params.project, { after: params.after }, tx);
-  }
-}
-
-function reconcilePrograms(
-  programs: ProgramStore,
-  order: Pick<ProjectOrderStore, "list" | "root">,
-  user: string,
-  removed: readonly string[],
-  owners: () => ProgramOwnerEvidence,
-  tx: StoreWrite,
-): void {
-  const retired = removed.filter((id) => order.root(user, id) === undefined);
-  if (retired.length) programs.forget(user, retired, tx);
-  ensureProgramOwners(programs, order, user, owners, tx);
-}
-
-function createProgram(
-  programs: ProgramStore,
-  order: Pick<ProjectOrderStore, "list">,
-  user: string,
-  { name, projects = [] }: ProgramCreate,
-  tx: StoreWrite,
-): string {
-  if (projects.length) {
-    const known = new Set(order.list(user).map(({ id }) => id));
-    if (projects.some((id) => !known.has(id))) {
-      throw new Error("Unknown project");
-    }
-  }
-  const id = programs.create(user, name, tx);
-  for (const project of projects) programs.assign(user, project, id, tx);
-  return id;
-}
-
-function requireExecutionScope(
-  programs: ProgramStore,
-  order: Pick<ProjectOrderStore, "root">,
-  owner: string,
-  target: Pick<ExecutionScope, "kind" | "id">,
-): void {
-  if (target.kind === "program" && !programs.hasActive(owner, target.id)) {
-    throw new HarnessError("params", "Unknown program");
-  }
-  if (target.kind === "project" && !order.root(owner, target.id)) {
-    throw new HarnessError("params", "Unknown project");
-  }
-}
-
-function mergeProjectExecutionPolicy(
-  store: ProgramStore,
-  retired: string,
-  survivor: string,
-  tx: StoreWrite,
-): Pick<ExecutionConflict, "kept" | "discarded" | "pathsConflict"> | undefined {
-  const scope = { kind: "project", id: retired } as const;
-  const survivorScope = { kind: "project", id: survivor } as const;
-  const droppedPaths = store.paths.list({ scope });
-  const pathsConflict = !!droppedPaths.length &&
-    JSON.stringify(droppedPaths) !==
-      JSON.stringify(store.paths.list({ scope: survivorScope }));
-  if (droppedPaths.length) store.paths.replace({ scope }, [], tx);
-  const discardedChoice = store.policies.execution(scope);
-  if (!discardedChoice && !pathsConflict) return;
-  const discarded = discardedChoice ?? inherit;
-  const kept = store.policies.execution(survivorScope) ?? inherit;
-  if (discardedChoice) store.policies.setExecution(scope, inherit, tx);
-  if (
-    !pathsConflict && discarded.mode === kept.mode &&
-    (discarded.mode !== "container" ||
-      kept.mode === "container" && discarded.template === kept.template)
-  ) return;
-  return {
-    kept,
-    discarded,
-    ...(pathsConflict ? { pathsConflict: true as const } : {}),
-  };
-}
-
-/** Topology admission can reuse its detached path facts after rank has settled. */
-function programRankOwners(
-  evidence: ProjectOrderAdmission["evidence"],
-  remotes: ReturnType<Checkouts["remotes"]>,
-): ProgramOwnerEvidence {
-  const current = new Map(remotes.map((row) => [row.repository, row.owner]));
-  const directories = "completeIdentity" in evidence
-    ? evidence.completeIdentity
-    : evidence.directories;
-  return directories.flatMap(({ directory: root, topology }) => {
-    const repository = topology?.canonicalRoot ?? root;
-    const owner = current.get(repository);
-    return owner ? [{ root, repository, owner }] : [];
-  });
-}
-
-/** Owns Program writes on the durable worker; callers never receive the store. */
-export function createProgramWriter(
-  db: OtkDb,
-  order: ProjectOrderStore,
-  signing: SigningStore,
-  requests: Requests,
-  checkouts: Pick<Checkouts, "remotes">,
-) {
-  const programs = new ProgramStore(db, signing);
-  function changes(
-    tx: StoreWrite,
-    rank?: ProgramChanges["order"],
-  ): ProgramChanges {
-    return {
-      programs: programs.pendingChanges(tx),
-      execution: programs.policies.pendingChanges(tx),
-      signing: programs.pendingSigningChanges(tx),
-      order: rank ?? order.pendingChanges(tx),
-    };
-  }
-  function currentOwners(
-    { owners }: { owners: ProgramOwnerEvidence },
-  ): ProgramOwnerEvidence {
-    if (!owners.length) return owners;
-    const current = new Map(
-      checkouts.remotes().map((r) => [r.repository, r.owner]),
-    );
-    return owners.filter(({ repository, owner }) =>
-      current.get(repository) === owner
-    );
-  }
-  function ensure(
-    user: string,
-    input: { owners: ProgramOwnerEvidence },
-    tx: StoreWrite,
-  ): void {
-    ensureProgramOwners(programs, order, user, () => currentOwners(input), tx);
-  }
-  const complete = programCommandCompletion(requests, changes);
-  const registry: WriterRegistry<
-    ProgramCompletionCommands & ProgramMaintenanceCommands
-  > = {
-    "programs.create": function completeProgramCreate(input, tx) {
-      return complete(
-        "programs.create",
-        input,
-        tx,
-        (scope) =>
-          createProgram(programs, order, input.key.principal, input, scope),
-        created,
-      );
-    },
-    "programs.rename": function completeProgramRename(input, tx) {
-      return complete("programs.rename", input, tx, (scope) => {
-        programs.rename(input.key.principal, input.id, input.name, scope);
-        return true as const;
-      }, changed);
-    },
-    "programs.move": function completeProgramMove(input, tx) {
-      return complete("programs.move", input, tx, (scope) => {
-        programs.move(input.key.principal, input.id, input.target, scope);
-        return true as const;
-      }, changed);
-    },
-    "programs.delete": function completeProgramDelete(input, tx) {
-      return complete("programs.delete", input, tx, (scope) => {
-        deleteProgram(programs, input.key.principal, input.id, scope);
-        ensure(input.key.principal, input, scope);
-        return true as const;
-      }, changed);
-    },
-    "programs.assign": function completeProgramAssign(input, tx) {
-      return complete("programs.assign", input, tx, (scope) => {
-        const user = input.key.principal;
-        assignProgram(
-          programs,
-          order,
-          user,
-          input,
-          () => ensure(user, input, scope),
-          scope,
-        );
-        return true as const;
-      }, changed);
-    },
-    "programs.auto": function completeProgramAuto(input, tx) {
-      return complete("programs.auto", input, tx, (scope) => {
-        programs.setAuto(input.key.principal, input.value, scope);
-        ensure(input.key.principal, input, scope);
-        return true as const;
-      }, changed);
-    },
-    "programs.unassign": function writeProgramUnassign(input, tx) {
-      programs.unassign(input.user, input.project, tx);
-      ensure(input.user, input, tx);
-      return changes(tx);
-    },
-    "programs.reconcile": function writeProgramReconciliation(input, tx) {
-      reconcilePrograms(
-        programs,
-        order,
-        input.user,
-        input.removed,
-        () => currentOwners(input),
-        tx,
-      );
-      // Identity can change derived membership even with zero changed rows.
-      return { ...changes(tx), topologyUser: input.user };
-    },
-    "execution.set": function completeExecutionSetting(input, tx) {
-      return complete("execution.set", input, tx, (scope) => {
-        requireExecutionScope(
-          programs,
-          order,
-          input.key.principal,
-          input.target,
-        );
-        programs.policies.setExecution(input.target, input.setting, scope);
-        return true as const;
-      }, changed);
-    },
-    "execution.paths.edit": function completeExecutionPaths(input, tx) {
-      const { target, values } = input;
-      return complete("execution.paths.edit", input, tx, (scope) => {
-        if ("scope" in target) {
-          requireExecutionScope(
-            programs,
-            order,
-            input.key.principal,
-            target.scope,
-          );
-        }
-        programs.paths.replace(target, values, scope);
-        return true as const;
-      }, changed);
-    },
-    "programs.paths.materialize": function materializeExecutionPaths(
-      input,
-      tx,
-    ) {
-      programs.paths.materialize(
-        input.scope,
-        input.instance,
-        input.values,
-        tx,
-      );
-      return undefined;
-    },
-    "programs.container": function completeOtherContainer(input, tx) {
-      return complete("programs.container", input, tx, (scope) => {
-        programs.setContainer(
-          OTHER_CONTAINER_PROGRAM,
-          input.container,
-          input.template,
-          scope,
-        );
-        return true as const;
-      }, changed);
-    },
-  };
-  return {
-    registry,
-    signingScopes: {
-      hasActive(user: string, id: string): boolean {
-        return programs.hasActive(user, id);
-      },
-    },
-    mergeExecution(retired: string, survivor: string, tx: StoreWrite) {
-      return mergeProjectExecutionPolicy(programs, retired, survivor, tx);
-    },
-    /** Run inside rank admission, after the checkout and rank writes. */
-    reconcileRank(
-      rankOrder: ProjectOrderStore,
-      command: ProjectOrderAdmission,
-      tx: StoreWrite,
-    ): ProgramChanges {
-      const rank = rankOrder.pendingChanges(tx);
-      reconcilePrograms(
-        programs,
-        rankOrder,
-        command.user,
-        rank.flatMap(({ removed }) => removed ?? []),
-        () => programRankOwners(command.evidence, checkouts.remotes()),
-        tx,
-      );
-      return { ...changes(tx, rank), topologyUser: command.user };
-    },
-  };
 }

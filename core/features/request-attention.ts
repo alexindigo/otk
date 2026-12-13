@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type {
-  HydrationAttentionKind,
-  IndexEntry,
-  ServerFrame,
-  ViewLease,
-} from "@otk/protocol";
+import type { IndexEntry, ServerFrame, ViewLease } from "@otk/protocol";
 import type { IndexStore } from "../index/store.ts";
 import type { FrameSource } from "../ws/connections.ts";
 import type { SessionFormFact } from "./forms.ts";
+
+export type AttentionKind = "permission" | "question" | "form" | "finished";
 
 interface AttentionFacts {
   manualPermissionKeys?(id: string, keys: readonly string[]): readonly string[];
@@ -59,12 +56,12 @@ export class RequestAttention implements FrameSource {
   sessionForms(id?: string): Iterable<SessionFormFact> {
     return this.facts.sessionForms?.(id) ?? [];
   }
-  /** M can pass its grouped published rows so the summary reads forms only once. */
+  /** Group published rows once when summarizing multiple sessions. */
   attentionOf(
     id: string,
     watermark?: number,
     forms = this.sessionForms(id),
-  ): HydrationAttentionKind[] {
+  ): AttentionKind[] {
     const entry = this.index.snapshotEntry(id);
     if (entry?.deleted) return [];
 
@@ -73,7 +70,7 @@ export class RequestAttention implements FrameSource {
     const activity = entry?.activityAuthority === "stale"
       ? undefined
       : entry?.activity;
-    const kinds: HydrationAttentionKind[] = [];
+    const kinds: AttentionKind[] = [];
     if (activity?.permissions?.fresh === true) {
       const keys = activity.permissions.keys;
       const manual = this.facts.manualPermissionKeys?.(id, keys) ??

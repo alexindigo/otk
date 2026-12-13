@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { requireCapability } from "@otk/harness";
 import type { ContextMessage, Message, PublicFailure } from "@otk/protocol";
-import { NativeRequestFailure } from "../client.ts";
 import { observationFixture } from "../../../tests/support/error-observations.ts";
 import { test } from "../../../tests/support/resources.ts";
 
@@ -45,74 +44,6 @@ async function http(f: Fixture, index: number) {
     )
   );
 }
-
-test("command launch retains one HTTP record across a held commit", async () => {
-  const f = await observationFixture();
-  const storage = new Map<string, string>();
-  const held = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
-  let hold = true;
-  try {
-    await f.adapter.durableStorage({
-      get: (key) => storage.get(key),
-      scan: ({ prefix, after, limit }) =>
-        [...storage.keys()].sort().filter((key) =>
-          key.startsWith(prefix) && (after === undefined || key > after)
-        ).slice(0, limit).map((key) => ({ key, value: storage.get(key)! })),
-      batch: async (ops) => {
-        if (
-          hold && ops.some((op) => op.key.startsWith("records/identity/"))
-        ) {
-          hold = false;
-          held.resolve();
-          await release.promise;
-        }
-        for (const op of ops) {
-          if (op.op === "put") storage.set(op.key, op.value);
-          else storage.delete(op.key);
-        }
-      },
-    });
-    const outcome = requireCapability(f.adapter.capabilities, "commands")
-      .command({
-        sessionID: "opcv1-case-a",
-        command: "missing-command",
-        arguments: "",
-      });
-    const rejected = assertRejects(() => outcome, NativeRequestFailure);
-    await f.wait(() => f.requests.length === 1);
-    f.fail(0, "Unexpected server error", "same-http-request");
-    await held.promise;
-    assertEquals(records(f), [], "A held write cannot publish its record");
-    release.resolve();
-    const error = await rejected;
-    await native(f, "Command not found", "independent-command-verdict");
-
-    const rows = records(f);
-    assertEquals(rows.length, 2, "One HTTP row and one native verdict");
-    assertEquals(f.requests.length, 1, "Do not replay the uncertain effect");
-    assertEquals(error.facts?.record?.messageID, rows[0].id);
-    assertEquals(error.diagnosticID, failure(rows[0]).diagnosticID);
-    assertEquals(failure(rows[1]).facts?.runVerdict, true);
-    assertEquals(
-      [...storage.keys()].filter((key) => key.startsWith("records/identity/"))
-        .length,
-      2,
-    );
-    const { state } = await f.coherent();
-    assertEquals(
-      state.observations.map((
-        o,
-      ) => [o.source, o.failure?.facts?.record?.messageID]),
-      [["http", rows[0].id], ["event", rows[1].id]],
-    );
-    assertEquals(state.observations[0].ref, "same-http-request");
-  } finally {
-    release.resolve();
-    await f.stop();
-  }
-});
-
 for (const method of ["shell", "command"] as const) {
   test(`${method} failure attempt: a native event before HTTP settlement keeps its own record`, async () => {
     const f = await observationFixture();

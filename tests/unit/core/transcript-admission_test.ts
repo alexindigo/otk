@@ -8,7 +8,7 @@ import { bounded } from "../../support/resources.ts";
 type Lane = keyof typeof FETCH_SLOTS | "legacy";
 
 /** Use T' priority and slots over a deterministic feed of server facts. */
-function fixture(attention = (_id: string, _watermark?: number) => false) {
+function fixture(attention = (_id: string) => false) {
   return new TranscriptAdmission<Lane>({
     classify(demand) {
       if (!("sessionID" in demand)) return "background";
@@ -17,7 +17,7 @@ function fixture(attention = (_id: string, _watermark?: number) => false) {
       return fetchTier({
         kind: "content",
         session,
-        attention: attention(session.id, view?.attentionWatermark),
+        attention: attention(session.id),
       }, {
         currentSession: view?.selected === session.id ? session : undefined,
       })?.reservation ?? "legacy";
@@ -203,25 +203,16 @@ Deno.test("closing a socket aborts its active read and retires its queued reads"
 });
 
 Deno.test("only owned attention facts reserve the attention slot; legacy reads still settle", async () => {
-  // The request-contract gate supplies real native/Inbox facts to the
-  // production classifier. Here the fixture makes that input deterministic.
-  const scheduler = fixture((id, watermark) =>
-    id === "ask" || id === "finished" && watermark !== undefined &&
-      200 > Math.max(watermark, 198)
-  );
+  const scheduler = fixture((id) => id === "ask");
   const admitted: [string, Lane][] = [];
   const signal = new AbortController().signal;
-  const request = (
-    connection: string,
-    sessionID: string,
-    attentionWatermark?: number,
-  ) =>
+  const request = (connection: string, sessionID: string) =>
     scheduler.read(
       {
         connection,
         sessionID,
         variant: "newest",
-        view: () => ({ attentionWatermark }),
+        view: () => ({}),
         signal,
       },
       () => {},
@@ -231,16 +222,12 @@ Deno.test("only owned attention facts reserve the attention slot; legacy reads s
       },
     );
   await Promise.all([
-    request("legacy-finish", "finished"),
-    request("already-saw-finish", "finished", 200),
-    request("new-finish", "finished", 199),
+    request("legacy-idle", "idle"),
     request("legacy-ask", "ask"),
   ]);
   assertEquals(admitted, [
-    ["new-finish", "attention"],
     ["legacy-ask", "attention"],
-    ["legacy-finish", "legacy"],
-    ["already-saw-finish", "legacy"],
+    ["legacy-idle", "legacy"],
   ]);
 });
 

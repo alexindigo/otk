@@ -11,7 +11,6 @@ import type {
   CapabilityName,
   ExecutionOwner,
   FetchIdentity,
-  HydrationAttentionKind,
   IndexMetadata,
   RpcMethod,
   RpcResult,
@@ -19,17 +18,15 @@ import type {
 import { object } from "./params.ts";
 import type {
   PreparedRequest,
-  RegisteredRpcExecutionPolicy,
   RequestExecution,
   RpcExecutionPolicy,
 } from "../requests/types.ts";
-import { resolveExecutionPolicy } from "../requests/registered-policy.ts";
 import {
   foreignSession,
   type OwnershipMap,
   type SessionAdmission,
 } from "../index/ownership.ts";
-import { type DirectoryWrites, SessionReads } from "../index/session-reads.ts";
+import { SessionReads } from "../index/session-reads.ts";
 import { PlacementResolver, type PlacementScope } from "../placement.ts";
 import { OperationFailure } from "@otk/protocol";
 import {
@@ -88,8 +85,6 @@ export interface RpcContext {
   sessionTarget(sessionID: string): SessionTarget;
   instanceTargets(): SessionTarget[];
   sessionMetadata?(sessionID: string): IndexMetadata | undefined;
-  /** Submit one metadata page through the serving coordinator. */
-  scheduleBackground?: BackgroundReadSchedule;
   sessionDirectory(sessionID: string): Promise<string>;
   sessionDirectories(
     sessionIDs: readonly string[],
@@ -97,22 +92,12 @@ export interface RpcContext {
   ): Promise<Record<string, string>>;
 }
 
-export type BackgroundReadSchedule = <T>(
-  owner: Pick<RequestLifetime, "id" | "signal">,
-  method: string,
-  semanticKey: string,
-  run: (signal: AbortSignal) => Promise<T>,
-) => Promise<T>;
 /** Socket-owned leases are distinct from a single read's execution signal. */
 export interface RequestLifetime {
-  /** Capability negotiated by the owning socket, not by an RPC caller. */
-  readonly hydration?: 1;
   /** Captured view generation: failure/cancellation settles only its own first page. */
   firstPage?(sessionID: string): () => void;
   view?(): import("@otk/protocol").ViewLease;
   entries?(): ReadonlySet<string>;
-  /** This recipient's emitted index revision, not the population revision. */
-  indexRevision?(): number;
   id: string;
   signal: AbortSignal;
   defer(release: () => void): void | (() => void);
@@ -138,7 +123,7 @@ export class RpcRegistry {
   attentionKinds: (
     sessionID: string,
     watermark?: number,
-  ) => HydrationAttentionKind[] = () => [];
+  ) => ("permission" | "question" | "form" | "finished")[] = () => [];
   observeTranscriptMarks: (changed: () => void) => () => void = () => () => {};
   /** Classify without opening a provider or manufacturing an owner. */
   fetchIdentity(
@@ -172,7 +157,7 @@ export class RpcRegistry {
     placement: Pick<PlacementResolver, "resolve">;
     activation?: PlacementActivation;
   };
-  #policies = new Map<string, RegisteredRpcExecutionPolicy<never, unknown>>();
+  #policies = new Map<string, RpcExecutionPolicy<never, unknown>>();
   #legacyCapabilities = new Map<string, CapabilityName>();
   constructor(
     harness: Harness | (() => Harness),
@@ -287,13 +272,9 @@ export class RpcRegistry {
     this.#bindReads();
   }
   /** The Session Directory guards every read through `sessionReads`. */
-  #directoryWrites?: DirectoryWrites;
-  bindDirectory(directory: SessionDirectory, writes?: DirectoryWrites): void {
-    if (this.#directory === directory && this.#directoryWrites === writes) {
-      return;
-    }
+  bindDirectory(directory: SessionDirectory): void {
+    if (this.#directory === directory) return;
     this.#directory = directory;
-    this.#directoryWrites = writes;
     this.#bindReads();
   }
   #bindReads(): void {
@@ -306,7 +287,6 @@ export class RpcRegistry {
       sessions?.instances,
       sessions?.ownership,
       this.#directory,
-      this.#directoryWrites,
     );
   }
   #namedTarget(id?: string, native = false): SessionTarget {
@@ -416,13 +396,14 @@ export class RpcRegistry {
     if (this.#handlers.has(method)) {
       throw new HarnessError("method", `Method already registered: ${method}`);
     }
-    const policy = definition.execution &&
-      resolveExecutionPolicy(method, definition.execution);
+    const policy = definition.execution as
+      | RpcExecutionPolicy<never, unknown>
+      | undefined;
     this.#handlers.set(
       method,
       (raw) => {
         const params = definition.params(raw);
-        const scope = policy?.scope(params) ?? {};
+        const scope = definition.execution?.scope(params) ?? {};
         return {
           execution: policy,
           scope,
@@ -615,12 +596,12 @@ export class RpcRegistry {
   }
   policy(
     method: string,
-  ): RegisteredRpcExecutionPolicy<never, unknown> | undefined {
+  ): RpcExecutionPolicy<never, unknown> | undefined {
     return this.#policies.get(method);
   }
   admissionPolicy(
     method: string,
-  ): RegisteredRpcExecutionPolicy<never, unknown> | undefined {
+  ): RpcExecutionPolicy<never, unknown> | undefined {
     return this.#available(method) ? this.policy(method) : undefined;
   }
   methods(): string[] {

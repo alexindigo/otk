@@ -1,8 +1,21 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { PendingReplyCustody } from "@otk/protocol";
+import {
+  canonicalRequest,
+  type PendingReplyCustody,
+  type ReceiptData,
+} from "@otk/protocol";
 import type { RequestRecord } from "@otk/store";
 import { ExecutionFailure } from "./failures.ts";
-import { encodeReceiptFields } from "./local-completion.ts";
+
+function encodeReceiptFields(
+  receipt: ReceiptData,
+): Pick<RequestRecord, "receipt_kind" | "receipt_json"> {
+  const encoded: { kind: string; value: unknown } = receipt;
+  return {
+    receipt_kind: encoded.kind,
+    receipt_json: canonicalRequest(encoded.value),
+  };
+}
 
 /** Only the exact unclaimed custody receipt can cross the restart fence. */
 export function claimPendingReply(

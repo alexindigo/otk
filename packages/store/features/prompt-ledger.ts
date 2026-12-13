@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { OtkDb, StoreWrite } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
-import type { StoreQueries } from "../wal-reader.ts";
 import { PromptLedgerFiles } from "./prompt-ledger-files.ts";
 import type { BranchScope } from "./saved-branches.ts";
 
@@ -65,71 +64,52 @@ function decode<S extends StoredLedgerState>(
   return { ...row, state: JSON.parse(String(row.state)) } as LedgerRow<S>;
 }
 
-/** Reads metadata and payloads from the same acknowledged serving view. */
-export class PromptLedgerReads<
+/** Owns ledger records and their payload files. The caller owns transitions
+ * (the ledger state model), dispatch policy and native evidence. */
+export class PromptLedgerStore<
   S extends StoredLedgerState = StoredLedgerState,
 > {
-  protected readonly files: PromptLedgerFiles;
+  readonly #files: PromptLedgerFiles;
 
-  constructor(private readonly queries: StoreQueries, statePath: string) {
-    this.files = new PromptLedgerFiles(statePath);
+  constructor(readonly db: OtkDb) {
+    this.#files = new PromptLedgerFiles(db.statePath);
   }
 
   /** Records that still hold input, in admission order. */
   live(sessionID: string): LedgerRow<S>[] {
-    return this.queries.all(
-      `
+    return this.db.connection.prepare(`
       SELECT ${columns} FROM prompt_ledger
       WHERE session_id=? AND payload IS NOT NULL ORDER BY position
-    `,
-      sessionID,
-    ).map((row) => decode<S>(row)!);
+    `).all(sessionID).map((row) => decode<S>(row)!);
   }
 
   get(sessionID: string, messageID: string): LedgerRow<S> | undefined {
     return decode<S>(
-      this.queries.get(
+      this.db.connection.prepare(
         `SELECT ${columns} FROM prompt_ledger WHERE session_id=? AND message_id=?`,
-        sessionID,
-        messageID,
-      ),
+      ).get(sessionID, messageID),
     );
   }
 
   /** The intent an explicit Send again created from this one, if any. */
   successor(sessionID: string, messageID: string): string | undefined {
-    const row = this.queries.get(
+    const row = this.db.connection.prepare(
       "SELECT message_id FROM prompt_ledger WHERE session_id=? AND linked_to=?",
-      sessionID,
-      messageID,
-    );
+    ).get(sessionID, messageID);
     return row ? String(row.message_id) : undefined;
   }
 
   sessions(): string[] {
-    return this.queries.all(
+    return this.db.connection.prepare(
       "SELECT DISTINCT session_id FROM prompt_ledger WHERE payload IS NOT NULL",
-    ).map((row) => String(row.session_id));
+    ).all().map((row) => String(row.session_id));
   }
 
   readPayload(row: Pick<LedgerRow, "payloadRef">): string {
     if (!row.payloadRef) {
       throw new Error("The ledger no longer holds this input");
     }
-    return this.files.read(row.payloadRef);
-  }
-}
-
-/** Owns ledger records and their payload files. The caller owns transitions,
- * dispatch policy and native evidence. */
-export class PromptLedgerStore<
-  S extends StoredLedgerState = StoredLedgerState,
-> extends PromptLedgerReads<S> {
-  constructor(readonly db: OtkDb) {
-    super({
-      all: (sql, ...params) => db.connection.prepare(sql).all(...params),
-      get: (sql, ...params) => db.connection.prepare(sql).get(...params),
-    }, db.statePath);
+    return this.#files.read(row.payloadRef);
   }
 
   /** Admit an intent. The same identity with the same input returns its
@@ -155,7 +135,7 @@ export class PromptLedgerStore<
             input.kind ?? "prompt",
             input.createdAt,
             input.fingerprint,
-            this.files.write(input.payload),
+            this.#files.write(input.payload),
             JSON.stringify(admitted),
             input.branchScope ? JSON.stringify(input.branchScope) : null,
             input.consentBoundary ?? null,
@@ -179,7 +159,7 @@ export class PromptLedgerStore<
         input.kind ?? "prompt",
         input.createdAt,
         input.fingerprint,
-        this.files.write(input.payload),
+        this.#files.write(input.payload),
         JSON.stringify(admitted),
         input.branchScope ? JSON.stringify(input.branchScope) : null,
         input.consentBoundary ?? null,
@@ -200,24 +180,6 @@ export class PromptLedgerStore<
     tx?: StoreWrite,
   ): boolean {
     return this.db.write((scope) => {
-      const result = this.applyRetainingReleased(row, next, change, scope);
-      if (result.released) {
-        const reference = result.released;
-        this.db.afterCommit(scope, () => this.files.remove(reference));
-      }
-      return result.changed;
-    }, tx);
-  }
-
-  /** The worker returns the retired reference; only an acknowledged serving
-   * projection advance permits unlinking it. */
-  applyRetainingReleased(
-    row: Pick<LedgerRow<S>, "sessionID" | "messageID" | "state">,
-    next: S,
-    change: { release: boolean; bind?: string; expect?: string },
-    tx: StoreWrite,
-  ): { changed: boolean; released?: string } {
-    return this.db.write(() => {
       const { release } = change;
       const consent = change.bind !== undefined;
       const leavingConsent = change.expect !== undefined;
@@ -243,15 +205,15 @@ export class PromptLedgerStore<
         change.expect ?? null,
         change.expect ?? null,
       ).changes;
-      return {
-        changed,
-        ...(changed && reference ? { released: reference } : {}),
-      };
+      if (changed && reference) {
+        this.db.afterCommit(scope, () => this.#files.remove(reference));
+      }
+      return changed;
     }, tx);
   }
 
   /** A restart cannot know whether an in-flight handoff reached native. */
-  recoverInterrupted(tx?: StoreWrite): void {
+  recoverInterrupted(): void {
     this.db.write(() => {
       this.db.connection.prepare(`
         UPDATE prompt_ledger SET phase='unknown',
@@ -263,7 +225,7 @@ export class PromptLedgerStore<
       const live = this.db.connection.prepare(
         "SELECT payload FROM prompt_ledger WHERE payload IS NOT NULL",
       ).all();
-      this.files.collect(new Set(live.map((row) => String(row.payload))));
-    }, tx);
+      this.#files.collect(new Set(live.map((row) => String(row.payload))));
+    });
   }
 }

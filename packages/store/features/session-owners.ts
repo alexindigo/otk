@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { OtkDb, StoreWrite } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
-import type { StoreQueries } from "../wal-reader.ts";
-import { connectionReadQueries } from "./read-projections.ts";
 type StoredPlacement = {
   kind:
     | "host-default"
@@ -23,58 +21,34 @@ export const sessionOwnersMigrations: FeatureMigrations = {
   }],
 };
 
-export function readSessionOwner(
-  queries: Pick<StoreQueries, "get">,
-  id: string,
-): string | undefined {
-  return queries.get(
-    "SELECT instance_id FROM session_owners WHERE session_id=?",
-    id,
-  )?.instance_id as string | undefined;
-}
-
-export function readSessionPlacement(
-  queries: Pick<StoreQueries, "get">,
-  id: string,
-): StoredPlacement | undefined {
-  const row = queries.get(
-    "SELECT owner_kind, owner_source FROM session_owners WHERE session_id=?",
-    id,
-  );
-  return row?.owner_kind
-    ? {
-      kind: row.owner_kind as StoredPlacement["kind"],
-      source: String(row.owner_source),
-    }
-    : undefined;
-}
-
 /** Durable first claims. Neither deletion nor eviction releases one. */
 export class SessionOwners {
-  readonly #queries: StoreQueries;
-
-  constructor(readonly db: OtkDb) {
-    this.#queries = connectionReadQueries(db.connection);
-  }
+  constructor(readonly db: OtkDb) {}
 
   get(id: string): string | undefined {
-    return readSessionOwner(this.#queries, id);
+    return this.db.connection.prepare(
+      "SELECT instance_id FROM session_owners WHERE session_id=?",
+    ).get(id)?.instance_id as string | undefined;
   }
 
   placement(id: string): StoredPlacement | undefined {
-    return readSessionPlacement(this.#queries, id);
+    const row = this.db.connection.prepare(
+      "SELECT owner_kind, owner_source FROM session_owners WHERE session_id=?",
+    ).get(id);
+    return row?.owner_kind
+      ? {
+        kind: row.owner_kind as StoredPlacement["kind"],
+        source: String(row.owner_source),
+      }
+      : undefined;
   }
 
-  recordPlacement(
-    id: string,
-    instance: string,
-    owner: StoredPlacement,
-    tx?: StoreWrite,
-  ): void {
+  recordPlacement(id: string, instance: string, owner: StoredPlacement): void {
     this.db.write(() =>
       this.db.connection.prepare(
         "UPDATE session_owners SET owner_kind=?, owner_source=? WHERE session_id=? AND instance_id=? AND owner_kind IS NULL",
-      ).run(owner.kind, owner.source, id, instance), tx);
+      ).run(owner.kind, owner.source, id, instance)
+    );
   }
 
   /** Check a complete witness (e.g. child and parent) before inserting any of it. */

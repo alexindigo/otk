@@ -25,7 +25,6 @@ import {
   resolveSessionInstance,
 } from "../instances.ts";
 import {
-  claimProvenSession,
   foreignSession,
   type OwnershipMap,
   type SessionAdmission,
@@ -104,17 +103,6 @@ export function sessionMissing(verdict?: DirectoryVerdict): ExecutionFailure {
   });
 }
 
-export type DirectoryWrites = {
-  missing(key: SessionDirectoryKey): Promise<DirectoryVerdict>;
-  found(key: SessionDirectoryKey): Promise<DirectoryVerdict>;
-  confirmDelete?(
-    scope: SessionAdmission,
-    id: string,
-    current: () => boolean,
-    recovery: boolean,
-  ): boolean | Promise<boolean>;
-};
-
 /** Bounded session acquisition and the one guard for session reads (plan
  * decision 3): no read for a session the Session Directory has closed, and
  * an unowned session is proven by one batched identity probe first. */
@@ -132,38 +120,14 @@ export class SessionReads {
     readonly instances?: InstanceRegistry,
     readonly ownership?: OwnershipMap,
     readonly directory?: SessionDirectory,
-    readonly directoryWrites?: DirectoryWrites,
   ) {}
 
-  /** Declaration of support across the served roster, independent of readiness. */
-  supportsMetadataCoverage(): boolean {
-    if (!this.instances) {
-      return this.standalone().core.metadataCoverage === true;
-    }
-    return this.instances.size > 0 &&
-      [...this.instances.values()].every(({ harness }) =>
-        harness.core.metadataCoverage === true
-      );
-  }
-
-  /** Delete effects and recovery use the same fence as native index evidence. */
-  confirmDelete(
-    scope: SessionAdmission | undefined,
-    id: string,
-    signal: AbortSignal | undefined,
-    recovery = false,
-  ): boolean | Promise<boolean> | undefined {
-    const confirm = this.directoryWrites?.confirmDelete;
-    if (!confirm) return;
-    return !!scope && confirm(scope, id, () => !signal?.aborted, recovery);
-  }
-
-  async #recordMissing(
+  #recordMissing(
     source: Source,
     key: SessionDirectoryKey,
     generation: string | undefined,
     proof: "native" | "inventory",
-  ): Promise<DirectoryVerdict> {
+  ): DirectoryVerdict {
     if (
       generation !== source.providerGeneration || !source.admission?.active() ||
       !source.admission.allows(key.sessionID) ||
@@ -171,7 +135,6 @@ export class SessionReads {
     ) {
       throw unconfirmedSession();
     }
-    if (this.directoryWrites) return await this.directoryWrites.missing(key);
     this.directory!.missing(key);
     return this.directory!.verdict(key);
   }
@@ -338,14 +301,10 @@ export class SessionReads {
   }
 
   /** Positive native evidence reopens a session native had called missing. */
-  async #found(source: Source, id: string): Promise<void> {
+  #found(source: Source, id: string): void {
     const key = this.#key(source, id);
     if (!key || !source.admission?.active()) return;
-    if (this.directoryWrites) {
-      if (this.directory!.verdict(key).state === "missing") {
-        await this.directoryWrites.found(key);
-      }
-    } else this.directory!.found(key);
+    this.directory!.found(key);
   }
 
   #source(instance: InstanceRuntime): Source {
@@ -396,18 +355,15 @@ export class SessionReads {
     return runtime?.publication().active() ? runtime.harness.core : undefined;
   }
 
-  async #accept(
+  #accept(
     source: Source,
     id: string,
     row: Pick<SessionIdentity, "id" | "parentID">,
-  ): Promise<void> {
+  ): void {
     if (id !== row.id) {
       throw new Error(`Session read returned ${row.id} for ${id}`);
     }
-    if (
-      source.admission &&
-      !await claimProvenSession(source.admission, row.id, row.parentID)
-    ) {
+    if (source.admission && !source.admission.claim(row.id, row.parentID)) {
       foreignSession();
     }
   }
@@ -600,7 +556,7 @@ export class SessionReads {
       const accepted = [];
       for (const item of items) {
         signal.throwIfAborted();
-        if (await claimProvenSession(admission, item.id, item.parentID)) {
+        if (admission.claim(item.id, item.parentID)) {
           accepted.push(owned(item, admission));
         }
       }
@@ -667,7 +623,7 @@ export class SessionReads {
       for (const row of page.items) {
         signal?.throwIfAborted();
         if (typeof parent === "string" && row.parentID !== parent) continue;
-        if (await claimProvenSession(source.admission, row.id, row.parentID)) {
+        if (source.admission.claim(row.id, row.parentID)) {
           items.push(row);
         }
       }

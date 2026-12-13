@@ -4,10 +4,9 @@ import type { RpcRegistry } from "../ws/registry.ts";
 import { object, sessionID, text } from "../ws/params.ts";
 import type { StoreWrite } from "@otk/store";
 import type { ContentSession } from "@otk/protocol";
-import { MAX_SESSION_TITLE, OperationFailure } from "@otk/protocol";
+import { MAX_SESSION_TITLE } from "@otk/protocol";
 import type { RpcContext, SessionTarget } from "../ws/registry.ts";
 import type { taskCreate } from "./task-create.ts";
-import { acknowledgedCreatedSession } from "./created-session-commands.ts";
 import {
   capability,
   recoveryTarget,
@@ -70,27 +69,19 @@ export function register(
   if (standalone && !standalone.capabilities.sessionActions) return;
   const compacted = completionReceipt("session-compacted"),
     deleted = completionReceipt("session-deleted");
-  async function finish(
+  function finish(
     ctx: RpcContext,
     value: ContentSession,
     prepare?: Awaited<ReturnType<NonNullable<typeof prepareFork>>>,
-  ): Promise<ContentSession> {
-    const placement = prepare?.(value);
-    if (ctx.execution?.localCommand) {
-      await acknowledgedCreatedSession(ctx.execution.localCommand({
-        name: "session.fork",
-        input: { placement: placement?.placement },
-      }));
-      return value;
-    }
+  ): ContentSession {
     return ctx.execution
       ? ctx.execution.local((tx) => {
-        if (placement) return placement.place(tx);
+        if (prepare) return prepare(value, tx);
         created?.(value.directory, tx);
         return value;
       }, createdReceipt.encode)
-      : placement
-      ? ctx.directStore().write(placement.place)
+      : prepare
+      ? ctx.directStore().write((tx) => prepare(value, tx))
       : (created?.(value.directory), value);
   }
   rpc.register("session.compact", {
@@ -131,7 +122,6 @@ export function register(
         (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
         createdReceipt,
       ),
-      durable: "session.fork",
       recover: async (ctx, record, execution) => {
         if (record.receipt_kind !== createdReceipt.kind) {
           return Promise.resolve({
@@ -181,31 +171,25 @@ export function register(
         (id: string) => ({ sessionID: id, resource: "lifetime" }),
         deleted,
       ),
-      recover: async (ctx, record, execution) => {
+      recover: (ctx, record) => {
         // Completed receipts are historical results, not permission to delete
         // an identity again if it was later restored.
         if (
           record.state === "succeeded" && record.receipt_kind === deleted.kind
         ) {
-          return { state: "complete", result: null };
+          return Promise.resolve({ state: "complete", result: null });
         }
         const target = recoveryTarget(ctx, record);
         const id = record.scope_session!;
-        const accepted = ctx.sessionReads.confirmDelete(
-          target.sessionAdmission,
-          id,
-          execution.signal,
-          true,
+        const confirmed = record.receipt_kind === deleted.kind ||
+          (target.sessionAdmission?.owns(id) ?? true) &&
+            !!ctx.sessionMetadata?.(id)?.deleted;
+        return Promise.resolve(
+          confirmed ? { state: "complete", result: null } : {
+            state: "pending",
+            progress: { phase: "reconciling", code: "checking-outcome" },
+          },
         );
-        const confirmed = accepted === undefined
-          ? record.receipt_kind === deleted.kind ||
-            (target.sessionAdmission?.owns(id) ?? true) &&
-              !!ctx.sessionMetadata?.(id)?.deleted
-          : await accepted;
-        return confirmed ? { state: "complete", result: null } : {
-          state: "pending",
-          progress: { phase: "reconciling", code: "checking-outcome" },
-        };
       },
     },
     params: (p) => sessionID(p)!,
@@ -214,19 +198,7 @@ export function register(
       const actions = capability(target, "sessionActions");
       return sessionEffect(ctx, target, id, async (operation) => {
         await actions.remove(id, operation);
-        const accepted = ctx.sessionReads.confirmDelete(
-          target.sessionAdmission,
-          id,
-          operation?.signal,
-        );
-        if (accepted === undefined) await ownedDelete?.(target, id);
-        else if (!await accepted) {
-          throw new OperationFailure(
-            "unavailable",
-            "session.unconfirmed",
-            undefined,
-          );
-        }
+        await ownedDelete?.(target, id);
         return null;
       }, deleted);
     },

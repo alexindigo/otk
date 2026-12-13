@@ -439,8 +439,6 @@ export function createDockerHarness(
     applyContainerTemplate: () => change("apply"),
     currentTemplateChanges,
     storage: inner.storage?.bind(inner),
-    durableStorage: inner.durableStorage?.bind(inner),
-    acknowledgedPublication: inner.acknowledgedPublication,
     catalogSnapshots: inner.catalogSnapshots?.bind(inner),
     capabilities: Object.freeze({ ...inherited, ...registry.capabilities }),
     core: {

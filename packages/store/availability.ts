@@ -64,10 +64,6 @@ export interface StorageConnection {
 export class StorageAvailability {
   #failures = new Map<string | symbol, StorageFailure>();
   #probes = new Map<symbol, () => void>();
-  #remoteProbes = new Map<
-    string,
-    { run: () => Promise<void>; running: boolean }
-  >();
   #listeners = new Set<(status: StorageStatus) => void>();
   #gap = 0;
   status(): StorageStatus {
@@ -131,40 +127,6 @@ export class StorageAvailability {
   failure(database: string): StorageFailure | undefined {
     return this.#failures.get(database);
   }
-
-  /** Remote owners publish their own recovery only after acknowledging a commit. */
-  registerRemoteProbe(database: string, run: () => Promise<void>): () => void {
-    if (this.#remoteProbes.has(database)) {
-      throw new Error("Storage recovery owner already registered");
-    }
-    const probe = { run, running: false };
-    this.#remoteProbes.set(database, probe);
-    return () => {
-      if (this.#remoteProbes.get(database) === probe) {
-        this.#remoteProbes.delete(database);
-      }
-    };
-  }
-
-  #probeRemote(database: string): void {
-    const probe = this.#remoteProbes.get(database);
-    if (!probe || probe.running) return;
-    probe.running = true;
-    const run = async () => {
-      try {
-        await probe.run();
-      } catch (error) {
-        if (
-          this.#remoteProbes.get(database) === probe && !storageProblem(error)
-        ) {
-          console.error("Storage recovery probe failed", error);
-        }
-      } finally {
-        probe.running = false;
-      }
-    };
-    void run();
-  }
   register(database: string, probe: () => void): StorageConnection {
     const source = Symbol(database);
     this.#probes.set(source, probe);
@@ -190,11 +152,7 @@ export class StorageAvailability {
   /** At most one tiny synchronous transaction per failed connection per tick. */
   probe(): void {
     for (const source of [...this.#failures.keys()]) {
-      if (typeof source === "string") {
-        this.#probeRemote(source);
-        continue;
-      }
-      const probe = this.#probes.get(source);
+      const probe = typeof source === "symbol" && this.#probes.get(source);
       if (!probe) continue;
       try {
         probe();

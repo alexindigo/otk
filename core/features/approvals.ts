@@ -3,6 +3,7 @@ import { HarnessError } from "@otk/harness";
 import {
   ACTIVITY_PAGE_SIZE,
   isCancellation,
+  isSessionID,
   OperationFailure,
 } from "@otk/protocol";
 import {
@@ -21,27 +22,107 @@ import {
   type ServerFrame,
   type ViewLease,
 } from "@otk/protocol";
-import type { PermissionStore } from "@otk/store";
+import type { PermissionStore, StoreWrite } from "@otk/store";
 import type { IndexStore } from "../index/store.ts";
 import type { FrameSource } from "../ws/connections.ts";
 import type { RpcRegistry } from "../ws/registry.ts";
 import type { InstanceRegistry } from "../instances.ts";
-import { sessionID, text } from "../ws/params.ts";
+import { object, sessionID, text } from "../ws/params.ts";
 import {
   localWrite,
+  metadataReceipt,
   preparedLocalExecution,
   readExecution,
 } from "../requests/policies.ts";
 import { projectPath } from "./project-scan.ts";
-import {
-  acknowledgedApprovalValue,
-  type ApprovalWritePort,
-  beginApprovalActivity,
-  policyReceipt,
-  projectReceipt,
-  writeProjectChoice,
-  writeSessionChoice,
-} from "./approval-writes.ts";
+
+const policyReceipt = metadataReceipt(
+  "approval-policy",
+  function parsePolicy(value) {
+    const snapshot = object(value);
+    if (
+      !Array.isArray(snapshot.enabled) ||
+      !snapshot.enabled.every(isSessionID) ||
+      !Number.isSafeInteger(snapshot.revision) || Number(snapshot.revision) < 0
+    ) throw new TypeError("Invalid approval policy receipt");
+    return {
+      enabled: [...snapshot.enabled] as string[],
+      revision: Number(snapshot.revision),
+    };
+  },
+);
+
+const projectReceipt = metadataReceipt(
+  "approval-project-policy",
+  function parseProjectPolicy(value) {
+    const { enabled } = object(value);
+    if (typeof enabled !== "boolean") {
+      throw new TypeError("Invalid project approval policy receipt");
+    }
+    return { enabled };
+  },
+);
+
+function writeSessionChoice(
+  store: PermissionStore,
+  input: {
+    sessionID: string;
+    enabled: boolean | null;
+    root?: boolean;
+    deleted: boolean;
+  },
+  tx: StoreWrite,
+): boolean {
+  const previous = store.sessionPolicy(input.sessionID);
+  if (input.enabled === true && (input.deleted || input.root !== true)) {
+    throw new HarnessError("permission", "Session is no longer available");
+  }
+  const root = input.root ?? (previous !== undefined);
+  // Legacy callers can clear a helper's stale row, but not set one.
+  const choice = input.enabled === false && (input.deleted || !root)
+    ? null
+    : input.enabled;
+  store.setAuto(input.sessionID, choice, tx);
+  return previous !== (choice ?? undefined);
+}
+
+function writeProjectChoice(
+  store: PermissionStore,
+  input: {
+    instance: string;
+    projectID: string;
+    enabled: boolean;
+    expected: boolean;
+  },
+  tx: StoreWrite,
+): { enabled: boolean } {
+  if (store.projectPolicy(input.instance, input.projectID) !== input.expected) {
+    throw new HarnessError(
+      "project.conflict",
+      "The project approval setting changed elsewhere",
+    );
+  }
+  store.setProject(input.instance, input.projectID, input.enabled, tx);
+  return { enabled: input.enabled };
+}
+
+function beginApprovalActivity(
+  store: PermissionStore,
+  { activity, ancestors, recovering }: {
+    activity: Parameters<PermissionStore["start"]>[0];
+    ancestors: string[];
+    recovering?: true;
+  },
+): { state: "started"; id: number } | { state: "confirmed" | "unconfirmed" } {
+  const { session, requestID, source, owner, reply } = activity;
+  if (store.confirmed(session, requestID)) return { state: "confirmed" };
+  if (recovering && source === "manual" && owner !== undefined) {
+    const id = store.manualStart(session, requestID, owner, reply);
+    if (id !== undefined) return { state: "started", id };
+  }
+  if (store.unconfirmed(session, requestID)) return { state: "unconfirmed" };
+  return { state: "started", id: store.start(activity, ancestors) };
+}
 
 const defaultDecision: ApprovalDecision = { scope: "default", enabled: false };
 const projectKey = (id?: string) => !!id && id !== "global";
@@ -192,13 +273,11 @@ export class PermissionFeature implements FrameSource {
   #controller = new AbortController();
   #requestIdentity = crypto.randomUUID();
   #stops: (() => void)[];
-  #retirements = new Map<string, { epoch: number; pending: boolean }>();
   constructor(
     readonly store: PermissionStore,
     readonly index: IndexStore,
     capability: PermissionsCapability | undefined,
     readonly instances?: InstanceRegistry,
-    private readonly writes?: ApprovalWritePort,
   ) {
     this.#default = instances?.default.descriptor.id ?? "host";
     let stopAdding: (() => void) | undefined;
@@ -239,7 +318,7 @@ export class PermissionFeature implements FrameSource {
           !!entry.deleted !== !!previous.deleted;
         if (delta && !topology) return;
         observe(entry);
-        if (entry.deleted && (topology || !this.writes)) {
+        if (entry.deleted) {
           this.#retirePolicy(entry.id);
         }
         const attention = !previous ||
@@ -351,30 +430,14 @@ export class PermissionFeature implements FrameSource {
     queueMicrotask(() => {
       this.#policyScheduled = false;
       if (this.#closed) return;
-      // Worker receipts name the exact committed-policy revision. Topology
-      // frames still repaint at the same revision; they do not settle writes.
-      if (!this.writes) this.#revision++;
+      this.#revision++;
       const frame = this.snapshot();
       for (const listener of this.#listeners) listener(frame);
     });
   }
   #retirePolicy(sessionID: string): void {
     if (this.#manualFallback.delete(sessionID)) this.#publishPolicy();
-    if (!this.writes) {
-      this.store.setAuto(sessionID, null);
-      return;
-    }
-    const previous = this.#retirements.get(sessionID);
-    const retirement = { epoch: (previous?.epoch ?? 0) + 1, pending: true };
-    this.#retirements.set(sessionID, retirement);
-    void this.writes.execute({
-      name: "permission.clear",
-      input: { sessionID, retirement: retirement.epoch },
-    }).then(function acknowledgedRetirement() {
-      retirement.pending = false;
-    }, function failedRetirement(error) {
-      console.error("permission policy retirement:", error);
-    });
+    this.store.setAuto(sessionID, null);
   }
   /** Native allow/block never enter the request inventory. Resolve only asks.
    * Missing/cyclic ancestry cannot authorize a project fallback. */
@@ -426,7 +489,7 @@ export class PermissionFeature implements FrameSource {
     return fallback ? keys.filter((key) => fallback.has(key)) : [];
   }
   #markFallback(session: string, id: string): void {
-    if (this.#closed || this.#retirements.get(session)?.pending) return;
+    if (this.#closed) return;
     const entry = this.index.snapshotEntry(session);
     const pending = entry?.activity?.permissions;
     if (
@@ -624,7 +687,6 @@ export class PermissionFeature implements FrameSource {
             if (this.#attempted.has(key)) continue;
             if (this.#flights.has(key)) continue;
             if (!this.#observed(native.capability, request)) continue;
-            const retirement = this.#retirements.get(request.sessionID)?.epoch;
             this.#attempted.add(key);
             try {
               await this.#answer(request, {
@@ -635,9 +697,7 @@ export class PermissionFeature implements FrameSource {
                 rule,
                 rejected: (error) => {
                   if (
-                    generation !== this.#generation || epoch !== native.epoch ||
-                    retirement !==
-                      this.#retirements.get(request.sessionID)?.epoch
+                    generation !== this.#generation || epoch !== native.epoch
                   ) return;
                   if (
                     error.code === "permission.inventory-changed" ||
@@ -749,9 +809,7 @@ export class PermissionFeature implements FrameSource {
     const stillAllowed = () => {
       const current = this.decision(request.sessionID);
       return current.enabled && current.scope === rule?.scope &&
-        current.id === rule?.id &&
-        !this.#retirements.get(request.sessionID)?.pending &&
-        !this.#retirements.get(current.id ?? "")?.pending;
+        current.id === rule?.id;
     };
     if (rule && !stillAllowed()) return;
     this.#flights.add(key);
@@ -804,28 +862,14 @@ export class PermissionFeature implements FrameSource {
       ancestors: this.index.hierarchy.ancestors(request.sessionID),
       ...(custody?.resending && { recovering: true as const }),
     };
-    const finish = async (
+    const finish = (
       id: number,
       result: Parameters<PermissionStore["finish"]>[1],
     ) => {
-      if (!this.writes) {
-        this.store.finish(id, result);
-        return;
-      }
-      const ack = this.writes.execute({
-        name: "permission.activity.finish",
-        input: { id, result },
-      });
-      await (context?.wait?.(ack) ?? ack);
+      this.store.finish(id, result);
     };
     try {
-      const ack = this.writes?.execute({
-        name: "permission.activity.start",
-        input: admission,
-      });
-      const started = ack
-        ? (await (context?.wait?.(ack) ?? ack)).value
-        : beginApprovalActivity(this.store, admission);
+      const started = beginApprovalActivity(this.store, admission);
       if (started.state === "confirmed") {
         throw rejectedReply(
           "Permission request is already being answered",
@@ -939,7 +983,6 @@ export class PermissionFeature implements FrameSource {
           (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
           policyReceipt,
         ),
-        durable: "permission.auto",
         ordering: "target",
       },
       params(p) {
@@ -954,7 +997,6 @@ export class PermissionFeature implements FrameSource {
       handler: async (ctx, input) => {
         let identity = this.index.hierarchy.identity(input.sessionID);
         const deleted = () => this.index.getMetadata(input.sessionID)?.deleted;
-        const retirement = this.#retirements.get(input.sessionID)?.epoch ?? 0;
         if (input.enabled && deleted()) {
           throw new HarnessError(
             "permission",
@@ -999,21 +1041,9 @@ export class PermissionFeature implements FrameSource {
           ...input,
           root: current ? canAutoApprove(current) : undefined,
           deleted: !!deleted(),
-          retirement,
         };
-        if (ctx.execution?.localCommand) {
-          return acknowledgedApprovalValue(ctx.execution.localCommand({
-            name: "permission.auto",
-            input: choice,
-          }));
-        }
         return localWrite(ctx, (tx) => {
-          const changed = writeSessionChoice(
-            this.store,
-            choice,
-            retirement,
-            tx,
-          );
+          const changed = writeSessionChoice(this.store, choice, tx);
           return {
             enabled: this.store.enabled(),
             revision: this.#revision + (changed ? 1 : 0),
@@ -1050,7 +1080,6 @@ export class PermissionFeature implements FrameSource {
           }),
           projectReceipt,
         ),
-        durable: "permission.project.set",
         ordering: "target",
       },
       params(p) {
@@ -1088,12 +1117,6 @@ export class PermissionFeature implements FrameSource {
         }
         const { instance, projectID, enabled, expected } = input;
         const choice = { instance, projectID, enabled, expected };
-        if (ctx.execution?.localCommand) {
-          return acknowledgedApprovalValue(ctx.execution.localCommand({
-            name: "permission.project.set",
-            input: choice,
-          }));
-        }
         return localWrite(
           ctx,
           (tx) =>

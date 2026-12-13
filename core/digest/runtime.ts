@@ -45,12 +45,8 @@ export class InstanceDigest {
         (() => diagnostics.admission!(instance)),
       diagnostic: (error) =>
         diagnostic("warn", `session digest (${instance})`, error),
-      metadata: (entries, currentPublication) => {
-        const index = this.#index;
-        if (!index || !currentPublication()) return;
-        const merge: NonNullable<
-          Parameters<SessionIndexView["upsertCatalog"]>[1]
-        > = (entry, current) => {
+      metadata: (entries) => {
+        this.#index?.upsertCatalog(entries, (entry, current) => {
           if (!current) return entry;
           if (
             options.keepNewerMetadata && current.timeUpdated > entry.timeUpdated
@@ -76,27 +72,18 @@ export class InstanceDigest {
               delivered: entry.activity?.delivered,
             },
           };
-        };
-        if (index.publishAcknowledgedCatalog) {
-          return index.publishAcknowledgedCatalog(
-            entries,
-            merge,
-            currentPublication,
-          );
-        }
-        return index.upsertCatalog(entries, merge, currentPublication);
+        });
       },
-      publish: ({ sessionID, revision, delta }, current, track) => {
+      publish: ({ sessionID, revision, delta }) => {
         const index = this.#index;
         if (!index) return;
-        function lifetimeInstalled(deleted: boolean) {
-          options.deletionChanged?.(sessionID, deleted);
+        const wasDeleted = !!index.get(sessionID)?.deleted;
+        if (
+          index.applyDigest({ id: sessionID, revision, ...delta }) &&
+          (delta.deleted || wasDeleted)
+        ) {
+          options.deletionChanged?.(sessionID, !!delta.deleted);
         }
-        const change = { id: sessionID, revision, ...delta };
-        const result =
-          index.publishDigest?.(change, current, lifetimeInstalled) ??
-            index.applyDigest(change, lifetimeInstalled);
-        if (typeof result !== "boolean") track(result.then(() => {}));
       },
       unready: (ids) => {
         const index = this.#index;

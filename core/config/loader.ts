@@ -125,18 +125,6 @@ function read(file: string, required: boolean, errors: string[]): Tree | null {
     return null;
   }
 }
-function validateHydration(
-  hydration: LeafValue | Tree | undefined,
-  errors: string[],
-): void {
-  if (!isObject(hydration)) return;
-  for (const [key, value] of Object.entries(hydration)) {
-    if (typeof value === "number" && (value < 1 || value > 500)) {
-      const p = `hydration.${key}`;
-      errors.push(`${p} (${envName(p)}): expected integer 1..500`);
-    }
-  }
-}
 export interface LoadSources {
   defaultsPath: string;
   overlayPath?: string;
@@ -229,7 +217,6 @@ export function loadServiceConfig(
       envOverridden.push(p);
     }
   }
-  validateHydration(tree.hydration, errors);
   if (isObject(tree.storage)) {
     const value = tree.storage.busyms;
     if (

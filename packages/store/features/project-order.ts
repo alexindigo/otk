@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { OtkDb, type StoreWrite } from "../db.ts";
-import type { StoreQueries } from "../wal-reader.ts";
+import type { OtkDb, StoreWrite } from "../db.ts";
 import { key, MetadataChanges } from "./metadata.ts";
-import { connectionReadQueries } from "./read-projections.ts";
 
 interface ProjectOrderRow {
   id: string;
@@ -14,10 +12,8 @@ interface ProjectOrderRow {
 /** Durable rank and alias writes; admission policy belongs to the server. */
 type OrderChange = { user: string; removed?: string[] };
 export class ProjectOrderStore extends MetadataChanges<OrderChange> {
-  readonly #writer?: OtkDb;
-  readonly #queries: StoreQueries;
   constructor(
-    source: OtkDb | StoreQueries,
+    readonly db: OtkDb,
     readonly merged?: (
       user: string,
       retired: string,
@@ -25,26 +21,7 @@ export class ProjectOrderStore extends MetadataChanges<OrderChange> {
       tx: StoreWrite,
     ) => void,
   ) {
-    super(source instanceof OtkDb ? source : undefined);
-    this.#writer = source instanceof OtkDb ? source : undefined;
-    this.#queries = source instanceof OtkDb
-      ? connectionReadQueries(source.connection)
-      : source;
-  }
-  get db(): OtkDb {
-    if (!this.#writer) {
-      throw new Error("Use the durable worker to write project order");
-    }
-    return this.#writer;
-  }
-  pendingChanges(tx: StoreWrite): OrderChange[] {
-    return this.pendingMetadata(tx);
-  }
-  publishCommitted(change: OrderChange): void {
-    if (this.#writer) {
-      throw new Error("Direct project order publishes in its transaction");
-    }
-    this.changed(change);
+    super(db);
   }
   protected override changeKey(value: OrderChange): string {
     return value.user;
@@ -61,10 +38,9 @@ export class ProjectOrderStore extends MetadataChanges<OrderChange> {
   list(user: string): ProjectOrderRow[] {
     const projects = new Map<string, ProjectOrderRow>();
     for (
-      const row of this.#queries.all(
+      const row of this.db.connection.prepare(
         "SELECT id, root, repo FROM project_order WHERE user=? ORDER BY rank",
-        key(user),
-      )
+      ).all(key(user))
     ) {
       const id = String(row.id);
       projects.set(id, {
@@ -75,27 +51,22 @@ export class ProjectOrderStore extends MetadataChanges<OrderChange> {
       });
     }
     for (
-      const row of this.#queries.all(
+      const row of this.db.connection.prepare(
         "SELECT id, directory FROM project_order_aliases WHERE user=? ORDER BY id, ordinal, directory",
-        user,
-      )
+      ).all(user)
     ) projects.get(String(row.id))!.directories.push(String(row.directory));
     return [...projects.values()];
   }
   alias(user: string, directory: string): string | undefined {
-    const row = this.#queries.get(
+    const row = this.db.connection.prepare(
       "SELECT id FROM project_order_aliases WHERE user=? AND directory=?",
-      key(user),
-      key(directory),
-    );
+    ).get(key(user), key(directory));
     return row && String(row.id);
   }
   root(user: string, id: string): string | undefined {
-    const row = this.#queries.get(
+    const row = this.db.connection.prepare(
       "SELECT root FROM project_order WHERE user=? AND id=?",
-      key(user),
-      key(id),
-    );
+    ).get(key(user), key(id));
     return row && String(row.root);
   }
   /** Evidence can fill a missing repository without touching the rank. */
@@ -252,10 +223,9 @@ export class ProjectOrderStore extends MetadataChanges<OrderChange> {
     }, tx);
   }
   legacy(user: string): { directory: string; position: number }[] {
-    return this.#queries.all(
+    return this.db.connection.prepare(
       "SELECT directory, position FROM project_order_legacy WHERE user=? ORDER BY position, directory",
-      key(user),
-    ).map((row) => ({
+    ).all(key(user)).map((row) => ({
       directory: String(row.directory),
       position: Number(row.position),
     }));

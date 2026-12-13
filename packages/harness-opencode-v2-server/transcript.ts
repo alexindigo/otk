@@ -21,7 +21,6 @@ import {
   OperationFailure,
   outcomeTime,
   randomID,
-  RECENT_MESSAGE_HEAD_SIZE,
   sessionErrorMessage,
   sourceAt,
 } from "@otk/protocol";
@@ -141,8 +140,6 @@ interface Cursor {
     exhausted: boolean;
   };
   reuse?: boolean;
-  /** Reopen a displaced head when the server's native key codec is unknown. */
-  wide?: true;
   snapshot?: true;
 }
 type ShellMessage = Extract<NativeMessage, { type: "shell" }>;
@@ -224,14 +221,12 @@ function decode(token: string): Cursor {
           "revision",
           "unanchored",
           "reuse",
-          "wide",
           "snapshot",
         ].includes(key)
       ) ||
       v.v !== 3 || typeof v.session !== "string" ||
       typeof v.epoch !== "string" || typeof v.native !== "string" ||
       (!v.native && !v.retained && !v.unanchored) ||
-      (v.wide !== undefined && (v.wide !== true || !v.reuse || v.snapshot)) ||
       typeof v.source !== "string" || !v.source ||
       !Number.isSafeInteger(v.revision) || v.revision < 0 ||
       (v.reuse !== undefined && typeof v.reuse !== "boolean") ||
@@ -246,7 +241,7 @@ function decode(token: string): Cursor {
         ) ||
         typeof v.unanchored.exhausted !== "boolean" ||
         !Array.isArray(v.unanchored.pending) ||
-        v.unanchored.pending.length > RECENT_MESSAGE_HEAD_SIZE ||
+        v.unanchored.pending.length > MESSAGE_PAGE_SIZE ||
         v.unanchored.pending.some((id: unknown) =>
           typeof id !== "string" || !id
         ) ||
@@ -1544,23 +1539,13 @@ export class Transcript {
     signal?: AbortSignal,
     publish?: (page: MessagePage) => void,
     foreground = false,
-    recentHead?: true,
   ): Promise<MessagePage> {
     return this.#own(
       readTranscriptPage(this.replay, id, signal, () =>
         this.#withBoundary(
           id,
           signal,
-          (owned) =>
-            this.#page(
-              id,
-              before,
-              owned,
-              publish,
-              false,
-              recentHead,
-              foreground,
-            ),
+          (owned) => this.#page(id, before, owned, publish, false, foreground),
         )),
     );
   }
@@ -1716,15 +1701,11 @@ export class Transcript {
     signal: AbortSignal,
     publish?: (page: MessagePage) => void,
     snapshot = false,
-    recentHead?: true,
     foreground = false,
   ): Promise<MessagePage> {
     ids.decode(id);
     signal.throwIfAborted();
     const token = before === undefined ? undefined : decode(before);
-    const limit = !token && !snapshot && recentHead
-      ? RECENT_MESSAGE_HEAD_SIZE
-      : MESSAGE_PAGE_SIZE;
     if (token && (!!token.snapshot !== snapshot || token.session !== id)) {
       throw new HarnessError(
         "params",
@@ -1790,9 +1771,7 @@ export class Transcript {
           "Messages changed. Refresh messages before continuing.",
         );
       }
-      const reopenWide = !compatible && token?.wide;
-      const nativeLimit = reopenWide ? RECENT_MESSAGE_HEAD_SIZE : limit;
-      const cached = !snapshot && limit === MESSAGE_PAGE_SIZE && native
+      const cached = !snapshot && native
         ? this.#cache?.get(this.#key(id, owner, native))
         : undefined;
       if (!snapshot && !cached && native) {
@@ -1804,17 +1783,16 @@ export class Transcript {
         }
       }
       const page = cached?.page ??
-        (cutoff && !native && !compatible && (!token || reopenWide)
+        (cutoff && !token && !compatible
           ? await this.reader.before(
             id,
             cutoff,
             signal,
             foreground ? "foreground" : undefined,
-            nativeLimit,
           )
           : await this.reader.page(
             id,
-            nativeLimit,
+            MESSAGE_PAGE_SIZE,
             native,
             signal,
             undefined,
@@ -1916,7 +1894,7 @@ export class Transcript {
       // Each acquisition frontier belongs to its physical index. In particular,
       // interpolation below cannot certify either a native or a clock prefix.
       const sequenced = sequence
-        ? await this.requests.page(id, upper, limit + 1, "sequence")
+        ? await this.requests.page(id, upper, MESSAGE_PAGE_SIZE + 1, "sequence")
         : [];
       const unanchored = sequence
         ? token?.unanchored
@@ -1948,11 +1926,11 @@ export class Transcript {
             ...await this.requests.page(
               id,
               unanchored.before,
-              limit,
+              MESSAGE_PAGE_SIZE,
               "unanchored",
             ),
           ];
-          unanchored.exhausted = clockRows.length < limit;
+          unanchored.exhausted = clockRows.length < MESSAGE_PAGE_SIZE;
           const last = clockRows.at(-1);
           if (last) {
             unanchored.before = { created: last.time.created, id: last.id };
@@ -1965,7 +1943,7 @@ export class Transcript {
         : await this.requests.page(
           id,
           upper,
-          limit + 1,
+          MESSAGE_PAGE_SIZE + 1,
           "timeline",
         );
       if (!snapshot && sequence && facts.cutoffOrder !== undefined) {
@@ -2011,12 +1989,12 @@ export class Transcript {
       ].map((m) => [m.id, m])).values()].sort((a, b) =>
         compareEdge(a, edge(b))
       );
-      const overflow = candidates.length > limit;
-      const selected = candidates.slice(-limit);
-      const selectedIDs = new Set(selected.map((m) => m.id));
+      const overflow = candidates.length > MESSAGE_PAGE_SIZE;
+      const selected = candidates.slice(-MESSAGE_PAGE_SIZE);
       if (unanchored) {
+        const consumed = new Set(selected.map((m) => m.id));
         unanchored.pending = unanchored.pending.filter((key) =>
-          !selectedIDs.has(key)
+          !consumed.has(key)
         );
       }
       const refill = unanchored && !unanchored.pending.length &&
@@ -2031,19 +2009,6 @@ export class Transcript {
           ? edge(consumed.reduce((a, b) => compareEdge(a, edge(b)) < 0 ? a : b))
           : upper
         : lower;
-      // The continuation reads ten rows even if the head leaves native rows
-      // behind after merging retained records. Use the native key, not the
-      // interpolated retained clock or the end of the 40-row input window.
-      const consumedNative = reuse && limit === RECENT_MESSAGE_HEAD_SIZE
-        ? page.items.find((raw) =>
-          selectedIDs.has(failures.get(raw.id)?.id ?? raw.id)
-        )?.id
-        : undefined;
-      const nextWide = reuse && !compatible &&
-        (limit === RECENT_MESSAGE_HEAD_SIZE || reopenWide);
-      const nextNative = reuse
-        ? consumedNative && compatible ? nativeCursor(consumedNative) : native
-        : page.next;
       items = selected.sort(compareMessages);
       const older = reuse || page.next
         ? encode({
@@ -2051,11 +2016,10 @@ export class Transcript {
           session: id,
           epoch: snapshot ? epoch : owner.epoch,
           cutoff: boundary ?? null,
-          native: nextNative ?? "",
+          native: (reuse ? native : page.next) ?? "",
           source: facts.source,
           revision,
           ...(reuse ? { reuse: true } : {}),
-          ...(nextWide ? { wide: true as const } : {}),
           ...(nextUpper ? { retained: nextUpper } : {}),
           ...(unanchored ? { unanchored } : {}),
           ...(snapshot ? { snapshot: true as const } : {}),
@@ -2783,8 +2747,7 @@ export class Transcript {
       await this.#setCutoff(id, null);
     }
   }
-  #setCutoff(id: string, value: number | null): void | Promise<void> {
-    if (this.requests.setCutoff) return this.requests.setCutoff(id, value);
+  #setCutoff(id: string, value: number | null): void {
     this.requests.cutoff(id, value);
   }
   #confirmRevert(id: string, event: V2Event): void {

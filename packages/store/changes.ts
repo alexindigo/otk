@@ -5,11 +5,9 @@ import type { OtkDb, StoreWrite } from "./db.ts";
 export class Changes<T> {
   #listeners = new Set<(value: T) => void>();
   #report: (error: unknown) => void;
-  constructor(private readonly changesDb?: OtkDb) {
+  constructor(private readonly changesDb: OtkDb) {
     const db = changesDb;
-    this.#report = db
-      ? (error) => db.observerError(error)
-      : (error) => console.error("Store observer failed", error);
+    this.#report = (error) => db.observerError(error);
   }
   listen(listener: (value: T) => void): () => void {
     this.#listeners.add(listener);
@@ -18,7 +16,7 @@ export class Changes<T> {
   protected changed(value: T, tx?: StoreWrite): void {
     if (tx !== undefined) {
       const snapshot = structuredClone(value);
-      this.queueMetadata(tx, () => this.changed(snapshot));
+      this.changesDb.afterCommit(tx, () => this.changed(snapshot));
       return;
     }
     for (const listener of [...this.#listeners]) {
@@ -40,7 +38,6 @@ export class Changes<T> {
     }
   }
   protected queueMetadata(tx: StoreWrite, publish: () => void): void {
-    if (!this.changesDb) throw new Error("A WAL projection has no write scope");
     this.changesDb.afterCommit(tx, publish);
   }
 }

@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { OtkDb, type StoreWrite } from "../db.ts";
+import type { OtkDb, StoreWrite } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
-import type { StoreQueries } from "../wal-reader.ts";
 import { key, MetadataChanges, validateKey } from "./metadata.ts";
-import { connectionReadQueries } from "./read-projections.ts";
 import type { SigningStore } from "./signing.ts";
 
 export const programsMigrations: FeatureMigrations = {
@@ -60,28 +58,13 @@ function pathLocation(target: ContainerPathTarget) {
 
 /** Paths for one container instance, or defaults waiting for a new instance. */
 export class ContainerPathsStore {
-  readonly #writer?: OtkDb;
-  readonly #queries: StoreQueries;
-  constructor(source: OtkDb | StoreQueries, readonly clock = Date.now) {
-    this.#writer = source instanceof OtkDb ? source : undefined;
-    this.#queries = source instanceof OtkDb
-      ? connectionReadQueries(source.connection)
-      : source;
-  }
-
-  get db(): OtkDb {
-    if (!this.#writer) {
-      throw new Error("Use the durable worker to write container paths");
-    }
-    return this.#writer;
-  }
+  constructor(readonly db: OtkDb, readonly clock = Date.now) {}
 
   list(target: ContainerPathTarget): ContainerPathOverride[] {
     const { table, where, keys } = pathLocation(target);
-    return this.#queries.all(
+    return this.db.connection.prepare(
       `SELECT field,path,op FROM ${table} WHERE ${where} ORDER BY rowid`,
-      ...keys,
-    ).map(({ field, path, op }) =>
+    ).all(...keys).map(({ field, path, op }) =>
       ({ field, path, op }) as ContainerPathOverride
     );
   }
@@ -109,15 +92,7 @@ export class ContainerPathsStore {
     }, tx);
   }
 
-  isMaterialized(instance: string): boolean {
-    return this.#queries.get(
-      "SELECT 1 FROM container_path_materializations WHERE instance=?",
-      key(instance),
-    ) !== undefined;
-  }
-
-  /** Defaults are consumed only when a new instance takes ownership. Even an
-   * empty handover needs proof for recovery of its staged profile manifest. */
+  /** Defaults are consumed only when a new instance takes ownership. */
   materialize(
     scope: Scope,
     instance: string,
@@ -127,73 +102,27 @@ export class ContainerPathsStore {
     this.db.write((write) => {
       this.replace({ instance }, values, write);
       this.replace({ scope }, [], write);
-      this.db.connection.prepare(
-        "INSERT INTO container_path_materializations (instance) VALUES (?) ON CONFLICT(instance) DO NOTHING",
-      ).run(key(instance));
     }, tx);
   }
 }
 
-function readExecutionSetting(
-  queries: Pick<StoreQueries, "get">,
-  scope: Scope,
-): Setting | undefined {
-  const row = queries.get(
-    "SELECT mode,template FROM execution_policy WHERE scope_kind=? AND scope_id=?",
-    scope.kind,
-    key(scope.id),
-  );
-  if (!row || row.mode === "inherit") return undefined;
-  if (row.mode === "container") {
-    return { mode: "container", template: String(row.template) };
-  }
-  return row.template === null
-    ? { mode: "host" }
-    : { mode: "host", template: String(row.template) };
-}
-
-export function readProgramContainerSetting(
-  queries: Pick<StoreQueries, "get">,
-  program: string,
-): { program: string; container: boolean; template: string } | undefined {
-  const row = readExecutionSetting(queries, {
-    kind: program === "other" ? "other" : "program",
-    id: program,
-  });
-  return row && row.mode !== "inherit" && row.template !== undefined
-    ? { program, container: row.mode === "container", template: row.template }
-    : undefined;
-}
-
 /** Server-scoped choices. No membership, templates or running instances. */
 export class ExecutionPolicyStore extends MetadataChanges<void> {
-  readonly #writer?: OtkDb;
-  readonly #queries: StoreQueries;
-  constructor(source: OtkDb | StoreQueries, readonly clock = Date.now) {
-    const writer = source instanceof OtkDb ? source : undefined;
-    super(writer);
-    this.#writer = writer;
-    this.#queries = source instanceof OtkDb
-      ? connectionReadQueries(source.connection)
-      : source;
-  }
-  get db(): OtkDb {
-    if (!this.#writer) {
-      throw new Error("Use the durable worker to write execution policy");
-    }
-    return this.#writer;
-  }
-  pendingChanges(tx: StoreWrite): boolean {
-    return this.pendingMetadata(tx).length !== 0;
-  }
-  publishCommitted(): void {
-    if (this.#writer) {
-      throw new Error("Direct execution policy publishes in its transaction");
-    }
-    this.changed(undefined);
+  constructor(readonly db: OtkDb, readonly clock = Date.now) {
+    super(db);
   }
   execution(scope: Scope): Setting | undefined {
-    return readExecutionSetting(this.#queries, scope);
+    const row = this.db.connection.prepare(
+      "SELECT mode,template FROM execution_policy WHERE scope_kind=? AND scope_id=?",
+    ).get(scope.kind, key(scope.id));
+    if (!row || row.mode === "inherit") return undefined;
+    if (row.mode === "container") {
+      return { mode: "container", template: String(row.template) };
+    }
+    return row.template === null ? { mode: "host" } : {
+      mode: "host",
+      template: String(row.template),
+    };
   }
   setExecution(scope: Scope, setting: Setting, tx?: StoreWrite): void {
     this.db.write((write) => {
@@ -217,9 +146,9 @@ export class ExecutionPolicyStore extends MetadataChanges<void> {
     }, tx);
   }
   listExecution(): { scope: Scope; setting: Setting }[] {
-    return this.#queries.all(
+    return this.db.connection.prepare(
       "SELECT scope_kind,scope_id,mode,template FROM execution_policy WHERE mode <> 'inherit' ORDER BY scope_kind,scope_id",
-    ).map(({ scope_kind, scope_id, mode, template }) => ({
+    ).all().map(({ scope_kind, scope_id, mode, template }) => ({
       scope: { kind: scope_kind as Scope["kind"], id: String(scope_id) },
       setting: mode === "container"
         ? { mode, template: String(template) }
@@ -249,43 +178,25 @@ function nameOf(name: string): string {
 export class ProgramStore extends MetadataChanges<{ user: string }> {
   readonly policies: ExecutionPolicyStore;
   readonly paths: ContainerPathsStore;
-  readonly #writer?: OtkDb;
-  readonly #queries: StoreQueries;
-  constructor(
-    source: OtkDb | StoreQueries,
-    private readonly signing?: SigningStore,
-  ) {
-    const writer = source instanceof OtkDb ? source : undefined;
-    super(writer);
-    this.#writer = writer;
-    this.#queries = source instanceof OtkDb
-      ? connectionReadQueries(source.connection)
-      : source;
-    this.policies = new ExecutionPolicyStore(source);
-    this.paths = new ContainerPathsStore(source);
-  }
-  get db(): OtkDb {
-    if (!this.#writer) {
-      throw new Error("Use the durable worker to write programs");
-    }
-    return this.#writer;
-  }
-  pendingChanges(tx: StoreWrite): { user: string }[] {
-    return this.pendingMetadata(tx);
-  }
-  pendingSigningChanges(tx: StoreWrite): boolean {
-    return this.signing?.pendingChanges(tx) ?? false;
-  }
-  publishCommitted(value: { user: string }): void {
-    if (this.#writer) {
-      throw new Error("Direct programs publish in their transaction");
-    }
-    this.changed(value);
+  constructor(readonly db: OtkDb, private readonly signing?: SigningStore) {
+    super(db);
+    this.policies = new ExecutionPolicyStore(db);
+    this.paths = new ContainerPathsStore(db);
   }
   container(
     program: string,
   ): { program: string; container: boolean; template: string } | undefined {
-    return readProgramContainerSetting(this.#queries, program);
+    const row = this.policies.execution({
+      kind: program === "other" ? "other" : "program",
+      id: program,
+    });
+    return row && row.mode !== "inherit" && row.template !== undefined
+      ? {
+        program,
+        container: row.mode === "container",
+        template: row.template,
+      }
+      : undefined;
   }
   setContainer(
     program: string,
@@ -306,10 +217,9 @@ export class ProgramStore extends MetadataChanges<{ user: string }> {
     return user;
   }
   list(user: string): ProgramRow[] {
-    return this.#queries.all(
+    return this.db.connection.prepare(
       "SELECT id,rank,name,owner,dismissed FROM programs WHERE user=? ORDER BY rank",
-      key(user),
-    ).map((r) => ({
+    ).all(key(user)).map((r) => ({
       id: String(r.id),
       rank: Number(r.rank),
       name: r.name as string | null,
@@ -320,10 +230,9 @@ export class ProgramStore extends MetadataChanges<{ user: string }> {
   /** An absent project has no explicit program choice. */
   members(user: string): Map<string, string> {
     return new Map(
-      this.#queries.all(
+      this.db.connection.prepare(
         "SELECT project,program FROM program_members WHERE user=?",
-        key(user),
-      ).map((
+      ).all(key(user)).map((
         r,
       ) => [String(r.project), String(r.program)]),
     );
@@ -364,11 +273,9 @@ export class ProgramStore extends MetadataChanges<{ user: string }> {
     return row;
   }
   hasActive(user: string, id: string): boolean {
-    return !!this.#queries.get(
+    return !!this.db.connection.prepare(
       "SELECT 1 FROM programs WHERE user=? AND id=? AND dismissed=0",
-      key(user),
-      key(id),
-    );
+    ).get(key(user), key(id));
   }
   rename(user: string, id: string, name: string, tx?: StoreWrite): void {
     this.db.write((scope) => {
@@ -470,10 +377,10 @@ export class ProgramStore extends MetadataChanges<{ user: string }> {
     }, tx);
   }
   auto(user: string): boolean {
-    return this.#queries.get(
+    return this.db.connection.prepare(
       "SELECT auto FROM program_settings WHERE user=?",
-      key(user),
-    )?.auto === 1;
+    )
+      .get(key(user))?.auto === 1;
   }
   setAuto(user: string, value: boolean, tx?: StoreWrite): void {
     this.db.write((scope) => {

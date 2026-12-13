@@ -7,7 +7,7 @@ import {
   entityKey,
   type SessionMetadata,
 } from "@otk/protocol";
-import { HeldTranscripts, OtkDb, prefsMigrations, WalReader } from "@otk/store";
+import { HeldTranscripts, OtkDb, prefsMigrations } from "@otk/store";
 import { startApplication } from "../../../application.ts";
 import { InboxFeature } from "../../../core/features/inbox.ts";
 import { ProjectIdentity } from "../../../core/index/project-identity.ts";
@@ -119,21 +119,22 @@ async function settings() {
   return config;
 }
 
-/** A producer can enqueue several callbacks; no consumer reads their result
- * before the callback tail has joined the writer. */
-async function acknowledged(sink: HarnessSink): Promise<void> {
-  assert(sink.joinPublication);
-  await sink.joinPublication(() => true);
+/** Synchronous direct OtkDb writes commit before returning. */
+function acknowledged(_sink: HarnessSink): Promise<void> {
+  return Promise.resolve();
 }
 
 test("admitted transcript content is durable before fanout, even without recipients", async () => {
   const host = publisher("host");
   const config = await settings();
   const app = await startApplication(config, host.instances, config.state.path);
-  const reader = new WalReader(config.state.path, config.storage.busyms);
+  const reader = new OtkDb(config.state.path, [], {
+    busyms: config.storage.busyms,
+    backgroundCheckpoint: false,
+  });
   try {
     const key = { instanceID: "host", sessionID: hostID };
-    const held = new HeldTranscripts(reader.queries);
+    const held = new HeldTranscripts(reader);
     const message = {
       id: "prompt",
       sessionID: hostID,
@@ -163,10 +164,13 @@ test("offscreen native transcript mutations update only held content without fan
   const host = publisher("host");
   const config = await settings();
   const app = await startApplication(config, host.instances, config.state.path);
-  const reader = new WalReader(config.state.path, config.storage.busyms);
+  const reader = new OtkDb(config.state.path, [], {
+    busyms: config.storage.busyms,
+    backgroundCheckpoint: false,
+  });
   try {
     const key = { instanceID: "host", sessionID: hostID };
-    const held = new HeldTranscripts(reader.queries);
+    const held = new HeldTranscripts(reader);
     const bodies = () => held.read(key).map(({ body }) => JSON.parse(body));
     const record = {
       id: "held",
@@ -206,10 +210,13 @@ test("native transcript repair invalidates only the affected held records", asyn
   const host = publisher("host");
   const config = await settings();
   const app = await startApplication(config, host.instances, config.state.path);
-  const reader = new WalReader(config.state.path, config.storage.busyms);
+  const reader = new OtkDb(config.state.path, [], {
+    busyms: config.storage.busyms,
+    backgroundCheckpoint: false,
+  });
   try {
     const key = { instanceID: "host", sessionID: hostID };
-    const held = new HeldTranscripts(reader.queries);
+    const held = new HeldTranscripts(reader);
     const ids = () => held.read(key).map(({ id }) => id);
     for (const [created, id] of ["one", "two", "three"].entries()) {
       host.sink.content(hostID, {
@@ -296,7 +303,6 @@ projectPair(
     host.indexUpsert({ ...row(hostID), directory: "/project/nested/host" });
     other.indexUpsert({ ...row(otherID), directory: "/project/nested/other" });
     await Promise.all([acknowledged(host), acknowledged(other)]);
-    await inbox.joinAcknowledgedObservations();
     assertEquals(
       host.projectMetadata!({
         presentation: { id: "project", name: "Updated" },
@@ -382,7 +388,6 @@ projectPair(
       activity: { inputs: { fresh: true, keys: ["input"] } },
     });
     await Promise.all([acknowledged(host), acknowledged(other)]);
-    await inbox.joinAcknowledgedObservations();
     assertEquals(get().status, "blocked");
     other.connection("reconnecting");
     assertEquals(get().authority, "current");
@@ -465,7 +470,6 @@ projectPair(
         activity: { terminal: 7, outcome: "succeeded" },
       });
       await acknowledged(sink);
-      await inbox.joinAcknowledgedObservations();
     };
     await archived(host, "/first", hostID);
     await archived(other, "/second", otherID);
@@ -544,16 +548,12 @@ test("catalog packets admit owned rows before publishing and fence retired write
       assertEquals(admitted, [[childID, parentID]]);
       other.instances.default.retirePublications();
     });
-    await other.sink.index!.publishAcknowledgedCatalog!(
-      [
-        { ...row(hostID), title: "collision" },
-        row(otherID, hostID),
-        row(childID, parentID),
-        row(parentID),
-      ],
-      undefined,
-      () => true,
-    );
+    other.sink.index!.upsertCatalog([
+      { ...row(hostID), title: "collision" },
+      row(otherID, hostID),
+      row(childID, parentID),
+      row(parentID),
+    ]);
     assertEquals(admitted, [[childID, parentID]]);
     assertEquals(published, [childID]);
     assertEquals(index.get(hostID)?.title, hostID);
@@ -723,17 +723,20 @@ test("upgraded user DB restores ownership after tombstone, eviction and restart"
     next.sink.indexUpsert(row(hostID));
     await acknowledged(next.sink);
     assertEquals(reopened.index.get(hostID), undefined);
-    const db = new WalReader(cfg.state.path, cfg.storage.busyms);
+    const db = new OtkDb(cfg.state.path, [], {
+      busyms: cfg.storage.busyms,
+      backgroundCheckpoint: false,
+    });
     try {
       assertEquals(
-        db.queries.all(
+        db.connection.prepare(
           "SELECT * FROM otk_migrations WHERE feature = 'prefs'",
-        ),
+        ).all(),
         before,
       );
-      const owners = db.queries.all(
+      const owners = db.connection.prepare(
         "SELECT session_id, instance_id, first_seen > 0 AS has_clock FROM session_owners",
-      );
+      ).all();
       assertEquals(owners.map((item) => ({ ...item })), [{
         session_id: hostID,
         instance_id: "host",

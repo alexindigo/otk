@@ -28,45 +28,6 @@ type DiscoveredKey = Omit<SigningKeyRecord, "volunteered">;
 type Discovery = { source: SigningSource; keys: DiscoveredKey[] };
 type Agent = Pick<AgentClient, "identities" | "sign">;
 
-export type SigningVolunteerFacts = Readonly<SigningVolunteer> & {
-  discovery?: { source: Readonly<SigningSourceRecord>; key: DiscoveredKey };
-};
-
-/** Resolve custody against the transaction's current record, not a serving read. */
-export function writeSigningVolunteer(
-  store: SigningStore,
-  input: SigningVolunteerFacts,
-  tx: StoreWrite,
-): void {
-  const current = store.key(input.fingerprint);
-  if (!input.volunteered) {
-    if (current?.sourceID !== input.sourceID) {
-      throw new HarnessError("params", "Unknown signing key");
-    }
-    store.setVolunteer(current, false, tx);
-    return;
-  }
-  const { discovery } = input;
-  if (
-    !discovery || discovery.source.id !== input.sourceID ||
-    discovery.key.sourceID !== input.sourceID ||
-    discovery.key.fingerprint !== input.fingerprint
-  ) {
-    throw new HarnessError(
-      "params",
-      "Signing key was not discovered on this source",
-    );
-  }
-  if (current?.volunteered && current.sourceID !== input.sourceID) {
-    throw new HarnessError(
-      "params",
-      "Signing key is already volunteered from another source",
-    );
-  }
-  store.putSource(discovery.source, tx);
-  store.setVolunteer(discovery.key, true, tx);
-}
-
 async function socketExists(path: string): Promise<boolean> {
   try {
     return (await Deno.stat(path)).isSocket === true;
@@ -179,7 +140,7 @@ export class SigningHolder {
     readonly suggested: () => Promise<SigningSourceRecord[]>,
     readonly agent: (path: string) => Agent = (path) => new AgentClient(path),
   ) {
-    this.id = store.installationID() ?? store.installation();
+    this.id = store.installation();
   }
 
   async #discover(): Promise<void> {
@@ -235,14 +196,14 @@ export class SigningHolder {
   }
 
   volunteer(input: SigningVolunteer, tx: StoreWrite): void {
-    writeSigningVolunteer(this.store, this.volunteerFacts(input), tx);
-  }
-
-  /** Only the process-discovered source and a detached public key cross isolates. */
-  volunteerFacts(input: SigningVolunteer): SigningVolunteerFacts {
-    const { sourceID, fingerprint, volunteered } = input;
-    const facts = { sourceID, fingerprint, volunteered };
-    if (!volunteered) return facts;
+    const current = this.store.key(input.fingerprint);
+    if (!input.volunteered) {
+      if (current?.sourceID !== input.sourceID) {
+        throw new HarnessError("params", "Unknown signing key");
+      }
+      this.store.setVolunteer(current, false, tx);
+      return;
+    }
     const source = this.#discovery.find(({ source }) =>
       source.id === input.sourceID
     )?.source;
@@ -251,15 +212,21 @@ export class SigningHolder {
       input.sourceID,
       input.fingerprint,
     );
-    if (!source || !key) return facts;
+    if (!source || !key) {
+      throw new HarnessError(
+        "params",
+        "Signing key was not discovered on this source",
+      );
+    }
+    if (current?.volunteered && current.sourceID !== input.sourceID) {
+      throw new HarnessError(
+        "params",
+        "Signing key is already volunteered from another source",
+      );
+    }
     const { id, kind, path, label } = source;
-    return {
-      ...facts,
-      discovery: {
-        source: { id, kind, path, label },
-        key: { ...key, publicKey: new Uint8Array(key.publicKey) },
-      },
-    };
+    this.store.putSource({ id, kind, path, label }, tx);
+    this.store.setVolunteer(key, true, tx);
   }
 
   volunteered(ref: SigningKeyRef): SigningKeyRecord | undefined {

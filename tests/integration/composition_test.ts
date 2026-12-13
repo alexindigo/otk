@@ -20,17 +20,11 @@ import {
   type ProgramsFrame,
   type PromptInput,
 } from "@otk/protocol";
-import {
-  CapabilityRegistry,
-  type Harness,
-  requireCapability,
-} from "@otk/harness";
-import { InstanceRegistry } from "../../core/instances.ts";
+import { CapabilityRegistry, requireCapability } from "@otk/harness";
 import { coreBackendFixture } from "../support/core-backend.ts";
 import { fixture } from "../support/config.ts";
 import { waitFor } from "../support/opencode.ts";
 import { originFetch } from "../support/request-wire.ts";
-import { WsClient } from "../support/ws-client.ts";
 
 declare module "@otk/protocol" {
   interface CapabilityContracts {
@@ -238,82 +232,6 @@ test("application composition with an external core-only backend reaches client 
     await app.app.stop();
   }
 });
-
-class HydrationOfferPeer extends WsClient {
-  override send(value: unknown): void {
-    super.send(
-      value && typeof value === "object" && "t" in value && value.t === "hello"
-        ? { ...value, hydration: 1 }
-        : value,
-    );
-  }
-}
-
-function mixedMetadataRoster(backend: Harness): InstanceRegistry {
-  const missing = () =>
-    Promise.reject(new Error("No sessions in this fixture"));
-  const declaring: Harness = {
-    core: {
-      kind: backend.core.kind,
-      version: backend.core.version,
-      start: () => Promise.resolve(),
-      stop: () => Promise.resolve(),
-      subscriptions() {},
-      identities: () => Promise.resolve([]),
-      getSession: missing,
-      createSession: missing,
-      listChildren: () => Promise.resolve([]),
-      listSessions: () =>
-        Promise.resolve({ items: [], older: null, generation: "fixture" }),
-      listMessages: missing,
-      metadataCoverage: true,
-      listSessionMetadata: () =>
-        Promise.resolve({ rows: [], coverage: "proven" }),
-    },
-    capabilities: {},
-  };
-  const instances = new InstanceRegistry(
-    { id: "declaring", kind: "external" },
-    declaring,
-  );
-  instances.add({ id: "undeclared", kind: "external" }, {
-    ...backend,
-    core: {
-      ...backend.core,
-      // Implementing the optional method alone is not a declaration.
-      listSessionMetadata: () =>
-        Promise.resolve({ rows: [], coverage: "unproven" }),
-    },
-  });
-  return instances;
-}
-
-for (const mixed of [false, true]) {
-  const label = mixed ? "mixed roster" : "core-only backend";
-  test(`a hydration offer gets the initial legacy Inbox baseline on a ${label}`, async () => {
-    const { url } = await coreBackendFixture(await fixture(), {}, undefined, {
-      ...(mixed ? { instances: mixedMetadataRoster } : {}),
-    });
-    const peer = new HydrationOfferPeer(url);
-    await peer.connect();
-    const welcome = await peer.wait((frame) => frame.t === "welcome");
-    assert(welcome.t === "welcome");
-    assertEquals(Object.hasOwn(welcome, "hydration"), false);
-    if (mixed) {
-      assertEquals(welcome.roster?.default, "declaring");
-      assertEquals(welcome.roster?.instances.map(({ id }) => id), [
-        "declaring",
-        "undeclared",
-      ]);
-    }
-    const ready = await peer.wait((frame) => frame.t === "view.ready");
-    const initial = peer.frames.slice(0, peer.frames.indexOf(ready));
-    assert(initial.some(({ t }) => t === "inbox.snapshot"));
-    assert(initial.some(({ t }) => t === "projects.order"));
-    assert(initial.some(({ t }) => t === "programs"));
-    assert(!initial.some(({ t }) => t === "hydration.attention"));
-  });
-}
 
 test("application composition registers only supplied optional capabilities and forwards public RPC inputs to that backend", async () => {
   const root = await fixture();

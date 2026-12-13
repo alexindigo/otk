@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type {
-  DurablePluginStorage,
-  PluginMutation,
-  PluginStorage,
-} from "@otk/harness";
+import type { PluginStorage } from "@otk/harness";
 import type { Message } from "@otk/protocol";
 
 /**
@@ -46,7 +42,6 @@ export const requestKey = (messageID: string): string =>
 /** V2 owns the record schema, migrations and position indexes. */
 export interface RequestRetention {
   bind(storage: PluginStorage): void;
-  bindDurable?(storage: DurablePluginStorage): Promise<void>;
   /** Existing index positions replaced since initial insertion, per session. */
   revision(sessionID: string): number;
   get(sessionID: string, id: string): Promise<RetainedRequest | undefined>;
@@ -65,7 +60,6 @@ export interface RequestRetention {
   ): Promise<readonly Message[]>;
   /** Native revert boundary sequence staged for a session, if known. */
   cutoff(sessionID: string, seq?: number | null): number | undefined;
-  setCutoff?(sessionID: string, seq: number | null): Promise<void>;
   /** Retires sequence-anchored observations at or after a committed boundary. */
   retire(sessionID: string, from: number): Promise<number>;
   remove(sessionID: string): Promise<void>;
@@ -100,26 +94,6 @@ export class V2RequestRetention implements RequestRetention {
   // Pre-composition staging and standalone adapter tests; production binds before start.
   #pending = new Map<string, string>();
   #storage?: PluginStorage;
-  #durable?: DurablePluginStorage;
-  #plan?: Map<string, string | null>;
-  #writing?: Promise<void>;
-
-  async bindDurable(storage: DurablePluginStorage): Promise<void> {
-    const version = storage.get("requests/schema");
-    if (version !== undefined && version !== "1") {
-      throw new Error("Unsupported retained request schema");
-    }
-    await storage.batch([
-      { op: "put", key: "requests/schema", value: "1" },
-      ...[...this.#pending].map(([key, value]) => ({
-        op: "put" as const,
-        key,
-        value,
-      })),
-    ]);
-    this.#pending.clear();
-    this.#durable = storage;
-  }
   bind(storage: PluginStorage): void {
     const version = storage.get("requests/schema");
     if (version !== undefined && version !== "1") {
@@ -133,51 +107,25 @@ export class V2RequestRetention implements RequestRetention {
     this.#storage = storage;
   }
   #get(key: string) {
-    if (this.#plan?.has(key)) return this.#plan.get(key) ?? undefined;
-    const storage = this.#durable ?? this.#storage;
-    return storage ? storage.get(key) : this.#pending.get(key);
+    return this.#storage ? this.#storage.get(key) : this.#pending.get(key);
   }
   #set(key: string, value: string) {
-    if (this.#plan) this.#plan.set(key, value);
-    else if (this.#storage) this.#storage.set(key, value);
+    if (this.#storage) this.#storage.set(key, value);
     else this.#pending.set(key, value);
   }
   #delete(key: string) {
-    if (this.#plan) this.#plan.set(key, null);
-    else if (this.#storage) this.#storage.delete(key);
+    if (this.#storage) this.#storage.delete(key);
     else this.#pending.delete(key);
   }
-  #write(run: () => void): void | Promise<void> {
-    const storage = this.#durable;
-    if (!storage) return this.#storage ? this.#storage.transaction(run) : run();
-    const submit = async () => {
-      const plan = this.#plan = new Map();
-      try {
-        run();
-      } finally {
-        this.#plan = undefined;
-      }
-      const operations = [...plan].map(([key, value]): PluginMutation =>
-        value === null ? { op: "delete", key } : { op: "put", key, value }
-      );
-      if (operations.length) await storage.batch(operations);
-    };
-    const pending = this.#writing ? this.#writing.then(submit) : submit();
-    this.#writing = pending;
-    void pending.then(() => {
-      if (this.#writing === pending) this.#writing = undefined;
-    }, () => {
-      if (this.#writing === pending) this.#writing = undefined;
-    });
-    return pending;
+  #write<T>(run: () => T): T {
+    return this.#storage ? this.#storage.transaction(run) : run();
   }
   #scan(input: { prefix: string; after?: string; limit: number }) {
     if (!Number.isSafeInteger(input.limit) || input.limit < 1) {
       throw new TypeError("Expected positive request page size");
     }
-    const storage = this.#durable ?? this.#storage;
-    return storage
-      ? storage.scan(input)
+    return this.#storage
+      ? this.#storage.scan(input)
       : [...this.#pending].filter(([key]) =>
         key.startsWith(input.prefix) && (!input.after || key > input.after)
       ).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).slice(0, input.limit)
@@ -261,17 +209,17 @@ export class V2RequestRetention implements RequestRetention {
       );
     }
   }
-  async put(value: RetainedRequest): Promise<void> {
-    const row = this.#durable ? structuredClone(value) : value;
-    await this.#write(() =>
-      this.#replace(this.#read(row.sessionID, row.id), row)
+  put(value: RetainedRequest): Promise<void> {
+    this.#write(() =>
+      this.#replace(this.#read(value.sessionID, value.id), value)
     );
+    return Promise.resolve();
   }
   observe(
     value: Required<Pick<RetainedRequest, "id" | "sessionID" | "request">>,
   ): Promise<void> {
     try {
-      const pending = this.#write(() => {
+      this.#write(() => {
         const previous = this.#read(value.sessionID, value.id);
         if (
           previous?.outcome ||
@@ -279,7 +227,7 @@ export class V2RequestRetention implements RequestRetention {
         ) return;
         this.#replace(previous, { ...previous, ...value });
       });
-      return pending ?? Promise.resolve();
+      return Promise.resolve();
     } catch (error) {
       return Promise.reject(error);
     }
@@ -316,23 +264,13 @@ export class V2RequestRetention implements RequestRetention {
     );
   }
   cutoff(sessionID: string, seq?: number | null): number | undefined {
-    if (this.#durable && seq !== undefined) {
-      throw new Error("Retained cutoff changes require writer acknowledgement");
-    }
     const key = prefix(sessionID, "cutoff").slice(0, -1);
     if (seq === null) this.#delete(key);
     else if (seq !== undefined) this.#set(key, String(seq));
     const value = this.#get(key);
     return value === undefined ? undefined : Number(value);
   }
-  async setCutoff(sessionID: string, seq: number | null): Promise<void> {
-    const key = prefix(sessionID, "cutoff").slice(0, -1);
-    await this.#write(() => {
-      if (seq === null) this.#delete(key);
-      else this.#set(key, String(seq));
-    });
-  }
-  async retire(sessionID: string, from: number): Promise<number> {
+  retire(sessionID: string, from: number): Promise<number> {
     const key = prefix(sessionID, "sequence");
     let retired = 0;
     for (;;) {
@@ -342,7 +280,7 @@ export class V2RequestRetention implements RequestRetention {
             Number(row.key.slice(key.length, key.length + 16)) >= from
       );
       if (!rows.length) break;
-      await this.#write(() => {
+      this.#write(() => {
         for (const row of rows) {
           const id = requestKey(String(JSON.parse(row.value).id));
           const previous = this.#read(sessionID, id);
@@ -352,9 +290,9 @@ export class V2RequestRetention implements RequestRetention {
         }
       });
     }
-    return retired;
+    return Promise.resolve(retired);
   }
-  async remove(sessionID: string): Promise<void> {
+  remove(sessionID: string): Promise<void> {
     for (
       const kind of [
         "identity",
@@ -372,19 +310,16 @@ export class V2RequestRetention implements RequestRetention {
           ).map((key) => ({ key }))
           : this.#scan({ prefix: prefix(sessionID, kind), limit: 100 });
         if (!rows.length) break;
-        await this.#write(() => {
+        this.#write(() => {
           for (const row of rows) this.#delete(row.key);
         });
       }
     }
+    return Promise.resolve();
   }
-  async close(): Promise<void> {
-    try {
-      await this.#writing;
-    } finally {
-      this.#durable = undefined;
-    }
+  close(): Promise<void> {
     this.#pending.clear();
     this.#storage = undefined;
+    return Promise.resolve();
   }
 }

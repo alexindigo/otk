@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { OtkDb, type StoreWrite } from "../db.ts";
+import type { OtkDb } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
-import type { StoreQueries } from "../wal-reader.ts";
-import { connectionReadQueries } from "./read-projections.ts";
 
 export const catalogSnapshotsMigrations: FeatureMigrations = {
   feature: "catalog-snapshots",
@@ -14,33 +12,16 @@ export const catalogSnapshotsMigrations: FeatureMigrations = {
 
 /** Replacement is atomic per instance, canonical directory and complete kind. */
 export class CatalogSnapshots {
-  readonly #writer?: OtkDb;
-  readonly #queries: StoreQueries;
-  constructor(source: OtkDb | StoreQueries) {
-    if (source instanceof OtkDb) {
-      this.#writer = source;
-      this.#queries = connectionReadQueries(source.connection);
-    } else this.#queries = source;
-  }
-
-  get db(): OtkDb {
-    if (!this.#writer) {
-      throw new Error("Use the durable worker to save catalog snapshots");
-    }
-    return this.#writer;
-  }
+  constructor(readonly db: OtkDb) {}
 
   read(
     instance: string,
     directory: string,
     kind: "agents" | "models",
   ): string | undefined {
-    return this.#queries.get(
+    return this.db.connection.prepare(
       "SELECT payload FROM catalog_snapshots WHERE instance_id=? AND directory=? AND kind=?",
-      instance,
-      directory,
-      kind,
-    )?.payload as string | undefined;
+    ).get(instance, directory, kind)?.payload as string | undefined;
   }
 
   /** Display metadata only, from already acquired catalogs. No lease or native read. */
@@ -52,8 +33,7 @@ export class CatalogSnapshots {
     model: string,
   ): string | undefined {
     if (!instances.length) return;
-    return this.#queries.get(
-      `
+    return this.db.connection.prepare(`
       SELECT trim((CASE WHEN m.type = 'object' THEN m.value END) ->> 'name') AS label
       FROM catalog_snapshots AS s
       CROSS JOIN json_each(
@@ -71,7 +51,7 @@ export class CatalogSnapshots {
                     WHEN s.instance_id = ? THEN 1 ELSE 2 END,
                s.instance_id, s.directory, p.key, m.key
       LIMIT 1
-    `,
+    `).get(
       JSON.stringify(instances),
       provider,
       model,
@@ -87,15 +67,13 @@ export class CatalogSnapshots {
     directory: string,
     kind: "agents" | "models",
     payload: string,
-    tx?: StoreWrite,
   ): void {
-    const { connection } = this.db;
-    this.db.write(function replaceCatalogSnapshot() {
-      connection.prepare(
+    this.db.write(() => {
+      this.db.connection.prepare(
         `INSERT INTO catalog_snapshots VALUES (?, ?, ?, ?)
         ON CONFLICT(instance_id, directory, kind) DO UPDATE SET payload=excluded.payload
         WHERE payload<>excluded.payload`,
       ).run(instance, directory, kind, payload);
-    }, tx);
+    });
   }
 }

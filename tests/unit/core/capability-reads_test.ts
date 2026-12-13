@@ -120,7 +120,7 @@ test("capability reads forward golden arguments and cancellation only to the ses
   });
   const ws = new WsClient(`http://127.0.0.1:${app.server.addr.port}`);
   try {
-    assert(await app.ownership.scope(runtime.publication()).claimProven!(id));
+    assert(app.ownership.scope(runtime.publication()).claim(id));
     await ws.connect();
     const rpc = app.connections.rpc;
     const request = new AbortController();

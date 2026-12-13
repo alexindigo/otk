@@ -175,7 +175,7 @@ async function application(
   );
   if (second) {
     const placement = app.ownership.scope(second.publication());
-    assert(await placement.claimProven!(B));
+    assert(placement.claim(B));
   }
   const remove = (id: string) => {
     removed.add(id);

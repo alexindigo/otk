@@ -8,7 +8,6 @@ import {
   type SigningPoolEntry,
 } from "@otk/protocol";
 import type { SigningStore } from "@otk/store";
-import type { SigningPeerWrites } from "../storage/signing-commands.ts";
 import { offlineHolder, PeerLink } from "./link.ts";
 import type { PeerStream, PeerTransport } from "./transport.ts";
 
@@ -69,7 +68,6 @@ export class SigningPeers {
   #sessions = new Set<Session>();
   #connected = new Map<string, Session>();
   #dialers = new Map<string, Dial>();
-  #disconnects = new Set<Promise<void>>();
   #offers = new Map<string, PeerOffer[]>();
   #listeners = new Set<() => void>();
   #allow?: () => void;
@@ -82,7 +80,6 @@ export class SigningPeers {
     readonly store: SigningStore,
     readonly transport: PeerTransport,
     readonly holder: PeerLocal,
-    readonly writes?: SigningPeerWrites,
   ) {
     this.local = {
       t: "hello",
@@ -108,7 +105,6 @@ export class SigningPeers {
   }
 
   #emit(): void {
-    if (this.#closing) return;
     for (const listener of this.#listeners) listener();
   }
 
@@ -137,7 +133,7 @@ export class SigningPeers {
 
   #link(id: string): PeerLink {
     const link = this.#connected.get(id)?.link;
-    if (this.#closing || !link) throw new Error(offlineHolder);
+    if (!link) throw new Error(offlineHolder);
     return link;
   }
 
@@ -154,7 +150,6 @@ export class SigningPeers {
   }
 
   publish(): void {
-    if (this.#closing) return;
     const keys = this.holder.offers();
     const serialized = JSON.stringify(keys);
     if (this.#published === serialized) return;
@@ -170,8 +165,7 @@ export class SigningPeers {
     );
     if (addresses.size || this.store.acceptsPeers()) {
       const incoming = (stream: PeerStream) => {
-        if (this.#closing || !this.#allow) stream.close();
-        else this.#open(stream);
+        this.#open(stream);
       };
       this.#allow ??= this.transport.accept(incoming);
     } else if (this.#allow) {
@@ -183,9 +177,6 @@ export class SigningPeers {
     }
     for (const [address, dial] of this.#dialers) {
       if (!addresses.has(address)) dial.cancel.abort();
-    }
-    for (const { link, address } of this.#sessions) {
-      if (address && !addresses.has(address)) link.close();
     }
     const ids = new Set(rows.map(({ id }) => id));
     for (const [id, session] of this.#connected) {
@@ -205,18 +196,13 @@ export class SigningPeers {
 
   #open(stream: PeerStream, address?: string): Session {
     let id: string | undefined;
-    const live = () =>
-      !this.#closing && !link.closed && (!!address || !!this.#allow);
-    const activate = (peer: PeerHello, accepted: boolean) => {
-      if (
-        !accepted || !live() ||
-        !this.store.peers().some((row) =>
-          row.id === peer.id && (!address || row.address === address)
-        )
-      ) return false;
+    const hello = (peer: PeerHello) => {
+      if (this.#closing || (!address && !this.#allow)) return false;
       const old = this.#connected.get(peer.id);
+      // Learn a manually entered address even if the matching incoming link wins.
+      if (!this.store.seePeer(peer.id, peer.label, address)) return false;
       if (old && !replaceLink(this.local.id, peer.id, old, session)) {
-        if (!old.link.closed) return false;
+        return false;
       }
       id = peer.id;
       this.#connected.set(id, session);
@@ -225,15 +211,6 @@ export class SigningPeers {
       this.#emit();
       this.#refresh();
       return true;
-    };
-    const hello = (peer: PeerHello) => {
-      if (!live()) return false;
-      // Learn a manually entered address even if the matching incoming link wins.
-      return this.writes
-        ? this.writes.enroll({ id: peer.id, label: peer.label, address }).then(
-          (accepted) => activate(peer, accepted),
-        )
-        : activate(peer, this.store.seePeer(peer.id, peer.label, address));
     };
     const offered = () => {
       if (!id || this.#connected.get(id) !== session) return;
@@ -249,9 +226,11 @@ export class SigningPeers {
     const lost = () => {
       if (!id || this.#connected.get(id) !== session) return;
       this.#connected.delete(id);
-      if (this.#closing) return;
-      this.#disconnect(id);
-      this.#sync();
+      if (!this.#closing && this.store.peers().some((row) => row.id === id)) {
+        const row = this.store.peers().find((row) => row.id === id)!;
+        this.store.seePeer(id, row.label, undefined);
+      }
+      if (!this.#closing) this.#sync();
     };
     const link = new PeerLink(stream, {
       local: this.local,
@@ -269,24 +248,9 @@ export class SigningPeers {
     return session;
   }
 
-  #disconnect(id: string): void {
-    const row = this.store.peers().find((row) => row.id === id);
-    if (!row) return;
-    if (!this.writes) {
-      this.store.seePeer(id, row.label, undefined);
-      return;
-    }
-    const pending = this.writes.disconnect(id);
-    this.#disconnects.add(pending);
-    // Storage failures are owned by the durable write port. Never retry a touch.
-    const settled = () => this.#disconnects.delete(pending);
-    void pending.then(settled, settled);
-  }
-
   #refresh(): void {
     if (
-      this.#closing || this.#refreshing ||
-      !this.holder.offers().some(({ online }) => !online)
+      this.#refreshing || !this.holder.offers().some(({ online }) => !online)
     ) return;
     const done = () => {
       this.#refreshing = undefined;
@@ -346,7 +310,6 @@ export class SigningPeers {
       await Promise.allSettled([
         ...dials.map(({ done }) => done),
         ...sessions.map(({ done }) => done),
-        ...this.#disconnects,
         this.#refreshing,
       ]);
       this.#listeners.clear();

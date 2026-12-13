@@ -172,18 +172,18 @@ export async function coreBackendFixture(
     app,
     session,
     page,
-    /** Publish native metadata and join its durable installation. */
-    async publishSessions(...rows: SessionMetadata[]) {
-      if (!publisher?.joinPublication) {
-        throw new Error("Missing acknowledged fixture session publisher");
+    /** Publish native metadata synchronously through the fixture publisher. */
+    publishSessions(...rows: SessionMetadata[]) {
+      if (!publisher) {
+        throw new Error("Missing fixture session publisher");
       }
       for (const row of rows) publisher.indexUpsert(row);
-      await publisher.joinPublication(() => true);
       for (const row of rows) {
         if (!app.index.getMetadata(row.id)) {
           throw new Error(`Unpublished fixture session: ${row.id}`);
         }
       }
+      return Promise.resolve();
     },
     clock: (id = identity) => replay.clock(id),
     url: `http://127.0.0.1:${app.server.addr.port}`,

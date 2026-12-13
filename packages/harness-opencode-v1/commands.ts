@@ -24,7 +24,7 @@ export function commands(
     sessionID: string,
     error: unknown,
     operation?: OperationContext,
-  ) => Promise<void>,
+  ) => void | Promise<void>,
 ): CommandsCapability {
   async function prepareCommand(
     input: Parameters<CommandsCapability["command"]>[0],
