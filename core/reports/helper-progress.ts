@@ -40,6 +40,12 @@ function toolScalar(part: PartFact | undefined): ToolScalar | undefined {
   };
 }
 
+/** A linked helper whose facts have not been observed yet is still digesting:
+ * its progress is pending, not unavailable. */
+export function pendingHelperSummary(): HelperSummary {
+  return { state: "digesting", revision: 0, progress: { state: "pending" } };
+}
+
 function linkKey(messageID: string, partID: string): string {
   return JSON.stringify([messageID, partID]);
 }
@@ -203,6 +209,12 @@ export class ReportedHelperProgress {
 
   summary(session: SessionID): HelperSummary | undefined {
     return this.#progress.get(session)?.summary;
+  }
+
+  /** The summary a parent shows for its linked helper. */
+  display(session: SessionID): HelperSummary | undefined {
+    return this.summary(session) ??
+      (this.#unavailable.has(session) ? undefined : pendingHelperSummary());
   }
 
   unavailable(session: SessionID) {

@@ -1891,7 +1891,7 @@ export function createReportBridge(
     }
     const summaries: MessagePage["helpers"] = {};
     for (const { child } of pageHelperLinks(id, page.items)) {
-      const summary = sink.index?.helper(child) ?? helpers.summary(child);
+      const summary = sink.index?.helper(child) ?? helpers.display(child);
       if (summary) summaries[child] = summary;
     }
     attachPageHelpers(page, summaries);
@@ -1903,7 +1903,7 @@ export function createReportBridge(
 
   function withLiveHelper(part: Part): Part {
     return attachPartHelper(part, function currentSummary(child) {
-      return helpers.summary(child);
+      return helpers.display(child);
     });
   }
 
