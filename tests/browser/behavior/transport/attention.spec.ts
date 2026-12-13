@@ -141,7 +141,7 @@ test.describe("independent enrichment", () => {
       action: "hold",
       sessionID: a.nativeID,
     });
-    const v2 = info.project.name === "oc-2.2.6";
+    const v2 = info.project.name.startsWith("oc-2.");
     const historyOrder = async () =>
       (await state.observe<{ transport: { historyOrder: string[] } }>())
         .transport.historyOrder;

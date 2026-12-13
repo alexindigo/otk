@@ -773,6 +773,7 @@ export class DockerInstance {
       this.#paths.serviceFile,
       openCodeRouteURL(snapshot, "host"),
       snapshot.password,
+      snapshot.config.opencode.version,
       signal,
       this.#ports.readyTimeout ?? (verify ? 5_000 : 60_000),
       this.#ports.fetcher ?? fetch,

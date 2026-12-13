@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { type Endpoint, Service } from "@opencode/client/service";
 import { HarnessError } from "@otk/harness";
+import { isOpencodeV2Version } from "./native-compatibility.ts";
 
 export type VersionProbe =
   | { kind: "opencode-v2-server"; version: string; pid: number }
@@ -17,6 +18,7 @@ export interface ProbeTarget {
     | { kind: "config"; fallback?: boolean }
     | { kind: "none"; fallback?: boolean };
   missingRegistration?: string;
+  allowUnverifiedVersion?: boolean;
 }
 export function serviceRegistrationPath(
   env: Record<string, string | undefined>,
@@ -126,10 +128,12 @@ export async function probeVersion(
     }
     if (
       response.ok &&
-      typeof info?.version === "string" && Number.isSafeInteger(info.pid) &&
+      info && Number.isSafeInteger(info.pid) &&
       Number(info.pid) > 0
     ) {
-      if (!/^2\./.test(info.version)) {
+      if (
+        !target.allowUnverifiedVersion && !isOpencodeV2Version(info.version)
+      ) {
         throw failure(
           "version",
           "service returned an incompatible API version",
@@ -137,7 +141,7 @@ export async function probeVersion(
       }
       return {
         kind: "opencode-v2-server",
-        version: info.version,
+        version: typeof info.version === "string" ? info.version : "",
         pid: Number(info.pid),
       };
     }
@@ -231,6 +235,7 @@ export async function discoverV2(
   const found = await probeVersion(
     {
       url: candidate.url,
+      allowUnverifiedVersion: true,
       source: {
         kind: "registration",
         file,
@@ -250,7 +255,9 @@ export async function discoverV2(
     );
   }
   signal?.throwIfAborted();
-  const endpoint = await Service.discover({ file });
+  // The SDK requires a string version; the authenticated /api/info PID
+  // and a stable registration still bind the endpoint when it omits one.
+  const endpoint = found.version ? await Service.discover({ file }) : candidate;
   signal?.throwIfAborted();
   let current: Record<string, unknown> | undefined;
   try {

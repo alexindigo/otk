@@ -15,7 +15,7 @@ for (const provider of ["opencode-v1", "opencode-v2-server"] as const) {
     const db = join(root, "absent.db");
     const v1 = provider === "opencode-v1";
     const listPath = v1 ? "/experimental/session" : "/api/session";
-    const registration = { version: "2.2.6", pid: 42 };
+    const registration = { version: "2.5.1", pid: 42 };
     const entered = Promise.withResolvers<string>();
     const release = Promise.withResolvers<void>();
     const scopedRequests: string[] = [];

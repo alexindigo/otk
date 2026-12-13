@@ -607,8 +607,7 @@ export class Transcript {
           }
           if (
             scan && (!anchor ||
-              (this.#client ?? this.options.client()).service.version !==
-                "2.2.6")
+              !await this.reader.supportsAnchoredPaging(id, signal))
           ) {
             let cursor: string | undefined = cutoff
               ? nativeCursor(cutoff)
@@ -1784,8 +1783,8 @@ export class Transcript {
       ]);
       const boundary = owner.raw.revert?.messageID,
         cutoff = snapshot ? undefined : boundary,
-        compatible =
-          (this.#client ?? this.options.client()).service.version === "2.2.6",
+        compatible = cutoff && !token &&
+          await this.reader.supportsAnchoredPaging(id, signal),
         native = token
           ? token.native || undefined
           : (cutoff && compatible ? nativeCursor(cutoff) : undefined);
@@ -2353,7 +2352,7 @@ export class Transcript {
               if (message) this.#publish(id, { op: "message.upsert", message });
             }
           };
-          if (client.service.version === "2.2.6") {
+          if (await reader.supportsAnchoredPaging(id, signal)) {
             let first: NativeMessage;
             try {
               first = await reader.get(id, start, signal);

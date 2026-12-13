@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { dirname } from "@std/path";
 import { setTimeout as delay } from "node:timers/promises";
-import { OPENCODE_VERSION } from "./templates.ts";
 import { verificationCause, VerificationUnavailable } from "./verification.ts";
 
 export class RegistrationMismatch extends Error {}
@@ -18,6 +17,7 @@ async function recordedRegistration(
   path: string,
   url: string,
   password: string,
+  expectedVersion: string,
 ): Promise<Registration> {
   let previous: Registration | null;
   try {
@@ -37,7 +37,7 @@ async function recordedRegistration(
   }
   if (
     previous?.url !== url || previous?.password !== password ||
-    previous?.version !== OPENCODE_VERSION ||
+    previous?.version !== expectedVersion ||
     typeof previous?.id !== "string" || !/^[\da-f-]{36}$/.test(previous.id) ||
     !Number.isSafeInteger(previous.pid) || previous.pid <= 0
   ) {
@@ -87,6 +87,7 @@ export async function register(
   path: string,
   url: string,
   password: string,
+  expectedVersion: string,
   signal: AbortSignal,
   timeout: number,
   fetcher: typeof fetch,
@@ -94,7 +95,7 @@ export async function register(
   redact: (text: string) => string = (text) => text,
 ): Promise<string> {
   const previous = verifyExisting
-    ? await recordedRegistration(path, url, password)
+    ? await recordedRegistration(path, url, password, expectedVersion)
     : undefined;
   const deadline = performance.now() + timeout;
   const authorization = `Basic ${btoa(`opencode:${password}`)}`;
@@ -133,14 +134,14 @@ export async function register(
       if (
         !request.aborted && typeof info?.version === "string" &&
         (!previous || validVersion(info.version)) &&
-        info.version !== OPENCODE_VERSION
+        info.version !== expectedVersion
       ) {
         throw new RegistrationMismatch(
-          `Container opencode must be ${OPENCODE_VERSION}`,
+          `Container opencode must be ${expectedVersion}`,
         );
       }
       if (
-        !request.aborted && info?.version === OPENCODE_VERSION &&
+        !request.aborted && info?.version === expectedVersion &&
         Number.isSafeInteger(info.pid) && info.pid > 0
       ) {
         if (previous) {

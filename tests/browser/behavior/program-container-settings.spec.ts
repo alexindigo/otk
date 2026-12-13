@@ -128,7 +128,7 @@ test(
     const templateFile = `.config/otk/templates/${template}.toml`;
     const captureSettings = process.env.OTK_CAPTURE_CONTAINER_SETTINGS === "1";
     const content =
-      `name = "${template}"\nlabel = "Path fixture"\nimage = "debian:stable"\nnetwork = "host"\nmounts = ["~/Projects", "~/Sources"]\nshared = ["~/.config/opencode"]\nreadonly = ["~/Reference.md"]\n[opencode]\nversion = "2.2.6"\nurl = "https://example.test/opencode"\nsha256 = "${
+      `name = "${template}"\nlabel = "Path fixture"\nimage = "debian:stable"\nnetwork = "host"\nmounts = ["~/Projects", "~/Sources"]\nshared = ["~/.config/opencode"]\nreadonly = ["~/Reference.md"]\n[opencode]\nversion = "2.5.1"\nurl = "https://example.test/opencode"\nsha256 = "${
         "a".repeat(64)
       }"\n`;
     const write = (files: Record<string, string>) =>
@@ -426,11 +426,11 @@ realContainerTest?.(
     // exact image and OpenCode pins in harness-opencode-docker/templates.ts;
     // omit Claude, and bind the actual checkout at its own absolute path.
     const template = "project-path-witness";
-    const containerVersion = "2.2.6";
+    const containerVersion = "2.5.1";
     const image =
       "docker.io/library/buildpack-deps@sha256:43871fe79d288129dd83926d17113fc25c44a1ef5aef1244cea470c2cf7457a7";
     const sha256 =
-      "08bb21d6326ce740d91cce7ebe88a6536933f6e1e30353b91a06b01f25da306c";
+      "44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def";
     const content = [
       `name = "${template}"`,
       'label = "Project path witness"',
@@ -761,7 +761,7 @@ test(
       name: /^New sessions run on:/,
     });
     await expect(templates).toContainText(
-      "OpenCode 2.2.6, Claude Code 2.1.323",
+      "OpenCode 2.5.1, Claude Code 2.1.323",
     );
     await expect(templates).toContainText("Network: pasta");
     await expect(templates).toContainText("Mounts:");

@@ -5,7 +5,7 @@ import { parse } from "@std/toml";
 import { createHash } from "node:crypto";
 import type { DockerEnvironment } from "./config.ts";
 import { type GitConfig, validateGitConfig } from "./git-config.ts";
-import { OPENCODE_VERSION, SHIPPED_TEMPLATE } from "./templates.ts";
+import { SHIPPED_TEMPLATE } from "./templates.ts";
 
 export interface ReleaseArtifact {
   readonly version: string;
@@ -119,8 +119,8 @@ function artifact(
 ): ReleaseArtifact {
   const input = table(value, ["version", "url", "sha256"], field);
   const version = text(input.version, `${field}.version`, /^\d+\.\d+\.\d+$/);
-  if (field === "opencode" && version !== OPENCODE_VERSION) {
-    throw new Error(`opencode.version: expected ${OPENCODE_VERSION}`);
+  if (field === "opencode" && !version.startsWith("2.")) {
+    throw new Error("opencode.version: expected a 2.x release");
   }
   const url = text(input.url, `${field}.url`);
   if (URL.parse(url)?.protocol !== "https:") {

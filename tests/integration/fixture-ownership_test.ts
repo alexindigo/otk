@@ -24,7 +24,7 @@ test("controller records ownership even when profile admission fails before acqu
         v: 1,
         id: "reject",
         command: "start",
-        params: { profile: "not-a-profile", version: "2.2.6" },
+        params: { profile: "not-a-profile", version: "2.5.1" },
       }) + "\n",
     ),
   );

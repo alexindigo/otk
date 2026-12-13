@@ -15,6 +15,38 @@ import { dockerPaths } from "../instance.ts";
 import { ensureReleases } from "../releases.ts";
 import { validateContainerTemplate } from "../template.ts";
 import { SHIPPED_TEMPLATE } from "../templates.ts";
+import { register, RegistrationMismatch } from "../registration.ts";
+
+Deno.test("an already launched 2.2.6 container remains valid after the shipped template changes", async () => {
+  const root = await Deno.makeTempDir();
+  try {
+    const previous = validateContainerTemplate({
+      ...SHIPPED_TEMPLATE,
+      opencode: { ...SHIPPED_TEMPLATE.opencode, version: "2.2.6" },
+    }, SHIPPED_TEMPLATE.name);
+    const path = join(root, "service.json");
+    const signal = AbortSignal.timeout(2000);
+    const launch = (version: string) => () =>
+      Promise.resolve(Response.json({ version, pid: 42 }));
+    const args = [
+      path,
+      "http://127.0.0.1:4000",
+      "fixture-password",
+      previous.opencode.version,
+      signal,
+      1000,
+    ] as const;
+    const admitted = await register(...args, launch("2.2.6"));
+    assertEquals(JSON.parse(admitted).version, "2.2.6");
+    assertEquals(await register(...args, launch("2.2.6"), true), admitted);
+    await assertRejects(
+      () => register(...args, launch("2.5.1"), true),
+      RegistrationMismatch,
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
 
 Deno.test("docker template loading validates user files independently of the shipped template", async () => {
   const root = await Deno.makeTempDir();
@@ -67,7 +99,7 @@ Deno.test("docker template loading validates user files independently of the shi
     assertEquals(values[4], { name: "secret", error: "Invalid TOML syntax" });
     for (
       const [opencode, field] of [
-        [{ ...SHIPPED_TEMPLATE.opencode, version: "2.3.2" }, "version"],
+        [{ ...SHIPPED_TEMPLATE.opencode, version: "1.19.3" }, "version"],
         [
           { ...SHIPPED_TEMPLATE.opencode, url: "http://example.test/opencode" },
           "url",
@@ -160,7 +192,10 @@ Deno.test("materialized profiles survive reload and never reuse private paths", 
 Deno.test("docker release cache validates both pins before publishing and reuses read-only binaries", async () => {
   const root = await Deno.makeTempDir();
   const releases = join(root, "otk/releases");
-  const published = join(releases, "2.2.6-2.1.323");
+  const published = join(
+    releases,
+    `${SHIPPED_TEMPLATE.opencode.version}-${SHIPPED_TEMPLATE.claude.version}`,
+  );
   try {
     for (
       const path of [join(root, "Projects"), join(root, ".config/opencode")]

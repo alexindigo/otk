@@ -30,7 +30,7 @@ export async function pendingInventoryFixture(root: string) {
     title,
     time: { created: 1, updated: 1 },
     slug: id,
-    version: "2.2.6",
+    version: "2.5.1",
     agent: "build",
   }));
   const permission = (id: string, sessionID: string) => ({
@@ -61,7 +61,7 @@ export async function pendingInventoryFixture(root: string) {
       reads.push(path);
       if (path === "/api/info") {
         return Response.json({
-          version: "2.2.6",
+          version: "2.5.1",
           pid: 42,
         });
       }
@@ -171,7 +171,7 @@ export async function pendingInventoryFixture(root: string) {
     serviceFile,
     JSON.stringify({
       url: `http://127.0.0.1:${server.addr.port}`,
-      version: "2.2.6",
+      version: "2.5.1",
       pid: 42,
     }),
   );

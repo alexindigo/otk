@@ -1578,7 +1578,7 @@ Deno.test("Two profiles from one template launch together on distinct published 
         createDockerProfile(template, { kind: "program", id }, 1, state, env)
       ),
     );
-    const cache = join(root, "otk/releases/2.2.6-2.1.323");
+    const cache = join(root, "otk/releases/2.5.1-2.1.323");
     resources().defer("make the fixture cache removable", async () => {
       try {
         await Deno.chmod(cache, 0o700);
@@ -1600,7 +1600,7 @@ Deno.test("Two profiles from one template launch together on distinct published 
         makeInner: () => ({
           core: {
             kind: "stock",
-            version: "2.2.6",
+            version: "2.5.1",
             start: () => Promise.resolve(),
             stop: () => Promise.resolve(),
             subscriptions: uncalled,
@@ -1663,7 +1663,7 @@ Deno.test("Two profiles from one template launch together on distinct published 
             authorization: `Basic ${btoa(`opencode:${service.password}`)}`,
           },
         }).then((response) => response.json())).version,
-        "2.2.6",
+        "2.5.1",
       );
       assertEquals(
         JSON.parse(

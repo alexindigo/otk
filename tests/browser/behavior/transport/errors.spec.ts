@@ -149,7 +149,7 @@ for (const kind of ["http", "event", "late-http"] as const) {
         const draft = `${kind} failure keeps this draft`;
         await promptBox(page).fill(draft);
         if (kind === "event") {
-          if (info.project.name === "oc-2.2.6") {
+          if (info.project.name.startsWith("oc-2.")) {
             // V2 admits the prompt, then reports execution failure on the feed.
             await state.native(`/session/${session.id}/prompt_async`, "POST", {
               parts: [{ type: "text", text: "Fail at native selection" }],
@@ -235,7 +235,7 @@ for (const kind of ["http", "event", "late-http"] as const) {
                 observation.message,
             });
           await expect(failures).toHaveCount(1);
-          if (info.project.name === "oc-2.2.6") {
+          if (info.project.name.startsWith("oc-2.")) {
             const prompt = page.locator(".otk-user-bubble").filter({
               hasText: "Fail at native selection",
             });

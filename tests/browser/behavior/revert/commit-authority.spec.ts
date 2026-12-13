@@ -38,7 +38,7 @@ test("revert.only-native-commit-marks-replaced", {
   expect(welcome).toBeDefined();
   const confirms =
     welcome?.sidecar.harness.capabilities?.includes("revertCommit") ?? false;
-  expect(confirms).toBe(info.project.name === "oc-2.2.6");
+  expect(confirms).toBe(info.project.name.startsWith("oc-2."));
   await state.queue(["Original reply: Keep the logs with the report."]);
   await prompt(page, "What should we keep with the report?");
   await expect(messages).toContainText("Keep the logs with the report.");
