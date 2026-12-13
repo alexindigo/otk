@@ -334,6 +334,81 @@ function fixture(variant = "default", staleBusy = false) {
     },
   };
 }
+for (
+  const [sample, delivery, backgroundStatus] of [
+    ["an admitted steer backgrounds blocking work", "steer", 204],
+    ["a queued send leaves blocking work alone", "queue", 204],
+    ["a background failure leaves the steer admitted", "steer", 503],
+  ] as const
+) {
+  Deno.test(`V2 ${sample}`, async () => {
+    const entered = Promise.withResolvers<void>();
+    const admit = Promise.withResolvers<void>();
+    const calls: string[] = [];
+    const diagnostics: unknown[] = [];
+    let blocking = true;
+    const client = new V2Client(
+      { endpoint: { url: "http://localhost:4000" }, pid: 1, version: "2.2.6" },
+      1000,
+      new AbortController().signal,
+      async (input, init) => {
+        const path = new URL(String(input)).pathname;
+        if (path === "/api/session/ses_root" && init?.method === "GET") {
+          return Response.json({
+            data: { id: "ses_root", location: { directory: "/repo" } },
+          });
+        }
+        calls.push(`${init?.method} ${path}`);
+        if (path === "/api/session/ses_root/prompt") {
+          const body = JSON.parse(String(init?.body));
+          entered.resolve();
+          await admit.promise;
+          calls.push("admitted");
+          return Response.json({
+            data: { id: body.id, delivery: body.delivery },
+          });
+        }
+        if (path === "/api/session/ses_root/background" && blocking) {
+          if (backgroundStatus === 204) blocking = false;
+          return new Response(null, { status: backgroundStatus });
+        }
+        throw new Error(`Unexpected fixture request ${path}`);
+      },
+    );
+    const result = new V2Prompt(
+      () => client,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      (error) => diagnostics.push(error),
+    ).prompt({
+      sessionID,
+      messageID,
+      mode: "normal",
+      delivery,
+      parts: [{ kind: "text", text: "New instructions" }],
+    });
+    try {
+      await Promise.race([entered.promise, result]);
+      assertEquals(calls, ["POST /api/session/ses_root/prompt"]);
+    } finally {
+      admit.resolve();
+      await result;
+    }
+    assertEquals(await result, { messageID, state: "queued", delivery });
+    assertEquals(calls, [
+      "POST /api/session/ses_root/prompt",
+      "admitted",
+      ...(delivery === "steer"
+        ? ["POST /api/session/ses_root/background"]
+        : []),
+    ]);
+    assertEquals(blocking, delivery === "queue" || backgroundStatus !== 204);
+    assertEquals(diagnostics.length, backgroundStatus === 503 ? 1 : 0);
+  });
+}
+
 Deno.test("V2 idle handoff reports native queue admission when another client starts first", async () => {
   const f = fixture();
   f.race();

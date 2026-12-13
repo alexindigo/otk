@@ -363,6 +363,7 @@ export class V2Prompt implements PromptCapability {
       origin: import("@otk/protocol").RequestOrigin,
     ) => Promise<void>,
     readonly reader: Messages = new Messages(client),
+    readonly diagnostic: (error: unknown) => void = () => {},
   ) {}
   async prompt(
     input: PromptInput,
@@ -419,7 +420,7 @@ export class V2Prompt implements PromptCapability {
       const delivery = input.delivery === "idle" && await busy()
         ? "queue"
         : effective;
-      const response = await client.effect(
+      const admitted = await client.effect(
         (api) =>
           api.session.prompt({
             sessionID: native,
@@ -429,9 +430,11 @@ export class V2Prompt implements PromptCapability {
           }),
         promptPost(operation),
       );
+      if (delivery === "steer" && admitted?.delivery === "steer") {
+        await this.#backgroundBlockingWork(client, native, operation);
+      }
       // The native prompt endpoint durably enqueues this identity. Delivery into
       // its conversation is a later event, not an RPC completion fact.
-      const admitted = response;
       return {
         messageID: admitted?.id ?? id,
         state: "queued" as const,
@@ -444,6 +447,27 @@ export class V2Prompt implements PromptCapability {
       return await work;
     } finally {
       if (this.#tails.get(native) === tail) this.#tails.delete(native);
+    }
+  }
+  /** OpenCode promotes steers between model steps. The native endpoint
+   * releases blocking tools without cancelling them and is a no-op otherwise. */
+  async #backgroundBlockingWork(
+    client: V2Client,
+    sessionID: string,
+    operation?: OperationContext,
+  ): Promise<void> {
+    try {
+      await client.effect(
+        (api) => api.session.background({ sessionID }),
+        operation,
+      );
+    } catch (cause) {
+      // Admission already succeeded: do not fail or replay the steer.
+      this.diagnostic(
+        new Error("Could not background blocking work after steer admission", {
+          cause,
+        }),
+      );
     }
   }
   /** Apply the prompt's planned selection. A Queue or idle handoff changes

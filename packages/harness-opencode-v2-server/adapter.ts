@@ -333,6 +333,7 @@ export class OpencodeV2ServerAdapter implements Harness {
       (id, messageID, origin) =>
         this.transcript.submission(id, messageID, origin),
       this.transcript.reader,
+      diagnostic,
     );
     const catalogCapabilities: Capabilities = this.catalogs
       ? {
