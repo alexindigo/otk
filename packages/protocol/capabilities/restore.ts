@@ -5,6 +5,7 @@ export const restoreRequestMetadata: Readonly<Record<string, RequestMetadata>> =
 import type { ContentSession } from "../content.ts";
 import type { OperationContext } from "../requests.ts";
 export interface RestoreCapability {
+  waitIdle?(sessionID: string, signal?: AbortSignal): Promise<void>;
   /** Read-only reconciliation of a previously dispatched clear, never clear again. */
   settle?(
     sessionID: string,

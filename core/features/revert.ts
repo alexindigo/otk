@@ -13,8 +13,38 @@ import {
   recoveryTarget,
   sessionEffect,
 } from "./session-capability.ts";
-import type { ContentSession, RequestReceipts } from "@otk/protocol";
+import {
+  type ContentSession,
+  type OperationContext,
+  OperationFailure,
+  type RequestReceipts,
+} from "@otk/protocol";
 import type { RpcExecutionPolicy } from "../requests/types.ts";
+
+/** True only for a typed, definitively-not-applied session.busy rejection. */
+export function isSessionBusyFailure(cause: unknown): boolean {
+  return cause instanceof OperationFailure &&
+    cause.outcome === "rejected" &&
+    cause.code === "session.busy";
+}
+
+/** Retry a definitively-not-applied busy boundary action after native idle. */
+export async function retryBoundaryOnBusy<T>(
+  run: (operation?: OperationContext) => Promise<T>,
+  waitIdle: ((signal?: AbortSignal) => Promise<void>) | undefined,
+  operation?: OperationContext,
+): Promise<T> {
+  for (;;) {
+    operation?.signal.throwIfAborted();
+    try {
+      return await run(operation);
+    } catch (cause) {
+      if (!waitIdle || !isSessionBusyFailure(cause)) throw cause;
+      const waiting = waitIdle(operation?.signal);
+      await (operation?.wait ? operation.wait(waiting) : waiting);
+    }
+  }
+}
 
 type Mode = RequestReceipts["session-boundary"]["mode"];
 function boundaryMode(
@@ -133,7 +163,14 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
           ctx,
           target,
           p.sessionID,
-          (operation) => port.revert(p.sessionID, p.messageID, operation),
+          (operation) =>
+            retryBoundaryOnBusy(
+              (op) => port.revert(p.sessionID, p.messageID, op),
+              port.waitIdle
+                ? (signal) => port.waitIdle!(p.sessionID, signal)
+                : undefined,
+              operation,
+            ),
           receipt(mode),
         );
       },
@@ -160,7 +197,14 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
           ctx,
           target,
           p.sessionID,
-          (operation) => restore.restore(p.sessionID, operation),
+          (operation) =>
+            retryBoundaryOnBusy(
+              (op) => restore.restore(p.sessionID, op),
+              restore.waitIdle
+                ? (signal) => restore.waitIdle!(p.sessionID, signal)
+                : undefined,
+              operation,
+            ),
           receipt(mode),
         );
       },
