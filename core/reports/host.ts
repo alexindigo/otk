@@ -431,10 +431,15 @@ export function hostContractAdapter(
     target.invalidate(publication.invalidate());
   }
 
+  function activeReportBridge(): ReportBridge | undefined {
+    return sink && !life.signal.aborted ? bridge : undefined;
+  }
+
   const report: ReportPort = {
     open(value) {
       const target = sink;
-      if (!bridge || !target || life.signal.aborted) {
+      const current = activeReportBridge();
+      if (!current || !target) {
         return { stream: "inactive" };
       }
       if (value.instanceRestarted) {
@@ -446,13 +451,14 @@ export function hostContractAdapter(
           } catch { /* A report must never throw. */ }
         }
       }
-      return bridge.open(value);
+      return current.open(value);
     },
     close(value) {
-      bridge?.close(value);
+      activeReportBridge()?.close(value);
     },
     status(value) {
-      if (!bridge) return;
+      const current = activeReportBridge();
+      if (!current) return;
       if (value.capabilities !== undefined) {
         declaration = new Set(
           value.capabilities.map(function canonicalName(name) {
@@ -463,9 +469,10 @@ export function hostContractAdapter(
       if (value.runtimeVersion !== undefined) {
         runtimeVersion = value.runtimeVersion;
       }
-      bridge.status(value);
+      current.status(value);
       if (value.readerSetupChanged) replaceReader();
-      if (value.state === "reconnecting") agentColors.clear();
+      if (value.state === "reconnecting") refreshAgentColors(false);
+      if (value.state === "connected") resumeAgentColors();
       if (value.changed?.includes("catalogs.session.agents")) {
         refreshAgentColors();
       }
@@ -479,19 +486,19 @@ export function hostContractAdapter(
       ) notify(catalogListeners, "catalogs.directory");
     },
     sessions(value) {
-      bridge?.sessions(value);
+      activeReportBridge()?.sessions(value);
     },
     transcript(value) {
-      bridge?.transcript(value);
+      activeReportBridge()?.transcript(value);
     },
     requests(value) {
-      bridge?.requests(value);
+      activeReportBridge()?.requests(value);
     },
     requestsAtLocation(value) {
-      bridge?.requestsAtLocation?.(value);
+      activeReportBridge()?.requestsAtLocation?.(value);
     },
     projects(value) {
-      bridge?.projects(value);
+      activeReportBridge()?.projects(value);
     },
   };
   let storage: Context["storage"];
@@ -759,11 +766,17 @@ export function hostContractAdapter(
     });
   }
 
-  function refreshAgentColors(): void {
+  function refreshAgentColors(reload = true): void {
     for (const [id, { agents }] of agentColors) {
       const demand = { agents };
       agentColors.set(id, demand);
-      readAgentColors(id, demand);
+      if (reload) readAgentColors(id, demand);
+    }
+  }
+
+  function resumeAgentColors(): void {
+    for (const [id, demand] of agentColors) {
+      if (!demand.colors) readAgentColors(id, demand);
     }
   }
 
