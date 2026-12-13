@@ -4,9 +4,11 @@ import type {
   AdapterCapabilities,
   Call,
   EnvironmentView,
+  MessagesSnapshotResult,
   PromptBlocked as ContractBlocked,
   PromptReceipt as ContractReceipt,
   PromptSendInput,
+  ProviderModelsResult,
   Registration,
   ReportPort,
   SessionFact,
@@ -67,6 +69,10 @@ import {
   declaredMembers,
 } from "./legacy-capabilities.ts";
 import { bindReportedReads } from "./reads.ts";
+import { HostedRevisions, usageDetail } from "./hosted-reads.ts";
+import { formRequest } from "./hosted-forms.ts";
+import { hostedProviders } from "./hosted-providers.ts";
+import { hostedCatalogs } from "./hosted-catalogs.ts";
 
 export interface ContractHostOptions {
   adapter(report: ReportPort): Adapter;
@@ -254,6 +260,23 @@ function bindLiveDelivery(
   publication.bind(sink.content);
 }
 
+function sessionAgent(item: ProviderModelsResult["agents"]["items"][number]) {
+  return omitUndefined({
+    id: item.id,
+    name: item.name ?? item.id,
+    description: item.description,
+    model: item.model &&
+      { provider: item.model.provider ?? "", model: item.model.model },
+  });
+}
+
+function providerModels(result: ProviderModelsResult) {
+  return {
+    agents: result.agents.items.map(sessionAgent),
+    catalog: modelCatalog(result.models),
+  };
+}
+
 /** Present one contract instance to the current harness consumer. */
 export function hostContractAdapter(
   options: ContractHostOptions,
@@ -275,6 +298,33 @@ export function hostContractAdapter(
     | { key: string; capabilities: Harness["capabilities"] }
     | undefined;
   const requestPulls = new Map<string, Promise<void>>();
+  let catalogRevisions = new HostedRevisions();
+  const providerListeners = new Set<() => void>();
+  const catalogListeners = new Set<() => void>();
+  const formListeners = new Set<() => void>();
+
+  function observe(
+    listeners: Set<() => void>,
+    listener: () => void,
+  ): () => void {
+    listeners.add(listener);
+    return function unsubscribe() {
+      listeners.delete(listener);
+    };
+  }
+
+  function notify(listeners: Set<() => void>, group: string): void {
+    for (const listener of [...listeners]) {
+      try {
+        listener();
+      } catch (error) {
+        try {
+          bridgeDeps.diagnostic({ report: group, error });
+        } catch { /* A report must never throw. */ }
+      }
+    }
+  }
+
   const report: ReportPort = {
     open(value) {
       return bridge?.open(value) ?? { stream: "inactive" };
@@ -295,6 +345,14 @@ export function hostContractAdapter(
         runtimeVersion = value.runtimeVersion;
       }
       bridge.status(value);
+      if (
+        value.changed?.includes("providers") && isDeclared("providers.list") &&
+        !life.signal.aborted
+      ) notify(providerListeners, "providers");
+      if (
+        value.changed?.includes("catalogs.directory") &&
+        isDeclared("catalogs.directory.watch") && !life.signal.aborted
+      ) notify(catalogListeners, "catalogs.directory");
     },
     sessions(value) {
       bridge?.sessions(value);
@@ -304,6 +362,9 @@ export function hostContractAdapter(
     },
     requests(value) {
       bridge?.requests(value);
+    },
+    requestsAtLocation(value) {
+      bridge?.requestsAtLocation?.(value);
     },
     projects(value) {
       bridge?.projects(value);
@@ -485,6 +546,7 @@ export function hostContractAdapter(
         return;
       }
       life = new AbortController();
+      catalogRevisions = new HostedRevisions();
       generation = crypto.randomUUID();
       epoch++;
       bridge ??= createReportBridge({
@@ -517,6 +579,9 @@ export function hostContractAdapter(
           changeLiveDemand(id, held, childHolds);
         },
         refreshRequests,
+        formsChanged: function formsChanged() {
+          if (!life.signal.aborted) notify(formListeners, "forms");
+        },
         readProjects: adapter.capabilities?.["projects.native"]?.list &&
           function readProjects(signal) {
             return contractResult(
@@ -743,6 +808,74 @@ export function hostContractAdapter(
         },
       );
     },
+    get snapshotMessages() {
+      const port = adapter.capabilities?.["messages.snapshot"];
+      if (!port?.snapshot || !isDeclared("messages.snapshot.snapshot")) {
+        return undefined;
+      }
+      return async function snapshotMessages(id, { before, scope }, signal) {
+        const owned = signal
+          ? AbortSignal.any([life.signal, signal])
+          : life.signal;
+        owned.throwIfAborted();
+        const start = generation;
+        const replay = publication.replay;
+        const initial = replay.clock(id);
+        const version = replay.version(id);
+        const revisions = scope && replay.revisions(id, scope.messageIDs);
+        const session = await core.getSession(id, owned);
+        owned.throwIfAborted();
+        const result: MessagesSnapshotResult = scope?.validate
+          ? { items: [] }
+          : await contractResult(port.snapshot!(
+            omitUndefined({
+              id: id as SessionID,
+              before,
+              scope: scope &&
+                { messageIDs: scope.messageIDs, bodyOnly: scope.bodyOnly },
+            }),
+            call(owned),
+          ));
+        owned.throwIfAborted();
+        const latest = replay.clock(id);
+        const current = scope && replay.revisions(id, scope.messageIDs);
+        const changed = scope?.messageIDs.some(
+          function changedRevision(message) {
+            return revisions?.[message] !== current?.[message];
+          },
+        );
+        if (
+          start !== generation || initial.epoch !== latest.epoch ||
+          compareTranscriptVersion(version, replay.version(id)) !== 0 || changed
+        ) {
+          throw new HarnessError(
+            "capture-stale",
+            "Transcript capture was replaced",
+          );
+        }
+        const clock = { epoch: start, seq: latest.seq };
+        const items = result.items.map(function message(fact) {
+          return messageFactToMessage(id as SessionID, fact);
+        });
+        const bare = scope?.validate || scope?.bodyOnly;
+        const page: MessagePage = omitUndefined({
+          ...buildMessagePage({
+            session,
+            items,
+            older: result.older,
+            from: { epoch: start, seq: initial.seq },
+            clock,
+            version,
+            catchup: [],
+            prompt: bare ? undefined : pagePrompt(items),
+            turns: bare ? undefined : pageTurnBoundaries(items),
+          }),
+          revisions,
+        });
+        const entry = bare ? undefined : sink?.index?.snapshotEntry(id);
+        return entry ? enrichPageTurns(page, entry.digest.turns) : page;
+      } satisfies NonNullable<HarnessCore["snapshotMessages"]>;
+    },
     async createSession(
       { directory, title, parentID, correlation },
       operation,
@@ -809,9 +942,136 @@ export function hostContractAdapter(
       prompt,
       permissions,
       "catalogs.session": catalog,
+      "catalogs.directory": directories,
       "prompt.delivery": delivery,
+      "revert.commit": commits,
+      usage,
+      forms,
+      providers: providerPorts,
     } = ports;
+    const providers = providerPorts &&
+      hostedProviders(providerPorts, declared, {
+        call,
+        signal: function signal() {
+          return life.signal;
+        },
+        result: contractResult,
+        models: providerModels,
+        observe: function observeProviders(listener) {
+          return observe(providerListeners, listener);
+        },
+      });
+    const catalogs = directories && hostedCatalogs(directories, declared, {
+      call,
+      signal: function signal() {
+        return life.signal;
+      },
+      generation: function catalogGeneration() {
+        return generation;
+      },
+      revisions: function revisions() {
+        return catalogRevisions;
+      },
+      result: contractResult,
+      models: modelCatalog,
+      observe: function observeCatalogs(listener) {
+        return observe(catalogListeners, listener);
+      },
+      failed: function failed(error) {
+        bridgeDeps.diagnostic({ report: "catalogs.directory", error });
+      },
+    });
     const capabilities: Harness["capabilities"] = {
+      ...(providers && { providers }),
+      ...(catalogs && { catalogs }),
+      ...(forms?.list && forms.reply && forms.cancel &&
+        declared("forms.list") &&
+        declared("forms.reply") && declared("forms.cancel") && {
+        forms: {
+          async list(input = {}, signal) {
+            const id = input.sessionID as SessionID | undefined;
+            const owner = bridge;
+            const cut = owner?.formCut();
+            const owned = signal
+              ? AbortSignal.any([life.signal, signal])
+              : life.signal;
+            const { items } = await contractResult(forms.list!(
+              omitUndefined({
+                id,
+                workspace: input.directory === undefined
+                  ? undefined
+                  : directoryWorkspace(input.directory),
+              }),
+              call(owned),
+            ));
+            owned.throwIfAborted();
+            const rows = items.flatMap(function known(fact) {
+              const row = formRequest(
+                fact,
+                id,
+                id === undefined ? input.directory : undefined,
+              );
+              return row ? [row] : [];
+            });
+            return id === undefined && owner && cut !== undefined
+              ? owner.mergeLocationForms(rows, cut, input.directory)
+              : rows;
+          },
+          async reply(requestID, answer, operation) {
+            await contractResult(
+              forms.reply!({ requestID, answer }, call(undefined, operation)),
+            );
+          },
+          async cancel(requestID, message, operation) {
+            await contractResult(
+              forms.cancel!(
+                omitUndefined({ requestID, message }),
+                call(undefined, operation),
+              ),
+            );
+          },
+          watch(listener) {
+            return observe(formListeners, listener);
+          },
+        },
+      }),
+      ...(commits?.latest && declared("revert.commit.latest") && {
+        revertCommit: {
+          latest(id) {
+            try {
+              const { commit } = commits.latest!(
+                { id: id as SessionID },
+                call(),
+              );
+              return commit && { boundaryID: commit.boundaryID, at: commit.at };
+            } catch (error) {
+              throw wireFailure(error);
+            }
+          },
+        },
+      }),
+      ...(usage?.get && declared("usage.get") && {
+        usage: {
+          async getUsage(id, turnID, signal) {
+            const owned = signal
+              ? AbortSignal.any([life.signal, signal])
+              : life.signal;
+            const clock = publication.replay.clock(id);
+            const version = publication.replay.version(id);
+            const result = await contractResult(
+              usage.get!({ id: id as SessionID, turnID }, call(owned)),
+            );
+            owned.throwIfAborted();
+            return usageDetail(
+              id as SessionID,
+              turnID,
+              result,
+              clock,
+              version,
+            );
+          },
+        },
+      }),
       ...additionalCapabilities(ports, declared, {
         call,
         result: contractResult,
@@ -936,18 +1196,7 @@ export function hostContractAdapter(
             const { items } = await contractResult(
               catalog.agents!({ id: id as SessionID }, call(signal)),
             );
-            return items.map(function agent(item) {
-              return omitUndefined({
-                id: item.id,
-                name: item.name ?? item.id,
-                description: item.description,
-                model: item.model &&
-                  {
-                    provider: item.model.provider ?? "",
-                    model: item.model.model,
-                  },
-              });
-            });
+            return items.map(sessionAgent);
           },
         },
       }),

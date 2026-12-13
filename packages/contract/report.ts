@@ -52,6 +52,7 @@ export interface StatusReport {
   runtimeVersion?: string;
   readerSetupChanged?: true;
   appliedSettings?: string[];
+  changed?: OpenValue<"providers" | "catalogs.directory">[];
 }
 
 /** Design section 2.2: an inventory scope. @implementedBy adapter */
@@ -150,6 +151,15 @@ export interface RequestsReport {
   complete?: RequestsComplete;
 }
 
+/** Draft 9 A7: request changes for a location without a session. @implementedBy adapter */
+export interface LocationRequestsReport {
+  stream: StreamID;
+  directory: string;
+  upsert?: RequestFact[];
+  remove?: string[];
+  complete?: RequestsComplete;
+}
+
 /** Design section 2.5: native project inventory. @implementedBy adapter */
 export interface ProjectsReport {
   stream: StreamID;
@@ -172,5 +182,6 @@ export interface ReportPort {
   sessions(input: SessionsReport): void;
   transcript(input: TranscriptReport): void;
   requests(input: RequestsReport): void;
+  requestsAtLocation?(input: LocationRequestsReport): void;
   projects(input: ProjectsReport): void;
 }

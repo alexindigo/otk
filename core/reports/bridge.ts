@@ -3,6 +3,7 @@ import { markdown } from "@otk/content";
 import type {
   ActivityFact,
   DeliveryFact,
+  LocationRequestsReport,
   MessageFact,
   NativeDirectoryFact,
   NativeProjectFact,
@@ -53,9 +54,11 @@ import {
   pageHelperLinks,
 } from "./message-page.ts";
 import type { MessagePage, MessagePolicy } from "@otk/protocol";
+import { formRequest } from "./hosted-forms.ts";
 import type {
   ContentOp,
   EvidenceInventory,
+  FormRequest,
   HarnessProblem,
   HarnessState,
   Message,
@@ -107,6 +110,7 @@ export interface ReportBridgeOptions {
   diagnostic(value: Diagnostic): void;
   readSession?(id: SessionID, signal: AbortSignal): Promise<SessionFact>;
   refreshRequests?(ids: readonly SessionID[]): void;
+  formsChanged?(): void;
   readProjects?(signal: AbortSignal): Promise<NativeProjectListResult>;
   holdChild?(id: SessionID, held: boolean): void;
   readRepair?(
@@ -141,6 +145,12 @@ export interface ReportBridge extends ReportPort {
     input: { session: SessionID; correlation: string },
   ): Delivery | undefined;
   requestViews(session: string): RequestUpsert[];
+  formCut(): number;
+  mergeLocationForms(
+    items: FormRequest[],
+    cut: number,
+    directory?: string,
+  ): FormRequest[];
   mergeListed(items: readonly SessionMetadata[]): SessionMetadata[];
   hasTranscriptSnapshot(id: SessionID): boolean;
   projectHeldPageMessage(id: SessionID, fact: MessageFact): Message;
@@ -600,22 +610,8 @@ export function requestFactToOp(
         request: { id, sessionID, questions: fact.questions ?? [] },
       };
     case "form": {
-      const directory = fact.directory ?? fact.owner?.directory ?? "";
-      return {
-        op: "form.upsert",
-        request: {
-          id,
-          directory,
-          title: fact.title ?? "",
-          fields: (fact.fields ?? []) as Extract<
-            RequestUpsert,
-            { op: "form.upsert" }
-          >["request"]["fields"],
-          owner: fact.owner?.kind === "location"
-            ? { kind: "location", directory }
-            : { kind: "session", sessionID },
-        },
-      };
+      const request = formRequest(fact, sessionID);
+      return request && { op: "form.upsert", request };
     }
   }
 }
@@ -752,6 +748,7 @@ export function createReportBridge(
     diagnostic,
     readSession,
     refreshRequests,
+    formsChanged,
     readProjects,
     readRepair,
     recoveryPolicy,
@@ -851,6 +848,14 @@ export function createReportBridge(
       },
     })
     : undefined;
+  const locationForms = new Map<
+    string,
+    Map<string, {
+      stream: StreamID;
+      position: number;
+      request?: FormRequest;
+    }>
+  >();
 
   function log(value: Diagnostic): void {
     try {
@@ -886,6 +891,7 @@ export function createReportBridge(
     helpers.clear();
     delivery.clear();
     pending.clear();
+    locationForms.clear();
     requestRoutes.clear();
     capabilities.clear();
     declaredRequestKinds = readDeclaredRequestKinds();
@@ -916,6 +922,15 @@ export function createReportBridge(
       const owner = accept(stream, "close");
       if (!owner) return;
       streams.delete(stream);
+      let refreshForms = false;
+      for (const forms of locationForms.values()) {
+        for (const [id, change] of forms) {
+          if (change.stream !== stream) continue;
+          forms.delete(id);
+          refreshForms = true;
+        }
+      }
+      if (refreshForms) formsChanged?.();
       if (!streams.size) {
         stopRequestRoutes?.();
         stopRequestRoutes = undefined;
@@ -2103,14 +2118,19 @@ export function createReportBridge(
       stream.sessions.add(session);
       const state = requestState(session);
       const mark = { stream: input.stream, position: ++position };
+      let formChanged = false;
       for (const fact of input.upsert ?? []) {
+        if (fact.kind === "form") formChanged = true;
         state.live.set(requestViewKey(fact.kind, fact.id), mark);
         putRequest(session, state, fact);
       }
       for (const id of input.remove ?? []) {
         state.removed.set(id, mark);
         for (const [key, op] of state.present) {
-          if (op.request.id === id) removeRequest(session, state, key);
+          if (op.request.id === id) {
+            if (op.op === "form.upsert") formChanged = true;
+            removeRequest(session, state, key);
+          }
         }
       }
       const complete = input.complete;
@@ -2135,11 +2155,15 @@ export function createReportBridge(
           ) continue;
           if (state.live.get(key)?.stream !== input.stream) continue;
           state.live.set(key, mark);
-          if (!ids.has(op.request.id)) removeRequest(session, state, key);
+          if (!ids.has(op.request.id)) {
+            if (op.op === "form.upsert") formChanged = true;
+            removeRequest(session, state, key);
+          }
         }
       }
       if (state.present.size) acquireRequestRoute(session, input.stream);
       projectRequestAttention(session, state);
+      if (formChanged) formsChanged?.();
     } catch (error) {
       log({
         report: "requests",
@@ -2148,6 +2172,65 @@ export function createReportBridge(
         error,
       });
     }
+  }
+
+  function requestsAtLocation(input: LocationRequestsReport): void {
+    try {
+      if (
+        !accept(input.stream, "requests-location") ||
+        !declaredRequestKinds.has("form")
+      ) return;
+      let forms = locationForms.get(input.directory);
+      if (!forms) locationForms.set(input.directory, forms = new Map());
+      const mark = { stream: input.stream, position: ++position };
+      for (const fact of input.upsert ?? []) {
+        const request = formRequest(fact, undefined, input.directory);
+        if (
+          request?.owner.kind === "location" &&
+          request.directory === input.directory
+        ) forms.set(request.id, { ...mark, request });
+      }
+      for (const id of input.remove ?? []) forms.set(id, mark);
+      const complete = input.complete;
+      if (
+        complete?.authority === "current" &&
+        (complete.kind === undefined || complete.kind === "form")
+      ) {
+        const retained = new Set(complete.ids);
+        for (const [id, current] of forms) {
+          if (current.stream === input.stream && !retained.has(id)) {
+            forms.set(id, mark);
+          }
+        }
+      }
+      formsChanged?.();
+    } catch (error) {
+      log({ report: "requests-location", stream: input.stream, error });
+    }
+  }
+
+  function formCut(): number {
+    synchronizeStart();
+    return position;
+  }
+
+  function mergeLocationForms(
+    items: FormRequest[],
+    cut: number,
+    directory?: string,
+  ): FormRequest[] {
+    const merged = new Map(items.map(function byID(request) {
+      return [request.id, request];
+    }));
+    for (const [path, changes] of locationForms) {
+      if (directory !== undefined && directory !== path) continue;
+      for (const [id, change] of changes) {
+        if (change.position <= cut) continue;
+        if (change.request) merged.set(id, structuredClone(change.request));
+        else merged.delete(id);
+      }
+    }
+    return [...merged.values()];
   }
   function markRequests(
     { session, kind }: Parameters<ReportBridge["markRequests"]>[0],
@@ -2394,6 +2477,9 @@ export function createReportBridge(
     sessions,
     transcript,
     requests,
+    requestsAtLocation,
+    formCut,
+    mergeLocationForms,
     projects,
     markRequests,
     applyPulledRequests,

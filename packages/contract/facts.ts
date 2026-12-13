@@ -596,6 +596,9 @@ export interface RequestFact {
   options?: ApprovalOptionFact[];
   questions?: QuestionFact[];
   owner?: { kind: OpenValue<"session" | "location">; directory?: string };
+  ownerSessionID?: SessionID;
+  presentation?: OpenValue<"question">;
+  questionID?: string;
   directory?: string;
   fields?: FormFieldFact[];
   ext?: FactExtension;
