@@ -442,7 +442,8 @@ test("V1 terminal history publishes eligible ancestors before the child across s
       throw new Error(`Unexpected digest read: ${kind}`);
     },
   } as unknown as DigestPort;
-  const adapter = new OpencodeV1Adapter(
+  const adapter = withTestReports(
+    OpencodeV1Adapter,
     settings,
     testPublication(settings.messages),
     fetcher,

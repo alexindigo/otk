@@ -177,7 +177,11 @@ async function fixture(options?: {
     connection(state) {
       if (state === "connected") options?.nativeReady?.();
     },
-    indexReset() {},
+    indexReset: (entries) => {
+      publications += entries.length;
+      index.resetMetadata(entries);
+      for (const entry of entries) options?.publish?.(entry);
+    },
     indexRemove: (id) => index.remove(id),
     content(id, op) {
       if (op.op === "permission.upsert") {
