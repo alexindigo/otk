@@ -186,6 +186,8 @@ export function legacyReportBinding(
       bridge = next;
       try {
         await start.call(core, sink);
+        // Startup includes installing the project seeds it reported.
+        await next.projectsSettled();
       } catch (error) {
         if (generation === epoch) {
           bridge = undefined;
