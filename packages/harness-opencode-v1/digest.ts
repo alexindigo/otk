@@ -87,6 +87,8 @@ export function indexBackground(
     reads: [
       "sessions.identities",
       "history.list",
+      "history.entry",
+      "history.attachment",
       "history.attachments",
       "images.list",
       "images.attachment",

@@ -9,6 +9,7 @@ import type {
   ProviderReadKinds,
   ProviderReadOptions,
 } from "@otk/harness";
+import { exactHistoryAttachments } from "@otk/harness";
 import type { SessionMetadata, TurnUsageSnapshot } from "@otk/protocol";
 import { OperationFailure, StoppedError } from "@otk/protocol";
 import { processStorage, type StorageAvailability } from "@otk/store";
@@ -23,7 +24,17 @@ import type { SectionObserver } from "../diagnostics.ts";
 import { joinReaderWorker } from "./reader-join.ts";
 import { prepareReaderSetup } from "./reader-setup.ts";
 import type {
+  AttachmentReference,
   BackgroundIndexCapability,
+  HistoryAttachmentFact,
+  HistoryAttachmentInput,
+  HistoryAttachmentResult,
+  HistoryAttachmentsInput,
+  HistoryAttachmentsResult,
+  HistoryEntryInput,
+  HistoryEntryResult,
+  HistoryListInput,
+  HistoryListResult,
   ImagesAttachmentInput,
   ImagesAttachmentResult,
   ImagesListInput,
@@ -33,6 +44,12 @@ import type {
   SessionIdentitiesInput,
   SessionIdentitiesResult,
 } from "@otk/contract";
+import {
+  historyAttachmentFact,
+  historyAttachmentRef,
+  historyDirectory,
+  historyEntryFact,
+} from "./provider-reader.ts";
 import type { ReaderReadResult } from "./reader-generations.ts";
 
 export interface DigestBridgeOptions {
@@ -743,6 +760,45 @@ export class DigestBridge implements DigestPort {
       return { served: false };
     }
 
+    if (member === "history.entry") {
+      const { id, message } = input as HistoryEntryInput;
+      const [entry] = await this.read("history.entries", {
+        keys: [{ sessionID: id, messageID: message }],
+      }, { owner: crypto.randomUUID(), priority: "user", signal });
+      signal.throwIfAborted();
+      const value: HistoryEntryResult = entry
+        ? { entry: historyEntryFact(entry) }
+        : {};
+      return { served: true, value };
+    }
+
+    if (member === "history.list") {
+      const { workspace } = input as HistoryListInput;
+      const items = await this.read(member, {
+        directory: historyDirectory(workspace),
+      }, { owner: crypto.randomUUID(), priority: "user", signal });
+      signal.throwIfAborted();
+      const value: HistoryListResult = { items: items.map(historyEntryFact) };
+      return { served: true, value };
+    }
+
+    if (member === "history.attachments") {
+      const { refs } = input as HistoryAttachmentsInput;
+      const items = await this.#readHistoryAttachments(refs, signal);
+      const value: HistoryAttachmentsResult = { items };
+      return { served: true, value };
+    }
+
+    if (member === "history.attachment") {
+      const { ref } = input as HistoryAttachmentInput;
+      const [{ attachment }] = await this.#readHistoryAttachments(
+        [ref],
+        signal,
+      );
+      const value: HistoryAttachmentResult = { attachment };
+      return { served: true, value };
+    }
+
     if (member === "images.list") {
       const { id, source, before, limit, filter } = input as ImagesListInput;
       if (source !== "attached" && source !== "tool") {
@@ -814,6 +870,20 @@ export class DigestBridge implements DigestPort {
       }),
     };
     return { served: true, value };
+  }
+  async #readHistoryAttachments(
+    references: readonly AttachmentReference[],
+    signal: AbortSignal,
+  ): Promise<HistoryAttachmentFact[]> {
+    if (!references.length) return [];
+    const refs = references.map(historyAttachmentRef);
+    const items = await this.read("history.attachments", { refs }, {
+      owner: crypto.randomUUID(),
+      priority: "user",
+      signal,
+    });
+    signal.throwIfAborted();
+    return exactHistoryAttachments(refs, items).map(historyAttachmentFact);
   }
   async read<K extends keyof ProviderReadKinds>(
     kind: K,

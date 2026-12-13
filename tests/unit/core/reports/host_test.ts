@@ -15,6 +15,7 @@ import type { DigestPort, Harness, HarnessSink } from "@otk/harness";
 import {
   type ContentOp,
   derivedValue,
+  type HistoryEntry,
   type ImageSource,
   knownDerived,
   type Message,
@@ -2204,7 +2205,7 @@ const recalled = {
   mode: "normal",
   parts: [{ kind: "text", text: "text" }],
   time: 3,
-};
+} satisfies HistoryEntry;
 const receipt = {
   state: "queued",
   message: "native",
@@ -3394,7 +3395,7 @@ Deno.test("host uses the declared digest identities and falls back only when uns
 
 Deno.test("host dispatches keyed digest image reads without retrying empty or failed attachments", async function testHostedDigestImages() {
   const background = {
-    reads: ["images.list", "images.attachment", "history.list"],
+    reads: ["images.list", "images.attachment"],
     setup() {
       return Promise.resolve({ setup: {} });
     },
@@ -3508,6 +3509,157 @@ Deno.test("host dispatches keyed digest image reads without retrying empty or fa
       ["images.attachment", failed],
     ]);
     assertEquals(foreground, []);
+  } finally {
+    await harness.core.stop();
+  }
+});
+
+Deno.test("host uses digest history, validates entire attachment batches, and falls back only on decline", async function testHostedDigestHistory() {
+  const background = {
+    reads: [
+      "history.entry",
+      "history.list",
+      "history.attachment",
+      "history.attachments",
+    ],
+    setup() {
+      return Promise.resolve({ setup: {} });
+    },
+  };
+  const digest = new DigestBridge({
+    provider: "fixture",
+    statePath: "unused",
+    policy: cfg().digest,
+    background,
+    publish() {},
+  });
+  const path = { kind: "file", source: "path", path: "notes.txt" } as const;
+  const entry: HistoryEntry = {
+    input: "read notes",
+    mode: "normal",
+    time: 1,
+    parts: [
+      path,
+      { ...path, range: { start: 3 } },
+      { ...path, range: { start: 3, end: 3 } },
+    ],
+  };
+  const part = { ...uploaded, kind: "file", source: "upload" } as const;
+  const first = {
+    ref: { messageID: "first-message", partID: "first-part" },
+    part: { ...part, name: "first.png", dataBase64: "Yg==" },
+  };
+  const second = { ref: oldRef, part };
+  const refs = [first.ref, second.ref];
+  const workerFailure = new OperationFailure(
+    "unavailable",
+    "history.worker",
+    undefined,
+  );
+  const { signal } = new AbortController();
+  const workerReads: unknown[][] = [];
+  let items = [first, second];
+  digest.read = (function read(kind, input, options) {
+    workerReads.push([kind, input]);
+    assert(options.signal === signal);
+    assertEquals(options.priority, "user");
+    switch (kind) {
+      case "history.entries": {
+        const { keys } = input as { keys: { messageID: string }[] };
+        switch (keys[0].messageID) {
+          case "found":
+            return Promise.resolve([entry]);
+          case "missing":
+            return Promise.resolve([]);
+          case "failed":
+            return Promise.reject(workerFailure);
+        }
+        break;
+      }
+      case "history.list":
+        return Promise.resolve([entry]);
+      case "history.attachments":
+        return Promise.resolve(items);
+    }
+    throw new Error("Unexpected history worker read");
+  }) as DigestPort["read"];
+  const foreground: string[] = [];
+  const { harness, sink } = fixture(
+    undefined,
+    true,
+    environment,
+    {
+      "index.background": background,
+      history: {
+        entry() {
+          foreground.push("history.entry");
+          return Promise.resolve({ entry: recalled });
+        },
+        list() {
+          throw new Error("History list fell back");
+        },
+        attachment() {
+          throw new Error("Exact history attachment fell back");
+        },
+        attachments() {
+          throw new Error("History attachment batch fell back");
+        },
+      },
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    digest,
+  );
+  await harness.core.start(sink);
+  try {
+    const history = harness.capabilities.history!;
+    assertEquals(await history.entry(id, "found", signal), entry);
+    assertEquals(await history.entry(id, "missing", signal), undefined);
+    assertEquals(await history.listHistory(signal, "/work"), [entry]);
+    assertEquals(await history.attachments([], signal), []);
+    assertEquals(await history.attachments(refs, signal), [first, second]);
+    items = [second];
+    assertEquals(await history.attachment(second.ref, signal), part);
+
+    for (const invalid of [[first], [second, first], [first, second, second]]) {
+      items = invalid;
+      await assertRejects(
+        () => history.attachments(refs, signal),
+        Error,
+        "Recalled attachment identities changed",
+      );
+    }
+    items = [first];
+    await assertRejects(
+      () => history.attachment(second.ref, signal),
+      Error,
+      "Recalled attachment identities changed",
+    );
+    assert(
+      await assertRejects(() => history.entry(id, "failed", signal)) ===
+        workerFailure,
+    );
+    assertEquals(foreground, []);
+
+    background.reads = background.reads.filter(
+      (name) => name !== "history.entry",
+    );
+    assertEquals(await history.entry(id, "fallback", signal), recalled);
+    assertEquals(foreground, ["history.entry"]);
+    assertEquals(workerReads, [
+      ["history.entries", { keys: [{ sessionID: id, messageID: "found" }] }],
+      ["history.entries", { keys: [{ sessionID: id, messageID: "missing" }] }],
+      ["history.list", { directory: "/work" }],
+      ["history.attachments", { refs }],
+      ["history.attachments", { refs: [second.ref] }],
+      ["history.attachments", { refs }],
+      ["history.attachments", { refs }],
+      ["history.attachments", { refs }],
+      ["history.attachments", { refs: [second.ref] }],
+      ["history.entries", { keys: [{ sessionID: id, messageID: "failed" }] }],
+    ]);
   } finally {
     await harness.core.stop();
   }
