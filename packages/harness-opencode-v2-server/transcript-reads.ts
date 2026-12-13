@@ -61,12 +61,6 @@ export interface TranscriptFacts {
   contexts: Record<string, MessageContext>;
   cutoffOrder?: number;
 }
-/** Native completeness witness, not an OTK publication clock. */
-export interface NativeHead {
-  id: string;
-  seq?: number;
-  updated?: number;
-}
 export interface TranscriptInput {
   sessionID: string;
   messages: string[];
@@ -90,7 +84,6 @@ function jsonCodec<
   K extends
     | "messages.get"
     | "opcv2.transcript"
-    | "opcv2.transcript.head"
     | "opcv2.message.prefetch"
     | "opcv2.helper.progress",
 >(): ProviderReadCodec<K> {
@@ -126,7 +119,6 @@ export const transcriptReadCodecs: ProviderReadCodecs = {
   "messages.get": jsonCodec<"messages.get">(),
   "opcv2.helper.progress": jsonCodec<"opcv2.helper.progress">(),
   "opcv2.transcript": jsonCodec<"opcv2.transcript">(),
-  "opcv2.transcript.head": jsonCodec<"opcv2.transcript.head">(),
   "opcv2.message.prefetch": jsonCodec<"opcv2.message.prefetch">(),
 };
 function questionCalls(
@@ -664,37 +656,6 @@ export class TranscriptReads {
       turns.push(...steps.reverse());
     }
     return turns;
-  }
-  head(
-    sessionID: string,
-    cutoff?: string,
-    messageID?: string,
-  ): NativeHead | null {
-    const sql = this.native();
-    if (!sql) return null;
-    const sid = ids.decode(sessionID);
-    const row = messageID !== undefined
-      ? cutoff
-        ? sql.prepare(
-          "SELECT id,seq,time_updated FROM session_message WHERE session_id=? AND id=? AND seq<(SELECT seq FROM session_message WHERE session_id=? AND id=?)",
-        ).get(sid, messageID, sid, cutoff)
-        : sql.prepare(
-          "SELECT id,seq,time_updated FROM session_message WHERE session_id=? AND id=?",
-        ).get(sid, messageID)
-      : cutoff
-      ? sql.prepare(
-        "SELECT id,seq,time_updated FROM session_message WHERE session_id=? AND seq<(SELECT seq FROM session_message WHERE session_id=? AND id=?) ORDER BY seq DESC LIMIT 1",
-      ).get(sid, sid, cutoff)
-      : sql.prepare(
-        "SELECT id,seq,time_updated FROM session_message WHERE session_id=? ORDER BY seq DESC LIMIT 1",
-      ).get(sid);
-    return row
-      ? {
-        id: String(row.id),
-        seq: Number(row.seq),
-        updated: Number(row.time_updated),
-      }
-      : null;
   }
   sqlFacts(input: TranscriptInput): TranscriptFacts | undefined {
     const sql = this.native();

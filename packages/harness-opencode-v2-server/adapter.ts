@@ -70,7 +70,11 @@ import { V2SessionLists } from "./session-lists.ts";
 import { applyStartupChunks } from "./startup-chunks.ts";
 import { V2Catalogs } from "./catalogs.ts";
 import { Transcript } from "./transcript.ts";
-import { readNativeTranscriptPosition } from "./native-transcript-position.ts";
+import {
+  type NativeHeadInput,
+  readNativeTranscriptHead,
+  readNativeTranscriptPosition,
+} from "./native-transcript-position.ts";
 import { errorText } from "./classify.ts";
 import { revertSession, sessionActions } from "./session-actions.ts";
 import { readSessionActivity, withSessionActivity } from "./recency.ts";
@@ -406,14 +410,22 @@ export class OpencodeV2ServerAdapter implements Adapter {
         input: { sessionID: string; messageID?: string },
         lifetime: AbortSignal,
       ) => {
-        const path = config.nativeDbPath, files = this.#run?.files;
-        const generation = this.stream.readSignal;
-        if (!path || !files || !generation) return;
-        const signal = AbortSignal.any([lifetime, generation]);
+        const native = this.#nativeTranscript(lifetime);
+        if (!native) return;
         return await readNativeTranscriptPosition(
-          { path, files, admission: config.admission },
+          native.source,
           input,
-          signal,
+          native.signal,
+        );
+      },
+      head: async (input: NativeHeadInput, lifetime: AbortSignal) => {
+        const native = this.#nativeTranscript(lifetime);
+        if (!native) return null;
+        return await readNativeTranscriptHead(
+          native.source,
+          input,
+          native.signal,
+          diagnostic,
         );
       },
       policy: config.messages,
@@ -681,6 +693,16 @@ export class OpencodeV2ServerAdapter implements Adapter {
       } satisfies AdapterCapabilities,
     );
   }
+  #nativeTranscript(lifetime: AbortSignal) {
+    const path = this.config.nativeDbPath, files = this.#run?.files;
+    const generation = this.stream.readSignal;
+    if (!path || !files || !generation) return;
+    return {
+      source: { path, files, admission: this.config.admission },
+      signal: AbortSignal.any([lifetime, generation]),
+    };
+  }
+
   async #start(
     { signal }: Call,
     files: Files | undefined,

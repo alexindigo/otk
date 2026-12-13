@@ -1462,37 +1462,6 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
         await this.#ensure(input.sessionID, signal, false);
         return await this.transcript.facts(input, signal);
       },
-      "opcv2.transcript.head": async (input, signal) => {
-        const connection = this.#connection;
-        const { client, native } = await this.source.prepare(signal);
-        this.source.check(signal);
-        if (connection !== this.#connection) {
-          throw new Error("V2 transcript source changed");
-        }
-        const cached = this.#sessionProofs.get(input.sessionID);
-        const row = native && cached?.native === native
-          ? native.db.prepare(
-            "SELECT directory,project_id FROM session_v2 WHERE id=?",
-          ).get(ids.decode(input.sessionID))
-          : undefined;
-        if (
-          row && cached && native &&
-          row.directory === cached.raw.location.directory &&
-          row.project_id === cached.raw.projectID
-        ) {
-          // Message writes change data_version, not session/source identity.
-          // The frequent completeness witness needs only these keyed scalars.
-          this.#client = client;
-          this.#provenNative = native;
-          this.#source =
-            `sql:${native.identity}:${client.service.pid}:connection:${this.#connection}`;
-        } else await this.#ensure(input.sessionID, signal, false);
-        return this.transcript.head(
-          input.sessionID,
-          input.cutoff,
-          input.messageID,
-        );
-      },
       "opcv2.message.prefetch": async (input, signal) => {
         await this.#ensure(input.sessionID, signal);
         const value = await this.transcript.prefetch(input, signal);
@@ -1667,8 +1636,7 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
       if (this.#sessionProofs.size >= SCAN_ROWS) {
         this.#sessionProofs.delete(this.#sessionProofs.keys().next().value!);
       }
-      // Header/body reads still require the exact data-version proof above;
-      // head checks can independently revalidate the saved identity by key.
+      // Header/body reads still require the exact data-version proof above.
       this.#sessionProofs.set(id, {
         native,
         version: native.dataVersion() === version ? version! : -1,

@@ -4,40 +4,122 @@ import { isAbsolute } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 
-/** One scalar probe of the host-mapped native DB, never a body or inventory read. */
-export async function readNativeTranscriptPosition(
-  source: { path: string; files: Files; admission?: Admission },
-  input: { sessionID: string; messageID?: string },
+interface NativeTranscriptSource {
+  path: string;
+  files: Files;
+  admission?: Admission;
+}
+
+/** Native completeness witness, not an OTK publication clock. */
+export interface NativeHead {
+  id: string;
+  seq?: number;
+  updated?: number;
+}
+
+export interface NativeHeadInput {
+  sessionID: string;
+  cutoff?: string;
+  messageID?: string;
+}
+
+async function withNativeTranscriptDb<T>(
+  source: NativeTranscriptSource,
   signal: AbortSignal,
-): Promise<number | undefined> {
+  read: (sql: DatabaseSync) => T,
+  unavailable?: (error: unknown) => T,
+): Promise<T> {
   signal.throwIfAborted();
-  const sid = ids.decode(input.sessionID);
-  const { path } = await source.files.local({ path: source.path }, { signal });
+  let path: string;
+  try {
+    ({ path } = await source.files.local({ path: source.path }, { signal }));
+    if (!isAbsolute(path)) throw new Error("Expected a mapped native DB path");
+  } catch (error) {
+    signal.throwIfAborted();
+    if (!unavailable) throw error;
+    return unavailable(error);
+  }
   signal.throwIfAborted();
-  if (!isAbsolute(path)) throw new Error("Expected a mapped native DB path");
 
   const lease = await source.admission?.acquire({ lane: "foreground" }, {
     signal,
   });
-  let seq: number | undefined;
   try {
     signal.throwIfAborted();
-    const sql = new DatabaseSync(path, { readOnly: true });
+    let sql: DatabaseSync;
     try {
-      const row = input.messageID === undefined
-        ? sql.prepare(
-          "SELECT seq FROM session_message WHERE session_id=? ORDER BY seq DESC LIMIT 1",
-        ).get(sid)
-        : sql.prepare(
-          "SELECT seq FROM session_message WHERE session_id=? AND id=?",
-        ).get(sid, input.messageID);
-      seq = row ? Number(row.seq) : undefined;
+      sql = new DatabaseSync(path, { readOnly: true });
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!unavailable) throw error;
+      return unavailable(error);
+    }
+    try {
+      return read(sql);
     } finally {
       sql.close();
     }
   } finally {
     lease?.release();
+    signal.throwIfAborted();
   }
+}
+
+/** One scalar probe of the host-mapped native DB, never a body or inventory read. */
+export async function readNativeTranscriptPosition(
+  source: NativeTranscriptSource,
+  input: { sessionID: string; messageID?: string },
+  signal: AbortSignal,
+): Promise<number | undefined> {
   signal.throwIfAborted();
-  return seq;
+  const sid = ids.decode(input.sessionID);
+  return await withNativeTranscriptDb(source, signal, function position(sql) {
+    const row = input.messageID === undefined
+      ? sql.prepare(
+        "SELECT seq FROM session_message WHERE session_id=? ORDER BY seq DESC LIMIT 1",
+      ).get(sid)
+      : sql.prepare(
+        "SELECT seq FROM session_message WHERE session_id=? AND id=?",
+      ).get(sid, input.messageID);
+    return row ? Number(row.seq) : undefined;
+  });
+}
+
+export async function readNativeTranscriptHead(
+  source: NativeTranscriptSource,
+  { sessionID, cutoff, messageID }: NativeHeadInput,
+  signal: AbortSignal,
+  diagnostic?: (error: unknown) => void,
+): Promise<NativeHead | null> {
+  signal.throwIfAborted();
+  const sid = ids.decode(sessionID);
+  return await withNativeTranscriptDb(source, signal, function head(sql) {
+    // The cutoff must exist in this session; NULL from the subquery matches no rows.
+    const row = messageID !== undefined
+      ? cutoff !== undefined
+        ? sql.prepare(
+          "SELECT id,seq,time_updated FROM session_message WHERE session_id=? AND id=? AND seq<(SELECT seq FROM session_message WHERE session_id=? AND id=?)",
+        ).get(sid, messageID, sid, cutoff)
+        : sql.prepare(
+          "SELECT id,seq,time_updated FROM session_message WHERE session_id=? AND id=?",
+        ).get(sid, messageID)
+      : cutoff !== undefined
+      ? sql.prepare(
+        "SELECT id,seq,time_updated FROM session_message WHERE session_id=? AND seq<(SELECT seq FROM session_message WHERE session_id=? AND id=?) ORDER BY seq DESC LIMIT 1",
+      ).get(sid, sid, cutoff)
+      : sql.prepare(
+        "SELECT id,seq,time_updated FROM session_message WHERE session_id=? ORDER BY seq DESC LIMIT 1",
+      ).get(sid);
+    return row
+      ? {
+        id: String(row.id),
+        seq: Number(row.seq),
+        updated: Number(row.time_updated),
+      }
+      : null;
+  }, function unavailable(error) {
+    // A missing mapping or DB permits API fallback; a failed SQL probe does not.
+    diagnostic?.(error);
+    return null;
+  });
 }

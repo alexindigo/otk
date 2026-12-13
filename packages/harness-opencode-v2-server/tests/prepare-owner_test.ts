@@ -5,6 +5,7 @@ import { assertEquals, assertRejects } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import { OpencodeV2DigestSink } from "../digest.ts";
 import { opencodeV2DigestMigrations } from "../digest-migrations.ts";
+import { readNativeTranscriptHead } from "../native-transcript-position.ts";
 import { cfg } from "../../../tests/support/config.ts";
 
 Deno.test("V2 SQL reads reuse proven registration generations and reprove replacements", async () => {
@@ -108,10 +109,24 @@ Deno.test("V2 SQL reads reuse proven registration generations and reprove replac
     await transcript({ sessionID: "opcv2-ses_one", messages: [] }, signal);
     await transcript({ sessionID: "opcv2-ses_one", messages: [] }, signal);
     assertEquals(gets, 1);
-    const head = sink.readers["opcv2.transcript.head"]!;
-    await head({ sessionID: "opcv2-ses_one" }, signal);
+    const native = {
+      path: "/native/service.db",
+      files: {
+        local: () => Promise.resolve({ path: root + "/native.db" }),
+        shared: () => Promise.reject(new Error("Unexpected storage lookup")),
+      },
+    };
+    await readNativeTranscriptHead(
+      native,
+      { sessionID: "opcv2-ses_one" },
+      signal,
+    );
     db.exec("UPDATE session_v2 SET time_updated=2");
-    await head({ sessionID: "opcv2-ses_one" }, signal);
+    await readNativeTranscriptHead(
+      native,
+      { sessionID: "opcv2-ses_one" },
+      signal,
+    );
     assertEquals(
       gets,
       1,

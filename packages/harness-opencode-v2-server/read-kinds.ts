@@ -23,11 +23,6 @@ declare module "@otk/harness" {
       result: TranscriptFacts;
       chunk: string;
     };
-    "opcv2.transcript.head": {
-      input: { sessionID: string; cutoff?: string; messageID?: string };
-      result: import("./transcript-reads.ts").NativeHead | null;
-      chunk: string;
-    };
     "opcv2.message.prefetch": {
       input: PrefetchInput;
       result: PrefetchPage;

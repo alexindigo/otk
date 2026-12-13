@@ -85,13 +85,16 @@ import {
   V2RequestRetention,
 } from "./request-retention.ts";
 import {
-  type NativeHead,
   type PrefetchInput,
   type PrefetchPage,
   type TranscriptFacts,
   type TranscriptInput,
   TranscriptReads,
 } from "./transcript-reads.ts";
+import type {
+  NativeHead,
+  NativeHeadInput,
+} from "./native-transcript-position.ts";
 import { MessagePrefetchCache } from "./prefetch.ts";
 import type { MessageRecovery } from "./recovery.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
@@ -542,22 +545,18 @@ export class Transcript {
           work.dirty = false;
           work.targets.clear();
           const cutoff = baseline.raw.revert?.messageID;
-          let head = this.options.digest
-            ? await this.options.digest.read("opcv2.transcript.head", {
-              sessionID: id,
-              cutoff,
-            }, {
-              owner: `v2-history:${id}`,
-              priority: "user",
-              signal,
-            })
-            : null;
+          const nativeHead = await this.options.head?.(
+            { sessionID: id, cutoff },
+            signal,
+          );
+          signal.throwIfAborted();
+          let head = nativeHead ?? null;
           let last: NativeMessage | undefined;
           if (!head) {
             last = (await this.reader.page(
               id,
               1,
-              cutoff ? nativeCursor(cutoff) : undefined,
+              cutoff !== undefined ? nativeCursor(cutoff) : undefined,
               signal,
             )).items.at(-1);
             head = last ? { id: last.id } : null;
@@ -636,13 +635,14 @@ export class Transcript {
               if (defer(point)) continue;
               const checkpoint = work.checkpoint;
               if (checkpoint?.id === point) {
-                const current = head.id === point
-                  ? head
-                  : await this.options.digest?.read("opcv2.transcript.head", {
+                const current = nativeHead?.id === point
+                  ? nativeHead
+                  : await this.options.head?.({
                     sessionID: id,
                     cutoff,
                     messageID: point,
-                  }, { owner: `v2-history:${id}`, priority: "user", signal });
+                  }, signal);
+                signal.throwIfAborted();
                 if (defer(point)) continue;
                 if (
                   current?.id === point && current.seq === checkpoint.seq &&
@@ -671,7 +671,7 @@ export class Transcript {
               (this.#client ?? this.options.client()).service.version !==
                 "2.2.6")
           ) {
-            let cursor: string | undefined = cutoff
+            let cursor: string | undefined = cutoff !== undefined
               ? nativeCursor(cutoff)
               : undefined;
             do {
@@ -752,6 +752,10 @@ export class Transcript {
           input: { sessionID: string; messageID?: string },
           signal: AbortSignal,
         ): Promise<number | undefined>;
+        head?(
+          input: NativeHeadInput,
+          signal: AbortSignal,
+        ): Promise<NativeHead | null>;
         facts?(
           input: TranscriptInput,
           signal: AbortSignal,
@@ -806,15 +810,15 @@ export class Transcript {
       read: async (id, message, signal) => {
         const work = this.#history.get(id);
         let witness: NativeHead | null = null;
-        if (work && this.options.digest) {
+        if (work && options.head) {
           try {
             // Witness the actual record, not the head (which can already be
             // an idle boundary). A later edit invalidates this handoff.
-            witness = await this.options.digest.read("opcv2.transcript.head", {
+            witness = await options.head({
               sessionID: id,
               cutoff: this.#baselines.get(id)?.raw.revert?.messageID,
               messageID: message,
-            }, { owner: `v2-recovery:${id}`, priority: "user", signal });
+            }, signal);
           } catch (error) {
             signal.throwIfAborted();
             this.options.diagnostic(error);
