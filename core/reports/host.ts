@@ -250,6 +250,7 @@ function sessionWithRevert(fact: SessionFact): ContentSession {
     revert: revert?.boundaryID !== undefined
       ? {
         boundaryID: revert.boundaryID,
+        sourceOrder: revert.sourceOrder,
         messageIDs: [...revert.messageIDs],
         files: revert.files,
         prompt: revert.prompt && historyEntry(revert.prompt),
@@ -782,17 +783,28 @@ export function hostContractAdapter(
           )).session;
         },
         async readRepair(id, messageID, signal) {
-          if (adapter.messages.get) {
-            return (await contractResult(
-              adapter.messages.get({ id, messageID }, call(signal)),
-            )).message;
-          }
-          const { items } = await contractResult(
-            adapter.messages.list({ id }, call(signal)),
+          const input = { id, messageID }, context = call(signal);
+          const { message } = await read(
+            "messages.get",
+            input,
+            context,
+            async function readMessage() {
+              if (adapter.messages.get) {
+                return await contractResult(
+                  adapter.messages.get(input, context),
+                );
+              }
+              const { items } = await contractResult(
+                adapter.messages.list({ id }, context),
+              );
+              return {
+                message: items.find(function byMessage(item) {
+                  return item.id === messageID;
+                }),
+              };
+            },
           );
-          return items.find(function byMessage(item) {
-            return item.id === messageID;
-          });
+          return message;
         },
         holdChild: function holdChild(id, held) {
           changeLiveDemand(id, held, childHolds);

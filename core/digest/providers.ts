@@ -80,6 +80,7 @@ export type WorkerDigestSink =
     | "readerInitialScan"
     | "readerDeliveryScan"
     | "observeDelivery"
+    | "getMessage"
   >
   & Pick<
     OpencodeV1DigestSink,

@@ -9,6 +9,8 @@ import type {
   ImagesAttachmentResult,
   ImagesListInput,
   ImagesListResult,
+  MessagesGetInput,
+  MessagesGetResult,
   PromptPartFact,
   ReaderReadInput,
   ReaderReportInput,
@@ -40,6 +42,10 @@ import type { DirtySession } from "@otk/harness";
 import type { ReaderDeliveries } from "./protocol.ts";
 
 export interface NativeReader extends Pick<DigestSink, "detail"> {
+  getMessage?(
+    input: MessagesGetInput,
+    signal: AbortSignal,
+  ): Promise<MessagesGetResult>;
   observeDelivery?(dirty: DirtySession): void;
   readerDeliveryScan?(
     limit: number,
@@ -150,6 +156,13 @@ export async function readProviderMember<K extends keyof ProviderReadKinds>(
   read: ReaderGateway,
   legacy: () => Promise<ProviderReadKinds[K]["result"]>,
 ): Promise<ProviderReadKinds[K]["result"]> {
+  if (kind === "messages.get") {
+    // This codec carries the contract result unchanged, with no legacy reader.
+    return await read({
+      member: kind,
+      input,
+    }) as ProviderReadKinds[K]["result"];
+  }
   if (
     kind !== "identity.batch" && !providerReadKinds.includes(kind as ReadKind)
   ) {
@@ -383,6 +396,9 @@ export function createProviderReader(
       },
       async read({ member, input }, { signal }) {
         switch (member) {
+          case "messages.get":
+            if (!native.getMessage) break;
+            return await native.getMessage(input as MessagesGetInput, signal);
           case "sessions.identities":
             if (!native.identities) break;
             return await native.identities(

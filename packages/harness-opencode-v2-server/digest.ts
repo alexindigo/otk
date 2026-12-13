@@ -5,6 +5,8 @@ import {
 } from "./project-presentation.ts";
 import type { DatabaseSync } from "node:sqlite";
 import type {
+  MessagesGetInput,
+  MessagesGetResult,
   ReaderReportInput,
   SessionFact,
   SessionID,
@@ -70,6 +72,7 @@ import {
   scalarMessage,
   TranscriptReads,
 } from "./transcript-reads.ts";
+import { nativeMessageFact } from "./transcript-reports.ts";
 import {
   type NativeProjectTopology,
   V2ProjectTopology,
@@ -130,6 +133,7 @@ export function indexBackground(
     },
     reads: [
       "sessions.identities",
+      "messages.get",
       "history.list",
       "history.attachments",
       "images.list",
@@ -849,6 +853,24 @@ export class OpencodeV2DigestSink implements DigestSink {
       };
     });
   }
+  async getMessage(
+    input: MessagesGetInput,
+    signal: AbortSignal,
+  ): Promise<MessagesGetResult> {
+    ids.decode(input.id);
+    const connection = this.#connection;
+    const prepared = await this.#prepare(signal);
+    const result = await this.#transcripts.getMessage(input, signal, {
+      client: prepared.client,
+      native: prepared.db,
+    });
+    this.#check(signal, connection);
+    if (prepared.source !== this.#source || prepared.db !== this.#native) {
+      throw new Error("V2 message repair source changed");
+    }
+    return result;
+  }
+
   async identities(
     { ids: wanted }: SessionIdentitiesInput,
     signal: AbortSignal,
@@ -1488,6 +1510,45 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
       },
     };
   }
+  async getMessage(
+    { id, messageID }: MessagesGetInput,
+    signal: AbortSignal,
+    prepared: Awaited<ReturnType<V2DigestSource["prepare"]>>,
+  ): Promise<MessagesGetResult> {
+    let sql: DatabaseSync | undefined;
+    const reads = new TranscriptReads(
+      new Messages(() => prepared.client),
+      () => sql,
+      this.transcript.yieldRead,
+    );
+    try {
+      const message = await reads.readRepair(
+        id,
+        messageID,
+        signal,
+        async () => {
+          // Prove the keyed scalar source and fetch the current revert cutoff
+          // only after acquiring a body. Do not run session/collection reads on
+          // a proven keyed miss.
+          const raw = await this.#ensure(id, signal, false, prepared);
+          sql = this.#native;
+          return raw.revert?.messageID;
+        },
+      );
+      return message ? { message: nativeMessageFact(message) } : {};
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error instanceof V2MissingSession) {
+        const facts = {
+          ...error.facts,
+          sessionAbsent: true,
+        };
+        throw new OperationFailure("rejected", error.code, error, facts);
+      }
+      throw error;
+    }
+  }
+
   async #yield(signal: AbortSignal): Promise<void> {
     this.source.check(signal);
     await (this.readiness.wait?.(new Promise<void>((r) => setTimeout(r, 0))) ??
@@ -1498,13 +1559,17 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
     id: string,
     signal: AbortSignal,
     activity = true,
+    repair?: Awaited<ReturnType<V2DigestSource["prepare"]>>,
   ): Promise<NativeSession> {
     if (this.#closed) throw new Error("V2 transcript digest is stopped");
     const connection = this.#connection;
-    const { client, native } = await this.source.prepare(signal);
+    const { client, native } = repair ?? await this.source.prepare(signal);
     const version = native?.dataVersion();
     const cached = this.#sessionProofs.get(id);
-    if (native && cached?.native === native && cached.version === version) {
+    if (
+      !repair && native && cached?.native === native &&
+      cached.version === version
+    ) {
       this.source.check(signal);
       if (connection !== this.#connection) {
         throw new Error("V2 transcript source changed");

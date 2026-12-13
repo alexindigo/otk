@@ -94,7 +94,7 @@ import {
 import { MessagePrefetchCache } from "./prefetch.ts";
 import type { MessageRecovery } from "./recovery.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
-import type { V2Event } from "./stream.ts";
+import { sessionEventSequence, type V2Event } from "./stream.ts";
 import { revertSession } from "./session-actions.ts";
 import { AgentColors } from "./agent-colors.ts";
 import {
@@ -877,18 +877,12 @@ export class Transcript {
     messageID: string,
     signal: AbortSignal,
   ): Promise<import("@otk/contract").MessageFact | undefined> {
-    const point = await this.reader.exact(id, messageID, signal);
-    if (point.state === "absent") return;
-    const baseline = await this.#baseline(id, signal);
-    const facts = await this.#facts({
-      sessionID: id,
-      messages: [messageID],
-      cutoff: baseline.raw.revert?.messageID,
-    }, signal);
-    signal.throwIfAborted();
-    const context = facts.contexts[messageID];
-    if (!context) return;
-    return nativeMessageFact(mapMessage(point.message, id, context));
+    const reads = new TranscriptReads(this.reader, () => undefined);
+    const message = await reads.readRepair(id, messageID, signal, async () => {
+      const baseline = await this.#baseline(id, signal);
+      return baseline.raw.revert?.messageID;
+    });
+    return message && nativeMessageFact(message);
   }
 
   #sourcePart<T extends { text: string }>(
@@ -2517,6 +2511,10 @@ export class Transcript {
             items,
             older: older ?? undefined,
             session: presentation,
+            // API positions and revert event sequences are not target row order.
+            revertCutoff: sequence && cutoff && facts.cutoffOrder !== undefined
+              ? { boundaryID: cutoff, order: facts.cutoffOrder }
+              : undefined,
             prompt,
             questionSteps: facts.questionSteps,
             replyRanges: facts.metadata.boundaries,
@@ -3415,15 +3413,13 @@ export class Transcript {
     ) {
       await this.helperEdges.retire(id);
     }
+    const sequence = sessionEventSequence(event, sid);
     const coveredSeq = this.#history.get(id)?.coveredSeq;
     const covered = coveredSeq !== undefined &&
-      event.durable?.aggregateID === sid && event.durable.seq <= coveredSeq &&
+      sequence !== undefined && sequence <= coveredSeq &&
       knownSessionEvent(event.type);
     if (!covered) this.#observeArchiveEvent(id, event);
-    if (
-      !covered && event.durable?.aggregateID === sid &&
-      Number.isSafeInteger(event.durable.seq)
-    ) await this.#advance(id, event.durable.seq);
+    if (!covered && sequence !== undefined) await this.#advance(id, sequence);
     // Inbox cancellation retires a synthetic row, not a durable message body.
     if (
       event.type === "session.inbox.cancelled" && typeof d.inboxID === "string"
@@ -3617,7 +3613,7 @@ export class Transcript {
       const context = {
         order: baseline?.source?.startsWith("api")
           ? (baseline.order ?? 0) + 1
-          : event.durable?.seq ?? ++this.#revisions,
+          : sequence ?? ++this.#revisions,
         replyTo: baseline?.prompt?.id,
       };
       this.#context(baseline, messageID, context);
@@ -3885,7 +3881,7 @@ export class Transcript {
             existing?.context ?? baseline?.contexts.get(messageID) ?? {
               order: baseline?.source?.startsWith("api")
                 ? (baseline.order ?? 0) + 1
-                : event.durable?.seq ?? ++this.#revisions,
+                : sequence ?? ++this.#revisions,
             },
             text(d.parentID) ??
               text(

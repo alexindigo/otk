@@ -27,6 +27,7 @@ import type {
   BackgroundIndexCapability,
   ImagesAttachmentInput,
   ImagesAttachmentResult,
+  MessagesGetInput,
   ReaderReadInput,
   SessionID,
   SessionIdentitiesInput,
@@ -807,9 +808,19 @@ export class DigestBridge implements DigestPort {
   ): Promise<ReaderReadResult> {
     if (
       !this.options.managedReader ||
-      (member !== "sessions.identities" && member !== "images.attachment") ||
+      (member !== "sessions.identities" && member !== "images.attachment" &&
+        member !== "messages.get") ||
       !this.options.background?.reads?.includes(member)
     ) return { served: false };
+
+    if (member === "messages.get") {
+      const value = await this.read(member, input as MessagesGetInput, {
+        owner: `message:${crypto.randomUUID()}`,
+        priority: "user",
+        signal,
+      });
+      return { served: true, value };
+    }
 
     if (member === "images.attachment") {
       const { id, ref, maxBytes } = input as ImagesAttachmentInput;

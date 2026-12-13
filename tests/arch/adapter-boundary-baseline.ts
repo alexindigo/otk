@@ -489,7 +489,7 @@ export const adapterBoundaryBaseline: readonly BaselineEntry[] = [
   { path: "tests/integration/v2-index_test.ts", rule: "import", count: 1 },
   { path: "tests/integration/v2-index_test.ts", rule: "name", count: 26 },
   { path: "tests/integration/v2-notices-native_test.ts", rule: "import", count: 1 },
-  { path: "tests/integration/v2-notices-native_test.ts", rule: "name", count: 31 },
+  { path: "tests/integration/v2-notices-native_test.ts", rule: "name", count: 30 },
   { path: "tests/integration/v2-session-actions_test.ts", rule: "import", count: 1 },
   { path: "tests/integration/v2-session-actions_test.ts", rule: "name", count: 14 },
   { path: "tests/integration/v2-session-create_test.ts", rule: "import", count: 1 },

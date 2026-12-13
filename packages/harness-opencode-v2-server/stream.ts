@@ -15,6 +15,19 @@ export interface V2Event {
   location?: { directory: string; [key: string]: unknown };
   durable?: { seq: number; [key: string]: unknown };
 }
+
+/** A durable position belongs to its session aggregate, not the outer event scope. */
+export function sessionEventSequence(
+  event: V2Event,
+  session: string,
+): number | undefined {
+  const { durable } = event;
+  if (
+    durable?.aggregateID === session && Number.isSafeInteger(durable.seq) &&
+    durable.seq >= 0
+  ) return durable.seq;
+}
+
 const record = (x: unknown): x is Record<string, unknown> =>
   !!x && typeof x === "object" && !Array.isArray(x);
 /** Decode only used fields, retaining execution facts across schema drift. */

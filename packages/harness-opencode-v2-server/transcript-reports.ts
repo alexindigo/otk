@@ -64,8 +64,11 @@ export interface V2PageFacts {
   turns?: MessagePage["turns"];
 }
 
+type RevertCutoff = { boundaryID: string; order: number };
+
 export function nativePageSession(
   session: V2PageFacts["session"],
+  cutoff?: RevertCutoff,
 ): SessionFact {
   const { revert, selection, revertCommitted, errorState, notices } = session;
   const preview = revert?.prompt;
@@ -76,7 +79,12 @@ export function nativePageSession(
     failure: errorState,
     notices,
     revert: revert && {
-      ...revert,
+      boundaryID: revert.boundaryID,
+      messageIDs: revert.messageIDs,
+      files: revert.files,
+      ...(cutoff && cutoff.boundaryID === revert.boundaryID
+        ? { sourceOrder: cutoff.order }
+        : {}),
       prompt: preview && {
         ...preview,
         parts: preview.parts.filter(function nativePart(part) {
@@ -94,6 +102,7 @@ export function nativePageResult(value: {
   session: V2PageFacts["session"];
   older?: string;
   prompt?: V2PageFacts["prompt"];
+  revertCutoff?: RevertCutoff;
   questionSteps?: MessagePageFacts["questionSteps"];
   replyRanges?: MessagePageFacts["replyRanges"];
 }): MessagesListResult {
@@ -102,7 +111,7 @@ export function nativePageResult(value: {
     items: items.map(nativeMessageFact),
     older,
     page: {
-      session: nativePageSession(session),
+      session: nativePageSession(session, value.revertCutoff),
       activePrompt: prompt && {
         messageID: prompt.id,
         agent: prompt.agent,

@@ -18,6 +18,7 @@ import {
   type HelperSummary,
   knownDerived,
   type LatestPrompt,
+  type Message,
   type UsageMessage,
   type UsageTool,
 } from "@otk/protocol";
@@ -38,6 +39,7 @@ import {
 import { type Messages, type NativeMessage, SCAN_ROWS } from "./messages.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { timingEvidence } from "./turn-timing.ts";
+import { mapMessage } from "./classify.ts";
 
 export interface ScalarMessage {
   images?: DigestImageFact[];
@@ -86,6 +88,7 @@ export interface HelperAggregate {
 /** Transient JSON fragments use the existing credited worker channel. */
 function jsonCodec<
   K extends
+    | "messages.get"
     | "opcv2.transcript"
     | "opcv2.transcript.head"
     | "opcv2.message.prefetch"
@@ -121,6 +124,7 @@ function jsonCodec<
   };
 }
 export const transcriptReadCodecs: ProviderReadCodecs = {
+  "messages.get": jsonCodec<"messages.get">(),
   "opcv2.helper.progress": jsonCodec<"opcv2.helper.progress">(),
   "opcv2.transcript": jsonCodec<"opcv2.transcript">(),
   "opcv2.transcript.head": jsonCodec<"opcv2.transcript.head">(),
@@ -325,6 +329,28 @@ export class TranscriptReads {
     readonly source?: () => string,
     readonly observe?: (operation: string) => void,
   ) {}
+  /** Exact body first: only a keyed native 404 can prove point absence. */
+  async readRepair(
+    id: string,
+    messageID: string,
+    signal: AbortSignal,
+    readCutoff: () => Promise<string | undefined>,
+  ): Promise<Message | undefined> {
+    const point = await this.messages.exact(id, messageID, signal);
+    signal.throwIfAborted();
+    if (point.state === "absent") return;
+    const cutoff = await readCutoff();
+    signal.throwIfAborted();
+    const { contexts } = await this.facts({
+      sessionID: id,
+      messages: [messageID],
+      cutoff,
+    }, signal);
+    signal.throwIfAborted();
+    const context = contexts[messageID];
+    if (context) return mapMessage(point.message, id, context);
+  }
+
   /** On-view demand only. Bodies are discarded after each bounded API page;
    * background helper jobs continue to use helperAggregates exclusively. */
   async helperProgress(

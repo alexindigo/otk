@@ -4,11 +4,41 @@ import { OperationFailure } from "@otk/protocol";
 import type { EventDispatchPressure } from "@otk/harness";
 import {
   decodeEvent,
+  sessionEventSequence,
   type StreamPorts,
   V2_SILENCE_MS,
   type V2Event,
   V2Stream,
 } from "../stream.ts";
+
+Deno.test("V2 live positions require an exact native sequence in the same session aggregate", function liveOrder() {
+  const event = {
+    type: "session.step.started",
+    data: { sessionID: "ses_target" },
+  };
+  assertEquals(sessionEventSequence(event, "ses_target"), undefined);
+  assertEquals(
+    sessionEventSequence({
+      ...event,
+      durable: { aggregateID: "ses_target", seq: 0 },
+    }, "ses_target"),
+    0,
+  );
+  assertEquals(
+    sessionEventSequence({
+      ...event,
+      durable: { aggregateID: "ses_other", seq: 41 },
+    }, "ses_target"),
+    undefined,
+  );
+  assertEquals(
+    sessionEventSequence({
+      ...event,
+      durable: { aggregateID: "ses_target", seq: 1.5 },
+    }, "ses_target"),
+    undefined,
+  );
+});
 
 function setup(
   overrides: Partial<StreamPorts> = {},

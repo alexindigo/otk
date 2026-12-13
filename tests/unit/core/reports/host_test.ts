@@ -639,6 +639,97 @@ Deno.test("Hosted failed keyed repair stays unavailable on normal page reads unt
   }
 });
 
+Deno.test("hosted point repair falls back only when messages.get is not served", async function hostedPointReader() {
+  const original: MessageFact = {
+    id: "msg_edit",
+    role: "user",
+    time: { created: 1 },
+    parts: [{ id: "body", kind: "text", text: "original" }],
+  };
+  function edit(text: string): MessageFact {
+    return { ...original, parts: [{ id: "body", kind: "text", text }] };
+  }
+  const failure = new Error("Worker could not read the exact key");
+  for (const mode of ["worker", "fallback", "absent", "failure"] as const) {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const key = { id, messageID: original.id };
+    const workerCalls: ReaderReadInput[] = [];
+    const adapterCalls: typeof key[] = [];
+    const f = fixture(
+      undefined,
+      true,
+      environment,
+      undefined,
+      undefined,
+      async function listBodies() {
+        entered.resolve();
+        await release.promise;
+        return { items: [original] };
+      },
+      {
+        message(input) {
+          adapterCalls.push(input);
+          return Promise.resolve({ message: edit("adapter body") });
+        },
+      },
+      undefined,
+      {
+        readMember(input, signal): Promise<ReaderReadResult> {
+          signal.throwIfAborted();
+          workerCalls.push(input);
+          if (mode === "failure") return Promise.reject(failure);
+          if (mode === "fallback") return Promise.resolve({ served: false });
+          return Promise.resolve({
+            served: true,
+            value: mode === "absent" ? {} : { message: edit("worker body") },
+          });
+        },
+        scope() {},
+        release() {},
+        hydrate() {
+          return Promise.resolve();
+        },
+      },
+    );
+    const { harness: { core }, sink, reporter, liveStream } = f;
+    await core.start(sink);
+    try {
+      core.subscriptions(id, 1);
+      const scope = { stream: liveStream(), session: id };
+      reporter.transcript({ ...scope, snapshot: { messages: [original] } });
+      const reading = core.listMessages(id, {});
+      await entered.promise;
+      reporter.transcript({
+        ...scope,
+        invalid: { kind: "edit", from: key.messageID },
+      });
+      release.resolve();
+      if (mode === "failure") {
+        assert(await assertRejects(() => reading) === failure);
+      } else if (mode === "absent") {
+        await assertRejects(
+          () => reading,
+          Error,
+          "Edited message unavailable",
+        );
+      } else {
+        const page = await reading;
+        assert(
+          JSON.stringify(page.items).includes(
+            mode === "worker" ? "worker body" : "adapter body",
+          ),
+        );
+      }
+      assertEquals(workerCalls, [{ member: "messages.get", input: key }]);
+      assertEquals(adapterCalls, mode === "fallback" ? [key] : []);
+    } finally {
+      release.resolve();
+      await core.stop();
+    }
+  }
+});
+
 function helperTask(messageID: string, childID: SessionID): MessageFact {
   return {
     id: messageID,
