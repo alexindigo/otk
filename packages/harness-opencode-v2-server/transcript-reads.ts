@@ -86,11 +86,7 @@ export type TranscriptSQL = <T>(
 ) => T | undefined | Promise<T | undefined>;
 /** Transient JSON fragments use the existing credited worker channel. */
 function jsonCodec<
-  K extends
-    | "messages.get"
-    | "opcv2.transcript"
-    | "opcv2.message.prefetch"
-    | "opcv2.helper.progress",
+  K extends "messages.get" | "opcv2.helper.progress",
 >(): ProviderReadCodec<K> {
   return {
     *chunks(value) {
@@ -123,8 +119,6 @@ function jsonCodec<
 export const transcriptReadCodecs: ProviderReadCodecs = {
   "messages.get": jsonCodec<"messages.get">(),
   "opcv2.helper.progress": jsonCodec<"opcv2.helper.progress">(),
-  "opcv2.transcript": jsonCodec<"opcv2.transcript">(),
-  "opcv2.message.prefetch": jsonCodec<"opcv2.message.prefetch">(),
 };
 function questionCalls(
   content: readonly unknown[],
@@ -865,22 +859,6 @@ export class TranscriptReads {
       ).get(sid, through);
       return pending?.type === "user" ? text(pending.id) : undefined;
     }
-  }
-  async prefetch(
-    input: PrefetchInput,
-    signal: AbortSignal,
-  ): Promise<PrefetchPage> {
-    const page = await this.messages.page(
-      input.sessionID,
-      input.limit,
-      input.before,
-      signal,
-    );
-    const facts = await this.facts({
-      ...input,
-      messages: page.items.map((m) => m.id),
-    }, signal);
-    return { page, facts };
   }
   /** Background helper acquisition returns at most one scalar aggregate per
    * admitted message, never tool-detail rows or native input/output bodies. */

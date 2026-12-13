@@ -96,6 +96,7 @@ import { contractActions } from "./contract-actions.ts";
 import { contractReads } from "./contract-reads.ts";
 import { hydratedFacts, sessionFactsSource } from "./hydrated-facts.ts";
 import { Messages } from "./messages.ts";
+import { localHistory } from "./history.ts";
 import { apiImageAttachment } from "./task-images.ts";
 
 export interface OpencodeV2ServerConfig {
@@ -263,7 +264,6 @@ export class OpencodeV2ServerAdapter implements Adapter {
   #readerConnected = false;
   #lists = new V2SessionLists();
   #activityCurrent = false;
-  #observation = 0;
   #refresh?: EventRefresh;
   #metadataRefresh = new Map<string, MetadataRefresh>();
   #inventoryChanges?: Map<string, PendingRoute | undefined>;
@@ -413,7 +413,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
           diagnostic,
         );
       },
-      ...(config.nativeDbPath && {
+      ...((config.nativeDbPath || digest) && {
         facts: (
           input: TranscriptInput,
           lifetime: AbortSignal,
@@ -438,7 +438,6 @@ export class OpencodeV2ServerAdapter implements Adapter {
         },
       }),
       policy: config.messages,
-      digest,
       recoveredFailure: (
         id: string,
         failure: PublicFailure,
@@ -458,7 +457,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
         config.digest,
         { ...config.catalogs, requestms: config.harness.requestms },
         diagnostic,
-        reads,
+        config.nativeDbPath ? undefined : reads,
         () => config.catalogSnapshots,
       );
     }
@@ -603,19 +602,12 @@ export class OpencodeV2ServerAdapter implements Adapter {
           ),
           this.#running.has(native),
         );
-        const intent = crypto.randomUUID(), generation = this.#generation;
-        await digest?.deleteIntent(id, intent, "begin", generation);
-        try {
-          await client.effect(
-            (api) => api.session.remove({ sessionID: native }),
-            operation,
-          );
-          await digest?.deleteIntent(id, intent, "confirmed", generation);
-          await this.#deleted(id, metadata, generation);
-        } catch (error) {
-          await digest?.deleteIntent(id, intent, "failed", generation);
-          throw error;
-        }
+        const generation = this.#generation;
+        await client.effect(
+          (api) => api.session.remove({ sessionID: native }),
+          operation,
+        );
+        await this.#deleted(id, metadata, generation);
       },
     });
     // Native action diagnostics keep the HTTP and event observations independent.
@@ -670,6 +662,12 @@ export class OpencodeV2ServerAdapter implements Adapter {
           this.catalogs,
           !!digest,
           images,
+          config.nativeDbPath && config.attachments
+            ? localHistory(
+              (signal) => this.#nativeTranscript(signal),
+              config.attachments,
+            )
+            : this.catalogs?.history,
           () => config.report.status({ changed: ["catalogs.directory"] }),
         ),
         providers: this.providers.contract(),
@@ -1386,6 +1384,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     generation: number,
   ): Promise<void> {
     if (generation !== this.#generation) return;
+    const stream = this.#reportStream;
     const transcript = this.transcript.deleted(id);
     const history = this.#errors.remove(id);
     const native = ids.decode(id);
@@ -1393,6 +1392,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     this.#metadataRefresh.delete(native);
     this.pending.retireSession(native);
     await Promise.all([history, transcript]);
+    if (generation !== this.#generation) return;
     this.#shells.retire(ids.decode(id));
     this.#running.delete(ids.decode(id));
     this.#finished.delete(id);
@@ -1402,11 +1402,10 @@ export class OpencodeV2ServerAdapter implements Adapter {
     this.#admissions.delete(id);
     this.#lists.invalidate();
     this.#cache.remove(id);
-    if (this.digest) {
-      await this.digest.deleted(generation, id, Date.now(), metadata);
-    } else if (this.#reportStream) {
+    if (stream && stream === this.#reportStream) {
       this.config.report.sessions({
-        stream: this.#reportStream,
+        stream,
+        ...(metadata ? { upsert: [reportedSession(metadata)] } : {}),
         remove: [id as SessionID],
       });
     }
@@ -1967,11 +1966,6 @@ export class OpencodeV2ServerAdapter implements Adapter {
         .test(event.type)
     ) return;
     this.#lists.invalidate();
-    this.digest?.observe(generation, [{
-      sessionID: ids.encode(sid),
-      revision: ++this.#observation,
-      reason: "metadata",
-    }]);
     this.#queueMetadata(event, client, signal, generation, executionFailure);
   }
   #queueProjects(

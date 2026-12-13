@@ -151,6 +151,7 @@ export class DigestBridge implements DigestPort {
   #start?: Promise<void>;
   #stop?: Promise<void>;
   #dirty = new Map<string, QueuedDirty>();
+  #metadataRevision = 0;
   #dirtyScheduled = false;
   #dirtyInFlight = false;
   #fineKeys = 0;
@@ -1170,6 +1171,17 @@ export class DigestBridge implements DigestPort {
     }
     this.#scheduleDirty();
   }
+  observeMetadata(row: SessionMetadata, previous?: SessionMetadata): void {
+    if (
+      row.activityAuthority !== "current" ||
+      !digestMetadataChanged(row, previous)
+    ) return;
+    this.observe(this.#connection, [{
+      sessionID: row.id,
+      revision: ++this.#metadataRevision,
+      reason: "metadata",
+    }]);
+  }
   attention(sessionID: string): void {
     this.observe(this.#connection, [{
       sessionID,
@@ -1249,6 +1261,34 @@ export class DigestBridge implements DigestPort {
       { t: "deleteIntent", sessionID, intent, phase, connection },
       new AbortController().signal,
       (message) => message.t === "accepted" ? { value: undefined } : undefined,
+    );
+  }
+  /** Bracket the adapter effect with the same durable intent as the observed
+   * deletion. A report can arrive before the native call resolves. */
+  async withRemovalIntent(
+    id: string,
+    remove: () => Promise<void>,
+  ): Promise<void> {
+    const connection = this.#connection, intent = crypto.randomUUID();
+    await this.deleteIntent(id, intent, "begin", connection);
+    try {
+      await remove();
+      await this.deleteIntent(id, intent, "confirmed", connection);
+      const observed = this.#deletions.get(id) ?? this.#deleting.get(id);
+      if (observed?.connection === connection) await observed.done.promise;
+    } catch (error) {
+      await this.deleteIntent(id, intent, "failed", connection);
+      throw error;
+    }
+  }
+  /** A fenced adapter report supplies evidence; the worker owns the tombstone. */
+  observeRemoval(id: string, metadata?: SessionMetadata): void {
+    void this.deleted(this.#connection, id, Date.now(), metadata).catch(
+      (error) => {
+        this.options.diagnostic?.(
+          error instanceof Error ? error : new Error(String(error)),
+        );
+      },
     );
   }
   scope(owner: string, value: DigestScope): void {
@@ -1347,4 +1387,23 @@ export class DigestBridge implements DigestPort {
       this.#interactive.clear();
     }
   }
+}
+
+function digestMetadataChanged(
+  next: SessionMetadata,
+  previous?: SessionMetadata,
+): boolean {
+  if (!previous) return true;
+  return next.parentID !== previous.parentID ||
+    next.directory !== previous.directory ||
+    next.projectID !== previous.projectID ||
+    next.title !== previous.title ||
+    next.timeCreated !== previous.timeCreated ||
+    next.timeUpdated !== previous.timeUpdated ||
+    next.archived !== previous.archived ||
+    next.checkoutRoot !== previous.checkoutRoot ||
+    next.agent !== previous.agent ||
+    next.status !== previous.status ||
+    next.activity?.terminal !== previous.activity?.terminal ||
+    next.activity?.runID !== previous.activity?.runID;
 }

@@ -148,7 +148,9 @@ export function indexBackground(
       "sessions.identities",
       "sessions.list",
       "messages.get",
+      "history.entry",
       "history.list",
+      "history.attachment",
       "history.attachments",
       "images.list",
       "images.attachment",
@@ -1478,35 +1480,6 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
               !!raw.time.idle && millis(raw.time.idle) >= millis(raw.time.busy),
             ),
         };
-      },
-      "opcv2.transcript": async (input, signal) => {
-        await this.#ensure(input.sessionID, signal, false);
-        return await this.transcript.facts(input, signal);
-      },
-      "opcv2.message.prefetch": async (input, signal) => {
-        await this.#ensure(input.sessionID, signal);
-        const value = await this.transcript.prefetch(input, signal);
-        const oldest = value.page.items.reduce<
-          import("./messages.ts").NativeMessage | undefined
-        >(
-          (old, row) =>
-            !old ||
-              (value.facts.contexts[row.id]?.order ?? Infinity) <
-                (value.facts.contexts[old.id]?.order ?? Infinity)
-              ? row
-              : old,
-          undefined,
-        );
-        if (oldest) {
-          value.facts.metadata = await this.transcriptMetadata(
-            input.sessionID,
-            Object.keys(value.facts.contexts),
-            signal,
-            input.cutoff,
-            { messageID: oldest.id, created: millis(oldest.time.created) },
-          );
-        }
-        return value;
       },
     };
   }

@@ -44,6 +44,7 @@ import {
   type PromptBlocked,
   type PromptInput,
   type PromptReceipt,
+  type SessionMetadata,
 } from "@otk/protocol";
 import {
   ReaderGenerations,
@@ -122,6 +123,12 @@ export interface ContractHostOptions {
         signal: AbortSignal,
       ): Promise<ReaderReadResult>;
       readerStatus?(ready: boolean, replace?: boolean): void;
+      observeRemoval?(id: string, metadata?: SessionMetadata): void;
+      observeMetadata?(row: SessionMetadata, previous?: SessionMetadata): void;
+      withRemovalIntent?(
+        id: string,
+        remove: () => Promise<void>,
+      ): Promise<void>;
     };
   bridgeDeps: Pick<
     ReportBridgeOptions,
@@ -814,6 +821,8 @@ export function hostContractAdapter(
         formsChanged: function formsChanged() {
           if (!life.signal.aborted) notify(formListeners, "forms");
         },
+        retainRemoval: options.digest?.observeRemoval?.bind(options.digest),
+        observeMetadata: options.digest?.observeMetadata?.bind(options.digest),
         readProjects: adapter.capabilities?.["projects.native"]?.list &&
           function readProjects(signal) {
             return contractResult(
@@ -1357,6 +1366,11 @@ export function hostContractAdapter(
         },
       }),
       ...additionalCapabilities(ports, declared, {
+        withRemovalIntent(id, remove) {
+          return acceptsSession(id) && options.digest?.withRemovalIntent
+            ? options.digest.withRemovalIntent(id, remove)
+            : remove();
+        },
         call,
         read,
         result: contractResult,

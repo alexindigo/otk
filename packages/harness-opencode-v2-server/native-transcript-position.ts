@@ -10,6 +10,11 @@ export interface NativeTranscriptSource {
   admission?: Admission;
 }
 
+export function nativeFileIdentity(path: string): string {
+  const { dev, ino, birthtime } = Deno.statSync(path);
+  return `${dev}:${ino}:${birthtime?.getTime() ?? ""}`;
+}
+
 /** Native completeness witness, not an OTK publication clock. */
 export interface NativeHead {
   id: string;

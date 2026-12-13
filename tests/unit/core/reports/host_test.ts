@@ -3422,6 +3422,68 @@ Deno.test("host treats absent checks as present but refuses missing and unknown 
   }
 });
 
+Deno.test("host brackets native removal and retains the reported tombstone without a second index removal", async function testHostedRemoval() {
+  const events: unknown[][] = [];
+  const f = fixture(
+    undefined,
+    true,
+    undefined,
+    {
+      "sessions.actions": {
+        rename: () => Promise.resolve({ session }),
+        fork: () => Promise.resolve({ session }),
+        compact: () => Promise.resolve({}),
+        remove({ id: removed }) {
+          events.push(["effect", removed]);
+          f.reporter.sessions({
+            stream: f.liveStream(),
+            upsert: [session],
+            remove: [removed],
+          });
+          return Promise.resolve({});
+        },
+      },
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      async withRemovalIntent(removed, remove) {
+        events.push(["begin", removed]);
+        await remove();
+        events.push(["confirmed", removed]);
+      },
+      observeRemoval(removed, metadata) {
+        events.push(["observed", removed, metadata?.title]);
+      },
+      scope() {},
+      release() {},
+      hydrate() {
+        return Promise.resolve();
+      },
+    },
+  );
+  await f.harness.core.start(f.sink);
+  try {
+    await f.harness.capabilities.sessionActions!.remove(id);
+    assertEquals(events, [
+      ["begin", id],
+      ["effect", id],
+      ["observed", id, "Example"],
+      ["confirmed", id],
+    ]);
+    f.reporter.sessions({ stream: f.liveStream(), remove: [id] });
+    assertEquals(events.length, 4);
+    assertEquals(
+      f.calls.filter(([kind]) => kind === "remove" || kind === "upsert"),
+      [],
+    );
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
 Deno.test("host preserves the native session list cursor and only falls back when the reader declines", async function testSessionListReader() {
   const calls: ReaderReadInput[] = [];
   const failure = new Error("Native list failed");

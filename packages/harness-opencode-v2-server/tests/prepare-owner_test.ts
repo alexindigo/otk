@@ -94,6 +94,9 @@ Deno.test("V2 SQL reads reuse proven registration generations and reprove replac
     }, signal);
     return items.map(sessionIdentity);
   }
+  function transcript() {
+    return sink.transcriptMetadata("opcv2-ses_one", [], signal);
+  }
   try {
     await register();
     await identity();
@@ -105,9 +108,8 @@ Deno.test("V2 SQL reads reuse proven registration generations and reprove replac
       }]);
     }
     assertEquals([infos, projects], baseline);
-    const transcript = sink.readers["opcv2.transcript"]!;
-    await transcript({ sessionID: "opcv2-ses_one", messages: [] }, signal);
-    await transcript({ sessionID: "opcv2-ses_one", messages: [] }, signal);
+    await transcript();
+    await transcript();
     assertEquals(gets, 1);
     const native = {
       path: "/native/service.db",
@@ -132,7 +134,7 @@ Deno.test("V2 SQL reads reuse proven registration generations and reprove replac
       1,
       "Head checks use keyed identity proof, not a native HTTP read after every database write",
     );
-    await transcript({ sessionID: "opcv2-ses_one", messages: [] }, signal);
+    await transcript();
     assertEquals(gets, 2);
     // A terminal inventory refreshes its source proof once, at its first page;
     // continuation pages never repeat discovery or the project list.

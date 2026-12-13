@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { Messages, NativeSession } from "./messages.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import {
+  nativeFileIdentity,
   type NativeTranscriptSource,
   withNativeTranscriptDb,
 } from "./native-transcript-position.ts";
@@ -55,11 +56,6 @@ export function proveTranscriptSession(
   }
 }
 
-function fileIdentity(path: string): string {
-  const { dev, ino, birthtime } = Deno.statSync(path);
-  return `${dev}:${ino}:${birthtime?.getTime() ?? ""}`;
-}
-
 /** Use the registered native DB for sparse facts, with the existing API reader
  * as fallback when the mapping or exact session cannot be proven. */
 export async function readNativeTranscriptFacts(
@@ -89,7 +85,7 @@ export async function readNativeTranscriptFacts(
   );
   const readSQL: TranscriptSQL = (read) =>
     withNativeTranscriptDb(source, signal, function admitted(sql, path) {
-      const current = fileIdentity(path);
+      const current = nativeFileIdentity(path);
       if (identity) {
         if (identity !== current) {
           throw new Error("V2 transcript source changed");
@@ -103,7 +99,7 @@ export async function readNativeTranscriptFacts(
         identity = current;
       }
       const result = read(sql);
-      if (fileIdentity(path) !== identity) {
+      if (nativeFileIdentity(path) !== identity) {
         throw new Error("V2 transcript source changed");
       }
       return result;

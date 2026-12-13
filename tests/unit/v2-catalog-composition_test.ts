@@ -46,6 +46,41 @@ Deno.test("V2 catalogs accept a transient read port without assuming digest life
   }
 });
 
+Deno.test("a registered native instance owns its catalog readers and exposes its history fallback", async function testNativeCatalogComposition() {
+  const settings = cfg();
+  const workerReads: ProviderReadPort = {
+    read() {
+      throw new Error("A catalog must not reach into the instance worker");
+    },
+    release() {},
+  };
+  const adapter = hostedFixture(
+    registration,
+    {
+      serviceFile: "/unused",
+      nativeDbPath: "/native/v2.db",
+      harness: settings.harness,
+      messages: settings.messages,
+      digest: settings.digest,
+      catalogs: settings.catalogs,
+      attachments: settings.attachments,
+    },
+    {},
+    testPublication(settings.messages),
+    undefined,
+    () => {},
+    fetch,
+    workerReads,
+  );
+  try {
+    assert(adapter.native.catalogs?.standalone);
+    assertEquals(adapter.native.catalogs.history, undefined);
+    assert(adapter.capabilities.history);
+  } finally {
+    await adapter.core.stop();
+  }
+});
+
 const instance = "test", directory = "/catalog";
 const origin = [{
   source: "configuration",

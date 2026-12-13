@@ -30,7 +30,7 @@ import {
   modelCatalogLane,
 } from "./catalog-readers.ts";
 
-/** Standalone API readers use the existing scheduler. The application injects its worker port. */
+/** Admit native catalog reads in the adapter that owns the watch lifetime. */
 export class CatalogExecutor implements ProviderReadPort {
   readonly scheduler: DigestScheduler;
   readonly admission: ReadAdmission;

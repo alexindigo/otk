@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
-import { HistoryReader } from "../history.ts";
+import { HistoryReader, localHistory } from "../history.ts";
 import { opencodeV2SessionID as ids } from "../ids.ts";
 import { OperationFailure } from "@otk/protocol";
 
-function fixture() {
-  const db = new DatabaseSync(":memory:");
+function fixture(file = ":memory:") {
+  const db = new DatabaseSync(file);
   db.exec(`CREATE TABLE session_v2(id TEXT PRIMARY KEY,directory TEXT);
     CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,seq INTEGER,time_created INTEGER,data TEXT);
     CREATE TABLE blob(hash TEXT PRIMARY KEY,mime TEXT,bytes INTEGER,data BLOB);
@@ -54,6 +54,61 @@ function fixture() {
   }), { maxrefs: 4, maxbytes: 32 });
   return { db, reader, insert, queries, hash };
 }
+Deno.test("V2 history fallback reads scoped native records with separate foreground permits", async function localHistoryReads() {
+  const root = await Deno.makeTempDir();
+  const path = `${root}/native.db`;
+  const f = fixture(path);
+  try {
+    const permits: string[] = [];
+    const history = localHistory((signal) => ({
+      source: {
+        path: "/native/db",
+        files: {
+          local(input) {
+            assertEquals(input.path, "/native/db");
+            return Promise.resolve({ path });
+          },
+          shared() {
+            throw new Error("Unexpected shared lookup");
+          },
+        },
+        admission: {
+          acquire({ lane }) {
+            permits.push(lane);
+            return Promise.resolve({
+              release() {
+                permits.push("released");
+              },
+            });
+          },
+        },
+      },
+      signal,
+    }), { maxrefs: 4, maxbytes: 32 });
+    const { signal } = new AbortController();
+    const [entry] = await history.listHistory(signal, "/one");
+    assertEquals(
+      await history.entry(ids.encode("one"), "upload", signal),
+      entry,
+    );
+    assertEquals(
+      await history.entry(ids.encode("two"), "upload", signal),
+      undefined,
+    );
+    const ref = { messageID: "upload", partID: "file:1" };
+    assertEquals(
+      (await history.attachment(ref, signal)).dataBase64,
+      "c3RvcmVk",
+    );
+    assertEquals(
+      permits,
+      Array.from({ length: 5 }).flatMap(() => ["foreground", "released"]),
+    );
+  } finally {
+    f.db.close();
+    await Deno.remove(root, { recursive: true });
+  }
+});
 Deno.test("V2 recall is on-intent, excludes synthetic kinds, scopes by directory and deduplicates adjacent prompts", async () => {
   const f = fixture();
   try {

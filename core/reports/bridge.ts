@@ -117,6 +117,8 @@ export interface ReportBridgeOptions {
   readSession?(id: SessionID, signal: AbortSignal): Promise<SessionFact>;
   refreshRequests?(ids: readonly SessionID[]): void;
   formsChanged?(): void;
+  retainRemoval?(id: SessionID, metadata?: SessionMetadata): void;
+  observeMetadata?(row: SessionMetadata, previous?: SessionMetadata): void;
   readProjects?(signal: AbortSignal): Promise<NativeProjectListResult>;
   holdChild?(id: SessionID, held: boolean): void;
   readRepair?(
@@ -921,6 +923,8 @@ export function createReportBridge(
     readSession,
     refreshRequests,
     formsChanged,
+    retainRemoval,
+    observeMetadata,
     readProjects,
     readRepair,
     recoveryPolicy,
@@ -1208,13 +1212,16 @@ export function createReportBridge(
     }
     for (const id of input.remove ?? []) {
       if (deleted.has(id)) continue;
+      const previous = upserts.get(id) ?? sink.index?.getMetadata(id) ??
+        metadata.get(id)?.value;
       upserts.delete(id);
       stream.sessions.delete(id);
       metadata.delete(id);
       retireDeletedTranscript(id);
       pending.delete(id);
       requestRoutes.remove(id);
-      sink.indexRemove(id);
+      if (retainRemoval) retainRemoval(id, previous);
+      else sink.indexRemove(id);
     }
     if (input.complete?.authority === "current") {
       const rows: SessionMetadata[] = [];
@@ -1229,6 +1236,7 @@ export function createReportBridge(
     for (const value of upserts.values()) {
       const previous = sink.index?.getMetadata(value.id);
       sink.indexUpsert(value);
+      observeMetadata?.(value, previous);
       requestRoutes.refresh(value.id, value.activityAuthority);
       if (!pending.has(value.id as SessionID)) {
         projectRequestAttention(

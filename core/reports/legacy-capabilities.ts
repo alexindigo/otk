@@ -37,6 +37,7 @@ interface CallServices {
   result<T>(result: Promise<T>): Promise<T>;
   session(fact: Contract.SessionFact): ContentSession;
   now(): number;
+  withRemovalIntent?(id: string, remove: () => Promise<void>): Promise<void>;
 }
 
 export function declaredMembers(
@@ -77,7 +78,7 @@ function statusIncludes(
 export function additionalCapabilities(
   capabilities: Contract.AdapterCapabilities,
   declared: Declare,
-  { call, read, result, session, now }: CallServices,
+  { call, read, result, session, now, withRemovalIntent }: CallServices,
 ): Harness["capabilities"] {
   const {
     commands,
@@ -215,12 +216,19 @@ export function additionalCapabilities(
           return session(value.session);
         },
         async remove(id, operation) {
-          await result(
-            actions.remove!(
-              { id: id as Contract.SessionID },
-              call(undefined, operation),
-            ),
-          );
+          const context = call(undefined, operation);
+          context.signal.throwIfAborted();
+          const perform = actions.remove!.bind(actions);
+          async function remove() {
+            await result(
+              perform(
+                { id: id as Contract.SessionID },
+                context,
+              ),
+            );
+          }
+          if (withRemovalIntent) await withRemovalIntent(id, remove);
+          else await remove();
         },
         async fork(id, through, operation) {
           const value = await result(

@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { MessagesGetInput, MessagesGetResult } from "@otk/contract";
-import type {
-  PrefetchInput,
-  PrefetchPage,
-  TranscriptFacts,
-  TranscriptInput,
-} from "./transcript-reads.ts";
 declare module "@otk/harness" {
   interface ProviderReadKinds {
     "messages.get": {
@@ -16,16 +10,6 @@ declare module "@otk/harness" {
     "opcv2.helper.progress": {
       input: { sessionID: string };
       result: import("@otk/protocol").HelperSummary;
-      chunk: string;
-    };
-    "opcv2.transcript": {
-      input: TranscriptInput;
-      result: TranscriptFacts;
-      chunk: string;
-    };
-    "opcv2.message.prefetch": {
-      input: PrefetchInput;
-      result: PrefetchPage;
       chunk: string;
     };
   }

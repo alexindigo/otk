@@ -10,7 +10,6 @@ import {
   readTranscriptPage,
 } from "@otk/harness";
 import type {
-  DigestPort,
   HarnessCore,
   TranscriptIngress,
   TranscriptObservation,
@@ -276,6 +275,13 @@ function decode(token: string): Cursor {
 /** Direct legacy fixtures still exercise the pre-host wire projection. */
 interface LegacyTranscriptFixtureOptions {
   publication: TranscriptIngress;
+  coverage?(
+    sessionID: string,
+    turns: readonly string[],
+    signal: AbortSignal,
+    cutoff: string | undefined,
+    boundary: { messageID: string; created: number },
+  ): Promise<TranscriptFacts["metadata"]>;
   createRecovery(
     options: ConstructorParameters<typeof MessageRecovery>[0],
   ): MessageRecovery;
@@ -744,7 +750,6 @@ export class Transcript {
       & {
         client(): V2Client;
         policy: MessagePolicy;
-        digest?: DigestPort;
         requests?: RequestRetention;
         storage?: () => import("@otk/contract").Storage | undefined;
         /** Keyed native sequence probe: latest message, or one message's. */
@@ -765,7 +770,11 @@ export class Transcript {
         ): Promise<TranscriptFacts>;
         prefetch?(
           input: PrefetchInput,
-          signal: AbortSignal,
+          request: {
+            signal: AbortSignal;
+            priority: "background";
+            optional: true;
+          },
         ): Promise<PrefetchPage>;
         diagnostic(error: unknown): void;
         /** Live context recovery enriches an existing observation, never an archive read. */
@@ -1138,13 +1147,6 @@ export class Transcript {
         this.#baselines.get(input.sessionID)?.raw,
       );
     }
-    if (this.options.digest) {
-      return await this.options.digest.read("opcv2.transcript", input, {
-        owner: `v2-transcript:${input.sessionID}`,
-        priority: "user",
-        signal,
-      });
-    }
     return await new TranscriptReads(reader, () => undefined).facts(
       input,
       signal,
@@ -1218,7 +1220,8 @@ export class Transcript {
   #next(id: string, baseline: Baseline, before?: string): void {
     if (
       !before || !this.#cache || this.#boundaryUses.get(id)?.retire ||
-      (!this.options.prefetch && !this.options.facts && !this.options.digest)
+      (!this.options.prefetch &&
+        !(this.#reports && !this.#legacy && this.options.facts))
     ) return;
     const key = this.#key(id, baseline, before);
     if (this.#cache.get(key) || this.#prefetch.has(key)) return;
@@ -1233,15 +1236,12 @@ export class Transcript {
     const work = { session: id, controller, task: Promise.resolve() };
     this.#prefetch.set(key, work);
     const read = this.options.prefetch
-      ? this.options.prefetch(input, controller.signal)
-      : this.options.facts
-      ? this.#prefetchNative(input, controller.signal, baseline.raw)
-      : this.options.digest!.read("opcv2.message.prefetch", input, {
-        owner: `v2-prefetch:${id}`,
+      ? this.options.prefetch(input, {
         priority: "background",
         optional: true,
         signal: controller.signal,
-      });
+      })
+      : this.#prefetchNative(input, controller.signal, baseline.raw);
     work.task = this.#own(
       read.then((value) => {
         if (
@@ -1362,7 +1362,6 @@ export class Transcript {
         shell.controller.abort();
       }
     }
-    if (id) this.options.digest?.release(`v2-prefetch:${id}`);
   }
 
   #releaseBoundary(id?: string): void {
@@ -2665,14 +2664,14 @@ export class Transcript {
         );
       }
       publish?.(result);
-      if (!cached && this.options.digest && page.items.length) {
+      if (!cached && this.#legacy?.coverage && page.items.length) {
         const oldest = page.items.reduce((a, b) =>
           (facts!.contexts[a.id]?.order ?? Infinity) <
               (facts!.contexts[b.id]?.order ?? Infinity)
             ? a
             : b
         );
-        const coverage = await this.options.digest.transcriptMetadata(
+        const coverage = await this.#legacy.coverage(
           id,
           turnIDs,
           signal,
@@ -4742,16 +4741,11 @@ export class Transcript {
       (async () => {
         do {
           work.dirty = false;
-          const summary = this.options.digest
-            ? await this.options.digest.read("opcv2.helper.progress", {
-              sessionID: child,
-            }, {
-              owner: `v2-helper:${child}`,
-              priority: "user",
-              signal,
-            })
-            : await new TranscriptReads(this.reader, () => undefined)
-              .helperProgress(child, signal);
+          const summary = await new TranscriptReads(
+            this.reader,
+            () => undefined,
+          )
+            .helperProgress(child, signal);
           signal.throwIfAborted();
           if (this.#helperReads.get(child) !== work) return;
           if (work.dirty) continue;

@@ -241,7 +241,7 @@ export const adapterBoundaryBaseline: readonly BaselineEntry[] = [
   { path: "packages/harness-opencode-v2-server/tests/output-clock_test.ts", rule: "adapter-import", count: 1 },
   { path: "packages/harness-opencode-v2-server/tests/pending-retention_test.ts", rule: "adapter-import", count: 1 },
   { path: "packages/harness-opencode-v2-server/tests/pending-settlement_test.ts", rule: "adapter-import", count: 3 },
-  { path: "packages/harness-opencode-v2-server/tests/prefetch_test.ts", rule: "adapter-import", count: 3 },
+  { path: "packages/harness-opencode-v2-server/tests/prefetch_test.ts", rule: "adapter-import", count: 2 },
   { path: "packages/harness-opencode-v2-server/tests/project-edit_test.ts", rule: "adapter-import", count: 1 },
   { path: "packages/harness-opencode-v2-server/tests/project-identity_test.ts", rule: "adapter-import", count: 2 },
   { path: "packages/harness-opencode-v2-server/tests/prompt_test.ts", rule: "adapter-import", count: 1 },

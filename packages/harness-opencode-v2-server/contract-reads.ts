@@ -12,6 +12,7 @@ import type {
   UploadedAttachmentFact,
 } from "@otk/contract";
 import type { V2Catalogs } from "./catalogs.ts";
+import type { HistoryReads } from "./history.ts";
 import type { Transcript } from "./transcript.ts";
 import { callRead, refuse } from "./client.ts";
 import { directoryPath } from "./contract-workspace.ts";
@@ -21,9 +22,7 @@ import { questionFact } from "./pending.ts";
 type Catalog = Awaited<ReturnType<V2Catalogs["watch"]>>;
 type Models = Awaited<ReturnType<V2Catalogs["models"]["listModels"]>>;
 type Agent = Awaited<ReturnType<V2Catalogs["agents"]["listAgents"]>>[number];
-type History = NonNullable<
-  Awaited<ReturnType<NonNullable<V2Catalogs["history"]>["entry"]>>
->;
+type History = NonNullable<Awaited<ReturnType<HistoryReads["entry"]>>>;
 interface ImageReads {
   attachment(
     input: {
@@ -191,9 +190,9 @@ export function contractReads(
   catalogs: V2Catalogs | undefined,
   indexedUsage: boolean,
   images: ImageReads | undefined,
+  history: HistoryReads | undefined,
   changed: () => void,
 ): AdapterCapabilities {
-  const history = catalogs?.history;
   return {
     "revert.commit": {
       latest({ id }, { signal }) {
