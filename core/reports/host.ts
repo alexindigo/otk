@@ -401,9 +401,29 @@ export function hostContractAdapter(
     }
   }
 
+  function startTranscriptEpoch(target: HarnessSink): void {
+    // Flush the old tail in its own epoch, then drop the retired text owner.
+    publication.ownerLost();
+    publication.release();
+    target.invalidate(publication.invalidate());
+  }
+
   const report: ReportPort = {
     open(value) {
-      return bridge?.open(value) ?? { stream: "inactive" };
+      const target = sink;
+      if (!bridge || !target || life.signal.aborted) {
+        return { stream: "inactive" };
+      }
+      if (value.instanceRestarted) {
+        try {
+          startTranscriptEpoch(target);
+        } catch (error) {
+          try {
+            bridgeDeps.diagnostic({ report: "native instance restart", error });
+          } catch { /* A report must never throw. */ }
+        }
+      }
+      return bridge.open(value);
     },
     close(value) {
       bridge?.close(value);
@@ -833,7 +853,12 @@ export function hostContractAdapter(
         return;
       }
       const retainedSessions = isDeclared("sessions.live.hold")
-        ? inventoryReferences(bound.index)
+        ? [
+          ...new Set([
+            ...inventoryReferences(bound.index),
+            ...(bound.retainedTerminalSessions ?? []) as readonly SessionID[],
+          ]),
+        ]
         : [];
       try {
         if (storage && options.adapterStorage) {
@@ -843,6 +868,9 @@ export function hostContractAdapter(
             call(),
           );
         }
+        // A start owns a new transcript epoch. Publish it before the adapter
+        // can synchronously report its first snapshot or bootstrap completion.
+        startTranscriptEpoch(bound);
         await contractResult(adapter.start(
           retainedSessions.length ? { ...input, retainedSessions } : input,
           call(),
@@ -1158,6 +1186,9 @@ export function hostContractAdapter(
       forms,
       providers: providerPorts,
     } = ports;
+    const deliveryPolicy = delivery && declared("prompt.delivery")
+      ? promptDelivery(delivery)
+      : undefined;
     const providers = providerPorts &&
       hostedProviders(providerPorts, declared, {
         call,
@@ -1303,11 +1334,10 @@ export function hostContractAdapter(
       }),
       ...(prompt?.send && prompt.abort && declared("prompt.send") &&
         declared("prompt.abort") && {
-        ...(delivery && declared("prompt.delivery") &&
+        ...(deliveryPolicy?.queue === "native" &&
           { promptDelivery: true as const }),
         prompt: {
-          ...(delivery && declared("prompt.delivery") &&
-            { delivery: promptDelivery(delivery) }),
+          ...(deliveryPolicy && { delivery: deliveryPolicy }),
           async prompt(input, operation) {
             return promptResult(
               await contractResult(

@@ -2007,11 +2007,20 @@ export class OpencodeV1Adapter implements Harness {
     }
     controller.abort();
   }
+  #openNativeReport(restarted: boolean): StreamID {
+    return this.cfg.report.open({
+      label: "opencode-v1",
+      // Legacy fixtures still invalidate through their injected publication.
+      ...(restarted && !this.publication && { instanceRestarted: true }),
+    }).stream;
+  }
   async #loop(signal: AbortSignal): Promise<void> {
     const backoff = new Backoff(this.cfg.harness.reconnectmax);
+    let first = true;
     while (!signal.aborted) {
       const controller = this.#controller = new AbortController();
-      this.#stream ??= this.cfg.report.open({ label: "opencode-v1" }).stream;
+      this.#stream ??= this.#openNativeReport(!first);
+      first = false;
       const sink = this.#sink = this.#publication(controller.signal);
       this.#transcript.invalidate();
       controller.signal.addEventListener("abort", () => {
@@ -2305,15 +2314,16 @@ export class OpencodeV1Adapter implements Harness {
     for (const entry of this.#cache.entries()) {
       if (this.#viewers.has(entry.id)) demanded.add(entry.id);
     }
-    if (seeds && demanded.size) {
+    const retained = new Set([...demanded, ...this.#inventoryReferences]);
+    if (seeds && retained.size) {
       await this.digest?.hydrate?.(
-        [...demanded],
+        [...retained],
         controller.signal,
         true,
       );
       if (!this.#current(controller)) return;
-      await this.#rememberHydrated(demanded, controller.signal);
-      for (const id of demanded) {
+      await this.#rememberHydrated(retained, controller.signal);
+      for (const id of retained) {
         const entry = this.#cache.row(id);
         if (entry) entries.set(id, entry);
       }
@@ -3058,7 +3068,7 @@ export class OpencodeV1Adapter implements Harness {
       this.#transcript.invalidate();
       // Native instance disposal replaces the inventory cut, not the SSE connection.
       this.#closeReport();
-      this.#stream = this.cfg.report.open({ label: "opencode-v1" }).stream;
+      this.#stream = this.#openNativeReport(true);
       this.#abortCommands();
       this.#errors.reset();
       this.#questions.uncertain();

@@ -479,8 +479,9 @@ Deno.test("Hosted V2 an already-observed API revert is not invalidated again by 
   );
   const { core } = harness;
   function invalidations() {
-    return calls.filter(function invalidation([name]) {
-      return name === "invalidate";
+    return calls.filter(function invalidation([name, value]) {
+      return name === "invalidate" &&
+        (value as { sessionID?: string }).sessionID === id;
     }).length;
   }
   function revertOps() {
@@ -2735,6 +2736,31 @@ Deno.test("contract hosting: restore settlement is separately declared", async f
   await f.harness.core.stop();
 });
 
+Deno.test("local prompt queue policy does not advertise a native inbox", async function testLocalPromptDelivery() {
+  const { harness, sink } = fixture(undefined, true, environment, {
+    "prompt.delivery": {
+      queue: "after-idle",
+      steer: false,
+      recall: "before-handoff",
+      interruptScope: "session-and-task-jobs",
+    },
+  });
+  await harness.core.start(sink);
+  try {
+    assertEquals(harness.capabilities.prompt?.delivery, {
+      queue: "after-idle",
+      steer: false,
+      recall: "before-handoff",
+      interruptScope: "session-and-task-jobs",
+      commandIdentity: true,
+      shellPrompt: true,
+    });
+    assertEquals(harness.capabilities.promptDelivery, undefined);
+  } finally {
+    await harness.core.stop();
+  }
+});
+
 Deno.test("contract hosting: project preparation checks before effect and preserves expected values", async function testProjectEdit() {
   const f = maximal(), op = operation(), { signal } = new AbortController();
   await f.harness.core.start(f.sink);
@@ -2855,12 +2881,81 @@ Deno.test("host checks before start, holds retained sessions and detaches", asyn
   assertEquals(harness.core.version, "42");
   assertEquals(calls, [
     ["check", { environment, settings }],
+    ["invalidate", { version: { generation: 1, revision: 0 } }],
     ["start", { environment, settings }],
     ["connection", "connected"],
     ["hold", { ids: [id] }],
   ]);
   await harness.core.stop();
   assertEquals(calls.at(-1), ["stop", { intent: "detach" }]);
+});
+
+Deno.test("retained terminal inventory does not hold the body transcript", async function testRetainedTerminalOnly() {
+  const { harness, sink, calls } = fixture();
+  await harness.core.start({
+    ...sink,
+    retainedSessions: [id, child],
+    retainedTerminalSessions: [child],
+  });
+  try {
+    assertEquals(
+      calls.find(function started([name]) {
+        return name === "start";
+      }),
+      ["start", { environment, settings, retainedSessions: [child] }],
+    );
+    assertEquals(
+      calls.find(function held([name]) {
+        return name === "hold";
+      }),
+      ["hold", { ids: [id] }],
+    );
+  } finally {
+    await harness.core.stop();
+  }
+});
+
+Deno.test("a hosted start invalidates only its own transcript epoch before bootstrap", async function testHostStartEpoch() {
+  const first = fixture(), other = fixture();
+  const { harness, sink, publication, calls } = first;
+  const otherVersion = other.publication.replay.version(id);
+  const invalidate = sink.invalidate;
+  const cut = sink.bootstrapComplete;
+  const observed: string[] = [];
+  const target: HarnessSink = {
+    ...sink,
+    invalidate(value) {
+      invalidate(value);
+      observed.push("invalidate");
+    },
+    bootstrapComplete() {
+      cut();
+      observed.push("bootstrap");
+    },
+  };
+  try {
+    for (let generation = 1; generation <= 2; generation++) {
+      await harness.core.start(target);
+      first.reporter.sessions({
+        stream: first.liveStream(),
+        bootstrapped: true,
+      });
+      assertEquals(observed.splice(0), ["invalidate", "bootstrap"]);
+      assertEquals(publication.replay.version(id), { generation, revision: 0 });
+      assertEquals(other.publication.replay.version(id), otherVersion);
+      first.reporter.close({ stream: first.liveStream() });
+      assertEquals(observed, []);
+      await harness.core.stop();
+    }
+    assertEquals(
+      calls.filter(function isInvalidation([event]) {
+        return event === "invalidate";
+      }).length,
+      2,
+    );
+  } finally {
+    await harness.core.stop();
+  }
 });
 
 Deno.test("host start binds numbered content and the next start rebinds it", async function testLiveDeliveryBinding() {
@@ -2932,7 +3027,12 @@ Deno.test("a hosted adapter detaches and checks again when the place epoch chang
 Deno.test("host treats absent checks as present but refuses missing and unknown dependencies", async function testDependencyOutcomes() {
   const absent = fixture(undefined, false);
   await absent.harness.core.start(absent.sink);
-  assertEquals(absent.calls[0]?.[0], "start");
+  assertEquals(
+    absent.calls.slice(0, 2).map(function event([name]) {
+      return name;
+    }),
+    ["invalidate", "start"],
+  );
   assertEquals(absent.harness.capabilities, {});
   await absent.harness.core.stop();
   for (const state of ["missing", "unknown", "example.future"]) {
