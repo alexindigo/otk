@@ -4,17 +4,20 @@ import { bounded, test } from "../../../tests/support/resources.ts";
 import { hostedTranscript } from "./hosted-transcript-fixture.ts";
 import { assert, assertEquals } from "@std/assert";
 import { createTranscriptProjection } from "@otk/client";
-import type { ContentOp, MessagePolicy } from "@otk/protocol";
 import { opencodeV2SessionID as ids } from "../ids.ts";
 import type { NativeMessage } from "../messages.ts";
 import type { V2Event } from "../stream.ts";
 import type { TranscriptFacts } from "../transcript-reads.ts";
 
+type ContentOp = Parameters<
+  NonNullable<Parameters<typeof hostedTranscript>[1]["content"]>
+>[1];
+
 const sessionID = ids.encode("ses_fixture");
 const promptID = "msg_1df75333f001iPxLDqjf1F59iI";
 const finalID = "msg_1df75504a001AoEU85efrkGkHO";
 const previousID = "msg_1df754ff7001cKMpXJHkrXytA5";
-const policy: MessagePolicy = {
+const policy: Parameters<typeof hostedTranscript>[2] = {
   bridgepages: 4,
   prefetchms: 1000,
   prefetchbytes: 100000,

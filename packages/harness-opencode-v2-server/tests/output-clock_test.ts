@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assert, assertEquals } from "@std/assert";
-import type { ContentOp } from "@otk/protocol";
 import { cfg } from "../../../tests/support/config.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { isAssistantTerminal } from "@otk/protocol";
 import type { NativeMessage } from "../messages.ts";
 import { factsFrom, scalarMessage } from "../transcript-reads.ts";
 import { hostedTranscript } from "./hosted-transcript-fixture.ts";
+
+type ContentOp = Parameters<
+  NonNullable<Parameters<typeof hostedTranscript>[1]["content"]>
+>[1];
 
 test("V2 terminal page without an end releases streams and requires a fresh start to reopen", async function terminalPage() {
   const raw: NativeMessage = {
