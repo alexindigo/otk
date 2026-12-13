@@ -52,6 +52,15 @@ test("registered V1 answers native session and message reads through the host", 
       case "/question":
       case "/session/hosted/message":
         return Promise.resolve(Response.json([]));
+      case "/experimental/resource":
+        return Promise.resolve(Response.json({
+          docs: {
+            name: "Docs",
+            description: "Start here",
+            uri: "guide://getting-started",
+            client: "docs",
+          },
+        }));
       case "/agent":
         return Promise.resolve(Response.json([
           { name: "build", mode: "primary", color: "primary", variant: "fast" },
@@ -105,8 +114,16 @@ test("registered V1 answers native session and message reads through the host", 
   });
   try {
     await connected.promise;
+    assertEquals(host.core.version, "1.19.3");
     assertEquals((await host.core.getSession(id)).title, raw.title);
     assertEquals((await host.core.listMessages(id, {})).items, []);
+    assertEquals(await host.capabilities.resources!.listResources(id), [{
+      name: "Docs",
+      description: "Start here",
+      uri: "guide://getting-started",
+      mime: "text/plain",
+      server: "docs",
+    }]);
     const agents = host.capabilities.agents!;
     assertEquals(
       (await agents.listAgents(id, true)).map(({ name, color, variant }) => ({

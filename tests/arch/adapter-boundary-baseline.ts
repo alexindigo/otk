@@ -20,7 +20,7 @@ export const adapterBoundaryBaseline: readonly BaselineEntry[] = [
   { path: "harness-selection.ts", rule: "import", count: 2 },
   { path: "harness-selection.ts", rule: "name", count: 34 },
   { path: "main.ts", rule: "import", count: 3 },
-  { path: "main.ts", rule: "name", count: 40 },
+  { path: "main.ts", rule: "name", count: 37 },
   { path: "packages/client/discovery.ts", rule: "name", count: 3 },
   { path: "packages/client/execution-owner.ts", rule: "name", count: 1 },
   { path: "packages/client/message-presentation.ts", rule: "name", count: 1 },

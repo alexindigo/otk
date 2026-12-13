@@ -45,6 +45,7 @@ import {
   latestTerminal,
   promptTextBlocks,
   reduceMessage,
+  sessionErrorMessage,
 } from "@otk/protocol";
 import { RequestAttention } from "../features/request-attention.ts";
 import { ReportedRevertBoundary } from "./revert-boundary.ts";
@@ -613,6 +614,7 @@ export function partFactToPart(
         runAttempt: fact.runAttempt,
         activity: fact.activity && {
           ...fact.activity,
+          bodyLinks: undefined,
           layout: activityLayout(fact.activity.layout),
           category: activityCategory(fact.activity.category),
           tone: fact.activity.tone === "error" ? "error" : "normal",
@@ -625,11 +627,7 @@ export function partFactToPart(
           completion: fact.activity.completion?.placement === "footer"
             ? { placement: "footer" }
             : undefined,
-          body: fact.activity.body === undefined
-            ? undefined
-            : fact.activity.work?.kind === "shell"
-            ? [{ b: "code", text: fact.activity.body }]
-            : markdown(fact.activity.body),
+          body: activityBody(fact.activity),
         },
       });
       if (fact.publicFailure) part.failure = fact.publicFailure;
@@ -642,6 +640,21 @@ export function partFactToPart(
       break;
   }
   return { ...base, kind: "unknown", label: fact.label ?? kind };
+}
+
+function activityBody(activity: NonNullable<PartFact["activity"]>) {
+  if (activity.body === undefined && !activity.bodyLinks?.length) return;
+  if (activity.work?.kind === "shell" && activity.body !== undefined) {
+    return [{ b: "code" as const, text: activity.body }];
+  }
+  const blocks = markdown(activity.body ?? "");
+  for (const { href, label } of activity.bodyLinks ?? []) {
+    blocks.push({
+      b: "paragraph",
+      inline: [{ i: "link", href, inline: [{ i: "text", text: label }] }],
+    });
+  }
+  return blocks;
 }
 
 function activityLayout(value: string): "boundary" | "row" {
@@ -2073,7 +2086,18 @@ export function createReportBridge(
   function transcriptState(input: TranscriptReport): void {
     const { state, session } = input;
     if (!state) return;
-    const { selection, revert, todos, diff } = state;
+    const { selection, revert, todos, diff, failure } = state;
+    if (failure) {
+      const error = sessionErrorMessage(failure);
+      if (error && !publication.subscribed(session)) {
+        publication.sessionEnded(session, "error");
+      }
+      publishTranscript(session, {
+        op: "session.error",
+        errorState: structuredClone(failure),
+        error,
+      });
+    }
     if (selection) {
       const { agent, model, variant } = selection;
       publication.publish(session, {
@@ -2185,6 +2209,9 @@ export function createReportBridge(
       let view = transcripts.get(session);
       const replace = view !== undefined && view.stream !== input.stream;
       if (replace && !input.snapshot && !suspended.has(session)) return;
+      for (const message of input.changed ?? []) {
+        publication.replay.observeWitness(session, message);
+      }
       if (view && replace && input.snapshot) {
         resumeTranscript(session, view);
       }
@@ -2218,6 +2245,9 @@ export function createReportBridge(
           messageID: message,
           lastOutput,
         });
+      }
+      if (input.metadataIncomplete) {
+        publishTranscript(session, { op: "stream.reconcile" });
       }
       transcriptState(input);
       if (input.invalid) {

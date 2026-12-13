@@ -663,6 +663,122 @@ function helperTask(messageID: string, childID: SessionID): MessageFact {
   };
 }
 
+Deno.test("live native metadata reconciles without waiting for the agent catalog", async function testHostedLiveMetadata() {
+  const colors = Promise.withResolvers<
+    { items: { id: string; color: string }[] }
+  >();
+  const published = Promise.withResolvers<ContentOp>();
+  let reads = 0;
+  const f = fixture(undefined, true, environment, {
+    "catalogs.session": {
+      agents() {
+        reads++;
+        return colors.promise;
+      },
+    },
+  });
+  const { core } = f.harness;
+  const deliver = f.sink.content;
+  f.sink.content = function content(id, op, clock) {
+    deliver(id, op, clock);
+    if (op.op === "agent.colors") published.resolve(op);
+  };
+  await core.start(f.sink);
+  try {
+    core.subscriptions(id, 1);
+    const stream = f.liveStream();
+    const clock = f.publication.replay.clock(id);
+    f.reporter.transcript({
+      stream,
+      session: id,
+      upsert: {
+        messages: ["one", "two"].map(function reply(id): MessageFact {
+          return {
+            id,
+            role: "assistant",
+            agent: "build",
+            time: { created: 1 },
+            parts: [],
+          };
+        }),
+      },
+      metadataIncomplete: true,
+    });
+    assertEquals(
+      f.calls.filter(function observation([kind]) {
+        return kind === "content";
+      }).map(function op([, , value]) {
+        return (value as ContentOp).op;
+      }),
+      ["message.upsert", "message.upsert", "stream.reconcile"],
+    );
+    assertEquals(f.publication.replay.clock(id).epoch, clock.epoch);
+    await Promise.resolve();
+    assertEquals(reads, 1);
+    colors.resolve({ items: [{ id: "build", color: "accent" }] });
+    assertEquals(await published.promise, {
+      op: "agent.colors",
+      colors: { build: "accent" },
+    });
+  } finally {
+    colors.resolve({ items: [] });
+    await core.stop();
+  }
+});
+
+Deno.test("helper progress decorates unheld pages without replacing the native task result", async function testHostedTaskResult() {
+  const row = helperTask("reply", child);
+  Object.assign(row.parts[0].call!, {
+    agent: "general",
+    description: "Inspection",
+    output: "Native result",
+    status: "completed",
+    time: { end: 5 },
+  });
+  const { harness, calls, sink, reporter, liveStream } = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    function listBodies() {
+      return Promise.resolve({ items: [row] });
+    },
+  );
+  const { core } = harness;
+  await core.start(sink);
+  try {
+    const stream = liveStream();
+    reporter.sessions({
+      stream,
+      activity: [{ session: child, state: "ended", at: 5 }],
+    });
+    const page = await core.listMessages(id, {});
+    const part = page.items[0]?.parts[0];
+    assert(part?.kind === "tool" && part.call.tool === "task");
+    assertEquals(part.call.agent, "general");
+    assertEquals(part.call.description, "Inspection");
+    assertEquals(part.call.output, "Native result");
+    assertEquals(part.call.time.end, 5);
+    assertEquals(part.call.progress?.state, "ready");
+    assert(!("parts" in part.call));
+    reporter.sessions({
+      stream,
+      activity: [{ session: child, state: "busy", at: 6 }],
+    });
+    assertEquals(
+      calls.filter(function unsolicited([kind, value, op]) {
+        return kind === "hold" &&
+            (value as { ids: string[] }).ids.includes(child) ||
+          kind === "content" && (op as ContentOp).op === "task.progress";
+      }),
+      [],
+    );
+  } finally {
+    await core.stop();
+  }
+});
+
 Deno.test("V2 helper demand starts only for acquired parent links and cancels with the last viewer", async function hostedHelperDemand() {
   const second = "tstv1-second" as SessionID;
   const third = "tstv1-third" as SessionID;
@@ -2970,6 +3086,11 @@ Deno.test("host archive witness remains held after the viewer leaves", async fun
     core.subscriptions(child, 0);
     assert(witness.matches(page.clock.epoch, page.revisions!));
     assertEquals(holds, ["hold"]);
+    const stream = f.liveStream();
+    f.reporter.transcript({ stream, session: child, changed: ["unrelated"] });
+    assert(witness.matches(page.clock.epoch, page.revisions!));
+    f.reporter.transcript({ stream, session: child, changed: ["record"] });
+    assert(!witness.matches(page.clock.epoch, page.revisions!));
     f.publication.publish(child, { op: "message.remove", messageID: "record" });
     assert(!witness.matches(page.clock.epoch, page.revisions!));
     witness.release();

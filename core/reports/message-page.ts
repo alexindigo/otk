@@ -226,15 +226,12 @@ export function pageTurnBoundaries(
   return turns;
 }
 
-export function pageAgentColors(
-  items: readonly Message[],
+export function reportedAgentColors(
+  visible: ReadonlySet<string> | undefined,
   agents: readonly SessionAgentFact[],
 ): Record<string, AgentColor> {
-  const visible = new Set(items.flatMap(function agent(message) {
-    return "agent" in message && message.agent ? [message.agent] : [];
-  }));
   return Object.fromEntries(agents.flatMap(function color({ id, color }) {
-    return visible.has(id) && color &&
+    return (visible === undefined || visible.has(id)) && color &&
         (color === "accent" || color === "secondary" || color.startsWith("#"))
       ? [[id, color as AgentColor]]
       : [];

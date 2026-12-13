@@ -55,6 +55,7 @@ export function transcriptPartFact(part: MappedPart, raw?: RawPart): PartFact {
         activity: activity && {
           ...activity,
           body: activityText(activity.body),
+          bodyLinks: retryAction(activity),
           child: activity.child && {
             ...activity.child,
             sessionID: activity.child.sessionID as SessionID,
@@ -82,6 +83,18 @@ export function transcriptPartFact(part: MappedPart, raw?: RawPart): PartFact {
     default:
       return { ...part };
   }
+}
+
+function retryAction(
+  activity: NonNullable<Extract<MappedPart, { kind: "external" }>["activity"]>,
+): NonNullable<NonNullable<PartFact["activity"]>["bodyLinks"]> | undefined {
+  if (activity.kindLabel !== "retry") return;
+  const last = activity.body?.at(-1);
+  if (last?.b !== "paragraph" || last.inline.length !== 1) return;
+  const link = last.inline[0];
+  if (link.i !== "link" || link.inline.length !== 1) return;
+  const label = link.inline[0];
+  if (label.i === "text") return [{ href: link.href, label: label.text }];
 }
 
 /** Legacy message mappers still serve page reads. Only native facts leave V1. */

@@ -29,6 +29,7 @@ import {
   type TranscriptIngress,
 } from "@otk/harness";
 import {
+  type AgentColor,
   compareTranscriptVersion,
   type ContentSession,
   isProgressCode,
@@ -53,9 +54,9 @@ import { encodeContractCheckpoint } from "./checkpoint.ts";
 import {
   buildMessagePage,
   enrichPageTurns,
-  pageAgentColors,
   pagePrompt,
   pageTurnBoundaries,
+  reportedAgentColors,
 } from "./message-page.ts";
 import { reportedPageRead } from "./page-read.ts";
 import {
@@ -82,9 +83,11 @@ import { inventoryReferences } from "./reads.ts";
 import { importInstanceRecords } from "./instance-storage.ts";
 import { legacyRecordStorage } from "./legacy-record-storage.ts";
 
+type HostedContextPorts = Pick<Context, "storage" | "catalogSnapshots">;
+
 export interface ContractHostOptions {
   adapterStorage?(): Storage;
-  adapter(report: ReportPort, ports: Pick<Context, "storage">): Adapter;
+  adapter(report: ReportPort, ports: HostedContextPorts): Adapter;
   registration: Pick<Registration, "kind" | "check" | "reader">;
   environment: EnvironmentView | (() => EnvironmentView | undefined);
   settings: Settings;
@@ -167,6 +170,9 @@ function wireFailure(error: unknown): unknown {
     code,
     undefined,
     publicFacts,
+    "diagnosticID" in error && typeof error.diagnosticID === "string"
+      ? error.diagnosticID
+      : undefined,
   );
 }
 
@@ -367,6 +373,7 @@ export function hostContractAdapter(
     | { key: string; capabilities: Harness["capabilities"] }
     | undefined;
   const requestPulls = new Map<string, Promise<void>>();
+  const agentColors = new Map<SessionID, AgentColorDemand>();
   let catalogRevisions = new HostedRevisions();
   const providerListeners = new Set<() => void>();
   const catalogListeners = new Set<() => void>();
@@ -415,6 +422,10 @@ export function hostContractAdapter(
       }
       bridge.status(value);
       if (value.readerSetupChanged) replaceReader();
+      if (value.state === "reconnecting") agentColors.clear();
+      if (value.changed?.includes("catalogs.session.agents")) {
+        refreshAgentColors();
+      }
       if (
         value.changed?.includes("providers") && isDeclared("providers.list") &&
         !life.signal.aborted
@@ -441,9 +452,13 @@ export function hostContractAdapter(
     },
   };
   let storage: Context["storage"];
+  let catalogSnapshots: Context["catalogSnapshots"];
   const adapter = options.adapter(report, {
     get storage() {
       return options.adapterStorage?.() ?? storage;
+    },
+    get catalogSnapshots() {
+      return catalogSnapshots;
     },
   });
 
@@ -528,6 +543,7 @@ export function hostContractAdapter(
     publication.ownerLost();
     life.abort();
     requestPulls.clear();
+    agentColors.clear();
     try {
       await bridge?.stopTranscript();
       publication.stop();
@@ -596,8 +612,10 @@ export function hostContractAdapter(
   }
 
   function changePageDemand(id: string, count: number) {
-    if (!count) bridge?.releaseViewer(id as SessionID);
-    else bridge?.acquireViewer(id as SessionID);
+    if (!count) {
+      bridge?.releaseViewer(id as SessionID);
+      agentColors.delete(id as SessionID);
+    } else bridge?.acquireViewer(id as SessionID);
     const lifetime = captures.get(id);
     if (lifetime) lifetime.retire = count === 0;
     else if (!count) publication.resetClock(id);
@@ -644,23 +662,38 @@ export function hostContractAdapter(
     };
   }
 
-  function publishPageColors(page: MessagePage) {
+  interface AgentColorDemand {
+    agents: Set<string>;
+    colors?: Map<string, AgentColor>;
+    pending?: Promise<void>;
+  }
+
+  function readAgentColors(id: SessionID, demand: AgentColorDemand): void {
     const catalog = adapter.capabilities?.["catalogs.session"]?.agents;
     if (
       !catalog || !isDeclared("catalogs.session.agents") ||
-      !page.items.some(function hasAgent(message) {
-        return "agent" in message && !!message.agent;
-      })
+      demand.pending || life.signal.aborted
     ) return;
-    const owner = epoch, signal = life.signal, id = page.sessionID;
-    void contractResult(catalog({ id: id as SessionID }, call(signal))).then(
+    const signal = life.signal;
+    demand.pending = contractResult(
+      Promise.resolve().then(function read() {
+        signal.throwIfAborted();
+        return catalog({ id }, call(signal));
+      }),
+    ).then(
       function colorsReady({ items }) {
-        if (owner !== epoch || signal.aborted || !publication.subscribed(id)) {
+        if (
+          agentColors.get(id) !== demand || signal.aborted ||
+          !publication.subscribed(id)
+        ) {
           return;
         }
-        const colors = pageAgentColors(page.items, items);
-        if (Object.keys(colors).length) {
-          publication.publish(id, { op: "agent.colors", colors });
+        demand.colors = new Map(
+          Object.entries(reportedAgentColors(undefined, items)),
+        );
+        const visible = reportedAgentColors(demand.agents, items);
+        if (Object.keys(visible).length) {
+          publication.publish(id, { op: "agent.colors", colors: visible });
         }
       },
       function colorsUnavailable(error) {
@@ -672,7 +705,41 @@ export function hostContractAdapter(
           });
         }
       },
-    );
+    ).finally(function settled() {
+      demand.pending = undefined;
+    });
+  }
+
+  function refreshAgentColors(): void {
+    for (const [id, { agents }] of agentColors) {
+      const demand = { agents };
+      agentColors.set(id, demand);
+      readAgentColors(id, demand);
+    }
+  }
+
+  function agentColor(id: SessionID, agent: string): AgentColor | undefined {
+    if (!publication.subscribed(id)) return;
+    let demand = agentColors.get(id);
+    if (!demand) agentColors.set(id, demand = { agents: new Set() });
+    demand.agents.add(agent);
+    if (!demand.colors) readAgentColors(id, demand);
+    return demand.colors?.get(agent);
+  }
+
+  function publishPageColors(page: MessagePage): void {
+    const colors = new Map<string, AgentColor>();
+    for (const message of page.items) {
+      if (!("agent" in message) || !message.agent) continue;
+      const color = agentColor(page.sessionID as SessionID, message.agent);
+      if (color) colors.set(message.agent, color);
+    }
+    if (colors.size) {
+      publication.publish(page.sessionID, {
+        op: "agent.colors",
+        colors: Object.fromEntries(colors),
+      });
+    }
   }
 
   function placeChanged(): Promise<void> {
@@ -722,6 +789,10 @@ export function hostContractAdapter(
           changeLiveDemand(id, held, childHolds);
         },
         refreshRequests,
+        agentColor,
+        readQuestions: function readQuestions(id, signal) {
+          return pullRequests(id, "question", signal);
+        },
         formsChanged: function formsChanged() {
           if (!life.signal.aborted) notify(formListeners, "forms");
         },
@@ -1353,6 +1424,16 @@ export function hostContractAdapter(
           },
         },
       }),
+      ...(catalog?.resources && declared("catalogs.session.resources") && {
+        resources: {
+          async listResources(id, signal) {
+            const { items } = await contractResult(
+              catalog.resources!({ id: id as SessionID }, call(signal)),
+            );
+            return items;
+          },
+        },
+      }),
       ...(catalog?.agents && declared("catalogs.session.agents") && {
         agents: {
           async listAgents(id, primary, signal) {
@@ -1380,6 +1461,16 @@ export function hostContractAdapter(
     placeChanged,
     storage(records) {
       storage = legacyRecordStorage(records);
+    },
+    catalogSnapshots(snapshots) {
+      catalogSnapshots = {
+        read({ directory, kind }) {
+          return snapshots.read(directory, kind);
+        },
+        save({ directory, kind, value }) {
+          snapshots.save(directory, kind, value);
+        },
+      };
     },
     get capabilities() {
       return legacyCapabilitiesFor(adapter.capabilities ?? {});

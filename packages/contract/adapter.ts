@@ -13,6 +13,7 @@ import type {
   CatalogProvenanceFact,
   CatalogProviderFact,
   DirectoryCatalogCapability,
+  DirectoryCatalogValues,
 } from "./catalogs.ts";
 import type {
   ActivityCapability,
@@ -409,10 +410,19 @@ export interface SessionAgentsResult {
   items: readonly SessionAgentFact[];
 }
 
+/** Native resource offers for this session's directory. @implementedBy adapter */
+export interface SessionResourcesResult {
+  items: NonNullable<NonNullable<DirectoryCatalogValues["resources"]>["value"]>;
+}
+
 /** Draft 9 A6 row 9. An absent list is not offered. @implementedBy adapter */
 export interface SessionCatalogCapability {
   models?(input: SessionCatalogInput, call: Call): Promise<SessionModelsResult>;
   agents?(input: SessionCatalogInput, call: Call): Promise<SessionAgentsResult>;
+  resources?(
+    input: SessionCatalogInput,
+    call: Call,
+  ): Promise<SessionResourcesResult>;
 }
 
 /** Draft 9 A6. Optional; detect each member separately. @implementedBy adapter */

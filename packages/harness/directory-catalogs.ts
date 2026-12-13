@@ -21,15 +21,16 @@ type Acquire<K extends keyof DirectoryCatalogKinds> = (
   promotion?: AbortSignal,
 ) => Promise<DirectoryCatalogKinds[K]>;
 export type SnapshotCatalogKind = "agents" | "models";
+type SnapshotValues = Pick<DirectoryCatalogKinds, SnapshotCatalogKind>;
 export interface DirectoryCatalogSnapshots {
   read<K extends SnapshotCatalogKind>(
     directory: string,
     kind: K,
-  ): DirectoryCatalogKinds[K] | undefined;
+  ): SnapshotValues[K] | undefined;
   save<K extends SnapshotCatalogKind>(
     directory: string,
     kind: K,
-    value: DirectoryCatalogKinds[K],
+    value: SnapshotValues[K],
   ): void;
 }
 const snapshotKinds = ["agents", "models"] as const;
@@ -612,7 +613,7 @@ export class DirectoryCatalogs {
       this.#snapshots.save<SnapshotCatalogKind>(
         directory,
         kind,
-        value as DirectoryCatalogKinds[SnapshotCatalogKind],
+        value as SnapshotValues[SnapshotCatalogKind],
       );
     } catch (error) {
       this.options.diagnostic?.(error);

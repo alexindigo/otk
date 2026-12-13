@@ -7,6 +7,7 @@ import type {
   ReportPort,
   SessionFact,
   SessionID,
+  SessionsLiveCapability,
 } from "@otk/contract";
 import type { HarnessCore, HarnessSink, TranscriptIngress } from "@otk/harness";
 import type { ContentClock, ContentOp, MessagePolicy } from "@otk/protocol";
@@ -24,6 +25,7 @@ export function testPublication(
 
 interface ReportingHarness {
   core: HarnessCore;
+  live?: SessionsLiveCapability;
   retainInventory?(ids: readonly SessionID[]): void;
   readReportedSession(id: SessionID, signal: AbortSignal): Promise<SessionFact>;
   readProjects(signal: AbortSignal): Promise<NativeProjectListResult>;
@@ -89,6 +91,7 @@ export function withTestReports<
     adapter.core,
     adapter.readPageFacts?.bind(adapter),
     adapter.retainInventory?.bind(adapter),
+    adapter.live,
   );
   const start = adapter.core.start;
   adapter.core.start = function startWithTestIndex(sink: HarnessSink) {

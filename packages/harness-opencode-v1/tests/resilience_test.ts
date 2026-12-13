@@ -934,6 +934,9 @@ test("held V1 reply resumes from a snapshot before buffered reconnect appends", 
     held.push("opcv1-root", ...terminals);
     record.disconnect();
     await wait(() => record.streams() === 2);
+    await record.adapter.live.hold!({ ids: ["opcv1-root" as SessionID] }, {
+      signal: new AbortController().signal,
+    });
     record.send("server.connected");
     await wait(() => reads.length > 0);
     record.send("message.part.delta", {

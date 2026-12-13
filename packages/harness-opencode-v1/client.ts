@@ -70,6 +70,8 @@ function effectFailure(error: unknown, dispatched: boolean): ContractFailure {
   return {
     code: known ? error.code : `native.${outcome}`,
     outcome,
+    ...(error instanceof OperationFailure &&
+      { diagnosticID: error.diagnosticID }),
     text: known
       ? error.facts?.reason ?? error.message
       : "The native action could not be completed.",

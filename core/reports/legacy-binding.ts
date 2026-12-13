@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ReportPort, SessionID } from "@otk/contract";
+import type {
+  ReportPort,
+  SessionID,
+  SessionsLiveCapability,
+} from "@otk/contract";
 import type {
   HarnessCore,
   SessionIndexView,
@@ -81,6 +85,7 @@ export function legacyReportBinding(
     core: HarnessCore,
     readPage?: ReadNativePage,
     retainInventory?: (ids: readonly SessionID[]) => void,
+    live?: SessionsLiveCapability,
   ): void {
     const { start, stop, subscriptions } = core;
     if (readPage) {
@@ -157,6 +162,13 @@ export function legacyReportBinding(
       });
       bridge = next;
       try {
+        if (live?.hold) {
+          const scalar = new Set(sink.retainedTerminalSessions);
+          const ids = (sink.retainedSessions ?? []).filter(function body(id) {
+            return !scalar.has(id);
+          }) as SessionID[];
+          await live.hold({ ids }, { signal: new AbortController().signal });
+        }
         await start.call(core, sink);
       } catch (error) {
         if (generation === epoch) {

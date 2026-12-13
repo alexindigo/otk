@@ -27,7 +27,7 @@ export type OpencodeV1AdapterConfig = OpencodeV1Config & {
   catalogs: { concurrency: number; statconcurrency: number; pending: number };
   report: ReportPort;
   admission?: Admission;
-  context?: Pick<Context, "storage">;
+  context?: Pick<Context, "storage" | "catalogSnapshots">;
 };
 export function harnessDb(
   cfg: Pick<OpencodeV1Config, "harness">,

@@ -13,6 +13,7 @@ import type { agents } from "./agents.ts";
 import type { files } from "./files.ts";
 import type { History } from "./history.ts";
 import type { models as nativeModels } from "./models.ts";
+import type { resources } from "./resources.ts";
 import type { DirectoryCatalogs } from "./catalogs.ts";
 import { questionFact } from "./report-facts.ts";
 
@@ -21,6 +22,7 @@ type NativeReads = {
   files: ReturnType<typeof files>;
   history: History;
   models: ReturnType<typeof nativeModels>;
+  resources: ReturnType<typeof resources>;
 };
 type ModelCatalog = Awaited<ReturnType<NativeReads["models"]["listModels"]>>;
 type Catalog = ReturnType<ReturnType<DirectoryCatalogs["acquire"]>["snapshot"]>;
@@ -250,6 +252,9 @@ export function contractReads(ports: NativeReads): AdapterCapabilities {
       },
       async models({ id }, { signal }) {
         return models(await ports.models.listModels(id, signal));
+      },
+      async resources({ id }, { signal }) {
+        return { items: await ports.resources.listResources(id, signal) };
       },
     },
   };

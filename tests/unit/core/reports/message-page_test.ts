@@ -7,10 +7,10 @@ import {
   buildMessagePage,
   enrichPageTurns,
   foldCoveredCatchup,
-  pageAgentColors,
   pageHelperLinks,
   PageQuestionCut,
   pageTurnBoundaries,
+  reportedAgentColors,
 } from "../../../../core/reports/message-page.ts";
 import type { MessageFact, SessionID } from "@otk/contract";
 import { knownDerived } from "@otk/protocol";
@@ -177,14 +177,7 @@ Deno.test("reported page folds covered rows and keeps the latest real prompt", f
 
 Deno.test("reported page colors use native IDs and exclude agents not on the page", function testPageAgentColors() {
   assertEquals(
-    pageAgentColors([{
-      id: "prompt",
-      sessionID: session.id,
-      role: "user",
-      time: { created: 1 },
-      agent: "build",
-      parts: [],
-    }], [
+    reportedAgentColors(new Set(["build"]), [
       { id: "build", name: "Builder display name", color: "#aabbcc" },
       { id: "not-on-page", color: "#112233" },
     ]),

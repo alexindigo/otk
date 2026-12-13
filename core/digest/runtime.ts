@@ -10,11 +10,30 @@ import type { OwnershipMap } from "../index/ownership.ts";
 import type { IndexStore } from "../index/store.ts";
 import type { InstanceRegistry, InstanceRuntime } from "../instances.ts";
 import { DigestBridge, type DigestBridgeOptions } from "./bridge.ts";
+import { openInstanceStorage } from "./reader-storage.ts";
 
 /** Composition of a single runtime's transport and generation-bound publications. */
 export class InstanceDigest {
   readonly bridge: DigestBridge;
   #index?: SessionIndexView;
+  #adapterArea?: ReturnType<typeof openInstanceStorage>;
+  #stopping?: Promise<void>;
+  readonly #provider: DigestBridgeOptions["provider"];
+  get adapterStorage() {
+    if (this.#stopping) throw new Error("Instance digest is stopped");
+    return (this.#adapterArea ??= openInstanceStorage(
+      this.descriptor.digestStatePath,
+      this.#provider,
+    )).storage;
+  }
+
+  /** The runtime calls this after joining every adapter resource. */
+  stop(): Promise<void> {
+    return this.#stopping ??= this.bridge.stop().finally(() => {
+      this.#adapterArea?.close();
+      this.#adapterArea = undefined;
+    });
+  }
   constructor(
     readonly descriptor: {
       readonly id: string;
@@ -34,6 +53,7 @@ export class InstanceDigest {
     diagnostics?: ServingDiagnostics,
   ) {
     const instance = descriptor.id;
+    this.#provider = options.provider;
     this.bridge = new DigestBridge({
       provider: options.provider,
       native: options.native,

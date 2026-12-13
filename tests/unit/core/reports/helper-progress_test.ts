@@ -133,3 +133,33 @@ Deno.test("unavailable helper progress notifies each live parent, never a retire
   assertEquals(patched.length, 1);
   assertEquals(patched[0]?.slice(0, 2), [second, replacement]);
 });
+
+Deno.test("helper link refreshes coalesce and stopping retires every parent's publication", function testHelperStop() {
+  const parent = "parent" as SessionID;
+  const other = "other" as SessionID;
+  const child = "child" as SessionID;
+  const demand: [SessionID, boolean][] = [];
+  const updates: [SessionID, number][] = [];
+  const owner = new ReportedHelperProgress({
+    retain(id, held) {
+      demand.push([id, held]);
+    },
+    publish(link, summary) {
+      updates.push([link.parent, summary.revision]);
+    },
+  });
+  const link = { parent, child, messageID: "reply", partID: "task" };
+  owner.links(parent, [link]);
+  owner.links(parent, [link]);
+  owner.links(other, [{ ...link, parent: other }]);
+  const running = { session: child, state: "busy" as const };
+  for (let index = 0; index < 100; index++) owner.activity(running);
+  assertEquals(demand, [[child, true]]);
+  assertEquals(updates, [[parent, 1], [other, 1]]);
+  owner.activity({ session: child, state: "ended", at: 3 });
+  assertEquals(updates, [[parent, 1], [other, 1], [parent, 2], [other, 2]]);
+  owner.clear();
+  owner.activity(running);
+  assertEquals(demand, [[child, true], [child, false]]);
+  assertEquals(updates.length, 4);
+});

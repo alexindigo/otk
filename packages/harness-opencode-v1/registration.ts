@@ -6,20 +6,23 @@ type Dependencies = ConstructorParameters<typeof OpencodeV1Adapter>;
 type V1Registration = Omit<Registration, "create"> & {
   create(context: Context): Adapter;
 };
+type ObserveDeletion = (id: string, deleted: boolean) => void;
 
 export function registration(
   settings: Omit<Dependencies[0], "report" | "context" | "admission">,
   fetcher?: Dependencies[2],
   nativeReader?: Dependencies[3],
   diagnostic?: Dependencies[4],
+  bindDeletion?: (observe: ObserveDeletion) => void,
 ): V1Registration {
   return {
     core: 1,
     kind: "opencode-v1",
     displayName: "OpenCode",
     sessionCodes: { mint: "opcv1", accept: ["opcv1"] },
+    reader: "opencode-v1",
     create(context: Context): Adapter {
-      return new OpencodeV1Adapter(
+      const backend = new OpencodeV1Adapter(
         {
           ...settings,
           report: context.report,
@@ -30,7 +33,12 @@ export function registration(
         fetcher,
         nativeReader,
         diagnostic,
-      ).contract();
+      );
+      bindDeletion?.(function observeNativeDeletion(id, deleted) {
+        if (deleted) backend.retireSession(id);
+        else backend.restoreSession(id);
+      });
+      return backend.contract();
     },
   };
 }

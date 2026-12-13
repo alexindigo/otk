@@ -38,12 +38,17 @@ export function transcriptChange(
       return {
         clocks: [{ message: event.messageID, lastOutput: event.lastOutput }],
       };
+    case "stream.reconcile":
+      return { metadataIncomplete: true };
     case "part.upsert": {
       const raw = native?.[0];
       const part = transcriptPartFact(event.part, raw);
       const message = event.messageID;
       return {
         upsert: { parts: [{ message, part }] },
+        ...(event.lastOutput !== undefined && {
+          clocks: [{ message, lastOutput: event.lastOutput }],
+        }),
         ...((part.kind === "text" || part.kind === "reasoning") && raw &&
             raw.time?.start === undefined && raw.text !== undefined
           ? {

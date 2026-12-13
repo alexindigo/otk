@@ -311,8 +311,16 @@ export interface ExternalActivityFact {
   tokenRange?: { from: number; to: number };
   parameters?: ActivityParameterFact[];
   body?: string;
+  /** Separate native action links shown after the body. */
+  bodyLinks?: ActivityBodyLinkFact[];
   child?: ChildFact;
   icon?: { name: string; label?: string };
+}
+
+/** A labelled link independent of raw body markup. @implementedBy adapter */
+export interface ActivityBodyLinkFact {
+  href: string;
+  label: string;
 }
 
 /** Design section 3: link to a native child. @implementedBy adapter */
@@ -505,6 +513,8 @@ export interface PromptPartFact {
  * @implementedBy adapter
  */
 export interface SessionStateFact {
+  /** Structured diagnostic state on the same timeline as transcript updates. */
+  failure?: SessionFailureFact;
   selection?: SelectionFact;
   revert?: RevertFact;
   /** Named removals; omitted values otherwise keep their current state. */

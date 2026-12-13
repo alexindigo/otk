@@ -140,6 +140,10 @@ export interface TranscriptReport {
   state?: SessionStateFact;
   invalid?: TranscriptInvalid;
   clocks?: TranscriptClockFact[];
+  /** Native reply timing or interactive step coverage changed outside this cut. */
+  metadataIncomplete?: true;
+  /** Native bodies changed even though their full values are not available. */
+  changed?: string[];
   /** A native change arrived without an authoritative append base. */
   repair?: TranscriptPartKey[];
   delivered?: DeliveryFact[];

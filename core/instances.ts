@@ -351,7 +351,7 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
         }
       }
       try {
-        await this.digest?.bridge.stop();
+        await this.digest?.stop();
       } catch (error) {
         errors.add(error);
       }

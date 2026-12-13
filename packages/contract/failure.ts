@@ -8,6 +8,8 @@ export interface ContractFailure {
   outcome: FailureOutcome;
   code: FailureCode;
   text: string;
+  /** Correlates this refusal with a retained diagnostic, when there is one. */
+  diagnosticID?: string;
   retry?: boolean;
   facts?: Readonly<Record<string, unknown>>;
 }

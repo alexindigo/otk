@@ -103,7 +103,8 @@ export function recordReference<T extends ContextMessage>(message: T): T {
   for (const [index, part] of message.parts.entries()) {
     const copy = loaded.parts[index];
     if (part.kind === "external" && copy.kind === "external") {
-      const text = activityText(part.activity?.body);
+      const text = activityText(part.activity?.body) ??
+        retainedRetryBody(part);
       const body = copy.activity?.body;
       if (text !== undefined && body) activityBodies.set(body, text);
     }
@@ -112,6 +113,24 @@ export function recordReference<T extends ContextMessage>(message: T): T {
     loaded,
     (path) => sourceRef({ origin: "record", id: message.id, path }),
   );
+}
+
+function retainedRetryBody(
+  part: Extract<ContextMessage["parts"][number], { kind: "external" }>,
+): string | undefined {
+  if (part.activity?.kindLabel !== "retry" || !part.source?.payload) return;
+  try {
+    const { data } = JSON.parse(part.source.payload);
+    return eventBody(data?.message, data?.action?.message);
+  } catch {
+    return undefined;
+  }
+}
+
+function eventBody(message: unknown, action: unknown): string {
+  return [message, action].filter(function text(value) {
+    return typeof value === "string" && value !== "";
+  }).join("\n\n");
 }
 export function nativeSource(
   kind: string,
@@ -380,10 +399,7 @@ export function eventRecord(
   const action = data.action && typeof data.action === "object"
     ? data.action as Record<string, unknown>
     : undefined;
-  const body = [
-    typeof data.message === "string" ? data.message : "",
-    action && typeof action.message === "string" ? action.message : "",
-  ].filter(Boolean).join("\n\n");
+  const body = eventBody(data.message, action?.message);
   const parameters = Object.entries(data).filter(([key]) => key !== "sessionID")
     .map(([key, value]) => ({
       key,
