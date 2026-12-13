@@ -711,6 +711,13 @@ async function compose(
       readOutcomes: function readOutcomes(input, call) {
         return backend.liveOutcomes(input, call);
       },
+      readRepair: function readRepair(id, message, signal) {
+        return backend.readReportedMessage(id, message, signal);
+      },
+      agentColor: function agentColor(id, agent) {
+        return backend.reportedAgentColor(id, agent);
+      },
+      recoveryPolicy: cfg.messages,
     });
     const backend = new OpencodeV1Adapter(
       {

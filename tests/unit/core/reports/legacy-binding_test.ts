@@ -2,6 +2,7 @@
 import { assertEquals } from "@std/assert";
 import type { SessionID } from "@otk/contract";
 import type { HarnessCore, HarnessSink } from "@otk/harness";
+import type { ContentOp } from "@otk/protocol";
 import { IndexStore } from "../../../../core/index/store.ts";
 import { legacyReportBinding } from "../../../../core/reports/legacy-binding.ts";
 import { reportedReads } from "../../../../core/reports/reads.ts";
@@ -84,4 +85,59 @@ Deno.test("legacy report ports bind to their start sink and retire with that sta
   await outer.start(sink);
   assertEquals(index.getMetadata(id)?.title, "Untitled session");
   await outer.stop();
+});
+
+Deno.test("the legacy report host delivers transcript operations to the start sink", async function testLiveTranscript() {
+  const publication = new TranscriptPublication({
+    replayops: 16,
+    replaybytes: 30000,
+  });
+  const binding = legacyReportBinding({
+    publication,
+    now: () => 0,
+    diagnostic: () => {},
+  });
+  const id = "tstv1-live" as SessionID;
+  const ops: ContentOp[] = [];
+  const core = {
+    start() {
+      publication.subscriptions(id, 1);
+      const { stream } = binding.report.open({});
+      binding.report.transcript({
+        stream,
+        session: id,
+        upsert: {
+          messages: [{
+            id: "prompt",
+            role: "user",
+            time: { created: 10 },
+            parts: [{ id: "prompt-text", kind: "text", text: "hello" }],
+          }],
+        },
+      });
+      return Promise.resolve();
+    },
+    stop() {
+      return Promise.resolve();
+    },
+  } as unknown as HarnessCore;
+  binding.bind(core);
+  await core.start({
+    index: new IndexStore(),
+    connection() {},
+    indexReset() {},
+    indexUpsert() {},
+    indexRemove() {},
+    bootstrapComplete() {},
+    content(session, op) {
+      assertEquals(session, id);
+      ops.push(op);
+    },
+    invalidate() {},
+  });
+  try {
+    assertEquals(ops.map((op) => op.op), ["message.upsert"]);
+  } finally {
+    await core.stop();
+  }
 });

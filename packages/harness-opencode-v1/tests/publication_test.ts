@@ -9,8 +9,6 @@ Deno.test("connection publication ports permanently drop every publication after
     packet: () => calls.push("reset"),
     session: () => calls.push("upsert"),
     content: () => calls.push("content"),
-    heldContent: () => calls.push("held content"),
-    heldRepair: () => calls.push("held repair"),
     invalidate: () => calls.push("invalidated"),
   };
   const report: ReportPort = {
@@ -19,7 +17,7 @@ Deno.test("connection publication ports permanently drop every publication after
     status: () => calls.push("status"),
     sessions: () => calls.push("sessions"),
     requests() {},
-    transcript() {},
+    transcript: () => calls.push("transcript"),
     projects() {},
   };
   function activeStream() {

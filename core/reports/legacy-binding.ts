@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ReportPort } from "@otk/contract";
-import type { HarnessCore, SessionIndexView } from "@otk/harness";
+import type { ReportPort, SessionID } from "@otk/contract";
+import type {
+  HarnessCore,
+  SessionIndexView,
+  TranscriptIngress,
+} from "@otk/harness";
 import {
   createReportBridge,
   type ReportBridge,
@@ -26,9 +30,14 @@ function boundStream<T extends { stream: string }>(
 
 /** Holds a legacy instance's report port before its own scoped start sink exists. */
 export function legacyReportBinding(
-  options: Omit<ReportBridgeOptions, "sink" | "startGeneration"> & {
-    publication: PagePublication;
-  },
+  options:
+    & Omit<ReportBridgeOptions, "sink" | "startGeneration" | "publication">
+    & {
+      publication:
+        & ReportBridgeOptions["publication"]
+        & PagePublication
+        & Pick<TranscriptIngress, "bind" | "ownerLost" | "stop">;
+    },
 ) {
   let bridge: ReportBridge | undefined;
   let worker: SessionIndexView | undefined;
@@ -109,6 +118,9 @@ export function legacyReportBinding(
       const epoch = ++generation;
       pageSink = sink;
       worker = sink.index;
+      options.publication.bind(function deliver(id, op, clock) {
+        if (epoch === generation) sink.content(id, op, clock);
+      });
       const next = createReportBridge({
         ...options,
         legacyPackets: true,
@@ -132,8 +144,11 @@ export function legacyReportBinding(
     core.stop = function stopReporting() {
       if (stopping) return stopping;
       const owner = bridge;
+      options.publication.ownerLost();
       stopping = stop.call(core).finally(async function stopped() {
         await owner?.stopTranscript();
+        options.publication.stop();
+        options.publication.resetClock();
         owner?.dispose();
         bridge = undefined;
         worker = undefined;
@@ -142,11 +157,9 @@ export function legacyReportBinding(
       });
       return stopping;
     };
-    core.subscriptions = function reportDemand(id, count) {
-      if (!count) {
-        bridge?.releaseViewer(id as import("@otk/contract").SessionID);
-      }
-      subscriptions?.call(core, id, count);
+    core.subscriptions = function reportSubscriptions(id, count, resumed) {
+      if (!count) bridge?.releaseViewer(id as SessionID);
+      subscriptions?.call(core, id, count, resumed);
     };
     publishReads(core);
   }

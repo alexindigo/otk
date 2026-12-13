@@ -269,6 +269,7 @@ export interface PartFact {
   failure?: ContractFailure;
   publicFailure?: PublicFailureFact;
   content?: boolean;
+  publicFailure?: PublicFailureFact;
   revision?: string;
   ext?: FactExtension;
 }
@@ -497,6 +498,8 @@ export interface PromptPartFact {
   size?: number;
   sidecarID?: string;
   mention?: { start: number; end: number; text: string };
+  /** Start-only range: without `range`, read from this line to the end. */
+  from?: number;
 }
 
 /** Design section 2.3: only supplied state fields replace their values.

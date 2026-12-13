@@ -27,6 +27,12 @@ interface ReportingHarness {
   readReportedSession(id: SessionID, signal: AbortSignal): Promise<SessionFact>;
   readProjects(signal: AbortSignal): Promise<NativeProjectListResult>;
   readPageFacts?: import("../../core/reports/page-read.ts").ReadNativePage;
+  readReportedMessage?: NonNullable<
+    Parameters<typeof legacyReportBinding>[0]["readRepair"]
+  >;
+  reportedAgentColor?: NonNullable<
+    Parameters<typeof legacyReportBinding>[0]["agentColor"]
+  >;
   liveOutcomes?: NonNullable<
     Parameters<typeof legacyReportBinding>[0]["readOutcomes"]
   >;
@@ -43,7 +49,7 @@ export function withTestReports<
     publication: TranscriptIngress,
     ...options: Args
   ) => T,
-  config: Omit<NoInfer<Config>, "report">,
+  config: Omit<NoInfer<Config>, "report"> & { messages?: MessagePolicy },
   publication: TranscriptIngress,
   ...options: Args
 ): T {
@@ -60,6 +66,14 @@ export function withTestReports<
     readOutcomes: function readOutcomes(input, call) {
       return adapter.liveOutcomes?.(input, call) ??
         Promise.resolve({ items: [] });
+    },
+    readRepair: function readRepair(id, message, signal) {
+      return adapter.readReportedMessage?.(id, message, signal) ??
+        Promise.resolve(undefined);
+    },
+    recoveryPolicy: config.messages,
+    agentColor: function agentColor(id, agent) {
+      return adapter.reportedAgentColor?.(id, agent);
     },
   });
   const adapter = new create(

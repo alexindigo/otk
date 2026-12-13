@@ -403,6 +403,38 @@ for (const kind of ["text", "reasoning"] as const) {
   });
 }
 
+Deno.test("a reconnect snapshot publishes the full body of a terminal reply", function testTerminalSnapshotBody() {
+  const { bridge, publication, ops, stream } = liveFixture();
+  publication.subscriptions(session, 1);
+  try {
+    bridge.status({ state: "reconnecting" });
+    bridge.close({ stream });
+    const { stream: next } = bridge.open({});
+    bridge.transcript({
+      session,
+      stream: next,
+      snapshot: {
+        messages: [{
+          id: "settled",
+          role: "assistant",
+          terminal: true,
+          time: { created: 1, completed: 2 },
+          parts: [{ id: "text", kind: "text", text: "No trailing newline" }],
+        }],
+      },
+    });
+    const op = ops.findLast(function terminal(event) {
+      return event.op === "message.upsert" && event.message.id === "settled";
+    });
+    assert(op?.op === "message.upsert");
+    const [part] = op.message.parts;
+    assert(part.kind === "text");
+    assertEquals(part.blocks, markdown("No trailing newline"));
+  } finally {
+    publication.stop();
+  }
+});
+
 Deno.test("V2 live terminal text replaces deltas, preserving stable part identity", function testCanonicalEnd() {
   const { bridge, publication, ops, stream } = liveFixture();
   const scope = { session, stream };

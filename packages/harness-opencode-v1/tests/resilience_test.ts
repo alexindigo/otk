@@ -59,6 +59,7 @@ async function recording(
   recoverypending?: number,
   diagnostic = diagnosticsLog("info"),
   replaybytes?: number,
+  retainedSessions: readonly string[] = [],
 ) {
   const settings = cfg();
   if (recoverypending !== undefined) {
@@ -126,6 +127,7 @@ async function recording(
   adapter.core.subscriptions("opcv1-root", 1);
   await adapter.core.start({
     index,
+    retainedSessions,
     connection: (state) => connections.push(state),
     indexReset: (entries) => {
       index.reset(entries);
@@ -879,6 +881,71 @@ test("retained reconnect source reconciles missed bytes at terminal authority", 
     );
     assertEquals(record.buffers.size, 0);
   } finally {
+    await record.adapter.core.stop();
+  }
+});
+
+test("held V1 reply resumes from a snapshot before buffered reconnect appends", async function testHeldReconnectSnapshot() {
+  const held: string[] = [];
+  const reads: string[] = [];
+  const part = {
+    id: "text",
+    messageID: "msg_live",
+    sessionID: "root",
+    type: "text",
+    time: { start: 2 },
+  };
+  const cut = "Before reconnect\n";
+  const suffix = "After reconnect\n";
+  const snapshot = Promise.withResolvers<Response>();
+  const record = await recording(
+    (url) => {
+      if (!url.pathname.endsWith("/message")) return;
+      reads.push(url.pathname);
+      return snapshot.promise;
+    },
+    undefined,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    held,
+  );
+  try {
+    record.send("message.updated", { info: info() });
+    record.send("message.part.updated", { part: { ...part, text: cut } });
+    await record.drain();
+    assertEquals(
+      record.buffers.source(part.id, "opcv1-root", part.messageID),
+      cut,
+    );
+    held.push("opcv1-root");
+    record.disconnect();
+    await wait(() => record.streams() === 2);
+    record.send("server.connected");
+    await wait(() => reads.length > 0);
+    record.send("message.part.delta", {
+      ...part,
+      partID: part.id,
+      field: "text",
+      delta: suffix,
+    });
+    snapshot.resolve(
+      Response.json([{ info: info(), parts: [{ ...part, text: cut }] }]),
+    );
+    await record.drain();
+    assertEquals(reads, ["/session/root/message"]);
+    assertEquals(
+      record.buffers.source(part.id, "opcv1-root", part.messageID),
+      cut + suffix,
+    );
+    await wait(() =>
+      record.ops.some(({ op }) =>
+        op.op === "part.blocks" && JSON.stringify(op).includes(suffix.trim())
+      )
+    );
+  } finally {
+    snapshot.resolve(Response.json([]));
     await record.adapter.core.stop();
   }
 });

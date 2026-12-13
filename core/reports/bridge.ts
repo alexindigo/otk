@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { markdown } from "@otk/content";
-import { omitUndefined } from "./capability-data.ts";
+import { historyEntry, omitUndefined } from "./capability-data.ts";
 import type {
   ActivityFact,
   Call,
@@ -118,6 +118,10 @@ export interface ReportBridgeOptions {
   formsChanged?(): void;
   readQuestions?(id: SessionID, signal?: AbortSignal): Promise<void>;
   readProjects?(signal: AbortSignal): Promise<NativeProjectListResult>;
+  agentColor?(
+    id: SessionID,
+    agent: string,
+  ): import("@otk/protocol").AgentColor | undefined;
   holdChild?(id: SessionID, held: boolean): void;
   readRepair?(
     session: SessionID,
@@ -804,6 +808,7 @@ function retireLivePermission(
 type MessageOrder = Pick<Message, "id" | "time" | "sourceOrder">;
 interface KnownMessage extends Omit<MessageOrder, "time"> {
   time?: MessageOrder["time"];
+  role?: string;
   parts: Set<string>;
   revision?: string;
   revisions?: Map<string, string>;
@@ -875,6 +880,7 @@ export function createReportBridge(
     readQuestions,
     readProjects,
     readRepair,
+    agentColor,
     recoveryPolicy,
     holdChild,
     readOutcomes,
@@ -1697,6 +1703,10 @@ export function createReportBridge(
       fact.revision === known.get(fact.id)?.revision
     ) return false;
     const message = messageFactToMessage(session, fact);
+    if (message.role !== "context" && message.agent !== undefined) {
+      const color = agentColor?.(session, message.agent);
+      if (color !== undefined) message.agentColor = color;
+    }
     const terminal = isAssistantTerminal(message);
     if (message.role === "assistant") {
       if (
@@ -1718,14 +1728,12 @@ export function createReportBridge(
           view.parts.delete(id);
         }
       }
-      message.parts[i] = withLiveHelper(track(
-        session,
-        view,
-        fact.id,
-        fact.parts[i],
-        message.parts[i],
-        mode,
-      ));
+      const part = message.parts[i];
+      message.parts[i] = withLiveHelper(
+        message.role === "assistant"
+          ? track(session, view, fact.id, fact.parts[i], part, mode)
+          : part,
+      );
     }
     if (
       fact.time.firstOutput !== undefined || fact.time.lastOutput !== undefined
@@ -1770,6 +1778,7 @@ export function createReportBridge(
     for (const part of message.parts) parts.add(part.id);
     known.set(message.id, {
       id: message.id,
+      role: message.role,
       time: message.time,
       sourceOrder: message.sourceOrder,
       parts,
@@ -1817,6 +1826,11 @@ export function createReportBridge(
     helpers.confirm(input.session);
   }
   function transcriptChanges(input: TranscriptReport, view: Transcript): void {
+    const finalParts = new Set(
+      input.final?.map(function finalPart({ key: part }) {
+        return key(part.message, part.part);
+      }),
+    );
     for (const fact of input.upsert?.messages ?? []) {
       publishMessage(input.session, fact, view);
     }
@@ -1826,18 +1840,20 @@ export function createReportBridge(
         part.revision !== undefined &&
         part.revision === previous?.revisions?.get(part.id)
       ) continue;
-      const projected = track(
-        input.session,
-        view,
-        message,
-        part,
-        partFactToPart(part, undefined, now()),
-      );
-      publishTranscript(input.session, {
-        op: "part.upsert",
-        messageID: message,
-        part: withLiveHelper(projected),
-      });
+      const body = partFactToPart(part, previous?.role, now());
+      const projected =
+        previous?.role === "user" || previous?.role === "context"
+          ? body
+          : track(input.session, view, message, part, body);
+      // The complete fact supplies identity to the final edge. Publish only
+      // the canonical replacement when both are reported in one packet.
+      if (!finalParts.has(key(message, part.id))) {
+        publishTranscript(input.session, {
+          op: "part.upsert",
+          messageID: message,
+          part: withLiveHelper(projected),
+        });
+      }
       liveHelperLinks(
         input.session,
         message,
@@ -2059,14 +2075,14 @@ export function createReportBridge(
         publication.publish(
           session,
           {
-            messageIDs: [],
-            files: [],
-            ...next,
             op: "session.revert",
-          } as Extract<
-            ContentOp,
-            { op: "session.revert" }
-          >,
+            ...(next?.boundaryID === undefined
+              ? {}
+              : { boundaryID: next.boundaryID }),
+            messageIDs: next?.messageIDs ?? [],
+            files: next?.files ?? [],
+            ...(next?.prompt ? { prompt: historyEntry(next.prompt) } : {}),
+          },
         );
       }
     }
