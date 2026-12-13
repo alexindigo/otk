@@ -1817,6 +1817,9 @@ export function createReportBridge(
     }
     publication.release(session);
     view.parts.clear();
+    // The snapshot starts a new native generation: retire the pre-outage
+    // baseline so only a page or continuation from this cut settles Latest.
+    sink.invalidate(publication.invalidate(session));
   }
 
   function recovery(id: SessionID, retry = false): MessagePage["recovering"] {
@@ -2153,6 +2156,9 @@ export function createReportBridge(
     } else if (
       invalid?.kind === "tail" || (invalid && invalid.from === undefined)
     ) {
+      if (invalid.kind === "tail" && invalid.from !== undefined) {
+        reverts.staged(session, invalid.from);
+      }
       sink.heldRepair?.(session, { kind: "revert", boundaryID: invalid.from });
     } else if (invalid?.from !== undefined) {
       sink.heldRepair?.(session, { kind: "message", messageID: invalid.from });
