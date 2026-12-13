@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type * as Contract from "@otk/contract";
 import { HarnessError } from "@otk/harness";
-import { localPromptDelivery } from "@otk/protocol";
+import { ascendingID, localPromptDelivery } from "@otk/protocol";
 import type * as Legacy from "@otk/protocol";
 
 /** G11: an unknown optional field is absent from converted data. */
@@ -21,6 +21,11 @@ export function directoryWorkspace(path: string): Contract.WorkspaceFact {
   return { kind: "directory", path };
 }
 
+/** Native prompt, command and shell submissions share the message address. */
+export function submissionCorrelation(messageID?: string): string {
+  return messageID ?? ascendingID("msg");
+}
+
 export function promptPartInput(
   part: Legacy.PromptPart,
 ): Contract.PromptPartInput {
@@ -36,7 +41,7 @@ export function commandInput(
 ): Contract.CommandsRunInput {
   return omitUndefined({
     id: input.sessionID as Contract.SessionID,
-    correlation: input.messageID ?? crypto.randomUUID(),
+    correlation: submissionCorrelation(input.messageID),
     command: input.command,
     arguments: input.arguments,
     skill: input.skill,
@@ -73,7 +78,7 @@ export function commandOption(
 export function shellInput(input: Legacy.ShellInput): Contract.ShellRunInput {
   return omitUndefined({
     id: input.sessionID as Contract.SessionID,
-    correlation: input.messageID ?? crypto.randomUUID(),
+    correlation: submissionCorrelation(input.messageID),
     command: input.command,
     selection: { agent: input.agent, model: input.model },
   });

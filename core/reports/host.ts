@@ -75,6 +75,7 @@ import {
   promptDelivery,
   promptEvidence,
   promptPartInput,
+  submissionCorrelation,
   submissionReceipt,
   withdrawReceipt,
 } from "./capability-data.ts";
@@ -247,7 +248,7 @@ function sessionWithRevert(fact: SessionFact): ContentSession {
 function promptInput(input: PromptInput): PromptSendInput {
   return omitUndefined({
     id: input.sessionID as SessionID,
-    correlation: input.messageID ?? crypto.randomUUID(),
+    correlation: submissionCorrelation(input.messageID),
     parts: input.parts.map(promptPartInput),
     mode: input.mode,
     delivery: input.delivery,
