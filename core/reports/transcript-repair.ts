@@ -10,6 +10,7 @@ type Repair = RepairKey & {
   state: RepairState;
   keyedParts?: true;
   terminal?: true;
+  deferred?: true;
   controller?: AbortController;
 };
 
@@ -35,9 +36,10 @@ export interface TranscriptRepairOptions {
 /** Repair owns only viewer work. Live reports and page reads keep their lifetimes. */
 export class TranscriptRepair {
   readonly #work = new Map<string, Repair>();
-  readonly #overflow = new Set<SessionID>();
+  readonly #overflow = new Map<SessionID, { reconciledTerminal: boolean }>();
   readonly #running = new Map<string, Promise<void>>();
   #serial = 0;
+  #scheduled = false;
 
   constructor(readonly options: TranscriptRepairOptions) {}
 
@@ -51,6 +53,30 @@ export class TranscriptRepair {
     partID: string,
     keyedParts?: true,
   ): void {
+    if (this.#request(session, messageID, partID, keyedParts)) this.#admit();
+  }
+
+  /** Coalesce reported gaps before consuming a read slot for a native burst. */
+  requestReported(session: SessionID, messageID: string, partID: string): void {
+    const work = this.#request(session, messageID, partID, true, true);
+    if (!work?.deferred || this.#scheduled) return;
+    this.#scheduled = true;
+    queueMicrotask(this.#admitReported.bind(this));
+  }
+
+  #admitReported(): void {
+    this.#scheduled = false;
+    for (const work of this.#work.values()) work.deferred = undefined;
+    this.#admit();
+  }
+
+  #request(
+    session: SessionID,
+    messageID: string,
+    partID: string,
+    keyedParts?: true,
+    deferred?: true,
+  ): Repair | undefined {
     if (!this.options.wanted(session) || this.#overflow.has(session)) return;
     const key = this.#key({ session, messageID });
     const previous = this.#work.get(key);
@@ -60,7 +86,7 @@ export class TranscriptRepair {
     for (const work of this.#work.values()) pending += work.parts.size;
     if (pending >= this.options.policy.recoverypending) {
       this.release(session);
-      this.#overflow.add(session);
+      this.#overflow.set(session, { reconciledTerminal: false });
       this.options.reconcile(session);
       return;
     }
@@ -71,16 +97,21 @@ export class TranscriptRepair {
       parts: new Set<string>(),
       state: "recovering",
       keyedParts,
+      deferred,
     };
     work.parts.add(partID);
     this.#work.set(key, work);
     this.options.publish(work, partID, work.generation, work.state);
-    this.#admit();
+    return work;
   }
 
   terminal(session: SessionID, messageID: string): void {
-    if (this.#overflow.has(session)) {
-      this.options.reconcile(session);
+    const overflow = this.#overflow.get(session);
+    if (overflow) {
+      if (!overflow.reconciledTerminal) {
+        overflow.reconciledTerminal = true;
+        this.options.reconcile(session);
+      }
       return;
     }
     const key = this.#key({ session, messageID });
@@ -151,7 +182,9 @@ export class TranscriptRepair {
   #admit(): void {
     for (const [key, work] of this.#work) {
       if (this.#running.size >= this.options.policy.recoveryconcurrency) break;
-      if (work.state !== "recovering" || this.#running.has(key)) continue;
+      if (
+        work.deferred || work.state !== "recovering" || this.#running.has(key)
+      ) continue;
       work.controller = new AbortController();
       const task = this.#read(key, work, work.controller.signal).finally(
         function settle(this: TranscriptRepair) {

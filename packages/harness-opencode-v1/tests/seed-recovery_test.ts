@@ -114,59 +114,6 @@ Deno.test("missing seed retains identities, never deltas or repeated checkpoint 
   }
 });
 
-Deno.test("checkpoint admission is adapter-wide, queued cancellation and session identities are independent", async () => {
-  const f = fixture();
-  try {
-    f.recovery.touch("a", "same", "p");
-    f.recovery.touch("b", "same", "p");
-    f.recovery.touch("c", "third", "p");
-    f.recovery.touch("d", "cancel", "p");
-    f.recovery.release("d");
-    await tick();
-    assertEquals(f.reads.map((r) => r.session), ["a", "b"]);
-    f.reads[0].result.resolve(f.snapshot("same"));
-    await tick();
-    assertEquals(f.reads.map((r) => r.session), ["a", "b", "c"]);
-    f.recovery.part("same", "p", "b");
-    assert(f.reads[1].signal.aborted);
-    f.reads[1].result.resolve(f.snapshot("same"));
-    await tick();
-    assertEquals(f.emitted.map((r) => r.session), ["a"]);
-  } finally {
-    await f.finish();
-  }
-});
-
-Deno.test("authoritative part fences a late HTTP response and a terminal read supersedes initial work", async () => {
-  const f = fixture(2);
-  try {
-    f.recovery.touch("s", "m", "p");
-    await tick();
-    f.recovery.part("m", "p", "s");
-    f.reads[0].result.resolve(f.snapshot("m"));
-    await tick();
-    assertEquals(f.emitted.length, 0);
-    f.recovery.touch("s", "m", "p");
-    await tick();
-    f.recovery.terminal("s", "m");
-    assert(f.reads[1].signal.aborted);
-    await tick();
-    assertEquals(
-      f.reads.length,
-      2,
-      "supersession joins cancelled work before a same-message checkpoint",
-    );
-    f.reads[1].result.resolve(f.snapshot("m"));
-    await tick();
-    assertEquals(f.reads.length, 3);
-    f.reads[2].result.resolve(f.snapshot("m"));
-    await tick();
-    assertEquals(f.emitted.map((e) => e.terminal), [true]);
-  } finally {
-    await f.finish();
-  }
-});
-
 Deno.test("failed checkpoint stays unavailable until an explicit retry or distinct authoritative checkpoint", async () => {
   const f = fixture();
   try {
@@ -188,35 +135,6 @@ Deno.test("failed checkpoint stays unavailable until an explicit retry or distin
     await tick();
     assertEquals(f.reads.length, 3);
     assertEquals(f.failures.length, 2);
-  } finally {
-    await f.finish();
-  }
-});
-
-Deno.test("pending fine identities collapse to one source-free scoped reconciliation marker", async () => {
-  const f = fixture(1, 2);
-  try {
-    f.recovery.touch("s", "m1", "p1");
-    f.recovery.touch("s", "m2", "p2");
-    f.recovery.touch("s", "m3", "p3");
-    for (let i = 0; i < 10000; i++) f.recovery.touch("s", `m${i}`, `p${i}`);
-    await tick();
-    assertEquals(f.reconciled, ["s"]);
-    assertEquals(f.recovery.snapshot("s"), []);
-    assert(f.recovery.scoped("s"));
-    assertEquals(f.reads.length, 0);
-    f.recovery.terminal("s");
-    f.recovery.terminal("s");
-    assertEquals(
-      f.reconciled,
-      ["s", "s"],
-      "one terminal reconciliation replaces lost fine checkpoints",
-    );
-    f.recovery.release("s");
-    assert(!f.recovery.scoped("s"));
-    f.recovery.touch("s", "fresh", "p");
-    await tick();
-    assertEquals(f.reads.length, 1);
   } finally {
     await f.finish();
   }

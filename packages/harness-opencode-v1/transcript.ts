@@ -318,17 +318,6 @@ export class Transcript {
   releaseView(id: string): void {
     this.#retire(id, this.options.publication?.replay.retireView(id));
   }
-  retainArchiveWitness(id: string, messageIDs: readonly string[]) {
-    ids.decode(id);
-    const publication = this.#projection();
-    const witness = publication.replay.retainWitness(id, messageIDs);
-    return {
-      ...witness,
-      release: () => {
-        if (witness.release() && !publication.subscribed(id)) this.release(id);
-      },
-    };
-  }
   invalidate(id?: string): void {
     this.#retire(id);
     const value = this.options.publication?.invalidate(id);

@@ -669,8 +669,6 @@ export class OpencodeV1Adapter implements Harness {
         stop: () => this.#stop(),
         subscriptions: (id, count, resumed) =>
           this.#subscriptions(id, count, resumed),
-        resumeTranscript: (id, from) =>
-          this.publication?.replay.since(id, from),
       },
       this.#transcript,
       listSessions,
@@ -680,49 +678,7 @@ export class OpencodeV1Adapter implements Harness {
       await this.#errors.retryHistory(id);
       return await listMessages(id, input, signal);
     };
-    this.core.hydrate = async (
-      wanted,
-      signal = new AbortController().signal,
-    ) => {
-      const remaining = new Set(wanted);
-      const done = new Set<string>();
-      while (remaining.size) {
-        signal.throwIfAborted();
-        const keys = [...remaining].filter((id) => !done.has(id));
-        remaining.clear();
-        if (!keys.length) break;
-        const missing = keys.filter((id) => !this.#hydrated.has(id));
-        if (missing.length && digest?.hydrate) {
-          await digest.hydrate(missing, signal);
-          signal.throwIfAborted();
-          await this.#rememberHydrated(missing, signal);
-        } else if (missing.length) {
-          for (const id of missing) {
-            const raw = await this.client.json<Session>(
-              `/session/${encodeURIComponent(ids.decode(id))}`,
-              { lane: "interactive", signal },
-            );
-            const metadata = mapIndex(raw),
-              current = this.#cache.row(id);
-            this.#sink.session(
-              current
-                ? {
-                  ...metadata,
-                  status: current.status,
-                  attention: current.attention,
-                }
-                : metadata,
-            );
-          }
-        }
-        for (const id of keys) {
-          done.add(id);
-          if (this.#cache.row(id)) this.#hydrated.add(id);
-          const parent = this.#cache.row(id)?.parentID;
-          if (parent && !done.has(parent)) remaining.add(parent);
-        }
-      }
-    };
+    this.core.hydrate = this.#hydrate.bind(this);
     this.creation = sessionCreation(this.client);
     const registry = new CapabilityRegistry();
     const launch: Launch = (...args) => this.#launch(...args);
@@ -952,16 +908,6 @@ export class OpencodeV1Adapter implements Harness {
         return usageFacts(await readUsage(id, turnID, signal));
       },
     };
-    const replay = this.publication?.replay;
-    if (replay) {
-      registry.register("usage", {
-        async getUsage(id, turnID, signal = new AbortController().signal) {
-          const clock = replay.clock(id);
-          const version = replay.version(id);
-          return { ...await readUsage(id, turnID, signal), clock, version };
-        },
-      });
-    }
     const source = {
       getSource: async (id, ref, signal) => {
         let value: ReturnType<typeof parseSourceRef>;
@@ -1104,12 +1050,12 @@ export class OpencodeV1Adapter implements Harness {
     const nativeRevert = revert(
       this.client,
       directory,
-      (id) => this.core.getSession(id),
+      this.#transcript.session.bind(this.#transcript),
     );
     const nativeRestore = restore(
       this.client,
       directory,
-      (id) => this.core.getSession(id),
+      this.#transcript.session.bind(this.#transcript),
     );
     registry.register("revert", nativeRevert);
     registry.register("restore", nativeRestore);
@@ -1134,6 +1080,51 @@ export class OpencodeV1Adapter implements Harness {
     registry.register("projectEdit", nativeProjectEdit);
     this.capabilities = registry.capabilities;
   }
+  async #hydrate(
+    wanted: readonly string[],
+    signal = new AbortController().signal,
+  ): Promise<void> {
+    const remaining = new Set(wanted);
+    const done = new Set<string>();
+    while (remaining.size) {
+      signal.throwIfAborted();
+      const keys = [...remaining].filter(function unvisited(id) {
+        return !done.has(id);
+      });
+      remaining.clear();
+      if (!keys.length) break;
+      const missing = keys.filter((id) => !this.#hydrated.has(id));
+      if (missing.length && this.digest?.hydrate) {
+        await this.digest.hydrate(missing, signal);
+        signal.throwIfAborted();
+        await this.#rememberHydrated(missing, signal);
+      } else if (missing.length) {
+        for (const id of missing) {
+          const raw = await this.client.json<Session>(
+            `/session/${encodeURIComponent(ids.decode(id))}`,
+            { lane: "interactive", signal },
+          );
+          const metadata = mapIndex(raw), current = this.#cache.row(id);
+          this.#sink.session(
+            current
+              ? {
+                ...metadata,
+                status: current.status,
+                attention: current.attention,
+              }
+              : metadata,
+          );
+        }
+      }
+      for (const id of keys) {
+        done.add(id);
+        if (this.#cache.row(id)) this.#hydrated.add(id);
+        const parent = this.#cache.row(id)?.parentID;
+        if (parent && !done.has(parent)) remaining.add(parent);
+      }
+    }
+  }
+
   retainInventory(references: readonly SessionID[]): void {
     this.#inventoryReferences = references.filter(ids.owns);
   }
@@ -2651,7 +2642,7 @@ export class OpencodeV1Adapter implements Harness {
       // of view demand. Acquire its routing ancestry before deriving family
       // counts; placeholder entries cannot establish family membership.
       const active = [...routing];
-      await this.core.hydrate!(active, controller.signal);
+      await this.#hydrate(active, controller.signal);
       if (!this.#current(controller)) return;
       const family = function* (cache: V1SessionCache) {
         for (const id of active) {
@@ -3135,7 +3126,7 @@ export class OpencodeV1Adapter implements Harness {
       // Pending input is mandatory demand even when no view has acquired the
       // asking session. Use the same keyed routing owner as cold inventory.
       try {
-        await this.core.hydrate!([sessionID], controller.signal);
+        await this.#hydrate([sessionID], controller.signal);
       } catch (error) {
         if (!this.#current(controller)) return;
         // Unavailable routing cannot discard an authoritative received request.
@@ -3644,7 +3635,6 @@ export class OpencodeV1Adapter implements Harness {
       this.#records.remove(ids.decode(sessionID), String(p.messageID));
       this.#clocks.release(sessionID, String(p.messageID));
       this.#selectionIntents.release(ids.decode(sessionID));
-      this.publication?.replyRemoved(sessionID, String(p.messageID));
     }
     if (type === "message.part.removed") {
       this.#replyOutput.release(
@@ -3663,11 +3653,6 @@ export class OpencodeV1Adapter implements Harness {
         String(p.partID),
       );
       this.#clocks.release(sessionID, String(p.messageID));
-      this.publication?.partRemoved(
-        sessionID,
-        String(p.messageID),
-        String(p.partID),
-      );
     }
     const record = type === "message.part.updated" && raw &&
         this.#viewers.has(sessionID)

@@ -628,6 +628,14 @@ Deno.test("keyed repair publishes whole lines and keeps the raw tail until end",
     assertEquals(publication.source(key.part, session, key.message), text);
     assert(ready?.op === "stream.recovery" && ready.state === "ready");
 
+    const replacement = ops.length;
+    bridge.transcript({
+      ...scope,
+      append: [{ ...key, offset: text.length, text: "untrusted\n" }],
+    });
+    assertEquals(ops.slice(replacement), []);
+    assertEquals(publication.source(key.part, session, key.message), text);
+
     bridge.transcript({ ...scope, ended: [key] });
     const final = ops.at(-1);
     assert(final?.op === "part.upsert" && final.part.kind === "text");
@@ -635,6 +643,39 @@ Deno.test("keyed repair publishes whole lines and keeps the raw tail until end",
     assertEquals(final.part.stream, undefined);
   } finally {
     repair.resolve(point);
+    await bridge.stopTranscript();
+    publication.stop();
+  }
+});
+
+Deno.test("a live part supersedes a reported gap before its point read starts", async function testReportedGapSupersession() {
+  let reads = 0;
+  const { bridge, publication, stream } = liveFixture(function read() {
+    reads++;
+    return Promise.resolve(undefined);
+  });
+  const scope = { session, stream };
+  const key = { message: "reply", part: "text" };
+  publication.subscriptions(session, 1);
+  try {
+    bridge.transcript({ ...scope, snapshot: { messages: [] } });
+    bridge.transcript({ ...scope, repair: [key] });
+    assertEquals(bridge.recovery(session), [{
+      messageID: key.message,
+      partID: key.part,
+      generation: 1,
+      state: "recovering",
+    }]);
+    bridge.transcript({
+      ...scope,
+      upsert: {
+        parts: [{ message: key.message, part: { id: key.part, kind: "text" } }],
+      },
+    });
+    await Promise.resolve();
+    assertEquals(reads, 0);
+    assertEquals(bridge.recovery(session), []);
+  } finally {
     await bridge.stopTranscript();
     publication.stop();
   }

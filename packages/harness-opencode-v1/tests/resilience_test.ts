@@ -17,7 +17,6 @@ import { Attention } from "../attention.ts";
 import { consumeEvents } from "../events.ts";
 import { AgentColors } from "../agents.ts";
 import { Client, NativeRequestFailure } from "../client.ts";
-import { MessageRecovery } from "../recovery.ts";
 import { mapIndex } from "../map.ts";
 import { diagnosticsLog } from "../../../core/diagnostics-log.ts";
 import type { Info, Session } from "../types.ts";
@@ -474,45 +473,6 @@ test("held agent decoration never gates live headers and late colors invalidate 
   } finally {
     held.resolve(Response.json([]));
     await record.adapter.core.stop();
-  }
-});
-
-test("recovery coalesces parts within one message and cancels scheduled reads before they start", async () => {
-  let reads = 0, release!: () => void;
-  const held = new Promise<void>((resolve) => release = resolve);
-  const received: string[][] = [];
-  const recovery = new MessageRecovery({
-    concurrency: 2,
-    pending: 128,
-    wanted: () => true,
-    read: async () => {
-      reads++;
-      await held;
-      return { info: info(), parts: [] };
-    },
-    emit: (_id, _snapshot, parts) => received.push([...parts]),
-    state: () => {},
-    reconcile: () => {},
-    failed: (error) => {
-      throw error;
-    },
-  });
-  try {
-    recovery.touch("root", "cancelled", "first");
-    recovery.release("root");
-    await new Promise((resolve) => setTimeout(resolve, 75));
-    assertEquals(reads, 0);
-    recovery.touch("root", "msg_live", "first");
-    recovery.touch("root", "msg_live", "second");
-    await wait(() => reads === 1);
-    recovery.part("msg_live", "first", "root");
-    release();
-    await wait(() => received.length === 1);
-    assertEquals(received, [["second"]]);
-    assertEquals(reads, 1);
-  } finally {
-    release();
-    await recovery.stop();
   }
 });
 

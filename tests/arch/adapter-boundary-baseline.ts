@@ -544,7 +544,7 @@ export const adapterBoundaryBaseline: readonly BaselineEntry[] = [
   { path: "tests/support/native-render-ending.ts", rule: "import", count: 2 },
   { path: "tests/support/native-scale-scenario.ts", rule: "name", count: 1 },
   { path: "tests/support/native-testing.ts", rule: "import", count: 4 },
-  { path: "tests/support/native-testing.ts", rule: "name", count: 37 },
+  { path: "tests/support/native-testing.ts", rule: "name", count: 34 },
   { path: "tests/support/native.ts", rule: "name", count: 4 },
   { path: "tests/support/notices-scenario.ts", rule: "import", count: 1 },
   { path: "tests/support/notices-scenario.ts", rule: "name", count: 3 },

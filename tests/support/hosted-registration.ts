@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import type { Adapter, Context, InstanceID, Registration } from "@otk/contract";
+import type { MessagePolicy } from "@otk/protocol";
+import { IndexStore } from "../../core/index/store.ts";
+import { hostContractAdapter } from "../../core/reports/host.ts";
+import { testPublication } from "./transcript-publication.ts";
+
+/** Exercise an adapter through the production contract host in a native fixture. */
+export function hostedRegistration(
+  declared: Omit<Registration, "create"> & {
+    create(context: Context): Adapter;
+  },
+  messages: MessagePolicy,
+  publication = testPublication(messages),
+) {
+  const host = hostContractAdapter({
+    registration: declared,
+    environment: { id: "test", epoch: 1, facets: {} },
+    settings: {},
+    publication,
+    adapter(report, ports) {
+      return declared.create({
+        instanceID: "test" as InstanceID,
+        report,
+        get storage() {
+          return ports.storage;
+        },
+        get catalogSnapshots() {
+          return ports.catalogSnapshots;
+        },
+        log() {},
+      });
+    },
+    bridgeDeps: {
+      recoveryPolicy: messages,
+      now: Date.now,
+      diagnostic() {},
+    },
+  });
+  const start = host.core.start;
+  host.core.start = function startWithTestIndex(sink) {
+    if (sink.index) return start(sink);
+    const index = new IndexStore();
+    index.observe(function record(entry) {
+      sink.indexUpsert(entry);
+    });
+    return start({ ...sink, index });
+  };
+  return host;
+}

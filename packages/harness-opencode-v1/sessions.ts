@@ -91,7 +91,7 @@ export function sessions(
   directory: Directory,
   lifecycle: Pick<
     HarnessCore,
-    "kind" | "version" | "start" | "stop" | "subscriptions" | "resumeTranscript"
+    "kind" | "version" | "start" | "stop" | "subscriptions"
   >,
   transcript: Transcript,
   lists: HarnessCore["listSessions"],
@@ -109,7 +109,6 @@ export function sessions(
       ids.decode(id);
       lifecycle.subscriptions(id, count, resumed);
     },
-    resumeTranscript: lifecycle.resumeTranscript,
     identities: (ids, signal) => directory.validate(ids, signal),
     async findTaskCreateMarker(directory, marker, signal) {
       const matches = await markedSessions(
@@ -125,8 +124,6 @@ export function sessions(
     listSessions: lists,
     listMessages: (id, opts, signal) =>
       transcript.page(id, opts.before, signal, opts.publish),
-    retainArchiveWitness: (id, messageIDs) =>
-      transcript.retainArchiveWitness(id, messageIDs),
     snapshotMessages: (id, opts, signal) =>
       transcript.snapshot(id, opts.before, signal, opts.scope),
     listChildren: (id, signal) => nativeChildren(client, directory, id, signal),
