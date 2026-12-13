@@ -4,6 +4,7 @@ import {
   withTestReports,
 } from "../../../tests/support/transcript-publication.ts";
 import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
+import { DigestBridge } from "../../../core/digest/bridge.ts";
 import { assertEquals, assertRejects } from "@std/assert";
 import { OpencodeV1Adapter } from "../adapter.ts";
 import { registration } from "../registration.ts";
@@ -689,6 +690,68 @@ function hostedFixture() {
   return { adapter, ...data };
 }
 
+Deno.test("V1 hosted page publishes its bodies while native scalar metadata is held", async function testHostedPageBeforeScalars() {
+  const { settings, fetcher, reads } = fixtureData();
+  const entered = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
+  const digest = new DigestBridge({
+    provider: "opencode-v1",
+    statePath: "unused",
+    policy: settings.digest,
+    publish() {},
+  });
+  digest.admission = function admit(signal) {
+    signal.throwIfAborted();
+    return Promise.resolve(function release() {});
+  };
+  digest.read = function prefetchUnavailable(kind) {
+    assertEquals(kind, "opcv1.message.prefetch");
+    return Promise.reject(
+      new Error("Speculative reads are unavailable in this fixture"),
+    );
+  };
+  digest.transcriptMetadata = async function metadata() {
+    entered.resolve();
+    await held.promise;
+    return { prompt: { id: "m19" }, boundaries: [] };
+  };
+  const { core } = hostedRegistration(
+    registration(settings, fetcher, digest),
+    settings.messages,
+  );
+  let published: readonly string[] | undefined, settled = false;
+  const result = core.listMessages("opcv1-s", {
+    publish(page) {
+      published = page.items.map(function id(item) {
+        return item.id;
+      });
+    },
+  }).then(function completed(page) {
+    settled = true;
+    return page;
+  });
+  try {
+    await Promise.race([entered.promise, result]);
+    await waitFor(() => published, Boolean);
+    assertEquals(published?.at(-1), "m19");
+    assertEquals(settled, false);
+    assertEquals(
+      reads.filter(({ pathname }) => pathname.endsWith("/message")).length,
+      1,
+    );
+    held.resolve();
+    assertEquals((await result).prompt?.id, "m19");
+    assertEquals(
+      reads.filter(({ pathname }) => pathname.endsWith("/message")).length,
+      1,
+    );
+  } finally {
+    held.resolve();
+    await result;
+    await core.stop();
+  }
+});
+
 Deno.test("V1 contract page retains the active prompt outside the older page", async function testContractPagePrompt() {
   const { adapter } = fixture();
   const call = { signal: new AbortController().signal };
@@ -717,6 +780,75 @@ Deno.test("V1 contract page retains the active prompt outside the older page", a
   );
   assertEquals(tail.older, undefined);
   assertEquals(tail.page?.activePrompt?.messageID, "m19");
+});
+
+Deno.test("V1 scalar witnesses reuse prefetched selection until its evidence changes", async function testPrefetchedPageScalars() {
+  const settings = cfg();
+  const id = "opcv1-s" as SessionID;
+  const signal = new AbortController().signal;
+  const raw: Session = {
+    id: "s",
+    directory: "/p",
+    projectID: "p",
+    title: "S",
+    time: { created: 1, updated: 1 },
+  };
+  let bodies = 0, scalars = 0, agent = "build";
+  const reader = new Messages(
+    new Client(settings.harness, function unexpected() {
+      return Promise.reject(new Error("Unexpected HTTP request"));
+    }),
+    () => "/p",
+  );
+  reader.page = function page() {
+    bodies++;
+    return Promise.resolve({ items: [], next: "older" });
+  };
+  const transcript = new Transcript({
+    reader,
+    policy: settings.messages,
+    raw: () => Promise.resolve(raw),
+    info: (raw) => Promise.resolve(mapSession(raw)),
+    decorate: (message) => message,
+    summaries: () => ({}),
+    metadata: function metadata() {
+      scalars++;
+      return Promise.resolve({ boundaries: [], prompt: { id: "new", agent } });
+    },
+    prefetch: function prefetch() {
+      return Promise.resolve({
+        page: { items: [] },
+        metadata: { boundaries: [], prompt: { id: "new", agent } },
+      });
+    },
+  });
+  try {
+    const first = await transcript.readPageFacts(id, undefined, signal);
+    await transcript.readPageScalars(
+      { id, witness: first.scalarWitness! },
+      signal,
+    );
+    const hit = await transcript.readPageFacts(id, first.older, signal);
+    const cached = await transcript.readPageScalars({
+      id,
+      witness: hit.scalarWitness!,
+    }, signal);
+    assertEquals(cached.page?.activePrompt?.agent, "build");
+    assertEquals([bodies, scalars], [1, 1]);
+
+    const changed = await transcript.readPageFacts(id, first.older, signal);
+    agent = "review";
+    transcript.changed(id);
+    assertEquals(changed.page?.activePrompt?.agent, "build");
+    const refreshed = await transcript.readPageScalars({
+      id,
+      witness: changed.scalarWitness!,
+    }, signal);
+    assertEquals(refreshed.page?.activePrompt?.agent, "review");
+    assertEquals([bodies, scalars], [1, 2]);
+  } finally {
+    transcript.release();
+  }
 });
 
 Deno.test("transcript pages retain exact native continuation and reuse initial session metadata", async () => {

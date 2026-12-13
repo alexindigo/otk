@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { HarnessCore, TranscriptIngress } from "@otk/harness";
 import { HarnessError, readTranscriptPage } from "@otk/harness";
-import type { MessagesListResult, SessionFact, SessionID } from "@otk/contract";
+import type {
+  MessagesListResult,
+  MessagesScalarsInput,
+  MessagesScalarsResult,
+  SessionFact,
+  SessionID,
+} from "@otk/contract";
 import {
   compareTranscriptVersion,
   type ContentSession,
@@ -43,6 +49,10 @@ interface PageReadOptions {
   publication: PagePublication;
   bridge(): ReportBridge | undefined;
   read: ReadNativePage;
+  scalars?(
+    input: MessagesScalarsInput,
+    signal?: AbortSignal,
+  ): Promise<MessagesScalarsResult>;
   session?(id: string, signal?: AbortSignal): Promise<ContentSession>;
   presentSession?(fact: SessionFact): ContentSession;
   borrow?(id: string): () => void;
@@ -154,7 +164,17 @@ export function reportedPageRead(
             }
             opts.publish?.(page);
             options.colors?.(page);
-            return enrichPageTurns(page, options.summaries?.(id) ?? {});
+            let result = page;
+            if (native.scalarWitness !== undefined && options.scalars) {
+              assertCurrentCapture();
+              const { page: facts } = await options.scalars(
+                { id: key, witness: native.scalarWitness },
+                signal,
+              );
+              assertCurrentCapture();
+              if (facts) result = applyPageScalars(page, facts, questions);
+            }
+            return enrichPageTurns(result, options.summaries?.(id) ?? {});
           } finally {
             capture.release();
           }
@@ -163,5 +183,22 @@ export function reportedPageRead(
         }
       },
     );
+  };
+}
+
+function applyPageScalars(
+  { prompt, turns, questionTurns, ...page }: MessagePage,
+  facts: NonNullable<MessagesScalarsResult["page"]>,
+  questions: PageQuestionCut,
+): MessagePage {
+  return {
+    ...page,
+    ...omitUndefined({
+      prompt: activePagePrompt(facts) ?? prompt,
+      turns: { ...turns, ...pageReplyRanges(facts) },
+      questionTurns: facts.questionSteps === undefined
+        ? questionTurns
+        : questions.turns(page.items, facts.questionSteps),
+    }),
   };
 }

@@ -40,15 +40,18 @@ export class PageQuestionCut {
     this.#steps.set(message.id, this.reported(message));
   }
 
-  turns(items: readonly Message[]): MessagePage["questionTurns"] {
-    if (this.native?.length) {
+  turns(
+    items: readonly Message[],
+    native = this.native,
+  ): MessagePage["questionTurns"] {
+    if (native?.length) {
       const visible = new Set(items.map(function id(item) {
         return item.id;
       }));
-      const nativeIDs = new Set(this.native.map(function id(step) {
+      const nativeIDs = new Set(native.map(function id(step) {
         return step.messageID;
       }));
-      const retained = this.native.flatMap((step) => {
+      const retained = native.flatMap((step) => {
         if (!this.#steps.has(step.messageID)) return [step];
         if (!visible.has(step.messageID)) return [];
         if (!this.#replaced.has(step.messageID)) return [step];

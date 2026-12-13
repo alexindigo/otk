@@ -206,6 +206,8 @@ export class OpencodeV1Adapter implements Harness {
     get: async ({ id, messageID }, { signal }) => ({
       message: await this.readReportedMessage(id, messageID, signal),
     }),
+    scalars: (input, { signal }) =>
+      this.#transcript.readPageScalars(input, signal),
   };
   readonly capabilities: Readonly<Capabilities>;
   readonly warmSelectedModels?: Harness["warmSelectedModels"];

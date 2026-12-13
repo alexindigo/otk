@@ -136,6 +136,8 @@ export interface MessagesListResult {
   items: readonly MessageFact[];
   older?: string;
   page?: MessagePageFacts;
+  /** Opaque witness for the optional scalar read of this body page. */
+  scalarWitness?: string;
 }
 
 /** Native evidence acquired with a page, including records outside the body page. @implementedBy adapter */
@@ -165,10 +167,25 @@ export interface MessagesGetResult {
   message?: MessageFact;
 }
 
+/** Draft 9 A5. @implementedBy otk */
+export interface MessagesScalarsInput {
+  id: SessionID;
+  witness: string;
+}
+
+/** Draft 9 A5. Native scalar evidence for an acquired body page. @implementedBy adapter */
+export interface MessagesScalarsResult {
+  page?: MessagePageFacts;
+}
+
 /** Draft 9 A5. @implementedBy adapter */
 export interface MessageReads {
   list(input: MessagesListInput, call: Call): Promise<MessagesListResult>;
   get?(input: MessagesGetInput, call: Call): Promise<MessagesGetResult>;
+  scalars?(
+    input: MessagesScalarsInput,
+    call: Call,
+  ): Promise<MessagesScalarsResult>;
 }
 
 /** Draft 9 A6 row 1. @implementedBy otk */

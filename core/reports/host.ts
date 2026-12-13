@@ -1083,6 +1083,13 @@ export function hostContractAdapter(
           adapter.messages.list(omitUndefined({ id, before }), call(signal)),
         );
       },
+      scalars: adapter.messages.scalars &&
+        function scalars(input, signal) {
+          const context = call(signal);
+          return read("messages.scalars", input, context, function fallback() {
+            return contractResult(adapter.messages.scalars!(input, context));
+          });
+        },
       borrow: borrowPage,
       colors: publishPageColors,
       summaries: function summaries(id) {

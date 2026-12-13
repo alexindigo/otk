@@ -165,6 +165,7 @@ function fixture(
   reads?: {
     session?: Adapter["sessions"]["get"];
     message?: Adapter["messages"]["get"];
+    scalars?: Adapter["messages"]["scalars"];
   },
   reader?: Parameters<typeof hostContractAdapter>[0]["reader"],
   digest?: Parameters<typeof hostContractAdapter>[0]["digest"],
@@ -259,6 +260,7 @@ function fixture(
       },
       messages: {
         get: reads?.message,
+        scalars: reads?.scalars,
         async list(input, call) {
           calls.push(["messages", input]);
           if (beforeMessages) await beforeMessages();
@@ -3267,6 +3269,139 @@ Deno.test("host treats absent checks as present but refuses missing and unknown 
           message: "Proof missing",
         }]]),
     ]);
+  }
+});
+
+Deno.test("host publishes page bodies before the scalar witness resolves", async function testPageScalarWitness() {
+  const held = Promise.withResolvers<void>();
+  const published = Promise.withResolvers<void>();
+  const order: string[] = [];
+  const boundary = {
+    turnID: "outside",
+    firstID: "previous-reply",
+    lastID: "reply",
+    complete: true,
+  };
+  const { harness, sink } = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    function list() {
+      order.push("list");
+      return Promise.resolve({
+        items: [{
+          id: "reply",
+          role: "assistant",
+          replyTo: "outside",
+          time: { created: 2 },
+          parts: [],
+        }],
+        page: { session },
+        scalarWitness: "native-page-cut",
+      });
+    },
+    {
+      async scalars(input) {
+        order.push("scalars");
+        assertEquals(input, { id, witness: "native-page-cut" });
+        await held.promise;
+        return {
+          page: {
+            activePrompt: { messageID: "outside", agent: "review" },
+            replyRanges: [boundary],
+            questionSteps: [{
+              messageID: "reply",
+              turnID: "outside",
+              timing: {
+                start: 2,
+                end: 4,
+                terminal: true,
+                source: "native",
+                busy: [],
+                waits: [],
+              },
+              questions: [{ callID: "ask" }],
+            }],
+          },
+        };
+      },
+    },
+  );
+  await harness.core.start(sink);
+  let resolved = false;
+  const reading = harness.core.listMessages(id, {
+    publish(page) {
+      order.push("publish");
+      assertEquals(page.items.map((row) => row.id), ["reply"]);
+      assertEquals(page.prompt, undefined);
+      published.resolve();
+    },
+  }).then(function resolve(page) {
+    resolved = true;
+    return page;
+  });
+  try {
+    await Promise.race([published.promise, reading]);
+    assertEquals(order, ["list", "publish", "scalars"]);
+    assertEquals(resolved, false);
+    held.resolve();
+    const page = await reading;
+    assertEquals(page.items.map((row) => row.id), ["reply"]);
+    assertEquals(page.prompt, { id: "outside", agent: "review" });
+    assertEquals(page.turns.outside.boundary, boundary);
+    assertEquals(page.questionTurns?.[0].calls, ["ask"]);
+    assertEquals(order, ["list", "publish", "scalars"]);
+  } finally {
+    held.resolve();
+    await reading.catch(function failed() {});
+    await harness.core.stop();
+  }
+});
+
+Deno.test("host rejects page scalars when their published capture is replaced", async function testRetiredPageScalars() {
+  const published = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
+  const { harness, sink, publication } = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    function list() {
+      return Promise.resolve({
+        items: [],
+        page: { session },
+        scalarWitness: "retiring-cut",
+      });
+    },
+    {
+      async scalars() {
+        await held.promise;
+        return { page: { activePrompt: { messageID: "retired-prompt" } } };
+      },
+    },
+  );
+  await harness.core.start(sink);
+  const reading = harness.core.listMessages(id, {
+    publish() {
+      published.resolve();
+    },
+  });
+  try {
+    await Promise.race([published.promise, reading]);
+    publication.invalidate(id);
+    held.resolve();
+    await assertRejects(
+      () => reading,
+      DOMException,
+      "Transcript read superseded",
+    );
+  } finally {
+    held.resolve();
+    await reading.catch(function failed() {});
+    await harness.core.stop();
   }
 });
 

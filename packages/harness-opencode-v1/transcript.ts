@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { readTranscriptPage } from "@otk/harness";
 import type {
+  MessagePageFacts,
   MessagesListResult,
+  MessagesScalarsInput,
+  MessagesScalarsResult,
   MessagesSnapshotInput,
   MessagesSnapshotResult,
   SessionGetResult,
 } from "@otk/contract";
 import { NATIVE_SCAN_ROWS } from "./messages.ts";
 import {
+  type DigestBoundary,
   HarnessError,
   questionTurnBoundaries,
   QuestionTurnWatch,
@@ -71,6 +75,66 @@ interface Baseline {
   promptReady?: boolean;
   questionWatch?: QuestionTurnWatch;
 }
+
+interface ScalarPage {
+  session: string;
+  epoch: string;
+  turns: readonly string[];
+  oldest?: DigestBoundary;
+  next?: string;
+  cachedBefore?: string;
+}
+
+function decodeScalarPage(witness: string): ScalarPage {
+  try {
+    const value = JSON.parse(witness);
+    if (
+      !value || typeof value.session !== "string" ||
+      typeof value.epoch !== "string" || !Array.isArray(value.turns) ||
+      value.turns.some((id: unknown) => typeof id !== "string") ||
+      (value.oldest !== undefined &&
+        (!value.oldest || typeof value.oldest.messageID !== "string" ||
+          !Number.isFinite(value.oldest.created))) ||
+      (value.next !== undefined && typeof value.next !== "string") ||
+      (value.cachedBefore !== undefined &&
+        typeof value.cachedBefore !== "string")
+    ) throw new Error("Invalid scalar page");
+    return value;
+  } catch {
+    throw new HarnessError("params", "This scalar page witness is not valid.");
+  }
+}
+
+function oldestBoundary(
+  rows: readonly NativeMessage[],
+): DigestBoundary | undefined {
+  const oldest = rows.reduce<NativeMessage | undefined>(
+    (oldest, row) =>
+      !oldest || row.info.time.created < oldest.info.time.created ||
+        row.info.time.created === oldest.info.time.created &&
+          row.info.id < oldest.info.id
+        ? row
+        : oldest,
+    undefined,
+  );
+  return oldest &&
+    { messageID: oldest.info.id, created: oldest.info.time.created };
+}
+
+function scalarFacts(metadata?: TranscriptMetadata): MessagePageFacts {
+  const prompt = metadata?.prompt;
+  return {
+    activePrompt: prompt && {
+      messageID: prompt.id,
+      agent: prompt.agent,
+      model: prompt.model,
+      variant: prompt.variant,
+    },
+    replyRanges: metadata?.boundaries.length ? metadata.boundaries : undefined,
+    questionSteps: metadata?.questionSteps,
+  };
+}
+
 function encode(value: Cursor): string {
   return btoa(JSON.stringify(value)).replaceAll("+", "-").replaceAll("/", "_")
     .replace(/=+$/, "");
@@ -198,7 +262,7 @@ export class Transcript {
         turns: readonly string[],
         signal: AbortSignal,
         cutoff?: string,
-        boundary?: import("@otk/harness").DigestBoundary,
+        boundary?: DigestBoundary,
       ): Promise<TranscriptMetadata>;
       decorate(
         message: Message,
@@ -505,6 +569,54 @@ export class Transcript {
   ): Promise<MessagesListResult> {
     return this.#page(id, before, signal, undefined, false, true);
   }
+
+  async readPageScalars(
+    { id, witness }: MessagesScalarsInput,
+    signal: AbortSignal,
+  ): Promise<MessagesScalarsResult> {
+    signal.throwIfAborted();
+    const page = decodeScalarPage(witness);
+    const owner = this.#baselines.get(id);
+    if (
+      page.session !== id || !owner || page.epoch !== owner.nativeGeneration
+    ) {
+      throw new HarnessError("cursor-stale", "Message baseline was replaced");
+    }
+    const metadata = this.options.metadata;
+    if (!metadata) return {};
+    const owned = AbortSignal.any([signal, owner.controller.signal]);
+    const cached = page.cachedBefore === undefined
+      ? undefined
+      : this.#cache?.get(this.#key(id, owner, page.cachedBefore))?.metadata;
+    const facts = cached ?? await metadata(
+      id,
+      page.turns,
+      owned,
+      owner.raw.revert?.messageID,
+      page.oldest,
+    );
+    owned.throwIfAborted();
+    this.#rememberPageScalars(id, owner, facts, page.next);
+    return { page: scalarFacts(facts) };
+  }
+
+  #rememberPageScalars(
+    id: string,
+    owner: Baseline,
+    metadata: TranscriptMetadata | undefined,
+    next?: string,
+  ): void {
+    owner.prompt = metadata?.prompt;
+    owner.promptReady = true;
+    if (metadata?.questionTurns?.length) {
+      (owner.questionWatch ??= new QuestionTurnWatch()).seed(
+        owner.prompt?.id,
+        metadata.questionTurns,
+      );
+    }
+    this.#next(id, owner, next);
+  }
+
   async readSnapshotFacts(
     id: string,
     before: string | undefined,
@@ -812,27 +924,16 @@ export class Transcript {
           ),
         ),
       ];
+      const oldest = oldestBoundary(page.items);
       const acquireMetadata = async (invalidated = false) => {
         if (cached?.metadata && !invalidated) return;
         if (this.options.metadata) {
-          const oldest = page.items.reduce<NativeMessage | undefined>(
-            (oldest, row) =>
-              !oldest || row.info.time.created < oldest.info.time.created ||
-                row.info.time.created === oldest.info.time.created &&
-                  row.info.id < oldest.info.id
-                ? row
-                : oldest,
-            undefined,
-          );
           metadata = await this.options.metadata(
             id,
             turns,
             signal,
             cutoff,
-            oldest && {
-              messageID: oldest.info.id,
-              created: oldest.info.time.created,
-            },
+            oldest,
           );
         } else if (snapshot) {
           metadata = { boundaries: [] };
@@ -865,7 +966,8 @@ export class Transcript {
       };
       // A complete clocked body page can paint while scalar coverage advances.
       // Standalone callers retain their single fully coordinated response.
-      if (!publish) await acquireMetadata();
+      const deferScalars = factsOnly && !snapshot && !!this.options.metadata;
+      if (!publish && !deferScalars) await acquireMetadata();
       const session = snapshot
         ? mapSession(owner.raw)
         : await this.#info(owner);
@@ -900,20 +1002,11 @@ export class Transcript {
         })
         : null;
       if (factsOnly) {
-        const prompt = snapshot ? undefined : metadata?.prompt;
         const nativeRows = new Map(page.items.map(function byID(row) {
           return [row.info.id, row] as const;
         }));
-        if (!snapshot) {
-          owner.prompt = prompt;
-          owner.promptReady = true;
-          if (metadata?.questionTurns?.length) {
-            (owner.questionWatch ??= new QuestionTurnWatch()).seed(
-              prompt?.id,
-              metadata.questionTurns,
-            );
-          }
-          this.#next(id, owner, page.next);
+        if (!snapshot && !deferScalars) {
+          this.#rememberPageScalars(id, owner, metadata, page.next);
         }
         return {
           items: items.map(function facts(message) {
@@ -928,18 +1021,22 @@ export class Transcript {
           }),
           older: older ?? undefined,
           page: {
+            ...scalarFacts(metadata),
             session: sessionReadFact(session),
-            activePrompt: prompt && {
-              messageID: prompt.id,
-              agent: prompt.agent,
-              model: prompt.model,
-              variant: prompt.variant,
-            },
-            replyRanges: metadata?.boundaries.length
-              ? metadata.boundaries
-              : undefined,
-            questionSteps: metadata?.questionSteps,
+            ...(snapshot && { activePrompt: undefined }),
           },
+          ...(deferScalars && {
+            scalarWitness: JSON.stringify(
+              {
+                session: id,
+                epoch: owner.nativeGeneration,
+                turns,
+                oldest,
+                next: page.next,
+                cachedBefore: cached?.metadata ? native : undefined,
+              } satisfies ScalarPage,
+            ),
+          }),
         };
       }
       if (!capture || !projected) {
