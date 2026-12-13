@@ -64,26 +64,47 @@ export function reportedPageRead(
           const session = await options.session?.(id, signal);
           const version = publication.replay.version(id);
           const capture = publication.replay.capture(id);
+          let releaseEdits: (() => void) | undefined;
           try {
             const key = id as SessionID;
             const bridge = options.bridge();
+            const edits = bridge?.capturePageEdits(key, capture.from.epoch);
+            releaseEdits = edits?.release;
             const hadSnapshot = bridge?.hasTranscriptSnapshot(key);
-            const native = await options.read(
+            let native = await options.read(
               key,
               opts.before ?? undefined,
               signal,
             );
-            signal?.throwIfAborted();
-            if (
-              compareTranscriptVersion(
-                version,
-                publication.replay.version(id),
-              ) !== 0
-            ) {
-              throw new HarnessError(
-                "capture-stale",
-                "Transcript capture was replaced",
+            while (true) {
+              signal?.throwIfAborted();
+              if (
+                compareTranscriptVersion(
+                  version,
+                  publication.replay.version(id),
+                ) !== 0
+              ) {
+                throw new HarnessError(
+                  "capture-stale",
+                  "Transcript capture was replaced",
+                );
+              }
+              const pending = edits?.join(
+                native.items,
+                async function reread(owned) {
+                  const refreshed = await options.read(
+                    key,
+                    opts.before ?? undefined,
+                    owned,
+                  );
+                  owned.throwIfAborted();
+                  native = refreshed;
+                  return refreshed.items;
+                },
+                signal,
               );
+              if (!pending) break;
+              await pending;
             }
             if (hadSnapshot) publication.checkpoint(id);
             const sealed = capture.seal();
@@ -100,8 +121,17 @@ export function reportedPageRead(
                 return bridge?.messageQuestions(body);
               },
             );
-            const cut = hadSnapshot
-              ? foldCoveredCatchup(messages, catchup, questions)
+            const coveredCatchup = hadSnapshot ? catchup : catchup.filter(
+              function editedRow({ event }) {
+                if (event.op === "message.upsert") {
+                  return edits?.repaired.has(event.message.id);
+                }
+                return "messageID" in event &&
+                  edits?.repaired.has(event.messageID);
+              },
+            );
+            const cut = hadSnapshot || coveredCatchup.length
+              ? foldCoveredCatchup(messages, coveredCatchup, questions)
               : { items: messages, prompt: pagePrompt(messages) };
             const presentation = native.session ?? session;
             if (!presentation) {
@@ -128,6 +158,7 @@ export function reportedPageRead(
             options.colors?.(page);
             return enrichPageTurns(page, options.summaries?.(id) ?? {});
           } finally {
+            releaseEdits?.();
             capture.release();
           }
         } finally {

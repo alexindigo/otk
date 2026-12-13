@@ -36,6 +36,7 @@ import type {
   TextPartIdentity,
   TranscriptIngress,
 } from "@otk/harness";
+import { HarnessError } from "@otk/harness";
 import {
   isAssistantTerminal,
   knownHarnessState,
@@ -154,6 +155,7 @@ export interface ReportBridge extends ReportPort {
   ): FormRequest[];
   mergeListed(items: readonly SessionMetadata[]): SessionMetadata[];
   hasTranscriptSnapshot(id: SessionID): boolean;
+  capturePageEdits(id: SessionID, epoch: string): PageEdits;
   projectHeldPageMessage(id: SessionID, fact: MessageFact): Message;
   recovery(id: SessionID, retry?: boolean): MessagePage["recovering"];
   releaseViewer(id: SessionID): void;
@@ -754,6 +756,24 @@ interface Transcript {
   invalid: boolean;
   snapshot: boolean;
 }
+interface PageEdit {
+  applied: boolean;
+}
+interface PageEditOwner {
+  epoch: string;
+  stream?: StreamID;
+  controller: AbortController;
+  pending: Map<string, PageEdit>;
+}
+interface PageEdits {
+  readonly repaired: ReadonlySet<string>;
+  join(
+    items: readonly MessageFact[],
+    reread: (signal: AbortSignal) => Promise<readonly MessageFact[]>,
+    signal?: AbortSignal,
+  ): Promise<void> | undefined;
+  release(): void;
+}
 type RequestMark = { position: number; stream: StreamID };
 interface RequestState {
   present: Map<string, RequestUpsert>;
@@ -869,6 +889,7 @@ export function createReportBridge(
     { stream: StreamID; value: SessionMetadata }
   >();
   const transcripts = new Map<SessionID, Transcript>();
+  const pageEdits = new Map<SessionID, Set<PageEditOwner>>();
   const messages = new Map<SessionID, Map<string, KnownMessage>>();
   const questions = new WeakMap<
     Message,
@@ -982,6 +1003,7 @@ export function createReportBridge(
     projectReadAfter = projectReadAttempts = 0;
     generation = next;
     streams.clear();
+    retirePageEdits();
     metadata.clear();
     transcripts.clear();
     messages.clear();
@@ -1042,6 +1064,7 @@ export function createReportBridge(
         stopRequestRoutes = undefined;
       }
       for (const id of owner.sessions) {
+        retirePageEdits(id, stream);
         const indexed = metadata.get(id), view = transcripts.get(id);
         if (indexed?.stream === stream) {
           const row = sink.index?.getMetadata(id) ?? indexed.value;
@@ -1166,6 +1189,7 @@ export function createReportBridge(
   }
   function retireDeletedTranscript(id: SessionID): void {
     deleted.add(id);
+    retirePageEdits(id);
     publication.sessionEnded(id, "deleted");
     publication.release(id);
     publication.resetClock(id);
@@ -1421,6 +1445,139 @@ export function createReportBridge(
     const view = transcripts.get(session);
     return view?.snapshot === true && !view.invalid;
   }
+  function retirePageEdits(session?: SessionID, stream?: StreamID): void {
+    for (const [id, owners] of pageEdits) {
+      if (session !== undefined && id !== session) continue;
+      for (const owner of owners) {
+        if (stream !== undefined && owner.stream !== stream) continue;
+        owners.delete(owner);
+        owner.controller.abort();
+      }
+      if (!owners.size) pageEdits.delete(id);
+    }
+  }
+  function capturePageEdits(session: SessionID, epoch: string): PageEdits {
+    synchronizeStart();
+    const owners = pageEdits.get(session) ?? new Set<PageEditOwner>();
+    const stream = transcripts.get(session)?.stream;
+    const controller = new AbortController();
+    const owner: PageEditOwner = {
+      epoch,
+      stream: stream && streams.has(stream) ? stream : undefined,
+      controller,
+      pending: new Map(),
+    };
+    const repaired = new Set<string>();
+    pageEdits.set(session, owners);
+    owners.add(owner);
+    function current() {
+      synchronizeStart();
+      return !controller.signal.aborted &&
+        publication.replay.clock(session).epoch === epoch &&
+        (owner.stream === undefined ||
+          (streams.has(owner.stream) &&
+            transcripts.get(session)?.stream === owner.stream));
+    }
+    return {
+      repaired,
+      join(items, reread, signal) {
+        if (!current()) return;
+        const batch = items.flatMap(function covered(item) {
+          const edit = owner.pending.get(item.id);
+          if (!edit) return [];
+          if (!edit.applied) return [{ item, edit }];
+          owner.pending.delete(item.id);
+          repaired.add(item.id);
+          return [];
+        });
+        if (!batch.length) return;
+        const owned = signal
+          ? AbortSignal.any([signal, controller.signal])
+          : controller.signal;
+        return joinEdits();
+
+        async function joinEdits() {
+          // A legacy binding without a point reader can prove edits from a
+          // fresh read of this same page, never by widening page coverage.
+          let refreshed: readonly MessageFact[] | undefined;
+          if (!readRepair) {
+            try {
+              refreshed = await reread(owned);
+            } catch (error) {
+              if (!current()) return;
+              throw error;
+            }
+          }
+          for (const { item, edit } of batch) {
+            const id = item.id;
+            if (!current() || owner.pending.get(id) !== edit) continue;
+            if (!edit.applied) {
+              let fact: MessageFact | undefined;
+              try {
+                fact = readRepair
+                  ? await readRepair(session, id, owned)
+                  : refreshed?.find(function match(row) {
+                    return row.id === id;
+                  });
+              } catch (error) {
+                if (!current() || owner.pending.get(id) !== edit) continue;
+                throw error;
+              }
+              signal?.throwIfAborted();
+              if (!current() || owner.pending.get(id) !== edit) continue;
+              if (!edit.applied) {
+                if (fact?.id === id) {
+                  const view = transcripts.get(session)!;
+                  edit.applied = publishMessage(
+                    session,
+                    fact,
+                    view,
+                    true,
+                    item,
+                  );
+                } else if (readRepair) {
+                  throw new HarnessError(
+                    "unavailable",
+                    "Edited message unavailable",
+                  );
+                }
+              }
+            }
+            if (edit.applied) repaired.add(id);
+            if (owner.pending.get(id) === edit) owner.pending.delete(id);
+          }
+        }
+      },
+      release() {
+        owners.delete(owner);
+        if (!owners.size && pageEdits.get(session) === owners) {
+          pageEdits.delete(session);
+        }
+        controller.abort();
+      },
+    };
+  }
+  function captureEdit(session: SessionID, stream: StreamID, id: string) {
+    const owners = pageEdits.get(session);
+    if (!owners?.size) return false;
+    const edit: PageEdit = { applied: false };
+    const epoch = publication.replay.clock(session).epoch;
+    let captured = false;
+    for (const owner of owners) {
+      if (
+        owner.epoch !== epoch ||
+        (owner.stream !== undefined && owner.stream !== stream)
+      ) continue;
+      owner.stream = stream;
+      owner.pending.set(id, edit);
+      captured = true;
+    }
+    if (captured) {
+      sink.heldRepair?.(session, { kind: "message", messageID: id });
+      publication.replay.observeWitness(session, id);
+    }
+    return captured;
+  }
   function suspendTranscript(session: SessionID, view: Transcript): void {
     if (suspended.has(session)) return;
     suspended.add(session);
@@ -1474,6 +1631,7 @@ export function createReportBridge(
   }
 
   async function stopTranscript(): Promise<void> {
+    retirePageEdits();
     await repair?.stop();
     helpers.clear();
   }
@@ -1538,10 +1696,11 @@ export function createReportBridge(
     fact: MessageFact,
     view: Transcript,
     repairing = false,
+    replacing?: MessageFact,
   ): boolean {
     const known = knownMessages(session);
     if (
-      fact.revision !== undefined &&
+      !replacing && fact.revision !== undefined &&
       fact.revision === known.get(fact.id)?.revision
     ) return false;
     const message = messageFactToMessage(session, fact);
@@ -1553,6 +1712,27 @@ export function createReportBridge(
         return false;
       }
       replyBodies.set(session, message);
+    }
+    if (replacing) {
+      const previousParts = new Set(known.get(fact.id)?.parts);
+      for (const { id } of replacing.parts) previousParts.add(id);
+      for (const { id } of fact.parts) previousParts.add(id);
+      for (const partID of previousParts) {
+        const partKey = key(fact.id, partID);
+        view.parts.delete(partKey);
+        view.settling.delete(partKey);
+        endedParts.get(session)?.delete(partKey);
+        publication.discardText(session, fact.id, partID);
+        if (!fact.parts.length) {
+          // A bodyless upsert ordinarily means a header. Clear its old parts
+          // explicitly so this exact empty replacement cannot retain them.
+          publication.publish(session, {
+            op: "part.remove",
+            messageID: fact.id,
+            partID,
+          });
+        }
+      }
     }
     const mode = terminal ? "terminal" : repairing ? "full-point" : "live";
     // A committed prompt is literal input, never an appendable output.
@@ -1597,8 +1777,12 @@ export function createReportBridge(
         state: message.inbox ? "queued" : "started",
       }]);
     }
-    publishTranscript(session, { op: "message.upsert", message });
-    if (message.parts.length) {
+    const upsert = { op: "message.upsert", message } as const;
+    // An offscreen edit is normally retention-only, but this exact body was
+    // acquired by a page and must be numbered into that page's capture.
+    if (replacing) publication.publish(session, upsert);
+    else publishTranscript(session, upsert);
+    if (message.parts.length || replacing) {
       const { id, sourceOrder, time: { created } } = message;
       liveHelperLinks(session, id, message.parts, undefined, {
         id,
@@ -1610,7 +1794,9 @@ export function createReportBridge(
     for (const part of message.parts) {
       settleTrackedPart(session, view, message.id, part.id);
     }
-    const parts = known.get(message.id)?.parts ?? new Set<string>();
+    const parts = replacing
+      ? new Set<string>()
+      : known.get(message.id)?.parts ?? new Set<string>();
     for (const part of message.parts) parts.add(part.id);
     known.set(message.id, {
       id: message.id,
@@ -1740,6 +1926,7 @@ export function createReportBridge(
     session: SessionID,
     invalid?: TranscriptReport["invalid"],
   ): void {
+    retirePageEdits(session);
     if (invalid && invalid.kind === undefined && invalid.from === undefined) {
       // A view-wide invalidation can precede stream closure. Drain the old
       // source on its matching replay epoch before starting the new epoch.
@@ -1984,6 +2171,7 @@ export function createReportBridge(
       let view = transcripts.get(session);
       if (view && view.stream !== input.stream && !input.snapshot) return;
       if (view && view.stream !== input.stream && input.snapshot) {
+        retirePageEdits(session, view.stream);
         resumeTranscript(session, view);
       }
       if (!view || view.stream !== input.stream) {
@@ -2005,7 +2193,11 @@ export function createReportBridge(
       transcriptAppend(session, view, input.append ?? []);
       transcriptEnded(session, view, input.ended ?? [], input.final);
       transcriptState(input);
-      if (input.invalid) {
+      if (
+        input.invalid &&
+        !(input.invalid.kind === "edit" && input.invalid.from !== undefined &&
+          captureEdit(session, input.stream, input.invalid.from))
+      ) {
         view.invalid = true;
         transcriptInvalid(session, input.invalid);
       }
@@ -2766,6 +2958,7 @@ export function createReportBridge(
     requestViews: listRequestViews,
     mergeListed,
     hasTranscriptSnapshot,
+    capturePageEdits,
     projectHeldPageMessage,
     recovery,
     releaseViewer,
