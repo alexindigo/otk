@@ -19,6 +19,19 @@ import { subagentBody } from "./tool-results.ts";
 import { helperFailure } from "./request-failure.ts";
 import { opencodeV2SessionID as ids, optionalSessionID } from "./ids.ts";
 import type { V2Event } from "./stream.ts";
+const rawActivityBodies = new WeakMap<NonNullable<Activity["body"]>, string>();
+
+function nativeActivityBody(text: string): NonNullable<Activity["body"]> {
+  const blocks = markdown(text);
+  rawActivityBodies.set(blocks, text);
+  return blocks;
+}
+
+export function activityBodySource(body: Activity["body"]): string | undefined {
+  if (!body) return;
+  return rawActivityBodies.get(body) ??
+    (body[0]?.b === "code" ? body[0].text : undefined);
+}
 export {
   mapFileDiffs,
   mapTool,
@@ -321,7 +334,7 @@ function deriveMessage(
           layout: "boundary",
           category: "record",
           tone: "normal",
-          body: markdown(errorText(raw.error)),
+          body: nativeActivityBody(errorText(raw.error)),
           state: {
             key: "interrupted",
             label: "Interrupted",
@@ -497,7 +510,7 @@ function deriveMessage(
         cost: Reflect.get(raw, "cost"),
         tokens: Reflect.get(raw, "tokens"),
       }),
-      ...(summary ? { body: markdown(summary) } : {}),
+      ...(summary ? { body: nativeActivityBody(summary) } : {}),
     });
     // A summary is message content; lifecycle/error bookkeeping is not.
     if (!failed) {
@@ -577,7 +590,9 @@ function deriveMessage(
           facts: { active: false, terminal: true },
         },
         parameters: parameters({ outcome: raw.outcome }),
-        ...(raw.error ? { body: markdown(errorText(raw.error)) } : {}),
+        ...(raw.error
+          ? { body: nativeActivityBody(errorText(raw.error)) }
+          : {}),
       })],
     };
   }
@@ -598,7 +613,7 @@ function deriveMessage(
         tone: "normal",
         detail: raw.description?.trim() ||
           raw.text.split(/\r?\n/).find((line) => line.trim())?.trim(),
-        body: markdown(raw.text),
+        body: nativeActivityBody(raw.text),
       })],
     };
   }
@@ -614,7 +629,7 @@ function deriveMessage(
         category: "record",
         tone: "normal",
         parameters: parameters({ skill: raw.skill, name: raw.name }),
-        body: markdown(raw.text),
+        body: nativeActivityBody(raw.text),
       })],
     };
   }
@@ -690,7 +705,9 @@ function deriveMessage(
                 ...(child ? { child: { ...child, label: childID! } } : {}),
               },
             ],
-            body: failure?.facts?.helperStart ? undefined : markdown(body),
+            body: failure?.facts?.helperStart
+              ? undefined
+              : nativeActivityBody(body),
           }),
           ...(failure ? { failure } : {}),
         }],
@@ -726,7 +743,7 @@ function deriveMessage(
         category: raw.description?.trim() ? "record" : "outgoing",
         ...(!raw.description?.trim() ? { direction: "outgoing" as const } : {}),
         tone: meta.error ? "error" : "normal",
-        body: markdown(raw.text),
+        body: nativeActivityBody(raw.text),
         parameters: parameters(meta),
       })],
     };
@@ -881,7 +898,7 @@ function retryActivity(
       at: retry.at,
       error: retry.error,
     }),
-    body: markdown(errorText(retry.error)),
+    body: nativeActivityBody(errorText(retry.error)),
   };
 }
 /** Events native does not retain as messages are owned and stored by this plugin. */

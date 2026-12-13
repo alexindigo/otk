@@ -15,6 +15,7 @@ import type { V2Client } from "../client.ts";
 import { opencodeV2SessionID as ids } from "../ids.ts";
 import { createTranscriptProjection, emptyContent, reduce } from "@otk/client";
 import type { ContentOp, MessagePolicy } from "@otk/protocol";
+import type { SessionsReport, TranscriptReport } from "@otk/contract";
 import {
   mergePromptSelection,
   OperationFailure,
@@ -51,6 +52,85 @@ const user = (key: string): NativeMessage => ({
   id: key,
   text: key,
   time: { created: 1 },
+});
+Deno.test("V2 reports native starts, append offsets and canonical ends through the injected port", async function () {
+  const reports: TranscriptReport[] = [];
+  const activity: SessionsReport[] = [];
+  const stream = "v2-native";
+  const transcript = new Transcript({
+    publication: testPublication(),
+    client() {
+      throw new Error("Native read not expected");
+    },
+    policy,
+    reports: {
+      stream: () => stream,
+      port: {
+        open: () => ({ stream }),
+        close() {},
+        status() {},
+        sessions: (value) => activity.push(value),
+        transcript: (value) => reports.push(value),
+        projects() {},
+        requests() {},
+      },
+    },
+    content(_session, op) {
+      throw new Error(`Unexpected legacy content ${op.op}`);
+    },
+    diagnostic(error) {
+      throw error;
+    },
+    invalidated() {},
+  });
+  transcript.subscriptions(id, 1);
+  try {
+    const msg = "msg_report", part = partID(msg, "text", 0);
+    const data = { sessionID: "ses_fixture", assistantMessageID: msg };
+    await transcript.event({
+      type: "session.step.started",
+      created: 1,
+      data: {
+        ...data,
+        agent: "build",
+        model: { id: "fake", providerID: "test" },
+      },
+    });
+    await transcript.event({
+      type: "session.text.started",
+      data: { ...data, ordinal: 0 },
+    });
+    await transcript.event({
+      type: "session.text.delta",
+      data: { ...data, ordinal: 0, delta: "one\n" },
+    });
+    await transcript.event({
+      type: "session.text.delta",
+      data: { ...data, ordinal: 0, delta: "tw" },
+    });
+    await transcript.event({
+      type: "session.text.ended",
+      data: { ...data, ordinal: 0, text: "one\ntwo" },
+    });
+    assertEquals(
+      reports.map(({ stream, session }) => [stream, session]),
+      Array(5).fill([stream, id]),
+    );
+    assertEquals(activity[0].activity?.[0].reply, msg);
+    assertEquals(reports[0].upsert?.messages?.[0].id, msg);
+    assertEquals(reports[1].upsert?.parts?.[0].part.kind, "text");
+    assertEquals(reports.flatMap((value) => value.append ?? []), [
+      { message: msg, part, offset: 0, text: "one\n" },
+      { message: msg, part, offset: 4, text: "tw" },
+    ]);
+    assertEquals(reports[4].final, [{
+      key: { message: msg, part },
+      kind: "text",
+      text: "one\ntwo",
+    }]);
+  } finally {
+    await transcript.stop();
+  }
 });
 Deno.test("V2 Source follows acquired live tool progress without a persisted message read", async () => {
   const updates: ContentOp[] = [];

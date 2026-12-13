@@ -31,6 +31,7 @@ import {
   PromptLedger,
   receiptFact,
   remembersBlocker,
+  reportedPromotion,
   retainedOutboxRejection,
 } from "../../../core/features/prompt-ledger/ledger.ts";
 import type { RequestCoordinator } from "../../../core/requests/coordinator.ts";
@@ -56,6 +57,22 @@ const v2: PromptDeliveryCapability = {
   commandIdentity: false,
   shellPrompt: false,
 };
+
+test("V2 report evidence confirms only the exact promoted reservation", function () {
+  assertEquals(
+    reportedPromotion({ message: "reserved", state: "started" }, "reserved"),
+    true,
+  );
+  assertEquals(
+    reportedPromotion({ message: "other", state: "started" }, "reserved"),
+    false,
+  );
+  assertEquals(
+    reportedPromotion({ message: "reserved", state: "queued" }, "reserved"),
+    false,
+  );
+  assertEquals(reportedPromotion(undefined, "reserved"), false);
+});
 
 test("D87 borrows only the reason and identity of a retained rejection", () => {
   const record = { messageID: "failure-record" };

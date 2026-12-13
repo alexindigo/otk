@@ -262,6 +262,10 @@ export class OpencodeV2ServerAdapter implements Harness {
     );
     this.transcript = new Transcript({
       publication,
+      reports: {
+        port: config.report,
+        stream: () => this.#reportStream,
+      },
       client: () => this.stream.readClient,
       policy: config.messages,
       digest,
@@ -987,6 +991,22 @@ export class OpencodeV2ServerAdapter implements Harness {
   async readProjects(signal: AbortSignal): Promise<NativeProjectListResult> {
     const result = await this.digest?.projects?.(this.#generation, signal);
     return reportedProjects(result?.projects ?? []);
+  }
+
+  async readPageFacts(
+    id: SessionID,
+    before?: string,
+    signal?: AbortSignal,
+    foreground?: boolean,
+  ): Promise<import("./transcript-reports.ts").V2PageFacts> {
+    await this.#errors.retryHistory(id);
+    const page = await this.transcript.readPageFacts(
+      id,
+      before,
+      signal,
+      foreground,
+    );
+    return { ...page, session: this.#sessionErrors(page.session) };
   }
 
   async readReportedSession(
