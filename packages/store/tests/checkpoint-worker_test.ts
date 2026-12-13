@@ -1,17 +1,31 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
-import { DigestDb, OtkDb } from "@otk/store";
+import {
+  DigestDb,
+  OtkDb,
+  StorageAvailability,
+  StorageFailure,
+} from "@otk/store";
 import { test } from "../../../tests/support/resources.ts";
-import { openCheckpointConnection } from "../sqlite.ts";
+import {
+  FALLBACK_WAL_AUTOCHECKPOINT,
+  handleCheckpointWorkerFailure,
+  openCheckpointConnection,
+  restoreWalAutocheckpoint,
+} from "../sqlite.ts";
 import {
   checkpointedFrameDelta,
+  type CheckpointWorkerError,
+  type CheckpointWorkerIn,
+  type CheckpointWorkerOut,
   createCheckpointStats,
   DEFAULT_BACKPRESSURE_BYTES,
   DEFAULT_BACKPRESSURE_FRAMES,
   DEFAULT_CHECKPOINT_FRAMES,
   DEFAULT_IDLE_MS,
+  DEFAULT_IDLE_TRUNCATE_MS,
   DEFAULT_JOURNAL_SIZE_LIMIT_BYTES,
   DEFAULT_MAX_IDLE_RETRIES,
   DEFAULT_TRUNCATE_FRAMES,
@@ -20,9 +34,11 @@ import {
   nextIdleRetryDelay,
   parseCheckpointRow,
   resolveCheckpointConfig,
+  serializeCheckpointError,
   shouldSpawnCheckpointWorker,
   shouldTruncateWal,
   supportsWalNoop,
+  WalCheckpointController,
 } from "../wal-checkpoint.ts";
 import { fixture } from "./support.ts";
 
@@ -116,24 +132,35 @@ test("shouldSpawnCheckpointWorker guards opt-in, memory paths and journal_mode",
 });
 
 test("resolveCheckpointConfig fills defaults and rejects invalid bounds", () => {
+  assertEquals(DEFAULT_JOURNAL_SIZE_LIMIT_BYTES, 67_108_864);
+  assertEquals(DEFAULT_IDLE_TRUNCATE_MS, 500);
   assertEquals(resolveCheckpointConfig(), {
     checkpointFrames: DEFAULT_CHECKPOINT_FRAMES,
     truncateFrames: DEFAULT_TRUNCATE_FRAMES,
     journalSizeLimitBytes: DEFAULT_JOURNAL_SIZE_LIMIT_BYTES,
     idleMs: DEFAULT_IDLE_MS,
+    idleTruncateMs: DEFAULT_IDLE_TRUNCATE_MS,
     backpressureFrames: DEFAULT_BACKPRESSURE_FRAMES,
     backpressureBytes: DEFAULT_BACKPRESSURE_BYTES,
     maxIdleRetries: DEFAULT_MAX_IDLE_RETRIES,
   });
-  assertEquals(resolveCheckpointConfig({ checkpointFrames: 250, idleMs: 50 }), {
-    checkpointFrames: 250,
-    truncateFrames: DEFAULT_TRUNCATE_FRAMES,
-    journalSizeLimitBytes: DEFAULT_JOURNAL_SIZE_LIMIT_BYTES,
-    idleMs: 50,
-    backpressureFrames: DEFAULT_BACKPRESSURE_FRAMES,
-    backpressureBytes: DEFAULT_BACKPRESSURE_BYTES,
-    maxIdleRetries: DEFAULT_MAX_IDLE_RETRIES,
-  });
+  assertEquals(
+    resolveCheckpointConfig({
+      checkpointFrames: 250,
+      idleMs: 50,
+      idleTruncateMs: 250,
+    }),
+    {
+      checkpointFrames: 250,
+      truncateFrames: DEFAULT_TRUNCATE_FRAMES,
+      journalSizeLimitBytes: DEFAULT_JOURNAL_SIZE_LIMIT_BYTES,
+      idleMs: 50,
+      idleTruncateMs: 250,
+      backpressureFrames: DEFAULT_BACKPRESSURE_FRAMES,
+      backpressureBytes: DEFAULT_BACKPRESSURE_BYTES,
+      maxIdleRetries: DEFAULT_MAX_IDLE_RETRIES,
+    },
+  );
   assertThrows(
     () => resolveCheckpointConfig({ checkpointFrames: 0 }),
     TypeError,
@@ -148,12 +175,16 @@ test("resolveCheckpointConfig fills defaults and rejects invalid bounds", () => 
   );
   assertThrows(() => resolveCheckpointConfig({ idleMs: 0 }), TypeError);
   assertThrows(
+    () => resolveCheckpointConfig({ idleTruncateMs: 0 }),
+    TypeError,
+  );
+  assertThrows(
     () => resolveCheckpointConfig({ maxIdleRetries: -1 }),
     TypeError,
   );
 });
 
-test("evaluateCheckpointAction, shouldTruncateWal and nextIdleRetryDelay implement thresholds and backpressure", () => {
+test("evaluateCheckpointAction, shouldTruncateWal and nextIdleRetryDelay defer TRUNCATE until idle", () => {
   const cfg = resolveCheckpointConfig();
 
   // Below checkpoint threshold with NOOP support.
@@ -164,8 +195,10 @@ test("evaluateCheckpointAction, shouldTruncateWal and nextIdleRetryDelay impleme
     oversized: false,
     uncheckpointed: 700,
   });
-  assertEquals(shouldTruncateWal(quiet, cfg), false);
-  assertEquals(nextIdleRetryDelay(quiet, cfg, 0), undefined);
+  assertEquals(shouldTruncateWal(quiet, cfg, false), false);
+  assertEquals(shouldTruncateWal(quiet, cfg, true), false);
+  assertEquals(nextIdleRetryDelay(quiet, cfg, 0, false), undefined);
+  assertEquals(nextIdleRetryDelay(quiet, cfg, 0, true), undefined);
 
   // Without NOOP support, uncheckpointed falls back to total estimated log frames.
   const noNoop = { busy: 0, log: 1000, checkpointed: 900, walBytes: 4_200_000 };
@@ -178,30 +211,40 @@ test("evaluateCheckpointAction, shouldTruncateWal and nextIdleRetryDelay impleme
     false,
   );
 
-  // Crossing truncateFrames requires checkpointed >= log before normal TRUNCATE.
+  // Crossing truncateFrames requires checkpointed >= log before normal idle TRUNCATE.
   const pinned = {
     busy: 0,
     log: 5000,
     checkpointed: 4000,
     walBytes: 20_000_000,
   };
-  assertEquals(shouldTruncateWal(pinned, cfg), false);
-  assertEquals(nextIdleRetryDelay(pinned, cfg, 0), DEFAULT_IDLE_MS);
+  assertEquals(shouldTruncateWal(pinned, cfg, false), false);
+  assertEquals(shouldTruncateWal(pinned, cfg, true), false);
   assertEquals(
-    nextIdleRetryDelay(pinned, cfg, DEFAULT_MAX_IDLE_RETRIES),
+    nextIdleRetryDelay(pinned, cfg, 0, false),
+    DEFAULT_IDLE_TRUNCATE_MS,
+  );
+  assertEquals(nextIdleRetryDelay(pinned, cfg, 1, true), DEFAULT_IDLE_MS);
+  assertEquals(
+    nextIdleRetryDelay(pinned, cfg, DEFAULT_MAX_IDLE_RETRIES, true),
     undefined,
   );
 
-  // Fully checkpointed above truncateFrames triggers TRUNCATE.
+  // Fully checkpointed above truncateFrames defers TRUNCATE while active and triggers on idle.
   const readyTruncate = {
     busy: 0,
     log: 4096,
     checkpointed: 4096,
     walBytes: 17_000_000,
   };
-  assertEquals(shouldTruncateWal(readyTruncate, cfg), true);
+  assertEquals(shouldTruncateWal(readyTruncate, cfg, false), false);
+  assertEquals(shouldTruncateWal(readyTruncate, cfg, true), true);
+  assertEquals(
+    nextIdleRetryDelay(readyTruncate, cfg, 0, false),
+    DEFAULT_IDLE_TRUNCATE_MS,
+  );
 
-  // Oversized WAL (>= 32 MiB) triggers PASSIVE and TRUNCATE once checkpointed.
+  // Oversized WAL (>= 64 MiB) triggers PASSIVE while active and TRUNCATE once idle.
   const oversized = {
     busy: 0,
     log: 500,
@@ -216,9 +259,11 @@ test("evaluateCheckpointAction, shouldTruncateWal and nextIdleRetryDelay impleme
     evaluateCheckpointAction(oversized, cfg, true, false).runPassive,
     true,
   );
-  assertEquals(shouldTruncateWal(oversized, cfg), true);
+  assertEquals(shouldTruncateWal(oversized, cfg, false), false);
+  assertEquals(shouldTruncateWal(oversized, cfg, true), true);
 
-  // Backpressure escalation (>= 32,768 frames or >= 128 MiB) forces immediate PASSIVE + TRUNCATE and faster retry.
+  // Backpressure escalation (>= 32,768 frames or >= 128 MiB) runs PASSIVE while active,
+  // defers TRUNCATE until idleTruncateMs, and uses faster retries once idle.
   const highFrames = {
     busy: 1,
     log: DEFAULT_BACKPRESSURE_FRAMES,
@@ -229,8 +274,13 @@ test("evaluateCheckpointAction, shouldTruncateWal and nextIdleRetryDelay impleme
     evaluateCheckpointAction(highFrames, cfg, true, false).backpressure,
     true,
   );
-  assertEquals(shouldTruncateWal(highFrames, cfg), true);
-  assertEquals(nextIdleRetryDelay(highFrames, cfg, 0), 25);
+  assertEquals(shouldTruncateWal(highFrames, cfg, false), false);
+  assertEquals(shouldTruncateWal(highFrames, cfg, true), true);
+  assertEquals(
+    nextIdleRetryDelay(highFrames, cfg, 0, false),
+    DEFAULT_IDLE_TRUNCATE_MS,
+  );
+  assertEquals(nextIdleRetryDelay(highFrames, cfg, 1, true), 25);
 
   const highBytes = {
     busy: 1,
@@ -242,11 +292,16 @@ test("evaluateCheckpointAction, shouldTruncateWal and nextIdleRetryDelay impleme
     evaluateCheckpointAction(highBytes, cfg, true, false).backpressure,
     true,
   );
-  assertEquals(shouldTruncateWal(highBytes, cfg), true);
-  assertEquals(nextIdleRetryDelay(highBytes, cfg, 0), 25);
+  assertEquals(shouldTruncateWal(highBytes, cfg, false), false);
+  assertEquals(shouldTruncateWal(highBytes, cfg, true), true);
+  assertEquals(
+    nextIdleRetryDelay(highBytes, cfg, 0, false),
+    DEFAULT_IDLE_TRUNCATE_MS,
+  );
+  assertEquals(nextIdleRetryDelay(highBytes, cfg, 1, true), 25);
 });
 
-test("openCheckpointConnection enforces WAL mode and mmap_size=0", async () => {
+test("openCheckpointConnection enforces WAL mode, mmap_size=0 and journal_size_limit=64MiB", async () => {
   const root = await fixture();
   const deletePath = join(root, "delete.db");
   const plain = new DatabaseSync(deletePath);
@@ -270,9 +325,15 @@ test("openCheckpointConnection enforces WAL mode and mmap_size=0", async () => {
     );
     assertEquals(conn.prepare("PRAGMA mmap_size").get()!.mmap_size, 0);
     assertEquals(conn.prepare("PRAGMA busy_timeout").get()!.timeout, 2500);
+    assertEquals(
+      conn.prepare("PRAGMA journal_size_limit").get()!.journal_size_limit,
+      DEFAULT_JOURNAL_SIZE_LIMIT_BYTES,
+    );
   } finally {
     conn.close();
   }
+  assertThrows(() => openCheckpointConnection(walPath, -1), TypeError);
+  assertThrows(() => openCheckpointConnection(walPath, 1000, -1), TypeError);
 });
 
 test("OtkDb enables background checkpointing by default while DigestDb requires opt-in", async () => {
@@ -350,7 +411,7 @@ test("checkpoint worker runs PASSIVE checkpointing once WAL exceeds 1000 frames"
   }
 });
 
-test("checkpoint worker truncates WAL on threshold and on drainCheckpoints", async () => {
+test("checkpoint worker defers TRUNCATE until genuine idle and truncates on drainCheckpoints", async () => {
   const root = await fixture();
   const db = new OtkDb(root, [], {
     busyms: 5000,
@@ -358,6 +419,7 @@ test("checkpoint worker truncates WAL on threshold and on drainCheckpoints", asy
       checkpointFrames: 40,
       truncateFrames: 80,
       idleMs: 25,
+      idleTruncateMs: 120,
     },
   });
   try {
@@ -367,13 +429,27 @@ test("checkpoint worker truncates WAL on threshold and on drainCheckpoints", asy
     db.transaction(() => {
       for (let i = 0; i < 120; i++) insert.run(payload);
     });
+    // Active check pokes run PASSIVE only and never run TRUNCATE.
     const checked = await db.checkpointer!.check(false);
     assert(
-      checked.stats.truncateCalls >= 1,
-      `expected TRUNCATE call, got ${JSON.stringify(checked.stats)}`,
+      checked.stats.passiveCalls >= 1,
+      `expected PASSIVE call, got ${JSON.stringify(checked.stats)}`,
     );
-    assertEquals(checked.walBytes, 0);
+    assertEquals(checked.stats.truncateCalls, 0);
+    assert(walFileSize(root) > 0);
+
+    // Continued check pokes faster than idleTruncateMs keep deferring TRUNCATE.
+    for (let i = 0; i < 3; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      const poked = await db.checkpointer!.check(false);
+      assertEquals(poked.stats.truncateCalls, 0);
+    }
+
+    // Once pokes stop and genuine idle elapses, TRUNCATE runs automatically.
+    await waitFor(() => walFileSize(root) === 0, 4000, 20);
     assertEquals(walFileSize(root), 0);
+    const afterIdle = await db.checkpointer!.check(false);
+    assertEquals(afterIdle.stats.truncateCalls, 1);
 
     // Small write below thresholds leaves WAL non-empty until drainCheckpoints().
     db.transaction(() => {
@@ -499,6 +575,234 @@ test("drainCheckpoints called immediately after first commit finishes cleanly ev
     assert(drained !== undefined);
     assertEquals(drained.walBytes, 0);
     assertEquals(await db.drainCheckpoints(), drained);
+  } finally {
+    db.close();
+  }
+});
+
+test("serializeCheckpointError preserves storage problem classification and sequence", () => {
+  assertEquals(
+    serializeCheckpointError(
+      Object.assign(new Error("database or disk is full"), {
+        code: "ERR_SQLITE_ERROR",
+      }),
+      7,
+    ),
+    {
+      type: "error",
+      sequence: 7,
+      message: "database or disk is full",
+      problem: "full",
+    },
+  );
+  assertEquals(
+    serializeCheckpointError({ errcode: 10, message: "ioerr" }),
+    {
+      type: "error",
+      message: "[object Object]",
+      problem: "io",
+    },
+  );
+  assertEquals(serializeCheckpointError(new Error("boom")), {
+    type: "error",
+    message: "boom",
+  });
+});
+
+test("restoreWalAutocheckpoint and handleCheckpointWorkerFailure restore inline checkpointing and report storage problems", async () => {
+  const root = await fixture();
+  const dbPath = join(root, "fallback.db");
+  const raw = new DatabaseSync(dbPath);
+  const availability = new StorageAvailability();
+  const observed: unknown[] = [];
+  let closed = false;
+  const storage = availability.register(dbPath, () => {});
+  try {
+    raw.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;");
+    assertEquals(
+      raw.prepare("PRAGMA wal_autocheckpoint").get()!.wal_autocheckpoint,
+      0,
+    );
+
+    // Generic worker crash restores wal_autocheckpoint=1000 and reports observerError without degrading storage.
+    handleCheckpointWorkerFailure(
+      { error: new Error("worker crashed"), fatal: true },
+      {
+        path: dbPath,
+        db: raw,
+        closed: () => closed,
+        storage: () => storage,
+        availability,
+        observerError: (err) => observed.push(err),
+      },
+    );
+    assertEquals(
+      raw.prepare("PRAGMA wal_autocheckpoint").get()!.wal_autocheckpoint,
+      FALLBACK_WAL_AUTOCHECKPOINT,
+    );
+    assertEquals(availability.status().degraded, false);
+    assertEquals(observed.length, 1);
+
+    // Storage problem ("full") also degrades StorageAvailability and passes StorageFailure to observerError.
+    raw.exec("PRAGMA wal_autocheckpoint=0;");
+    handleCheckpointWorkerFailure(
+      {
+        error: new Error("database or disk is full"),
+        fatal: true,
+        problem: "full",
+      },
+      {
+        path: dbPath,
+        db: raw,
+        closed: () => closed,
+        storage: () => storage,
+        availability,
+        observerError: (err) => observed.push(err),
+      },
+    );
+    assertEquals(
+      raw.prepare("PRAGMA wal_autocheckpoint").get()!.wal_autocheckpoint,
+      FALLBACK_WAL_AUTOCHECKPOINT,
+    );
+    assertEquals(availability.status(), {
+      degraded: true,
+      problem: "full",
+      gap: 1,
+    });
+    assert(observed[1] instanceof StorageFailure);
+    assertEquals((observed[1] as StorageFailure).problem, "full");
+  } finally {
+    closed = true;
+    raw.close();
+    storage.close();
+  }
+  // Closed connection returns false safely without throwing.
+  assertEquals(restoreWalAutocheckpoint(raw), false);
+});
+
+class StubCheckpointWorker extends EventTarget {
+  onmessage: ((event: MessageEvent<CheckpointWorkerOut>) => void) | null = null;
+  onerror: ((event: ErrorEvent) => void) | null = null;
+  onmessageerror: ((event: MessageEvent) => void) | null = null;
+  readonly posted: CheckpointWorkerIn[] = [];
+  terminated = false;
+
+  postMessage(message: CheckpointWorkerIn): void {
+    this.posted.push(message);
+  }
+
+  terminate(): void {
+    this.terminated = true;
+  }
+
+  emitMessage(data: CheckpointWorkerOut): void {
+    this.onmessage?.(new MessageEvent("message", { data }));
+  }
+
+  emitError(message: string): void {
+    this.onerror?.(new ErrorEvent("error", { message }));
+  }
+
+  emitUnexpectedClose(): void {
+    this.dispatchEvent(new Event("close"));
+  }
+}
+
+test("WalCheckpointController forwards error events, error messages and unexpected exits", async () => {
+  // 1. Worker error event.
+  const crashWorker = new StubCheckpointWorker();
+  const crashErrors: CheckpointWorkerError[] = [];
+  const crashController = new WalCheckpointController(
+    "/state/unused.db",
+    undefined,
+    undefined,
+    (failure) => crashErrors.push(failure),
+    () => crashWorker as unknown as Worker,
+  );
+  const readyPromise = crashController.ready();
+  crashWorker.emitError("worker crashed");
+  await assertRejects(() => readyPromise, Error, "worker crashed");
+  assertEquals(crashController.isClosed, true);
+  assertEquals(crashWorker.terminated, true);
+  assertEquals(crashErrors.length, 1);
+  assertEquals(crashErrors[0].fatal, true);
+
+  // 2. Worker "error" message with StorageProblem.
+  const msgWorker = new StubCheckpointWorker();
+  const msgErrors: CheckpointWorkerError[] = [];
+  const msgController = new WalCheckpointController(
+    "/state/unused.db",
+    undefined,
+    undefined,
+    (failure) => msgErrors.push(failure),
+    () => msgWorker as unknown as Worker,
+  );
+  const ready2 = msgController.ready();
+  msgWorker.emitMessage({
+    type: "ready",
+    sqliteVersion: "3.51.0",
+    supportsNoop: true,
+    pageSize: 4096,
+  });
+  await ready2;
+  const checkPromise = msgController.check(false);
+  msgWorker.emitMessage({
+    type: "error",
+    sequence: 1,
+    message: "database or disk is full",
+    problem: "full",
+  });
+  await assertRejects(() => checkPromise, Error, "database or disk is full");
+  assertEquals(msgController.isClosed, true);
+  assertEquals(msgErrors.length, 1);
+  assertEquals(msgErrors[0].problem, "full");
+
+  // 3. Unexpected worker exit ("close" event).
+  const exitWorker = new StubCheckpointWorker();
+  const exitErrors: CheckpointWorkerError[] = [];
+  const exitController = new WalCheckpointController(
+    "/state/unused.db",
+    undefined,
+    undefined,
+    (failure) => exitErrors.push(failure),
+    () => exitWorker as unknown as Worker,
+  );
+  const ready3 = exitController.ready();
+  exitWorker.emitUnexpectedClose();
+  await assertRejects(() => ready3, Error, "exited unexpectedly");
+  assertEquals(exitController.isClosed, true);
+  assertEquals(exitErrors.length, 1);
+});
+
+test("OtkDb restores PRAGMA wal_autocheckpoint=1000 and notifies observerError when real checkpoint worker fails", async () => {
+  const root = await fixture();
+  const availability = new StorageAvailability();
+  const observed: unknown[] = [];
+  const db = new OtkDb(root, [], {
+    busyms: 5000,
+    availability,
+    observerError: (err) => observed.push(err),
+  });
+  try {
+    assertEquals(
+      db.connection.prepare("PRAGMA wal_autocheckpoint").get()!
+        .wal_autocheckpoint,
+      0,
+    );
+    // Switch journal_mode before lazy worker spawn so real checkpoint-worker init fails.
+    db.connection.exec("PRAGMA journal_mode=DELETE");
+    await assertRejects(
+      () => db.checkpointer!.ready(),
+      Error,
+      "expected journal_mode=wal",
+    );
+    assertEquals(db.checkpointer!.isClosed, true);
+    assertEquals(
+      db.connection.prepare("PRAGMA wal_autocheckpoint").get()!
+        .wal_autocheckpoint,
+      FALLBACK_WAL_AUTOCHECKPOINT,
+    );
+    assertEquals(observed.length, 1);
   } finally {
     db.close();
   }

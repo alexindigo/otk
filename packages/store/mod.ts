@@ -7,6 +7,7 @@ export {
   type CheckpointReadyInfo,
   type CheckpointResult,
   type CheckpointStats,
+  type CheckpointWorkerError,
   WalCheckpointController,
 } from "./wal-checkpoint.ts";
 export {

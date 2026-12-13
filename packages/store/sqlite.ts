@@ -5,6 +5,8 @@ import { transaction } from "./transaction.ts";
 import {
   type CheckpointConfig,
   type CheckpointDrainResult,
+  type CheckpointWorkerError,
+  DEFAULT_JOURNAL_SIZE_LIMIT_BYTES,
   shouldSpawnCheckpointWorker,
   WalCheckpointController,
 } from "./wal-checkpoint.ts";
@@ -34,14 +36,72 @@ export interface SqliteOptions {
   checkpoint?: Partial<CheckpointConfig>;
 }
 
+export const FALLBACK_WAL_AUTOCHECKPOINT = 1000;
+
+/** Restores inline SQLite WAL autocheckpointing when the worker fails. */
+export function restoreWalAutocheckpoint(
+  db: DatabaseSync,
+  pages = FALLBACK_WAL_AUTOCHECKPOINT,
+): boolean {
+  try {
+    db.exec(`PRAGMA wal_autocheckpoint=${pages}`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Routes checkpoint worker errors to availability, observerError and inline fallback. */
+export function handleCheckpointWorkerFailure(
+  failure: CheckpointWorkerError,
+  target: {
+    readonly path: string;
+    readonly db: DatabaseSync;
+    readonly closed: () => boolean;
+    readonly storage: () => StorageConnection | undefined;
+    readonly availability: StorageAvailability;
+    readonly observerError: (error: unknown) => void;
+  },
+): void {
+  if (!target.closed()) {
+    restoreWalAutocheckpoint(target.db);
+  }
+  const problem = failure.problem ?? storageProblem(failure.error);
+  const reported = problem
+    ? new StorageFailure(
+      problem,
+      target.path,
+      "checkpoint-worker",
+      failure.error,
+    )
+    : failure.error;
+  if (reported instanceof StorageFailure) {
+    const connection = target.storage();
+    if (connection) connection.failed(reported);
+    else target.availability.failed(reported);
+  }
+  target.observerError(reported);
+}
+
 /** Dedicated writable connection for the off-thread WAL checkpoint worker. */
 export function openCheckpointConnection(
   dbPath: string,
   busyms = 5000,
+  journalSizeLimitBytes = DEFAULT_JOURNAL_SIZE_LIMIT_BYTES,
 ): DatabaseSync {
+  if (!Number.isSafeInteger(busyms) || busyms < 0) {
+    throw new TypeError("Invalid busyms");
+  }
+  if (
+    !Number.isSafeInteger(journalSizeLimitBytes) || journalSizeLimitBytes < 0
+  ) {
+    throw new TypeError("Invalid journalSizeLimitBytes");
+  }
   const db = new DatabaseSync(dbPath);
   try {
-    db.exec(`PRAGMA busy_timeout=${busyms}; PRAGMA mmap_size=0;`);
+    db.exec(
+      `PRAGMA busy_timeout=${busyms}; PRAGMA mmap_size=0; PRAGMA journal_size_limit=${journalSizeLimitBytes};`,
+    );
     const modeRow = db.prepare("PRAGMA journal_mode").get() as
       | Record<string, unknown>
       | undefined;
@@ -100,6 +160,7 @@ export class SqliteDb {
   readonly #probeWrite: () => void;
   readonly #storage: StorageConnection;
   readonly #checkpointer?: WalCheckpointController;
+  #closed = false;
   constructor(
     statePath: string,
     filename: string,
@@ -218,6 +279,15 @@ export class SqliteDb {
           resolve(path),
           options.checkpoint,
           options.diagnostic,
+          (failure) =>
+            handleCheckpointWorkerFailure(failure, {
+              path,
+              db: raw,
+              closed: () => this.#closed,
+              storage: () => this.#storage,
+              availability: this.availability,
+              observerError: this.observerError,
+            }),
         );
       }
       // A real committed page, not SELECT/free-space estimates, proves recovery.
@@ -274,6 +344,7 @@ export class SqliteDb {
     }
   }
   close(): void {
+    this.#closed = true;
     this.#checkpointer?.terminate();
     try {
       this.connection.close();

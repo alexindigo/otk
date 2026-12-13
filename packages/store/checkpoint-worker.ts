@@ -13,6 +13,7 @@ import {
   nextIdleRetryDelay,
   parseCheckpointRow,
   resolveCheckpointConfig,
+  serializeCheckpointError,
   shouldTruncateWal,
   supportsWalNoop,
   type WalObservation,
@@ -118,24 +119,24 @@ function runTruncate(fallback: WalObservation): WalObservation {
 function runCheck(
   sequence: number,
   force: boolean,
-  isIdleRetry: boolean,
+  isIdle: boolean,
 ): void {
   if (!db || !passiveStmt || !truncateStmt) return;
   clearIdleTimer();
-  if (!isIdleRetry) idleRetries = 0;
+  if (!isIdle) idleRetries = 0;
 
   let state = observeWal();
   const plan = evaluateCheckpointAction(state, config, supportsNoop, force);
   if (plan.backpressure) stats.backpressureCount++;
   if (plan.runPassive) state = runPassive();
-  if (shouldTruncateWal(state, config)) state = runTruncate(state);
+  if (shouldTruncateWal(state, config, isIdle)) state = runTruncate(state);
 
   stats.lastLogFrames = state.log;
   stats.lastCheckpointedFrames = state.checkpointed;
   stats.lastWalBytes = state.walBytes;
   if (state.walBytes > stats.peakWalBytes) stats.peakWalBytes = state.walBytes;
 
-  const delay = nextIdleRetryDelay(state, config, idleRetries);
+  const delay = nextIdleRetryDelay(state, config, idleRetries, isIdle);
   if (delay !== undefined) {
     idleRetries++;
     idleTimer = setTimeout(() => {
@@ -143,10 +144,7 @@ function runCheck(
       try {
         runCheck(0, true, true);
       } catch (err) {
-        workerSelf.postMessage({
-          type: "error",
-          message: err instanceof Error ? err.message : String(err),
-        });
+        workerSelf.postMessage(serializeCheckpointError(err));
       }
     }, delay);
   } else {
@@ -172,7 +170,11 @@ workerSelf.onmessage = (event: MessageEvent<CheckpointWorkerIn>) => {
     if (msg.type === "init") {
       dbPath = msg.dbPath;
       config = resolveCheckpointConfig(msg.config);
-      db = openCheckpointConnection(dbPath, BUSY_TIMEOUT_MS);
+      db = openCheckpointConnection(
+        dbPath,
+        BUSY_TIMEOUT_MS,
+        config.journalSizeLimitBytes,
+      );
       const verRow = db.prepare("SELECT sqlite_version() AS version").get() as
         | Record<string, unknown>
         | undefined;
@@ -227,10 +229,11 @@ workerSelf.onmessage = (event: MessageEvent<CheckpointWorkerIn>) => {
       workerSelf.close();
     }
   } catch (err) {
-    workerSelf.postMessage({
-      type: "error",
-      sequence: "sequence" in msg ? msg.sequence : undefined,
-      message: err instanceof Error ? err.message : String(err),
-    });
+    workerSelf.postMessage(
+      serializeCheckpointError(
+        err,
+        "sequence" in msg ? msg.sequence : undefined,
+      ),
+    );
   }
 };

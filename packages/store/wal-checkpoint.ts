@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 /** Off-thread SQLite WAL checkpoint policy, protocol and lifecycle controller. */
+import { type StorageProblem, storageProblem } from "./availability.ts";
 
 export const DEFAULT_CHECKPOINT_FRAMES = 1000;
 export const DEFAULT_TRUNCATE_FRAMES = 4096;
-export const DEFAULT_JOURNAL_SIZE_LIMIT_BYTES = 32 * 1024 * 1024;
+export const DEFAULT_JOURNAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024;
 export const DEFAULT_IDLE_MS = 100;
+export const DEFAULT_IDLE_TRUNCATE_MS = 500;
 export const DEFAULT_BACKPRESSURE_FRAMES = 32768;
 export const DEFAULT_BACKPRESSURE_BYTES = 128 * 1024 * 1024;
 export const DEFAULT_MAX_IDLE_RETRIES = 16;
@@ -14,6 +16,7 @@ export interface CheckpointConfig {
   readonly truncateFrames: number;
   readonly journalSizeLimitBytes: number;
   readonly idleMs: number;
+  readonly idleTruncateMs: number;
   readonly backpressureFrames: number;
   readonly backpressureBytes: number;
   readonly maxIdleRetries: number;
@@ -117,7 +120,29 @@ export type CheckpointWorkerOut =
     readonly type: "error";
     readonly sequence?: number;
     readonly message: string;
+    readonly problem?: StorageProblem;
   };
+
+export interface CheckpointWorkerError {
+  readonly error: Error;
+  readonly fatal: boolean;
+  readonly problem?: StorageProblem;
+}
+
+/** Serializes a worker error while preserving driver-level storage classification. */
+export function serializeCheckpointError(
+  error: unknown,
+  sequence?: number,
+): Extract<CheckpointWorkerOut, { type: "error" }> {
+  const message = error instanceof Error ? error.message : String(error);
+  const problem = storageProblem(error);
+  return {
+    type: "error",
+    ...(sequence !== undefined ? { sequence } : {}),
+    message,
+    ...(problem ? { problem } : {}),
+  };
+}
 
 export function createCheckpointStats(): CheckpointStats {
   return {
@@ -229,6 +254,11 @@ export function resolveCheckpointConfig(
       "journalSizeLimitBytes",
     ),
     idleMs: positiveInt(config?.idleMs, DEFAULT_IDLE_MS, "idleMs"),
+    idleTruncateMs: positiveInt(
+      config?.idleTruncateMs,
+      DEFAULT_IDLE_TRUNCATE_MS,
+      "idleTruncateMs",
+    ),
     backpressureFrames: positiveInt(
       config?.backpressureFrames,
       DEFAULT_BACKPRESSURE_FRAMES,
@@ -278,7 +308,9 @@ export function evaluateCheckpointAction(
 export function shouldTruncateWal(
   state: WalObservation,
   config: CheckpointConfig,
+  isIdle = false,
 ): boolean {
+  if (!isIdle) return false;
   const oversized = isOversized(state.walBytes, config.journalSizeLimitBytes);
   const backpressure = isBackpressure(state, config);
   const wantsTruncate = state.log >= config.truncateFrames || oversized ||
@@ -290,6 +322,7 @@ export function nextIdleRetryDelay(
   state: WalObservation,
   config: CheckpointConfig,
   retriesUsed: number,
+  isIdle = false,
 ): number | undefined {
   const oversized = isOversized(state.walBytes, config.journalSizeLimitBytes);
   const backpressure = isBackpressure(state, config);
@@ -297,6 +330,7 @@ export function nextIdleRetryDelay(
     state.log >= config.truncateFrames ||
     Math.max(0, state.log - state.checkpointed) >= config.checkpointFrames;
   if (!needsRetry || retriesUsed >= config.maxIdleRetries) return undefined;
+  if (!isIdle) return config.idleTruncateMs;
   return backpressure
     ? Math.max(10, Math.floor(config.idleMs / 4))
     : config.idleMs;
@@ -307,7 +341,10 @@ export class WalCheckpointController {
   readonly config: CheckpointConfig;
   readonly #dbPath: string;
   readonly #diagnostic?: (message: string) => void;
+  readonly #onError?: (failure: CheckpointWorkerError) => void;
+  readonly #createWorker?: () => Worker;
   #worker?: Worker;
+  #onUnexpectedClose?: () => void;
   #ready = false;
   #readyInfo?: CheckpointReadyInfo;
   #readyWaiters: PromiseWithResolvers<CheckpointReadyInfo>[] = [];
@@ -323,16 +360,21 @@ export class WalCheckpointController {
   };
   #draining?: Promise<CheckpointDrainResult | undefined>;
   #closed = false;
+  #failed = false;
   #lastStats?: CheckpointStats;
 
   constructor(
     dbPath: string,
     config?: Partial<CheckpointConfig>,
     diagnostic?: (message: string) => void,
+    onError?: (failure: CheckpointWorkerError) => void,
+    createWorker?: () => Worker,
   ) {
     this.#dbPath = dbPath;
     this.config = resolveCheckpointConfig(config);
     this.#diagnostic = diagnostic;
+    this.#onError = onError;
+    this.#createWorker = createWorker;
   }
 
   get isClosed(): boolean {
@@ -413,8 +455,16 @@ export class WalCheckpointController {
   /** Synchronous termination fallback so sync db.close() never leaks workers. */
   terminate(): void {
     this.#closed = true;
+    this.#detachWorker();
+    const closed = new Error("Checkpoint worker closed");
+    this.#rejectPending(closed);
+  }
+
+  #detachWorker(): void {
     const worker = this.#worker;
+    const onClose = this.#onUnexpectedClose;
     this.#worker = undefined;
+    this.#onUnexpectedClose = undefined;
     this.#ready = false;
     this.#inFlight = false;
     this.#queuedCheck = false;
@@ -423,19 +473,20 @@ export class WalCheckpointController {
       worker.onmessage = null;
       worker.onerror = null;
       worker.onmessageerror = null;
+      if (onClose) worker.removeEventListener("close", onClose);
       worker.terminate();
     }
-    const closed = new Error("Checkpoint worker closed");
-    this.#rejectPending(closed);
   }
 
   #ensureWorker(): Worker | undefined {
     if (this.#closed || this.#draining) return undefined;
     if (this.#worker) return this.#worker;
-    const worker = this.#worker = new Worker(
-      new URL("./checkpoint-worker.ts", import.meta.url),
-      { type: "module", name: "otk-wal-checkpoint" },
-    );
+    const worker = this.#worker = this.#createWorker
+      ? this.#createWorker()
+      : new Worker(
+        new URL("./checkpoint-worker.ts", import.meta.url),
+        { type: "module", name: "otk-wal-checkpoint" },
+      );
     worker.onmessage = ({ data }: MessageEvent<CheckpointWorkerOut>) => {
       this.#receive(worker, data);
     };
@@ -446,6 +497,12 @@ export class WalCheckpointController {
     worker.onmessageerror = () => {
       this.#fail("Invalid WAL checkpoint worker reply");
     };
+    const onClose = this.#onUnexpectedClose = () => {
+      if (worker === this.#worker && !this.#closed && !this.#draining) {
+        this.#fail("WAL checkpoint worker exited unexpectedly");
+      }
+    };
+    worker.addEventListener("close", onClose);
     this.#post(worker, {
       type: "init",
       dbPath: this.#dbPath,
@@ -530,26 +587,7 @@ export class WalCheckpointController {
       return;
     }
     if (msg.type === "error") {
-      this.#diagnostic?.(`WAL checkpoint error: ${msg.message}`);
-      const error = new Error(msg.message);
-      if (msg.sequence !== undefined) {
-        if (this.#drainWaiter?.sequence === msg.sequence) {
-          const waiter = this.#drainWaiter;
-          this.#drainWaiter = undefined;
-          waiter.gate.reject(error);
-          this.terminate();
-          return;
-        }
-        this.#inFlight = false;
-        const waiters = this.#checkWaiters.get(msg.sequence);
-        if (waiters) {
-          this.#checkWaiters.delete(msg.sequence);
-          for (const gate of waiters) gate.reject(error);
-        }
-        if (!this.#drainWaiter) this.#flushQueued();
-        return;
-      }
-      if (!this.#ready) this.#fail(msg.message);
+      this.#fail(msg.message, msg.problem);
     }
   }
 
@@ -565,23 +603,22 @@ export class WalCheckpointController {
     this.#dispatchCheck(force, waiters);
   }
 
-  #fail(message: string): void {
+  #fail(message: string, problem?: StorageProblem): void {
+    if (this.#failed) return;
+    this.#failed = true;
+    this.#closed = true;
     this.#diagnostic?.(`WAL checkpoint worker failed: ${message}`);
     const error = new Error(message);
-    const worker = this.#worker;
-    this.#worker = undefined;
-    this.#ready = false;
-    this.#inFlight = false;
-    this.#queuedCheck = false;
-    this.#queuedForce = false;
-    this.#closed = true;
-    if (worker) {
-      worker.onmessage = null;
-      worker.onerror = null;
-      worker.onmessageerror = null;
-      worker.terminate();
+    this.#detachWorker();
+    try {
+      this.#onError?.({
+        error,
+        fatal: true,
+        ...(problem ? { problem } : {}),
+      });
+    } finally {
+      this.#rejectPending(error);
     }
-    this.#rejectPending(error);
   }
 
   #rejectPending(error: Error): void {
