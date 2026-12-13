@@ -1365,7 +1365,7 @@ Deno.test("native project reports update authority, seeds, and metadata", functi
     calls.map(function label([name]) {
       return name;
     }),
-    ["authority", "seeds", "project"],
+    ["seeds", "authority", "project"],
   );
 });
 

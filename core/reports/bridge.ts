@@ -151,6 +151,8 @@ interface RequestCut {
 }
 export interface ReportBridge extends ReportPort {
   dispose(): void;
+  /** Joins project seed installations and the publications ordered behind them. */
+  projectsSettled(): Promise<void>;
   readonly capabilities: ReadonlySet<string>;
   markRequests(
     input: { session: SessionID; kind?: RequestView },
@@ -373,6 +375,30 @@ function mergeSessionMetadata(
       childQuestions: current.attention.childQuestions,
     },
   };
+}
+
+/** Ordered publication behind project seed installation. Synchronous seeds
+ * publish at once; an asynchronous installation delays this and every later
+ * publication until it settles, so authority never precedes its seeds. */
+export class SeedCut {
+  #tail: Promise<void> | undefined;
+  after(installed: void | Promise<void>, publish: () => void): void {
+    const tail = this.#tail;
+    if (!tail && !(installed instanceof Promise)) {
+      publish();
+      return;
+    }
+    const work: Promise<void> = Promise.all([tail, installed])
+      .catch(function ignoreSeedFailure() {})
+      .then(publish);
+    this.#tail = work;
+    work.catch(function reportedByPublisher() {}).finally(() => {
+      if (this.#tail === work) this.#tail = undefined;
+    });
+  }
+  async settled(): Promise<void> {
+    while (this.#tail) await this.#tail.catch(() => {});
+  }
 }
 
 /** Preserve the legacy message envelope and delegate all text rendering. */
@@ -949,6 +975,7 @@ export function createReportBridge(
   const projectsByID = new Map<string, NativeProjectFact>();
   const directories = new Map<string, NativeDirectoryFact>();
   let projectRead: Promise<void> | undefined;
+  const projectSeedCut = new SeedCut();
   let projectReadAfter = 0, projectReadAttempts = 0;
   const routeReads = new Map<
     string,
@@ -2920,11 +2947,11 @@ export function createReportBridge(
 
   function projects(input: ProjectsReport): void {
     try {
-      if (!accept(input.stream, "projects")) return;
+      const stream = accept(input.stream, "projects");
+      if (!stream) return;
       const authority = input.directories?.complete?.authority ??
         input.authority;
       const scope = input.directoryScope;
-      if (scope === undefined) projectAuthority(authority);
       const seeds: ProjectSeed[] = [];
       const metas: Parameters<
         NonNullable<HarnessSink["projectMetadata"]>
@@ -2970,7 +2997,25 @@ export function createReportBridge(
         directories.set(fact.directory, fact);
         seeds.push(seed);
       }
-      if (seeds.length) sink.projectSeeds?.(seeds);
+      const installed = seeds.length ? sink.projectSeeds?.(seeds) : undefined;
+      projectSeedCut.after(installed, function publishProjectAuthority() {
+        if (!stream.life.signal.aborted) {
+          projectsAfterSeeds(input, authority, scope, metas);
+        }
+      });
+    } catch (error) {
+      log({ report: "projects", stream: input.stream, error });
+    }
+  }
+  /** Authority and placement only describe seeds that are installed. */
+  function projectsAfterSeeds(
+    input: ProjectsReport,
+    authority: ReportAuthority | undefined,
+    scope: ProjectsReport["directoryScope"],
+    metas: Parameters<NonNullable<HarnessSink["projectMetadata"]>>[0][],
+  ): void {
+    try {
+      if (scope === undefined) projectAuthority(authority);
       if (authority === "current") {
         for (const fact of input.directories?.items ?? []) {
           if (scope === undefined || scope.includes(fact.directory)) {
@@ -3011,6 +3056,9 @@ export function createReportBridge(
     formCut,
     mergeLocationForms,
     projects,
+    projectsSettled: function projectsSettled() {
+      return projectSeedCut.settled();
+    },
     markRequests,
     applyPulledRequests,
     deliveryFor,
