@@ -82,6 +82,7 @@ export interface TranscriptIngress {
     messageID: string,
     part: TextPartIdentity,
     checkpoint: TextCheckpoint,
+    releaseTail?: boolean,
   ): StreamingTextPart;
   part(
     id: string,

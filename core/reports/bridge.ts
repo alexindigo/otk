@@ -1528,8 +1528,15 @@ export function createReportBridge(
     function checkpoint() {
       return { text: fact.text ?? "", source: identity.source };
     }
+    // A repair owns the full raw point, not permission to reveal its tail.
     const projectedPart = mode === "full-point" && !ended
-      ? publication.replaceFullPoint(session, message, identity, checkpoint())
+      ? publication.replaceFullPoint(
+        session,
+        message,
+        identity,
+        checkpoint(),
+        false,
+      )
       : publication.observePart(session, message, identity, checkpoint, ended);
     if (previous?.open && projectedPart.stream?.mode === "appendable") {
       return projectedPart;

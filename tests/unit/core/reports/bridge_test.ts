@@ -445,7 +445,7 @@ Deno.test("V2 live terminal text replaces deltas, preserving stable part identit
   }
 });
 
-Deno.test("keyed repair Retry publishes the full unfinished replacement before ready", async function testRepairRetry() {
+Deno.test("keyed repair Retry publishes a line-batched replacement before ready", async function testRepairRetry() {
   const prefix: MessageFact = {
     id: "reply",
     role: "assistant",
@@ -454,7 +454,11 @@ Deno.test("keyed repair Retry publishes the full unfinished replacement before r
   };
   const repaired: MessageFact = {
     ...prefix,
-    parts: [...prefix.parts, { id: "missing", kind: "text", text: "repaired" }],
+    parts: [...prefix.parts, {
+      id: "missing",
+      kind: "text",
+      text: "repaired line\nunfinished tail",
+    }],
   };
   const first = Promise.withResolvers<MessageFact>();
   const retry = Promise.withResolvers<MessageFact>();
@@ -525,9 +529,11 @@ Deno.test("keyed repair Retry publishes the full unfinished replacement before r
     for (const [index, part] of body.message.parts.entries()) {
       assert(part.kind === "text");
       const text = repaired.parts[index].text!;
-      assertEquals(part.blocks, markdown(text));
-      assertEquals(part.stream?.sourceLength, text.length);
+      const visible = text.slice(0, text.lastIndexOf("\n") + 1);
+      assertEquals(part.blocks, markdown(visible));
+      assertEquals(part.stream?.sourceLength, visible.length);
       assertEquals(part.stream?.mode, "replace");
+      assertEquals(publication.source(part.id, session, prefix.id), text);
     }
     assertEquals(bridge.recovery(session), []);
 
@@ -544,9 +550,59 @@ Deno.test("keyed repair Retry publishes the full unfinished replacement before r
         };
       }),
     );
+    bridge.transcript({
+      ...scope,
+      ended: [{ message: prefix.id, part: "missing" }],
+    });
+    const ended = ops.at(-1);
+    assert(ended?.op === "part.upsert" && ended.part.kind === "text");
+    assertEquals(ended.part.blocks, markdown(repaired.parts[1].text!));
   } finally {
     first.resolve(repaired);
     retry.resolve(repaired);
+    await bridge.stopTranscript();
+    publication.stop();
+  }
+});
+
+Deno.test("keyed repair publishes whole lines and keeps the raw tail until end", async function testRepairLineBatching() {
+  const text = "Complete line\nHeld tail";
+  const repair = Promise.withResolvers<MessageFact>();
+  const { bridge, publication, ops, stream } = liveFixture(function read() {
+    return repair.promise;
+  });
+  const scope = { session, stream };
+  const key = { message: "reply", part: "missing" };
+  const point: MessageFact = {
+    id: key.message,
+    role: "assistant",
+    time: { created: 1 },
+    parts: [{ id: key.part, kind: "text", text }],
+  };
+  publication.subscriptions(session, 1);
+  try {
+    bridge.transcript({ ...scope, snapshot: { messages: [] } });
+    bridge.transcript({ ...scope, append: [{ ...key, offset: 4, text: "?" }] });
+    const cut = ops.length;
+    repair.resolve(point);
+    await repair.promise;
+
+    const [body, ready] = ops.slice(cut);
+    assert(body?.op === "message.upsert");
+    const part = body.message.parts[0];
+    assert(part?.kind === "text");
+    assertEquals(part.blocks, markdown("Complete line\n"));
+    assertEquals(part.stream?.mode, "replace");
+    assertEquals(publication.source(key.part, session, key.message), text);
+    assert(ready?.op === "stream.recovery" && ready.state === "ready");
+
+    bridge.transcript({ ...scope, ended: [key] });
+    const final = ops.at(-1);
+    assert(final?.op === "part.upsert" && final.part.kind === "text");
+    assertEquals(final.part.blocks, markdown(text));
+    assertEquals(final.part.stream, undefined);
+  } finally {
+    repair.resolve(point);
     await bridge.stopTranscript();
     publication.stop();
   }
