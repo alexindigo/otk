@@ -53,6 +53,7 @@ function fixture(
     session?: Adapter["sessions"]["get"];
     message?: Adapter["messages"]["get"];
   },
+  reader?: Parameters<typeof hostContractAdapter>[0]["reader"],
 ) {
   const calls: unknown[][] = [];
   const publication = new TranscriptPublication({
@@ -92,6 +93,9 @@ function fixture(
   let reporter: ReportPort;
   function declare(names: readonly string[]) {
     reporter.status({ capabilities: names });
+  }
+  function readerSetupChanged() {
+    reporter.status({ readerSetupChanged: true });
   }
   let sent: "accepted" | "busy" | "future" | "auth" = "accepted";
   function setSend(value: typeof sent) {
@@ -285,6 +289,7 @@ function fixture(
     adapter,
     registration: {
       kind: "test",
+      reader: reader && "test-reader",
       check: check && function checkDependencies(input) {
         calls.push(["check", input]);
         return Promise.resolve(check);
@@ -294,6 +299,7 @@ function fixture(
     settings,
     sink,
     publication,
+    reader,
     bridgeDeps: {
       recoveryPolicy: reads?.message
         ? { recoveryconcurrency: 1, recoverypending: 4 }
@@ -317,6 +323,7 @@ function fixture(
     publication,
     declare,
     liveStream,
+    readerSetupChanged,
     get reporter() {
       return reporter;
     },
@@ -1702,6 +1709,97 @@ Deno.test("an empty permissions pull lets a permissions-only adapter hand an aft
   } finally {
     await harness.core.stop();
   }
+});
+
+Deno.test("host starts and replaces the reader, falls back on its missing reads and joins it before detach", async function testHostedReader() {
+  const calls: string[] = [];
+  const f = fixture(
+    undefined,
+    true,
+    environment,
+    {
+      "index.background": {
+        reads: ["history.entry"],
+        setup() {
+          assert(f.calls.some(([kind]) => kind === "start"));
+          calls.push("setup");
+          return Promise.resolve({ setup: { directory: "/native" } });
+        },
+      },
+      history: {
+        entry() {
+          calls.push("fallback");
+          return Promise.resolve({});
+        },
+        list() {
+          calls.push("list");
+          return Promise.resolve({ items: [] });
+        },
+        attachment() {
+          return Promise.resolve({
+            attachment: { name: "f", mime: "m", dataBase64: "" },
+          });
+        },
+        attachments() {
+          return Promise.resolve({ items: [] });
+        },
+      },
+    },
+    undefined,
+    undefined,
+    undefined,
+    {
+      spawn({ name, generation, setup }) {
+        assertEquals(name, "test-reader");
+        assertEquals(setup, { directory: "/native" });
+        calls.push(`spawn:${generation}`);
+        return {
+          read(input) {
+            assertEquals(input, {
+              member: "history.entry",
+              input: { id, message: "m" },
+            });
+            calls.push(`read:${generation}`);
+            return Promise.resolve(
+              generation === 1
+                ? { served: true, value: {} }
+                : { served: false },
+            );
+          },
+          close() {
+            assert(!f.calls.some(([kind]) => kind === "stop"));
+            calls.push(`close:${generation}`);
+            return Promise.resolve();
+          },
+          terminate() {
+            throw new Error("cooperative worker must join");
+          },
+        };
+      },
+      report() {},
+    },
+  );
+  await f.harness.core.start(f.sink);
+  const history = f.harness.capabilities.history!;
+  const { signal } = new AbortController();
+  assertEquals(await history.entry(id, "m", signal), undefined);
+  assertEquals(await history.listHistory(signal), []);
+  f.readerSetupChanged();
+  assertEquals(await history.entry(id, "m", signal), undefined);
+  await f.harness.core.stop();
+  assert(f.calls.some(([kind]) => kind === "stop"));
+  assertEquals(calls, [
+    "setup",
+    "spawn:1",
+    "read:1",
+    "list",
+    "close:1",
+    "setup",
+    "spawn:2",
+    "read:2",
+    "fallback",
+    "close:2",
+  ]);
 });
 
 Deno.test("host advertises complete declared groups and retains their identity", async function testGroupDeclarations() {

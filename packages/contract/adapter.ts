@@ -42,6 +42,7 @@ import type {
 } from "./facts.ts";
 import type { SessionID } from "./ids.ts";
 import type { Instance } from "./lifecycle.ts";
+import type { BackgroundIndexCapability } from "./reader.ts";
 import type { OpenValue } from "./values.ts";
 
 /** Draft 9 A5. @implementedBy otk */
@@ -382,6 +383,8 @@ export interface AdapterCapabilities {
   readonly "projects.native"?: ProjectsNativeCapability;
   readonly activity?: ActivityCapability;
   readonly "models.warm"?: ModelsWarmCapability;
+  /** Draft 9 A10. When absent, index through the ordinary reads. */
+  readonly "index.background"?: BackgroundIndexCapability;
 }
 
 /** Draft 9 A3 and A5: one running instance owns these reads. @implementedBy adapter */

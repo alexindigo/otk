@@ -6,6 +6,7 @@ import type {
   ProviderReadCodecs,
   ProviderReadKinds,
 } from "@otk/harness";
+import { createProviderReader, type NativeReader } from "./provider-reader.ts";
 import {
   DigestNativeDb,
   type OpencodeV1Config,
@@ -32,6 +33,7 @@ export type DigestNativeConfig =
   DigestProviderConfigs[keyof DigestProviderConfigs];
 export type WorkerDigestSink =
   & DigestSink
+  & Pick<NativeReader, "readerInventory">
   & Pick<
     OpencodeV1DigestSink,
     | "readers"
@@ -99,5 +101,5 @@ export function selectDigestProvider(
   if (!selected) throw new Error("Unknown digest provider");
   // This key identifies the codec in legacy rows; the worker's database path
   // (not the key) selects its native inventory and derived state.
-  return { ...selected, key };
+  return { ...selected, key, createReader: createProviderReader };
 }

@@ -116,6 +116,23 @@ export interface V2DigestReadiness {
     read: (signal: AbortSignal) => Promise<void>,
   ): void;
 }
+export function indexBackground(
+  config: V2NativeConfig,
+): import("@otk/contract").BackgroundIndexCapability {
+  return {
+    setup(_input, { signal }) {
+      signal.throwIfAborted();
+      return Promise.resolve({ setup: config });
+    },
+    reads: [
+      "history.list",
+      "history.attachments",
+      "images.list",
+      "images.attachment",
+    ],
+  };
+}
+
 export const opencodeV2ReadCodecs: import("@otk/harness").ProviderReadCodecs = {
   "supervision.deliveries": deliveryReadCodec,
   "supervision.delivered": arrayReadCodec(),
@@ -820,6 +837,8 @@ export class OpencodeV2DigestSink implements DigestSink {
   }
   async discover(
     signal: AbortSignal,
+    items = this.policy.batch,
+    sourceChanged?: () => void,
   ): Promise<{ entries: SessionMetadata[]; complete: boolean }> {
     this.#check(signal);
     if (!this.#activeDirectories.size) return { entries: [], complete: true };
@@ -828,12 +847,13 @@ export class OpencodeV2DigestSink implements DigestSink {
     const revision = this.#discoveryRevision;
     if (this.#discoveryComplete) return { entries: [], complete: true };
     const directories = [...this.#activeDirectories],
-      limit = Math.min(200, this.policy.batch);
+      limit = Math.min(200, items);
     let rows: SessionMetadata[],
       complete: boolean,
       nextCursor: string | undefined;
     if (this.#native) {
       if (this.#native.fileIdentity() !== this.#native.identity) {
+        sourceChanged?.();
         this.#native.close();
         this.#native = undefined;
         this.#resetDiscovery();

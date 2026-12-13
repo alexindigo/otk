@@ -12,6 +12,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { SessionListPage } from "@otk/protocol";
 import type { DigestPressure } from "../../core/digest/protocol.ts";
 import { DigestBridge } from "../../core/digest/bridge.ts";
+import { providerAreaPath } from "../../core/digest/provider-area.ts";
 import { sessionListReadCodec } from "@otk/harness";
 import { coreBackendFixture } from "../support/core-backend.ts";
 import { startWithManualWorkerClock } from "../fixtures/core/manual-worker-clock.ts";
@@ -449,6 +450,7 @@ test("@load @sessions @messages metadata demand stops newest-first at its bounda
     diagnostic: (error) => errors.push(String(error)),
   });
   let derived: DatabaseSync | undefined;
+  let reader: DatabaseSync | undefined;
   try {
     bridge.discoveryProject("/inactive", false);
     bridge.scope("cursor-viewer", { sessions: [] });
@@ -463,8 +465,12 @@ test("@load @sessions @messages metadata demand stops newest-first at its bounda
     derived = new DatabaseSync(join(statePath, "digest.db"), {
       readOnly: true,
     });
+    reader = new DatabaseSync(
+      join(providerAreaPath(statePath, bridge.options.provider), "digest.db"),
+      { readOnly: true },
+    );
     const messages = () =>
-      derived!.prepare(
+      reader!.prepare(
         "SELECT message_id FROM opcv1_messages WHERE session_id='opcv1-ses_idle0' ORDER BY time_created DESC,message_id DESC",
       ).all().map((r) => r.message_id);
     assertEquals(messages(), ["msg_7", "msg_6", "msg_5"]);
@@ -481,7 +487,7 @@ test("@load @sessions @messages metadata demand stops newest-first at its bounda
     });
     assertEquals(messages(), ["msg_7", "msg_6", "msg_5", "msg_4", "msg_3"]);
     assertEquals(
-      derived.prepare(
+      reader.prepare(
         "SELECT complete_revision FROM opcv1_scan WHERE session_id='opcv1-ses_idle0'",
       ).get()?.complete_revision,
       null,
@@ -530,6 +536,7 @@ test("@load @sessions @messages metadata demand stops newest-first at its bounda
     );
   } finally {
     derived?.close();
+    reader?.close();
     await bridge.stop();
   }
 });

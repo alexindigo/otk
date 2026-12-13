@@ -47,6 +47,7 @@ import {
 import { questionStep } from "./turn-timing.ts";
 import { partClocks, timingEvidence } from "./turn-timing.ts";
 import type { OpencodeV1Config } from "./config.ts";
+import type { BackgroundIndexCapability } from "@otk/contract";
 import { harnessDb } from "./config.ts";
 import { Client, HttpFailure, NativeRequestFailure } from "./client.ts";
 import { Messages } from "./messages.ts";
@@ -74,6 +75,23 @@ export interface DigestCheckpoint {
   generation: number;
   dirty: boolean;
 }
+export function indexBackground(
+  config: OpencodeV1Config,
+): BackgroundIndexCapability {
+  return {
+    setup(_input, { signal }) {
+      signal.throwIfAborted();
+      return Promise.resolve({ setup: config });
+    },
+    reads: [
+      "history.list",
+      "history.attachments",
+      "images.list",
+      "images.attachment",
+    ],
+  };
+}
+
 /** Injected derived-file port. SQL is used only for this sink's private tables. */
 export interface OpencodeV1DigestStorage {
   sql: Pick<DatabaseSync, "prepare">;
@@ -1045,8 +1063,31 @@ export class OpencodeV1DigestSink implements DigestSink {
     else for (const value of values) await this.storage.publish(value);
   }
   /** Called only after requested high/normal work has drained. */
+  async readerInventory(
+    after: string | undefined,
+    limit: number,
+    signal: AbortSignal,
+  ): Promise<{ ids: string[]; cursor?: string } | undefined> {
+    const connection = this.#connection;
+    const native = await this.#metadataSource(signal);
+    signal.throwIfAborted();
+    if (
+      !native || connection !== this.#connection ||
+      native.fileIdentity() !== native.identity
+    ) return undefined;
+    const rows = native.catalog(after ?? "", limit);
+    return {
+      ids: rows.map(function identity(row) {
+        return row.id;
+      }),
+      cursor: rows.length === limit ? ids.decode(rows.at(-1)!.id) : undefined,
+    };
+  }
+
   async discover(
     signal: AbortSignal,
+    limit = this.policy.batch,
+    sourceChanged?: () => void,
   ): Promise<{ entries: SessionMetadata[]; complete: boolean }> {
     signal.throwIfAborted();
     if (!this.#activeDirectories.size) {
@@ -1073,19 +1114,20 @@ export class OpencodeV1DigestSink implements DigestSink {
     const sql = this.#projectVerified && !!this.#native;
     if (this.#projectVerified && this.#native) {
       if (this.#native.fileIdentity() !== this.#native.identity) {
+        sourceChanged?.();
         throw new Error("Discovery source generation changed");
       }
       rows = this.#native.recent(
         directories,
         this.#discoveryPosition,
-        this.policy.batch,
+        limit,
       );
       complete = !rows.length;
     } else {
       if (this.#discoveryAPIComplete) return { entries: [], complete: true };
       const response = await this.#client.request("/experimental/session", {
         lane: "background",
-        query: { limit: this.policy.batch, cursor: this.#discoveryAPICursor },
+        query: { limit, cursor: this.#discoveryAPICursor },
         signal,
       });
       const page: Session[] = await this.wait(response.json());

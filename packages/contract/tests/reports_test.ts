@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import type {
+  AdapterCapabilities,
   BackgroundIndexCapability,
   Context,
   CreateReader,
@@ -104,11 +105,15 @@ Deno.test("registered reader receives setup and a generation-local host", async 
   const reportPort: Context["report"]["open"] = function open(_input) {
     return { stream: "s1" };
   };
-  const capability: BackgroundIndexCapability = {
-    setup: function setup(_input, _call) {
-      return Promise.resolve({ setup: { ready: true } });
+  const capabilities: AdapterCapabilities = {
+    "index.background": {
+      setup: function setup(_input, _call) {
+        return Promise.resolve({ setup: { ready: true } });
+      },
     },
   };
+  const capability: BackgroundIndexCapability =
+    capabilities["index.background"]!;
   const setup = await capability.setup({}, { signal: AbortSignal.timeout(0) });
   const host = {
     generation: 2,
