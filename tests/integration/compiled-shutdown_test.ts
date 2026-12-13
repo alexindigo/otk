@@ -14,14 +14,8 @@ import { WsClient } from "../support/ws-client.ts";
 
 async function launch(oc: TestNative, port: number, level = "info") {
   const binary = await preparedBinary();
-  const env = Object.fromEntries(
-    Object.entries(Deno.env.toObject()).filter(([key]) =>
-      !key.startsWith("OTK_")
-    ),
-  );
   const owner = ownedProcess(binary, [], {
     env: {
-      ...env,
       OTK_AUTH_TYPE: "none",
       OTK_LOG_LEVEL: level,
       OTK_STATE_PATH: join(oc.root, `process-${port}`),

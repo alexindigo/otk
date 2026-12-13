@@ -15,6 +15,7 @@ import { PtyDaemon, readHandoff } from "../../core/terminals/daemon.ts";
 import { embeddedPtyBinary } from "../../core/terminals/binary.ts";
 import { bounded, resources, tempDir, test } from "../support/resources.ts";
 import { cfg } from "../support/config.ts";
+import { nativeFixtureEnv } from "../support/native-environment.ts";
 import { originFetch } from "../support/request-wire.ts";
 
 const A = "tstv1-terminal-a", B = "tstv1-terminal-b", C = "tstv1-terminal-c";
@@ -159,13 +160,11 @@ async function application(
       container("fake-second", B),
     )
     : undefined;
-  const environment: Record<string, string> = {
-    ...Deno.env.toObject(),
+  const environment = nativeFixtureEnv({
     SHELL: "/bin/bash",
     XDG_DATA_HOME: join(root, "data"),
     ...options.environment,
-  };
-  delete environment.INVOCATION_ID;
+  });
   if (options.unavailable) environment.OTK_PTY_BIN = join(root, "missing-pty");
   const app = await startApplication(
     settings,

@@ -3,6 +3,7 @@ import { standardPermissionOptions } from "../fixtures/permission-options.ts";
 import { fixture } from "./config.ts";
 import { inboxBrowserFixture } from "./inbox-browser.ts";
 import { nativeBinary, nativeVersion } from "./native.ts";
+import { nativeFixtureEnv } from "./native-environment.ts";
 import { resources } from "./resources.ts";
 import { WsClient } from "./ws-client.ts";
 import type { ControlRequest, Json, TestLease } from "./fixture-control.ts";
@@ -121,13 +122,9 @@ export async function visualCanonScenario(
       "#!/bin/sh\nexec /bin/bash --noprofile --norc -i\n",
       { createNew: true, mode: 0o700 },
     );
-    const env: Record<string, string> = {
-      ...Deno.env.toObject(),
+    const env = nativeFixtureEnv({
       SHELL: shell,
-    };
-    // The CTA Settings fixtures have no local signing agent. An inherited
-    // socket, even an offline one, changes the section and scroll extent.
-    if (cta) delete env.SSH_AUTH_SOCK;
+    });
     environment = env;
   }
   let asking = false;

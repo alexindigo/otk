@@ -86,12 +86,10 @@ export async function qualifyRequestRestart(compiled: boolean): Promise<void> {
     : undefined;
   const run = async () => {
     const index = ++generation;
-    const env = Object.fromEntries(
-      Object.entries(Deno.env.toObject()).filter(([key]) =>
-        !key.startsWith("OTK_")
-      ),
-    );
-    Object.assign(env, { OTK_CONFIG: config, TMPDIR: Deno.env.get("TMPDIR")! });
+    const env: Record<string, string> = {
+      OTK_CONFIG: config,
+      TMPDIR: Deno.env.get("TMPDIR")!,
+    };
     if (sourceCache) env.DENO_DIR = sourceCache;
     if (f.oc.kind === "opencode-v2-server") {
       Object.assign(env, f.oc.discoveryEnv, { XDG_STATE_HOME: discovery });

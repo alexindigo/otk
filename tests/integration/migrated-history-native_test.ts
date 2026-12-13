@@ -9,14 +9,22 @@ import {
 import { DatabaseSync } from "node:sqlite";
 import { TurnTimingAccumulator } from "@otk/harness";
 import { nativeKind } from "../support/native.ts";
+import {
+  nativeCommand,
+  nativeFixtureEnv,
+} from "../support/native-environment.ts";
 
 Deno.test({
   name:
     "stock V1 initializes history and V2 migrates tools without losing targets",
   ignore: nativeKind !== "opencode-v2-server",
   fn: async () => {
-    const result = await new Deno.Command("python3", {
-      args: ["tests/support/migrated-history.py"],
+    const result = await nativeCommand("python3", {
+      args: [
+        "tests/support/migrated-history.py",
+        JSON.stringify(nativeFixtureEnv()),
+      ],
+      env: { INV_E_V1_READ: Deno.env.get("INV_E_V1_READ") },
       stdout: "piped",
       stderr: "piped",
     }).output();

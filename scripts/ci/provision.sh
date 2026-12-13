@@ -94,7 +94,7 @@ if not cache.exists() or digest(cache) != sha:
 with zipfile.ZipFile(cache) as archive: assert archive.testzip() is None and archive.namelist() == ['denort']
 receipt = {'node': out('node', '--version'), 'npm': out('npm', '--version'),
            'deno': out('deno', '--version'), 'playwright': out('node', 'tests/browser/node_modules/playwright/cli.js', '--version'),
-           'native': {version: {'sha256': digest(os.environ['OTK_TEST_OPENCODE']), 'version': out(os.environ['OTK_TEST_OPENCODE'], '--version')}},
+           'native': {version: {'sha256': digest(os.environ['OTK_TEST_OPENCODE']), 'version': out('deno', 'run', '-A', 'tests/support/native.ts')}},
            'denort': {'url': url, 'sha256': sha}, 'tmpdir': os.environ['TMPDIR'],
            'node_archive_sha256': '48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75',
            'node_binary_sha256': digest(shutil.which('node')), 'deno_binary_sha256': digest(shutil.which('deno'))}

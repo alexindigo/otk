@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { dirname, join } from "@std/path";
 import { FakeLlm } from "./fake-llm.ts";
+import { nativeFixtureEnv } from "./native-environment.ts";
 import { OpencodeTest } from "./opencode.ts";
 import { OpencodeV2Test } from "./opencode-v2.ts";
 import {
@@ -61,6 +62,13 @@ export async function prepareProviderCache(): Promise<void> {
     }
     const oc = await OpencodeTest.start(fake, {}, {
       packageCache: false,
+      // The cache qualification supplies its own registry and install cache.
+      // Only these fixture inputs cross into the native package installer.
+      env: nativeFixtureEnv({
+        npm_config_registry: Deno.env.get("OTK_TEST_PROVIDER_NPM_REGISTRY"),
+        npm_config_cache: Deno.env.get("OTK_TEST_PROVIDER_NPM_CACHE"),
+        npm_config_offline: Deno.env.get("OTK_TEST_PROVIDER_NPM_OFFLINE"),
+      }, {}),
       async prepare(oc) {
         const directory = join(oc.directory, ".opencode/tools");
         await Deno.mkdir(directory, { recursive: true });

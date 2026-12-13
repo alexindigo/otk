@@ -6,6 +6,7 @@ import { isAbsolute, join } from "@std/path";
 import type { FakeLlm } from "./fake-llm.ts";
 import { resources, tempDir } from "./resources.ts";
 import { SidecarTest, sourceSidecarArgs } from "./sidecar.ts";
+import { nativeCommand } from "./native-environment.ts";
 import { WsClient } from "./ws-client.ts";
 
 export async function dockerPodman(...args: string[]): Promise<string> {
@@ -185,12 +186,16 @@ export async function dockerSidecar(
   const bind = async (state = app.statePath) => {
     await Deno.mkdir(join(data, "otk"), { recursive: true, mode: 0o700 });
     const bin = Deno.env.get("OTK_TEST_BINARY");
-    return await new Deno.Command(bin ?? Deno.execPath(), {
+    return await nativeCommand(bin ?? Deno.execPath(), {
       args: [
         ...(bin ? [] : sourceSidecarArgs(true)),
         "bind-legacy-other",
         state,
       ],
+      env: {
+        XDG_RUNTIME_DIR: Deno.env.get("XDG_RUNTIME_DIR"),
+        DBUS_SESSION_BUS_ADDRESS: Deno.env.get("DBUS_SESSION_BUS_ADDRESS"),
+      },
     }).output();
   };
   if (startLegacy && enabled) {

@@ -18,6 +18,7 @@ import {
   TerminalUnavailable,
 } from "../../core/terminals/host.ts";
 import { resources, tempDir, test } from "../support/resources.ts";
+import { nativeFixtureEnv } from "../support/native-environment.ts";
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 async function options(systemd: boolean): Promise<DaemonOptions> {
@@ -26,7 +27,10 @@ async function options(systemd: boolean): Promise<DaemonOptions> {
     binary: fromFileUrl(embeddedPtyBinary()),
     runtimeDir: join(root, "pty"),
     handoffFile: join(root, "handoff.json"),
-    environment: Deno.env.toObject(),
+    environment: nativeFixtureEnv({
+      DBUS_SESSION_BUS_ADDRESS: Deno.env.get("DBUS_SESSION_BUS_ADDRESS"),
+      XDG_RUNTIME_DIR: Deno.env.get("XDG_RUNTIME_DIR"),
+    }),
     systemd,
     signal: new AbortController().signal,
   };
@@ -334,12 +338,11 @@ test("real daemon: 200 single-byte input round trips and ordered coalescing", as
 
 test("terminal host is lazy, checkout scoped, restartable and reports unavailable", async () => {
   const root = await tempDir("pty-host-");
-  const environment = {
-    ...Deno.env.toObject(),
+  const environment = nativeFixtureEnv({
     OTK_PTY_BIN: fromFileUrl(embeddedPtyBinary()),
     SHELL: "/bin/sh",
     INVOCATION_ID: "",
-  };
+  });
   const options = {
     statePath: join(root, "state"),
     dataDir: join(root, "data"),
@@ -437,7 +440,7 @@ test("detached daemon has its own SID and survives a signal to its owner's proce
     {
       detached: true,
       stdio: ["pipe", "ignore", "inherit"],
-      env: Deno.env.toObject(),
+      env: nativeFixtureEnv(),
     },
   );
   const completion = new Promise<number | null>((resolve, reject) => {

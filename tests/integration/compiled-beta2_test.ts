@@ -98,17 +98,12 @@ test("compiled beta.2 contracts upgrade beta.1 off-source and publish real catal
   );
   const operatorText = await Deno.readTextFile(overlay);
   const run = async () => {
-    const env = Object.fromEntries(
-      Object.entries(Deno.env.toObject()).filter(([key]) =>
-        !key.startsWith("OTK_")
-      ),
-    );
-    Object.assign(env, {
+    const env = {
       OTK_CONFIG: overlay,
       DENO_DIR: join(root, `empty-${crypto.randomUUID()}`),
       DENO_NO_REMOTE: "1",
       TMPDIR: Deno.env.get("TMPDIR")!,
-    });
+    };
     let log = "";
     const logPath = join(root, `runtime-${crypto.randomUUID()}.log`);
     resources().evidence(
