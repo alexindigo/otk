@@ -89,7 +89,7 @@ export function transcriptChange(
 }
 
 type Observations =
-  & Pick<HarnessSink, "invalidate">
+  & Partial<Pick<HarnessSink, "invalidate">>
   & {
     content(id: string, event: ContentOp): void;
     session(entry: SessionMetadata): void;
@@ -252,7 +252,7 @@ export function connectionPublication(
       if (active) report.sessions({ stream: active, bootstrapped: true });
     },
     invalidate(value: Parameters<HarnessSink["invalidate"]>[0]) {
-      if (!signal.aborted) target.invalidate(value);
+      if (!signal.aborted) target.invalidate?.(value);
     },
   };
 }

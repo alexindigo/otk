@@ -14,6 +14,7 @@ import {
   buildMessagePage,
   enrichPageTurns,
   foldCoveredCatchup,
+  pageHelperSummaries,
   pagePrompt,
   PageQuestionCut,
   pageReplyRanges,
@@ -129,7 +130,10 @@ export function reportedPageRead(
               turns: pageReplyRanges(native.page) ?? native.turns ??
                 pageTurnBoundaries(cut.items),
             }));
-            bridge?.attachHelpers(page);
+            if (bridge) bridge.attachHelpers(page);
+            else {pageHelperSummaries(page, function noObservation() {
+                return undefined;
+              });}
             opts.publish?.(page);
             options.colors?.(page);
             return enrichPageTurns(page, options.summaries?.(id) ?? {});

@@ -180,6 +180,24 @@ export function attachPageHelpers(
   });
 }
 
+/** A cold page identifies child references without opening or reading them. */
+export function pageHelperSummaries(
+  page: MessagePage,
+  known: (child: SessionID) => MessagePage["helpers"][string] | undefined,
+): void {
+  const summaries: MessagePage["helpers"] = {};
+  for (
+    const { child } of pageHelperLinks(page.sessionID as SessionID, page.items)
+  ) {
+    summaries[child] = known(child) ?? {
+      state: "unavailable",
+      revision: 0,
+      progress: { state: "unavailable" },
+    };
+  }
+  attachPageHelpers(page, summaries);
+}
+
 export function enrichPageTurns(
   page: MessagePage,
   summaries: Partial<

@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { join } from "@std/path";
-import type {
-  AttachmentPolicy,
-  HelperSummary,
-  IndexEntry,
-  MessagePolicy,
-} from "@otk/protocol";
+import type { AttachmentPolicy, MessagePolicy } from "@otk/protocol";
 import type { DigestPolicy } from "@otk/harness";
 import type { Admission, Context, ReportPort } from "@otk/contract";
 
@@ -33,12 +28,6 @@ export type OpencodeV1AdapterConfig = OpencodeV1Config & {
   report: ReportPort;
   admission?: Admission;
   context?: Pick<Context, "storage">;
-  digestReadback?: {
-    helper(id: string): HelperSummary | undefined;
-    observeHelper(notify: (id: string) => void): (() => void) | undefined;
-    turns(id: string): IndexEntry["digest"]["turns"] | undefined;
-    activityRecovery(): readonly string[];
-  };
 };
 export function harnessDb(
   cfg: Pick<OpencodeV1Config, "harness">,

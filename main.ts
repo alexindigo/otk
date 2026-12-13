@@ -580,7 +580,6 @@ export async function start(
           ...cfg,
           harness: instance.native,
           report: binding.report,
-          digestReadback: binding.digestReadback,
           context: {
             get storage() {
               return digest.bridge.adapterStorage;
@@ -595,7 +594,11 @@ export async function start(
         digest.bridge,
         diagnostic,
       );
-      binding.bind(backend.core);
+      binding.bind(
+        backend.core,
+        undefined,
+        backend.retainInventory.bind(backend),
+      );
       instances = new InstanceRegistry<
         InstanceDescriptor | ProfileAdapterDescriptor
       >(

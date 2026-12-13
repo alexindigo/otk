@@ -24,6 +24,7 @@ export function testPublication(
 
 interface ReportingHarness {
   core: HarnessCore;
+  retainInventory?(ids: readonly SessionID[]): void;
   readReportedSession(id: SessionID, signal: AbortSignal): Promise<SessionFact>;
   readProjects(signal: AbortSignal): Promise<NativeProjectListResult>;
   readPageFacts?: import("../../core/reports/page-read.ts").ReadNativePage;
@@ -80,12 +81,15 @@ export function withTestReports<
     {
       ...config,
       report: binding.report,
-      digestReadback: binding.digestReadback,
     } as unknown as Config,
     publication,
     ...options,
   );
-  binding.bind(adapter.core, adapter.readPageFacts?.bind(adapter));
+  binding.bind(
+    adapter.core,
+    adapter.readPageFacts?.bind(adapter),
+    adapter.retainInventory?.bind(adapter),
+  );
   const start = adapter.core.start;
   adapter.core.start = function startWithTestIndex(sink: HarnessSink) {
     if (sink.index) return start.call(adapter.core, sink);

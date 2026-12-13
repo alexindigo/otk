@@ -75,6 +75,7 @@ import { HostedRevisions, usageDetail } from "./hosted-reads.ts";
 import { formRequest } from "./hosted-forms.ts";
 import { hostedProviders } from "./hosted-providers.ts";
 import { hostedCatalogs } from "./hosted-catalogs.ts";
+import { inventoryReferences } from "./reads.ts";
 
 export interface ContractHostOptions {
   adapter(report: ReportPort): Adapter;
@@ -681,6 +682,7 @@ export function hostContractAdapter(
             );
           },
       });
+      const terminalOnly = new Set(bound.retainedTerminalSessions);
       const input = { environment: next, settings };
       placed = next;
       const outcome = await registration.check?.(input, call());
@@ -697,7 +699,13 @@ export function hostContractAdapter(
         });
         return;
       }
-      await contractResult(adapter.start(input, call()));
+      const retainedSessions = isDeclared("sessions.live.hold")
+        ? inventoryReferences(bound.index)
+        : [];
+      await contractResult(adapter.start(
+        retainedSessions.length ? { ...input, retainedSessions } : input,
+        call(),
+      ));
       started = true;
       const capability = adapter.capabilities?.["index.background"];
       if (registration.reader && capability && options.reader) {
@@ -710,7 +718,6 @@ export function hostContractAdapter(
         replaceReader();
       }
       if (isDeclared("sessions.live.hold")) {
-        const terminalOnly = new Set(bound.retainedTerminalSessions);
         for (const id of bound.retainedSessions ?? []) {
           if (!terminalOnly.has(id)) directHolds.add(id);
         }

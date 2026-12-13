@@ -140,6 +140,8 @@ export interface TranscriptReport {
   state?: SessionStateFact;
   invalid?: TranscriptInvalid;
   clocks?: TranscriptClockFact[];
+  /** A native change arrived without an authoritative append base. */
+  repair?: TranscriptPartKey[];
   delivered?: DeliveryFact[];
 }
 

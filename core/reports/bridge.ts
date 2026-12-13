@@ -52,10 +52,9 @@ import { TranscriptRepair } from "./transcript-repair.ts";
 import { type HelperLink, ReportedHelperProgress } from "./helper-progress.ts";
 import {
   acquiredHelperLinks,
-  attachPageHelpers,
   attachPartHelper,
   helperLinks,
-  pageHelperLinks,
+  pageHelperSummaries,
 } from "./message-page.ts";
 import type { MessagePage, MessagePolicy } from "@otk/protocol";
 import { formRequest } from "./hosted-forms.ts";
@@ -175,6 +174,7 @@ export interface ReportBridge extends ReportPort {
   projectHeldPageMessage(id: SessionID, fact: MessageFact): Message;
   recovery(id: SessionID, retry?: boolean): MessagePage["recovering"];
   releaseViewer(id: SessionID): void;
+  acquireViewer(id: SessionID): void;
   stopTranscript(): Promise<void>;
   observeSessionRevert(fact: SessionFact, held: boolean): SessionFact;
   attachHelpers(page: MessagePage): void;
@@ -954,13 +954,13 @@ export function createReportBridge(
     ? new TranscriptRepair({
       policy: recoveryPolicy,
       wanted: function wanted(session) {
-        return publication.subscribed(session) && !suspended.has(session);
+        return publication.subscribed(session) && !deleted.has(session);
       },
       read: function read({ session, messageID }, signal) {
         return readRepair(session, messageID, signal);
       },
-      apply: function apply({ session }, fact) {
-        return applyRepair(session, fact);
+      apply: function apply({ session }, fact, parts) {
+        return applyRepair(session, fact, parts);
       },
       publish: function publish(
         { session, messageID },
@@ -1623,6 +1623,15 @@ export function createReportBridge(
     helpers.links(id, []);
   }
 
+  function acquireViewer(id: SessionID): void {
+    if (!streams.size || !suspended.has(id)) return;
+    for (const [key, part] of transcripts.get(id)?.parts ?? []) {
+      if (!part.open) continue;
+      const [messageID, partID]: [string, string] = JSON.parse(key);
+      repair?.request(id, messageID, partID, true);
+    }
+  }
+
   async function stopTranscript(): Promise<void> {
     await repair?.stop();
     helpers.clear();
@@ -1633,12 +1642,9 @@ export function createReportBridge(
     if (!deleted.has(id) && publication.subscribed(id)) {
       helpers.links(id, acquiredHelperLinks(page).filter(liveChild), "page");
     }
-    const summaries: MessagePage["helpers"] = {};
-    for (const { child } of pageHelperLinks(id, page.items)) {
-      const summary = sink.index?.helper(child) ?? helpers.summary(child);
-      if (summary) summaries[child] = summary;
-    }
-    attachPageHelpers(page, summaries);
+    pageHelperSummaries(page, function known(child) {
+      return sink.index?.helper(child) ?? helpers.summary(child);
+    });
   }
 
   function liveChild({ child }: { child: SessionID }): boolean {
@@ -1673,13 +1679,17 @@ export function createReportBridge(
     );
   }
 
-  function applyRepair(session: SessionID, fact: MessageFact): boolean {
+  function applyRepair(
+    session: SessionID,
+    fact: MessageFact,
+    parts?: ReadonlySet<string>,
+  ): boolean {
     const view = transcripts.get(session);
     if (
-      !view || suspended.has(session) || deleted.has(session) ||
+      !view || (!parts && suspended.has(session)) || deleted.has(session) ||
       !publication.subscribed(session)
     ) return false;
-    if (!publishMessage(session, fact, view, true)) return false;
+    if (!publishMessage(session, fact, view, true, parts)) return false;
     view.invalid = false;
     return true;
   }
@@ -1688,6 +1698,7 @@ export function createReportBridge(
     fact: MessageFact,
     view: Transcript,
     repairing = false,
+    repairedParts?: ReadonlySet<string>,
   ): boolean {
     const known = knownMessages(session);
     if (
@@ -1749,7 +1760,25 @@ export function createReportBridge(
         state: message.inbox ? "queued" : "started",
       }]);
     }
-    publishTranscript(session, { op: "message.upsert", message });
+    if (repairedParts && message.role === "assistant") {
+      const replacement = message.parts.filter((part) =>
+        repairedParts.has(part.id)
+      );
+      publishTranscript(session, {
+        op: "message.upsert",
+        message: {
+          ...message,
+          parts: message.parts.filter((part) => !repairedParts.has(part.id)),
+        },
+      });
+      for (const part of replacement) {
+        publishTranscript(session, {
+          op: "part.upsert",
+          messageID: message.id,
+          part,
+        });
+      }
+    } else publishTranscript(session, { op: "message.upsert", message });
     if (message.parts.length) {
       const { id, sourceOrder, time: { created } } = message;
       liveHelperLinks(session, id, message.parts, undefined, {
@@ -1820,7 +1849,16 @@ export function createReportBridge(
       }),
     );
     for (const fact of input.upsert?.messages ?? []) {
-      publishMessage(input.session, fact, view);
+      if (publishMessage(input.session, fact, view)) {
+        const terminal = fact.role === "assistant" &&
+          (fact.terminal === true || fact.time.completed !== undefined);
+        if (terminal && !fact.parts.length) {
+          repair?.terminal(input.session, fact.id);
+        } else if (terminal) repair?.supersede(input.session, fact.id);
+        else {for (const part of fact.parts) {
+            repair?.supersede(input.session, fact.id, part.id);
+          }}
+      }
     }
     for (const { message, part } of input.upsert?.parts ?? []) {
       const previous = messages.get(input.session)?.get(message);
@@ -1854,6 +1892,7 @@ export function createReportBridge(
         },
       );
       settleTrackedPart(input.session, view, message, part.id);
+      repair?.supersede(input.session, message, part.id);
       helpers.part(input.session, message, part, part.id);
       const known = knownMessages(input.session);
       const owner = known.get(message) ??
@@ -1864,6 +1903,7 @@ export function createReportBridge(
       known.set(message, owner);
     }
     for (const { message, part } of input.remove?.parts ?? []) {
+      repair?.supersede(input.session, message, part);
       view.parts.delete(key(message, part));
       view.settling.delete(key(message, part));
       publishTranscript(input.session, {
@@ -1877,6 +1917,7 @@ export function createReportBridge(
       liveHelperLinks(input.session, message, [], part);
     }
     for (const message of input.remove?.messages ?? []) {
+      repair?.supersede(input.session, message);
       for (const id of view.parts.keys()) {
         if (id.startsWith(`[${JSON.stringify(message)},`)) {
           view.parts.delete(id);
@@ -2167,6 +2208,9 @@ export function createReportBridge(
       });
       transcriptAppend(session, view, input.append ?? []);
       transcriptEnded(session, view, input.ended ?? [], input.final);
+      for (const key of input.repair ?? []) {
+        repair?.request(session, key.message, key.part, true);
+      }
       for (const { message, lastOutput } of input.clocks ?? []) {
         if (!Number.isFinite(lastOutput)) continue;
         publishTranscript(session, {
@@ -2574,7 +2618,8 @@ export function createReportBridge(
           if (
             complete.kind !== undefined && op.op !== `${complete.kind}.upsert`
           ) continue;
-          if (state.live.get(key)?.stream !== input.stream) {
+          const prior = state.live.get(key)?.stream;
+          if (prior && prior !== input.stream && streams.has(prior)) {
             if (!ids.has(op.request.id)) {
               retireLivePermission(state, key, input.stream);
             }
@@ -2964,6 +3009,7 @@ export function createReportBridge(
     projectHeldPageMessage,
     recovery,
     releaseViewer,
+    acquireViewer,
     stopTranscript,
     observeSessionRevert,
     attachHelpers,

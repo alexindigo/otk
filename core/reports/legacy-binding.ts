@@ -10,7 +10,8 @@ import {
   type ReportBridge,
   type ReportBridgeOptions,
 } from "./bridge.ts";
-import { bindReportedReads } from "./reads.ts";
+import { bindReportedReads, inventoryReferences } from "./reads.ts";
+import { enrichPageTurns, pageHelperSummaries } from "./message-page.ts";
 import {
   type PagePublication,
   type ReadNativePage,
@@ -76,29 +77,11 @@ export function legacyReportBinding(
       if (active) bridge?.projects(active);
     },
   };
-  // Temporary worker and transcript reads. The reporting adapter never holds the
-  // scoped index or sees its request, hierarchy or publication operations.
-  const digestReadback = {
-    helper(id: string) {
-      return worker?.helper(id);
-    },
-    observeHelper(notify: (id: string) => void) {
-      return worker?.observeDigest(notify);
-    },
-    turns(id: string) {
-      return worker?.get(id)?.digest.turns;
-    },
-    activityRecovery(): readonly string[] {
-      return (worker?.snapshotEntries() ?? []).flatMap(function demand(row) {
-        return !row.deleted &&
-            (row.status !== "idle" || row.attention.error ||
-              row.attention.permissions || row.attention.questions)
-          ? [row.id]
-          : [];
-      });
-    },
-  };
-  function bind(core: HarnessCore, readPage?: ReadNativePage): void {
+  function bind(
+    core: HarnessCore,
+    readPage?: ReadNativePage,
+    retainInventory?: (ids: readonly SessionID[]) => void,
+  ): void {
     const { start, stop, subscriptions } = core;
     if (readPage) {
       core.listMessages = reportedPageRead({
@@ -111,11 +94,54 @@ export function legacyReportBinding(
           return worker?.snapshotEntry(id)?.digest.turns ?? {};
         },
       });
+    } else {
+      const list = core.listMessages;
+      core.listMessages = async function readLegacyPage(id, input, signal) {
+        const publish = input.publish;
+        const bound = function enrich(
+          page: Parameters<typeof enrichPageTurns>[0],
+        ) {
+          if (bridge) bridge.attachHelpers(page);
+          else {pageHelperSummaries(page, function noObservation() {
+              return undefined;
+            });}
+          return enrichPageTurns(page, worker?.get(id)?.digest.turns ?? {});
+        };
+        return bound(
+          await list.call(
+            core,
+            id,
+            publish
+              ? {
+                ...input,
+                publish: function project(page) {
+                  publish(bound(page));
+                },
+              }
+              : input,
+            signal,
+          ),
+        );
+      };
+      const snapshot = core.snapshotMessages?.bind(core);
+      if (snapshot) {
+        core.snapshotMessages = async function readLegacySnapshot(
+          id,
+          input,
+          signal,
+        ) {
+          const page = await snapshot(id, input, signal);
+          return input.scope?.bodyOnly
+            ? page
+            : enrichPageTurns(page, worker?.get(id)?.digest.turns ?? {});
+        };
+      }
     }
     core.start = async function startReporting(sink) {
       if (bridge) return await start.call(core, sink);
       const epoch = ++generation;
       worker = sink.index;
+      retainInventory?.(inventoryReferences(sink.index));
       if (!readPage) {
         options.publication.bind(function deliver(id, op, clock) {
           if (epoch === generation) sink.content(id, op, clock);
@@ -161,6 +187,7 @@ export function legacyReportBinding(
     core.subscriptions = function reportDemand(id, count, resumed) {
       if (!count) bridge?.releaseViewer(id as SessionID);
       subscriptions?.call(core, id, count, resumed);
+      if (count) bridge?.acquireViewer(id as SessionID);
     };
     publishReads(core);
   }
@@ -169,5 +196,5 @@ export function legacyReportBinding(
       return bridge;
     });
   }
-  return { report, bind, publishReads, digestReadback };
+  return { report, bind, publishReads };
 }

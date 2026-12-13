@@ -142,6 +142,9 @@ export class Transcript {
     { session: string; controller: AbortController }
   >();
   #baselines = new Map<string, Baseline>();
+  #generations = new Map<string, number>();
+  #generation = 0;
+  #generationSerial = 0;
   #opening = new Map<
     string,
     {
@@ -154,7 +157,7 @@ export class Transcript {
   >();
   constructor(
     readonly options: {
-      publication: TranscriptIngress;
+      publication?: TranscriptIngress;
       invalidated?(value: TranscriptInvalidation): void;
       retire?(id?: string): void;
       recovering?(id: string): MessagePage["recovering"];
@@ -199,6 +202,11 @@ export class Transcript {
     },
   ) {
     if (options.policy) this.#cache = new MessagePrefetchCache(options.policy);
+  }
+  #projection(): TranscriptIngress {
+    const value = this.options.publication;
+    if (!value) throw new Error("Legacy page projection is unavailable");
+    return value;
   }
   questionEdge(
     id: string,
@@ -284,11 +292,11 @@ export class Transcript {
         return;
       }
       this.invalidate(id);
-      this.options.publication.release(id);
+      this.options.publication?.release(id);
     }
     if (previous && previous.raw.revert?.messageID !== raw.revert?.messageID) {
       this.invalidate(id);
-      this.options.publication.release(id);
+      this.options.publication?.release(id);
     }
     const current = this.#baselines.get(id);
     if (current) {
@@ -297,7 +305,7 @@ export class Transcript {
     } else {
       this.#baselines.set(id, {
         raw,
-        epoch: this.options.publication.replay.clock(id).epoch,
+        epoch: this.options.publication?.replay.clock(id).epoch,
         nativeGeneration: crypto.randomUUID(),
         controller: new AbortController(),
       });
@@ -305,14 +313,14 @@ export class Transcript {
   }
   release(id?: string): void {
     this.#retire(id);
-    this.options.publication.resetClock(id);
+    this.options.publication?.resetClock(id);
   }
   releaseView(id: string): void {
-    this.#retire(id, this.options.publication.replay.retireView(id));
+    this.#retire(id, this.options.publication?.replay.retireView(id));
   }
   retainArchiveWitness(id: string, messageIDs: readonly string[]) {
     ids.decode(id);
-    const { publication } = this.options;
+    const publication = this.#projection();
     const witness = publication.replay.retainWitness(id, messageIDs);
     return {
       ...witness,
@@ -323,13 +331,17 @@ export class Transcript {
   }
   invalidate(id?: string): void {
     this.#retire(id);
-    const value = this.options.publication.invalidate(id);
-    this.options.invalidated?.(value);
+    const value = this.options.publication?.invalidate(id);
+    if (value) this.options.invalidated?.(value);
   }
   #retire(id?: string, keepBaseline = false): void {
     this.changed(id);
     this.options.retire?.(id);
     if (keepBaseline) return;
+    if (id === undefined) {
+      this.#generation = ++this.#generationSerial;
+      this.#generations.clear();
+    } else this.#generations.set(id, ++this.#generationSerial);
     for (const [key, opening] of this.#opening) {
       if (id !== undefined && key !== id) continue;
       this.#opening.delete(key);
@@ -343,6 +355,9 @@ export class Transcript {
     if (id === undefined) this.#baselines.clear();
     else this.#baselines.delete(id);
   }
+  #identity(id: string): number {
+    return this.#generations.get(id) ?? this.#generation;
+  }
   async #read(
     id: string,
     signal: AbortSignal,
@@ -355,7 +370,7 @@ export class Transcript {
     if (!opening) {
       const controller = new AbortController(),
         epoch = projected
-          ? this.options.publication.replay.clock(id).epoch
+          ? this.options.publication?.replay.clock(id).epoch
           : undefined;
       const owner = {
         controller,
@@ -374,7 +389,7 @@ export class Transcript {
         }
         if (
           epoch !== undefined &&
-          epoch !== this.options.publication.replay.clock(id).epoch
+          epoch !== this.options.publication?.replay.clock(id).epoch
         ) {
           throw new HarnessError(
             "cursor-stale",
@@ -384,7 +399,7 @@ export class Transcript {
         if (owner.observed) {
           if (owner.observed.revert?.messageID !== raw.revert?.messageID) {
             this.invalidate(id);
-            this.options.publication.release(id);
+            this.options.publication?.release(id);
             throw new HarnessError("cursor-stale", "Message boundary changed");
           }
           if (owner.observed.time.updated >= raw.time.updated) {
@@ -430,7 +445,7 @@ export class Transcript {
     // fence its old response, not turn an accepted revert/restore into failure.
     while (true) {
       signal?.throwIfAborted();
-      const epoch = this.options.publication.replay.clock(id).epoch;
+      const generation = this.#identity(id);
       try {
         let baseline: Baseline;
         const previous = this.#baselines.get(id);
@@ -442,7 +457,7 @@ export class Transcript {
         } else {
           const raw = await this.options.raw(id, signal);
           signal?.throwIfAborted();
-          if (epoch !== this.options.publication.replay.clock(id).epoch) {
+          if (generation !== this.#identity(id)) {
             const current = this.#baselines.get(id);
             if (!current) continue;
             baseline = current;
@@ -457,7 +472,7 @@ export class Transcript {
         return result;
       } catch (error) {
         signal?.throwIfAborted();
-        if (epoch !== this.options.publication.replay.clock(id).epoch) continue;
+        if (generation !== this.#identity(id)) continue;
         throw error;
       }
     }
@@ -469,7 +484,7 @@ export class Transcript {
     publish?: (page: MessagePage) => void,
   ): Promise<MessagePage> {
     return readTranscriptPage(
-      this.options.publication.replay,
+      this.#projection().replay,
       id,
       signal,
       () => this.#page(id, before, signal, publish),
@@ -481,6 +496,33 @@ export class Transcript {
     signal?: AbortSignal,
   ): Promise<MessagesListResult> {
     return this.#page(id, before, signal, undefined, false, true);
+  }
+  async readSnapshotFacts(
+    id: string,
+    before: string | undefined,
+    scope: { messageIDs: readonly string[] } | undefined,
+    signal: AbortSignal,
+  ): Promise<MessagesListResult> {
+    if (!scope) {
+      return await this.#page(id, before, signal, undefined, true, true);
+    }
+    ids.decode(id);
+    const owner = await this.#read(id, signal, false);
+    const owned = AbortSignal.any([signal, owner.controller.signal]);
+    const items = [];
+    for (const messageID of scope.messageIDs) {
+      const raw = await this.options.reader.get(
+        id,
+        messageID,
+        owned,
+        owner.raw.directory,
+      );
+      owned.throwIfAborted();
+      items.push(
+        transcriptMessageFact(mapMessage(raw.info, raw.parts), raw.parts),
+      );
+    }
+    return { items };
   }
   snapshot(
     id: string,
@@ -499,7 +541,8 @@ export class Transcript {
     ids.decode(id);
     signal.throwIfAborted();
     const owner = await this.#read(id, signal),
-      { publication: { replay }, reader } = this.options;
+      { reader } = this.options,
+      { replay } = this.#projection();
     signal = AbortSignal.any([signal, owner.controller.signal]);
     const ownedClock = () => {
       signal.throwIfAborted();
@@ -591,7 +634,7 @@ export class Transcript {
     before: string | undefined,
     signal: AbortSignal | undefined,
     publish: undefined,
-    snapshot: false,
+    snapshot: boolean,
     factsOnly: true,
   ): Promise<MessagesListResult>;
   async #page(
@@ -605,7 +648,8 @@ export class Transcript {
     ids.decode(id);
     signal.throwIfAborted();
     this.options.requested?.();
-    const { publication, reader } = this.options, { replay } = publication;
+    const { reader } = this.options;
+    const projected = factsOnly ? undefined : this.#projection();
     const token = before === undefined ? undefined : decode(before);
     if (token && (!!token.snapshot !== snapshot || token.session !== id)) {
       throw new HarnessError(
@@ -619,7 +663,7 @@ export class Transcript {
       (!baseline ||
         token.epoch !== baseline.nativeGeneration ||
         (!factsOnly && baseline.epoch !== undefined &&
-          baseline.epoch !== replay.clock(id).epoch) ||
+          baseline.epoch !== projected?.replay.clock(id).epoch) ||
         token.cutoff !== (baseline.raw.revert?.messageID ?? null))
     ) {
       throw new HarnessError(
@@ -627,7 +671,7 @@ export class Transcript {
         "Messages changed. Refresh messages before continuing.",
       );
     }
-    const capture = factsOnly ? undefined : replay.capture(id);
+    const capture = projected?.replay.capture(id);
     try {
       baseline ??= await this.#read(id, signal, !factsOnly);
       const owner = baseline;
@@ -670,16 +714,16 @@ export class Transcript {
         page.items.filter(({ info }) => !cutoff || info.id < cutoff).map(
           (raw) => {
             if (
-              !snapshot && !factsOnly && raw.info.role === "assistant" &&
+              projected && !snapshot && raw.info.role === "assistant" &&
               assistantSettled(raw.info)
             ) {
-              publication.replyEnded(id, raw.info.id);
+              projected.replyEnded(id, raw.info.id);
               this.options.reconciled?.(id, raw.info.id);
             }
             return this.options.decorate(
               mapMessage(raw.info, raw.parts, undefined, (part) => {
                 if (
-                  snapshot || factsOnly || raw.info.role !== "assistant" ||
+                  snapshot || !projected || raw.info.role !== "assistant" ||
                   raw.info.summary ||
                   raw.info.role === "assistant" && assistantSettled(raw.info) ||
                   part.synthetic ||
@@ -690,7 +734,7 @@ export class Transcript {
                 }
                 if (part.time?.end !== undefined) {
                   this.options.reconciled?.(id, raw.info.id, part.id);
-                  return publication.observePart(
+                  return projected.observePart(
                     id,
                     raw.info.id,
                     mapStreamingShell(part),
@@ -698,7 +742,7 @@ export class Transcript {
                     true,
                   );
                 }
-                return publication.observePart(
+                return projected.observePart(
                   id,
                   raw.info.id,
                   mapStreamingShell(part),
@@ -814,7 +858,8 @@ export class Transcript {
       signal.throwIfAborted();
       if (
         owner !== this.#baselines.get(id) ||
-        (capture !== undefined && capture.from.epoch !== replay.clock(id).epoch)
+        (capture !== undefined &&
+          capture.from.epoch !== projected?.replay.clock(id).epoch)
       ) throw new HarnessError("cursor-stale", "Message baseline was replaced");
       const older = hasRetainedContinuation
         ? encode({
@@ -881,7 +926,10 @@ export class Transcript {
           },
         };
       }
-      if (!capture) throw new Error("Missing transcript publication capture");
+      if (!capture || !projected) {
+        throw new Error("Missing transcript publication capture");
+      }
+      const publication = projected, { replay } = projected;
       if (snapshot) {
         const sealed = capture.seal();
         if (sealed.clock.seq !== capture.from.seq) {
