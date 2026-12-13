@@ -96,6 +96,7 @@ export type ClientFrame =
     transcriptResume?: true;
     socketHeartbeat?: true;
     inboxFlow?: true;
+    attentionWatermark?: number;
   }
   | ({ t: "view" } & import("./view.ts").ViewLease)
   | { t: "view.settled"; epoch: number; sessionID: string }
@@ -133,6 +134,7 @@ type ServerMessage =
     transcriptReadOutcomes?: true;
     inboxFlow?: true;
     messages: MessagePolicy;
+    hydrationSettings?: import("./settings.ts").HydrationSettings;
     attachments?: AttachmentPolicy & { uploadbytes: number };
     roster?: HarnessRoster;
     requests: {

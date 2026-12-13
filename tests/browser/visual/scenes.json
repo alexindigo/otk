@@ -4369,7 +4369,7 @@
       ]
     },
     "cta-connect-provider@1280": {
-      "scrollbar-thumb": [[1224, 197, 4, 254]],
+      "scrollbar-thumb": [[1224, 189, 4, 262]],
       "primary-cta": [
         [765, 437, 74, 40]
       ],
@@ -4381,7 +4381,7 @@
       ]
     },
     "cta-start-sign-in@1280": {
-      "scrollbar-thumb": [[1224, 197, 4, 254]],
+      "scrollbar-thumb": [[1224, 189, 4, 262]],
       "primary-cta": [
         [740, 407, 99, 40]
       ],
@@ -4393,7 +4393,7 @@
       ]
     },
     "cta-complete-sign-in@1280": {
-      "scrollbar-thumb": [[1224, 197, 4, 254]],
+      "scrollbar-thumb": [[1224, 189, 4, 262]],
       "primary-cta": [
         [
           712,
@@ -4404,7 +4404,7 @@
       ]
     },
     "cta-rename-account@1280": {
-      "scrollbar-thumb": [[1224, 197, 4, 254]],
+      "scrollbar-thumb": [[1224, 189, 4, 262]],
       "primary-cta": [
         [
           749,
@@ -4415,7 +4415,7 @@
       ]
     },
     "cta-activate-account@1280": {
-      "scrollbar-thumb": [[1224, 204, 4, 257]],
+      "scrollbar-thumb": [[1224, 196, 4, 265]],
       "primary-cta": [
         [
           743,
@@ -4426,7 +4426,7 @@
       ]
     },
     "cta-remove-account@1280": {
-      "scrollbar-thumb": [[1224, 197, 4, 254]],
+      "scrollbar-thumb": [[1224, 189, 4, 262]],
       "primary-cta": [
         [
           714,

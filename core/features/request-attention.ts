@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { IndexEntry, ServerFrame, ViewLease } from "@otk/protocol";
+import type {
+  AttentionEntry,
+  AttentionKind,
+  IndexEntry,
+  ServerFrame,
+  ViewLease,
+} from "@otk/protocol";
 import type { SessionIndexView } from "@otk/harness";
 import type { IndexStore } from "../index/store.ts";
 import type { FrameSource } from "../ws/connections.ts";
@@ -140,13 +146,14 @@ class ReportedRequestAttention {
   }
 }
 
-export type AttentionKind = "permission" | "question" | "form" | "finished";
+export type { AttentionEntry, AttentionKind };
 
 interface AttentionFacts {
   manualPermissionKeys?(id: string, keys: readonly string[]): readonly string[];
   approvalEnabled?(id: string): boolean;
   sessionForms?(id?: string): Iterable<SessionFormFact>;
   transcriptFinish?(id: string, after: number): number | undefined;
+  finishedIDs?(): Iterable<string>;
 }
 
 /** Session attention kinds and the separate legacy cross-project route projection. */
@@ -173,7 +180,9 @@ export class RequestAttention implements FrameSource {
     const observe = (entry: IndexEntry) => {
       if (
         !entry.deleted &&
-        (entry.attention.permissions || entry.attention.questions)
+        (entry.attention.permissions || entry.attention.questions ||
+          entry.activity?.permissions?.keys.length ||
+          entry.activity?.inputs?.keys.length)
       ) this.#pending.add(entry.id);
       else this.#pending.delete(entry.id);
     };
@@ -239,6 +248,33 @@ export class RequestAttention implements FrameSource {
       this.facts.transcriptFinish?.(id, watermark) !== undefined
     ) kinds.push("finished");
     return kinds;
+  }
+  /** Summarize all sessions currently needing attention without a full catalog scan. */
+  summary(watermark?: number): AttentionEntry[] {
+    const formsBySession = new Map<string, SessionFormFact[]>();
+    for (const row of this.sessionForms()) {
+      const list = formsBySession.get(row.sessionID);
+      if (list) list.push(row);
+      else formsBySession.set(row.sessionID, [row]);
+    }
+    const candidates = new Set<string>([
+      ...this.#pending,
+      ...formsBySession.keys(),
+      ...(watermark !== undefined ? this.facts.finishedIDs?.() ?? [] : []),
+    ]);
+    const entries: AttentionEntry[] = [];
+    for (const sessionID of candidates) {
+      const kinds = this.attentionOf(
+        sessionID,
+        watermark,
+        formsBySession.get(sessionID) ?? [],
+      );
+      if (kinds.length) entries.push({ sessionID, kinds });
+    }
+    entries.sort((a, b) =>
+      a.sessionID < b.sessionID ? -1 : a.sessionID > b.sessionID ? 1 : 0
+    );
+    return entries;
   }
   keys(): string[] {
     this.#routes.clear();

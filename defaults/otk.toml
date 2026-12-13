@@ -117,3 +117,7 @@ silencems = 60000 # OTK_CONNECTION_SILENCEMS — transport silence before reconn
 httpms = 15000 # OTK_CONNECTION_HTTPMS — HTTP no-response liveness interval, never aborts work
 retrybase = 1000 # OTK_CONNECTION_RETRYBASE — initial reconnect/reattach delay
 retrymax = 30000 # OTK_CONNECTION_RETRYMAX — reconnect/reattach delay ceiling
+
+[hydration]
+recentSessionsPerProject = 10 # OTK_HYDRATION_RECENTSESSIONSPERPROJECT - recent sessions cached per project (1-500)
+tasksPageSize = 50 # OTK_HYDRATION_TASKSPAGESIZE - tasks fetched per background page (1-500)

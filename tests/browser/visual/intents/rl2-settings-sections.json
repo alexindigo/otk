@@ -1,0 +1,91 @@
+{
+  "issue": "D148 / Settings Background hydration section",
+  "frames": {
+    "cta-activate-account@1280": {
+      "scrollbar-thumb": {
+        "expect": "Adding the Background hydration section shifts and shortens the Settings scrollbar thumb.",
+        "rects": [
+          [
+            1224,
+            196,
+            4,
+            265
+          ]
+        ]
+      }
+    },
+    "cta-add-server@1280": {
+      "scrollbar-thumb": {
+        "expect": "Adding the Background hydration section shifts and shortens the Settings scrollbar thumb within its existing region."
+      },
+      "settings-scroll-content": {
+        "expect": "Adding the Background hydration section shifts scrolled Settings content slightly within the scroll area."
+      }
+    },
+    "cta-complete-sign-in@1280": {
+      "scrollbar-thumb": {
+        "expect": "Adding the Background hydration section shifts and shortens the Settings scrollbar thumb.",
+        "rects": [
+          [
+            1224,
+            189,
+            4,
+            262
+          ]
+        ]
+      }
+    },
+    "cta-connect-provider@1280": {
+      "scrollbar-thumb": {
+        "expect": "Adding the Background hydration section shifts and shortens the Settings scrollbar thumb.",
+        "rects": [
+          [
+            1224,
+            189,
+            4,
+            262
+          ]
+        ]
+      }
+    },
+    "cta-remove-account@1280": {
+      "scrollbar-thumb": {
+        "expect": "Adding the Background hydration section shifts and shortens the Settings scrollbar thumb.",
+        "rects": [
+          [
+            1224,
+            189,
+            4,
+            262
+          ]
+        ]
+      }
+    },
+    "cta-rename-account@1280": {
+      "scrollbar-thumb": {
+        "expect": "Adding the Background hydration section shifts and shortens the Settings scrollbar thumb.",
+        "rects": [
+          [
+            1224,
+            189,
+            4,
+            262
+          ]
+        ]
+      }
+    },
+    "cta-start-sign-in@1280": {
+      "scrollbar-thumb": {
+        "expect": "Adding the Background hydration section shifts and shortens the Settings scrollbar thumb.",
+        "rects": [
+          [
+            1224,
+            189,
+            4,
+            262
+          ]
+        ]
+      }
+    }
+  }
+}

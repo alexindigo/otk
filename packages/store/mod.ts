@@ -78,6 +78,8 @@ export {
   projectsMigrations,
 } from "./features/projects.ts";
 export {
+  bumpTaskVersion,
+  readTaskVersions,
   type TaskChange,
   type TaskRecord,
   Tasks,

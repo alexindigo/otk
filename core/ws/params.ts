@@ -17,7 +17,10 @@ export function viewLease(raw: Record<string, unknown>): ViewLease {
     raw.historyNeighbors !== undefined &&
       (!Array.isArray(raw.historyNeighbors) ||
         raw.historyNeighbors.length > 2) ||
-    raw.query !== undefined && typeof raw.query !== "string"
+    raw.query !== undefined && typeof raw.query !== "string" ||
+    raw.attentionWatermark !== undefined &&
+      (!Number.isSafeInteger(raw.attentionWatermark) ||
+        Number(raw.attentionWatermark) < 0)
   ) {
     throw new HarnessError("params", "Invalid view lease");
   }
@@ -34,6 +37,9 @@ export function viewLease(raw: Record<string, unknown>): ViewLease {
       ? undefined
       : viewIdentities(raw.historyNeighbors),
     query: raw.query as string | undefined,
+    ...(raw.attentionWatermark !== undefined
+      ? { attentionWatermark: Number(raw.attentionWatermark) }
+      : {}),
   };
 }
 

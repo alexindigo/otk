@@ -11,6 +11,12 @@ import {
   type SidecarState,
   unavailableHarnesses,
 } from "@otk/client";
+import {
+  type HydrationSettings,
+  MAX_HYDRATION_LIMIT,
+  MIN_HYDRATION_LIMIT,
+  parseHydrationLimit,
+} from "@otk/protocol";
 import Form, { FormInput } from "./Form.tsx";
 import TimeText from "./TimeText.tsx";
 import Login from "./Login.tsx";
@@ -38,6 +44,10 @@ export default function Settings(props: {
   appearance?: import("solid-js").Element;
   composer?: import("solid-js").Element;
   transcript?: import("solid-js").Element;
+  hydration?: {
+    value: HydrationSettings;
+    onSave(next: HydrationSettings): Promise<void> | void;
+  };
   signing?: import("solid-js").Element;
 }): import("solid-js").Element {
   const defaults = () =>
@@ -75,6 +85,62 @@ export default function Settings(props: {
             </section>
           </Show>
           {props.transcript}
+          <Show when={props.hydration}>
+            {(hydration) => (
+              <section
+                class="otk-hydration-settings"
+                aria-label="Hydration settings"
+              >
+                <h2>Background hydration</h2>
+                <Form
+                  title="Background hydration"
+                  submitLabel="Save hydration"
+                  tooltip="Hydration settings - save background cache limits."
+                  pendingLabel="Saving hydration settings..."
+                  onSubmit={async (data) => {
+                    const recent = parseHydrationLimit(
+                      String(data.get("recentSessionsPerProject") ?? ""),
+                    );
+                    const tasks = parseHydrationLimit(
+                      String(data.get("tasksPageSize") ?? ""),
+                    );
+                    if (recent === null || tasks === null) {
+                      throw new Error(
+                        `Enter whole numbers between ${MIN_HYDRATION_LIMIT} and ${MAX_HYDRATION_LIMIT}.`,
+                      );
+                    }
+                    await hydration().onSave({
+                      recentSessionsPerProject: recent,
+                      tasksPageSize: tasks,
+                    });
+                  }}
+                >
+                  <label>
+                    Recent sessions per project<FormInput
+                      name="recentSessionsPerProject"
+                      type="number"
+                      min={MIN_HYDRATION_LIMIT}
+                      max={MAX_HYDRATION_LIMIT}
+                      step={1}
+                      value={String(hydration().value.recentSessionsPerProject)}
+                      required
+                    />
+                  </label>
+                  <label>
+                    Tasks page size<FormInput
+                      name="tasksPageSize"
+                      type="number"
+                      min={MIN_HYDRATION_LIMIT}
+                      max={MAX_HYDRATION_LIMIT}
+                      step={1}
+                      value={String(hydration().value.tasksPageSize)}
+                      required
+                    />
+                  </label>
+                </Form>
+              </section>
+            )}
+          </Show>
           {props.notifications}
           <For each={props.sidecars} keyed={(item) => item.id}>
             {(sidecar) => (

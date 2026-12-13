@@ -88,3 +88,7 @@ replaybytes = 4194304
 recoveryconcurrency = 2
 recoverypending = 128
 retryms = 1000
+
+[hydration]
+recentSessionsPerProject = 10
+tasksPageSize = 50

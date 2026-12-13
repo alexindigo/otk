@@ -586,8 +586,10 @@ export async function startApplication(
         manualPermissionKeys,
         sessionForms: (id) => forms?.sessionForms(id) ?? [],
         transcriptFinish: (id, after) => inbox.transcriptFinish(id, after),
+        finishedIDs: () => inbox.retainedTerminals(),
       },
     );
+    inbox.attentionSource((watermark) => requestAttention.summary(watermark));
     sources.push(requestAttention);
     rpc.attentionKinds = (id, watermark) =>
       requestAttention.attentionOf(id, watermark);

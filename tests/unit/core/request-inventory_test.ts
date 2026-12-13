@@ -243,6 +243,7 @@ test("metadata feature registrations declare local atomic recovery and volatile 
     "projects.list",
     "projects.scan",
     "tasks.list",
+    "tasks.sessionsList",
     "tasks.destination",
     "tasks.select",
     "sessions.finishes",
@@ -473,6 +474,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "tasks.removeSession",
     "tasks.sessions",
     "tasks.list",
+    "tasks.sessionsList",
     "session.create",
     "session.rename",
     "session.archive",
@@ -593,6 +595,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
   // These are speculative/acquisition-only, not the result of a user control.
   const background = new Set([
     "tasks.list",
+    "tasks.sessionsList",
     "sessions.identities",
     "prefs.get",
     "projects.list",
@@ -648,7 +651,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       );
     }
     assertEquals(counts, {
-      read: 54,
+      read: 55,
       native: 33,
       local: 39,
       "prepared-local": 13,
