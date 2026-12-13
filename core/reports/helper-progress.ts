@@ -34,7 +34,7 @@ function toolScalar(part: PartFact | undefined): ToolScalar | undefined {
   return {
     callID: call.callID,
     running: call.status === "running",
-    name: call.sourceName ?? call.kind,
+    name: call.kind,
     title: call.title,
     startedAt: call.time.start,
   };

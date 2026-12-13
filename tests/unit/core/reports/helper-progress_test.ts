@@ -88,3 +88,34 @@ Deno.test("reported helper inventory releases only the last exact link to a chil
   owner.clear();
   assertEquals(changes, [[child, true], [child, false]]);
 });
+
+Deno.test("reported helper progress names the current tool by its shared OTK kind", function testSharedToolName() {
+  const parent = "name-parent" as SessionID, child = "name-child" as SessionID;
+  const owner = new ReportedHelperProgress({
+    retain() {},
+    publish() {},
+  });
+  owner.links(parent, [{ parent, child, partID: "p", messageID: "m" }]);
+  owner.message(child, {
+    id: "reply",
+    role: "assistant",
+    time: { created: 1 },
+    parts: [{
+      id: "p",
+      kind: "tool",
+      call: {
+        callID: "c",
+        kind: "bash",
+        sourceName: "shell",
+        status: "running",
+        title: "printf helper-name",
+        time: { start: 2 },
+      },
+    }],
+  });
+  assertEquals(derivedValue(owner.summary(child)?.progress)?.current, {
+    name: "bash",
+    title: "printf helper-name",
+    startedAt: 2,
+  });
+});

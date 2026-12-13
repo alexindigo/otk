@@ -148,6 +148,8 @@ export class OpencodeV2ServerAdapter implements Harness {
   #metadataRefresh = new Map<string, MetadataRefresh>();
   #inventoryChanges?: Map<string, PendingRoute | undefined>;
   #requestCoverage = new Set<string>();
+  /** Sessions whose request coverage verdict has been reported this epoch. */
+  #coverageReported = new Set<string>();
   #executionRevision = 0;
   #activeRead?: { revision: number; value: Promise<Record<string, unknown>> };
   #errors = new SessionErrors(
@@ -232,6 +234,7 @@ export class OpencodeV2ServerAdapter implements Harness {
           this.#activeRead = undefined;
           this.#activityCurrent = false;
           this.#requestCoverage.clear();
+          this.#coverageReported.clear();
           this.#completion.clear();
           this.#completionReads.clear();
           this.#completionCandidates.clear();
@@ -1049,6 +1052,7 @@ export class OpencodeV2ServerAdapter implements Harness {
     const stream = this.#reportStream;
     const directory = this.#cache.directory(id);
     if (!stream || !directory) return;
+    this.#coverageReported.add(id);
     const views = this.pending.viewIDs(id);
     for (const kind of ["permission", "form", "question"] as const) {
       const inventory = kind === "question" ? "form" : kind;
@@ -1139,6 +1143,11 @@ export class OpencodeV2ServerAdapter implements Harness {
       },
     };
     this.#publishMetadata(entry, current);
+    // A session admitted after bootstrap joins its location's known request
+    // coverage; bootstrap batches report theirs once the inventory commits.
+    if (!this.#sessionBatch && !this.#coverageReported.has(entry.id)) {
+      this.#reportPendingCoverage(entry.id);
+    }
     const delivered = entry.activity?.delivered;
     if (
       entry.parentID && terminal.terminal &&

@@ -602,6 +602,7 @@ async function compose(
     const binding = legacyReportBinding({
       publication: transcript,
       recoveryPolicy: cfg.messages,
+      holdChildren: true,
       now: Date.now,
       diagnostic: function reportDiagnostic(value) {
         diagnostic("warn", `adapter reports (${instance.id})`, value);

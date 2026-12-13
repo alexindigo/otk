@@ -43,6 +43,8 @@ import {
   isAssistantTerminal,
   knownHarnessState,
   latestTerminal,
+  type OutcomeTime,
+  outcomeTime,
   promptTextBlocks,
   reduceMessage,
 } from "@otk/protocol";
@@ -160,6 +162,10 @@ export interface ReportBridge extends ReportPort {
     input: { session: SessionID; correlation: string },
   ): Delivery | undefined;
   requestViews(session: string): RequestUpsert[];
+  requestsCovered(
+    session: string,
+    kind: "permission" | "question" | "form",
+  ): boolean;
   formCut(): number;
   mergeLocationForms(
     items: FormRequest[],
@@ -388,6 +394,7 @@ export function messageFactToMessage(
   const model = fact.model &&
     { model: fact.model.model, provider: fact.model.provider ?? "" };
   if (fact.role === "assistant") {
+    const outcome = reportedOutcomeTime(fact);
     // Legacy V2 classify.ts:359-360 uses unknown (null) cost and token counts.
     return {
       ...base,
@@ -412,6 +419,7 @@ export function messageFactToMessage(
       cost: fact.cost ?? null,
       error: fact.error,
       interrupted: fact.interrupted ?? false,
+      ...outcome && { outcomeTime: outcome },
     };
   }
   if (fact.role === "user") {
@@ -438,6 +446,29 @@ export function messageFactToMessage(
     revert: fact.revert,
     runStatus: runStatusFor(fact.runStatus, fact.runFailure),
   };
+}
+
+/** The canonical outcome instant of a settled reported reply. It uses the
+ * native completion, then the latest native output/part clock, never usage
+ * timing; an unsettled reply has none. */
+export function reportedOutcomeTime(
+  fact: MessageFact,
+): OutcomeTime | undefined {
+  const state = fact.runStatus?.state;
+  const settled = fact.terminal === true ||
+    fact.time.completed !== undefined || !!fact.error ||
+    fact.interrupted === true || state === "done" || state === "failed";
+  if (!settled) return;
+  return outcomeTime({
+    completed: fact.time.completed,
+    parts: [
+      fact.time.lastOutput,
+      ...fact.parts.map(function partClock(part) {
+        const time = part.call?.time ?? part.time;
+        return time?.end ?? time?.start;
+      }),
+    ],
+  });
 }
 
 function runStatusFor(
@@ -2417,6 +2448,20 @@ export function createReportBridge(
     return result;
   }
 
+  /** Typed absence needs complete coverage: every session in the scope is
+   * placed and its inventory of this kind is current. */
+  function requestsCovered(session: string, kind: RequestView): boolean {
+    synchronizeStart();
+    const index = sink.index;
+    for (const id of index ? index.descendants(session) : [session]) {
+      if (index?.snapshotEntry(id)?.deleted) continue;
+      if (index && !index.getMetadata(id)?.directory) return false;
+      const state = pending.get(id as SessionID);
+      if (!state || !requestIsCurrent(state, kind)) return false;
+    }
+    return true;
+  }
+
   async function refreshQuestions(
     session: SessionID,
     signal?: AbortSignal,
@@ -2964,6 +3009,7 @@ export function createReportBridge(
     applyPulledRequests,
     deliveryFor,
     requestViews: listRequestViews,
+    requestsCovered,
     refreshQuestions,
     mergeListed,
     hasTranscriptSnapshot,
