@@ -37,12 +37,16 @@ import {
   type DigestSink,
   type DirtySession,
   HarnessError,
-  NativeReadiness,
   type ProjectSeed,
   type ProviderReaders,
   type TranscriptMetadata,
   TurnTimingAccumulator,
 } from "@otk/harness";
+import {
+  type NativeReadAdmission,
+  NativeReadiness,
+  type WaitForNativeRead,
+} from "./native-readiness.ts";
 import {
   type V2Client,
   V2Client as Client,
@@ -119,8 +123,8 @@ export interface V2DigestReadiness {
   demanded?(metadata: SessionMetadata): void;
   work?(ms: number): void;
   wait?<T>(value: Promise<T>, join?: boolean): Promise<T>;
-  ioWait?: import("@otk/harness").WaitForNativeRead;
-  admission?: import("@otk/harness").DigestPort["admission"];
+  ioWait?: WaitForNativeRead;
+  admission?: NativeReadAdmission;
   listed?(rows: readonly SessionMetadata[], signal: AbortSignal): Promise<void>;
   prefetchList?(
     input: import("@otk/protocol").SessionListInput,

@@ -4,6 +4,7 @@ import { serviceHeaders } from "./discovery.ts";
 import { V2Client } from "./client.ts";
 import { OperationFailure } from "@otk/protocol";
 import type { EventDispatchPressure } from "@otk/harness";
+import type { NativeReadAdmission } from "./native-readiness.ts";
 
 export const V2_SILENCE_MS = 45_000;
 export interface V2Event {
@@ -57,10 +58,7 @@ export function decodeEvent(value: unknown): V2Event | undefined {
   return value as unknown as V2Event;
 }
 export interface StreamPorts {
-  admission?(
-    signal: AbortSignal,
-    lane: import("@otk/harness").NativeReadLane,
-  ): Promise<() => void>;
+  admission?: NativeReadAdmission;
   discover(signal: AbortSignal): Promise<DiscoveredService>;
   /** Acquire snapshot without publishing. The returned commit is abort-fenced. */
   resync(
@@ -107,10 +105,7 @@ export class V2Stream {
       replaybytes: number;
     },
     readonly fetcher: typeof fetch = fetch,
-    readonly admission?: (
-      signal: AbortSignal,
-      lane: import("@otk/harness").NativeReadLane,
-    ) => Promise<() => void>,
+    readonly admission?: NativeReadAdmission,
   ) {}
   get client(): V2Client {
     if (!this.#client) {

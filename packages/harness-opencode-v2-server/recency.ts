@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { NativeReadLane } from "@otk/harness";
+import type { NativeReadLane } from "./native-readiness.ts";
 import type { V2Client } from "./client.ts";
 import type { NativeSession } from "./metadata.ts";
 

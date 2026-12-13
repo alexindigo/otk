@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { DatabaseSync } from "node:sqlite";
 import type { SessionID, SessionIdentityFact } from "@otk/contract";
-import { cachedStatements } from "@otk/harness";
+import { cachedStatements } from "./sqlite-statements.ts";
 import type { ProjectSeed } from "@otk/harness";
 import type {
   SessionListInput,
