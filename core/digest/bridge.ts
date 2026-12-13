@@ -43,7 +43,9 @@ import type {
   SessionID,
   SessionIdentitiesInput,
   SessionIdentitiesResult,
+  UsageReadInput,
 } from "@otk/contract";
+import { usageReadFacts } from "../reports/hosted-reads.ts";
 import {
   historyAttachmentFact,
   historyAttachmentRef,
@@ -758,6 +760,13 @@ export class DigestBridge implements DigestPort {
     signal.throwIfAborted();
     if (!this.options.background?.reads?.includes(member)) {
       return { served: false };
+    }
+
+    if (member === "usage.get") {
+      const { id, turnID } = input as UsageReadInput;
+      const detail = await this.detail(id, turnID, signal);
+      signal.throwIfAborted();
+      return { served: true, value: usageReadFacts(detail) };
     }
 
     if (member === "history.entry") {

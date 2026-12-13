@@ -2,6 +2,8 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import type { ReaderHost, ReaderReadInput, SessionID } from "@otk/contract";
 import { type HistoryEntry, type TurnTiming, UsageLedger } from "@otk/protocol";
+import { DigestBridge } from "../../../core/digest/bridge.ts";
+import { cfg } from "../../support/config.ts";
 import {
   createProviderReader,
   providerReaderMembers,
@@ -243,6 +245,22 @@ Deno.test("usage.get round-trips turn-wide timing separately from call timing", 
     readers: {},
   })({ setup: {}, host: {} as ReaderHost });
   assertEquals(providerReaderMembers.includes("usage.get"), true);
+  const bridge = new DigestBridge({
+    provider: "fixture",
+    statePath: "unused",
+    policy: cfg().digest,
+    background: {
+      reads: ["usage.get"],
+      setup() {
+        return Promise.resolve({ setup: {} });
+      },
+    },
+    publish() {},
+  });
+  bridge.detail = function detail(session, turn, owned) {
+    assertEquals([session, turn, owned], [id, turnID, signal]);
+    return Promise.resolve(snapshot);
+  };
   for (
     const timing of [
       undefined,
@@ -270,6 +288,10 @@ Deno.test("usage.get round-trips turn-wide timing separately from call timing", 
           calls: [fact],
           aggregation: "reported",
           ...(timing && { timing }),
+        });
+        assertEquals(await bridge.readMember(input, signal), {
+          served: true,
+          value,
         });
         return { served: true, value };
       },

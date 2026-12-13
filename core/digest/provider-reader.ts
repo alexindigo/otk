@@ -45,9 +45,12 @@ import {
   historyEntry,
   imageListInput,
   imagePage,
-  omitUndefined,
 } from "../reports/capability-data.ts";
-import { sessionIdentity, usageSnapshot } from "../reports/hosted-reads.ts";
+import {
+  sessionIdentity,
+  usageReadFacts,
+  usageSnapshot,
+} from "../reports/hosted-reads.ts";
 import type { ReaderReadResult } from "./reader-generations.ts";
 
 export interface NativeReader extends Pick<DigestSink, "detail"> {
@@ -372,22 +375,7 @@ export function createProviderReader(
           }
           case "usage.get": {
             const { id, turnID } = input as UsageReadInput;
-            const { calls, summary, aggregation } = await native.detail(
-              id,
-              turnID,
-              signal,
-            );
-            return omitUndefined(
-              {
-                calls: calls.map(
-                  function usageFact({ turnID: _turnID, cost, ...fact }) {
-                    return { ...fact, cost: cost ?? undefined };
-                  },
-                ),
-                aggregation,
-                timing: summary.timing,
-              } satisfies UsageReadResult,
-            );
+            return usageReadFacts(await native.detail(id, turnID, signal));
           }
           case "history.entry": {
             const { id, message } = input as HistoryEntryInput;

@@ -92,6 +92,7 @@ export function indexBackground(
       "history.attachments",
       "images.list",
       "images.attachment",
+      "usage.get",
     ],
   };
 }
