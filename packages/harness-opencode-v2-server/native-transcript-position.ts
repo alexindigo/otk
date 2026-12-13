@@ -4,7 +4,7 @@ import { isAbsolute } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 
-interface NativeTranscriptSource {
+export interface NativeTranscriptSource {
   path: string;
   files: Files;
   admission?: Admission;
@@ -23,11 +23,12 @@ export interface NativeHeadInput {
   messageID?: string;
 }
 
-async function withNativeTranscriptDb<T>(
+export async function withNativeTranscriptDb<T>(
   source: NativeTranscriptSource,
   signal: AbortSignal,
-  read: (sql: DatabaseSync) => T,
+  read: (sql: DatabaseSync, path: string) => T,
   unavailable?: (error: unknown) => T,
+  lane: "foreground" | "background" = "foreground",
 ): Promise<T> {
   signal.throwIfAborted();
   let path: string;
@@ -41,7 +42,7 @@ async function withNativeTranscriptDb<T>(
   }
   signal.throwIfAborted();
 
-  const lease = await source.admission?.acquire({ lane: "foreground" }, {
+  const lease = await source.admission?.acquire({ lane }, {
     signal,
   });
   try {
@@ -55,7 +56,7 @@ async function withNativeTranscriptDb<T>(
       return unavailable(error);
     }
     try {
-      return read(sql);
+      return read(sql, path);
     } finally {
       sql.close();
     }

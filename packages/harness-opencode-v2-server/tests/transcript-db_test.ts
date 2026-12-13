@@ -2,16 +2,90 @@
 import { DatabaseSync } from "node:sqlite";
 import { assert, assertEquals, assertThrows } from "@std/assert";
 import { TranscriptReads } from "../transcript-reads.ts";
-import { Messages, SCAN_ROWS } from "../messages.ts";
+import { Messages, type NativeSession, SCAN_ROWS } from "../messages.ts";
+import type { V2Client } from "../client.ts";
+import { readNativeTranscriptFacts } from "../native-transcript-facts.ts";
 import { opencodeV2SessionID as ids } from "../ids.ts";
 const sid = ids.encode("ses_fixture");
-function fixture(): DatabaseSync {
-  const db = new DatabaseSync(":memory:");
+function fixture(path = ":memory:"): DatabaseSync {
+  const db = new DatabaseSync(path);
   db.exec(
     `CREATE TABLE session_message(id TEXT,session_id TEXT,type TEXT,seq INTEGER,time_created INTEGER,data TEXT);CREATE TABLE session_part(message_id TEXT,session_id TEXT,ordinal INTEGER,type TEXT,call_id TEXT,data TEXT);CREATE INDEX headers ON session_message(session_id,type,seq);`,
   );
   return db;
 }
+Deno.test("foreground transcript context uses the exact mapped session and native cutoff order", async function mappedTranscriptFacts() {
+  const root = await Deno.makeTempDir();
+  const path = `${root}/native.db`;
+  const db = fixture(path);
+  try {
+    db.exec(`
+      CREATE TABLE session_v2(id TEXT,project_id TEXT,directory TEXT);
+      INSERT INTO session_v2 VALUES ('ses_fixture','project','/fixture');
+      INSERT INTO session_message VALUES
+        ('msg_user','ses_fixture','user',12,1,'{}'),
+        ('msg_reply','ses_fixture','assistant',21,2,'{}'),
+        ('msg_reverted','ses_fixture','user',27,3,'{}'),
+        ('msg_other','ses_other','user',99,4,'{}');
+    `);
+    const raw = {
+      id: "ses_fixture",
+      projectID: "project",
+      location: { directory: "/fixture" },
+    } as NativeSession;
+    const messages = new Messages(() =>
+      ({
+        service: { endpoint: { url: "http://fixture" }, pid: 1 },
+        signal: new AbortController().signal,
+        read() {
+          throw new Error("A proven scalar read must not scan body pages");
+        },
+      }) as unknown as V2Client
+    );
+    const leases: string[] = [];
+    const facts = await readNativeTranscriptFacts(
+      {
+        path: "/native/service.db",
+        files: {
+          local(input) {
+            assertEquals(input.path, "/native/service.db");
+            return Promise.resolve({ path });
+          },
+          shared() {
+            throw new Error("Unexpected shared lookup");
+          },
+        },
+        admission: {
+          acquire({ lane }) {
+            leases.push(lane);
+            return Promise.resolve({
+              release() {
+                leases.push("released");
+              },
+            });
+          },
+        },
+      },
+      messages,
+      {
+        sessionID: sid,
+        messages: ["msg_reply"],
+        cutoff: "msg_reverted",
+      },
+      new AbortController().signal,
+      "foreground",
+      raw,
+    );
+    assert(facts.source.startsWith("sql:"));
+    assertEquals(facts.contexts.msg_reply.order, 21);
+    assertEquals(facts.contexts.msg_reply.replyTo, "msg_user");
+    assertEquals(facts.cutoffOrder, 27);
+    assertEquals(leases, ["foreground", "released", "foreground", "released"]);
+  } finally {
+    db.close();
+    await Deno.remove(root, { recursive: true });
+  }
+});
 for (const withInbox of [false, true]) {
   Deno.test(`failed selection anchors historical pending input despite later delivery and cancellation: inbox=${withInbox}`, () => {
     const db = fixture();

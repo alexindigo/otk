@@ -66,7 +66,11 @@ import {
   session,
   type SessionFacts,
 } from "./metadata.ts";
-import { V2SessionLists } from "./session-lists.ts";
+import {
+  sessionListFacts,
+  sessionListScope,
+  V2SessionLists,
+} from "./session-lists.ts";
 import { applyStartupChunks } from "./startup-chunks.ts";
 import { V2Catalogs } from "./catalogs.ts";
 import { Transcript } from "./transcript.ts";
@@ -75,6 +79,8 @@ import {
   readNativeTranscriptHead,
   readNativeTranscriptPosition,
 } from "./native-transcript-position.ts";
+import { readNativeTranscriptFacts } from "./native-transcript-facts.ts";
+import { type TranscriptInput, TranscriptReads } from "./transcript-reads.ts";
 import { errorText } from "./classify.ts";
 import { revertSession, sessionActions } from "./session-actions.ts";
 import { readSessionActivity, withSessionActivity } from "./recency.ts";
@@ -189,34 +195,13 @@ export class OpencodeV2ServerAdapter implements Adapter {
         );
         return { session: reportedSessionDetails(value, metadata(raw)) };
       }),
-    list: (
-      { workspace, parentID, rootsOnly, query, cursor, limit },
-      { signal },
-    ) =>
+    list: (input, { signal }) =>
       sessionRead(signal, async () => {
-        const directory = workspace?.path;
-        if (
-          workspace && workspace.kind !== "directory" ||
-          directory === undefined && parentID === undefined
-        ) {
-          throw new HarnessError(
-            "params",
-            "A session directory or parent is required.",
-          );
-        }
-        const page = await this.#readSessionList({
-          // Parent-scoped reads ignore directory, including across checkouts.
-          directory: directory ?? "",
-          parentID: parentID ?? (rootsOnly ? null : undefined),
-          query,
-          before: cursor,
-          limit,
-        }, signal);
-        return {
-          items: page.items.map(reportedSession),
-          sourceGeneration: page.generation,
-          ...(page.older === null ? {} : { cursor: page.older }),
-        };
+        const page = await this.#readSessionList(
+          sessionListScope(input),
+          signal,
+        );
+        return sessionListFacts(page);
       }),
     children: ({ id }, { signal }) =>
       sessionRead(signal, async () => ({
@@ -428,6 +413,30 @@ export class OpencodeV2ServerAdapter implements Adapter {
           diagnostic,
         );
       },
+      ...(config.nativeDbPath && {
+        facts: (
+          input: TranscriptInput,
+          lifetime: AbortSignal,
+          messages: Messages,
+          observed?: import("./messages.ts").NativeSession,
+          lane: "foreground" | "background" = "foreground",
+        ) => {
+          const native = this.#nativeTranscript(lifetime);
+          return native
+            ? readNativeTranscriptFacts(
+              native.source,
+              messages,
+              input,
+              native.signal,
+              lane,
+              observed,
+            )
+            : new TranscriptReads(messages, () => undefined).facts(
+              input,
+              lifetime,
+            );
+        },
+      }),
       policy: config.messages,
       digest,
       recoveredFailure: (
@@ -867,17 +876,10 @@ export class OpencodeV2ServerAdapter implements Adapter {
     input: SessionListInput,
     signal = new AbortController().signal,
   ) {
-    if (input.parentID) ids.decode(input.parentID);
-    const result = this.digest
-      ? await this.digest.read("sessions.list", input, {
-        owner: `sessions:${crypto.randomUUID()}`,
-        priority: "user",
-        signal,
-      })
-      : await this.#lists.readFrom(input, signal, () => ({
-        client: this.stream.client,
-        db: undefined,
-      }));
+    const result = await this.#lists.readFrom(input, signal, () => ({
+      client: this.stream.client,
+      db: undefined,
+    }));
     for (const row of result.items) this.#merge(row);
     return result;
   }

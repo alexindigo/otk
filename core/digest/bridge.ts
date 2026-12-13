@@ -5,6 +5,7 @@ import type {
   DigestPublication,
   DigestScope,
   DirtySession,
+  ProviderReadCodec,
   ProviderReadCodecs,
   ProviderReadKinds,
   ProviderReadOptions,
@@ -40,6 +41,7 @@ import type { ReaderReadResult } from "./reader-generations.ts";
 import { openInstanceStorage } from "./reader-storage.ts";
 import { imageListFact } from "../reports/capability-data.ts";
 import { usageReadFacts } from "../reports/hosted-reads.ts";
+import { readerReadCodec } from "./reader-read-codec.ts";
 
 export interface DigestBridgeOptions {
   /** Runtime identity for tracing, never a provider or cache key. */
@@ -810,13 +812,9 @@ export class DigestBridge implements DigestPort {
     { member, input }: ReaderReadInput,
     signal: AbortSignal,
   ): Promise<ReaderReadResult> {
-    if (
-      !this.options.managedReader ||
-      (member !== "sessions.identities" && member !== "images.attachment" &&
-        member !== "messages.get" && member !== "images.list" &&
-        member !== "usage.get") ||
-      !this.options.background?.reads?.includes(member)
-    ) return { served: false };
+    if (!this.options.background?.reads?.includes(member)) {
+      return { served: false };
+    }
 
     if (member === "usage.get") {
       const { id, turnID } = input as UsageReadInput;
@@ -878,6 +876,14 @@ export class DigestBridge implements DigestPort {
       return { served: true, value: imageListFact(page) };
     }
 
+    if (member !== "sessions.identities") {
+      return await this.read("reader.foreground", { member, input }, {
+        owner: `reader:${crypto.randomUUID()}`,
+        priority: "user",
+        signal,
+      });
+    }
+
     const { ids } = input as SessionIdentitiesInput;
     const rows = await this.read("identity.batch", { ids: [...ids] }, {
       owner: `identity:${crypto.randomUUID()}`,
@@ -916,8 +922,12 @@ export class DigestBridge implements DigestPort {
       signal.throwIfAborted();
       await this.start();
       signal.throwIfAborted();
-      const codec = this.options.reads?.[kind];
-      if (!codec) throw new Error("Provider read not selected");
+      const codec = (kind === "reader.foreground"
+        ? readerReadCodec
+        : this.options.reads?.[kind]) as ProviderReadCodec<K> | undefined;
+      if (!codec) {
+        throw new Error("Provider read not selected");
+      }
       const builder = codec.create();
       let part = 0;
       const promotion = options.warm?.aborted ? undefined : options.warm;
@@ -942,12 +952,18 @@ export class DigestBridge implements DigestPort {
               message.failure.diagnosticID,
             );
           }
-          if (message.t !== "read.result") return;
+          if (message.t !== "read.result") {
+            return;
+          }
           if (
             message.kind !== kind || message.part !== part++
-          ) throw new Error("Out-of-order provider read");
+          ) {
+            throw new Error("Out-of-order provider read");
+          }
           builder.append(message.value);
-          if (message.last) return { value: builder.finish() };
+          if (message.last) {
+            return { value: builder.finish() };
+          }
         },
         promotion,
       );

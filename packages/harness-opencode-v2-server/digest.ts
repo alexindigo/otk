@@ -54,7 +54,12 @@ import {
 } from "./client.ts";
 import { discoverV2 } from "./discovery.ts";
 import { V2NativeDb } from "./native-db.ts";
-import { V2SessionLists } from "./session-lists.ts";
+import { proveTranscriptSession } from "./native-transcript-facts.ts";
+import {
+  sessionListFacts,
+  sessionListScope,
+  V2SessionLists,
+} from "./session-lists.ts";
 import { metadata, reportedSession, type SessionFacts } from "./metadata.ts";
 import { hydratedFacts, sessionFactsSource } from "./hydrated-facts.ts";
 import { readSessionActivity, withSessionActivity } from "./recency.ts";
@@ -141,6 +146,7 @@ export function indexBackground(
     },
     reads: [
       "sessions.identities",
+      "sessions.list",
       "messages.get",
       "history.list",
       "history.attachments",
@@ -861,6 +867,16 @@ export class OpencodeV2DigestSink implements DigestSink {
         },
       };
     });
+  }
+  async listSessions(
+    input: import("@otk/contract").SessionsListInput,
+    signal: AbortSignal,
+  ): Promise<import("@otk/contract").SessionsListResult> {
+    const page = await this.readers["sessions.list"]!(
+      sessionListScope(input),
+      signal,
+    );
+    return sessionListFacts(page);
   }
   async getMessage(
     input: MessagesGetInput,
@@ -1584,46 +1600,7 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
         : raw;
     }
     try {
-      const db = native.db;
-      for (
-        const [table, required] of [["session_v2", [
-          "id",
-          "project_id",
-          "directory",
-        ]], ["session_message", [
-          "id",
-          "session_id",
-          "type",
-          "seq",
-          "time_created",
-          "data",
-        ]], ["session_part", [
-          "message_id",
-          "session_id",
-          "ordinal",
-          "type",
-          "call_id",
-          "data",
-        ]]] as const
-      ) {
-        const columns = new Set(
-          db.prepare(`PRAGMA table_info(${table})`).all().map((r) => r.name),
-        );
-        if (required.some((c) => !columns.has(c))) {
-          throw new Error("Incompatible V2 native schema");
-        }
-      }
-      const row = db.prepare(
-        "SELECT directory,project_id FROM session_v2 WHERE id=?",
-      ).get(raw.id);
-      if (
-        row &&
-        (row.directory !== raw.location.directory ||
-          row.project_id !== raw.projectID)
-      ) throw new Error("V2 database session identity differs from service");
-      if (!row) {
-        throw new Error("V2 database has not observed the requested session");
-      }
+      proveTranscriptSession(native.db, raw);
       this.#provenNative = native;
       this.#source =
         `sql:${native.identity}:${client.service.pid}:connection:${this.#connection}`;

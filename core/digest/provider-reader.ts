@@ -18,6 +18,8 @@ import type {
   SessionID,
   SessionIdentitiesInput,
   SessionIdentitiesResult,
+  SessionsListInput,
+  SessionsListResult,
   UsageReadInput,
   UsageReadResult,
 } from "@otk/contract";
@@ -46,6 +48,10 @@ import type { DirtySession } from "@otk/harness";
 import type { ReaderDeliveries } from "./protocol.ts";
 
 export interface NativeReader extends Pick<DigestSink, "detail"> {
+  listSessions?(
+    input: SessionsListInput,
+    signal: AbortSignal,
+  ): Promise<SessionsListResult>;
   getMessage?(
     input: MessagesGetInput,
     signal: AbortSignal,
@@ -407,6 +413,12 @@ export function createProviderReader(
             if (!native.identities) break;
             return await native.identities(
               input as SessionIdentitiesInput,
+              signal,
+            );
+          case "sessions.list":
+            if (!native.listSessions) break;
+            return await native.listSessions(
+              input as SessionsListInput,
               signal,
             );
           case "usage.get": {

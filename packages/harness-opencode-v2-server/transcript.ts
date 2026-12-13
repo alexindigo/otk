@@ -759,6 +759,9 @@ export class Transcript {
         facts?(
           input: TranscriptInput,
           signal: AbortSignal,
+          messages: Messages,
+          observed?: NativeSession,
+          lane?: "foreground" | "background",
         ): Promise<TranscriptFacts>;
         prefetch?(
           input: PrefetchInput,
@@ -1127,7 +1130,14 @@ export class Transcript {
     signal: AbortSignal,
     reader = this.reader,
   ): Promise<TranscriptFacts> {
-    if (this.options.facts) return await this.options.facts(input, signal);
+    if (this.options.facts) {
+      return await this.options.facts(
+        input,
+        signal,
+        reader,
+        this.#baselines.get(input.sessionID)?.raw,
+      );
+    }
     if (this.options.digest) {
       return await this.options.digest.read("opcv2.transcript", input, {
         owner: `v2-transcript:${input.sessionID}`,
@@ -1208,7 +1218,7 @@ export class Transcript {
   #next(id: string, baseline: Baseline, before?: string): void {
     if (
       !before || !this.#cache || this.#boundaryUses.get(id)?.retire ||
-      (!this.options.prefetch && !this.options.digest)
+      (!this.options.prefetch && !this.options.facts && !this.options.digest)
     ) return;
     const key = this.#key(id, baseline, before);
     if (this.#cache.get(key) || this.#prefetch.has(key)) return;
@@ -1224,6 +1234,8 @@ export class Transcript {
     this.#prefetch.set(key, work);
     const read = this.options.prefetch
       ? this.options.prefetch(input, controller.signal)
+      : this.options.facts
+      ? this.#prefetchNative(input, controller.signal, baseline.raw)
       : this.options.digest!.read("opcv2.message.prefetch", input, {
         owner: `v2-prefetch:${id}`,
         priority: "background",
@@ -1241,6 +1253,28 @@ export class Transcript {
         if (this.#prefetch.get(key) === work) this.#prefetch.delete(key);
       }),
     );
+  }
+  async #prefetchNative(
+    input: PrefetchInput,
+    signal: AbortSignal,
+    observed: NativeSession,
+  ): Promise<PrefetchPage> {
+    const page = await this.reader.page(
+      input.sessionID,
+      input.limit,
+      input.before,
+      signal,
+      undefined,
+      "background",
+    );
+    const facts = await this.options.facts!(
+      { ...input, messages: page.items.map((message) => message.id) },
+      signal,
+      this.reader,
+      observed,
+      "background",
+    );
+    return { page, facts };
   }
   subscriptions(id: string, count: number, project = true): void {
     ids.decode(id);

@@ -79,6 +79,11 @@ export interface HelperAggregate {
   toolCount: number;
   current?: { name: string; title?: string; startedAt: number };
 }
+
+/** Run a bounded scalar SQL read under the native source owner's permit. */
+export type TranscriptSQL = <T>(
+  read: (sql: Pick<DatabaseSync, "prepare">) => T,
+) => T | undefined | Promise<T | undefined>;
 /** Transient JSON fragments use the existing credited worker channel. */
 function jsonCodec<
   K extends
@@ -442,8 +447,8 @@ export class TranscriptReads {
     limit: number,
     only?: readonly string[],
     after?: number,
+    sql: Pick<DatabaseSync, "prepare"> | undefined = this.native(),
   ): ScalarMessage[] | undefined {
-    const sql = this.native();
     if (!sql) return;
     const rows = sql.prepare(`SELECT id,type,seq,time_created,
       ${this.#migrationSQL(sql)} AS migrated,
@@ -565,13 +570,19 @@ export class TranscriptReads {
   async facts(
     input: TranscriptInput,
     signal: AbortSignal,
+    readSql: TranscriptSQL = (read) => {
+      const sql = this.native();
+      return sql && read(sql);
+    },
+    fallbackSource?: () => string,
   ): Promise<TranscriptFacts> {
-    const native = this.sqlFacts(input);
+    const native = await readSql((sql) => this.sqlFacts(input, sql));
     if (native) {
       const steps = await this.#sqlQuestionSteps(
         input.sessionID,
         native.metadata.boundaries,
         signal,
+        readSql,
       );
       if (steps.length) {
         native.questionSteps = steps;
@@ -602,43 +613,58 @@ export class TranscriptReads {
         input.messages,
         input.cutoff,
       ),
-      source: this.native()
-        ? `api:fallback:${this.source?.() ?? "sql"}`
-        : this.source?.() ?? "api",
+      source: fallbackSource?.() ??
+        (this.native()
+          ? `api:fallback:${this.source?.() ?? "sql"}`
+          : this.source?.() ?? "api"),
     };
   }
   async #sqlQuestionSteps(
     sessionID: string,
     boundaries: readonly import("@otk/protocol").ReplyBoundary[],
     signal: AbortSignal,
+    readSql: TranscriptSQL,
   ) {
-    const sql = this.native();
-    if (!sql) return [];
     const session = ids.decode(sessionID);
-    const ranges = sql.prepare(
-      `SELECT MIN(seq) AS first,MAX(seq) AS last FROM session_message WHERE session_id=? AND id IN (?,?)`,
-    );
-    const hasQuestion = sql.prepare(
-      `SELECT 1 FROM session_message m WHERE session_id=? AND seq BETWEEN ? AND ? AND type='assistant' AND (
+    function questionRange(
+      sql: Pick<DatabaseSync, "prepare">,
+      firstID: string,
+      lastID: string,
+    ) {
+      const range = sql.prepare(
+        `SELECT MIN(seq) AS first,MAX(seq) AS last FROM session_message WHERE session_id=? AND id IN (?,?)`,
+      ).get(session, firstID, lastID);
+      if (range?.first == null || range.last == null) return;
+      const first = Number(range.first), last = Number(range.last);
+      const hasQuestion = sql.prepare(
+        `SELECT 1 FROM session_message m WHERE session_id=? AND seq BETWEEN ? AND ? AND type='assistant' AND (
       EXISTS(SELECT 1 FROM session_part p WHERE p.session_id=m.session_id AND p.message_id=m.id AND p.type='tool' AND json_valid(p.data) AND json_extract(p.data,'$.name')='question') OR
       EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(m.data) THEN m.data ELSE '{}' END,'$.content') p WHERE json_extract(p.value,'$.type')='tool' AND json_extract(p.value,'$.name')='question')
     ) LIMIT 1`,
-    );
+      ).get(session, first, last);
+      if (hasQuestion) return { first, last };
+    }
     const turns: QuestionStep[] = [];
     for (const { turnID, firstID, lastID } of boundaries) {
       signal.throwIfAborted();
       if (!firstID || !lastID) continue;
-      const range = ranges.get(session, firstID, lastID);
-      if (range?.first == null || range.last == null) continue;
-      const first = Number(range.first), last = Number(range.last);
-      if (!hasQuestion.get(session, first, last)) continue;
+      const range = await readSql((sql) => questionRange(sql, firstID, lastID));
+      if (!range) continue;
+      const { first, last } = range;
       let before = last + 1;
       const steps: QuestionStep[] = [];
       while (before > first) {
         signal.throwIfAborted();
-        const batch =
-          this.sqlHeaders(sessionID, before, SCAN_ROWS, undefined, first - 1) ??
-            [];
+        const batch = await readSql((sql) =>
+          this.sqlHeaders(
+            sessionID,
+            before,
+            SCAN_ROWS,
+            undefined,
+            first - 1,
+            sql,
+          )
+        ) ?? [];
         for (const row of batch) {
           if (row.timing) {
             steps.push({
@@ -649,7 +675,9 @@ export class TranscriptReads {
             });
           }
         }
-        if (batch.length < SCAN_ROWS) break;
+        if (batch.length < SCAN_ROWS) {
+          break;
+        }
         before = batch[batch.length - 1].seq;
         await this.yieldRead(signal);
       }
@@ -657,8 +685,10 @@ export class TranscriptReads {
     }
     return turns;
   }
-  sqlFacts(input: TranscriptInput): TranscriptFacts | undefined {
-    const sql = this.native();
+  sqlFacts(
+    input: TranscriptInput,
+    sql: Pick<DatabaseSync, "prepare"> | undefined = this.native(),
+  ): TranscriptFacts | undefined {
     if (!sql) return;
     const sid = ids.decode(input.sessionID),
       cutoff = input.cutoff

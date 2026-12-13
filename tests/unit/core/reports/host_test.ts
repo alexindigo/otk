@@ -3422,6 +3422,70 @@ Deno.test("host treats absent checks as present but refuses missing and unknown 
   }
 });
 
+Deno.test("host preserves the native session list cursor and only falls back when the reader declines", async function testSessionListReader() {
+  const calls: ReaderReadInput[] = [];
+  const failure = new Error("Native list failed");
+  let mode: "served" | "declined" | "failed" = "served";
+  const f = fixture(
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      readMember(input) {
+        calls.push(input);
+        if (mode === "failed") return Promise.reject(failure);
+        if (mode === "declined") return Promise.resolve({ served: false });
+        return Promise.resolve({
+          served: true,
+          value: {
+            items: [{ ...session, title: "Native" }],
+            cursor: "older",
+            sourceGeneration: "source",
+          },
+        });
+      },
+      scope() {},
+      release() {},
+      hydrate() {
+        return Promise.resolve();
+      },
+    },
+  );
+  const { core } = f.harness;
+  await core.start(f.sink);
+  try {
+    const input = {
+      directory: "/work",
+      parentID: null,
+      before: "token",
+      limit: 7,
+    };
+    const page = await core.listSessions(input);
+    assertEquals([page.items[0].title, page.older, page.generation], [
+      "Native",
+      "older",
+      "source",
+    ]);
+    assertEquals(calls, [{
+      member: "sessions.list",
+      input: { workspace, rootsOnly: true, cursor: "token", limit: 7 },
+    }]);
+    mode = "failed";
+    assert(await assertRejects(() => core.listSessions(input)) === failure);
+    assertEquals(f.calls.filter(([kind]) => kind === "list"), []);
+    mode = "declined";
+    assertEquals((await core.listSessions(input)).items[0].title, "Example");
+    assertEquals(f.calls.filter(([kind]) => kind === "list").length, 1);
+  } finally {
+    await core.stop();
+  }
+});
+
 Deno.test("host converts the required reads and captures the publication during message listing", async function testRequiredReads() {
   const { harness, calls, sink } = fixture();
   const { core } = harness;
