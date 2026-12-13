@@ -275,7 +275,8 @@ test("V1 native status owns work; disconnect and candidate absence cannot refres
     },
   );
   settings.harness.url = `http://127.0.0.1:${server.addr.port}`;
-  const adapter = new OpencodeV1Adapter(
+  const adapter = withTestReports(
+    OpencodeV1Adapter,
     settings,
     testPublication(settings.messages),
   );

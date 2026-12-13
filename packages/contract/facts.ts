@@ -611,6 +611,8 @@ export interface RequestFact {
   directory?: string;
   fields?: FormFieldFact[];
   fresh?: boolean;
+  presentation?: OpenValue<"question">;
+  questionID?: string;
   ext?: FactExtension;
 }
 

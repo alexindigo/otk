@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../../../tests/support/transcript-publication.ts";
 import { opencodeV1SessionID } from "@otk/harness-opencode-v1";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
@@ -82,7 +85,8 @@ for (const method of ["shell", "command"] as const) {
         release = resolve;
       });
     };
-    const adapter = new Opencode1Adapter(
+    const adapter = withTestReports(
+      Opencode1Adapter,
       cfg,
       testPublication(cfg.messages),
       fetcher,
@@ -207,7 +211,8 @@ for (const method of ["shell", "command"] as const) {
           }, { once: true });
         });
       };
-      const adapter = new Opencode1Adapter(
+      const adapter = withTestReports(
+        Opencode1Adapter,
         cfg,
         testPublication(cfg.messages),
         fetcher,

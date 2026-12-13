@@ -27,6 +27,9 @@ interface ReportingHarness {
   readReportedSession(id: SessionID, signal: AbortSignal): Promise<SessionFact>;
   readProjects(signal: AbortSignal): Promise<NativeProjectListResult>;
   readPageFacts?: import("../../core/reports/page-read.ts").ReadNativePage;
+  liveOutcomes?: NonNullable<
+    Parameters<typeof legacyReportBinding>[0]["readOutcomes"]
+  >;
 }
 
 /** Direct legacy-adapter fixtures use the same real report bridge as main. */
@@ -54,9 +57,17 @@ export function withTestReports<
     readProjects: function readProjects(signal) {
       return adapter.readProjects(signal);
     },
+    readOutcomes: function readOutcomes(input, call) {
+      return adapter.liveOutcomes?.(input, call) ??
+        Promise.resolve({ items: [] });
+    },
   });
   const adapter = new create(
-    { ...config, report: binding.report } as Config,
+    {
+      ...config,
+      report: binding.report,
+      digestReadback: binding.digestReadback,
+    } as unknown as Config,
     publication,
     ...options,
   );

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../../../tests/support/transcript-publication.ts";
 import { assertEquals, assertRejects } from "@std/assert";
 import { OpencodeV1Adapter } from "../adapter.ts";
 import { cfg } from "../../../tests/support/config.ts";
@@ -329,7 +332,8 @@ Deno.test("@load @messages standalone demanded miss joins canceled speculative I
     aborted = Promise.withResolvers<void>(),
     settle = Promise.withResolvers<void>();
   let reads = 0, active = 0, maximum = 0;
-  const adapter = new OpencodeV1Adapter(
+  const adapter = withTestReports(
+    OpencodeV1Adapter,
     settings,
     testPublication(settings.messages),
     async (input, init) => {
@@ -651,7 +655,8 @@ function fixture() {
     }
     throw new Error(`Unexpected native read ${url}`);
   };
-  const adapter = new OpencodeV1Adapter(
+  const adapter = withTestReports(
+    OpencodeV1Adapter,
     settings,
     testPublication(settings.messages),
     fetcher,

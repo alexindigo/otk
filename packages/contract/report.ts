@@ -75,6 +75,8 @@ export interface SessionsReport {
   remove?: SessionID[];
   complete?: SessionsComplete;
   activity?: ActivityFact[];
+  /** Current means activity lists every non-idle session of this instance. */
+  activityComplete?: { authority: ReportAuthority };
   bootstrapped?: true;
 }
 

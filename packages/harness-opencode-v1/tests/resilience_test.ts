@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../../../tests/support/transcript-publication.ts";
 import { opencodeV1SessionID as ids } from "../ids.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
@@ -112,7 +115,8 @@ async function recording(
       ),
     );
   };
-  const adapter = new Opencode1Adapter(
+  const adapter = withTestReports(
+    Opencode1Adapter,
     settings,
     buffers,
     fetcher,
@@ -307,7 +311,7 @@ test("adapter contains buffered and live poisoned events and failed follow-up re
   }
 });
 
-test("connector and core use the same index owner, including authoritative directory changes", async () => {
+test("native directory changes reach both connector routing and the core index", async () => {
   const directories: string[] = [];
   const record = await recording((url) => {
     if (url.pathname === "/agent") {
@@ -316,11 +320,11 @@ test("connector and core use the same index owner, including authoritative direc
     }
   });
   try {
-    const entry = record.index.get("opcv1-root")!;
-    record.index.upsert({
-      ...entry,
-      title: "Core owner edit",
-      directory: "/changed",
+    record.send("session.updated", {
+      info: {
+        ...session("root", undefined, "/changed"),
+        title: "Core owner edit",
+      },
     });
     record.send("session.status", {
       sessionID: "root",

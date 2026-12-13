@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../support/transcript-publication.ts";
 import { test } from "../support/resources.ts";
 import { assertEquals, assertThrows } from "@std/assert";
 import { join } from "@std/path";
@@ -26,7 +29,8 @@ test("frecency RPC uses authoritative session directory instead of a client-clai
     store = new Frecency(db, frecencyOptions);
   const settings = cfg();
   settings.harness.db = join(root, "missing.db");
-  const adapter = new Opencode1Adapter(
+  const adapter = withTestReports(
+    Opencode1Adapter,
     settings,
     testPublication(settings.messages),
     (input) => {

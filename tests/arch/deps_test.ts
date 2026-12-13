@@ -683,8 +683,8 @@ Deno.test("connector and core cannot retain a second session-index map", async (
     (await read("core/instances.ts")).includes("this.harness.core.start(sink)"),
   );
   assert(
-    (await read("packages/harness-opencode-v1/adapter.ts")).includes(
-      "this.#index = sink.index ?? new SessionIndex()",
+    !(await read("packages/harness-opencode-v1/adapter.ts")).includes(
+      "sink.index",
     ),
   );
 });

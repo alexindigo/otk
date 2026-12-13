@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../../../tests/support/transcript-publication.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
@@ -56,7 +59,8 @@ test("seed-only reconciliation clears previously observed busy activity using de
     deleteIntent: () => Promise.resolve(),
     stop: () => Promise.resolve(),
   };
-  const adapter = new Opencode1Adapter(
+  const adapter = withTestReports(
+    Opencode1Adapter,
     cfg(),
     testPublication(cfg().messages),
     (input, init) => {
@@ -277,7 +281,8 @@ for (
         ),
       );
     };
-    const adapter = new Opencode1Adapter(
+    const adapter = withTestReports(
+      Opencode1Adapter,
       settings,
       testPublication(settings.messages),
       fetcher,
@@ -479,7 +484,8 @@ for (const failed of ["/session/status", "/permission", "/question"]) {
           : [],
       );
     };
-    const adapter = new Opencode1Adapter(
+    const adapter = withTestReports(
+      Opencode1Adapter,
       settings,
       testPublication(settings.messages),
       fetcher,

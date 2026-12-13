@@ -38,6 +38,7 @@ import type {
   RequestFact,
   SelectionFact,
   SessionFact,
+  TerminalEvidenceFact,
   WorkspaceFact,
 } from "./facts.ts";
 import type { SessionID } from "./ids.ts";
@@ -186,10 +187,26 @@ export interface SessionsLiveInput {
 // deno-lint-ignore no-empty-interface -- additional result fields are optional.
 export interface SessionsLiveResult {}
 
+/** Existing terminal evidence for one requested session. @implementedBy adapter */
+export interface SessionLiveOutcome {
+  id: SessionID;
+  parentID?: SessionID;
+  terminal?: TerminalEvidenceFact;
+}
+
+/** Draft 9 A6 row 2. @implementedBy adapter */
+export interface SessionsLiveOutcomesResult {
+  items: readonly SessionLiveOutcome[];
+}
+
 /** Draft 9 A6 row 2. When absent OTK re-reads open sessions with bounded backoff. @implementedBy adapter */
 export interface SessionsLiveCapability {
   hold?(input: SessionsLiveInput, call: Call): Promise<SessionsLiveResult>;
   release?(input: SessionsLiveInput, call: Call): Promise<SessionsLiveResult>;
+  outcomes?(
+    input: SessionsLiveInput,
+    call: Call,
+  ): Promise<SessionsLiveOutcomesResult>;
 }
 
 /** Draft 9 A6 row 4. An unrecognized part cannot be silently dropped. @implementedBy otk */

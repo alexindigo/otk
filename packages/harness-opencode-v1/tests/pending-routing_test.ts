@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../../../tests/support/transcript-publication.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { type DigestPort, SessionIndex } from "@otk/harness";
 import type { ContentOp, SessionMetadata } from "@otk/protocol";
@@ -209,7 +212,8 @@ async function routedAdapter(unavailable: boolean) {
     deleteIntent: () => Promise.resolve(),
   };
   let stream!: ReadableStreamDefaultController<Uint8Array>, ready = false;
-  const adapter = new OpencodeV1Adapter(
+  const adapter = withTestReports(
+    OpencodeV1Adapter,
     cfg(),
     testPublication(cfg().messages),
     (input, init) => {

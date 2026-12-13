@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../../../tests/support/transcript-publication.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { fixtureMessagePolicy } from "../../../tests/support/message-pages.ts";
 import { assertEquals } from "@std/assert";
@@ -8,7 +11,8 @@ import { tempDir, test } from "../../../tests/support/resources.ts";
 import { join } from "@std/path";
 test("restore resolves its directory and posts unrevert before returning authoritative session", async () => {
   const calls: unknown[] = [];
-  const adapter = new Opencode1Adapter(
+  const adapter = withTestReports(
+    Opencode1Adapter,
     {
       ...cfg(),
       harness: {

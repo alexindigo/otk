@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../../../tests/support/transcript-publication.ts";
 import { assertEquals } from "@std/assert";
 import { type DigestPort, SessionIndex } from "@otk/harness";
 import type { SessionMetadata } from "@otk/protocol";
@@ -80,7 +83,8 @@ test("selected digest bootstrap prepares attention and publishes metadata within
     release() {},
     stop: () => Promise.resolve(),
   };
-  const adapter = new OpencodeV1Adapter(
+  const adapter = withTestReports(
+    OpencodeV1Adapter,
     settings,
     testPublication(settings.messages),
     (input, init) => {

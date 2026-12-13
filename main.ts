@@ -548,13 +548,38 @@ export async function start(
         diagnostics,
       );
       const transcript = new TranscriptPublication(cfg.messages);
+      const binding = legacyReportBinding({
+        publication: transcript,
+        now: Date.now,
+        diagnostic: function reportDiagnostic(value) {
+          diagnostic("warn", `adapter reports (${instance.id})`, value);
+        },
+        readSession: function readSession(id, signal) {
+          return backend.readReportedSession(id, signal);
+        },
+        readProjects: function readProjects(signal) {
+          return backend.readProjects(signal);
+        },
+        readQuestions: function readQuestions(id, signal) {
+          return backend.refreshReportedQuestions(id, signal);
+        },
+        readOutcomes: function readOutcomes(input, call) {
+          return backend.liveOutcomes(input, call);
+        },
+      });
       const backend = new OpencodeV1Adapter(
-        { ...cfg, harness: instance.native },
+        {
+          ...cfg,
+          harness: instance.native,
+          report: binding.report,
+          digestReadback: binding.digestReadback,
+        },
         transcript,
         fetch,
         digest.bridge,
         diagnostic,
       );
+      binding.bind(backend.core);
       instances = new InstanceRegistry<
         InstanceDescriptor | ProfileAdapterDescriptor
       >(
