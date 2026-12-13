@@ -1487,6 +1487,82 @@ Deno.test("contract hosting: deferred usage shares replay clocks and revert evid
   await f.harness.core.stop();
 });
 
+Deno.test("host uses the declared usage reader and falls back to the same contract shape", async function testHostedUsageReader() {
+  const readerTiming = {
+    state: "known",
+    start: 1,
+    end: 9,
+    workingMs: 5,
+  } as const;
+  const fallbackTiming = {
+    state: "unknown",
+    start: 1,
+    terminal: true,
+    reason: "missing-end",
+    explanation: "No endpoint",
+  } as const;
+  const inputs: unknown[] = [];
+  const f = fixture(
+    undefined,
+    true,
+    environment,
+    {
+      "index.background": {
+        reads: ["usage.get"],
+        setup() {
+          return Promise.resolve({ setup: {} });
+        },
+      },
+      usage: {
+        get(input) {
+          inputs.push(input);
+          return Promise.resolve({ calls: [], timing: fallbackTiming });
+        },
+      },
+    },
+    undefined,
+    undefined,
+    undefined,
+    {
+      spawn() {
+        return {
+          read(input) {
+            assertEquals(input.member, "usage.get");
+            const request = input.input as { id: string; turnID: string };
+            assertEquals(request.id, id);
+            return Promise.resolve(
+              request.turnID === "worker"
+                ? { served: true, value: { calls: [], timing: readerTiming } }
+                : { served: false },
+            );
+          },
+          close() {
+            return Promise.resolve();
+          },
+          terminate() {
+            throw new Error("Cooperative reader must join");
+          },
+        };
+      },
+      report() {},
+    },
+  );
+  await f.harness.core.start(f.sink);
+  f.declare(["usage.get"]);
+  const usage = f.harness.capabilities.usage!;
+  const worker = await usage.getUsage(id, "worker");
+  assertEquals(worker.summary.timing, readerTiming);
+  assertEquals(worker.version, f.publication.replay.version(id));
+  assertEquals(worker.clock, f.publication.replay.clock(id));
+  assertEquals(inputs, []);
+  assertEquals(
+    (await usage.getUsage(id, "fallback")).summary.timing,
+    fallbackTiming,
+  );
+  assertEquals(inputs, [{ id, turnID: "fallback" }]);
+  await f.harness.core.stop();
+});
+
 Deno.test("contract hosting: deferred directory catalog publishes changed results and releases the watch", async function testHostedDirectoryCatalog() {
   const inputs: unknown[] = [];
   let name = "Before";

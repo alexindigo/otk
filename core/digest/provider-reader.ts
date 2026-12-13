@@ -13,12 +13,28 @@ import type {
   ReaderReadInput,
   SessionFact,
   SessionID,
+  UsageReadInput,
+  UsageReadResult,
 } from "@otk/contract";
-import type { ProviderReaders, ProviderReadKinds } from "@otk/harness";
-import type { PromptPart, SessionMetadata } from "@otk/protocol";
-import { imageListInput, imagePage } from "../reports/capability-data.ts";
+import type {
+  DigestSink,
+  ProviderReaders,
+  ProviderReadKinds,
+} from "@otk/harness";
+import type {
+  PromptPart,
+  SessionMetadata,
+  TurnUsageSnapshot,
+} from "@otk/protocol";
+import {
+  imageListInput,
+  imagePage,
+  omitUndefined,
+} from "../reports/capability-data.ts";
+import { usageSnapshot } from "../reports/hosted-reads.ts";
+import type { ReaderReadResult } from "./reader-generations.ts";
 
-export interface NativeReader {
+export interface NativeReader extends Pick<DigestSink, "detail"> {
   readerInventory?(
     cursor: string | undefined,
     limit: number,
@@ -44,15 +60,37 @@ export interface NativeReader {
   close(): void | Promise<void>;
 }
 
-export const providerReaderMembers = [
+const providerReadKinds = [
   "history.list",
   "history.attachments",
   "images.attachment",
   "images.list",
 ] as const;
 
-type ReadKind = (typeof providerReaderMembers)[number];
+export const providerReaderMembers = [
+  ...providerReadKinds,
+  "usage.get",
+] as const;
+
+type ReadKind = (typeof providerReadKinds)[number];
 type ReaderGateway = (input: ReaderReadInput) => Promise<unknown>;
+
+export async function readProviderUsage(
+  id: string,
+  turnID: string,
+  read: (input: ReaderReadInput) => Promise<ReaderReadResult>,
+  revision: () => number,
+): Promise<TurnUsageSnapshot> {
+  const input: UsageReadInput = { id: id as SessionID, turnID };
+  const result = await read({ member: "usage.get", input });
+  if (!result.served) throw new Error("Reader did not serve declared member");
+  return usageSnapshot(
+    input.id,
+    turnID,
+    result.value as UsageReadResult,
+    revision(),
+  );
+}
 
 function historyPartFact(part: PromptPart): PromptPartFact {
   if (part.kind !== "file" || part.source !== "path") return part;
@@ -71,7 +109,7 @@ export async function readProviderMember<K extends keyof ProviderReadKinds>(
   read: ReaderGateway,
   legacy: () => Promise<ProviderReadKinds[K]["result"]>,
 ): Promise<ProviderReadKinds[K]["result"]> {
-  if (!providerReaderMembers.includes(kind as ReadKind)) return await legacy();
+  if (!providerReadKinds.includes(kind as ReadKind)) return await legacy();
   let result: unknown;
   switch (kind) {
     case "history.list": {
@@ -254,6 +292,25 @@ export function createProviderReader(
       },
       async read({ member, input }, { signal }) {
         switch (member) {
+          case "usage.get": {
+            const { id, turnID } = input as UsageReadInput;
+            const { calls, summary, aggregation } = await native.detail(
+              id,
+              turnID,
+              signal,
+            );
+            return omitUndefined(
+              {
+                calls: calls.map(
+                  function usageFact({ turnID: _turnID, cost, ...fact }) {
+                    return { ...fact, cost: cost ?? undefined };
+                  },
+                ),
+                aggregation,
+                timing: summary.timing,
+              } satisfies UsageReadResult,
+            );
+          }
           case "history.list": {
             const { workspace } = input as HistoryListInput;
             const listed = await native.readers["history.list"]!({

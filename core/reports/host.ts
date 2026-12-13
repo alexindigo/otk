@@ -15,6 +15,7 @@ import type {
   SessionID,
   SessionModelsResult,
   Settings,
+  UsageReadInput,
 } from "@otk/contract";
 import {
   type Harness,
@@ -1098,8 +1099,15 @@ export function hostContractAdapter(
               : life.signal;
             const clock = publication.replay.clock(id);
             const version = publication.replay.version(id);
-            const result = await contractResult(
-              usage.get!({ id: id as SessionID, turnID }, call(owned)),
+            const input: UsageReadInput = { id: id as SessionID, turnID };
+            const context = call(owned);
+            const result = await read(
+              "usage.get",
+              input,
+              context,
+              function fallback() {
+                return contractResult(usage.get!(input, context));
+              },
             );
             owned.throwIfAborted();
             return usageDetail(

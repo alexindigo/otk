@@ -11,6 +11,7 @@ import {
   type TranscriptVersion,
   type TurnTiming,
   type TurnUsageDetail,
+  type TurnUsageSnapshot,
   type UsageCallDetail,
   UsageLedger,
 } from "@otk/protocol";
@@ -75,13 +76,12 @@ function usageCall(turnID: string, fact: UsageCallFact): UsageCallDetail {
   });
 }
 
-export function usageDetail(
+export function usageSnapshot(
   id: SessionID,
   turnID: string,
   result: UsageReadResult,
-  clock: ContentClock,
-  version: TranscriptVersion,
-): TurnUsageDetail {
+  revision: number,
+): TurnUsageSnapshot {
   const calls = result.calls.map(function call(fact) {
     return usageCall(turnID, fact);
   });
@@ -90,8 +90,21 @@ export function usageDetail(
     calls,
     result.aggregation === "reported" ? "reported" : undefined,
   );
+  const detail = ledger.detail(turnID, revision);
+  const timing = usageTiming(result.timing);
+  if (timing) detail.summary.timing = timing;
+  return detail;
+}
+
+export function usageDetail(
+  id: SessionID,
+  turnID: string,
+  result: UsageReadResult,
+  clock: ContentClock,
+  version: TranscriptVersion,
+): TurnUsageDetail {
   return {
-    ...ledger.detail(turnID, version.revision),
+    ...usageSnapshot(id, turnID, result, version.revision),
     clock,
     version,
   };

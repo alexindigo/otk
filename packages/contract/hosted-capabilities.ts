@@ -114,6 +114,8 @@ export interface UsageTimingFact {
 export interface UsageReadResult {
   calls: UsageCallFact[];
   aggregation?: OpenValue<"reported">;
+  /** Turn-wide evidence; per-call durations cannot establish overlapping work. */
+  timing?: UsageTimingFact;
 }
 /** Draft 9 A6 row 8; legacy `usage.getUsage`. @implementedBy adapter */
 export interface UsageCapability {
