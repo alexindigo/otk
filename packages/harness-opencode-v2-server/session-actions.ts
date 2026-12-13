@@ -7,7 +7,7 @@ import {
   type OperationContext,
   OperationFailure,
 } from "@otk/protocol";
-import type { V2Client } from "./client.ts";
+import { type V2Client, V2HttpFailure } from "./client.ts";
 import {
   Messages,
   type NativeMessage,
@@ -142,6 +142,16 @@ async function resolveRevert(
   return { ...revert, ...(prompt ? { prompt } : {}) };
 }
 
+/** True only for a typed, definitively-not-applied HTTP 409 SessionBusyError. */
+export function isNativeBusy409(cause: unknown): boolean {
+  return cause instanceof OperationFailure &&
+    cause.outcome === "rejected" &&
+    cause.code === "session.busy" &&
+    cause.cause instanceof V2HttpFailure &&
+    cause.cause.status === 409 &&
+    cause.cause._tag === "SessionBusyError";
+}
+
 export function sessionActions(ports: {
   client(): V2Client;
   observeResult(
@@ -216,9 +226,31 @@ export function sessionActions(ports: {
     revertRecords.get(client)?.delete(ids.decode(id));
     return mapSession(settled);
   };
+  const runBoundaryUntilIdle = async <T>(
+    id: string,
+    operation: OperationContext | undefined,
+    attempt: (client: V2Client) => Promise<T>,
+  ): Promise<T> => {
+    const sessionID = ids.decode(id);
+    for (;;) {
+      operation?.signal.throwIfAborted();
+      const client = ports.client();
+      try {
+        return await client.sequence(
+          sessionID,
+          () => attempt(client),
+          operation,
+        );
+      } catch (cause) {
+        if (!isNativeBusy409(cause)) throw cause;
+        const waiting = client.waitBoundaryIdle(sessionID, operation?.signal);
+        await (operation?.wait ? operation.wait(waiting) : waiting);
+      }
+    }
+  };
   const stage = (files: boolean) => ({
     async revert(id: string, messageID: string, operation?: OperationContext) {
-      return await ordered(id, operation, async (client) => {
+      return await runBoundaryUntilIdle(id, operation, async (client) => {
         const observe = ports.observeResult(client, operation);
         await client.effect((api) =>
           api.session.revert.stage({
@@ -244,7 +276,7 @@ export function sessionActions(ports: {
             operation,
           )),
       async restore(id, operation) {
-        return await ordered(id, operation, async (client) => {
+        return await runBoundaryUntilIdle(id, operation, async (client) => {
           const observe = ports.observeResult(client, operation);
           const raw = await get(client, id, operation);
           if (!raw.revert) {

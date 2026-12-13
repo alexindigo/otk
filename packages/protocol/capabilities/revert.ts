@@ -2,6 +2,7 @@
 import type { ContentSession, RevertCommit } from "../content.ts";
 import type { OperationContext } from "../requests.ts";
 export interface RevertCapability {
+  waitIdle?(sessionID: string, signal?: AbortSignal): Promise<void>;
   revert(
     sessionID: string,
     messageID: string,
