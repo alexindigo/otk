@@ -13,6 +13,7 @@ import {
   LocalCache,
 } from "../local-cache.ts";
 import {
+  deliveredProjectTasks,
   type HydrationRpc,
   isProjectSessionsFresh,
   isProjectTasksFresh,
@@ -406,5 +407,89 @@ Deno.test("MetadataHydrator enforces single-concurrency D148 order, reprioritize
   ]);
   assertEquals(cache.project("/hot")?.tasksComplete, true);
   assertEquals(cache.project("/hot")?.tasksCursor, null);
+  hydrator.stop();
+});
+
+function task(id: string, directory: string, order = 0): TaskRecord {
+  return { id, directory, name: id, order, sessions: [] };
+}
+
+Deno.test("deliveredProjectTasks covers the snapshot view and untouched projects only", () => {
+  const summaries = {
+    "/view": summary("/view", { taskVersion: 3, scopes: ["/view", "/wt"] }),
+    "/empty": summary("/empty", { taskVersion: 0 }),
+    "/zero-with-task": summary("/zero-with-task", { taskVersion: 0 }),
+    "/touched": summary("/touched", { taskVersion: 2 }),
+    "/unversioned": summary("/unversioned", { taskVersion: undefined }),
+  };
+  const tasks = [
+    task("v1", "/view"),
+    task("w1", "/wt", 1),
+    task("z1", "/zero-with-task"),
+    task("t1", "/touched"),
+  ];
+  assertEquals(deliveredProjectTasks({ summaries, tasks, covered: "/view" }), [
+    { directory: "/view", taskVersion: 3, tasks: [tasks[0], tasks[1]] },
+    { directory: "/empty", taskVersion: 0, tasks: [] },
+  ]);
+  assertEquals(deliveredProjectTasks({ summaries, tasks }), [
+    { directory: "/empty", taskVersion: 0, tasks: [] },
+  ]);
+});
+
+Deno.test("MetadataHydrator sends no tasks.list for task lists an inbox snapshot delivered", async () => {
+  const cache = new LocalCache("http://localhost:1503", {
+    storage: createMemoryCacheStorage(),
+    principalStore: fakePrincipalStore(),
+    now: () => 10,
+  });
+  cache.setPrincipal("alice");
+  const calls: string[] = [];
+  const rpc: HydrationRpc = {
+    taskSessions: (id) => {
+      calls.push(`taskSessions:${id}`);
+      return Promise.resolve([]);
+    },
+    projectSessions: (dir) => {
+      calls.push(`projectSessions:${dir}`);
+      return Promise.resolve(listPage([]));
+    },
+    projectTasks: (dir) => {
+      calls.push(`projectTasks:${dir}`);
+      return Promise.resolve([]);
+    },
+  };
+  const hydrator = new MetadataHydrator({
+    cache,
+    rpc,
+    settings: defaultSettings,
+  });
+  const summaries = {
+    "/core": summary("/core", { taskVersion: 0 }),
+    "/view": summary("/view", { taskVersion: 4 }),
+  };
+  const delivered = [task("v1", "/view")];
+  hydrator.deliver(
+    summaries,
+    deliveredProjectTasks({ summaries, tasks: delivered, covered: "/view" }),
+  );
+  hydrator.sync({ summaries, tasks: delivered, currentDirectory: "/view" });
+  await hydrator.drain();
+  assertEquals(calls.filter((call) => call.startsWith("projectTasks")), []);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assertEquals(cache.project("/view")?.tasks.map((t) => t.id), ["v1"]);
+  assertEquals(cache.project("/view")?.tasksComplete, true);
+  assertEquals(cache.project("/view")?.taskVersion, 4);
+  assertEquals(cache.project("/core")?.tasks, []);
+  assertEquals(cache.project("/core")?.tasksPageSize, 50);
+
+  // A later task mutation is no longer covered by the delivered snapshot.
+  hydrator.sync({
+    summaries: { ...summaries, "/view": summary("/view", { taskVersion: 5 }) },
+  });
+  await hydrator.drain();
+  assertEquals(calls.filter((call) => call.startsWith("projectTasks")), [
+    "projectTasks:/view",
+  ]);
   hydrator.stop();
 });
