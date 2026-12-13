@@ -2,6 +2,7 @@
 import type {
   ProjectMove,
   ProjectOrderEntry,
+  ProjectOrderFrame,
   ServerFrame,
 } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
@@ -173,6 +174,22 @@ export function createProjectOrder(factory: StateFactory = createState, io?: {
   const order = {
     get ready() {
       return clock.state.revision > 0;
+    },
+    snapshot(): ProjectOrderFrame | undefined {
+      const revision = clock.state.revision;
+      if (revision <= 0) return undefined;
+      return { t: "projects.order", revision, projects: [...accepted] };
+    },
+    seed(cached: ProjectOrderFrame) {
+      if (clock.state.revision > 0 || accepted.length > 0) return;
+      accepted = cached.projects;
+      publish();
+    },
+    clearSeed() {
+      if (clock.state.revision > 0) return;
+      accepted = [];
+      of = new Map();
+      publish();
     },
     slot(directory: string) {
       void clock.state.revision;
