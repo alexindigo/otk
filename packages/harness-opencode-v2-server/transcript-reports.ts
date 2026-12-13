@@ -2,23 +2,41 @@
 import type {
   ActivityFact,
   MessageFact,
+  MessagePageFacts,
+  MessagesListResult,
   PartFact,
   ReportPort,
+  SelectionFact,
+  SessionFact,
   SessionID,
   StreamID,
   ToolCallFact,
   TranscriptReport,
 } from "@otk/contract";
 import { activityBodySource, type mapMessage } from "./classify.ts";
+import { reportedSessionRead } from "./metadata.ts";
 import { referenced } from "./native-source.ts";
 import type { Transcript } from "./transcript.ts";
 
 type MappedMessage = ReturnType<typeof mapMessage>;
 type MappedPart = MappedMessage["parts"][number];
 type MessagePage = Awaited<ReturnType<Transcript["page"]>>;
-type TranscriptObservation = Parameters<
-  Transcript["publication"]["publish"]
->[1];
+/** Only native observations which have a report representation. */
+type NativeObservation =
+  | { op: "message.upsert"; message: MappedMessage }
+  | { op: "message.remove"; messageID: string }
+  | { op: "part.upsert"; messageID: string; part: MappedPart }
+  | { op: "part.remove"; messageID: string; partID: string }
+  | { op: "session.selection"; selection: SelectionFact }
+  | { op: "session.revert.committed"; boundaryID: string; at: number }
+  | {
+    op: "todo.set";
+    items: NonNullable<NonNullable<TranscriptReport["state"]>["todos"]>;
+  }
+  | {
+    op: "diff.set";
+    files: NonNullable<NonNullable<TranscriptReport["state"]>["diff"]>;
+  };
 
 function partText(part: Extract<MappedPart, { kind: "text" | "reasoning" }>) {
   if (part.source?.payload !== undefined) return part.source.payload;
@@ -44,6 +62,57 @@ export interface V2PageFacts {
   prompt?: MessagePage["prompt"];
   questionTurns?: MessagePage["questionTurns"];
   turns?: MessagePage["turns"];
+}
+
+export function nativePageSession(
+  session: V2PageFacts["session"],
+): SessionFact {
+  const { revert, selection, revertCommitted, errorState, notices } = session;
+  const preview = revert?.prompt;
+  return {
+    ...reportedSessionRead(session),
+    selection,
+    revertCommitted,
+    failure: errorState,
+    notices,
+    revert: revert && {
+      ...revert,
+      prompt: preview && {
+        ...preview,
+        parts: preview.parts.filter(function nativePart(part) {
+          return part.kind === "text" ||
+            (part.kind === "file" && part.source === "history");
+        }),
+      },
+    },
+  };
+}
+
+/** Shape the native read value, not its legacy page projection. */
+export function nativePageResult(value: {
+  items: readonly MappedMessage[];
+  session: V2PageFacts["session"];
+  older?: string;
+  prompt?: V2PageFacts["prompt"];
+  questionSteps?: MessagePageFacts["questionSteps"];
+  replyRanges?: MessagePageFacts["replyRanges"];
+}): MessagesListResult {
+  const { session, prompt, questionSteps, replyRanges, items, older } = value;
+  return {
+    items: items.map(nativeMessageFact),
+    older,
+    page: {
+      session: nativePageSession(session),
+      activePrompt: prompt && {
+        messageID: prompt.id,
+        agent: prompt.agent,
+        model: prompt.model,
+        variant: prompt.variant,
+      },
+      questionSteps,
+      replyRanges,
+    },
+  };
 }
 
 export function nativeToolFact(
@@ -151,6 +220,9 @@ export function nativeMessageFact(message: MappedMessage): MessageFact {
     };
   }
   const status = message.runStatus;
+  const outcome = message.outcomeTime === undefined
+    ? {}
+    : { outcomeTime: message.outcomeTime };
   const runFailure = status?.state === "failed" ? status.failure : undefined;
   const runStatus = status && {
     turnID: status.turnID,
@@ -174,6 +246,7 @@ export function nativeMessageFact(message: MappedMessage): MessageFact {
     } = message;
     return {
       ...base,
+      ...outcome,
       agent,
       model,
       terminal,
@@ -188,6 +261,7 @@ export function nativeMessageFact(message: MappedMessage): MessageFact {
   }
   return {
     ...base,
+    ...outcome,
     replyTo: message.replyTo,
     runStatus,
     runFailure,
@@ -287,16 +361,16 @@ export class V2TranscriptReports {
     });
   }
 
-  publish(session: string, event: TranscriptObservation): boolean {
+  publish(session: string, event: NativeObservation): void {
     switch (event.op) {
       case "message.upsert":
         this.transcript(session, {
           upsert: { messages: [nativeMessageFact(event.message)] },
         });
-        return true;
+        return;
       case "message.remove":
         this.transcript(session, { remove: { messages: [event.messageID] } });
-        return true;
+        return;
       case "part.upsert":
         this.transcript(session, {
           upsert: {
@@ -306,30 +380,28 @@ export class V2TranscriptReports {
             }],
           },
         });
-        return true;
+        return;
       case "part.remove":
         this.transcript(session, {
           remove: { parts: [{ message: event.messageID, part: event.partID }] },
         });
-        return true;
+        return;
       case "session.selection":
         this.transcript(session, { state: { selection: event.selection } });
-        return true;
+        return;
       case "session.revert.committed":
         this.transcript(session, {
           state: {
             revertCommitted: { boundaryID: event.boundaryID, at: event.at },
           },
         });
-        return true;
+        return;
       case "todo.set":
         this.transcript(session, { state: { todos: event.items } });
-        return true;
+        return;
       case "diff.set":
         this.transcript(session, { state: { diff: event.files } });
-        return true;
-      default:
-        return false;
+        return;
     }
   }
 }

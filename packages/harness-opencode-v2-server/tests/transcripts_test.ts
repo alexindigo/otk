@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+} from "../../../tests/support/transcript-publication.ts";
+import { legacyTranscriptFixture } from "./legacy-transcript-fixture.ts";
 import { referenced } from "../native-source.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { mapMessage, mapTool, partID } from "../map.ts";
@@ -58,7 +61,6 @@ Deno.test("V2 reports native starts, append offsets and canonical ends through t
   const activity: SessionsReport[] = [];
   const stream = "v2-native";
   const transcript = new Transcript({
-    publication: testPublication(),
     client() {
       throw new Error("Native read not expected");
     },
@@ -75,13 +77,9 @@ Deno.test("V2 reports native starts, append offsets and canonical ends through t
         requests() {},
       },
     },
-    content(_session, op) {
-      throw new Error(`Unexpected legacy content ${op.op}`);
-    },
     diagnostic(error) {
       throw error;
     },
-    invalidated() {},
   });
   transcript.subscriptions(id, 1);
   try {
@@ -112,18 +110,25 @@ Deno.test("V2 reports native starts, append offsets and canonical ends through t
       type: "session.text.ended",
       data: { ...data, ordinal: 0, text: "one\ntwo" },
     });
+    const bodyReports = reports.filter(({ changed }) => !changed);
     assertEquals(
-      reports.map(({ stream, session }) => [stream, session]),
+      bodyReports.map(({ stream, session }) => [stream, session]),
       Array(5).fill([stream, id]),
     );
+    assertEquals(
+      reports.filter(({ changed }) => changed).map((
+        { stream, session, changed },
+      ) => [stream, session, changed]),
+      Array(5).fill([stream, id, [msg]]),
+    );
     assertEquals(activity[0].activity?.[0].reply, msg);
-    assertEquals(reports[0].upsert?.messages?.[0].id, msg);
-    assertEquals(reports[1].upsert?.parts?.[0].part.kind, "text");
+    assertEquals(bodyReports[0].upsert?.messages?.[0].id, msg);
+    assertEquals(bodyReports[1].upsert?.parts?.[0].part.kind, "text");
     assertEquals(reports.flatMap((value) => value.append ?? []), [
       { message: msg, part, offset: 0, text: "one\n" },
       { message: msg, part, offset: 4, text: "tw" },
     ]);
-    assertEquals(reports[4].final, [{
+    assertEquals(bodyReports[4].final, [{
       key: { message: msg, part },
       kind: "text",
       text: "one\ntwo",
@@ -134,7 +139,7 @@ Deno.test("V2 reports native starts, append offsets and canonical ends through t
 });
 Deno.test("V2 Source follows acquired live tool progress without a persisted message read", async () => {
   const updates: ContentOp[] = [];
-  const transcript = new Transcript({
+  const transcript = legacyTranscriptFixture({
     publication: testPublication(),
     client: () => {
       throw new Error("No persisted read for acquired live source");
@@ -230,7 +235,7 @@ Deno.test("V2 Source follows acquired live tool progress without a persisted mes
 });
 Deno.test("V2 live historical tools and snapshot checkpoints use the same interpretation", async () => {
   const updates: ContentOp[] = [];
-  const transcript = new Transcript({
+  const transcript = legacyTranscriptFixture({
     publication: testPublication(),
     client: () => {
       throw new Error("No native read expected");
@@ -370,7 +375,7 @@ Deno.test("V2 compaction carries its own lifecycle without becoming a prompt", (
 
 Deno.test("V2 queued compaction is provider context and keeps its inbox owner", async () => {
   const updates: ContentOp[] = [];
-  const transcript = new Transcript({
+  const transcript = legacyTranscriptFixture({
     publication: testPublication(),
     client: () => {
       throw new Error("No native read expected");
@@ -416,7 +421,7 @@ Deno.test("V2 queued compaction is provider context and keeps its inbox owner", 
 
 Deno.test("V2 successive compactions keep distinct native lifecycle owners", async () => {
   const updates: ContentOp[] = [];
-  const transcript = new Transcript({
+  const transcript = legacyTranscriptFixture({
     publication: testPublication(),
     client: () => {
       throw new Error("No native read expected");
@@ -460,7 +465,7 @@ Deno.test("V2 successive compactions keep distinct native lifecycle owners", asy
 });
 Deno.test("re-staging the same message retires body authority for file-mode changes", async () => {
   const notices: unknown[] = [];
-  const transcript = new Transcript({
+  const transcript = legacyTranscriptFixture({
     publication: testPublication(),
     client: () => {
       throw new Error("No body acquisition permitted");
@@ -500,7 +505,7 @@ Deno.test("re-staging the same message retires body authority for file-mode chan
 });
 Deno.test("an already-observed API revert is not invalidated again by its delayed stage event", async () => {
   const notices: unknown[] = [];
-  const transcript = new Transcript({
+  const transcript = legacyTranscriptFixture({
     publication: testPublication(),
     client: () => {
       throw new Error("No body acquisition permitted");
@@ -767,7 +772,7 @@ Deno.test("V2 cache charges complete UTF8 key and payload, uses insertion TTL an
 });
 Deno.test("V2 live terminal text replaces deltas, preserving stable part identity", async () => {
   const ops: ContentOp[] = [],
-    t = new Transcript({
+    t = legacyTranscriptFixture({
       publication: testPublication(),
       client: () => {
         throw new Error("no native read expected");
@@ -856,7 +861,7 @@ for (const kind of ["text", "reasoning"] as const) {
       service: { version: "2.2.6" },
       read: <T>(run: (api: unknown) => Promise<T>) => run(api),
     } as unknown as V2Client;
-    const t = new Transcript({
+    const t = legacyTranscriptFixture({
       publication: testPublication(),
       client: () => client,
       policy,
@@ -933,7 +938,7 @@ Deno.test("V2 page acquisition observes a failed recovery without retrying or hi
     service: { version: "2.2.6" },
     read: <T>(run: (api: unknown) => Promise<T>) => run(api),
   } as unknown as V2Client;
-  const t = new Transcript({
+  const t = legacyTranscriptFixture({
     publication: testPublication(),
     client: () => client,
     policy,
@@ -964,7 +969,7 @@ Deno.test("V2 page acquisition observes a failed recovery without retrying or hi
 });
 Deno.test("V2 retry reopens the same message only with explicit new-start authority", async () => {
   const projection = createTranscriptProjection(), ledger = new UsageLedger(id);
-  const t = new Transcript({
+  const t = legacyTranscriptFixture({
     publication: testPublication(),
     client: () => {
       throw new Error("no reads expected");
@@ -1116,7 +1121,7 @@ function boundaryFixture() {
     service: { version: "2.2.6" },
     read: <T>(run: (api: unknown) => Promise<T>) => run(api),
   } as unknown as V2Client;
-  const t = new Transcript({
+  const t = legacyTranscriptFixture({
     publication: testPublication(),
     client: () => client,
     policy,
@@ -1235,7 +1240,7 @@ Deno.test("V2 unsubscribe cancels and joins an in-flight reconnect body backfill
         },
       }),
   } as unknown as V2Client;
-  const t = new Transcript({
+  const t = legacyTranscriptFixture({
     publication: testPublication(),
     client: () => client,
     policy,
@@ -1291,7 +1296,7 @@ Deno.test("V2 stale completed page cannot retire a newer retry or restore its fi
     service: { version: "2.2.6" },
     read: <T>(run: (api: unknown) => Promise<T>) => run(api),
   } as unknown as V2Client;
-  const t = new Transcript({
+  const t = legacyTranscriptFixture({
     publication: testPublication(),
     client: () => client,
     policy,
@@ -1443,7 +1448,7 @@ Deno.test("V2 rename during revert preview cannot cache an obsolete presentation
     read: <T>(run: (api: unknown) => Promise<T>) => run(api),
     signal: new AbortController().signal,
   } as unknown as V2Client;
-  const t = new Transcript({
+  const t = legacyTranscriptFixture({
     publication: testPublication(),
     client: () => client,
     policy: { ...policy, prefetchbytes: 0 },
@@ -1537,7 +1542,7 @@ for (const failure of ["none", "hidden", "retained"] as const) {
       failureFacts: requestFailureFacts,
       read: <T>(run: (api: unknown) => Promise<T>) => run(api),
     } as unknown as V2Client;
-    const t = new Transcript({
+    const t = legacyTranscriptFixture({
       publication: testPublication(),
       client: () => client,
       policy: { ...policy, prefetchbytes: 0 },
@@ -1597,6 +1602,16 @@ for (const failure of ["none", "hidden", "retained"] as const) {
       const start = t.replay.clock(id), events = updates.length;
       const retainedBefore = await t.requests.page(id, undefined, 100);
       let page = await t.snapshot(id);
+      const signal = new AbortController().signal;
+      const typed = await t.readSnapshotFacts(id, undefined, undefined, signal);
+      assertEquals(
+        typed.items.map((item) => item.id),
+        page.items.map((item) => item.id),
+      );
+      assert(typed.older);
+      assert(
+        !("clock" in typed) && !("version" in typed) && !("revisions" in typed),
+      );
       const continuation = page.older!;
       const saved = [...page.items];
       while (page.older) {
@@ -1653,8 +1668,21 @@ for (const failure of ["none", "hidden", "retained"] as const) {
         assert(t.replay.clock(id).epoch !== live.clock.epoch);
         const next = await t.snapshot(id, detached.older);
         assertEquals(next.items, expected.items);
+        const resumed = await t.readSnapshotFacts(
+          id,
+          typed.older,
+          undefined,
+          signal,
+        );
+        assertEquals(
+          resumed.items.map((row) => row.id),
+          expected.items.map((row) => row.id),
+        );
         t.invalidate(id);
         await assertRejects(() => t.snapshot(id, detached.older!));
+        await assertRejects(() =>
+          t.readSnapshotFacts(id, typed.older, undefined, signal)
+        );
       }
     } finally {
       await t.stop();

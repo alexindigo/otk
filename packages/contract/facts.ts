@@ -39,6 +39,7 @@ export interface SessionFact {
   title?: string;
   parentID?: SessionID;
   nativeProject?: string;
+  creationKey?: string;
   created?: number;
   updated?: number;
   archived?: boolean;
@@ -49,6 +50,8 @@ export interface SessionFact {
   revertCommitted?: { boundaryID: string; at: number };
   error?: string;
   failure?: SessionFailureFact;
+  /** Nonfatal observations from reading this session. */
+  notices?: readonly PublicFailureFact[];
   /** Omission retains evidence; a named value is explicitly withdrawn. */
   cleared?: OpenValue<"failure">[];
   activity?: ActivityFact;
@@ -174,6 +177,15 @@ export interface RunStatusFact {
   ext?: FactExtension;
 }
 
+/** A native outcome instant, independent of measured execution time. @implementedBy adapter */
+export type OutcomeTimeFact =
+  | {
+    state: "known";
+    at: number;
+    source: "completed" | "error" | "part" | "event";
+  }
+  | { state: "unknown"; reason: string };
+
 /** Design section 3: roles and full native message values. @implementedBy adapter */
 export interface MessageFact {
   id: string;
@@ -182,6 +194,7 @@ export interface MessageFact {
   sourceOrder?: number;
   origin?: MessageOrigin;
   time: MessageTimeFact;
+  outcomeTime?: OutcomeTimeFact;
   agent?: string;
   model?: ModelFact;
   variant?: string;
@@ -223,6 +236,14 @@ export interface QuestionStepTimingFact {
   waits: { start: number; end: number }[];
   unknown?: "migration" | "missing-end" | "incomplete-evidence";
   explanation?: string;
+}
+
+/** Native reply coverage, which can extend beyond the acquired bodies. @implementedBy adapter */
+export interface ReplyRangeFact {
+  turnID: string;
+  firstID?: string;
+  lastID?: string;
+  complete: boolean;
 }
 
 /** Design section 3, draft 9 G4: unknown part kinds render generically. */
@@ -504,6 +525,8 @@ export interface PromptPartFact {
  */
 export interface SessionStateFact {
   selection?: SelectionFact;
+  /** Structured diagnostic state on the same timeline as transcript updates. */
+  failure?: SessionFailureFact;
   revert?: RevertFact;
   /** Named removals; omitted values otherwise keep their current state. */
   cleared?: OpenValue<"revert">[];

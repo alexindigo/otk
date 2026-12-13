@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../support/transcript-publication.ts";
+import { hostedFixture } from "../support/hosted-registration.ts";
+import { testPublication } from "../support/transcript-publication.ts";
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
-import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
+import { registration } from "@otk/harness-opencode-v2-server";
 import { cfg } from "../support/config.ts";
 import { FakeLlm } from "../support/fake-llm.ts";
 import { serve } from "../support/http.ts";
@@ -20,18 +18,15 @@ Deno.test({
   fn: () =>
     withResources("V2 deletion read independence", async () => {
       const native = await OpencodeV2Test.start(new FakeLlm());
-      const target = await native.createSession(
-        "Delete without a redundant GET",
-      );
       const held = Promise.withResolvers<void>();
-      let holding = false, pointReads = 0;
+      const blocked: { path?: string } = {};
+      let pointReads = 0;
       const proxy = serve(
         { hostname: "127.0.0.1", port: 0, onListen() {} },
         async (request) => {
           const url = new URL(request.url);
           if (
-            holding && request.method === "GET" &&
-            url.pathname === `/api/session/${target.nativeID}`
+            request.method === "GET" && url.pathname === blocked.path
           ) {
             pointReads++;
             await held.promise;
@@ -52,24 +47,37 @@ Deno.test({
         { mode: 0o600 },
       );
       const config = cfg();
-      const adapter = withTestReports(OpencodeV2ServerAdapter, {
-        serviceFile,
-        harness: config.harness,
-        messages: config.messages,
-        attachments: config.attachments,
-      }, testPublication(config.messages));
+      const adapter = hostedFixture(
+        registration,
+        {
+          serviceFile,
+          harness: config.harness,
+          messages: config.messages,
+          attachments: config.attachments,
+        },
+        {},
+        testPublication(config.messages),
+      );
       resources().defer("deletion adapter", () => adapter.core.stop());
+      const observed = new Set<string>();
       await adapter.core.start({
         connection() {},
         indexReset() {},
-        indexUpsert() {},
+        indexUpsert(row) {
+          observed.add(row.id);
+        },
         indexRemove() {},
         content() {},
         bootstrapComplete() {},
         invalidate() {},
       });
-      await adapter.core.hydrate!([target.id]);
-      holding = true;
+      const target = await native.createSession(
+        "Delete without a redundant GET",
+      );
+      // The hosted observer learns the row from live native metadata, not
+      // from the direct adapter's test-only hydration path.
+      await waitFor(() => observed.has(target.id), Boolean);
+      blocked.path = `/api/session/${target.nativeID}`;
       let confirmed = false;
       const removal = adapter.capabilities.sessionActions!.remove(target.id)
         .then(() => {

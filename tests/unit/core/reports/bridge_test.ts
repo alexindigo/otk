@@ -912,6 +912,23 @@ Deno.test("transcript state and invalidation keep the existing publication route
   ]);
 });
 
+Deno.test("a staged revert trims the held tail and publishes its preview on the new cut", function stagedRevert() {
+  const { bridge, stream, calls } = fixture();
+  const revert = { boundaryID: "m", messageIDs: ["m"], files: [] };
+  bridge.transcript({
+    stream,
+    session,
+    state: { revert },
+    invalid: { kind: "tail", from: "m" },
+  });
+  assertEquals(calls, [
+    ["repair", session, { kind: "revert", boundaryID: "m" }],
+    ["invalid", session],
+    ["notify", session],
+    ["publish", session, { op: "session.revert", ...revert }],
+  ]);
+});
+
 Deno.test("report reconnect flushes the old tail and accepts appends only after the session's next snapshot", function testReportReconnect() {
   const { bridge, publication, ops, stream } = liveFixture();
   const scope = { session, stream };

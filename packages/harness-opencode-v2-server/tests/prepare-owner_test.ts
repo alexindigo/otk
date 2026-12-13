@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { SessionID } from "@otk/contract";
+import { sessionIdentity } from "../../../core/reports/hosted-reads.ts";
 import { assertEquals, assertRejects } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import { OpencodeV2DigestSink } from "../digest.ts";
@@ -13,7 +15,7 @@ Deno.test("V2 SQL reads reuse proven registration generations and reprove replac
     store.exec(await Deno.readTextFile(migration.sql));
   }
   db.exec(
-    "CREATE TABLE project(id TEXT,worktree TEXT); INSERT INTO project VALUES('p','/repo'); CREATE TABLE session_v2(id TEXT,project_id TEXT,directory TEXT,parent_id TEXT,time_created INTEGER,time_updated INTEGER); INSERT INTO session_v2 VALUES('ses_one','p','/repo',NULL,1,1);",
+    "CREATE TABLE project(id TEXT,worktree TEXT); INSERT INTO project VALUES('p','/repo'); CREATE TABLE session_v2(id TEXT,project_id TEXT,directory TEXT,parent_id TEXT,time_created INTEGER,time_updated INTEGER,time_idle INTEGER,idle_outcome TEXT); INSERT INTO session_v2 VALUES('ses_one','p','/repo',NULL,1,1,NULL,NULL);",
   );
   db.exec(
     "CREATE TABLE session_message(id TEXT,session_id TEXT,type TEXT,seq INTEGER,time_created INTEGER,time_updated INTEGER,data TEXT); CREATE TABLE session_part(message_id TEXT,session_id TEXT,ordinal INTEGER,type TEXT,call_id TEXT,data TEXT);",
@@ -79,12 +81,24 @@ Deno.test("V2 SQL reads reuse proven registration generations and reprove replac
     },
   );
   const signal = new AbortController().signal;
+  let retired = 0;
+  function terminals() {
+    return sink.readerInitialScan(1, signal, function retire() {
+      retired++;
+    });
+  }
+  async function identity() {
+    const { items } = await sink.identities({
+      ids: ["opcv2-ses_one" as SessionID],
+    }, signal);
+    return items.map(sessionIdentity);
+  }
   try {
     await register();
-    await sink.identities(["opcv2-ses_one"], signal);
+    await identity();
     const baseline = [infos, projects];
     for (let n = 0; n < 4; n++) {
-      assertEquals(await sink.identities(["opcv2-ses_one"], signal), [{
+      assertEquals(await identity(), [{
         id: "opcv2-ses_one",
         directory: "/repo",
       }]);
@@ -107,24 +121,43 @@ Deno.test("V2 SQL reads reuse proven registration generations and reprove replac
     assertEquals(gets, 2);
     // A terminal inventory refreshes its source proof once, at its first page;
     // continuation pages never repeat discovery or the project list.
-    const terminals = sink.readers["supervision.terminals"]!;
     const before = projects;
-    await terminals({ after: "" }, signal);
+    db.exec("UPDATE session_v2 SET time_idle=10,idle_outcome='succeeded'");
+    assertEquals(
+      (await terminals()).report?.sessions?.[0].activity?.terminal?.terminal,
+      10,
+    );
     assertEquals(projects, before + 1);
     const refreshed = [infos, projects];
-    for (const after of ["opcv2-ses_a", "opcv2-ses_b", "opcv2-ses_c"]) {
-      await terminals({ after }, signal);
-    }
+    assertEquals((await terminals()).report?.complete, undefined);
+    assertEquals((await terminals()).report?.complete, {
+      scope: { kind: "terminals" },
+      ids: ["opcv2-ses_one" as SessionID],
+      authority: "current",
+    });
     assertEquals([infos, projects], refreshed);
+    await terminals();
+    const renewed = projects;
     pid++;
     await register();
-    await sink.identities(["opcv2-ses_one"], signal);
-    assertEquals(projects, refreshed[1] + 1);
+    await assertRejects(terminals);
+    assertEquals(retired, 1);
+    await identity();
+    assertEquals(projects, renewed + 1);
     sink.connection(1);
-    await sink.identities(["opcv2-ses_one"], signal);
-    assertEquals(projects, refreshed[1] + 2);
+    await identity();
+    assertEquals(projects, renewed + 2);
+    await terminals();
+    sink.connection(2);
+    await assertRejects(terminals);
+    assertEquals(retired, 2);
+    await terminals();
+    await Deno.rename(root + "/native.db", root + "/retired.db");
+    await assertRejects(terminals);
+    assertEquals(retired, 3);
+    assertEquals(await terminals(), { done: true });
     await Deno.writeTextFile(file, "{");
-    await assertRejects(() => sink.identities(["opcv2-ses_one"], signal));
+    await assertRejects(identity);
   } finally {
     await sink.close();
     await server.shutdown();

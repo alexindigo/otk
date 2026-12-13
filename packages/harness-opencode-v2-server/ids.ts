@@ -1,32 +1,34 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { ascendingID, isSessionID } from "@otk/protocol";
+import { sessionIDQualifier } from "@otk/contract";
 import { HarnessError } from "@otk/harness";
+
+const qualified = new RegExp(`^${sessionIDQualifier}[A-Za-z0-9_-]+$`);
+const prefix = "opcv2-";
+
+function ownsSessionID(id: string): boolean {
+  return typeof id === "string" && id.startsWith(prefix) && qualified.test(id);
+}
+
 export const opencodeV2SessionID: {
-  reserve(): string;
   is(id: string): boolean;
   encode(native: string): string;
   decode(id: string): string;
 } = {
-  reserve() {
-    return this.encode(ascendingID("ses"));
-  },
-  is(id: string): boolean {
-    return isSessionID(id) && id.startsWith("opcv2-");
-  },
+  is: ownsSessionID,
   encode(native: string): string {
-    if (!/^[A-Za-z0-9_-]+$/.test(native) || isSessionID(native)) {
+    if (!/^[A-Za-z0-9_-]+$/.test(native) || qualified.test(native)) {
       throw new HarnessError(
         "params",
         "Expected a native opencode-v2 session ID",
       );
     }
-    return `opcv2-${native}`;
+    return `${prefix}${native}`;
   },
   decode(id: string): string {
-    if (!isSessionID(id) || !id.startsWith("opcv2-")) {
+    if (!ownsSessionID(id)) {
       throw new HarnessError("params", "Expected an opencode-v2 session ID");
     }
-    return id.slice(6);
+    return id.slice(prefix.length);
   },
 };
 

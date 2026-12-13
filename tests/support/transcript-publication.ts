@@ -1,14 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { TranscriptPublication } from "../../core/transcript-publication.ts";
 import { IndexStore } from "../../core/index/store.ts";
-import { legacyReportBinding } from "../../core/reports/legacy-binding.ts";
-import type {
-  NativeProjectListResult,
-  ReportPort,
-  SessionFact,
-  SessionID,
-} from "@otk/contract";
-import type { HarnessCore, HarnessSink, TranscriptIngress } from "@otk/harness";
+import type { HarnessSink } from "@otk/harness";
 import type { ContentClock, ContentOp, MessagePolicy } from "@otk/protocol";
 import { cfg } from "./config.ts";
 
@@ -22,67 +15,24 @@ export function testPublication(
   return value;
 }
 
-interface ReportingHarness {
-  core: HarnessCore;
-  readReportedSession(id: SessionID, signal: AbortSignal): Promise<SessionFact>;
-  readProjects(signal: AbortSignal): Promise<NativeProjectListResult>;
-  readPageFacts?: import("../../core/reports/page-read.ts").ReadNativePage;
-}
-
-/** Direct legacy-adapter fixtures use the same real report bridge as main. */
-export function withTestReports<
-  Config extends { report: ReportPort },
-  T extends ReportingHarness,
-  Args extends unknown[],
->(
-  create: new (
-    config: Config,
-    publication: TranscriptIngress,
-    ...options: Args
-  ) => T,
-  config: Omit<NoInfer<Config>, "report">,
-  publication: TranscriptIngress,
-  ...options: Args
-): T {
-  const binding = legacyReportBinding({
-    publication,
-    now: Date.now,
-    diagnostic: function diagnostic() {},
-    readSession: function readSession(id, signal) {
-      return adapter.readReportedSession(id, signal);
-    },
-    readProjects: function readProjects(signal) {
-      return adapter.readProjects(signal);
-    },
+/** A recording sink still needs the same index the product supplies. */
+export function withTestIndex(sink: HarnessSink): HarnessSink {
+  if (sink.index) return sink;
+  const index = new IndexStore();
+  index.observe(function record(entry) {
+    sink.indexUpsert(entry);
   });
-  const adapter = new create(
-    { ...config, report: binding.report } as Config,
-    publication,
-    ...options,
-  );
-  binding.bind(adapter.core, adapter.readPageFacts?.bind(adapter));
-  const start = adapter.core.start;
-  adapter.core.start = function startWithTestIndex(sink: HarnessSink) {
-    if (sink.index) return start.call(adapter.core, sink);
-    // Direct fixtures may only record sink output. Report-owned projections
-    // need the real index the production host supplies, including its updates.
-    const index = new IndexStore();
-    index.observe(function record(entry) {
-      sink.indexUpsert(entry);
-    });
-    return start.call(adapter.core, {
-      ...sink,
-      index,
-      indexUpsert: index.upsertMetadata.bind(index),
-      indexRemove(id) {
-        index.remove(id);
-        sink.indexRemove(id);
-      },
-      indexReset(rows) {
-        index.resetMetadata(rows);
-        sink.indexReset(rows);
-      },
-    });
+  return {
+    ...sink,
+    index,
+    indexUpsert: index.upsertMetadata.bind(index),
+    indexRemove(id) {
+      index.remove(id);
+      sink.indexRemove(id);
+    },
+    indexReset(rows) {
+      index.resetMetadata(rows);
+      sink.indexReset(rows);
+    },
   };
-  return adapter;
 }

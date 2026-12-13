@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertMatch, assertRejects } from "@std/assert";
 import type {
   Adapter,
   AdapterCapabilities,
@@ -10,6 +10,7 @@ import type {
   SessionID,
 } from "@otk/contract";
 import type { Harness, HarnessSink } from "@otk/harness";
+import { isSessionNotFound } from "@otk/harness";
 import {
   type ContentOp,
   derivedValue,
@@ -289,6 +290,7 @@ function fixture(
     adapter,
     registration: {
       kind: "test",
+      sessionCodes: { mint: "tstv1", accept: ["tstv1"] },
       reader: reader && "test-reader",
       check: check && function checkDependencies(input) {
         calls.push(["check", input]);
@@ -1335,6 +1337,104 @@ Deno.test("contract hosting: deferred forms retain location and question linkage
   await f.harness.core.stop();
 });
 
+Deno.test("contract hosting: native page evidence preserves off-page prompt, question and reply anchors", async function testNativePageFacts() {
+  const notice = {
+    code: "inbox.unavailable",
+    retry: "none" as const,
+    diagnosticID: "inbox",
+  };
+  const range = {
+    turnID: "prompt",
+    firstID: "question-step",
+    lastID: "reply",
+    complete: true,
+  };
+  const timing = {
+    source: "native",
+    start: 1,
+    end: 3,
+    terminal: true,
+    busy: [{ start: 1, end: 2 }],
+    waits: [],
+  };
+  const result = {
+    items: [{
+      id: "reply",
+      role: "assistant",
+      replyTo: "prompt",
+      time: { created: 4 },
+      parts: [],
+    }],
+    older: "opaque",
+    page: {
+      session: { ...session, title: "Page title", notices: [notice] },
+      activePrompt: { messageID: "newer-prompt", model: { model: "native" } },
+      replyRanges: [range],
+      questionSteps: [
+        {
+          messageID: "question-step",
+          turnID: "prompt",
+          timing,
+          questions: [{ callID: "q", askedAt: 2 }],
+        },
+        {
+          messageID: "reply",
+          turnID: "prompt",
+          timing: { ...timing, start: 4, end: 5, busy: [{ start: 4, end: 5 }] },
+          questions: [],
+        },
+      ],
+    },
+  };
+  const f = fixture(
+    undefined,
+    true,
+    environment,
+    {
+      "messages.snapshot": { snapshot: () => Promise.resolve(result) },
+    },
+    undefined,
+    () => Promise.resolve(result),
+    {
+      session() {
+        throw new Error("A page carries its own native session evidence");
+      },
+    },
+  );
+  await f.harness.core.start(f.sink);
+  f.declare(["messages.snapshot.snapshot"]);
+  try {
+    const { core } = f.harness;
+    for (
+      const page of [
+        await core.listMessages(id, {}),
+        await core.snapshotMessages!(id, {}),
+      ]
+    ) {
+      assertEquals(page.session.title, "Page title");
+      assertEquals(page.session.notices, [notice]);
+      assertEquals(page.prompt, {
+        id: "newer-prompt",
+        model: { model: "native", provider: "" },
+      });
+      assertEquals(page.older, "opaque");
+      assertEquals(page.turns, { prompt: { boundary: range } });
+      assertEquals(
+        page.questionTurns?.map((
+          { firstID, lastID, calls },
+        ) => [firstID, lastID, calls]),
+        [
+          ["question-step", "question-step", ["q"]],
+          ["reply", "reply", []],
+        ],
+      );
+      assertEquals(page.catchup, []);
+    }
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
 Deno.test("contract hosting: retained history validation uses replay witnesses without reading bodies", async function testHostedSnapshot() {
   const inputs: unknown[] = [];
   const f = fixture(undefined, true, environment, {
@@ -1412,6 +1512,52 @@ Deno.test("contract hosting: retained history validation uses replay witnesses w
   assert(again.clock.epoch !== changed.clock.epoch);
   assertEquals(inputs.length, 2);
   await core.stop();
+});
+
+Deno.test("contract hosting: an archive witness stays held without a viewer and fences unseen mutations", async function testHostedArchiveWitness() {
+  const holds: [string, readonly SessionID[]][] = [];
+  const f = fixture(undefined, true, environment, {
+    "sessions.live": {
+      hold({ ids }) {
+        holds.push(["hold", ids]);
+        return Promise.resolve({});
+      },
+      release({ ids }) {
+        holds.push(["release", ids]);
+        return Promise.resolve({});
+      },
+    },
+    "messages.snapshot": {
+      snapshot() {
+        throw new Error("Validation must not fetch bodies");
+      },
+    },
+  });
+  await f.harness.core.start(f.sink);
+  try {
+    const core = f.harness.core;
+    const ids = ["record"];
+    core.subscriptions(child, 1);
+    const lease = core.retainArchiveWitness!(child, ids);
+    const snapshot = await core.snapshotMessages!(child, {
+      scope: { messageIDs: ids, validate: true },
+    });
+    assert(lease.matches(snapshot.clock.epoch, snapshot.revisions!));
+    core.subscriptions(child, 0);
+    assert(lease.matches(snapshot.clock.epoch, snapshot.revisions!));
+    assertEquals(holds.filter(([, ids]) => ids.includes(child)), [
+      ["hold", [child]],
+    ]);
+    f.publication.publish(child, { op: "message.remove", messageID: "record" });
+    assert(!lease.matches(snapshot.clock.epoch, snapshot.revisions!));
+    lease.release();
+    assertEquals(holds.filter(([, ids]) => ids.includes(child)), [
+      ["hold", [child]],
+      ["release", [child]],
+    ]);
+  } finally {
+    await f.harness.core.stop();
+  }
 });
 
 Deno.test("contract hosting: deferred usage shares replay clocks and revert evidence is synchronous", async function testUsageAndRevertWitnesses() {
@@ -1737,7 +1883,10 @@ Deno.test("an empty permissions pull lets a permissions-only adapter hand an aft
         },
       };
     },
-    registration: { kind: "test" },
+    registration: {
+      kind: "test",
+      sessionCodes: { mint: "tstv1", accept: ["tstv1"] },
+    },
     environment,
     settings,
     publication: new TranscriptPublication({
@@ -2587,6 +2736,125 @@ Deno.test("contract hosting: optional prompt evidence, withdrawal and delivery",
   await core.stop();
 });
 
+Deno.test("the host supplies an ordered prompt correlation when the caller omitted it", async function testPromptCorrelation() {
+  const f = maximal();
+  await f.harness.core.start(f.sink);
+  try {
+    f.declare(["prompt.send", "prompt.abort"]);
+    const port = f.harness.capabilities.prompt!;
+    for (const messageID of [undefined, undefined, "caller-owned"]) {
+      await port.prompt({
+        sessionID: id,
+        mode: "normal",
+        parts: [],
+        messageID,
+      });
+    }
+    const [first, second, explicit] = f.captured.map(({ input }) =>
+      (input as { correlation: string }).correlation
+    );
+    for (const value of [first, second]) {
+      assertMatch(value, /^msg_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
+    }
+    assert(first < second);
+    assertEquals(explicit, "caller-owned");
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
+Deno.test("a contract session rejection proves absence only when explicitly witnessed", async function testSessionAbsence() {
+  let absent = false;
+  const f = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    undefined,
+    {
+      session() {
+        return Promise.reject({
+          outcome: "rejected",
+          code: "session",
+          text: "This session is unavailable.",
+          facts: { status: 404, ...(absent && { sessionAbsent: true }) },
+        });
+      },
+    },
+  );
+  await f.harness.core.start(f.sink);
+  try {
+    assert(
+      !isSessionNotFound(
+        await assertRejects(() => f.harness.core.getSession(id)),
+      ),
+    );
+    absent = true;
+    assert(
+      isSessionNotFound(
+        await assertRejects(() => f.harness.core.getSession(id)),
+      ),
+    );
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
+Deno.test("the host routes retained keys and hydrates ancestors through scalar reads without a worker", async function testHostedHydration() {
+  const missing = "tstv1-missing";
+  const foreign = "othv1-foreign";
+  const f = fixture(
+    undefined,
+    true,
+    environment,
+    {
+      "sessions.live": { retainedInventory: true },
+    },
+    undefined,
+    undefined,
+    {
+      session({ id: key, purpose }) {
+        assertEquals(purpose, "hydrate");
+        if (key === missing) {
+          return Promise.reject({
+            outcome: "rejected",
+            code: "session",
+            text: "Missing session",
+            facts: { sessionAbsent: true },
+          });
+        }
+        return Promise.resolve({
+          session: key === child
+            ? { ...session, id: child, parentID: id }
+            : session,
+        });
+      },
+    },
+  );
+  const { core } = f.harness;
+  await core.start({ ...f.sink, retainedSessions: [child, foreign] });
+  try {
+    assertEquals(f.calls.find(([name]) => name === "start"), [
+      "start",
+      { environment, settings, retainedSessions: [child] },
+    ]);
+    await core.hydrate!([child, child, foreign, missing]);
+    assertEquals(
+      f.calls.filter(([name]) => name === "get"),
+      [child, missing, id].map((id) => ["get", { id, purpose: "hydrate" }]),
+    );
+    assertEquals(
+      f.calls.filter(([name]) => name === "upsert").map(([, row]) =>
+        (row as { id: string }).id
+      ),
+      [child, id],
+    );
+  } finally {
+    await core.stop();
+  }
+});
+
 Deno.test("contract hosting: restore settlement is separately declared", async function testRestoreSettle() {
   const f = maximal(), op = operation();
   await f.harness.core.start(f.sink);
@@ -2630,6 +2898,13 @@ Deno.test("contract hosting: project preparation checks before effect and preser
     input: { workspace, projectID: target.projectID, patch, expected },
     signal: op.signal,
   });
+  const beforeBlind = f.captured.length;
+  const blind = await port.prepare(target, patch, signal);
+  assertEquals(f.captured.length, beforeBlind);
+  assertEquals((await blind(op)).values.name, "after");
+  assertEquals(f.captured.slice(beforeBlind).map((call) => call.name), [
+    "projects.native.edit",
+  ]);
   await f.harness.core.stop();
 });
 
@@ -2857,6 +3132,7 @@ Deno.test("host converts the required reads and captures the publication during 
   assertEquals(list.older, "next");
   assertEquals(calls.at(-1), ["list", {
     workspace,
+    rootsOnly: true,
     query: "Exam",
     cursor: "token",
     limit: 4,

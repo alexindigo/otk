@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects } from "@std/assert";
 import type { DigestPort, HarnessSink } from "@otk/harness";
-import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
+import { registration } from "../registration.ts";
 import { StoppedError } from "@otk/protocol";
 import { reportedReads } from "../../../core/reports/reads.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { bounded } from "../../../tests/support/resources.ts";
-import {
-  testPublication,
-  withTestReports,
-} from "../../../tests/support/transcript-publication.ts";
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import { hostedFixture } from "../../../tests/support/hosted-registration.ts";
 
 Deno.test("V2 stop fences stream startup after a held digest bootstrap", async () => {
   const entered = Promise.withResolvers<void>();
@@ -39,9 +37,10 @@ Deno.test("V2 stop fences stream startup after a held digest bootstrap", async (
     read: unexpected,
   };
   const { harness, messages } = cfg();
-  const adapter = withTestReports(
-    OpencodeV2ServerAdapter,
+  const adapter = hostedFixture(
+    registration,
     { serviceFile: "unused", harness, messages },
+    { digest },
     testPublication(messages),
     undefined,
     undefined,
@@ -50,11 +49,11 @@ Deno.test("V2 stop fences stream startup after a held digest bootstrap", async (
     undefined,
     (phase) => events.push(phase),
   );
-  adapter.stream.start = () => {
+  adapter.native.stream.start = () => {
     events.push("stream.start");
     return Promise.resolve();
   };
-  adapter.stream.stop = () => {
+  adapter.native.stream.stop = () => {
     events.push("stream.stop");
     return Promise.resolve();
   };

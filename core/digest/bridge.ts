@@ -17,12 +17,14 @@ import type {
   DigestPressure,
   FromWorker,
   ProviderReadCommand,
+  ReaderDeliveries,
   ToWorker,
 } from "./protocol.ts";
 import type { SectionObserver } from "../diagnostics.ts";
 import { joinReaderWorker } from "./reader-join.ts";
 import { prepareReaderSetup } from "./reader-setup.ts";
-import type { BackgroundIndexCapability } from "@otk/contract";
+import type { BackgroundIndexCapability, Storage } from "@otk/contract";
+import { openInstanceStorage } from "./reader-storage.ts";
 
 export interface DigestBridgeOptions {
   /** Runtime identity for tracing, never a provider or cache key. */
@@ -31,11 +33,17 @@ export interface DigestBridgeOptions {
   provider: string;
   native?: DigestNativeConfig;
   background?: BackgroundIndexCapability;
+  /** Start the first scan only after the hosted live owner has reported ready. */
+  managedReader?: true;
   policy: DigestPolicy;
   publish(value: DigestPublication): void;
   diagnostic?(error: Error): void;
   unready?(sessionIDs: readonly string[]): void;
-  metadata?(entries: readonly SessionMetadata[]): void;
+  metadata?(
+    entries: readonly SessionMetadata[],
+    terminalInventory?: true,
+    deliveries?: ReaderDeliveries,
+  ): void;
   section?: SectionObserver;
   pressure?(value: DigestPressure): void;
   admission?(): void;
@@ -53,6 +61,27 @@ interface Shared {
 }
 interface QueuedDirty extends DirtySession {
   reasons: Set<DirtySession["reason"]>;
+  deliveryRevision?: number;
+}
+function mergeDeliveryHints(
+  previous: DirtySession["delivery"],
+  next: DirtySession["delivery"],
+  limit: number,
+): DirtySession["delivery"] {
+  if (!next) return previous;
+  const keys = new Map(
+    [...(previous?.witnesses ?? []), ...(next.witnesses ?? [])].map((
+      witness,
+    ) => [
+      JSON.stringify([witness.id, witness.call]),
+      witness,
+    ]),
+  );
+  // A broad refresh recovers witnesses outside the coalescing budget.
+  return {
+    witnesses: [...keys.values()].slice(0, limit),
+    refresh: previous?.refresh || next.refresh || keys.size > limit,
+  };
 }
 interface QueuedDeletion {
   connection: number;
@@ -66,6 +95,14 @@ type Command = ToWorker extends infer T
   : never;
 /** Serving-isolate transport only. All native and derived SQLite stays in the worker. */
 export class DigestBridge implements DigestPort {
+  #adapterArea?: ReturnType<typeof openInstanceStorage>;
+  get adapterStorage(): Storage {
+    if (this.#stop) throw new StoppedError("Digest bridge is stopped");
+    return (this.#adapterArea ??= openInstanceStorage(
+      this.options.statePath,
+      this.options.provider,
+    )).storage;
+  }
   #progress: import("@otk/protocol").ProgressFacts[] = [];
   #progressListeners = new Set<
     (values: import("@otk/protocol").ProgressFacts[]) => void
@@ -84,6 +121,7 @@ export class DigestBridge implements DigestPort {
   #worker?: Worker;
   #run = "";
   #readerGeneration = 0;
+  #readerReady = false;
   #opening?: AbortController;
   #replacement?: Promise<void>;
   #id = 0;
@@ -229,6 +267,19 @@ export class DigestBridge implements DigestPort {
     });
     void this.#start.catch(this.options.diagnostic);
   }
+
+  /** The live snapshot and buffered events are visible before historical facts. */
+  readerStatus(ready: boolean, replace = false): void {
+    if (!this.options.managedReader) return;
+    const changed = this.#readerReady !== ready;
+    this.#readerReady = ready;
+    const worker = this.#worker;
+    if (!worker || this.#stop || this.#replacement) return;
+    if (ready && replace) this.#replaceReader(worker);
+    else if (changed && this.#running) {
+      this.#post({ t: ready ? "reader.ready" : "reader.disconnected" });
+    }
+  }
   async #open(): Promise<void> {
     const opening = this.#opening = new AbortController();
     const native = await prepareReaderSetup(
@@ -324,7 +375,22 @@ export class DigestBridge implements DigestPort {
             pending.reject(error);
           } else this.options.diagnostic?.(error);
         } else if (data.t === "catalog" && data.id === 0) {
-          this.options.metadata?.(data.entries);
+          if (
+            !data.terminalInventory ||
+            this.#readerReady && data.connection === this.#connection
+          ) {
+            const entries = data.terminalInventory
+              ? data.entries.filter(({ id }) =>
+                this.#intents.get(id)?.phase !== "confirmed" &&
+                !this.#deletions.has(id) && !this.#deleting.has(id)
+              )
+              : data.entries;
+            this.options.metadata?.(
+              entries,
+              data.terminalInventory,
+              data.readerDeliveries,
+            );
+          }
         } else this.#pending.get(data.id)?.receive(data);
       }
       if (
@@ -350,6 +416,7 @@ export class DigestBridge implements DigestPort {
       instance: this.options.instance,
       provider: this.options.provider,
       generation: ++this.#readerGeneration,
+      managedReader: this.options.managedReader,
       readerMembers: this.options.background &&
         (this.options.background.reads ?? []),
       statePath: this.options.statePath,
@@ -406,6 +473,7 @@ export class DigestBridge implements DigestPort {
               }
             }
             this.#running = true;
+            if (this.#readerReady) this.#post({ t: "reader.ready" });
             this.#scheduleDirty();
             for (const [directory, active] of this.#discoveryProjects) {
               this.#post({ t: "discovery.project", directory, active });
@@ -939,9 +1007,12 @@ export class DigestBridge implements DigestPort {
     if (this.#stop || connection !== this.#connection) return;
     for (const item of dirty) {
       const old = this.#dirty.get(item.sessionID);
-      const messages = item.reason === "attention"
+      const messages = item.reason === "attention" || item.reason === "delivery"
         ? old?.messages
-        : old && ![...old.reasons].every((reason) => reason === "attention")
+        : old &&
+            ![...old.reasons].every((reason) =>
+              reason === "attention" || reason === "delivery"
+            )
         ? old.messages && item.messages
           ? [...new Set([...old.messages, ...item.messages])]
           : undefined
@@ -954,8 +1025,18 @@ export class DigestBridge implements DigestPort {
       this.#dirty.set(item.sessionID, {
         ...item,
         metadata: item.metadata ?? old?.metadata,
-        revision: Math.max(old?.revision ?? 0, item.revision),
+        revision: item.reason === "delivery"
+          ? old?.revision ?? 0
+          : Math.max(old?.revision ?? 0, item.revision),
+        deliveryRevision: item.reason === "delivery"
+          ? Math.max(old?.deliveryRevision ?? 0, item.revision)
+          : old?.deliveryRevision,
         messages: retained,
+        delivery: mergeDeliveryHints(
+          old?.delivery,
+          item.delivery,
+          this.options.policy.maxpending,
+        ),
         reasons: new Set([...(old?.reasons ?? []), item.reason]),
       });
       if (this.#fineKeys > this.options.policy.maxpending) {
@@ -993,10 +1074,13 @@ export class DigestBridge implements DigestPort {
           for (const reason of pending.reasons) {
             sessions.push({
               sessionID: pending.sessionID,
-              revision: pending.revision,
+              revision: reason === "delivery"
+                ? pending.deliveryRevision ?? 0
+                : pending.revision,
               reason,
               messages: pending.messages,
               metadata: pending.metadata,
+              ...(reason === "delivery" && { delivery: pending.delivery }),
             });
           }
         }
@@ -1077,6 +1161,8 @@ export class DigestBridge implements DigestPort {
     return this.#stop ??= this.#close();
   }
   async #close(): Promise<void> {
+    this.#adapterArea?.close();
+    this.#adapterArea = undefined;
     this.#opening?.abort(new StoppedError("Digest bridge stopped"));
     clearTimeout(this.#retry);
     this.#retry = undefined;

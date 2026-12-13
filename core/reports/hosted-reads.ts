@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type {
   SessionID,
+  SessionIdentityFact,
   UsageCallFact,
   UsageReadResult,
   UsageTimingFact,
@@ -15,7 +16,18 @@ import {
   type UsageCallDetail,
   UsageLedger,
 } from "@otk/protocol";
+import type { SessionIdentity } from "@otk/harness";
 import { omitUndefined } from "./capability-data.ts";
+
+export function sessionIdentity(fact: SessionIdentityFact): SessionIdentity {
+  return omitUndefined({
+    id: fact.id,
+    directory: fact.workspace?.kind === "directory"
+      ? fact.workspace.path ?? ""
+      : "",
+    parentID: fact.parentID,
+  });
+}
 
 /** Compare plain data independently of property order and omitted optionals. */
 export function canonicalResult(value: unknown): string {

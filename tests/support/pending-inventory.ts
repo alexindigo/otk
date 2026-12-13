@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication, withTestReports } from "./transcript-publication.ts";
-import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
+import { testPublication } from "./transcript-publication.ts";
+import { hostedFixture } from "./hosted-registration.ts";
+import { registration } from "@otk/harness-opencode-v2-server";
 import { type HarnessSink, SessionIndex } from "@otk/harness";
 import { cfg } from "./config.ts";
 import { resources } from "./resources.ts";
@@ -175,15 +176,17 @@ export async function pendingInventoryFixture(root: string) {
       pid: 42,
     }),
   );
-  const adapter = withTestReports(
-    OpencodeV2ServerAdapter,
+  const adapter = hostedFixture(
+    registration,
     { serviceFile, harness: settings.harness, messages: settings.messages },
+    {},
     testPublication(settings.messages),
     undefined,
     (error) => diagnostics.push(error),
   );
-  const connected = adapter.stream.ports.connected;
-  adapter.stream.ports.connected = (client, generation) => {
+  const { ports } = adapter.native.stream;
+  const connected = ports.connected;
+  ports.connected = (client, generation) => {
     connected(client, generation);
     ready++;
   };
@@ -231,7 +234,7 @@ export async function pendingInventoryFixture(root: string) {
             "\n\n",
         ),
       );
-      await waitFor(() => adapter.pending.settled(kind, id), Boolean);
+      await waitFor(() => adapter.native.pending.settled(kind, id), Boolean);
     },
   };
 }

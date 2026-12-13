@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../support/transcript-publication.ts";
+import { testPublication } from "../support/transcript-publication.ts";
+import { hostedFixture } from "../support/hosted-registration.ts";
 import { markdown } from "@otk/content";
 import { derivedValue } from "@otk/protocol";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import {
   type NativeMessage,
-  OpencodeV2ServerAdapter,
   opencodeV2SessionID as ids,
+  registration,
 } from "@otk/harness-opencode-v2-server";
 import type { ContentOp, Message, MessagePage } from "@otk/protocol";
 import { createTranscriptProjection, timelinePrompts } from "@otk/client";
@@ -37,13 +35,14 @@ function adapter(
 ) {
   const config = cfg(), errors: unknown[] = [];
   let connections = 0;
-  const value = withTestReports(
-    OpencodeV2ServerAdapter,
+  const value = hostedFixture(
+    registration,
     {
       serviceFile: native.serviceFile,
       harness: config.harness,
       messages: config.messages,
     },
+    { diagnostic: (error) => errors.push(error) },
     testPublication(config.messages),
     undefined,
     (error) => errors.push(error),

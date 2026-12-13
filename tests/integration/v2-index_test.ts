@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../support/transcript-publication.ts";
+import { testPublication } from "../support/transcript-publication.ts";
+import { hostedFixture } from "../support/hosted-registration.ts";
 import {
   assert,
   assertEquals,
@@ -13,11 +11,12 @@ import { OperationFailure } from "@otk/protocol";
 import { assertIdentityFields } from "../support/identity-assertions.ts";
 import {
   discoverV2,
-  opencodeV2ReadCodecs,
-  OpencodeV2ServerAdapter,
+  indexBackground,
   opencodeV2SessionID as ids,
+  registration,
 } from "@otk/harness-opencode-v2-server";
 import { DigestBridge } from "../../core/digest/bridge.ts";
+import { v2ReadCodecs } from "../../core/digest/providers.ts";
 import { IndexStore } from "../../core/index/store.ts";
 import type { HarnessSink, ProjectSeed } from "@otk/harness";
 import { FakeLlm } from "../support/fake-llm.ts";
@@ -47,13 +46,14 @@ Deno.test({
         inventories = 0,
         applied = 0;
       const settings = cfg(), counts: number[] = [];
-      const adapter = withTestReports(
-        OpencodeV2ServerAdapter,
+      const adapter = hostedFixture(
+        registration,
         {
           serviceFile: native.serviceFile,
           harness: settings.harness,
           messages: settings.messages,
         },
+        {},
         testPublication(settings.messages),
         undefined,
         () => {},
@@ -77,10 +77,10 @@ Deno.test({
           return response;
         },
       );
-      const replacePermissions = adapter.pending.replacePermissions.bind(
-        adapter.pending,
+      const replacePermissions = adapter.native.pending.replacePermissions.bind(
+        adapter.native.pending,
       );
-      adapter.pending.replacePermissions = (...args) => {
+      adapter.native.pending.replacePermissions = (...args) => {
         replacePermissions(...args);
         if (captured) applied++;
       };
@@ -118,11 +118,12 @@ Deno.test({
       });
       await waitFor(() => captured, Boolean);
       const before = inventories;
-      await adapter.capabilities.permissions!.replyPermission({
-        sessionID: session.id,
+      const permissions = adapter.native.pending.contract.permissions;
+      const call = { signal: new AbortController().signal };
+      await permissions.reply({
         requestID: captured!,
         optionId: "once",
-      });
+      }, call);
       assertEquals(counts.at(-1), 0);
       const settled = counts.length;
       release.resolve();
@@ -138,7 +139,9 @@ Deno.test({
         "Captured pending metadata must never recreate attention after local settlement",
       );
       assertEquals(
-        await adapter.capabilities.permissions!.listPermissions(session.id),
+        (await permissions.list({
+          id: session.id as import("@otk/contract").SessionID,
+        }, call)).items,
         [],
       );
     }),
@@ -186,7 +189,7 @@ Deno.test({
         requests: string[] = [],
         seeds: ProjectSeed[] = [];
       const bridge = new DigestBridge({
-        reads: opencodeV2ReadCodecs,
+        reads: v2ReadCodecs,
         provider: "opencode-v2-server",
         statePath: native.root + "/topology-state",
         native: {
@@ -199,13 +202,14 @@ Deno.test({
         publish: () => {},
         diagnostic: () => {},
       });
-      const adapter = withTestReports(
-        OpencodeV2ServerAdapter,
+      const adapter = hostedFixture(
+        registration,
         {
           serviceFile: native.serviceFile,
           harness: settings.harness,
           messages: settings.messages,
         },
+        { digest: bridge },
         testPublication(settings.messages),
         undefined,
         () => {},
@@ -279,7 +283,7 @@ Deno.test({
         before,
       );
       const fallback = new DigestBridge({
-        reads: opencodeV2ReadCodecs,
+        reads: v2ReadCodecs,
         provider: "opencode-v2-server",
         statePath: native.root + "/topology-fallback",
         native: {
@@ -365,16 +369,18 @@ Deno.test({
         seeds: ProjectSeed[] = [],
         requests: string[] = [];
       const errors: string[] = [];
+      const config = {
+        serviceFile: native.serviceFile,
+        db: native.db,
+        requestms: settings.harness.requestms,
+        attachments: settings.attachments,
+      };
       const bridge = new DigestBridge({
-        reads: opencodeV2ReadCodecs,
+        reads: v2ReadCodecs,
         provider: "opencode-v2-server",
         statePath: native.root + "/otk-state",
-        native: {
-          serviceFile: native.serviceFile,
-          db: native.db,
-          requestms: settings.harness.requestms,
-          attachments: settings.attachments,
-        },
+        native: config,
+        background: indexBackground(config),
         policy: settings.digest,
         metadata: (rows) => {
           for (const row of rows) index.upsertMetadata(row);
@@ -382,13 +388,14 @@ Deno.test({
         publish: () => {},
         diagnostic: (error) => errors.push(String(error)),
       });
-      const adapter = withTestReports(
-        OpencodeV2ServerAdapter,
+      const adapter = hostedFixture(
+        registration,
         {
           serviceFile: native.serviceFile,
           harness: settings.harness,
           messages: settings.messages,
         },
+        { digest: bridge },
         testPublication(settings.messages),
         await discoverV2(native.serviceFile),
         (error) => errors.push(String(error)),
@@ -438,6 +445,20 @@ Deno.test({
         directory: native.directory,
         parentID: ids.encode(child.id),
       }]);
+      assertIdentityFields(
+        await bridge.read("identity.batch", {
+          ids: [
+            ids.encode(grandchild.id),
+            ids.encode(grandchild.id),
+            ids.encode("ses_absent"),
+          ],
+        }, {
+          owner: "sql-identity",
+          priority: "user",
+          signal: new AbortController().signal,
+        }),
+        identity,
+      );
       await adapter.core.hydrate!([
         ids.encode(grandchild.id),
         "opcv1-ses_unproven",
@@ -490,11 +511,16 @@ Deno.test({
         "Error: Provider read: The operation has not completed",
       ]);
       // The same demand contract without a usable DB uses native cursor pages.
-      const apiOnly = withTestReports(OpencodeV2ServerAdapter, {
-        serviceFile: native.serviceFile,
-        harness: settings.harness,
-        messages: settings.messages,
-      }, testPublication(settings.messages));
+      const apiOnly = hostedFixture(
+        registration,
+        {
+          serviceFile: native.serviceFile,
+          harness: settings.harness,
+          messages: settings.messages,
+        },
+        {},
+        testPublication(settings.messages),
+      );
       resources().defer("V2 API-only adapter", () => apiOnly.core.stop());
       await apiOnly.core.start({
         ...sink,
@@ -605,11 +631,16 @@ Deno.test({
       });
       const index = new IndexStore();
       let bootstraps = 0;
-      const adapter = withTestReports(OpencodeV2ServerAdapter, {
-        serviceFile: native.serviceFile,
-        harness: settings.harness,
-        messages: settings.messages,
-      }, testPublication(settings.messages));
+      const adapter = hostedFixture(
+        registration,
+        {
+          serviceFile: native.serviceFile,
+          harness: settings.harness,
+          messages: settings.messages,
+        },
+        {},
+        testPublication(settings.messages),
+      );
       resources().defer("V2 ancestry adapter", () => adapter.core.stop());
       await adapter.core.start({
         index,
@@ -660,7 +691,7 @@ Deno.test({
         target = await native.createSession(),
         settings = cfg();
       const bridge = new DigestBridge({
-        reads: opencodeV2ReadCodecs,
+        reads: v2ReadCodecs,
         provider: "opencode-v2-server",
         statePath: native.root + "/fallback-state",
         native: {
@@ -745,13 +776,14 @@ Deno.test({
           (entry.activity?.terminal ?? 0) > (previous?.activity?.terminal ?? 0)
         ) finishes++;
       });
-      const adapter = withTestReports(
-        OpencodeV2ServerAdapter,
+      const adapter = hostedFixture(
+        registration,
         {
           serviceFile: native.serviceFile,
           harness: settings.harness,
           messages: settings.messages,
         },
+        {},
         testPublication(settings.messages),
         undefined,
         () => {},
@@ -776,8 +808,8 @@ Deno.test({
           return response;
         },
       );
-      const apply = adapter.stream.ports.event;
-      adapter.stream.ports.event = async (...args) => {
+      const apply = adapter.native.stream.ports.event;
+      adapter.native.stream.ports.event = async (...args) => {
         terminalRead ||= failTerminal &&
           /^session\.execution\.(succeeded|failed|interrupted)$/.test(
             args[0].type,
@@ -869,13 +901,14 @@ Deno.test({
       const index = new IndexStore();
       let bootstraps = 0, unavailable = 0, staleReads = 0;
       let inventory: "native" | "fail" | "stale" = "native";
-      const adapter = withTestReports(
-        OpencodeV2ServerAdapter,
+      const adapter = hostedFixture(
+        registration,
         {
           serviceFile: native.serviceFile,
           harness: settings.harness,
           messages: settings.messages,
         },
+        {},
         testPublication(settings.messages),
         undefined,
         (error) => {

@@ -2,14 +2,13 @@
 import {
   mapMessage,
   type NativeMessage,
-  Transcript,
 } from "@otk/harness-opencode-v2-server";
-import { cfg, fixture } from "./config.ts";
-import { testPublication } from "./transcript-publication.ts";
+import { fixture } from "./config.ts";
 import { inboxBrowserFixture } from "./inbox-browser.ts";
 import { helperModelFixture } from "./helper-model-fixture.ts";
 import { WsClient } from "./ws-client.ts";
 import { nativeBinary, nativeVersion } from "./native.ts";
+import { scriptedTranscript } from "./native-testing.ts";
 import type { ControlRequest, Json, TestLease } from "./fixture-control.ts";
 import type { Message } from "@otk/protocol";
 const helperTitles = [
@@ -34,6 +33,45 @@ function failedHelperRecords(): NativeMessage[] {
       },
       time: { created: 2000 + index },
     };
+  });
+}
+
+/** The external presentation fixture aliases the real hosted session identity. */
+export async function retainedNoticeMessages(
+  sessionID: string,
+): Promise<Message[]> {
+  const records = await scriptedTranscript("opcv2-ses_fixture", [{
+    type: "form.created",
+    data: {
+      form: {
+        id: "frm_fixture",
+        metadata: { kind: "question" },
+        sessionID: "ses_fixture",
+        title: "Choose a direction",
+      },
+    },
+  }, {
+    type: "form.cancelled",
+    created: 2800,
+    data: { id: "frm_fixture", sessionID: "ses_fixture" },
+  }, {
+    type: "session.retry.scheduled",
+    id: "evt_retry",
+    created: 2790,
+    metadata: { parentID: "msg_retry" },
+    data: {
+      sessionID: "ses_fixture",
+      assistantMessageID: "msg_retry",
+      attempt: 2,
+      at: 30000,
+      error: {
+        type: "provider",
+        message: "Provider temporarily unavailable",
+      },
+    },
+  }], ["request:frm_fixture", "record:evt_retry"]);
+  return records.map(function present(message) {
+    return { ...message, sessionID };
   });
 }
 
@@ -194,57 +232,7 @@ export async function noticesScenario(scene?: "helper-model") {
   const messages = (scene === "helper-model" ? failedHelperRecords() : raw).map(
     (m, order) => mapMessage(m, sessionID, { order: order + 1 }),
   );
-  // Exercise the real retention/classification seam, not hand-authored outcome UI.
-  const transcript = new Transcript({
-    publication: testPublication(cfg().messages),
-    policy: cfg().messages,
-    client: () => {
-      throw new Error("No native read expected");
-    },
-    content(_id, op) {
-      if (op.op === "message.upsert") {
-        messages.push({ ...op.message, sessionID });
-      }
-    },
-    diagnostic() {},
-    invalidated() {},
-  });
-  if (!scene) {
-    transcript.subscriptions("opcv2-ses_fixture", 1);
-    await transcript.event({
-      type: "form.created",
-      data: {
-        form: {
-          id: "frm_fixture",
-          metadata: { kind: "question" },
-          sessionID: "ses_fixture",
-          title: "Choose a direction",
-        },
-      },
-    });
-    await transcript.event({
-      type: "form.cancelled",
-      created: 2800,
-      data: { id: "frm_fixture", sessionID: "ses_fixture" },
-    });
-    await transcript.event({
-      type: "session.retry.scheduled",
-      id: "evt_retry",
-      created: 2790,
-      metadata: { parentID: "msg_retry" },
-      data: {
-        sessionID: "ses_fixture",
-        assistantMessageID: "msg_retry",
-        attempt: 2,
-        at: 30000,
-        error: {
-          type: "provider",
-          message: "Provider temporarily unavailable",
-        },
-      },
-    });
-  }
-  await transcript.stop();
+  if (!scene) messages.push(...await retainedNoticeMessages(sessionID));
   const bySession = { [sessionID]: messages as Message[] };
   const f = scene === "helper-model"
     ? await helperModelFixture(root, sessionID, bySession)
@@ -258,12 +246,14 @@ export async function noticesScenario(scene?: "helper-model") {
         title,
       })
     );
-  } else {f.add({
+  } else {
+    f.add({
       ...f.entries[0],
       id: "opcv2-ses_child",
       parentID: sessionID,
       title: "Inspect fixture",
-    });}
+    });
+  }
   const client = new WsClient(f.url);
   await client.connect(f.entries[0].directory);
   if (scene === "helper-model") {

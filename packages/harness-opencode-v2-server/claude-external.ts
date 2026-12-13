@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type {
-  ExternalProviderSource,
-  SignInTerminalLaunch,
-} from "@otk/protocol";
+import type { ProviderMethodFact } from "@otk/contract";
+
+type ExternalSource = NonNullable<ProviderMethodFact["source"]>;
 
 export interface ClaudeExternalRuntime {
   home?: string;
   status(signal: AbortSignal): Promise<{ code: number; stdout: string }>;
-  signIn?(): SignInTerminalLaunch | undefined;
+  signIn?: boolean;
 }
 
 export function isClaudeExternal(integration: string, method: string): boolean {
@@ -17,7 +16,7 @@ export function isClaudeExternal(integration: string, method: string): boolean {
 export function parseClaudeAuthStatus(
   code: number,
   stdout: string,
-): ExternalProviderSource["state"] {
+): ExternalSource["state"] {
   try {
     const { loggedIn } = JSON.parse(stdout);
     if (loggedIn === true && code === 0) return "signed-in";
@@ -31,14 +30,14 @@ export function parseClaudeAuthStatus(
 export async function claudeExternalSource(
   runtime: ClaudeExternalRuntime,
   signal?: AbortSignal,
-): Promise<ExternalProviderSource> {
+): Promise<ExternalSource> {
   const container = runtime.home !== undefined;
   const description = container
     ? "Uses Claude Code's own sign-in in this container"
     : "Uses Claude Code on this machine";
   const timeout = AbortSignal.timeout(5_000);
   let code: number | undefined;
-  let state: ExternalProviderSource["state"] = "unavailable";
+  let state: ExternalSource["state"] = "unavailable";
   try {
     const result = await runtime.status(
       signal ? AbortSignal.any([signal, timeout]) : timeout,

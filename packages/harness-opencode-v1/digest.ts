@@ -110,6 +110,7 @@ export interface OpencodeV1DigestStorage {
   diagnostic(id: string | undefined, error: unknown): void;
 }
 export interface OpencodeV1DigestReadiness {
+  records?: import("@otk/contract").Storage;
   requestTranscript?(id: string): void;
   wait?<T>(readiness: Promise<T>, join?: boolean): Promise<T>;
   ioWait?: import("@otk/harness").WaitForNativeRead;

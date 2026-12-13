@@ -1,11 +1,26 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { OpenCodeClient } from "@opencode/client";
+import type {
+  ProviderAccountInput,
+  ProviderIntegrationFact,
+  ProviderMethodFact,
+  ProvidersCapability as ContractProviders,
+  ProviderStartInput,
+} from "@otk/contract";
+import {
+  type ActionOperation,
+  callAction,
+  callRead,
+  type NativeActions,
+  refuse,
+} from "./client.ts";
+import { directoryPath } from "./contract-workspace.ts";
+import { agentFact, modelFacts } from "./contract-reads.ts";
 import {
   type FormField,
-  type OperationContext,
   OperationFailure,
+  type ProviderAttemptHandle,
   type ProviderAttemptInfo,
-  type ProviderIntegration,
   type ProviderMethod,
   type ProvidersCapability,
   type ProviderStart,
@@ -16,7 +31,15 @@ import {
   claudeExternalSource,
   isClaudeExternal,
 } from "./claude-external.ts";
-import type { ExternalToolSignIns } from "@otk/harness";
+
+/** OTK owns sign-in terminals and probes; V2 uses their observed auth facts. */
+interface ClaudeSignInEvidence {
+  snapshot(
+    tool: "claude",
+  ): NonNullable<ProviderMethodFact["source"]> | undefined;
+  refresh(tool: "claude"): Promise<void> | undefined;
+  retire(): void;
+}
 
 type NativeIntegration = Awaited<
   ReturnType<OpenCodeClient["integration"]["get"]>
@@ -92,8 +115,8 @@ function summary(
   value: NativeIntegration,
   mcp: boolean,
   mcpNeedsAuth: boolean,
-  tools?: ExternalToolSignIns,
-): ProviderIntegration {
+  tools?: ClaudeSignInEvidence,
+): ProviderIntegrationFact {
   const methods = value.methods.flatMap((row) => {
     const mapped = method(row);
     if (!mapped) return [];
@@ -131,8 +154,8 @@ function summary(
 function externalMethod(
   integrationID: string,
   value: ProviderMethod,
-  tools?: ExternalToolSignIns,
-): ProviderMethod {
+  tools?: ClaudeSignInEvidence,
+): ProviderMethodFact {
   if (value.kind !== "external") return value;
   const known = isClaudeExternal(integrationID, value.id)
     ? tools?.snapshot("claude")
@@ -159,18 +182,138 @@ function safe<T>(run: () => Promise<T>): Promise<T> {
   });
 }
 
-export class V2Providers implements ProvidersCapability {
+type NativeAttempt = NativeActions<ProviderAttemptHandle>;
+
+function providerStart(
+  { workspace, integrationID, key, kind, methodID, answer }: ProviderStartInput,
+): ProviderStart {
+  const target = { directory: directoryPath(workspace), integrationID };
+  if (kind === "key" && key !== undefined) {
+    return { ...target, kind: "key", key, answer };
+  }
+  if (methodID !== undefined) {
+    if (kind === "oauth") return { ...target, kind: "oauth", methodID, answer };
+    if (kind === "external") {
+      return { ...target, kind: "external", methodID, answer };
+    }
+    if (kind === "command") return { ...target, kind: "command", methodID };
+  }
+  return refuse("params", "This provider method is unsupported or incomplete.");
+}
+
+function providerAccount(
+  { workspace, kind, label, ...identity }: ProviderAccountInput,
+): Parameters<ProvidersCapability["account"]>[0] {
+  const target = { ...identity, directory: directoryPath(workspace) };
+  if (kind === "rename" && label !== undefined) {
+    return { ...target, kind: "rename", label };
+  }
+  if (kind === "activate" || kind === "remove") {
+    return { ...target, kind: kind === "activate" ? "activate" : "remove" };
+  }
+  return refuse(
+    "params",
+    "This provider account action is unsupported or incomplete.",
+  );
+}
+
+export class V2Providers {
   #listeners = new Set<() => void>();
+  #attempts = new Map<string, NativeAttempt>();
   constructor(
     readonly client: () => V2Client,
     readonly claude: ClaudeExternalRuntime = { status: noClaudeStatus },
     readonly readAgentModels?: ProvidersCapability["readAgentModels"],
-    readonly tools?: ExternalToolSignIns,
+    readonly tools?: ClaudeSignInEvidence,
   ) {}
-  signIn: NonNullable<ProvidersCapability["signIn"]> = (input) =>
-    isClaudeExternal(input.integrationID, input.methodID)
-      ? this.tools ? this.tools.launch("claude") : this.claude.signIn?.()
-      : undefined;
+  contract(): ContractProviders {
+    const readAgentModels = this.readAgentModels;
+    return {
+      list: ({ workspace }, call) =>
+        callRead(
+          call,
+          async (signal) => ({
+            items: await this.list(
+              { directory: directoryPath(workspace) },
+              signal,
+            ),
+          }),
+        ),
+      ...(readAgentModels &&
+        {
+          models: ({ workspace }, call) =>
+            callRead(call, async (signal) => {
+              const { agents, catalog } = await readAgentModels({
+                directory: directoryPath(workspace),
+              }, signal);
+              return {
+                agents: { items: agents.map(agentFact) },
+                models: modelFacts(catalog),
+              };
+            }),
+        }),
+      start: (input, call) =>
+        callAction(call, async (operation) => {
+          const attempt = await this.start(providerStart(input), operation);
+          if (!attempt) return {};
+          // Never route an attempt through a reconnecting native client.
+          const attemptID = crypto.randomUUID();
+          attempt.signal.throwIfAborted();
+          this.#retainAttempt(attemptID, attempt);
+          return { attemptID };
+        }),
+      attempt: ({ attemptID }, call) =>
+        callRead(call, async (signal) => {
+          const attempt = this.#attempts.get(attemptID);
+          if (!attempt || attempt.info.kind === "terminal") {
+            return { state: "expired" };
+          }
+          return { state: await attempt.status(signal), info: attempt.info };
+        }),
+      complete: ({ attemptID, code }, call) =>
+        callAction(call, async (operation) => {
+          const attempt = this.#attempts.get(attemptID);
+          if (!attempt) {
+            return refuse(
+              "providers.attempt-expired",
+              "This provider attempt has expired.",
+            );
+          }
+          await attempt.complete(code, operation);
+          return {};
+        }),
+      cancel: ({ attemptID }, call) =>
+        callAction(call, async (operation) => {
+          await this.#attempts.get(attemptID)?.cancel(operation);
+          return {};
+        }),
+      account: (input, call) =>
+        callAction(call, async (operation) => {
+          await this.account(providerAccount(input), operation);
+          return {};
+        }),
+      refresh: ({ workspace }, call) =>
+        callRead(call, () => {
+          directoryPath(workspace);
+          // Native lists are direct reads; subscribers acquire the new facts.
+          this.changed();
+          return Promise.resolve({});
+        }),
+    };
+  }
+
+  #retainAttempt(id: string, attempt: NativeAttempt): void {
+    const { signal } = attempt;
+    this.#attempts.set(id, attempt);
+    const expiry = attempt.info.kind === "terminal" ? 0 : attempt.info.expires;
+    const retire = () => {
+      this.#attempts.delete(id);
+      clearTimeout(timer);
+      signal.removeEventListener("abort", retire);
+    };
+    const timer = setTimeout(retire, Math.max(0, expiry - Date.now()));
+    signal.addEventListener("abort", retire, { once: true });
+  }
   observe(listener: () => void): () => void {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
@@ -178,7 +321,10 @@ export class V2Providers implements ProvidersCapability {
   changed(): void {
     for (const listener of this.#listeners) listener();
   }
-  list: ProvidersCapability["list"] = ({ directory }, signal) =>
+  list = (
+    { directory }: { directory?: string },
+    signal?: AbortSignal,
+  ): Promise<ProviderIntegrationFact[]> =>
     safe(async () => {
       const client = this.client();
       const location = directory ? { directory } : undefined;
@@ -217,7 +363,10 @@ export class V2Providers implements ProvidersCapability {
         )
       );
     });
-  start: ProvidersCapability["start"] = (input, operation) =>
+  start = (
+    input: ProviderStart,
+    operation?: ActionOperation,
+  ): Promise<NativeAttempt | null> =>
     safe(async () => {
       const client = this.client();
       const target = {
@@ -260,7 +409,7 @@ export class V2Providers implements ProvidersCapability {
             ),
           complete: () =>
             Promise.reject(new Error("Command sign-in does not accept a code")),
-          cancel: (op?: OperationContext) =>
+          cancel: (op?: ActionOperation) =>
             safe(async () => {
               await client.effect(
                 (api) => api.integration.command.cancel(attempt),
@@ -279,7 +428,7 @@ export class V2Providers implements ProvidersCapability {
         operation,
       );
       const attempt = { ...target, attemptID: data.attemptID };
-      const cancel = (op?: OperationContext) =>
+      const cancel = (op?: ActionOperation) =>
         safe(async () => {
           await client.effect(
             (api) => api.integration.oauth.cancel(attempt),
@@ -335,7 +484,7 @@ export class V2Providers implements ProvidersCapability {
   private async connectExternal(
     client: V2Client,
     input: Extract<ProviderStart, { kind: "external" }>,
-    operation?: OperationContext,
+    operation?: ActionOperation,
   ): Promise<void> {
     if (isClaudeExternal(input.integrationID, input.methodID)) {
       // Opening the login terminal must not tell OpenCode to check the login.
@@ -359,7 +508,7 @@ export class V2Providers implements ProvidersCapability {
       }), operation);
     this.changed();
   }
-  account: ProvidersCapability["account"] = (input, operation) =>
+  account: NativeActions<ProvidersCapability>["account"] = (input, operation) =>
     safe(async () => {
       const client = this.client();
       const location = input.directory

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+} from "../../../tests/support/transcript-publication.ts";
+import { legacyTranscriptFixture } from "./legacy-transcript-fixture.ts";
 import { assert, assertEquals } from "@std/assert";
 import { createTranscriptProjection } from "@otk/client";
-import { Transcript } from "../transcript.ts";
 import type { V2Client } from "../client.ts";
 import type { NativeMessage } from "../messages.ts";
 import { factsFrom, scalarMessage } from "../transcript-reads.ts";
@@ -37,7 +39,7 @@ function fixture(status = "completed") {
     service: { version: "2.2.6" },
     read: <T>(run: (value: typeof api) => Promise<T>) => run(api),
   } as unknown as V2Client;
-  const transcript = new Transcript({
+  const transcript = legacyTranscriptFixture({
     publication: testPublication(cfg().messages),
     client: () => client,
     policy: cfg().messages,

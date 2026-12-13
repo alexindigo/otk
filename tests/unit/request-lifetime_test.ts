@@ -6,29 +6,28 @@ import { tempDir, test } from "../support/resources.ts";
 test("history failure cannot veto native request retirement", async () => {
   const f = await pendingInventoryFixture(await tempDir("request-history-"));
   await f.start();
-  const originalPut = f.adapter.transcript.requests.put.bind(
-    f.adapter.transcript.requests,
-  );
-  f.adapter.transcript.requests.put = () =>
-    Promise.reject(new Error("database or disk is full"));
+  const { transcript, pending, stream } = f.adapter.native;
+  const originalPut = transcript.requests.put.bind(transcript.requests);
+  transcript.requests.put = () =>
+    Promise.reject<never>(new Error("database or disk is full"));
   await assertRejects(
     async () =>
-      await f.adapter.stream.ports.event(
+      await stream.ports.event(
         {
           type: "permission.replied",
           data: { sessionID: "ses_permission", requestID: "per_main" },
           location: { directory: f.directory },
         },
-        f.adapter.stream.client,
+        stream.client,
         new AbortController().signal,
         1,
       ),
     Error,
     "disk is full",
   );
-  assertEquals(f.adapter.pending.settled("permission", "per_main"), true);
+  assertEquals(pending.settled("permission", "per_main"), true);
   assertEquals(
-    await f.adapter.pending.permissions.listPermissions("opcv2-ses_permission"),
+    await pending.permissions.listPermissions("opcv2-ses_permission"),
     [],
   );
   assertEquals(
@@ -38,9 +37,9 @@ test("history failure cannot veto native request retirement", async () => {
       ),
     true,
   );
-  f.adapter.transcript.requests.put = originalPut;
+  transcript.requests.put = originalPut;
   const page = await f.adapter.core.listMessages("opcv2-ses_permission", {});
-  const retained = await f.adapter.transcript.requests.get(
+  const retained = await transcript.requests.get(
     "opcv2-ses_permission",
     "per_main",
   );

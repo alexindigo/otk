@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+} from "../../../tests/support/transcript-publication.ts";
+import { legacyTranscriptFixture } from "./legacy-transcript-fixture.ts";
 import { assertEquals } from "@std/assert";
 import type { MessagePolicy } from "@otk/protocol";
-import { Transcript } from "../transcript.ts";
 import { V2RequestRetention } from "../request-retention.ts";
 import type { V2Event } from "../stream.ts";
 import { opencodeV2SessionID as ids } from "../ids.ts";
@@ -52,7 +54,7 @@ function fixture(latest: () => number | undefined) {
     probes: (string | undefined)[] = [];
   const cutoffs = new Map<string, number>();
   const content: unknown[] = [];
-  const transcript = new Transcript({
+  const transcript = legacyTranscriptFixture({
     publication: testPublication(),
     requests,
     client: () => {

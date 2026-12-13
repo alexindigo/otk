@@ -1,19 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../support/transcript-publication.ts";
+import { testPublication } from "../support/transcript-publication.ts";
+import { hostedFixture } from "../support/hosted-registration.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import {
-  OpencodeV2ServerAdapter,
   opencodeV2SessionID as ids,
+  registration,
 } from "@otk/harness-opencode-v2-server";
 import {
   ascendingID,
   type OperationContext,
   OperationFailure,
-  type ReceiptData,
 } from "@otk/protocol";
+import { contractCheckpointKind } from "../../core/reports/checkpoint.ts";
 import { cfg } from "../support/config.ts";
 import { FakeLlm } from "../support/fake-llm.ts";
 import { OpencodeV2Test } from "../support/opencode-v2.ts";
@@ -22,7 +20,7 @@ import { resources, withResources } from "../support/resources.ts";
 import { waitFor } from "../support/opencode.ts";
 
 function operation() {
-  const receipts: ReceiptData[] = [], effects: number[] = [];
+  const checkpoints: string[] = [], effects: number[] = [];
   const context: OperationContext = {
     signal: new AbortController().signal,
     key: {
@@ -36,21 +34,28 @@ function operation() {
       return Promise.resolve();
     },
     checkpoint: (_kind, receipt) => {
-      receipts.push(receipt);
+      if (receipt.kind === contractCheckpointKind) {
+        checkpoints.push(receipt.value.kind);
+      }
       return Promise.resolve();
     },
     wait: (pending) => pending,
   };
-  return { context, effects, receipts };
+  return { context, effects, checkpoints };
 }
 async function adapter(native: OpencodeV2Test) {
   const config = cfg(), events: string[] = [];
-  const value = withTestReports(OpencodeV2ServerAdapter, {
-    serviceFile: native.serviceFile,
-    harness: config.harness,
-    messages: config.messages,
-    attachments: config.attachments,
-  }, testPublication(config.messages));
+  const value = hostedFixture(
+    registration,
+    {
+      serviceFile: native.serviceFile,
+      harness: config.harness,
+      messages: config.messages,
+      attachments: config.attachments,
+    },
+    {},
+    testPublication(config.messages),
+  );
   resources().defer("V4 adapter", () => value.core.stop());
   await value.core.start({
     connection: () => {},
@@ -376,11 +381,14 @@ test("OC2A4 shell stays non-LLM; commands prepare inputs before checkpointed sel
     sessionID: target.id,
     command: "fixture",
     arguments: "args",
+    // The configured native default already equals fake/scripted. Exercise a
+    // real selection effect so there is a checkpoint to inspect.
+    agent: "plan",
     model: { provider: "fake", model: "scripted" },
   }, op.context);
   assertEquals((commandReceipt as { state?: string })?.state, "unconfirmed");
   assert((commandReceipt as { reason?: string })?.reason);
-  assert(op.receipts.some((r) => r.kind === "session-selection"));
+  assert(op.checkpoints.includes("session-selection"));
   fake.queue({ chunks: ["compact summary"] });
   await value.capabilities.sessionActions!.compact(target.id, {
     provider: "fake",
@@ -447,7 +455,7 @@ test("OC2A5 skill invocation uses the native skill ID and preserves arguments an
   assertEquals(user.skills?.length, 1);
   assertEquals(user.skills?.[0].name, "review-contract");
   assertEquals(rows.filter((m) => m.type === "skill").length, 0);
-  assert(op.receipts.some((r) => r.kind === "command-skill-activated"));
+  assert(op.checkpoints.includes("command-skill-activated"));
 });
 
 for (const kind of ["command", "skill"] as const) {

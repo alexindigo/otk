@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+} from "../../../tests/support/transcript-publication.ts";
+import { legacyTranscriptFixture } from "./legacy-transcript-fixture.ts";
 import { assert, assertEquals } from "@std/assert";
 import type { ContentOp, Message } from "@otk/protocol";
-import { Transcript } from "../transcript.ts";
 import { V2Client } from "../client.ts";
 import type { NativeMessage } from "../messages.ts";
 import { factsFrom, scalarMessage } from "../transcript-reads.ts";
@@ -17,7 +19,7 @@ Deno.test("V2 missing shell identity is looked up once off dispatch without dela
     lifetime.signal,
   );
   const content: ContentOp[] = [];
-  const transcript = new Transcript({
+  const transcript = legacyTranscriptFixture({
     publication: testPublication(cfg().messages),
     client: () => client,
     policy: cfg().messages,
@@ -121,7 +123,7 @@ Deno.test("V2 direct shell delivery supersedes a held lookup for the same shell"
     lifetime.signal,
   );
   const content: ContentOp[] = [];
-  const transcript = new Transcript({
+  const transcript = legacyTranscriptFixture({
     publication: testPublication(cfg().messages),
     client: () => client,
     policy: cfg().messages,
@@ -222,7 +224,7 @@ Deno.test("V2 stale history and duplicate starts cannot reopen an exited shell",
     read: <T>(run: (api: unknown) => Promise<T>) => run(api),
   } as unknown as V2Client;
   const published: Message[] = [];
-  const transcript = new Transcript({
+  const transcript = legacyTranscriptFixture({
     publication: testPublication(cfg().messages),
     client: () => client,
     policy: cfg().messages,

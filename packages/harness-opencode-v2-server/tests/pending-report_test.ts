@@ -224,3 +224,47 @@ Deno.test("V2 reports retained stale forms without staling a newer live arrival"
     false,
   ]]);
 });
+
+Deno.test("V2 contract location forms report their real directory, freshness and removal without a session", async function contractLocationForm() {
+  const reports: Omit<
+    import("@otk/contract").LocationRequestsReport,
+    "stream"
+  >[] = [];
+  const pending = new V2Pending(
+    function noClient() {
+      throw new Error("Unexpected native read");
+    },
+    function noIndex() {
+      return undefined;
+    },
+    function noSession() {
+      throw new Error("Global form routed as a session");
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    function onLocation(report) {
+      reports.push(report);
+    },
+  );
+  pending.acceptForm({ directory: "/work" }, {
+    id: "global-form",
+    sessionID: "global",
+    title: "Confirm",
+    fields: [],
+  });
+  const call = { signal: new AbortController().signal };
+  const form = (await pending.contract.forms.list({
+    workspace: { kind: "directory", path: "/work" },
+  }, call)).items[0];
+  assertEquals(form.owner, { kind: "location", directory: "/work" });
+  assertEquals(form.ownerSessionID, undefined);
+  pending.uncertain();
+  pending.settle("form", "global-form", "global");
+  assertEquals(reports, [
+    { directory: "/work", upsert: [form] },
+    { directory: "/work", upsert: [{ ...form, fresh: false }] },
+    { directory: "/work", remove: ["global-form"] },
+  ]);
+});

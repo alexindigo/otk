@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../support/transcript-publication.ts";
+import { testPublication } from "../support/transcript-publication.ts";
 import { assert, assertEquals } from "@std/assert";
 import { fromFileUrl, join } from "@std/path";
 import { stringify } from "@std/toml";
@@ -11,7 +8,8 @@ import {
   dockerConfig,
   SHIPPED_TEMPLATE,
 } from "@otk/containers";
-import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
+import { hostedFixture } from "../support/hosted-registration.ts";
+import { registration } from "@otk/harness-opencode-v2-server";
 import { startApplication } from "../../application.ts";
 import { InstanceRegistry } from "../../core/instances.ts";
 import { config } from "../../core/config/loader.ts";
@@ -186,10 +184,11 @@ export async function verifyProviderRelay() {
     const backend = createDockerHarness({
       config: docker,
       statePath: cfg.state.path,
-      makeInner: ({ serviceFile }) =>
-        withTestReports(
-          OpencodeV2ServerAdapter,
+      makeInner: ({ serviceFile }, _tools, environment) =>
+        hostedFixture(
+          registration,
           { serviceFile, harness: cfg.harness, messages: cfg.messages },
+          { environment: () => environment(key) },
           testPublication(cfg.messages),
           undefined,
           () => {},

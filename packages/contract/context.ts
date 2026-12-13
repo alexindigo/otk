@@ -1,13 +1,33 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Call } from "./call.ts";
+import type { CatalogSnapshotValues } from "./catalogs.ts";
 import type { InstanceID } from "./ids.ts";
 import type { ReportPort } from "./report.ts";
+import type { OpenValue } from "./values.ts";
 
-/** Draft 9 A4: opaque until catalog snapshot members are defined.
+/** Draft 9 A4. Keys are scoped to this instance. @implementedBy adapter */
+export interface CatalogSnapshotKey<K extends keyof CatalogSnapshotValues> {
+  directory: string;
+  kind: K;
+}
+
+/** Draft 9 A4. Only complete catalog values are saved. @implementedBy adapter */
+export interface CatalogSnapshotSaveInput<K extends keyof CatalogSnapshotValues>
+  extends CatalogSnapshotKey<K> {
+  value: CatalogSnapshotValues[K];
+}
+
+/** Draft 9 A4: OTK's last-good catalogs, independent of native read readiness.
  * @implementedBy otk
  */
-// deno-lint-ignore no-empty-interface -- the catalog snapshot port has no members yet.
-export interface CatalogSnapshots {}
+export interface CatalogSnapshots {
+  read<K extends keyof CatalogSnapshotValues>(
+    input: CatalogSnapshotKey<K>,
+  ): CatalogSnapshotValues[K] | undefined;
+  save<K extends keyof CatalogSnapshotValues>(
+    input: CatalogSnapshotSaveInput<K>,
+  ): void;
+}
 
 /** Draft 9 A4: adapter-owned, instance-scoped records. */
 export type StorageWrite =
@@ -138,6 +158,21 @@ export interface Policy {
   budget(input: BudgetInput, call: Call): BudgetResult;
 }
 
+/** Shared native I/O admission. @implementedBy adapter */
+export interface AdmissionAcquireInput {
+  lane: OpenValue<"foreground" | "background">;
+}
+
+/** A granted permit; release after the exchange settles. @implementedBy otk */
+export interface AdmissionLease {
+  release(): void;
+}
+
+/** OTK owns the permits shared by the adapter and its background reader. @implementedBy otk */
+export interface Admission {
+  acquire(input: AdmissionAcquireInput, call: Call): Promise<AdmissionLease>;
+}
+
 /** Draft 9 A4. @implementedBy adapter */
 export interface LogInput {
   text: string;
@@ -159,4 +194,5 @@ export interface Context {
   readonly http?: Http;
   readonly clock?: Clock;
   readonly policy?: Policy;
+  readonly admission?: Admission;
 }

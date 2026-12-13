@@ -9,6 +9,8 @@ export class DeliveryIndex {
     readonly table: string,
     readonly transaction: <T>(run: () => T) => T,
     readonly limit: number,
+    /** Called inside the index transaction, where a reader may persist revocations. */
+    readonly revoke?: (ids: readonly string[]) => void,
   ) {
     if (!/^[a-z][a-z0-9_]*$/.test(table)) {
       throw new TypeError("Invalid delivery namespace");
@@ -147,24 +149,33 @@ export class DeliveryIndex {
       ).get(parentID, receipt);
       if (typeof row?.child_id === "string") invalidated.add(row.child_id);
     }
-    return [...invalidated];
+    const revoked = [...invalidated];
+    if (revoked.length) this.revoke?.(revoked);
+    return revoked;
   }
   /** Indexed child/run join, independent of native connection availability. */
   facts(
     ids: readonly string[],
     targets: Readonly<Record<string, { parentID: string; runID: string }>> = {},
+    source?: string,
   ): import("./provider-reads.ts").DeliveryScalar[] {
     if (!ids.length) return [];
     return this.sql.prepare(
       `SELECT d.child_id,d.parent_id,d.receipt,d.terminal,d.run_id FROM json_each(?) wanted
        JOIN ${this.table} d ON d.rowid=(SELECT rowid FROM ${this.table}
-         WHERE child_id=wanted.key AND run_id IS NOT NULL AND (wanted.type='null' OR
-           (parent_id=json_extract(wanted.value,'$.parentID') AND run_id=json_extract(wanted.value,'$.runID')))
+          WHERE child_id=wanted.key AND run_id IS NOT NULL AND (wanted.type='null' OR
+            (parent_id=json_extract(wanted.value,'$.parentID') AND run_id=json_extract(wanted.value,'$.runID')))
+          ${
+        source === undefined
+          ? ""
+          : `AND EXISTS (SELECT 1 FROM ${this.table}_scan s WHERE s.parent_id=${this.table}.parent_id AND s.source=?)`
+      }
          ORDER BY terminal DESC,run_id DESC,receipt LIMIT 1)`,
     ).all(
       JSON.stringify(
         Object.fromEntries(ids.map((id) => [id, targets[id] ?? null])),
       ),
+      ...(source === undefined ? [] : [source]),
     ).map((row) => ({
       id: String(row.child_id),
       delivered: {
@@ -182,6 +193,31 @@ export class DeliveryIndex {
       this.sql.prepare(`DELETE FROM ${this.table}_scan WHERE parent_id=?`).run(
         id,
       );
+    });
+  }
+
+  /** Retire one bounded page before a reset can discard the affected keys. */
+  retireParent(parentID: string): { invalidated: string[]; done: boolean } {
+    const table = this.table;
+    return this.transaction(() => {
+      const rows = this.sql.prepare(
+        `DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE parent_id=? ORDER BY receipt LIMIT ?) RETURNING child_id,run_id`,
+      ).all(parentID, this.limit);
+      const invalidated = [
+        ...new Set(
+          rows.flatMap((row) =>
+            row.run_id == null ? [] : [String(row.child_id)]
+          ),
+        ),
+      ];
+      const done = rows.length < this.limit;
+      if (done) {
+        this.sql.prepare(`DELETE FROM ${table}_scan WHERE parent_id=?`).run(
+          parentID,
+        );
+      }
+      if (invalidated.length) this.revoke?.(invalidated);
+      return { invalidated, done };
     });
   }
 }

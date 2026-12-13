@@ -2,6 +2,8 @@
 import { assertEquals, assertThrows } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import { V2NativeDb } from "../native-db.ts";
+import type { SessionID } from "@otk/contract";
+import { sessionIdentity } from "../../../core/reports/hosted-reads.ts";
 import { metadata } from "../metadata.ts";
 
 Deno.test("V2 saved worktree inventory is bounded, project-scoped and schema-tolerant", () => {
@@ -83,7 +85,7 @@ Deno.test("V2 scalar DB proves projects, groups population and reads keyed ances
           "opcv2-ses_child",
           "opcv2-ses_child",
           "opcv2-ses_absent",
-        ]),
+        ] as SessionID[]).map(sessionIdentity),
         [{
           id: "opcv2-ses_child",
           directory: "/repo/tree",

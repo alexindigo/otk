@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../support/transcript-publication.ts";
+import { testPublication } from "../support/transcript-publication.ts";
+import { hostedFixture } from "../support/hosted-registration.ts";
+import { registration } from "@otk/harness-opencode-v2-server";
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
 import { EntityStates } from "../../core/index/entity-states.ts";
 import { SessionSupervision } from "../../core/index/supervision.ts";
 import {
@@ -36,11 +34,16 @@ Deno.test({
       }, () => {});
       const roster = () => states.get(entityKey("session", target.id))?.shells;
       let boots = 0;
-      const adapter = withTestReports(OpencodeV2ServerAdapter, {
-        serviceFile: native.serviceFile,
-        harness: settings.harness,
-        messages: settings.messages,
-      }, testPublication(settings.messages));
+      const adapter = hostedFixture(
+        registration,
+        {
+          serviceFile: native.serviceFile,
+          harness: settings.harness,
+          messages: settings.messages,
+        },
+        {},
+        testPublication(settings.messages),
+      );
       resources().defer("shell activity adapter", () => adapter.core.stop());
       await adapter.core.start({
         connection() {},

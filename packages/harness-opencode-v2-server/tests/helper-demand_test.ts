@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+} from "../../../tests/support/transcript-publication.ts";
+import { legacyTranscriptFixture } from "./legacy-transcript-fixture.ts";
 import { knownDerived } from "@otk/protocol";
 import { assertEquals, assertRejects } from "@std/assert";
 import { Messages, type NativeMessage, SCAN_ROWS } from "../messages.ts";
 import { TranscriptReads } from "../transcript-reads.ts";
-import { Transcript } from "../transcript.ts";
 import type { V2Client } from "../client.ts";
 import type { ContentOp, HelperSummary, MessagePolicy } from "@otk/protocol";
 
@@ -120,7 +122,7 @@ Deno.test("V2 helper demand starts only for acquired parent links and cancels wi
       }),
   } as unknown as V2Client;
   const events: ContentOp[] = [];
-  const transcript = new Transcript({
+  const transcript = legacyTranscriptFixture({
     publication: testPublication(),
     client: () => client,
     policy,
@@ -233,7 +235,7 @@ Deno.test("V2 acquired helper progress stays coherent through held refresh and s
       }),
   } as unknown as V2Client;
   const events: ContentOp[] = [];
-  const transcript = new Transcript({
+  const transcript = legacyTranscriptFixture({
     publication: testPublication(),
     client: () => client,
     policy,

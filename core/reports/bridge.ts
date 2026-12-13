@@ -55,7 +55,11 @@ import {
   helperLinks,
   pageHelperLinks,
 } from "./message-page.ts";
-import type { MessagePage, MessagePolicy } from "@otk/protocol";
+import {
+  type MessagePage,
+  type MessagePolicy,
+  sessionErrorMessage,
+} from "@otk/protocol";
 import { formRequest } from "./hosted-forms.ts";
 import type {
   ContentOp,
@@ -292,6 +296,9 @@ export function sessionFactToMetadata(fact: SessionFact): SessionMetadata {
       ? fact.workspace.path ?? ""
       : "",
     projectID: fact.nativeProject ?? "",
+    ...(fact.creationKey === undefined
+      ? {}
+      : { taskCreateMarker: fact.creationKey }),
     // Legacy V2 metadata.ts:70,76,134-145.
     title: fact.title ?? "Untitled session",
     timeCreated: fact.created ?? 0,
@@ -371,10 +378,14 @@ export function messageFactToMessage(
   };
   const model = fact.model &&
     { model: fact.model.model, provider: fact.model.provider ?? "" };
+  const outcome = fact.outcomeTime === undefined
+    ? {}
+    : { outcomeTime: fact.outcomeTime };
   if (fact.role === "assistant") {
     // Legacy V2 classify.ts:359-360 uses unknown (null) cost and token counts.
     return {
       ...base,
+      ...outcome,
       role: "assistant",
       agent: fact.agent ?? "",
       model: model ?? { provider: "", model: "" },
@@ -415,12 +426,14 @@ export function messageFactToMessage(
         : {}),
     };
   }
+  const runStatus = runStatusFor(fact.runStatus, fact.runFailure);
   return {
     ...base,
+    ...outcome,
     role: "context",
-    replyTo: fact.replyTo,
-    revert: fact.revert,
-    runStatus: runStatusFor(fact.runStatus, fact.runFailure),
+    ...(fact.replyTo === undefined ? {} : { replyTo: fact.replyTo }),
+    ...(fact.revert === undefined ? {} : { revert: fact.revert }),
+    ...(runStatus === undefined ? {} : { runStatus }),
   };
 }
 
@@ -587,8 +600,8 @@ export function partFactToPart(
         kind: "compaction",
         status: fact.status as Extract<Part, { kind: "compaction" }>["status"],
       };
-    case "external":
-      return omitUndefined({
+    case "external": {
+      const part = omitUndefined<Extract<Part, { kind: "external" }>>({
         ...base,
         kind: "external",
         name: fact.name ?? kind,
@@ -617,6 +630,12 @@ export function partFactToPart(
             : markdown(fact.activity.body),
         },
       });
+      // The existing compaction projection includes a detail slot in every state.
+      if (part.activity?.category === "compaction") {
+        part.activity.detail = fact.activity?.detail;
+      }
+      return part;
+    }
     case "tool":
       if (fact.call) {
         return { ...base, kind: "tool", call: toolCallFor(fact.call) };
@@ -947,6 +966,8 @@ export function createReportBridge(
   let stopRequestRoutes: (() => void) | undefined;
   const cuts = new WeakMap<RequestToken, RequestCut>();
   const capabilities = new Set<string>();
+  let declaredCapabilities: readonly string[] = [];
+  let requestFeeds: readonly string[] = [];
   let declaredRequestKinds = new Set<string>();
   const requestDeclarationCuts = new Map<string, number>();
   const helpers = new ReportedHelperProgress({
@@ -1044,6 +1065,8 @@ export function createReportBridge(
     locationForms.clear();
     requestRoutes.clear();
     capabilities.clear();
+    declaredCapabilities = [];
+    requestFeeds = [];
     declaredRequestKinds = readDeclaredRequestKinds();
     requestDeclarationCuts.clear();
     position = 0;
@@ -1127,10 +1150,16 @@ export function createReportBridge(
   function statusProblem(result: ReturnType<typeof harnessStatusFor>): void {
     if (result.error) sink.error?.(result.error);
   }
-  function statusCapabilities(values: readonly string[] | undefined): void {
-    if (values === undefined) return;
+  function statusCapabilities(input: StatusReport): void {
+    if (input.capabilities === undefined && input.requestFeeds === undefined) {
+      return;
+    }
+    declaredCapabilities = input.capabilities ?? declaredCapabilities;
+    requestFeeds = input.requestFeeds ?? requestFeeds;
     capabilities.clear();
-    for (const value of values) capabilities.add(value.toLowerCase());
+    for (const value of [...declaredCapabilities, ...requestFeeds]) {
+      capabilities.add(value.toLowerCase());
+    }
     updateRequestDeclaration();
   }
   function status(input: StatusReport): void {
@@ -1143,9 +1172,13 @@ export function createReportBridge(
       if (input.state === "reconnecting") {
         for (const id of helperActivityStreams.keys()) helpers.unavailable(id);
       }
-      statusCapabilities(input.capabilities);
+      statusCapabilities(input);
       statusProblem(statusState(input));
-      if (input.capabilities !== undefined) sink.capabilitiesChanged?.();
+      if (
+        input.capabilities !== undefined || input.requestFeeds !== undefined
+      ) {
+        sink.capabilitiesChanged?.();
+      }
     } catch (error) {
       log({ report: "status", error });
     }
@@ -2159,10 +2192,20 @@ export function createReportBridge(
       tracked.open = false;
     }
   }
-  function transcriptState(input: TranscriptReport): void {
+  function transcriptState(
+    input: TranscriptReport,
+    cutAlreadyInvalidated: boolean,
+  ): void {
     const { state, session } = input;
     if (!state) return;
-    const { selection, revert, todos, diff } = state;
+    const { selection, revert, todos, diff, failure } = state;
+    if (failure) {
+      publication.publish(session, {
+        op: "session.error",
+        errorState: structuredClone(failure),
+        error: sessionErrorMessage(failure),
+      });
+    }
     if (selection) {
       const { agent, model, variant } = selection;
       publication.publish(session, {
@@ -2185,7 +2228,9 @@ export function createReportBridge(
         revert: next,
       });
       const invalidate = reverts.observe(session, next, "stream", true);
-      if (invalidate) sink.invalidate(publication.invalidate(session));
+      if (invalidate && !cutAlreadyInvalidated) {
+        sink.invalidate(publication.invalidate(session));
+      }
       if (
         invalidate || (publication.subscribed(session) &&
           JSON.stringify(previous?.revert) !== JSON.stringify(next))
@@ -2273,6 +2318,9 @@ export function createReportBridge(
       stream.sessions.add(session);
       let view = transcripts.get(session);
       if (view && view.stream !== input.stream && !input.snapshot) return;
+      for (const message of input.changed ?? []) {
+        publication.replay.observeWitness(session, message);
+      }
       if (view && view.stream !== input.stream && input.snapshot) {
         retirePageEdits(session, view.stream);
         resumeTranscript(session, view);
@@ -2295,9 +2343,25 @@ export function createReportBridge(
       });
       transcriptAppend(session, view, input.append ?? []);
       transcriptEnded(session, view, input.ended ?? [], input.final);
-      transcriptState(input);
+      for (const reply of input.endedReplies ?? []) {
+        publication.replyEnded(session, reply);
+      }
+      for (const { message, part } of input.repair ?? []) {
+        repair?.request(session, message, part);
+      }
+      // A staged tail also trims held rows. Cut once before publishing the
+      // matching state so its event uses the post-invalidation clock.
+      const stagedTail = input.invalid?.kind === "tail" &&
+        input.invalid.from !== undefined &&
+        input.invalid.from === input.state?.revert?.boundaryID &&
+        !input.state?.cleared?.includes("revert");
+      if (stagedTail) {
+        view.invalid = true;
+        transcriptInvalid(session, input.invalid);
+      }
+      transcriptState(input, stagedTail);
       if (
-        input.invalid &&
+        input.invalid && !stagedTail &&
         !(input.invalid.kind === "edit" && input.invalid.from !== undefined &&
           captureEdit(session, input.stream, input.invalid.from))
       ) {

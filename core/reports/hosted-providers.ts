@@ -144,6 +144,7 @@ function attemptState(
 }
 
 interface ProviderHost {
+  tools?: Pick<NonNullable<Legacy.Capabilities["externalTools"]>, "launch">;
   signal(): AbortSignal;
   call(
     signal?: AbortSignal,
@@ -239,8 +240,43 @@ export function hostedProviders(
     !declared("providers.attempt") || !declared("providers.complete") ||
     !declared("providers.cancel") || !declared("providers.account")
   ) return undefined;
-  // Sign-in requires the B2 environment terminal host. Refresh has no legacy trigger.
+  // A native method may refer to a registered place tool, but the place owns its launch.
+  let toolRoutes = new Map<string, string>();
+  let routeLife: AbortSignal | undefined;
+  function routeKey(
+    directory: string | undefined,
+    integrationID: string,
+    methodID: string,
+  ) {
+    return JSON.stringify([directory, integrationID, methodID]);
+  }
+  function observeTools(
+    directory: string | undefined,
+    rows: readonly Contract.ProviderIntegrationFact[],
+  ) {
+    const life = host.signal();
+    if (life !== routeLife) {
+      routeLife = life;
+      toolRoutes = new Map();
+    }
+    for (const row of rows) {
+      for (const method of row.methods) {
+        if (method.kind !== "external" || !method.id) continue;
+        const key = routeKey(directory, row.id, method.id);
+        if (method.source?.signIn && method.source.toolID) {
+          toolRoutes.set(key, method.source.toolID);
+        } else toolRoutes.delete(key);
+      }
+    }
+  }
   return {
+    ...(host.tools && {
+      signIn({ directory, integrationID, methodID }) {
+        if (host.signal() !== routeLife || routeLife?.aborted) return;
+        const id = toolRoutes.get(routeKey(directory, integrationID, methodID));
+        return id ? host.tools!.launch(id) : undefined;
+      },
+    }),
     async list({ directory }, signal) {
       const call = providerCall(host, host.signal(), signal);
       const { items } = await host.result(
@@ -251,6 +287,7 @@ export function hostedProviders(
         ),
       );
       call.signal.throwIfAborted();
+      if (host.tools) observeTools(directory, items);
       return items.map(providerIntegration);
     },
     start(input, operation) {

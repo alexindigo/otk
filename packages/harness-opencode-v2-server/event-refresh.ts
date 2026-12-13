@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 type Refresh = { run(current: () => boolean): Promise<void>; at: number };
-/** Native refresh coordination, like DeliveryJoin: publications stay cheap;
+/** Native refresh coordination: publications stay cheap;
  * only the newest work for a key may publish. Reads retain existing admission.
  * One generation owns and joins all refreshes, including cancellation. */
 export class EventRefresh {
