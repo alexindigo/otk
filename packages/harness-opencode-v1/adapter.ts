@@ -166,7 +166,9 @@ const contentEvents = new Set([
   "session.diff",
 ]);
 export class OpencodeV1Adapter implements Harness {
-  #retention = new V1RecordRetention();
+  #retention = new V1RecordRetention(() =>
+    this.publication ? undefined : this.cfg.context?.storage
+  );
   #failureAttempts = new FailureAttempts();
   #failureTurns = new Map<
     string,
@@ -443,7 +445,7 @@ export class OpencodeV1Adapter implements Harness {
           request.sessionID,
           `question.observe:${request.id}`,
           () =>
-            this.#retention.observe(
+            this.#retention.retainObservation(
               request.sessionID,
               `question:${request.id}`,
               { ...request },
@@ -591,8 +593,10 @@ export class OpencodeV1Adapter implements Harness {
       summaries: function noNativeTurnProjection() {
         return {};
       },
-      retained: (id, before, limit) =>
-        this.#retention.page(id, before, limit).map(recordReference),
+      retained: async (id, before, limit) =>
+        (await this.#retention.readPage(id, before, limit)).map(
+          recordReference,
+        ),
     });
     const listSessions: HarnessCore["listSessions"] = async (input, signal) => {
       const value = await this.#catalogReads.read("sessions.list", input, {
@@ -699,18 +703,24 @@ export class OpencodeV1Adapter implements Harness {
           this.#errors.cancel(id);
         },
         cfg.attachments,
-        (sessionID, messageID, origin) => {
+        async (sessionID, messageID, origin) => {
           const pending = this.#pendingPrompts.get(sessionID) ??
             new Set<string>();
           pending.add(messageID);
           this.#pendingPrompts.set(sessionID, pending);
           this.#completionChanged(sessionID);
-          this.#retention.observe(sessionID, `submission:${messageID}`, {
-            ...(origin ? { origin } : {}),
-          }, Date.now());
+          await this.#retention.retainObservation(
+            sessionID,
+            `submission:${messageID}`,
+            {
+              ...(origin ? { origin } : {}),
+            },
+            Date.now(),
+          );
         },
         this.#messages,
-        (id, messageID) => !!this.#retention.get(id, `submission:${messageID}`),
+        async (id, messageID) =>
+          !!(await this.#retention.read(id, `submission:${messageID}`)),
       );
       return {
         ...capability,
@@ -770,7 +780,7 @@ export class OpencodeV1Adapter implements Harness {
               this.#confirmCompletion(input.sessionID);
             }
             if (!operation?.signal.aborted) {
-              this.#requestFailure(
+              await this.#requestFailure(
                 input.sessionID,
                 "prompt",
                 error,
@@ -809,7 +819,7 @@ export class OpencodeV1Adapter implements Harness {
             return await capability.command(input, operation);
           } catch (error) {
             if (!operation?.signal.aborted) {
-              this.#requestFailure(
+              await this.#requestFailure(
                 input.sessionID,
                 "command",
                 error,
@@ -930,7 +940,7 @@ export class OpencodeV1Adapter implements Harness {
         }
         let derived;
         if (value.origin === "record") {
-          derived = this.#retention.get(id, value.id)?.message;
+          derived = (await this.#retention.read(id, value.id))?.message;
           if (!derived) throw sourceFailure("record");
         } else {
           try {
@@ -1128,7 +1138,7 @@ export class OpencodeV1Adapter implements Harness {
         },
       );
     }
-    const opening = this.digest?.start() ?? Promise.resolve();
+    const opening = this.#retention.open().then(() => this.digest?.start());
     run.task = opening.then(async () => {
       if (!run.controller.signal.aborted) {
         await this.#loop(run.controller.signal);
@@ -1523,10 +1533,10 @@ export class OpencodeV1Adapter implements Harness {
     });
   }
   #terminals = new Map<string, TerminalEvidence>();
-  #resumeRetry(sessionID: string): void {
+  async #resumeRetry(sessionID: string): Promise<void> {
     const turn = this.#failureTurns.get(sessionID);
     if (!turn?.retryRecord) return;
-    const record = this.#retention.get(sessionID, turn.retryRecord);
+    const record = await this.#retention.read(sessionID, turn.retryRecord);
     turn.retryRecord = undefined;
     const retry = record?.message?.runStatus;
     if (!record?.message || retry?.state !== "retrying") return;
@@ -1538,7 +1548,7 @@ export class OpencodeV1Adapter implements Harness {
         at: Math.max(Date.now(), retry.at + 1),
       },
     };
-    this.#retention.put({ ...record, message: resumed });
+    await this.#retention.retain({ ...record, message: resumed });
     if (this.#viewers.has(sessionID)) {
       this.#sink?.content(sessionID, {
         op: "message.upsert",
@@ -1772,19 +1782,20 @@ export class OpencodeV1Adapter implements Harness {
       })),
     };
   }
-  #failureCreated(sessionID: string, recordID?: string): number {
-    const previous = recordID && this.#retention.get(sessionID, recordID);
+  async #failureCreated(sessionID: string, recordID?: string): Promise<number> {
+    const previous = recordID &&
+      await this.#retention.read(sessionID, recordID);
     if (previous) return previous.created;
     // Retained timestamps are the transcript's ordering keys. Allocate once at
     // receipt, including equal/backward clocks; updates keep their original key.
-    const latest = this.#retention.page(sessionID, undefined, 1)[0];
+    const latest = (await this.#retention.readPage(sessionID, undefined, 1))[0];
     return Math.max(
       Date.now(),
       this.#failureTurns.get(sessionID)?.created ?? 0,
       latest ? latest.time.created + 1 : 0,
     );
   }
-  #requestFailure(
+  async #requestFailure(
     sessionID: string,
     action: string,
     error: unknown,
@@ -1792,7 +1803,7 @@ export class OpencodeV1Adapter implements Harness {
     origin?: import("@otk/protocol").RequestOrigin,
     request?: ErrorRequest,
     requestID?: string,
-  ): void {
+  ): Promise<void> {
     if (!this.#errors.accepts(sessionID)) return;
     if (
       !(error instanceof OperationFailure) ||
@@ -1821,7 +1832,7 @@ export class OpencodeV1Adapter implements Harness {
     const message = requestFailureRecord(
       sessionID,
       failure,
-      this.#failureCreated(sessionID, recordID),
+      await this.#failureCreated(sessionID, recordID),
       undefined,
       recordID,
     );
@@ -1830,7 +1841,7 @@ export class OpencodeV1Adapter implements Harness {
     const record = message.parts[0].kind === "external"
       ? message.parts[0].failure?.facts?.record
       : undefined;
-    this.#retention.put({
+    await this.#retention.retain({
       id: message.id,
       sessionID,
       created: message.time.created,
@@ -1887,15 +1898,17 @@ export class OpencodeV1Adapter implements Harness {
     // V1 session.error has no request key. Only this HTTP continuation owns
     // the launch record; the event path can only borrow observed prompt facts.
     const recordID = `request:failure:launch:${token.id}`;
-    const settled = this.client.json<void>(path, {
+    const native = this.client.json<void>(path, {
       ...options,
       signal: controller.signal,
       classification: "effect",
     });
-    const request = settled.then(() => this.#errors.settled(token)).catch(
-      (error) => {
+    // The effect owner settles its diagnostic before the caller can handle
+    // the same rejection as a preparation failure.
+    const settled = native.catch(
+      async (error: unknown) => {
         if (!this.#stopped && !controller.signal.aborted) {
-          this.#requestFailure(
+          await this.#requestFailure(
             sessionID,
             operation,
             error,
@@ -1922,11 +1935,13 @@ export class OpencodeV1Adapter implements Harness {
               },
           );
         }
+        throw error;
       },
     ).finally(() => {
       this.#errors.settled(token);
       this.#commands.delete(controller);
     });
+    const request = settled.then(function succeeded() {}, function failed() {});
     this.#commands.set(controller, { sessionID, task: request });
     return { admitted: settled, settled };
   }
@@ -2537,7 +2552,7 @@ export class OpencodeV1Adapter implements Harness {
             request.sessionID,
             `permission.observe:${request.id}`,
             () =>
-              this.#retention.observe(
+              this.#retention.retainObservation(
                 request.sessionID,
                 `permission:${request.id}`,
                 { ...request },
@@ -3213,7 +3228,7 @@ export class OpencodeV1Adapter implements Harness {
         throw new Error("Malformed session.deleted: session id missing");
       }
       await this.#disposeSession(ids.encode(id));
-      this.#retention.remove(ids.encode(id));
+      await this.#retention.retire(ids.encode(id));
       if (this.digest?.projects) {
         const seeds = await this.digest.projects(
           this.#connection,
@@ -3246,7 +3261,7 @@ export class OpencodeV1Adapter implements Harness {
         const key = `retry:${
           event.payload.id ?? `${status.attempt}:${status.next}`
         }`;
-        const previous = this.#retention.get(sessionID, key);
+        const previous = await this.#retention.read(sessionID, key);
         const created = previous?.created ?? Date.now();
         const message = eventRecord(
           ids.decode(sessionID),
@@ -3260,7 +3275,7 @@ export class OpencodeV1Adapter implements Harness {
               ? previous.message.runStatus?.turnID
               : undefined),
         );
-        this.#retention.put({ id: key, sessionID, created, message });
+        await this.#retention.retain({ id: key, sessionID, created, message });
         const turn = this.#failureTurns.get(sessionID);
         if (turn && message.runStatus?.state === "retrying") {
           turn.retryRecord = key;
@@ -3272,7 +3287,7 @@ export class OpencodeV1Adapter implements Harness {
           });
         }
       } else if (status.type === "busy") {
-        this.#resumeRetry(sessionID);
+        await this.#resumeRetry(sessionID);
       }
       if (status.type === "idle") {
         this.publication?.sessionEnded(sessionID, "idle");
@@ -3334,10 +3349,10 @@ export class OpencodeV1Adapter implements Harness {
         facts: {
           ...this.client.failureFacts(error),
           actionLabel: "Running session",
-          origin: this.#retention.get(
+          origin: (await this.#retention.read(
             sessionID,
             `submission:${this.#failureTurns.get(sessionID)?.prompt}`,
-          )?.request?.origin as
+          ))?.request?.origin as
             | import("@otk/protocol").RequestOrigin
             | undefined,
           target: { sessionID, label: entry?.title },
@@ -3356,12 +3371,12 @@ export class OpencodeV1Adapter implements Harness {
       const message = requestFailureRecord(
         sessionID,
         failure,
-        this.#failureCreated(sessionID, recordID),
+        await this.#failureCreated(sessionID, recordID),
         this.#failureTurns.get(sessionID)?.prompt,
         recordID,
         terminal,
       );
-      const previous = this.#retention.get(sessionID, message.id);
+      const previous = await this.#retention.read(sessionID, message.id);
       const priorPart = previous?.message?.parts.find((part) =>
         part.kind === "external" && part.failure
       );
@@ -3396,7 +3411,7 @@ export class OpencodeV1Adapter implements Harness {
       const retainedFailure = retainedPart.kind === "external"
         ? retainedPart.failure
         : undefined;
-      this.#retention.put({
+      await this.#retention.retain({
         id: message.id,
         sessionID,
         created: previous?.created ?? message.time.created,
@@ -3447,7 +3462,7 @@ export class OpencodeV1Adapter implements Harness {
         sessionID,
         `permission.ask:${request.id}`,
         () =>
-          this.#retention.observe(
+          this.#retention.retainObservation(
             sessionID,
             `permission:${request.id}`,
             p,
@@ -3467,8 +3482,8 @@ export class OpencodeV1Adapter implements Harness {
         sessionID: owner,
       });
       const key = `permission:${String(p.requestID)}`;
-      await this.#errors.retainHistory(sessionID, key, () => {
-        const retained = this.#retention.get(sessionID, key);
+      await this.#errors.retainHistory(sessionID, key, async () => {
+        const retained = await this.#retention.read(sessionID, key);
         const created = retained?.created ?? Date.now();
         const message = eventRecord(
           ids.decode(sessionID),
@@ -3478,7 +3493,7 @@ export class OpencodeV1Adapter implements Harness {
           p,
           retained?.request,
         );
-        this.#retention.put({
+        await this.#retention.retain({
           id: key,
           sessionID,
           created,
@@ -3505,7 +3520,7 @@ export class OpencodeV1Adapter implements Harness {
         sessionID,
         `question.ask:${String(p.id)}`,
         () =>
-          this.#retention.observe(
+          this.#retention.retainObservation(
             sessionID,
             `question:${String(p.id)}`,
             p,
@@ -3518,8 +3533,8 @@ export class OpencodeV1Adapter implements Harness {
     if (type === "question.replied" || type === "question.rejected") {
       this.#question(String(p.requestID));
       const key = `question:${String(p.requestID)}`;
-      await this.#errors.retainHistory(sessionID, key, () => {
-        const retained = this.#retention.get(sessionID, key);
+      await this.#errors.retainHistory(sessionID, key, async () => {
+        const retained = await this.#retention.read(sessionID, key);
         const created = retained?.created ?? Date.now();
         const message = eventRecord(
           ids.decode(sessionID),
@@ -3529,7 +3544,7 @@ export class OpencodeV1Adapter implements Harness {
           p,
           retained?.request,
         );
-        this.#retention.put({
+        await this.#retention.retain({
           id: key,
           sessionID,
           created,

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { PluginStorage } from "@otk/harness";
+import type { Call, Storage, StorageWrite } from "@otk/contract";
 import type { ContextMessage } from "@otk/protocol";
 
 interface SavedRecord {
@@ -19,6 +20,44 @@ const reverseID = (id: string): string =>
 export class V1RecordRetention {
   #memory = new Map<string, string>();
   #storage?: PluginStorage;
+  readonly #call: Call = { signal: new AbortController().signal };
+  #queue = Promise.resolve();
+
+  constructor(
+    readonly contractStorage: () => Storage | undefined = noStorage,
+  ) {}
+
+  #ordered<T>(run: () => Promise<T>): Promise<T> {
+    const work = this.#queue.then(run);
+    this.#queue = work.then(function settled() {}, function failed() {});
+    return work;
+  }
+
+  open(): Promise<void> {
+    return this.#ordered(async () => {
+      const storage = this.contractStorage();
+      if (!storage) return;
+      const { value } = await storage.get(
+        { key: "records/schema" },
+        this.#call,
+      );
+      if (value !== undefined && value !== "1") {
+        throw new Error("Unsupported V1 retained record schema");
+      }
+      await storage.batch({
+        writes: [
+          putRecord("records/schema", "1"),
+          ...Array.from(this.#memory, ([key, value]) => putRecord(key, value)),
+        ],
+      }, this.#call);
+      this.#memory.clear();
+    });
+  }
+
+  drain(): Promise<void> {
+    return this.#queue;
+  }
+
   bind(storage: PluginStorage): void {
     const version = storage.get("records/schema");
     if (version !== undefined && version !== "1") {
@@ -54,12 +93,67 @@ export class V1RecordRetention {
   }
   get(sessionID: string, id: string): SavedRecord | undefined {
     const value = this.#get(this.#prefix(sessionID) + encodeURIComponent(id));
+    return this.#record(sessionID, id, value);
+  }
+  #record(
+    sessionID: string,
+    id: string,
+    value: unknown,
+  ): SavedRecord | undefined {
     if (!value) return;
+    if (typeof value !== "string") {
+      throw new Error("Invalid V1 retained record");
+    }
     const row: SavedRecord = JSON.parse(value);
     if (row.version !== 1 || row.sessionID !== sessionID || row.id !== id) {
       throw new Error("Invalid V1 retained record");
     }
     return row;
+  }
+  async read(sessionID: string, id: string): Promise<SavedRecord | undefined> {
+    const storage = this.contractStorage();
+    if (!storage) return this.get(sessionID, id);
+    const { value } = await storage.get({
+      key: this.#prefix(sessionID) + encodeURIComponent(id),
+    }, this.#call);
+    return this.#record(sessionID, id, value);
+  }
+  retainObservation(
+    sessionID: string,
+    id: string,
+    request: Record<string, unknown>,
+    created: number,
+    nativeRequest = false,
+  ): Promise<void> {
+    return this.#ordered(async () => {
+      const previous = await this.read(sessionID, id);
+      if (previous?.message || previous?.nativeRequest && !nativeRequest) {
+        return;
+      }
+      await this.#write({
+        sessionID,
+        id,
+        request,
+        created: previous?.created ?? created,
+        nativeRequest,
+      });
+    });
+  }
+  retain(row: Omit<SavedRecord, "version">): Promise<void> {
+    return this.#ordered(() => this.#write(row));
+  }
+  async #write(row: Omit<SavedRecord, "version">): Promise<void> {
+    const storage = this.contractStorage();
+    if (!storage) return this.put(row);
+    const saved: SavedRecord = { ...row, version: 1 };
+    await storage.batch({
+      writes: [
+        putRecord(this.#key(saved), JSON.stringify(saved)),
+        ...(saved.message
+          ? [putRecord(this.#order(saved), JSON.stringify(saved.message))]
+          : []),
+      ],
+    }, this.#call);
   }
   /** Every request observation belongs here, regardless of transport. */
   observe(
@@ -101,11 +195,7 @@ export class V1RecordRetention {
   ): ContextMessage[] {
     const prefix = this.#timeline(sessionID);
     // Chronological key is newest first, independently of provider message IDs.
-    const after = before
-      ? prefix +
-        String(Number.MAX_SAFE_INTEGER - before.created).padStart(16, "0") +
-        "/" + reverseID(before.id)
-      : undefined;
+    const after = before && this.#order({ ...before, sessionID, version: 1 });
     const rows = this.#storage
       ? this.#storage.scan({ prefix, after, limit })
       : [...this.#memory].filter(([key]) =>
@@ -114,6 +204,47 @@ export class V1RecordRetention {
         [key, value],
       ) => ({ key, value }));
     return rows.map(({ value }) => JSON.parse(value) as ContextMessage);
+  }
+  async readPage(
+    sessionID: string,
+    before: { created: number; id: string } | undefined,
+    limit: number,
+  ): Promise<ContextMessage[]> {
+    const storage = this.contractStorage();
+    if (!storage) return this.page(sessionID, before, limit);
+    const { items } = await storage.scan({
+      prefix: this.#timeline(sessionID),
+      cursor: before && this.#order({ ...before, sessionID, version: 1 }),
+      limit,
+    }, this.#call);
+    return items.map(function message({ value }) {
+      if (typeof value !== "string") {
+        throw new Error("Invalid V1 retained record body");
+      }
+      return JSON.parse(value) as ContextMessage;
+    });
+  }
+  retire(sessionID: string): Promise<void> {
+    return this.#ordered(async () => {
+      const storage = this.contractStorage();
+      if (!storage) return this.remove(sessionID);
+      for (
+        const prefix of [this.#prefix(sessionID), this.#timeline(sessionID)]
+      ) {
+        for (;;) {
+          const { items } = await storage.scan(
+            { prefix, limit: 100 },
+            this.#call,
+          );
+          if (!items.length) break;
+          await storage.batch({
+            writes: items.map(function remove({ key }) {
+              return { kind: "delete" as const, key };
+            }),
+          }, this.#call);
+        }
+      }
+    });
   }
   remove(sessionID: string): void {
     for (const prefix of [this.#prefix(sessionID), this.#timeline(sessionID)]) {
@@ -132,4 +263,12 @@ export class V1RecordRetention {
       }
     }
   }
+}
+
+function noStorage(): undefined {
+  return undefined;
+}
+
+function putRecord(key: string, value: string): StorageWrite {
+  return { kind: "put", key, value };
 }

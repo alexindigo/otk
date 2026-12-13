@@ -76,9 +76,12 @@ export function prompt(
     sessionID: string,
     messageID: string,
     origin?: import("@otk/protocol").RequestOrigin,
-  ) => void,
+  ) => void | Promise<void>,
   reader: Messages = new Messages(client, directory.cached),
-  dispatched: (sessionID: string, messageID: string) => boolean = () => false,
+  dispatched: (
+    sessionID: string,
+    messageID: string,
+  ) => boolean | Promise<boolean> = () => false,
 ): NativeActions<PromptCapability> {
   const pending = new Map<string, Promise<Response>>();
   const abortNative = async (
@@ -130,7 +133,7 @@ export function prompt(
       }
       const origin = operation?.key?.origin;
       const messageID = input.messageID ?? submissionID();
-      submitted?.(input.sessionID, messageID, origin);
+      await submitted?.(input.sessionID, messageID, origin);
       const key = `${input.sessionID}/${messageID}`;
       const request = client.request(
         `/session/${encodeURIComponent(native)}/prompt_async`,
@@ -214,7 +217,7 @@ export function prompt(
             [...replies].some((parent) => users.has(parent))
           ) return { state: "started" };
           if (!users.has(messageID)) {
-            if (!request && !dispatched(id, messageID)) {
+            if (!request && !await dispatched(id, messageID)) {
               return { state: "absent" };
             }
             // HTTP 204 acknowledges the async handler, not the message write.

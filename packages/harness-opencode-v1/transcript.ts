@@ -198,7 +198,7 @@ export class Transcript {
         id: string,
         before: { created: number; id: string } | undefined,
         limit: number,
-      ): ContextMessage[];
+      ): ContextMessage[] | Promise<ContextMessage[]>;
     },
   ) {
     if (options.policy) this.#cache = new MessagePrefetchCache(options.policy);
@@ -758,7 +758,7 @@ export class Transcript {
       );
       const nativePrompt = items.findLast(isRealPrompt);
       const retention =
-        this.options.retained?.(id, upper, MESSAGE_PAGE_SIZE + 1) ?? [];
+        await this.options.retained?.(id, upper, MESSAGE_PAGE_SIZE + 1) ?? [];
       const compareEdge = (
         message: Message,
         edge: { created: number; id: string },

@@ -88,3 +88,48 @@ Deno.test("reported helper inventory releases only the last exact link to a chil
   owner.clear();
   assertEquals(changes, [[child, true], [child, false]]);
 });
+
+Deno.test("unavailable helper progress notifies each live parent, never a retired or replaced link", function testUnavailableSiblings() {
+  const first = "first" as SessionID, second = "second" as SessionID;
+  const child = "helper" as SessionID, replacement = "replacement" as SessionID;
+  const patched: [SessionID, SessionID, HelperSummary["state"]][] = [];
+  const owner = new ReportedHelperProgress({
+    retain() {},
+    publish(link, summary) {
+      patched.push([link.parent, link.child, summary.state]);
+    },
+  });
+  owner.links(first, [{
+    parent: first,
+    child,
+    messageID: "reply",
+    partID: "task",
+  }]);
+  owner.links(second, [{
+    parent: second,
+    child,
+    messageID: "reply",
+    partID: "task",
+  }]);
+  owner.activity({ session: child, state: "busy" });
+  patched.length = 0;
+  owner.unavailable(child);
+  assertEquals(patched, [[first, child, "unavailable"], [
+    second,
+    child,
+    "unavailable",
+  ]]);
+  owner.links(first, []);
+  owner.links(second, [{
+    parent: second,
+    child: replacement,
+    messageID: "reply",
+    partID: "task",
+  }]);
+  patched.length = 0;
+  owner.activity({ session: child, state: "ended", at: 2 });
+  assertEquals(patched, []);
+  owner.activity({ session: replacement, state: "ended", at: 2 });
+  assertEquals(patched.length, 1);
+  assertEquals(patched[0]?.slice(0, 2), [second, replacement]);
+});

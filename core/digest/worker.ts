@@ -47,6 +47,7 @@ import { openInstanceStorage } from "./reader-storage.ts";
 import { sessionFactToMetadata } from "../reports/bridge.ts";
 import {
   providerReaderMembers,
+  providerReadMember,
   readProviderMember,
   readProviderUsage,
 } from "./provider-reader.ts";
@@ -236,7 +237,7 @@ async function publishRead<K extends keyof ProviderReadKinds>(
   const reader = sink!.readers[message.kind], codec = readCodecs[message.kind];
   if (!reader || !codec) throw new Error("Provider read not selected");
   const turn = execution.getStore()!.turn;
-  const value = readerMembers.has(message.kind)
+  const value = readerMembers.has(providerReadMember(message.kind))
     ? await readProviderMember(
       message.kind,
       message.input,

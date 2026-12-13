@@ -3,6 +3,7 @@ import type {
   Adapter,
   AdapterCapabilities,
   Call,
+  Context,
   EnvironmentView,
   MessagesSnapshotResult,
   PromptBlocked as ContractBlocked,
@@ -15,6 +16,7 @@ import type {
   SessionID,
   SessionModelsResult,
   Settings,
+  Storage,
   UsageReadInput,
 } from "@otk/contract";
 import {
@@ -77,9 +79,12 @@ import { formRequest } from "./hosted-forms.ts";
 import { hostedProviders } from "./hosted-providers.ts";
 import { hostedCatalogs } from "./hosted-catalogs.ts";
 import { inventoryReferences } from "./reads.ts";
+import { importInstanceRecords } from "./instance-storage.ts";
+import { legacyRecordStorage } from "./legacy-record-storage.ts";
 
 export interface ContractHostOptions {
-  adapter(report: ReportPort): Adapter;
+  adapterStorage?(): Storage;
+  adapter(report: ReportPort, ports: Pick<Context, "storage">): Adapter;
   registration: Pick<Registration, "kind" | "check" | "reader">;
   environment: EnvironmentView | (() => EnvironmentView | undefined);
   settings: Settings;
@@ -435,7 +440,12 @@ export function hostContractAdapter(
       bridge?.projects(value);
     },
   };
-  const adapter = options.adapter(report);
+  let storage: Context["storage"];
+  const adapter = options.adapter(report, {
+    get storage() {
+      return options.adapterStorage?.() ?? storage;
+    },
+  });
 
   function call(signal = life.signal, operation?: OperationContext): Call {
     return hostedCall(signal, operation, bridgeDeps.diagnostic);
@@ -587,6 +597,7 @@ export function hostContractAdapter(
 
   function changePageDemand(id: string, count: number) {
     if (!count) bridge?.releaseViewer(id as SessionID);
+    else bridge?.acquireViewer(id as SessionID);
     const lifetime = captures.get(id);
     if (lifetime) lifetime.retire = count === 0;
     else if (!count) publication.resetClock(id);
@@ -753,11 +764,23 @@ export function hostContractAdapter(
       const retainedSessions = isDeclared("sessions.live.hold")
         ? inventoryReferences(bound.index)
         : [];
-      await contractResult(adapter.start(
-        retainedSessions.length ? { ...input, retainedSessions } : input,
-        call(),
-      ));
-      started = true;
+      try {
+        if (storage && options.adapterStorage) {
+          await importInstanceRecords(
+            storage,
+            options.adapterStorage(),
+            call(),
+          );
+        }
+        await contractResult(adapter.start(
+          retainedSessions.length ? { ...input, retainedSessions } : input,
+          call(),
+        ));
+        started = true;
+      } catch (error) {
+        await detach();
+        throw error;
+      }
       const capability = adapter.capabilities?.["index.background"];
       if (registration.reader && capability && options.reader) {
         reader = new ReaderGenerations({
@@ -1355,6 +1378,9 @@ export function hostContractAdapter(
   return {
     core,
     placeChanged,
+    storage(records) {
+      storage = legacyRecordStorage(records);
+    },
     get capabilities() {
       return legacyCapabilitiesFor(adapter.capabilities ?? {});
     },

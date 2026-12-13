@@ -85,6 +85,7 @@ export function indexBackground(
       return Promise.resolve({ setup: config });
     },
     reads: [
+      "sessions.identities",
       "history.list",
       "history.attachments",
       "images.list",

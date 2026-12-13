@@ -4,6 +4,9 @@ import { OtkDb, pluginStorageMigrations, PluginStore } from "@otk/store";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 import { V1RecordRetention } from "../record-retention.ts";
 import { eventRecord } from "../records.ts";
+import { openReaderStorage } from "../../../core/digest/reader-storage.ts";
+import { importInstanceRecords } from "../../../core/reports/instance-storage.ts";
+import { legacyRecordStorage } from "../../../core/reports/legacy-record-storage.ts";
 
 test("V1 request observations preserve raw evidence and terminal authority across transports", () => {
   for (const kind of ["permission", "question"]) {
@@ -103,5 +106,68 @@ test("V1 retained request outcomes and retry actions survive a restart beside an
     );
   } finally {
     db.close();
+  }
+});
+
+test("V1 contract storage reopens retained request bodies and preserves native hydration keys on purge", async function retainedContractStorage() {
+  const root = await tempDir("v1-contract-records-");
+  const legacy = new OtkDb(await tempDir("v1-legacy-records-"), [
+    pluginStorageMigrations,
+  ], { busyms: 1000 });
+  const source = legacyRecordStorage(
+    new PluginStore(legacy).scope("opencode-v1"),
+  );
+  const session = "opcv1-session", key = "question:pending";
+  const message = eventRecord("session", key, 10, "question.rejected", {
+    requestID: "pending",
+  });
+  const initial = openReaderStorage(root);
+  const own = { signal: new AbortController().signal };
+  try {
+    const previous = new V1RecordRetention(() => source);
+    await previous.open();
+    await previous.retain({
+      id: key,
+      sessionID: session,
+      created: 10,
+      request: { title: "original" },
+      message,
+    });
+    await importInstanceRecords(source, initial.storage, own);
+    const records = new V1RecordRetention(() => initial.storage);
+    await records.open();
+    await records.retainObservation(
+      session,
+      key,
+      { title: "late inventory" },
+      20,
+    );
+    await initial.storage.put({
+      key: "native-session/other",
+      value: { title: "Separate metadata" },
+    }, own);
+    await records.drain();
+  } finally {
+    initial.close();
+  }
+  const reopened = openReaderStorage(root);
+  try {
+    const records = new V1RecordRetention(() => reopened.storage);
+    await records.open();
+    assertEquals((await records.read(session, key))?.request, {
+      title: "original",
+    });
+    assertEquals(await records.readPage(session, undefined, 1), [message]);
+    await records.retire(session);
+    await importInstanceRecords(source, reopened.storage, own);
+    assertEquals(await records.readPage(session, undefined, 1), []);
+    assertEquals(await records.read(session, key), undefined);
+    assertEquals(
+      await reopened.storage.get({ key: "native-session/other" }, own),
+      { value: { title: "Separate metadata" } },
+    );
+  } finally {
+    reopened.close();
+    legacy.close();
   }
 });

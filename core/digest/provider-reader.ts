@@ -13,6 +13,8 @@ import type {
   ReaderReadInput,
   SessionFact,
   SessionID,
+  SessionIdentitiesInput,
+  SessionIdentitiesResult,
   UsageReadInput,
   UsageReadResult,
 } from "@otk/contract";
@@ -32,7 +34,7 @@ import {
   imagePage,
   omitUndefined,
 } from "../reports/capability-data.ts";
-import { usageSnapshot } from "../reports/hosted-reads.ts";
+import { sessionIdentity, usageSnapshot } from "../reports/hosted-reads.ts";
 import type { ReaderReadResult } from "./reader-generations.ts";
 
 export interface NativeReader extends Pick<DigestSink, "detail"> {
@@ -76,6 +78,10 @@ export const providerReaderMembers = [
 type ReadKind = (typeof providerReadKinds)[number];
 type ReaderGateway = (input: ReaderReadInput) => Promise<unknown>;
 
+export function providerReadMember(kind: keyof ProviderReadKinds): string {
+  return kind === "identity.batch" ? "sessions.identities" : kind;
+}
+
 export async function readProviderUsage(
   id: string,
   turnID: string,
@@ -110,9 +116,20 @@ export async function readProviderMember<K extends keyof ProviderReadKinds>(
   read: ReaderGateway,
   legacy: () => Promise<ProviderReadKinds[K]["result"]>,
 ): Promise<ProviderReadKinds[K]["result"]> {
-  if (!providerReadKinds.includes(kind as ReadKind)) return await legacy();
+  if (
+    kind !== "identity.batch" && !providerReadKinds.includes(kind as ReadKind)
+  ) return await legacy();
   let result: unknown;
   switch (kind) {
+    case "identity.batch": {
+      const { ids } = input as ProviderReadKinds["identity.batch"]["input"];
+      const value = await read({
+        member: providerReadMember(kind),
+        input: { ids: ids as SessionID[] } satisfies SessionIdentitiesInput,
+      }) as SessionIdentitiesResult;
+      result = value.items.map(sessionIdentity);
+      break;
+    }
     case "history.list": {
       const { directory } = input as ProviderReadKinds["history.list"]["input"];
       const value = await read({
@@ -280,6 +297,21 @@ export function createProviderReader(
       },
       async read({ member, input }, { signal }) {
         switch (member) {
+          case "sessions.identities": {
+            const { ids } = input as SessionIdentitiesInput;
+            const identities = native.readers["identity.batch"];
+            if (!identities) break;
+            const rows = await identities({ ids: [...ids] }, signal);
+            return {
+              items: rows.map(function identity({ id, directory, parentID }) {
+                return {
+                  id: id as SessionID,
+                  workspace: { kind: "directory", path: directory },
+                  ...(parentID && { parentID: parentID as SessionID }),
+                };
+              }),
+            } satisfies SessionIdentitiesResult;
+          }
           case "usage.get": {
             const { id, turnID } = input as UsageReadInput;
             const { calls, summary, aggregation } = await native.detail(
