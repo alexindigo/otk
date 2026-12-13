@@ -1,0 +1,410 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { assertEquals } from "@std/assert";
+import type {
+  HydrationSettings,
+  ProjectSummary,
+  SessionListPage,
+  SessionStructure,
+  TaskRecord,
+} from "@otk/protocol";
+import {
+  type CachedProject,
+  createMemoryCacheStorage,
+  LocalCache,
+} from "../local-cache.ts";
+import {
+  type HydrationRpc,
+  isProjectSessionsFresh,
+  isProjectTasksFresh,
+  MetadataHydrator,
+  planNextHydrationStep,
+  projectScopesKey,
+} from "../metadata-hydrator.ts";
+
+const defaultSettings: HydrationSettings = {
+  recentSessionsPerProject: 10,
+  tasksPageSize: 50,
+};
+
+function summary(
+  directory: string,
+  overrides: Partial<ProjectSummary> = {},
+): ProjectSummary {
+  return {
+    directory,
+    status: "none",
+    sessionCount: 5,
+    unseenCount: 0,
+    lastActivity: 1000,
+    authority: "current",
+    taskVersion: 1,
+    ...overrides,
+  };
+}
+
+function cachedProject(
+  directory: string,
+  overrides: Partial<CachedProject> = {},
+): CachedProject {
+  return {
+    directory,
+    tasks: [],
+    recentSessions: [],
+    taskVersion: 1,
+    tasksPageSize: 50,
+    tasksComplete: true,
+    tasksCursor: null,
+    lastActivity: 1000,
+    sessionCount: 5,
+    scopesKey: directory,
+    recentLimit: 10,
+    savedAt: 1,
+    ...overrides,
+  };
+}
+
+function fakePrincipalStore() {
+  const map = new Map<string, string>();
+  return {
+    getItem: (key: string) => map.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      map.set(key, value);
+    },
+  };
+}
+
+function listPage(items: SessionStructure[]): SessionListPage {
+  return {
+    items,
+    older: null,
+    load: {
+      id: "load",
+      scope: { kind: "project-sessions", directory: "/p", parentID: null },
+      boundary: { kind: "page", limit: 10 },
+      generation: "g",
+      revision: 1,
+      state: "complete",
+    },
+  };
+}
+
+Deno.test("freshness predicates cover all 9 Review Section 4 mutation edge cases without SHA-256", () => {
+  const baseSummary = summary("/p", {
+    taskVersion: 3,
+    lastActivity: 500,
+    sessionCount: 4,
+    scopes: ["/p", "/p-wt"],
+  });
+  const baseCached = cachedProject("/p", {
+    taskVersion: 3,
+    lastActivity: 500,
+    sessionCount: 4,
+    scopesKey: projectScopesKey(baseSummary),
+  });
+
+  // Baseline fresh.
+  assertEquals(
+    isProjectTasksFresh(baseCached, baseSummary, defaultSettings),
+    true,
+  );
+  assertEquals(
+    isProjectSessionsFresh(baseCached, baseSummary, defaultSettings),
+    true,
+  );
+
+  // 1-5. Task rename, reorder, create/delete, move, close/reopen all bump taskVersion:
+  // tasks become stale while sessions remain fresh!
+  const bumpedTask = { ...baseSummary, taskVersion: 4 };
+  assertEquals(
+    isProjectTasksFresh(baseCached, bumpedTask, defaultSettings),
+    false,
+  );
+  assertEquals(
+    isProjectSessionsFresh(baseCached, bumpedTask, defaultSettings),
+    true,
+  );
+
+  // 6a. Session deletion decreasing lastActivity (<= bug would falsely return true!).
+  const deletedNewest = { ...baseSummary, lastActivity: 400, sessionCount: 3 };
+  assertEquals(
+    isProjectSessionsFresh(baseCached, deletedNewest, defaultSettings),
+    false,
+  );
+
+  // 6b. Non-newest session deletion keeping lastActivity identical but decreasing sessionCount.
+  const deletedOlder = { ...baseSummary, lastActivity: 500, sessionCount: 3 };
+  assertEquals(
+    isProjectSessionsFresh(baseCached, deletedOlder, defaultSettings),
+    false,
+  );
+
+  // 7. Worktree scope topology change invalidates sessions even if lastActivity/count match.
+  const worktreeChanged = { ...baseSummary, scopes: ["/p", "/p-wt", "/p-wt2"] };
+  assertEquals(
+    isProjectSessionsFresh(baseCached, worktreeChanged, defaultSettings),
+    false,
+  );
+
+  // 8. Hydration setting changes invalidate their matching half only.
+  assertEquals(
+    isProjectTasksFresh(baseCached, baseSummary, { tasksPageSize: 25 }),
+    false,
+  );
+  assertEquals(
+    isProjectSessionsFresh(baseCached, baseSummary, {
+      recentSessionsPerProject: 20,
+    }),
+    false,
+  );
+
+  // 9. JS null coercion guard: null lastActivity or sessionCount is NEVER fresh (0 <= n bug).
+  assertEquals(
+    isProjectSessionsFresh(
+      cachedProject("/p", { lastActivity: 0, sessionCount: 0 }),
+      summary("/p", { lastActivity: null, sessionCount: 0 }),
+      defaultSettings,
+    ),
+    false,
+  );
+  assertEquals(
+    isProjectSessionsFresh(
+      cachedProject("/p", { lastActivity: 100, sessionCount: 0 }),
+      summary("/p", { lastActivity: 100, sessionCount: null }),
+      defaultSettings,
+    ),
+    false,
+  );
+  // Incomplete task pages are never fresh.
+  assertEquals(
+    isProjectTasksFresh(
+      { ...baseCached, tasksComplete: false },
+      baseSummary,
+      defaultSettings,
+    ),
+    false,
+  );
+});
+
+Deno.test("MetadataHydrator issues 0 RPCs when reload/restart shows unchanged taskVersion and session stamps", async () => {
+  const storage = createMemoryCacheStorage();
+  const principals = fakePrincipalStore();
+  const cache1 = new LocalCache("http://localhost:1502", {
+    storage,
+    principalStore: principals,
+    now: () => 10,
+  });
+  cache1.setPrincipal("alice");
+  const sA = summary("/a", {
+    taskVersion: 2,
+    lastActivity: 900,
+    sessionCount: 3,
+  });
+  const sB = summary("/b", {
+    taskVersion: 1,
+    lastActivity: 800,
+    sessionCount: 2,
+  });
+  await cache1.saveProject(cachedProject("/a", {
+    taskVersion: 2,
+    lastActivity: 900,
+    sessionCount: 3,
+    taskSessions: { t1: [] },
+  }));
+  await cache1.saveProject(cachedProject("/b", {
+    taskVersion: 1,
+    lastActivity: 800,
+    sessionCount: 2,
+  }));
+
+  // Simulate page reload with a fresh LocalCache + MetadataHydrator instance.
+  const cache2 = new LocalCache("http://localhost:1502", {
+    storage,
+    principalStore: principals,
+    now: () => 20,
+  });
+  await cache2.loadProject("/a");
+  await cache2.loadProject("/b");
+
+  const calls: string[] = [];
+  const rpc: HydrationRpc = {
+    taskSessions: (id) => {
+      calls.push(`taskSessions:${id}`);
+      return Promise.resolve([]);
+    },
+    projectSessions: (dir) => {
+      calls.push(`projectSessions:${dir}`);
+      return Promise.resolve(listPage([]));
+    },
+    projectTasks: (dir) => {
+      calls.push(`projectTasks:${dir}`);
+      return Promise.resolve([]);
+    },
+  };
+  const hydrator = new MetadataHydrator({
+    cache: cache2,
+    rpc,
+    settings: defaultSettings,
+  });
+  hydrator.sync({
+    currentDirectory: "/a",
+    summaries: { "/a": sA, "/b": sB },
+    tasks: [{
+      id: "t1",
+      directory: "/a",
+      name: "Open",
+      order: 0,
+      sessions: ["tstv1-1"],
+    }],
+  });
+  await hydrator.drain();
+  assertEquals(calls, []);
+  hydrator.stop();
+});
+
+Deno.test("MetadataHydrator enforces single-concurrency D148 order, reprioritizes on project switch without duplication, and pages tasks", async () => {
+  const storage = createMemoryCacheStorage();
+  const cache = new LocalCache("http://localhost:1502", {
+    storage,
+    principalStore: fakePrincipalStore(),
+    now: () => 100,
+  });
+  cache.setPrincipal("alice");
+
+  // Verify pure priority order: current open task -> other recent sessions (lastActivity DESC) -> task pages.
+  const summaries = {
+    "/cur": summary("/cur", { taskVersion: 1, lastActivity: 100 }),
+    "/hot": summary("/hot", { taskVersion: 1, lastActivity: 500 }),
+    "/warm": summary("/warm", { taskVersion: 1, lastActivity: 300 }),
+  };
+  const tasks: TaskRecord[] = [
+    {
+      id: "t-closed",
+      directory: "/cur",
+      name: "Closed",
+      order: 0,
+      sessions: ["tstv1-c"],
+      closed: true,
+    },
+    {
+      id: "t-open",
+      directory: "/cur",
+      name: "Open",
+      order: 1,
+      sessions: ["tstv1-o"],
+    },
+    {
+      id: "t-hot",
+      directory: "/hot",
+      name: "Hot task",
+      order: 0,
+      sessions: ["tstv1-h"],
+    },
+  ];
+  assertEquals(
+    planNextHydrationStep({
+      currentDirectory: "/cur",
+      summaries,
+      tasks,
+      cached: () => undefined,
+      settings: { recentSessionsPerProject: 10, tasksPageSize: 2 },
+    }),
+    { kind: "task-sessions", directory: "/cur", taskID: "t-open" },
+  );
+
+  // Drive live single-concurrency queue with a gate on the first call to test project switch reprioritization.
+  let active = 0;
+  let maxActive = 0;
+  const order: string[] = [];
+  const firstStarted = Promise.withResolvers<void>();
+  const firstGate = Promise.withResolvers<void>();
+  const rpc: HydrationRpc = {
+    async taskSessions(taskID) {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      order.push(`taskSessions:${taskID}`);
+      if (taskID === "t-open") {
+        firstStarted.resolve();
+        await firstGate.promise;
+      }
+      active--;
+      return [{
+        id: `tstv1-${taskID}`,
+        directory: taskID === "t-hot" ? "/hot" : "/cur",
+        title: taskID,
+        timeCreated: 1,
+      }];
+    },
+    projectSessions(directory, limit) {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      order.push(`projectSessions:${directory}:${limit}`);
+      active--;
+      return Promise.resolve(listPage([{
+        id: `tstv1-recent-${directory}`,
+        directory,
+        title: "Recent",
+        timeCreated: 2,
+      }]));
+    },
+    projectTasks(directory, cursor, limit) {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      order.push(`projectTasks:${directory}:${cursor ?? "start"}:${limit}`);
+      active--;
+      if (directory === "/hot" && cursor === undefined) {
+        return Promise.resolve([
+          { id: "h1", directory: "/hot", name: "H1", order: 0, sessions: [] },
+          { id: "h2", directory: "/hot", name: "H2", order: 1, sessions: [] },
+        ]);
+      }
+      if (directory === "/hot" && cursor === "1:h2") {
+        return Promise.resolve([
+          { id: "h3", directory: "/hot", name: "H3", order: 2, sessions: [] },
+        ]);
+      }
+      return Promise.resolve([]);
+    },
+  };
+
+  const hydrator = new MetadataHydrator({
+    cache,
+    rpc,
+    settings: { recentSessionsPerProject: 10, tasksPageSize: 2 },
+  });
+  hydrator.sync({ currentDirectory: "/cur", summaries, tasks });
+  await firstStarted.promise;
+  assertEquals(hydrator.inFlightKey, "task-sessions:t-open");
+  assertEquals(active, 1);
+
+  // Switch current project to /hot while t-open is in flight:
+  // does NOT start a second concurrent RPC or duplicate t-open; once t-open settles,
+  // t-hot runs next before other projects' recent sessions!
+  hydrator.setCurrentDirectory("/hot");
+  assertEquals(hydrator.inFlightKey, "task-sessions:t-open");
+  assertEquals(maxActive, 1);
+
+  firstGate.resolve();
+  await hydrator.drain();
+
+  assertEquals(maxActive, 1);
+  assertEquals(order, [
+    "taskSessions:t-open",
+    "taskSessions:t-hot",
+    // Other projects' recent sessions ordered by lastActivity DESC (/warm=300 before /cur=100)
+    "projectSessions:/warm:10",
+    "projectSessions:/cur:10",
+    // Task pages: current project (/hot) first with 2-page cursor continuation, then /warm, then /cur
+    "projectTasks:/hot:start:2",
+    "projectTasks:/hot:1:h2:2",
+    "projectTasks:/warm:start:2",
+    "projectTasks:/cur:start:2",
+  ]);
+  assertEquals(cache.project("/hot")?.tasks.map((t) => t.id), [
+    "h1",
+    "h2",
+    "h3",
+  ]);
+  assertEquals(cache.project("/hot")?.tasksComplete, true);
+  assertEquals(cache.project("/hot")?.tasksCursor, null);
+  hydrator.stop();
+});

@@ -222,6 +222,7 @@ export * from "./notification-policy.ts";
 export * from "./notification-triggers.ts";
 export * from "./inbox.ts";
 export * from "./local-cache.ts";
+export * from "./metadata-hydrator.ts";
 export { createLiveClock, observeLiveSeconds, observeTime } from "./clock.ts";
 export { sidebarTimer, type SidebarTiming } from "./sidebar-timer.ts";
 export * from "./tabs.ts";
