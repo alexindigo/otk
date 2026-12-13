@@ -74,6 +74,10 @@ import {
 } from "./transcript-reads.ts";
 import { nativeMessageFact } from "./transcript-reports.ts";
 import {
+  retainedRequestMessage,
+  V2RequestRetention,
+} from "./request-retention.ts";
+import {
   type NativeProjectTopology,
   V2ProjectTopology,
 } from "./project-topology.ts";
@@ -859,6 +863,16 @@ export class OpencodeV2DigestSink implements DigestSink {
   ): Promise<MessagesGetResult> {
     ids.decode(input.id);
     const connection = this.#connection;
+    if (input.messageID.startsWith("request:")) {
+      signal.throwIfAborted();
+      const message = await retainedRequestMessage(
+        new V2RequestRetention(() => this.readiness.records),
+        input.id,
+        input.messageID,
+      );
+      this.#check(signal, connection);
+      return message ? { message: nativeMessageFact(message) } : {};
+    }
     const prepared = await this.#prepare(signal);
     const result = await this.#transcripts.getMessage(input, signal, {
       client: prepared.client,

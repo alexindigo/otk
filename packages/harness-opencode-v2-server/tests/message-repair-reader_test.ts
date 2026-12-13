@@ -9,6 +9,8 @@ import { IndexStore } from "../../../core/index/store.ts";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 import { v2TerminalReader } from "../../../tests/support/v2-terminal-reader.ts";
 import { parseSourceRef } from "../native-source.ts";
+import { requestOutcome } from "../classify.ts";
+import { V2RequestRetention } from "../request-retention.ts";
 
 test("managed messages.get carries an exact body and keeps SQL context, cutoff and keyed absence", async function managedMessageRepair() {
   const root = await tempDir("managed-message-repair-");
@@ -118,6 +120,35 @@ test("managed messages.get carries an exact body and keeps SQL context, cutoff a
     assertEquals(error.outcome, "unavailable");
     assertEquals(error.code, "native.unavailable");
     assertEquals(requests, [`${messagePath}msg_wrong_scope`]);
+    requests.length = 0;
+
+    const ledger = new V2RequestRetention(() => digest.adapterStorage);
+    const requestID = "form_one";
+    const settledID = `request:${requestID}`;
+    await ledger.put({
+      id: requestID,
+      sessionID: id,
+      outcome: requestOutcome(
+        {
+          type: "form.cancelled",
+          created: 2,
+          data: { id: requestID, sessionID },
+        },
+        id,
+        requestID,
+        undefined,
+      ),
+      position: { after: 12, rank: 1, basis: "stream" },
+    });
+    const { message: settled } = await read(settledID);
+    assert(settled);
+    assertEquals(settled.id, settledID);
+    assertEquals(settled.sourceOrder, 12.5);
+    assertEquals(settled.parts[0].activity?.title, "Form cancelled");
+    assertEquals(await read("request:missing"), {});
+    await ledger.cutoff(id, 12);
+    assertEquals(await read(settledID), {});
+    assertEquals(requests, []);
   } finally {
     await digest.stop();
     await server.shutdown();

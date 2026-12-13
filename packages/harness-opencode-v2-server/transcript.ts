@@ -81,6 +81,7 @@ import {
   requestKey,
   type RequestPosition,
   type RequestRetention,
+  retainedRequestMessage,
   V2RequestRetention,
 } from "./request-retention.ts";
 import {
@@ -877,6 +878,16 @@ export class Transcript {
     messageID: string,
     signal: AbortSignal,
   ): Promise<import("@otk/contract").MessageFact | undefined> {
+    if (messageID.startsWith("request:")) {
+      signal.throwIfAborted();
+      const message = await retainedRequestMessage(
+        this.requests,
+        id,
+        messageID,
+      );
+      signal.throwIfAborted();
+      return message && nativeMessageFact(message);
+    }
     const reads = new TranscriptReads(this.reader, () => undefined);
     const message = await reads.readRepair(id, messageID, signal, async () => {
       const baseline = await this.#baseline(id, signal);

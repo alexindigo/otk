@@ -75,6 +75,24 @@ export function positionOrder(position: RequestPosition): number | undefined {
     ? undefined
     : position.after + position.rank / (position.rank + 1);
 }
+
+/** A settled request is a keyed transcript row, not a native message GET. */
+export async function retainedRequestMessage(
+  requests: Pick<RequestRetention, "get" | "cutoff">,
+  sessionID: string,
+  messageID: string,
+): Promise<Message | undefined> {
+  const row = await requests.get(sessionID, requestKey(messageID));
+  if (!row?.outcome || row.outcome.id !== messageID) return;
+  const cutoff = await requests.cutoff(sessionID);
+  if (
+    cutoff !== undefined && row.position?.after != null &&
+    row.position.after >= cutoff
+  ) return;
+  const { sourceOrder: _, ...outcome } = row.outcome;
+  const sourceOrder = row.position && positionOrder(row.position);
+  return { ...outcome, ...(sourceOrder !== undefined && { sourceOrder }) };
+}
 const prefix = (sessionID: string, kind: string) =>
   `requests/${kind}/${encodeURIComponent(sessionID)}/`;
 const reverseID = (id: string) =>
