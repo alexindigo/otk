@@ -830,6 +830,27 @@ function retireLivePermission(
   if (stream === undefined || !owners?.size) state.livePermissions.delete(key);
 }
 
+function retireRequestStream(state: RequestState, stream: StreamID): boolean {
+  let affected = false;
+  for (const key of state.present.keys()) {
+    if (state.live.get(key)?.stream === stream) {
+      state.live.delete(key);
+      affected = true;
+    }
+  }
+  for (const [key, owners] of state.livePermissions) {
+    if (!owners.has(stream)) continue;
+    retireLivePermission(state, key, stream);
+    affected = true;
+  }
+  for (const [kind, coverage] of state.coverage) {
+    if (coverage.stream !== stream) continue;
+    state.coverage.set(kind, { authority: "unknown" });
+    if (coverage.authority !== "unknown") affected = true;
+  }
+  return affected;
+}
+
 type MessageOrder = Pick<Message, "id" | "time" | "sourceOrder">;
 interface KnownMessage extends Omit<MessageOrder, "time"> {
   time?: MessageOrder["time"];
@@ -954,6 +975,7 @@ export function createReportBridge(
     sink.index,
     legacyPackets,
   );
+  let requestSourceEpoch = 0;
   let stopRequestRoutes: (() => void) | undefined;
   const cuts = new WeakMap<RequestToken, RequestCut>();
   const capabilities = new Set<string>();
@@ -1074,11 +1096,12 @@ export function createReportBridge(
     log({ report, stream: id, dropped: ++dropped });
   }
   function open(
-    _input: Parameters<ReportPort["open"]>[0],
+    input: Parameters<ReportPort["open"]>[0],
   ): { stream: StreamID } {
     const stream = `s${++serial}`;
     try {
       synchronizeStart();
+      if (input.instanceRestarted) requestSourceEpoch++;
       streams.set(stream, {
         generation: generation!,
         sessions: new Set(),
@@ -1109,6 +1132,7 @@ export function createReportBridge(
         stopRequestRoutes?.();
         stopRequestRoutes = undefined;
       }
+      const requestRefresh: SessionID[] = [];
       for (const id of owner.sessions) {
         const indexed = metadata.get(id), view = transcripts.get(id);
         if (indexed?.stream === stream) {
@@ -1125,18 +1149,12 @@ export function createReportBridge(
               }
               : {}),
           };
+          requestRoutes.streamClosed(id);
           sink.indexUpsert(indexed.value);
         }
         const request = pending.get(id);
-        if (request) {
-          for (const key of request.livePermissions.keys()) {
-            retireLivePermission(request, key, stream);
-          }
-          for (const [kind, coverage] of request.coverage) {
-            if (coverage.stream === stream) {
-              request.coverage.set(kind, { authority: "unknown" });
-            }
-          }
+        if (request && retireRequestStream(request, stream)) {
+          requestRefresh.push(id);
           projectRequestAttention(id, request);
         }
         if (view?.stream === stream) {
@@ -1146,7 +1164,22 @@ export function createReportBridge(
         }
         if (helperActivityStreams.get(id) === stream) helpers.unavailable(id);
       }
-      refreshRequests?.([...owner.sessions]);
+      if (refreshRequests && requestRefresh.length) {
+        // A synchronous native restart owns its replacement inventory. Do not
+        // start reads from the closing evidence before that restart is visible.
+        const source = requestSourceEpoch;
+        queueMicrotask(function refreshRetiredRequests() {
+          if (
+            source !== requestSourceEpoch ||
+            owner.generation !== startGeneration()
+          ) return;
+          try {
+            refreshRequests(requestRefresh);
+          } catch (error) {
+            log({ report: "close", stream, error });
+          }
+        });
+      }
     } catch (error) {
       log({ report: "close", stream, error });
     }
@@ -1235,6 +1268,10 @@ export function createReportBridge(
         if (deleted.has(id)) continue;
         const row = metadata.get(id)?.value;
         if (row) rows.push(row);
+        const reported = upserts.get(id);
+        if (reported) {
+          requestRoutes.recordAuthority(id, reported.activityAuthority);
+        }
         stream.sessions.add(id);
         upserts.delete(id);
       }

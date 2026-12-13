@@ -233,7 +233,7 @@ function fixture(
   { index, retainedSessions, ...reads }:
     & Pick<
       ReportBridgeOptions,
-      "readSession" | "readQuestions" | "readOutcomes"
+      "readSession" | "readQuestions" | "readOutcomes" | "refreshRequests"
     >
     & Pick<HarnessSink, "index" | "retainedSessions"> = {},
 ) {
@@ -1131,6 +1131,78 @@ Deno.test("stream close marks joined metadata stale without releasing untracked 
     dropped: 1,
   }]);
   assertEquals(calls.at(-1), ["remove", other]);
+});
+
+Deno.test("stream close refreshes only sessions whose request evidence it retires", async function testRequestCloseScope() {
+  const refreshes: SessionID[][] = [];
+  const { bridge, stream } = fixture(["questions.list"], {
+    refreshRequests: (ids) => refreshes.push([...ids]),
+  });
+  bridge.sessions({ stream, upsert: [{ id: session }] });
+  bridge.close({ stream });
+  await Promise.resolve();
+  assertEquals(refreshes, []);
+
+  const covered = bridge.open({}).stream;
+  const independent = bridge.open({}).stream;
+  const live = "test-live-request-owner" as SessionID;
+  const unknown = "test-unknown-request-owner" as SessionID;
+  bridge.sessions({
+    stream: covered,
+    upsert: [{ id: session }, { id: other }, { id: live }, { id: unknown }],
+  });
+  bridge.requests({
+    stream: covered,
+    session,
+    complete: { kind: "question", ids: [], authority: "current" },
+  });
+  bridge.requests({
+    stream: independent,
+    session: other,
+    complete: { kind: "question", ids: [], authority: "current" },
+  });
+  bridge.requests({
+    stream: covered,
+    session: unknown,
+    complete: { kind: "question", ids: [], authority: "unknown" },
+  });
+  bridge.requests({
+    stream: covered,
+    session: live,
+    upsert: [{ id: "ask", kind: "question" }],
+  });
+  bridge.close({ stream: covered });
+  await Promise.resolve();
+  assertEquals(refreshes, [[session, live]]);
+  bridge.close({ stream: independent });
+  await Promise.resolve();
+  assertEquals(refreshes, [[session, live], [other]]);
+  const replaced = bridge.open({}).stream;
+  bridge.requests({
+    stream: replaced,
+    session,
+    complete: { kind: "question", ids: [], authority: "current" },
+  });
+  bridge.close({ stream: replaced });
+  bridge.open({ instanceRestarted: true });
+  await Promise.resolve();
+  assertEquals(refreshes, [[session, live], [other]]);
+});
+
+Deno.test("unavailable request coverage preserves stale native activity", function testStaleActivityWithUnknownRequests() {
+  const index = new SessionIndex();
+  const { bridge, stream } = fixture(["questions.list"], { index });
+  bridge.sessions({
+    stream,
+    upsert: [{ id: session, activityAuthority: "stale" }],
+  });
+  bridge.requests({
+    stream,
+    session,
+    complete: { kind: "question", ids: [], authority: "unknown" },
+  });
+  assertEquals(index.getMetadata(session)?.activityAuthority, "stale");
+  assertEquals(index.getMetadata(session)?.activity?.inputs?.fresh, false);
 });
 
 Deno.test("closing a mixed stream suspends only its reported transcript", function testMixedStreamClose() {

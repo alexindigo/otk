@@ -22,11 +22,16 @@ interface ChildRequests {
   unknown: number;
 }
 
+interface ActivityAuthority {
+  value: IndexEntry["activityAuthority"];
+  reported: boolean;
+}
+
 /** Materializes reported request evidence on admitted rows, never legacy rows. */
 class ReportedRequestAttention {
   #requests = new Map<string, { facts: DirectRequests; path: string[] }>();
   #child = new Map<string, ChildRequests>();
-  #authority = new Map<string, IndexEntry["activityAuthority"]>();
+  #authority = new Map<string, ActivityAuthority>();
   constructor(
     private readonly index?: SessionIndexView,
     private readonly preserveStaleActivity = false,
@@ -41,9 +46,20 @@ class ReportedRequestAttention {
     this.#authority.delete(id);
   }
 
+  recordAuthority(
+    id: string,
+    authority: IndexEntry["activityAuthority"],
+  ): void {
+    this.#authority.set(id, { value: authority, reported: true });
+  }
+
   refresh(id: string, authority: IndexEntry["activityAuthority"]): void {
-    this.#authority.set(id, authority);
+    this.recordAuthority(id, authority);
     this.reproject(id);
+  }
+
+  streamClosed(id: string): void {
+    this.#authority.set(id, { value: "stale", reported: false });
   }
 
   /** Restore request evidence after a row write, without recording authority. */
@@ -97,20 +113,14 @@ class ReportedRequestAttention {
     const direct = this.#requests.get(id)?.facts;
     const unknown = child?.unknown ||
       direct && (!direct.permissionsFresh || !direct.inputsFresh);
-    const hasAuthority = this.#authority.has(id);
-    if (
-      recordAuthority && (!hasAuthority || row.activityAuthority !== "unknown")
-    ) {
-      this.#authority.set(id, row.activityAuthority);
-    }
-    const authority = hasAuthority
-      ? this.#authority.get(id)
-      : row.activityAuthority;
-    // An incomplete request pull must not erase a last-known stale native row.
-    const activityAuthority =
-      unknown && !(this.preserveStaleActivity && authority === "stale")
-        ? "unknown"
-        : authority;
+    const saved = this.#authority.get(id);
+    const authority = saved ??
+      { value: row.activityAuthority, reported: false };
+    if (!saved && recordAuthority) this.#authority.set(id, authority);
+    // Only a native report establishes stale activity despite missing requests.
+    const stale = authority.value === "stale" &&
+      (authority.reported || this.preserveStaleActivity);
+    const activityAuthority = unknown && !stale ? "unknown" : authority.value;
     const attention = {
       ...row.attention,
       permissions: direct?.permissions.length ?? 0,

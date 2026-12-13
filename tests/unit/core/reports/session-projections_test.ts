@@ -286,6 +286,19 @@ Deno.test("stream close keeps live index projections and downgrades request auth
   assertEquals(row.activityAuthority, "unknown");
   assertEquals(index.getMetadata(session)?.attention.childPermissions, 1);
   assertEquals(index.getMetadata(session)?.activityAuthority, "unknown");
+  const replacement = bridge.open({}).stream;
+  bridge.requests({
+    stream: replacement,
+    session: child,
+    complete: { authority: "current", ids: ["pending"] },
+  });
+  assertEquals(index.getMetadata(child)?.activityAuthority, "stale");
+  bridge.requests({
+    stream: replacement,
+    session,
+    complete: { authority: "current", ids: [] },
+  });
+  assertEquals(index.getMetadata(session)?.activityAuthority, "stale");
 });
 
 Deno.test("a reported project has its count before hydration and sessions.list finishes its bounded load through the index", async function testReportedProjectList() {
