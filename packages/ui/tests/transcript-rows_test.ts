@@ -3,7 +3,11 @@ import { assertEquals, assertStrictEquals } from "@std/assert";
 import { createTranscriptInteraction, projectTranscript } from "@otk/client";
 import { type Activity, DEFAULT_PREFS, type Message } from "@otk/protocol";
 import { PartRegistry } from "../registries/renderers.ts";
-import { projectRenderableTranscriptRows } from "../components/transcript-rows.ts";
+import {
+  bridgeGapRun,
+  collapseAdjacentGaps,
+  projectRenderableTranscriptRows,
+} from "../components/transcript-rows.ts";
 
 function record(
   id: string,
@@ -171,4 +175,65 @@ Deno.test("D113: a visible compaction remains the only row before a silent compl
   assertEquals(value.boundaries.get("compacted")?.compaction, true);
   assertEquals(value.boundaries.get("compacted")?.phase, "done");
   assertEquals(source.messageIDs, ["compacted", "idle"]);
+});
+
+Deno.test("2.306: several gaps behind one reply give one marker that carries the run", () => {
+  const { rows, source } = fixture([footer, empty]);
+  const reply = source.records.keys.find((key) => key !== empty.id)!;
+  // gapKeys are newest first, as the transcript publishes them.
+  const gapKeys = new Set(["gap:c", "gap:b", "gap:a"]);
+  const records = {
+    ...source.records,
+    keys: [reply, "gap:a", empty.id, "gap:b", "gap:c"],
+  };
+  const shown = rows(false, { records, gapKeys });
+  // The empty prompt between them isn't shown, so the gaps are one run.
+  assertEquals(shown.keys, [reply, "gap:c"]);
+  assertEquals(shown.gapRuns.get("gap:c"), ["gap:c", "gap:b", "gap:a"]);
+  assertStrictEquals(rows(false, { records, gapKeys }, shown), shown);
+});
+
+Deno.test("2.306: gaps separated by shown content stay separate markers", () => {
+  assertEquals(
+    collapseAdjacentGaps(["gap:b", "reply", "gap:a"], ["gap:b", "gap:a"]),
+    {
+      keys: ["gap:b", "reply", "gap:a"],
+      runs: new Map([["gap:b", ["gap:b"]], ["gap:a", ["gap:a"]]]),
+    },
+  );
+});
+
+Deno.test("2.306: one Load fills every gap of the run, newest first", async () => {
+  // Each bridge pass reads part of the newest open gap; c needs two passes.
+  let gaps = [
+    { key: "gap:c", state: "idle", left: 2 },
+    { key: "gap:b", state: "idle", left: 1 },
+    { key: "gap:a", state: "idle", left: 1 },
+  ];
+  const bridged: string[] = [];
+  await bridgeGapRun(["gap:c", "gap:b", "gap:a"], async (key) => {
+    await Promise.resolve();
+    bridged.push(key);
+    gaps = gaps.flatMap((gap, at) =>
+      at > 0 ? [gap] : gap.left > 1 ? [{ ...gap, left: gap.left - 1 }] : []
+    );
+  }, () => gaps);
+  assertEquals(bridged, ["gap:c", "gap:c", "gap:b", "gap:a"]);
+  assertEquals(gaps, []);
+});
+
+Deno.test("2.306: a failed or unchanged gap ends the run", async () => {
+  const failed = [{ key: "gap:b", state: "failed" }];
+  const calls: string[] = [];
+  await bridgeGapRun(["gap:b"], (key) => {
+    calls.push(key);
+    return Promise.resolve();
+  }, () => failed);
+  assertEquals(calls, []);
+  const stuck = [{ key: "gap:a", state: "idle" }];
+  await bridgeGapRun(["gap:a"], (key) => {
+    calls.push(key);
+    return Promise.resolve();
+  }, () => stuck);
+  assertEquals(calls, ["gap:a"]);
 });
