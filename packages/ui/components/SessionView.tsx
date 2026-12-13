@@ -110,7 +110,10 @@ import { activityRecord } from "./activity-record.ts";
 import FeedbackStatus from "./FeedbackStatus.tsx";
 import ActionButton from "./ActionButton.tsx";
 import { messagePartPresentation } from "./message-layout.ts";
-import { projectRenderableTranscriptRows } from "./transcript-rows.ts";
+import {
+  bridgeGapRun,
+  projectRenderableTranscriptRows,
+} from "./transcript-rows.ts";
 import { transcriptOpeningReady } from "./transcript-opening.ts";
 import {
   createTranscriptPaintReporter,
@@ -390,7 +393,12 @@ export default function SessionView(props: {
           {(gap) => (
             <TranscriptGap
               gap={gap}
-              onLoad={() => void props.transcript?.bridge(key)}
+              onLoad={() =>
+                void bridgeGapRun(
+                  renderableRows().gapRuns.get(key) ?? [key],
+                  (gap) => props.transcript?.bridge(gap),
+                  gapRows,
+                )}
             />
           )}
         </Show>
