@@ -44,7 +44,19 @@ export function hostedRegistration(
     index.observe(function record(entry) {
       sink.indexUpsert(entry);
     });
-    return start({ ...sink, index });
+    return start({
+      ...sink,
+      index,
+      indexUpsert: index.upsertMetadata.bind(index),
+      indexRemove(id) {
+        index.remove(id);
+        sink.indexRemove(id);
+      },
+      indexReset(rows) {
+        index.resetMetadata(rows);
+        sink.indexReset(rows);
+      },
+    });
   };
   return host;
 }

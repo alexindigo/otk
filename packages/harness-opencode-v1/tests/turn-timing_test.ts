@@ -1,20 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../../../tests/support/transcript-publication.ts";
+import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { assertEquals } from "@std/assert";
 import { TurnTimingAccumulator } from "@otk/harness";
 import { timingEvidence } from "../turn-timing.ts";
 import { mapMessage } from "../map.ts";
-import { OpencodeV1Adapter } from "../adapter.ts";
+import { registration } from "../registration.ts";
 import { cfg } from "../../../tests/support/config.ts";
 
 Deno.test("V1 terminal page without an end does not install a recovering stream", async () => {
-  const adapter = withTestReports(
-    OpencodeV1Adapter,
-    cfg(),
-    testPublication(cfg().messages),
+  const settings = cfg();
+  const declared = registration(
+    settings,
     (input) => {
       const path = new URL(String(input)).pathname;
       if (path === "/session/s") {
@@ -56,6 +52,7 @@ Deno.test("V1 terminal page without an end does not install a recovering stream"
       ));
     },
   );
+  const adapter = hostedRegistration(declared, settings.messages);
   try {
     const page = await adapter.core.listMessages("opcv1-s", {});
     const message = page.items[0];

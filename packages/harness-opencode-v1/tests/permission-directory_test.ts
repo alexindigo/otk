@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../../../tests/support/transcript-publication.ts";
+import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { assertEquals } from "@std/assert";
 import { Client } from "../client.ts";
@@ -10,7 +7,7 @@ import { permissions } from "../permissions.ts";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
-import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
+import { registration } from "../registration.ts";
 import { requireCapability } from "@otk/harness";
 import { waitFor } from "../../../tests/support/opencode.ts";
 import type { SessionID } from "@otk/contract";
@@ -107,10 +104,8 @@ test("bootstrap permission reply retains its listing instance even when session 
   db.close();
   settings.harness.db = path;
   let connected = false, replies = 0;
-  const adapter = withTestReports(
-    Opencode1Adapter,
+  const declared = registration(
     settings,
-    testPublication(settings.messages),
     (input, options) => {
       const url = new URL(String(input));
       if (url.pathname === "/global/health") {
@@ -181,6 +176,7 @@ test("bootstrap permission reply retains its listing instance even when session 
       );
     },
   );
+  const adapter = hostedRegistration(declared, settings.messages);
   try {
     await adapter.core.start({
       connection: (s) => {

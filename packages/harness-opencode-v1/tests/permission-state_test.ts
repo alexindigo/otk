@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../../../tests/support/transcript-publication.ts";
+import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import type { ContentOp } from "@otk/protocol";
-import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
+import { registration } from "../registration.ts";
 import { requireCapability } from "@otk/harness";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
@@ -79,11 +76,9 @@ test("native pending permission events own normalized family reads and removal w
       ),
     );
   };
-  const adapter = withTestReports(
-      Opencode1Adapter,
-      settings,
-      testPublication(settings.messages),
-      fetcher,
+  const adapter = hostedRegistration(
+      registration(settings, fetcher),
+      settings.messages,
     ),
     ops: ContentOp[] = [];
   const emit = (type: string, properties: Record<string, unknown>) =>

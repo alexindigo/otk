@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../../../tests/support/transcript-publication.ts";
+import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { assert, assertEquals } from "@std/assert";
 import { resources, test } from "../../../tests/support/resources.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { SessionIndex } from "@otk/harness";
-import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
+import { registration } from "../registration.ts";
 import type { Session } from "../types.ts";
 
 test("explicit session deletion releases pending input and its attention without reply events", async () => {
@@ -25,10 +22,8 @@ test("explicit session deletion releases pending input and its attention without
     title: id,
     time: { created: 1, updated: 2 },
   });
-  const adapter = withTestReports(
-    Opencode1Adapter,
+  const declared = registration(
     settings,
-    testPublication(settings.messages),
     (input, init) => {
       const path = new URL(String(input)).pathname;
       if (path === "/global/health") {
@@ -63,6 +58,7 @@ test("explicit session deletion releases pending input and its attention without
       );
     },
   );
+  const adapter = hostedRegistration(declared, settings.messages);
   function send(type: string, properties: object) {
     stream.enqueue(
       new TextEncoder().encode(

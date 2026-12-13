@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../../../tests/support/transcript-publication.ts";
+import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { assertEquals } from "@std/assert";
 import { SessionIndex } from "@otk/harness";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
-import { OpencodeV1Adapter } from "../adapter.ts";
+import { registration } from "../registration.ts";
 
 test("@load @transport project activity reconciliation reads stay constant with 10 versus 130 discovered directories", async () => {
   const counts: number[] = [];
@@ -43,10 +40,8 @@ test("@load @transport project activity reconciliation reads stay constant with 
       time: { created: 1, updated: 2 },
     }));
     let ready = false, reads = 0;
-    const adapter = withTestReports(
-      OpencodeV1Adapter,
+    const declared = registration(
       settings,
-      testPublication(settings.messages),
       (input, options) => {
         const url = new URL(String(input));
         if (url.pathname === "/global/health") {
@@ -93,6 +88,7 @@ test("@load @transport project activity reconciliation reads stay constant with 
         );
       },
     );
+    const adapter = hostedRegistration(declared, settings.messages);
     try {
       await adapter.core.start({
         index,
