@@ -72,6 +72,7 @@ import type {
   SupervisionEvidence,
   ToolCall,
   ToolResult,
+  TranscriptVersion,
 } from "@otk/protocol";
 
 type Publication = Pick<
@@ -178,6 +179,10 @@ export interface ReportBridge extends ReportPort {
   acquireViewer(id: SessionID): void;
   stopTranscript(): Promise<void>;
   observeSessionRevert(fact: SessionFact, held: boolean): SessionFact;
+  observePageRevert(
+    fact: SessionFact,
+    held: boolean,
+  ): TranscriptVersion | undefined;
   attachHelpers(page: MessagePage): void;
   messageQuestions(message: Message): MessageFact["questions"];
 }
@@ -2200,10 +2205,14 @@ export function createReportBridge(
         ...reportedReverts.get(fact.id),
       };
     }
-    if (reverts.observe(fact.id, fact.revert, "pull", false)) {
-      sink.invalidate(publication.invalidate(fact.id));
-    }
+    observePageRevert(fact, false);
     return fact;
+  }
+  function observePageRevert(fact: SessionFact, held: boolean) {
+    if (!reverts.observe(fact.id, fact.revert, "pull", held)) return;
+    const invalidation = publication.invalidate(fact.id);
+    sink.invalidate(invalidation);
+    return invalidation.version;
   }
   function transcriptDelivered(
     session: SessionID,
@@ -3087,6 +3096,7 @@ export function createReportBridge(
     acquireViewer,
     stopTranscript,
     observeSessionRevert,
+    observePageRevert,
     attachHelpers,
     messageQuestions,
   };

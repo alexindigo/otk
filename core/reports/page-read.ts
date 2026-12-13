@@ -36,7 +36,7 @@ export type ReadNativePage = (
 
 export type PagePublication = Pick<
   TranscriptIngress,
-  "replay" | "checkpoint" | "overlay" | "pageCatchup"
+  "replay" | "checkpoint" | "overlay" | "pageCatchup" | "subscribed"
 >;
 
 interface PageReadOptions {
@@ -63,9 +63,23 @@ export function reportedPageRead(
       async function readPage() {
         const release = options.borrow?.(id);
         try {
-          const session = await options.session?.(id, signal);
-          const version = publication.replay.version(id);
-          const capture = publication.replay.capture(id);
+          let version = publication.replay.version(id);
+          let capture = publication.replay.capture(id);
+          const assertCurrentCapture = function assertCurrentCapture() {
+            signal?.throwIfAborted();
+            if (
+              compareTranscriptVersion(
+                  version,
+                  publication.replay.version(id),
+                ) !== 0 ||
+              publication.replay.clock(id).epoch !== capture.from.epoch
+            ) {
+              throw new HarnessError(
+                "capture-stale",
+                "Transcript capture was replaced",
+              );
+            }
+          };
           try {
             const key = id as SessionID;
             const bridge = options.bridge();
@@ -75,18 +89,23 @@ export function reportedPageRead(
               opts.before ?? undefined,
               signal,
             );
-            signal?.throwIfAborted();
-            if (
-              compareTranscriptVersion(
-                version,
-                publication.replay.version(id),
-              ) !== 0
-            ) {
-              throw new HarnessError(
-                "capture-stale",
-                "Transcript capture was replaced",
-              );
+            assertCurrentCapture();
+            const session = native.page?.session;
+            const observed = session && bridge?.observePageRevert(
+              session,
+              !!hadSnapshot || publication.subscribed(id),
+            );
+            if (observed) {
+              // This coherent cold page caused the boundary change; start its
+              // replay cut after the invalidation it just published.
+              capture.release();
+              version = observed;
+              capture = publication.replay.capture(id);
             }
+            const presentation =
+              (session && options.presentSession?.(session)) ??
+                native.session ?? await options.session?.(id, signal);
+            assertCurrentCapture();
             if (hadSnapshot) publication.checkpoint(id);
             const sealed = capture.seal();
             const recovering = bridge?.recovery(key, opts.retryRecovery) ?? [];
@@ -106,9 +125,6 @@ export function reportedPageRead(
             const cut = hadSnapshot
               ? foldCoveredCatchup(messages, catchup, questions)
               : { items: messages, prompt: pagePrompt(messages) };
-            const presentation = (native.page?.session &&
-              options.presentSession?.(native.page.session)) ??
-              native.session ?? session;
             if (!presentation) {
               throw new HarnessError(
                 "unavailable",
@@ -131,9 +147,11 @@ export function reportedPageRead(
                 pageTurnBoundaries(cut.items),
             }));
             if (bridge) bridge.attachHelpers(page);
-            else {pageHelperSummaries(page, function noObservation() {
+            else {
+              pageHelperSummaries(page, function noObservation() {
                 return undefined;
-              });}
+              });
+            }
             opts.publish?.(page);
             options.colors?.(page);
             return enrichPageTurns(page, options.summaries?.(id) ?? {});

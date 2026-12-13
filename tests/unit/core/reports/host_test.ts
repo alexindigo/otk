@@ -7,6 +7,7 @@ import type {
   CheckResult,
   MessageFact,
   ReportPort,
+  SessionFact,
   SessionID,
 } from "@otk/contract";
 import type { Harness, HarnessSink } from "@otk/harness";
@@ -39,6 +40,64 @@ const session = {
 };
 const environment = { id: "place", epoch: 1, facets: {} };
 const settings = { option: true };
+
+Deno.test("a hosted page uses its session fact without opening a separate session read", async function testPageSessionAuthority() {
+  let pointReads = 0;
+  const { harness, sink } = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    function readPage() {
+      return Promise.resolve({ items: [], page: { session } });
+    },
+    {
+      session() {
+        pointReads++;
+        return Promise.resolve({ session });
+      },
+    },
+  );
+  await harness.core.start(sink);
+  try {
+    const page = await harness.core.listMessages(id, {});
+    assertEquals(page.session.title, session.title);
+    assertEquals(pointReads, 0);
+  } finally {
+    await harness.core.stop();
+  }
+});
+
+Deno.test("a coherent cold page can advance its own rollback observation", async function testColdPageRollback() {
+  let current: SessionFact = {
+    ...session,
+    revert: { boundaryID: "cut", messageIDs: ["cut"], files: [] },
+  };
+  const { harness, sink, publication } = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    function readPage() {
+      return Promise.resolve({ items: [], page: { session: current } });
+    },
+  );
+  await harness.core.start(sink);
+  try {
+    const first = await harness.core.listMessages(id, {});
+    assertEquals(first.session.revert?.boundaryID, "cut");
+    current = session;
+    const restored = await harness.core.listMessages(id, {});
+    assertEquals(restored.session.revert, undefined);
+    assertEquals(restored.version.revision, first.version.revision + 1);
+    assertEquals(restored.version, publication.replay.version(id));
+    assertEquals(restored.from.epoch, restored.clock.epoch);
+  } finally {
+    await harness.core.stop();
+  }
+});
 
 Deno.test("live and queried session failures have the same presentation", async function testHostedFailureCoherence() {
   const failure = {

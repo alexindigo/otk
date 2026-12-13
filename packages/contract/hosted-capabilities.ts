@@ -9,7 +9,12 @@ import type {
   WorkspaceFact,
 } from "./facts.ts";
 import type { SessionID } from "./ids.ts";
-import type { SessionAgentsResult, SessionModelsResult } from "./adapter.ts";
+import type {
+  MessagePageFacts,
+  SessionAgentsResult,
+  SessionGetResult,
+  SessionModelsResult,
+} from "./adapter.ts";
 import type { OpenValue } from "./values.ts";
 
 /** Draft 9 A6 row 3. @implementedBy otk */
@@ -23,6 +28,12 @@ export interface MessagesSnapshotInput {
 export interface MessagesSnapshotResult {
   items: readonly MessageFact[];
   older?: string;
+  page?: MessagePageFacts;
+}
+
+/** Draft 9 A6 row 3. @implementedBy otk */
+export interface MessagesSnapshotMetadataInput {
+  id: SessionID;
 }
 
 /** Draft 9 A6 row 3; legacy `snapshotMessages`. Does not publish or change live state. @implementedBy adapter */
@@ -31,6 +42,11 @@ export interface MessagesSnapshotCapability {
     input: MessagesSnapshotInput,
     call: Call,
   ): Promise<MessagesSnapshotResult>;
+  /** Session metadata at the snapshot baseline; do not acquire message or revert bodies. */
+  metadata?(
+    input: MessagesSnapshotMetadataInput,
+    call: Call,
+  ): Promise<SessionGetResult>;
 }
 
 export type FormAnswerFact = Record<

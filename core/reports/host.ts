@@ -52,9 +52,12 @@ import {
 } from "./bridge.ts";
 import { encodeContractCheckpoint } from "./checkpoint.ts";
 import {
+  activePagePrompt,
   buildMessagePage,
   enrichPageTurns,
   pagePrompt,
+  PageQuestionCut,
+  pageReplyRanges,
   pageTurnBoundaries,
   reportedAgentColors,
 } from "./message-page.ts";
@@ -1057,19 +1060,28 @@ export function hostContractAdapter(
         const initial = replay.clock(id);
         const version = replay.version(id);
         const revisions = scope && replay.revisions(id, scope.messageIDs);
-        const session = await core.getSession(id, owned);
-        owned.throwIfAborted();
+        const key = id as SessionID;
         const result: MessagesSnapshotResult = scope?.validate
           ? { items: [] }
           : await contractResult(port.snapshot!(
             omitUndefined({
-              id: id as SessionID,
+              id: key,
               before,
               scope: scope &&
                 { messageIDs: scope.messageIDs, bodyOnly: scope.bodyOnly },
             }),
             call(owned),
           ));
+        owned.throwIfAborted();
+        const fact = result.page?.session ??
+          (scope?.validate && port.metadata &&
+              isDeclared("messages.snapshot.metadata")
+            ? (await contractResult(port.metadata({ id: key }, call(owned))))
+              .session
+            : undefined);
+        const session = fact
+          ? sessionWithRevert(fact)
+          : await core.getSession(id, owned);
         owned.throwIfAborted();
         const latest = replay.clock(id);
         const current = scope && replay.revisions(id, scope.messageIDs);
@@ -1080,7 +1092,8 @@ export function hostContractAdapter(
         );
         if (
           start !== generation || initial.epoch !== latest.epoch ||
-          compareTranscriptVersion(version, replay.version(id)) !== 0 || changed
+          compareTranscriptVersion(version, replay.version(id)) !== 0 ||
+          changed || (!scope && latest.seq !== initial.seq)
         ) {
           throw new HarnessError(
             "capture-stale",
@@ -1089,9 +1102,16 @@ export function hostContractAdapter(
         }
         const clock = { epoch: start, seq: latest.seq };
         const items = result.items.map(function message(fact) {
-          return messageFactToMessage(id as SessionID, fact);
+          return messageFactToMessage(key, fact);
         });
         const bare = scope?.validate || scope?.bodyOnly;
+        const questions = bare ? undefined : new PageQuestionCut(
+          result.items,
+          function noObservation() {
+            return undefined;
+          },
+          result.page?.questionSteps,
+        );
         const page: MessagePage = omitUndefined({
           ...buildMessagePage({
             session,
@@ -1101,8 +1121,14 @@ export function hostContractAdapter(
             clock,
             version,
             catchup: [],
-            prompt: bare ? undefined : pagePrompt(items),
-            turns: bare ? undefined : pageTurnBoundaries(items),
+            prompt: bare
+              ? undefined
+              : result.page
+              ? activePagePrompt(result.page)
+              : pagePrompt(items),
+            questionTurns: questions?.turns(items),
+            turns: pageReplyRanges(result.page) ??
+              (bare ? undefined : pageTurnBoundaries(items)),
           }),
           revisions,
         });

@@ -3,8 +3,10 @@ import {
   testPublication,
   withTestReports,
 } from "../../../tests/support/transcript-publication.ts";
+import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { assertEquals, assertRejects } from "@std/assert";
 import { OpencodeV1Adapter } from "../adapter.ts";
+import { registration } from "../registration.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { Transcript } from "../transcript.ts";
 import { Messages } from "../messages.ts";
@@ -591,7 +593,7 @@ Deno.test("@load @messages native page publishes atomic bodies before held metad
   }
 });
 
-function fixture() {
+function fixtureData() {
   const reads: URL[] = [];
   let cutoff: string | undefined;
   const native = "ZXhhY3QrcGFkZGluZw==";
@@ -656,21 +658,35 @@ function fixture() {
     }
     throw new Error(`Unexpected native read ${url}`);
   };
-  const adapter = withTestReports(
-    OpencodeV1Adapter,
-    settings,
-    testPublication(settings.messages),
-    fetcher,
-  );
   return {
-    adapter,
     settings,
+    fetcher,
     reads,
     native,
     cutoff(value?: string) {
       cutoff = value;
     },
   };
+}
+
+function fixture() {
+  const { settings, fetcher, ...data } = fixtureData();
+  const adapter = withTestReports(
+    OpencodeV1Adapter,
+    settings,
+    testPublication(settings.messages),
+    fetcher,
+  );
+  return { adapter, settings, ...data };
+}
+
+function hostedFixture() {
+  const { settings, fetcher, ...data } = fixtureData();
+  const adapter = hostedRegistration(
+    registration(settings, fetcher),
+    settings.messages,
+  );
+  return { adapter, ...data };
 }
 
 Deno.test("V1 contract page retains the active prompt outside the older page", async function testContractPagePrompt() {
@@ -704,7 +720,7 @@ Deno.test("V1 contract page retains the active prompt outside the older page", a
 });
 
 Deno.test("transcript pages retain exact native continuation and reuse initial session metadata", async () => {
-  const f = fixture();
+  const f = hostedFixture();
   const page = await f.adapter.core.listMessages("opcv1-s", {});
   assertEquals(page.items.length, 10);
   assertEquals(page.session.id, "opcv1-s");
@@ -766,7 +782,7 @@ Deno.test("transcript cursors reject malformed, foreign-session and retired-epoc
 });
 
 Deno.test("rollback boundary resolution uses the authoritative page directory and returns only the visible history", async () => {
-  const f = fixture();
+  const f = hostedFixture();
   f.cutoff("m10");
   const page = await f.adapter.core.listMessages("opcv1-s", {});
   assertEquals(page.items.length, 10);
@@ -781,7 +797,7 @@ Deno.test("rollback boundary resolution uses the authoritative page directory an
 });
 
 Deno.test("retained archive pages include staged V1 history without moving live prompt or cursor authority", async () => {
-  const f = fixture();
+  const f = hostedFixture();
   f.cutoff("m10");
   try {
     const live = await f.adapter.core.listMessages("opcv1-s", {});
@@ -823,7 +839,7 @@ Deno.test("retained archive pages include staged V1 history without moving live 
 });
 
 Deno.test("V1 single-body history skips cold revert reconstruction", async () => {
-  const f = fixture();
+  const f = hostedFixture();
   f.cutoff("m11");
   try {
     const reply = await f.adapter.core.snapshotMessages!("opcv1-s", {

@@ -309,6 +309,8 @@ export class OpencodeV1Adapter implements Harness {
         "messages.snapshot": {
           snapshot: ({ id, before, scope }, { signal }) =>
             this.#transcript.readSnapshotFacts(id, before, scope, signal),
+          metadata: ({ id }, { signal }) =>
+            this.#transcript.readSnapshotMetadata(id, signal),
         },
         "projects.native": {
           ...this.projectEditor,

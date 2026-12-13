@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { readTranscriptPage } from "@otk/harness";
-import type { MessagesListResult } from "@otk/contract";
+import type {
+  MessagesListResult,
+  MessagesSnapshotInput,
+  MessagesSnapshotResult,
+  SessionGetResult,
+} from "@otk/contract";
 import { NATIVE_SCAN_ROWS } from "./messages.ts";
 import {
   HarnessError,
@@ -134,6 +139,20 @@ function prompt(message: Message | undefined): LatestPrompt | undefined {
     variant: message.variant,
   };
 }
+
+function bareSnapshotSession(raw: Session): ContentSession {
+  return {
+    ...mapSession(raw),
+    ...(raw.revert && {
+      revert: {
+        boundaryID: raw.revert.messageID,
+        messageIDs: [],
+        files: [],
+      },
+    }),
+  };
+}
+
 /** Exact continuation, raw session/cutoff and event-aligned page authority. */
 export class Transcript {
   #cache?: MessagePrefetchCache;
@@ -489,15 +508,16 @@ export class Transcript {
   async readSnapshotFacts(
     id: string,
     before: string | undefined,
-    scope: { messageIDs: readonly string[] } | undefined,
+    scope: MessagesSnapshotInput["scope"],
     signal: AbortSignal,
-  ): Promise<MessagesListResult> {
+  ): Promise<MessagesSnapshotResult> {
     if (!scope) {
       return await this.#page(id, before, signal, undefined, true, true);
     }
     ids.decode(id);
     const owner = await this.#read(id, signal, false);
     const owned = AbortSignal.any([signal, owner.controller.signal]);
+    owned.throwIfAborted();
     const items = [];
     for (const messageID of scope.messageIDs) {
       const raw = await this.options.reader.get(
@@ -511,7 +531,21 @@ export class Transcript {
         transcriptMessageFact(mapMessage(raw.info, raw.parts), raw.parts),
       );
     }
-    return { items };
+    const session = scope.bodyOnly
+      ? bareSnapshotSession(owner.raw)
+      : await this.#info(owner);
+    owned.throwIfAborted();
+    return { items, page: { session: sessionReadFact(session) } };
+  }
+  async readSnapshotMetadata(
+    id: string,
+    signal: AbortSignal,
+  ): Promise<SessionGetResult> {
+    ids.decode(id);
+    const owner = await this.#read(id, signal, false);
+    signal.throwIfAborted();
+    owner.controller.signal.throwIfAborted();
+    return { session: sessionReadFact(bareSnapshotSession(owner.raw)) };
   }
   snapshot(
     id: string,
@@ -569,16 +603,7 @@ export class Transcript {
     signal.throwIfAborted();
     const raw = owner.raw;
     const session = scope.validate || scope.bodyOnly
-      ? {
-        ...mapSession(raw),
-        ...(raw.revert && {
-          revert: {
-            boundaryID: raw.revert.messageID,
-            messageIDs: [],
-            files: [],
-          },
-        }),
-      }
+      ? bareSnapshotSession(raw)
       : await this.options.info(raw, signal);
     const clock = ownedClock();
     const turns = [
@@ -745,7 +770,7 @@ export class Transcript {
           },
         ),
       );
-      const nativePrompt = items.findLast(isRealPrompt);
+      const nativePrompt = snapshot ? undefined : items.findLast(isRealPrompt);
       const retention =
         await this.options.retained?.(id, upper, MESSAGE_PAGE_SIZE + 1) ?? [];
       const compareEdge = (
@@ -875,19 +900,21 @@ export class Transcript {
         })
         : null;
       if (factsOnly) {
-        const prompt = metadata?.prompt;
+        const prompt = snapshot ? undefined : metadata?.prompt;
         const nativeRows = new Map(page.items.map(function byID(row) {
           return [row.info.id, row] as const;
         }));
-        owner.prompt = prompt;
-        owner.promptReady = true;
-        if (metadata?.questionTurns?.length) {
-          (owner.questionWatch ??= new QuestionTurnWatch()).seed(
-            prompt?.id,
-            metadata.questionTurns,
-          );
+        if (!snapshot) {
+          owner.prompt = prompt;
+          owner.promptReady = true;
+          if (metadata?.questionTurns?.length) {
+            (owner.questionWatch ??= new QuestionTurnWatch()).seed(
+              prompt?.id,
+              metadata.questionTurns,
+            );
+          }
+          this.#next(id, owner, page.next);
         }
-        this.#next(id, owner, page.next);
         return {
           items: items.map(function facts(message) {
             const raw = nativeRows.get(message.id);
