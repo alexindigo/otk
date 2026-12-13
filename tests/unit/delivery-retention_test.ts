@@ -31,6 +31,9 @@ test("V2 inventory resyncs keep durable delivery; only the store can change it",
     serviceFile,
     index,
   );
+  // Match OpenCode's native journal mode while the reader and fixture writer
+  // access the same database independently.
+  db.exec("PRAGMA journal_mode=WAL");
   db.exec(`
     CREATE TABLE event(id TEXT PRIMARY KEY, aggregate_id TEXT, seq INTEGER,
       type TEXT, created INTEGER, data TEXT);
