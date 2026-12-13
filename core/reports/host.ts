@@ -10,10 +10,12 @@ import type {
   PromptReceipt as ContractReceipt,
   PromptSendInput,
   ProviderModelsResult,
+  ReaderReadInput,
   Registration,
   ReportPort,
   SessionFact,
   SessionID,
+  SessionIdentitiesInput,
   SessionModelsResult,
   Settings,
   Storage,
@@ -42,7 +44,10 @@ import {
   type PromptInput,
   type PromptReceipt,
 } from "@otk/protocol";
-import { ReaderGenerations } from "../digest/reader-generations.ts";
+import {
+  ReaderGenerations,
+  type ReaderReadResult,
+} from "../digest/reader-generations.ts";
 import {
   createReportBridge,
   messageFactToMessage,
@@ -111,6 +116,10 @@ export interface ContractHostOptions {
       "scope" | "release" | "hydrate"
     >
     & {
+      readMember?(
+        input: ReaderReadInput,
+        signal: AbortSignal,
+      ): Promise<ReaderReadResult>;
       readerStatus?(ready: boolean, replace?: boolean): void;
     };
   bridgeDeps: Pick<
@@ -579,9 +588,12 @@ export function hostContractAdapter(
     context: Call,
     fallback: () => Promise<T>,
   ): Promise<T> {
-    const active = reader;
-    if (!active) return await fallback();
-    const result = await active.read({ member, input }, context.signal);
+    const request = { member, input };
+    const pending = reader
+      ? reader.read(request, context.signal)
+      : options.digest?.readMember?.(request, context.signal);
+    if (!pending) return await fallback();
+    const result = await pending;
     return result.served ? result.value as T : await fallback();
   }
 
@@ -926,11 +938,17 @@ export function hostContractAdapter(
       return omitUndefined(publication.replay.since(id, position));
     },
     async identities(ids, signal) {
-      const result = await contractResult(
-        adapter.sessions.identities(
-          { ids: ids as readonly SessionID[] },
-          call(signal),
-        ),
+      const input: SessionIdentitiesInput = {
+        ids: ids as readonly SessionID[],
+      };
+      const context = call(signal);
+      const result = await read(
+        "sessions.identities",
+        input,
+        context,
+        function fallback() {
+          return contractResult(adapter.sessions.identities(input, context));
+        },
       );
       return result.items.map(sessionIdentity);
     },

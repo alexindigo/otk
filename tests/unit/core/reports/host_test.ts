@@ -6,6 +6,7 @@ import type {
   Call,
   CheckResult,
   MessageFact,
+  ReaderReadInput,
   ReportPort,
   SessionID,
 } from "@otk/contract";
@@ -21,9 +22,13 @@ import {
   OperationFailure,
   reduceMessage,
 } from "@otk/protocol";
+import type { ReaderReadResult } from "../../../../core/digest/reader-generations.ts";
 import { decideDelivery } from "../../../../core/features/prompt-ledger/scheduler.ts";
 import { IndexStore } from "../../../../core/index/store.ts";
-import { hostContractAdapter } from "../../../../core/reports/host.ts";
+import {
+  type ContractHostOptions,
+  hostContractAdapter,
+} from "../../../../core/reports/host.ts";
 import { reportedReads } from "../../../../core/reports/reads.ts";
 import { TranscriptPublication } from "../../../../core/transcript-publication.ts";
 
@@ -55,6 +60,7 @@ function fixture(
     message?: Adapter["messages"]["get"];
   },
   reader?: Parameters<typeof hostContractAdapter>[0]["reader"],
+  digest?: ContractHostOptions["digest"],
 ) {
   const calls: unknown[][] = [];
   const publication = new TranscriptPublication({
@@ -302,6 +308,7 @@ function fixture(
     sink,
     publication,
     reader,
+    digest,
     bridgeDeps: {
       recoveryPolicy: reads?.message
         ? { recoveryconcurrency: 1, recoverypending: 4 }
@@ -1708,6 +1715,103 @@ Deno.test("host uses the declared usage reader and falls back to the same contra
   assertEquals(inputs, [{ id, turnID: "fallback" }]);
   await f.harness.core.stop();
 });
+
+for (const managed of [false, true]) {
+  Deno.test(`host uses the identity reader before the adapter (managed: ${managed})`, async function testHostedIdentityReader() {
+    const failure = new Error("Identity source unavailable");
+    let response: ReaderReadResult | Error = {
+      served: true,
+      value: {
+        items: [{
+          id: child,
+          workspace: { ...workspace, path: "/worker" },
+          parentID: id,
+        }],
+      },
+    };
+    function readMember(input: ReaderReadInput): Promise<ReaderReadResult> {
+      assertEquals(input, {
+        member: "sessions.identities",
+        input: { ids: [id, child] },
+      });
+      return response instanceof Error
+        ? Promise.reject(response)
+        : Promise.resolve(response);
+    }
+    const { harness, calls, sink } = fixture(
+      undefined,
+      true,
+      environment,
+      {
+        "index.background": {
+          reads: ["sessions.identities"],
+          setup() {
+            return Promise.resolve({ setup: {} });
+          },
+        },
+      },
+      undefined,
+      undefined,
+      undefined,
+      managed ? undefined : {
+        spawn() {
+          return {
+            read: readMember,
+            close() {
+              return Promise.resolve();
+            },
+            terminate() {
+              throw new Error("Cooperative reader must join");
+            },
+          };
+        },
+        report() {},
+      },
+      managed
+        ? {
+          readMember,
+          scope() {},
+          release() {},
+          hydrate() {
+            return Promise.resolve();
+          },
+        }
+        : undefined,
+    );
+    const { core } = harness;
+    const { signal } = new AbortController();
+    function fallbackCalls() {
+      return calls.filter(([name]) => name === "identities");
+    }
+    await core.start(sink);
+    try {
+      assertEquals(await core.identities([id, child], signal), [
+        { id: child, directory: "/worker", parentID: id },
+      ]);
+      assertEquals(fallbackCalls(), []);
+
+      response = { served: false };
+      assertEquals(await core.identities([id, child], signal), [
+        { id, directory: "/work" },
+        { id: child, directory: "", parentID: id },
+      ]);
+      assertEquals(fallbackCalls(), [[
+        "identities",
+        { ids: [id, child] },
+        signal,
+      ]]);
+
+      response = failure;
+      assert(
+        await assertRejects(() => core.identities([id, child], signal)) ===
+          failure,
+      );
+      assertEquals(fallbackCalls().length, 1);
+    } finally {
+      await core.stop();
+    }
+  });
+}
 
 Deno.test("contract hosting: deferred directory catalog publishes changed results and releases the watch", async function testHostedDirectoryCatalog() {
   const inputs: unknown[] = [];

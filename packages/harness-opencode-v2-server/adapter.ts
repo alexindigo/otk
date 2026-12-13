@@ -745,13 +745,6 @@ export class OpencodeV2ServerAdapter implements Adapter {
 
   async #readIdentities(keys: readonly string[], signal?: AbortSignal) {
     keys.forEach(ids.decode);
-    if (this.digest) {
-      return await this.digest.read("identity.batch", { ids: [...keys] }, {
-        owner: `identity:${crypto.randomUUID()}`,
-        priority: "user",
-        signal,
-      });
-    }
     const result = [];
     for (const key of new Set(keys)) {
       try {

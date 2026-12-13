@@ -23,7 +23,15 @@ import type {
 import type { SectionObserver } from "../diagnostics.ts";
 import { joinReaderWorker } from "./reader-join.ts";
 import { prepareReaderSetup } from "./reader-setup.ts";
-import type { BackgroundIndexCapability, Storage } from "@otk/contract";
+import type {
+  BackgroundIndexCapability,
+  ReaderReadInput,
+  SessionID,
+  SessionIdentitiesInput,
+  SessionIdentitiesResult,
+  Storage,
+} from "@otk/contract";
+import type { ReaderReadResult } from "./reader-generations.ts";
 import { openInstanceStorage } from "./reader-storage.ts";
 
 export interface DigestBridgeOptions {
@@ -790,6 +798,36 @@ export class DigestBridge implements DigestPort {
       (message) =>
         message.t === "retained.list" ? { value: message.items } : undefined,
     );
+  }
+  async readMember(
+    { member, input }: ReaderReadInput,
+    signal: AbortSignal,
+  ): Promise<ReaderReadResult> {
+    if (
+      !this.options.managedReader || member !== "sessions.identities" ||
+      !this.options.background?.reads?.includes(member)
+    ) return { served: false };
+
+    const { ids } = input as SessionIdentitiesInput;
+    const rows = await this.read("identity.batch", { ids: [...ids] }, {
+      owner: `identity:${crypto.randomUUID()}`,
+      priority: "user",
+      signal,
+    });
+    // Only V2 serves this member in the managed worker. Its native identity
+    // facts carry just a directory workspace and an optional qualified parent.
+    const value: SessionIdentitiesResult = {
+      items: rows.map(function identityFact({ id, directory, parentID }) {
+        return {
+          id: id as SessionID,
+          workspace: { kind: "directory", path: directory },
+          ...(parentID === undefined
+            ? {}
+            : { parentID: parentID as SessionID }),
+        };
+      }),
+    };
+    return { served: true, value };
   }
   async read<K extends keyof ProviderReadKinds>(
     kind: K,
