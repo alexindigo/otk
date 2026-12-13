@@ -173,14 +173,21 @@ export class StreamBuffers {
       replacement ? "replace" : "appendable",
     );
   }
-  /** Release a complete acquired point without granting append authority. */
+  /** Install a complete acquired point without granting append authority. */
   replaceFullPoint(
     sessionID: string,
     messageID: string,
     part: StreamingPart,
     text: string,
+    releaseTail = true,
   ): void {
-    this.#upsert(sessionID, messageID, part, text, "full-point");
+    this.#upsert(
+      sessionID,
+      messageID,
+      part,
+      text,
+      releaseTail ? "full-point" : "replace",
+    );
   }
   #upsert(
     sessionID: string,

@@ -533,7 +533,11 @@ Deno.test("Hosted failed keyed repair stays unavailable on normal page reads unt
   };
   const repaired: MessageFact = {
     ...prefix,
-    parts: [...prefix.parts, { id: "missing", kind: "text", text: "repaired" }],
+    parts: [...prefix.parts, {
+      id: "missing",
+      kind: "text",
+      text: "repaired line\nunfinished tail",
+    }],
   };
   const first = Promise.withResolvers<{ message: MessageFact }>();
   const retry = Promise.withResolvers<{ message: MessageFact }>();
@@ -541,6 +545,7 @@ Deno.test("Hosted failed keyed repair stays unavailable on normal page reads unt
   const ready = Promise.withResolvers<void>();
   const keys: { id: SessionID; messageID: string }[] = [];
   let replacement: Message | undefined;
+  let settled: Extract<ContentOp, { op: "part.upsert" }> | undefined;
   const { harness, sink, reporter, liveStream, calls } = fixture(
     undefined,
     true,
@@ -564,6 +569,7 @@ Deno.test("Hosted failed keyed repair stays unavailable on normal page reads unt
       sink.content(sessionID, op, clock);
       if (sessionID !== id) return;
       if (op.op === "message.upsert") replacement = op.message;
+      if (op.op === "part.upsert" && op.part.id === "missing") settled = op;
       if (op.op !== "stream.recovery") return;
       if (op.state === "unavailable") unavailable.resolve();
       if (op.state === "ready") ready.resolve();
@@ -614,7 +620,8 @@ Deno.test("Hosted failed keyed repair stays unavailable on normal page reads unt
       }),
       ["prefix", "missing"],
     );
-    assert(JSON.stringify(replacement).includes("repaired"));
+    assert(JSON.stringify(replacement).includes("repaired line"));
+    assert(!JSON.stringify(replacement).includes("unfinished tail"));
     assertEquals((await core.listMessages(id, {})).recovering, []);
     assertEquals(keys, [key, key]);
     assertEquals(
@@ -623,6 +630,11 @@ Deno.test("Hosted failed keyed repair stays unavailable on normal page reads unt
       }).length,
       5,
     );
+    reporter.transcript({
+      ...scope,
+      ended: [{ message: prefix.id, part: "missing" }],
+    });
+    assert(JSON.stringify(settled).includes("unfinished tail"));
   } finally {
     first.resolve({ message: repaired });
     retry.resolve({ message: repaired });
