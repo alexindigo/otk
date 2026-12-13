@@ -48,6 +48,7 @@ import { sessionFactToMetadata } from "../reports/bridge.ts";
 import {
   providerReaderMembers,
   readProviderMember,
+  readProviderUsage,
 } from "./provider-reader.ts";
 import {
   currentInstanceInventory,
@@ -303,6 +304,15 @@ async function publishRead<K extends keyof ProviderReadKinds>(
     );
     current = next;
   }
+}
+
+function readTurnUsage(id: string, turnID: string, signal: AbortSignal) {
+  const turn = execution.getStore()!.turn;
+  return readProviderUsage(id, turnID, function read(input) {
+    return contractReader!.read(input, signal, turn);
+  }, function revision() {
+    return store!.summary([id])[0]?.revision ?? 0;
+  });
 }
 function publish(value: DigestPublication): Promise<void> {
   return publishAll([value]);
@@ -922,7 +932,7 @@ async function start(
     scheduler.register({
       identity: sink.identity,
       catalog: (signal) => selectedSink.catalog(signal),
-      detail: (id, turnID, signal) => selectedSink.detail(id, turnID, signal),
+      detail: readTurnUsage,
       close: () =>
         contractReader!.close({ signal: new AbortController().signal }),
       step: (job, budget, signal, turn) =>
@@ -1646,7 +1656,7 @@ function handle(message: ToWorker): void {
                   metadata,
                 });
               } else if (message.t === "detail") {
-                const detail = await sink!.detail(
+                const detail = await readTurnUsage(
                   message.sessionID,
                   message.turnID,
                   signal,

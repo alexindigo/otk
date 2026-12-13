@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
 import type { ReaderHost } from "@otk/contract";
+import { type TurnTiming, UsageLedger } from "@otk/protocol";
 import {
   createProviderReader,
+  providerReaderMembers,
   readProviderMember,
+  readProviderUsage,
 } from "../../../core/digest/provider-reader.ts";
 
 Deno.test("provider scans report bounded session facts and positive delivery evidence", async function testScan() {
@@ -68,6 +71,9 @@ Deno.test("provider scans report bounded session facts and positive delivery evi
     close() {
       closed = true;
     },
+    detail() {
+      throw new Error("Not a detail read");
+    },
     readers: {},
   });
   const reader = make({ setup: {}, host });
@@ -85,6 +91,86 @@ Deno.test("provider scans report bounded session facts and positive delivery evi
   assertEquals(changes, [{ reason: "native source replaced" }]);
   await reader.close({}, { signal });
   assertEquals(closed, true);
+});
+
+Deno.test("usage.get round-trips turn-wide timing separately from call timing", async function testUsageRead() {
+  const id = "test-usage", turnID = "turn";
+  const { signal } = new AbortController();
+  const ledger = new UsageLedger(id, [{
+    id: "model-call",
+    turnID,
+    model: { provider: "p", model: "m" },
+    cost: null,
+    completed: true,
+    time: { start: 10, end: 20 },
+    timing: { state: "known", start: 10, end: 20, workingMs: 6 },
+    tokens: {
+      input: 3,
+      output: null,
+      reasoning: null,
+      cache: { read: 0, write: 0 },
+    },
+    tools: [{ id: "tool", name: "read", summary: "test label" }],
+  }], "reported");
+  const snapshot = ledger.detail(turnID, 14);
+  const reader = createProviderReader({
+    discover() {
+      throw new Error("Not a scan");
+    },
+    detail(session, turn, owned) {
+      assertEquals([session, turn, owned], [id, turnID, signal]);
+      return Promise.resolve(snapshot);
+    },
+    close() {},
+    readers: {},
+  })({ setup: {}, host: {} as ReaderHost });
+  assertEquals(providerReaderMembers.includes("usage.get"), true);
+  for (
+    const timing of [
+      undefined,
+      { state: "known", start: 9, end: 22, workingMs: 8 },
+      { state: "active", start: 9, workingMs: 8 },
+      {
+        state: "unknown",
+        start: 9,
+        end: 22,
+        terminal: true,
+        reason: "migration",
+        explanation: "Native clock lost",
+      },
+    ] satisfies (TurnTiming | undefined)[]
+  ) {
+    if (timing) snapshot.summary.timing = timing;
+    const detail = await readProviderUsage(
+      id,
+      turnID,
+      async function read(input) {
+        assertEquals(input, { member: "usage.get", input: { id, turnID } });
+        const { turnID: _turnID, cost: _cost, ...fact } = snapshot.calls[0];
+        const value = await reader.read!(input, { signal });
+        assertEquals(value, {
+          calls: [fact],
+          aggregation: "reported",
+          ...(timing && { timing }),
+        });
+        return { served: true, value };
+      },
+      function revision() {
+        return snapshot.revision;
+      },
+    );
+    assertEquals(detail, snapshot);
+  }
+  await assertRejects(
+    () =>
+      readProviderUsage(id, turnID, function unserved() {
+        return Promise.resolve({ served: false });
+      }, function revision() {
+        return 0;
+      }),
+    Error,
+    "Reader did not serve declared member",
+  );
 });
 
 Deno.test("legacy chunks consume the matching A10 attachment result", async function testAttachment() {
