@@ -57,5 +57,4 @@ export {
 export { mapTool } from "./map-tools.ts";
 export { mapPromptParts } from "./prompt.ts";
 export { mapQuestion } from "./questions.ts";
-export { TaskProgress } from "./tasks.ts";
 export type * from "./types.ts";
