@@ -327,6 +327,19 @@ test("OC2A4 shell stays non-LLM; commands prepare inputs before checkpointed sel
   const fake = new FakeLlm(),
     native = await OpencodeV2Test.start(fake, {
       config: {
+        providers: {
+          fake: {
+            package: "aisdk:@ai-sdk/openai-compatible",
+            settings: {
+              baseURL: `http://127.0.0.1:${fake.port}/v1`,
+              apiKey: "x",
+            },
+            models: {
+              scripted: { name: "scripted" },
+              alternate: { name: "alternate" },
+            },
+          },
+        },
         commands: {
           fixture: {
             template: "command $ARGUMENTS",
@@ -335,8 +348,13 @@ test("OC2A4 shell stays non-LLM; commands prepare inputs before checkpointed sel
         },
       },
     });
-  const target = await native.createSession(),
-    { value } = await adapter(native),
+  const target = await native.createSession();
+  // A4 checkpoints real switches, not an already applied selection.
+  await native.api.session.switchModel({
+    sessionID: target.nativeID,
+    model: { providerID: "fake", id: "alternate" },
+  });
+  const { value } = await adapter(native),
     op = operation();
   const shellMessageID = ascendingID("msg");
   const shellInput = {
