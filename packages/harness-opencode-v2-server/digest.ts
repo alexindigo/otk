@@ -228,7 +228,6 @@ export class OpencodeV2DigestSink implements DigestSink {
           if (!client) throw new Error("V2 worker is not connected");
           return apiImageAttachment(
             new Messages(() => client),
-            client.service.version,
             input,
             config.attachments.maxbytes,
             signal,

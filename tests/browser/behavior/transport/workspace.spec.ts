@@ -36,7 +36,9 @@ isolatedTest("transport.workspace-projects", {
       title: "Root session",
     },
   );
-  if (info.project.name === "oc-2.2.6") expect(root.projectID).toBe("global");
+  if (info.project.name.startsWith("oc-2.")) {
+    expect(root.projectID).toBe("global");
+  }
   const child = await state.native<{ id: string }>("/session", "POST", {
     title: "Child session",
     parentID: root.id,
@@ -275,7 +277,7 @@ isolatedTest.describe("native stream recovery", () => {
     await expect(page.locator(".otk-text pre")).toHaveCount(0);
     await expect(page.locator(".otk-server-status[data-connection=local]"))
       .toHaveAttribute("aria-label", /agent service reconnecting/, {
-        timeout: info.project.name === "oc-2.2.6" ? 55_000 : 10_000,
+        timeout: info.project.name.startsWith("oc-2.") ? 55_000 : 10_000,
       });
     expect(
       frames.received.slice(beforeFreeze).some((frame) =>

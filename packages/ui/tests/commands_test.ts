@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertExists, assertStrictEquals } from "@std/assert";
 import {
   CommandHub,
   createDirectoryCatalogs,
+  createSessionRename,
   type DirectoryCatalogLease,
   effectiveSelection,
   emptyDraft,
@@ -12,6 +13,7 @@ import {
   PromptRegistry,
 } from "../registries/prompt.ts";
 import { registerSlashPrompt } from "../features/prompt/slash.ts";
+import { registerSessionActionCommands } from "../shell/commands/session-actions.ts";
 import {
   type CatalogPublication,
   type CommandOption,
@@ -467,6 +469,128 @@ Deno.test("superseded slash catalog failures do not reach the current command or
   } finally {
     consumer.stop();
   }
+});
+
+Deno.test("typed session slash guards survive live catalog refresh", async (t) => {
+  const commands = new CommandHub(), prompt = new PromptRegistry();
+  const releases: (() => void)[] = [];
+  const target = {
+    sidecarId: "host",
+    sessionID: "source",
+    directory: "/p",
+    title: "Source",
+  };
+  const confirmations: unknown[] = [],
+    sent: unknown[] = [],
+    errors: string[] = [];
+  const releaseActions = registerSessionActionCommands(commands, {
+    available: () => true,
+    current: () => target,
+    rename: createSessionRename({ rename: () => Promise.resolve() }),
+    working: () => false,
+    helpers: () => 0,
+    remove: () => Promise.resolve(true),
+    confirmFork: (target, through) => {
+      confirmations.push([target, through]);
+      return Promise.resolve();
+    },
+  });
+  const native = (name: string): CommandOption => ({
+    name,
+    source: "server",
+    aliases: [],
+    priority: 20,
+  });
+  const probe = { ...native("probe"), description: "Export fixture data" };
+  const catalog = commandCatalog([probe]);
+  const owner = createDirectoryCatalogs({
+    watch: () => ({ result: Promise.resolve(catalog), release() {} }),
+    demand: () => Promise.resolve(),
+    refresh: () => Promise.resolve(),
+    codecs: createCatalogCodecs(),
+  });
+  const lease = owner.acquire(catalog.directory);
+  let draft = emptyDraft();
+  const change: PromptContext["change"] = (update) =>
+    draft = typeof update === "function" ? update(draft) : update;
+  registerSlashPrompt(prompt);
+  const slash = prompt.create({
+    commands,
+    directoryCatalog: lease,
+    own: (release: () => void) => releases.push(release),
+    mount: immediateMount(releases),
+    active: () => true,
+    supports: () => true,
+    props: {
+      connected: true,
+      get value() {
+        return draft;
+      },
+    },
+    change,
+    settleDraft: change,
+    send: (input: unknown) => {
+      sent.push(input);
+      return Promise.resolve({ kind: "accepted", messageID: "msg_fixture" });
+    },
+    fail: (error: unknown) => errors.push(String(error)),
+  } as unknown as PromptContext)[0];
+  const options = async (query: string) =>
+    (await slash.source!.options({ start: 0, end: query.length + 1, query }))
+      .map((option) => option.label);
+  const invoke = async (input: string) => {
+    const typed = draft = { ...emptyDraft(), input, agent: "review" };
+    const run = slash.localCommand!(typed);
+    assertExists(run, `${input} must be handled locally`);
+    await run();
+    return typed;
+  };
+  try {
+    await lease.ready();
+    assertEquals(await options("probe"), ["/probe"]);
+    for (const phase of ["unrelated catalog", "refreshed catalog"]) {
+      if (phase === "refreshed catalog") {
+        owner.receive({
+          t: "catalog.snapshot",
+          catalog: commandCatalog(
+            [probe, native("fork"), native("export")],
+            catalog.generation,
+            1,
+          ),
+        });
+        assertEquals(commands.has("server.command:fork"), true);
+        assertEquals(commands.has("server.command:export"), true);
+      }
+      await t.step(`${phase}: /fork confirms the current session`, async () => {
+        confirmations.length = 0;
+        errors.length = 0;
+        await invoke("/fork");
+        assertEquals(confirmations, [[target, undefined]]);
+        assertEquals(errors, []);
+        assertEquals(await options("fork"), ["/fork"]);
+      });
+      await t.step(
+        `${phase}: /export refuses without a submission`,
+        async () => {
+          errors.length = 0;
+          const typed = await invoke("/export");
+          assertEquals(errors, [
+            "Error: Command unavailable: session.export: not supported yet",
+          ]);
+          assertStrictEquals(draft, typed);
+          assertEquals(sent, []);
+          assertEquals(await options("export"), []);
+        },
+      );
+    }
+  } finally {
+    releaseActions();
+    releases.forEach((release) => release());
+    lease.release();
+    owner.stop();
+  }
+  assertEquals(commands.has("session.fork"), false);
+  assertEquals(commands.has("session.export"), false);
 });
 
 Deno.test("palette native slash waits for composer readiness and sends the current projected selection", async () => {

@@ -295,7 +295,7 @@ test("composer.ledger-events-preserve-other-rendered-records", {
   );
   await state.release(childWork.gate);
   await settledNativeReply(state, helper, helperAnswer);
-  const v2 = state.controller.info!.version === "2.2.6";
+  const v2 = state.controller.info!.version.startsWith("2.");
   if (v2) {
     await state.native(`/session/${id}/synthetic`, "POST", {
       text: "Helper completion: no source boundary violations.",

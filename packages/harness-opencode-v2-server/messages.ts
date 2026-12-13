@@ -46,6 +46,7 @@ const nativeSessionEvents = new Set([
   "inbox.cancelled",
   "inbox.delivery.changed",
   "step.started",
+  "step.first-token",
   "step.streamed",
   "step.ended",
   "step.failed",
@@ -211,7 +212,18 @@ export class Messages {
   /** Capability absence belongs to one endpoint generation, not one page. */
   #unsupportedInbox = new WeakMap<V2Client, OperationFailure>();
   #inboxProbe = new WeakMap<V2Client, Promise<void>>();
+  #anchoredPaging = new WeakMap<V2Client, boolean>();
   constructor(readonly client: () => V2Client) {}
+  async supportsAnchoredPaging(
+    id: string,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const client = this.client();
+    const known = this.#anchoredPaging.get(client);
+    if (known !== undefined) return known;
+    await this.page(id, 1, undefined, signal);
+    return this.#anchoredPaging.get(client) ?? false;
+  }
   async inbox(
     id: string,
     signal: AbortSignal,
@@ -314,7 +326,8 @@ export class Messages {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > SCAN_ROWS) {
       throw new RangeError("Invalid message page size");
     }
-    const result = await this.client().read(
+    const client = this.client();
+    const result = await client.read(
       (api) =>
         api.message.list({
           sessionID: ids.decode(id),
@@ -325,6 +338,15 @@ export class Messages {
       signal,
       "bulk",
     );
+    // Only synthesize anchored cursors when a real first page exhibits the
+    // stock dialect. Otherwise keep following the server's opaque tokens.
+    const last = result.data.at(-1);
+    if (!cursor && last && result.cursor.next) {
+      this.#anchoredPaging.set(
+        client,
+        result.cursor.next === nativeCursor(last.id),
+      );
+    }
     return {
       items: [...result.data].reverse(),
       next: result.data.length === limit

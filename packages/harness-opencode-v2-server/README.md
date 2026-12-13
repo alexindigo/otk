@@ -1,8 +1,10 @@
 # @otk/harness-opencode-v2-server
 
 Local, read-only discovery of the stock opencode V2 background service. The
-Promise client is pinned to 2.2.6. This package never starts/stops the service,
-signals its process, or writes its database. Native session IDs use `opcv2-`.
+Promise client is pinned to 2.5.1. The adapter supports the OpenCode 2.x API
+line and uses the running server's observed capabilities. This package never
+starts/stops the service, signals its process, or writes its database. Native
+session IDs use `opcv2-`.
 
 `discoverV2(file)` preserves missing, unreadable/malformed, stale identity,
 unreachable, incompatible JSON and authentication failures before calling

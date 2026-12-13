@@ -117,7 +117,7 @@ test("attention.question-answer-survives-session-switch", {
     await expect(dock.getByRole("button", { name: "Send answer", exact: true }))
       .toBeDisabled();
     await expect(page.getByText(/^Sending answer(?:\.\.\.)?$/)).toHaveCount(1);
-    if (info.project.name === "oc-2.2.6") {
+    if (info.project.name.startsWith("oc-2.")) {
       for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
         await state.product("prefs.set", { key: "theme", value: theme });
         await expect(page.locator("html")).toHaveAttribute(

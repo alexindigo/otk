@@ -17,7 +17,7 @@ test("composer.interrupted-prompt-does-not-block-later-input", {
     "POST",
     { title: "Interrupted prompt custody" },
   );
-  const v2 = state.controller.info!.version === "2.2.6";
+  const v2 = state.controller.info!.version.startsWith("2.");
   const frames = await wire(page);
   await openSession(state, page, sessionID);
   function holdHandoff(action: "hold" | "release") {

@@ -86,69 +86,69 @@ jobs:
               shard: "2/2",
             }
           - {
-              id: base-2.2.6,
-              version: "2.2.6",
+              id: base-2.5.1,
+              version: "2.5.1",
               timeout: 60,
               tiers: "prepare,fmt,lint,check,unit,arch,no-product-hooks,reuse,collection,quarantine,migration",
             }
           - {
-              id: integration-2.2.6,
-              version: "2.2.6",
+              id: integration-2.5.1,
+              version: "2.5.1",
               migration_version: "1.19.3",
               timeout: 60,
               tiers: "prepare,integration",
             }
           - {
-              id: integration-scale-2.2.6,
-              version: "2.2.6",
+              id: integration-scale-2.5.1,
+              version: "2.5.1",
               timeout: 60,
               tiers: "prepare,integration-scale",
             }
           - {
-              id: browser-2.2.6-1of4,
-              version: "2.2.6",
+              id: browser-2.5.1-1of4,
+              version: "2.5.1",
               timeout: 60,
               tiers: "prepare,collection,browser",
               shard: "1/4",
             }
           - {
-              id: browser-2.2.6-2of4,
-              version: "2.2.6",
+              id: browser-2.5.1-2of4,
+              version: "2.5.1",
               timeout: 60,
               tiers: "prepare,collection,browser",
               shard: "2/4",
             }
           - {
-              id: browser-2.2.6-3of4,
-              version: "2.2.6",
+              id: browser-2.5.1-3of4,
+              version: "2.5.1",
               timeout: 60,
               tiers: "prepare,collection,browser",
               shard: "3/4",
             }
           - {
-              id: browser-2.2.6-4of4,
-              version: "2.2.6",
+              id: browser-2.5.1-4of4,
+              version: "2.5.1",
               timeout: 60,
               tiers: "prepare,collection,browser",
               shard: "4/4",
             }
           - {
-              id: browser-scale-2.2.6-1of2,
-              version: "2.2.6",
+              id: browser-scale-2.5.1-1of2,
+              version: "2.5.1",
               timeout: 120,
               tiers: "prepare,browser-scale",
               shard: "1/2",
             }
           - {
-              id: browser-scale-2.2.6-2of2,
-              version: "2.2.6",
+              id: browser-scale-2.5.1-2of2,
+              version: "2.5.1",
               timeout: 120,
               tiers: "prepare,browser-scale",
               shard: "2/2",
             }
           - {
-              id: themes-2.2.6,
-              version: "2.2.6",
+              id: themes-2.5.1,
+              version: "2.5.1",
               timeout: 60,
               tiers: "prepare,themes",
             }
@@ -156,7 +156,7 @@ jobs:
       DENO_DIR: ${{ github.workspace }}/.test-state/deno
       PLAYWRIGHT_BROWSERS_PATH: /opt/otk-test/ms-playwright
       OTK_TEST_VERSION: ${{ matrix.version }}
-      OTK_TEST_LANE: ${{ matrix.version == '2.2.6' && 'A' || 'C' }}
+      OTK_TEST_LANE: ${{ matrix.version == '2.5.1' && 'A' || 'C' }}
       OTK_TEST_OPENCODE: /opt/otk-test/opencode/${{ matrix.version }}/opencode
       OTK_TEST_PROVIDER_CACHE: /opt/otk-test/provider-cache/opencode-${{ matrix.version }}
       OTK_TEST_GUEST: gha-${{ matrix.id }}

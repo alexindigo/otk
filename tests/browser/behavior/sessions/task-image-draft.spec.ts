@@ -34,7 +34,6 @@ async function capture(page: Page, info: TestInfo, name: string) {
 async function seed(
   state: TestState,
   page: Page,
-  info: TestInfo,
   helper = false,
 ) {
   await page.setViewportSize({ width: 1280, height: 850 });
@@ -71,7 +70,7 @@ async function seed(
     .toString("base64");
   if (helper) {
     await state.product("prefs.set", { key: "expandDelegation", value: true });
-    const v2 = info.project.metadata.nativeVersion === "2.2.6";
+    const v2 = state.controller.info!.version.startsWith("2.");
     await state.controller.call("queueScript", {
       lease: state.lease.lease,
       chunks: [],
@@ -145,7 +144,7 @@ test.describe("without hover", () => {
     page,
   }, info) => {
     test.setTimeout(180_000);
-    await seed(isolatedState, page, info);
+    await seed(isolatedState, page);
     expect(await page.evaluate(() => matchMedia("(hover: none)").matches))
       .toBe(true);
     await expect(add(page)).not.toBeFocused();
@@ -161,7 +160,7 @@ test(
   options,
   async ({ isolatedState, page }, info) => {
     test.setTimeout(180_000);
-    await seed(isolatedState, page, info);
+    await seed(isolatedState, page);
     await page.mouse.move(0, 0);
     await expect(add(page)).toHaveCSS("opacity", "0");
     await open(page).focus();
@@ -194,7 +193,7 @@ test(
   options,
   async ({ isolatedState: state, page }, info) => {
     test.setTimeout(180_000);
-    const { visit, id } = await seed(state, page, info);
+    const { visit, id } = await seed(state, page);
     const second = await state.product("session.create", {
       directory: state.directory,
       title: "Selected draft",
@@ -247,9 +246,9 @@ test(
 test(
   "sessions.task-image-draft-duplicate",
   options,
-  async ({ isolatedState, page }, info) => {
+  async ({ isolatedState, page }) => {
     test.setTimeout(180_000);
-    await seed(isolatedState, page, info);
+    await seed(isolatedState, page);
     await add(page).focus();
     await page.keyboard.press("Enter");
     await expect(pills(page)).toHaveCount(1);
@@ -272,9 +271,9 @@ test(
 test(
   "sessions.task-image-draft-helper",
   options,
-  async ({ isolatedState: state, page }, info) => {
+  async ({ isolatedState: state, page }) => {
     test.setTimeout(180_000);
-    const { id } = await seed(state, page, info, true);
+    const { id } = await seed(state, page, true);
     const children = await state.product("session.children", { sessionID: id });
     expect(children.items).toHaveLength(1);
     await openWork(

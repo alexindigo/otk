@@ -90,13 +90,13 @@ Deno.test("CI missing shard fails by name", () => {
 });
 Deno.test("CI duplicate shard fails by name", () => {
   const { plans, receipts } = fixture();
-  receipts.find((receipt) => receipt.id === "browser-2.2.6-2of4")!.lanes[0]
+  receipts.find((receipt) => receipt.id === "browser-2.5.1-2of4")!.lanes[0]
     .results.at(-1)!.command = ["deno", "--shard=1/4"];
   const result = aggregate(plans, receipts);
   assertEquals(result.exit, 1);
   assert(
     result.errors.some((error) =>
-      error.includes("Missing or duplicate shard: 2.2.6:browser")
+      error.includes("Missing or duplicate shard: 2.5.1:browser")
     ),
   );
 });

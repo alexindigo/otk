@@ -87,7 +87,7 @@ async function captureStates(
   recall?: Locator,
 ) {
   if (
-    state.controller.info!.version !== "2.2.6" && !recall &&
+    !state.controller.info!.version.startsWith("2.") && !recall &&
     label !== "rejected"
   ) return;
   for (
@@ -146,7 +146,7 @@ test(
     page,
     context,
   }) => {
-    const v2 = state.controller.info!.version === "2.2.6";
+    const v2 = state.controller.info!.version.startsWith("2.");
     const { id } = await state.native<{ id: string }>("/session", "POST", {
       title: "Menu over native admission",
     });
@@ -273,7 +273,7 @@ test(
     isolatedState: state,
     page,
   }) => {
-    const v2 = state.controller.info!.version === "2.2.6";
+    const v2 = state.controller.info!.version.startsWith("2.");
     const { id } = await state.native<{ id: string }>("/session", "POST", {
       title: "Human prompt admission under load",
     });
@@ -405,7 +405,7 @@ test(
     isolatedState: state,
     page,
   }) => {
-    const v2 = state.controller.info!.version === "2.2.6";
+    const v2 = state.controller.info!.version.startsWith("2.");
     const { id } = await state.native<{ id: string }>("/session", "POST", {
       title: "Recall until native start",
     });
@@ -948,7 +948,7 @@ test(
     }, { checkpoint, origin: state.url });
 
     expect(await nativeUsers()).toEqual([deliveredID]);
-    if (state.controller.info!.version === "2.2.6") {
+    if (state.controller.info!.version.startsWith("2.")) {
       expect(await state.native(`/session/${id}/inbox`)).toEqual([]);
     }
     frames.hold((frame, request) =>
@@ -1302,7 +1302,7 @@ test.describe("V2 native delivery options", () => {
     isolatedState: state,
     page,
   }) => {
-    const v2 = state.controller.info!.version === "2.2.6";
+    const v2 = state.controller.info!.version.startsWith("2.");
     const { id } = await state.native<{ id: string }>("/session", "POST", {
       title: "Queued selection change",
     });
@@ -1398,7 +1398,7 @@ test(
     isolatedState: state,
     page,
   }) => {
-    const v2 = state.controller.info!.version === "2.2.6";
+    const v2 = state.controller.info!.version.startsWith("2.");
     const { id } = await state.native<{ id: string }>("/session", "POST", {
       title: "Steer through a held tool continuation",
     });

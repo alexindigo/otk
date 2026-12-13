@@ -89,7 +89,7 @@ export function helperModelFixture(
   const template = "dev-agents", label = "Dev agents";
   const programContainers = new ProgramContainerRuntime(
     template,
-    [{ name: template, label, opencode: "2.2.6", network: "host", mounts: [] }],
+    [{ name: template, label, opencode: "2.5.1", network: "host", mounts: [] }],
     undefined,
     () => Promise.reject(new Error("Helper scene uses a pre-existing profile")),
   );

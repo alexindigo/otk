@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { isOpencodeV2Version } from "./native-compatibility.ts";
 import { projectEditor } from "./project-edit.ts";
 import { V2Providers } from "./providers.ts";
 import type { ClaudeExternalRuntime } from "./claude-external.ts";
@@ -146,16 +147,22 @@ export class OpencodeV2ServerAdapter implements Harness {
       ? reads as DigestPort
       : undefined;
     this.#version = initial?.version ?? "";
+    let diagnosed: string | undefined;
     this.stream = new V2Stream(
       {
         admission: (signal, lane) =>
           digest?.admission?.(signal, lane) ?? Promise.resolve(() => {}),
         discover: async (signal) => {
           const service = await discoverV2(config.serviceFile, signal);
-          if (service.version !== "2.2.6") {
+          const identity =
+            `${service.endpoint.url}\n${service.pid}\n${service.version}`;
+          if (!isOpencodeV2Version(service.version) && diagnosed !== identity) {
+            diagnosed = identity;
             diagnostic(
               new Error(
-                `Opencode ${service.version} is untested; qualified V2 version is 2.2.6.`,
+                service.version
+                  ? `OpenCode ${service.version} is outside the 2.x API line; trying the V2 adapter.`
+                  : "OpenCode did not report a version; trying the V2 adapter.",
               ),
             );
           }
