@@ -15,8 +15,9 @@ Deno.test("bootstrap reads only retained terminal IDs and discards results after
   const bridge = createReportBridge({
     sink: {
       index,
-      retainedSessions: [other],
-      retainedTerminalSessions: [retained],
+      retainedSessions: [other, retained],
+      retainedTerminalSessions: (candidates) =>
+        candidates.filter((id) => id === retained),
       indexUpsert: index.upsertMetadata.bind(index),
       indexReset: index.resetMetadata.bind(index),
       indexRemove: index.remove.bind(index),

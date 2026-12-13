@@ -1449,8 +1449,11 @@ export function createReportBridge(
   }
   function restoreOutcomes(stream: Stream): void {
     if (!readOutcomes) return;
-    const ids = (sink.retainedTerminalSessions ?? sink.retainedSessions ??
-      []) as readonly SessionID[];
+    const retained = sink.retainedSessions ?? [];
+    const ids =
+      (sink.retainedTerminalSessions
+        ? sink.retainedTerminalSessions(retained)
+        : retained) as readonly SessionID[];
     if (!ids.length) return;
     const requested = new Set(ids);
     const signal = stream.life.signal;

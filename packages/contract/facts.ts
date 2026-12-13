@@ -269,7 +269,6 @@ export interface PartFact {
   failure?: ContractFailure;
   publicFailure?: PublicFailureFact;
   content?: boolean;
-  publicFailure?: PublicFailureFact;
   revision?: string;
   ext?: FactExtension;
 }

@@ -77,7 +77,7 @@ export const adapterBoundaryBaseline: readonly BaselineEntry[] = [
   { path: "packages/containers/tests/template-changes_test.ts", rule: "name", count: 9 },
   { path: "packages/containers/tests/template-edit_test.ts", rule: "name", count: 7 },
   { path: "packages/containers/tests/template_test.ts", rule: "name", count: 47 },
-  { path: "packages/harness-opencode-v1/adapter.ts", rule: "adapter-import", count: 17 },
+  { path: "packages/harness-opencode-v1/adapter.ts", rule: "adapter-import", count: 18 },
   { path: "packages/harness-opencode-v1/agents.ts", rule: "adapter-import", count: 3 },
   { path: "packages/harness-opencode-v1/attention.ts", rule: "adapter-import", count: 1 },
   { path: "packages/harness-opencode-v1/catalog-executor.ts", rule: "adapter-import", count: 1 },

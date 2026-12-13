@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import { fromFileUrl, join } from "@std/path";
+import { nativeAdapterEnv } from "../../support/config.ts";
 import { bounded, resources, tempDir, test } from "../../support/resources.ts";
 
 test("the OTK process refuses the same state and its lock is released after a crash", async () => {
@@ -33,6 +34,7 @@ test("the OTK process refuses the same state and its lock is released after a cr
       ],
       clearEnv: true,
       env: {
+        ...nativeAdapterEnv,
         HOME: root,
         XDG_CONFIG_HOME: join(root, "config"),
         XDG_STATE_HOME: join(root, "xdg-state"),

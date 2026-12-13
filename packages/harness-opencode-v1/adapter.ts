@@ -2770,8 +2770,9 @@ export class OpencodeV1Adapter implements Harness {
     for (
       const id of sink.retainedTerminalSessions?.(candidates) ?? candidates
     ) {
-      const parent = (this.#cache.row(id) ?? this.cfg.digestReadback?.hydrated(id))
-        ?.parentID;
+      const parent =
+        (this.#cache.row(id) ?? this.cfg.digestReadback?.hydrated(id))
+          ?.parentID;
       if (parent) this.#deliveries?.request(parent);
     }
   }
@@ -3485,6 +3486,12 @@ export class OpencodeV1Adapter implements Harness {
         }, event.payload.id);
         return;
       }
+      const origin = this.#retention.get(
+        sessionID,
+        `submission:${this.#failureTurns.get(sessionID)?.prompt}`,
+      )?.request?.origin as
+        | import("@otk/protocol").RequestOrigin
+        | undefined;
       const failure = {
         code: "native.execution",
         retry: "none" as const,
@@ -3496,12 +3503,7 @@ export class OpencodeV1Adapter implements Harness {
         facts: {
           ...this.client.failureFacts(error),
           actionLabel: "Running session",
-          origin: this.#retention.get(
-            sessionID,
-            `submission:${this.#failureTurns.get(sessionID)?.prompt}`,
-          )?.request?.origin as
-            | import("@otk/protocol").RequestOrigin
-            | undefined,
+          ...(origin ? { origin } : {}),
           target: { sessionID, label: entry?.title },
           outcome: "rejected" as const,
         },
@@ -3537,6 +3539,7 @@ export class OpencodeV1Adapter implements Harness {
       const reason = priorReason && nextReason?.includes(priorReason)
         ? priorReason
         : [...new Set([priorReason, nextReason].filter(Boolean))].join("\n");
+      const mergedOrigin = priorFailure?.facts?.origin ?? failure.facts.origin;
       const retained = requestFailureRecord(
         sessionID,
         {
@@ -3545,7 +3548,7 @@ export class OpencodeV1Adapter implements Harness {
           facts: {
             ...priorFailure?.facts,
             ...failure.facts,
-            origin: priorFailure?.facts?.origin ?? failure.facts.origin,
+            ...(mergedOrigin ? { origin: mergedOrigin } : {}),
             reason,
           },
         },
