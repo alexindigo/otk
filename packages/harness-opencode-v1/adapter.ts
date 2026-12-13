@@ -25,6 +25,7 @@ import type {
   SessionFact,
   SessionID,
   SessionReads,
+  SessionsLiveCapability,
   SessionsLiveInput,
   SessionsLiveOutcomesResult,
   SourceCapability,
@@ -77,6 +78,7 @@ import { V1RecordRetention } from "./record-retention.ts";
 import { requestFailureRecord } from "./request-failure.ts";
 import { SelectionIntents } from "./selection-intent.ts";
 import { messageOutput } from "./message-clock.ts";
+import { ReplyOutput } from "./reply-output.ts";
 import { mapPermission } from "./map.ts";
 import type {
   Envelope,
@@ -188,11 +190,42 @@ export class OpencodeV1Adapter implements Harness {
   version = "unknown";
   readonly client: Client;
   #sink!: Publication;
+  readonly #replyOutput = new ReplyOutput();
   #textReports = new NativeTextReports((session, facts) => {
     this.#sink?.transcript(session, facts);
   });
   #target!: HarnessSink;
   readonly #viewers = new Set<string>();
+  readonly #held = new Map<string, object>();
+  #cutLive?: (id: string, owner: object) => Promise<void>;
+  readonly live: SessionsLiveCapability = {
+    hold: async ({ ids: wanted }, { signal }) => {
+      signal.throwIfAborted();
+      for (const id of wanted) ids.decode(id);
+      const pending: Promise<void>[] = [];
+      for (const id of wanted) {
+        if (this.#held.has(id)) continue;
+        const owner = {};
+        this.#held.set(id, owner);
+        this.#viewers.add(id);
+        const cut = this.#cutLive?.(id, owner);
+        if (cut) pending.push(cut);
+      }
+      await Promise.all(pending);
+      signal.throwIfAborted();
+      return {};
+    },
+    release: ({ ids: released }, { signal }) => {
+      signal.throwIfAborted();
+      for (const id of released) ids.decode(id);
+      for (const id of released) {
+        if (!this.#held.delete(id)) continue;
+        this.#releaseView(id);
+      }
+      return Promise.resolve({});
+    },
+    outcomes: (input, call) => this.liveOutcomes(input, call),
+  };
   readonly #cache = new V1SessionCache();
   #stream?: StreamID;
   #permissions = new Map<string, PendingPermission>();
@@ -427,7 +460,20 @@ export class OpencodeV1Adapter implements Harness {
             part,
           });
         }
-        for (const raw of snapshot.parts) {
+        for (const point of snapshot.parts) {
+          const raw = !terminal && !isAssistantTerminal(message) &&
+              (point.type === "text" || point.type === "reasoning") &&
+              point.time?.start !== undefined && point.time.end === undefined
+            ? {
+              ...point,
+              text: this.#textReports.checkpoint(
+                session,
+                snapshot.info.id,
+                point.id,
+                point.text ?? "",
+              ),
+            }
+            : point;
           if (!parts.has(raw.id)) continue;
           const part = mapPart(raw);
           if (
@@ -528,8 +574,10 @@ export class OpencodeV1Adapter implements Harness {
       recovering: (id) => this.#recovery.snapshot(id),
       scopedRecovery: (id) => this.#recovery.scoped(id),
       reconciled: (id, messageID, partID) => {
-        if (partID === undefined) this.#recovery.message(messageID, id);
-        else this.#recovery.part(messageID, partID, id);
+        if (partID === undefined) {
+          this.#replyOutput.release(id, messageID);
+          this.#recovery.message(messageID, id);
+        } else this.#recovery.part(messageID, partID, id);
       },
       reader: this.#messages,
       policy: cfg.messages,
@@ -1525,6 +1573,10 @@ export class OpencodeV1Adapter implements Harness {
   #permissionInventories = new Map<string, number>();
   async #shutdown(): Promise<void> {
     this.#textReports.release();
+    this.#replyOutput.release();
+    this.#held.clear();
+    this.#cutLive = undefined;
+    this.#viewers.clear();
     await this.#deliveries?.stop();
     this.#deliveries = undefined;
     await this.#deliveryJoin?.stop();
@@ -1580,7 +1632,6 @@ export class OpencodeV1Adapter implements Harness {
   }
   #subscriptions(id: string, count: number, resumed = false): void {
     if (count) this.#viewers.add(id);
-    else this.#viewers.delete(id);
     this.publication.subscriptions(id, count);
     if (count && !resumed && !this.#stopped) {
       this.publication.checkpoint(
@@ -1589,16 +1640,20 @@ export class OpencodeV1Adapter implements Harness {
           this.#recovery.touch(sessionID, messageID, partID),
       );
     }
-    if (!count) this.#errors.release(id);
-    if (!count) this.#tasks.release(id);
-    if (!count) this.#colors.release(id);
-    if (!count) this.#reverts.delete(id);
-    if (!count) this.#recovery.release(id);
-    if (!count) this.#clocks.release(id);
-    if (!count) this.#records.release(ids.decode(id));
-    if (!count) this.#selectionIntents.release(ids.decode(id));
-    if (!count) this.#releaseRevert(id);
-    if (!count) this.#transcript.releaseView(id);
+    if (!count) this.#releaseView(id);
+  }
+  #releaseView(id: string): void {
+    this.#viewers.delete(id);
+    this.#errors.release(id);
+    this.#tasks.release(id);
+    this.#colors.release(id);
+    this.#reverts.delete(id);
+    this.#recovery.release(id);
+    this.#clocks.release(id);
+    this.#records.release(ids.decode(id));
+    this.#selectionIntents.release(ids.decode(id));
+    this.#releaseRevert(id);
+    this.#transcript.releaseView(id);
   }
   #directory(id: string): string | undefined {
     return this.#cache.row(id)?.directory;
@@ -1920,7 +1975,7 @@ export class OpencodeV1Adapter implements Harness {
   }
   #disconnect(controller: AbortController): void {
     if (this.#controller === controller && !controller.signal.aborted) {
-      this.#textReports.release();
+      this.#textReports.disconnect();
       this.publication.disconnect();
     }
     controller.abort();
@@ -1945,6 +2000,15 @@ export class OpencodeV1Adapter implements Harness {
         this.#watchdogTimers,
       );
       let chain = Promise.resolve(), bootstrapping = false, ready = false;
+      this.#cutLive = (id, owner) => {
+        // Before readiness the bootstrap cut owns all demands. Once ready,
+        // serialize a new hold with the same queue that owns native events.
+        if (!ready || !this.#current(controller)) return Promise.resolve();
+        const held = () => this.#held.get(id) === owner;
+        return chain = chain.then(() =>
+          this.#snapshotHeldTranscript(id, held, controller)
+        );
+      };
       let review: Promise<void> | undefined;
       const buffered: Envelope[] = [];
       let bufferedBytes = 0;
@@ -2054,6 +2118,7 @@ export class OpencodeV1Adapter implements Harness {
         await this.#tasks.stop();
         this.#recovery.release();
         this.#controller = undefined;
+        this.#cutLive = undefined;
       }
       if (signal.aborted) break;
       for (const entry of this.#cache.entries()) {
@@ -2087,59 +2152,101 @@ export class OpencodeV1Adapter implements Harness {
   }
   async #snapshotHeldTranscripts(controller: AbortController): Promise<void> {
     const terminalRetained = new Set(this.#target.retainedTerminalSessions);
+    const bootstrap = new Map(this.#held);
     for (const id of new Set(this.#target.retainedSessions ?? [])) {
       if (!this.#current(controller)) return;
       // Unseen terminal outcomes retain scalar evidence, not transcript bodies.
       if (terminalRetained.has(id) && !this.#viewers.has(id)) {
         continue;
       }
-      try {
-        const page = await this.#messages.page(
+      if (!bootstrap.has(id)) {
+        await this.#snapshotHeldTranscript(
           id,
-          MESSAGE_PAGE_SIZE,
-          undefined,
-          this.#directory(id),
-          controller.signal,
+          () => !!this.#target.retainedSessions?.includes(id),
+          controller,
         );
-        if (!this.#current(controller)) return;
-        if (!this.#target.retainedSessions?.includes(id)) continue;
-        const cutoff = this.#reverts.get(id);
-        const facts: MessageFact[] = [];
-        const open: Omit<TranscriptAppend, "offset">[] = [];
-        for (const row of page.items) {
-          const { info, parts } = row;
-          if (ids.encode(info.sessionID) !== id) {
-            throw new Error("Snapshot session identity mismatch");
-          }
-          if (cutoff && info.id >= cutoff) continue;
-          this.#records.seed(row);
-          const assistant = info.role === "assistant" && !info.summary;
-          facts.push(transcriptMessageFact(
-            mapMessage(info, parts),
-            parts,
-            assistant ? questionStep(info, partClocks(parts)) : undefined,
-          ));
-          if (!assistant || assistantSettled(info)) continue;
-          for (const part of parts) {
-            if (
-              (part.type === "text" || part.type === "reasoning") &&
-              !part.synthetic &&
-              part.time?.start !== undefined && part.time.end === undefined
-            ) {
-              open.push({
-                message: info.id,
-                part: part.id,
-                text: part.text ?? "",
+      }
+    }
+    // Iterate the live map: holds registered during an awaited cut must be
+    // included before buffered updates are applied.
+    for (const [id, owner] of this.#held) {
+      if (!this.#current(controller)) return;
+      await this.#snapshotHeldTranscript(
+        id,
+        () => this.#held.get(id) === owner,
+        controller,
+      );
+    }
+  }
+  async #snapshotHeldTranscript(
+    id: string,
+    held: () => boolean,
+    controller: AbortController,
+  ): Promise<void> {
+    if (!this.#current(controller) || !held()) return;
+    try {
+      const page = await this.#messages.page(
+        id,
+        MESSAGE_PAGE_SIZE,
+        undefined,
+        this.#directory(id),
+        controller.signal,
+      );
+      if (!this.#current(controller) || !held()) return;
+      const cutoff = this.#reverts.get(id);
+      const facts: MessageFact[] = [];
+      const open: (Omit<TranscriptAppend, "offset"> & { unaligned?: true })[] =
+        [];
+      for (const row of page.items) {
+        const { info, parts } = row;
+        if (ids.encode(info.sessionID) !== id) {
+          throw new Error("Snapshot session identity mismatch");
+        }
+        if (cutoff && info.id >= cutoff) continue;
+        this.#records.seed(row);
+        const assistant = info.role === "assistant" && !info.summary;
+        const fact = transcriptMessageFact(
+          mapMessage(info, parts),
+          parts,
+          assistant ? questionStep(info, partClocks(parts)) : undefined,
+        );
+        facts.push(fact);
+        if (!assistant || assistantSettled(info)) continue;
+        for (const part of parts) {
+          if (
+            (part.type === "text" || part.type === "reasoning") &&
+            !part.synthetic &&
+            part.time?.start !== undefined && part.time.end === undefined
+          ) {
+            // Stock V1 persists the empty start, but not the deltas. An empty
+            // pull therefore proves no alignment with this event connection.
+            const unaligned = !part.text;
+            const text = this.#textReports.checkpoint(
+              id,
+              info.id,
+              part.id,
+              part.text ?? "",
+            );
+            if (unaligned) {
+              const reported = fact.parts.find(function same(value) {
+                return value.id === part.id;
               });
+              if (reported) reported.text = text;
             }
+            open.push({
+              message: info.id,
+              part: part.id,
+              text,
+              ...(unaligned ? { unaligned: true as const } : {}),
+            });
           }
         }
-        this.#textReports.snapshot(id, { messages: facts }, open);
-      } catch (error) {
-        if (!this.#current(controller)) return;
-        // A failed page is not an empty cut. Keep this session suspended.
-        this.diagnostic("warn", "held transcript snapshot", error);
       }
+      this.#textReports.snapshot(id, { messages: facts }, open);
+    } catch (error) {
+      if (!this.#current(controller)) return;
+      // A failed page is not an empty cut. Keep this session suspended.
+      this.diagnostic("warn", "held transcript snapshot", error);
     }
   }
 
@@ -2722,6 +2829,7 @@ export class OpencodeV1Adapter implements Harness {
   #disposeSession(id: string): Promise<void> {
     const sink = this.#sink;
     this.#textReports.release(id);
+    this.#replyOutput.release(id);
     this.publication.sessionEnded(id, "deleted");
     this.#pendingPrompts.delete(id);
     this.#completionReads.delete(id);
@@ -2938,6 +3046,7 @@ export class OpencodeV1Adapter implements Harness {
     }
     if (type === "server.instance.disposed") {
       this.#textReports.release();
+      this.#replyOutput.release();
       this.publication.ownerLost();
       this.publication.release();
       this.#transcript.invalidate();
@@ -3459,6 +3568,7 @@ export class OpencodeV1Adapter implements Harness {
       type === "message.updated" && info?.role === "assistant" &&
       !assistantSettled(info)
     ) {
+      this.#replyOutput.open(sessionID, info.id);
       sink.activity(sessionID, {
         state: "busy",
         reply: info.id,
@@ -3468,7 +3578,7 @@ export class OpencodeV1Adapter implements Harness {
     const completedOutput =
       type === "message.updated" && info?.role === "assistant" &&
         assistantSettled(info)
-        ? this.publication.outputEnd(info.id)
+        ? this.#replyOutput.end(sessionID, info.id)
         : undefined;
     if (
       type === "message.updated" && info?.role === "assistant" &&
@@ -3480,6 +3590,7 @@ export class OpencodeV1Adapter implements Harness {
         at: info.time.completed,
       });
       this.#textReports.release(sessionID, info.id);
+      this.#replyOutput.release(sessionID, info.id);
     }
     if (
       type === "message.updated" && info?.role === "assistant" &&
@@ -3532,6 +3643,7 @@ export class OpencodeV1Adapter implements Harness {
     }
     if (type === "message.removed") {
       this.#textReports.release(sessionID, String(p.messageID));
+      this.#replyOutput.release(sessionID, String(p.messageID));
       this.#records.remove(ids.decode(sessionID), String(p.messageID));
       this.#clocks.release(sessionID, String(p.messageID));
       this.#selectionIntents.release(ids.decode(sessionID));
@@ -3539,6 +3651,11 @@ export class OpencodeV1Adapter implements Harness {
       this.publication.replyRemoved(sessionID, String(p.messageID));
     }
     if (type === "message.part.removed") {
+      this.#replyOutput.release(
+        sessionID,
+        String(p.messageID),
+        String(p.partID),
+      );
       this.#textReports.release(
         sessionID,
         String(p.messageID),
@@ -3573,11 +3690,20 @@ export class OpencodeV1Adapter implements Harness {
         ((raw.type === "text" || raw.type === "reasoning") &&
           raw.time?.start !== undefined)
       ) {
+        const observed = Date.now();
+        const end = raw.type === "tool" ? raw.state?.time?.end : raw.time?.end;
+        this.#replyOutput.observe(
+          sessionID,
+          raw.messageID,
+          raw.id,
+          observed,
+          end,
+        );
         this.publication.observeOutput(
           sessionID,
           raw.messageID,
-          Date.now(),
-          raw.type === "tool" ? raw.state?.time?.end : raw.time?.end,
+          observed,
+          end,
           raw.id,
         );
       }
@@ -3662,7 +3788,7 @@ export class OpencodeV1Adapter implements Harness {
           const message = mapMessage(
               info!,
               info!.role === "user" || info!.summary ? native.parts : [],
-              completedOutput ?? this.publication.outputTime(info!.id),
+              completedOutput ?? this.#replyOutput.time(sessionID, info!.id),
               undefined,
               native.parts,
             ),
@@ -3742,7 +3868,7 @@ export class OpencodeV1Adapter implements Harness {
           referencePart(part, raw.messageID);
           if (!this.#current(controller)) return;
         }
-        const lastOutput = this.publication.outputTime(raw.messageID);
+        const lastOutput = this.#replyOutput.time(sessionID, raw.messageID);
         content({
           op: "part.upsert",
           messageID: raw.messageID,

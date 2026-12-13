@@ -8,7 +8,7 @@ import type {
 
 type TranscriptChange = Omit<TranscriptReport, "stream" | "session">;
 type SendTranscript = (session: string, facts: TranscriptChange) => void;
-type NativeText = { text: string; ended: boolean };
+type NativeText = { text: string; state: "open" | "recovering" | "ended" };
 
 /** Native text used by both the report offset and exact source reads. */
 export class NativeTextReports {
@@ -28,10 +28,32 @@ export class NativeTextReports {
     return this.#sessions.get(session)?.get(message)?.get(part)?.text;
   }
 
+  disconnect(): void {
+    for (const messages of this.#sessions.values()) {
+      for (const parts of messages.values()) {
+        for (const value of parts.values()) {
+          if (value.state === "open") value.state = "recovering";
+        }
+      }
+    }
+  }
+
+  checkpoint(
+    session: string,
+    message: string,
+    part: string,
+    text: string,
+  ): string {
+    const previous = this.#sessions.get(session)?.get(message)?.get(part);
+    return previous?.state === "recovering" && previous.text.startsWith(text)
+      ? previous.text
+      : text;
+  }
+
   snapshot(
     session: string,
     snapshot: TranscriptSnapshot,
-    open: readonly Omit<TranscriptAppend, "offset">[],
+    open: readonly (Omit<TranscriptAppend, "offset"> & { unaligned?: true })[],
   ): void {
     this.release(session);
     for (const message of snapshot.messages ?? []) {
@@ -42,16 +64,17 @@ export class NativeTextReports {
         ) {
           this.#parts(session, message.id).set(part.id, {
             text: part.text,
-            ended: true,
+            state: "ended",
           });
         }
       }
     }
     const append: TranscriptAppend[] = [];
-    for (const { message, part, text } of open) {
+    for (const { message, part, text, unaligned } of open) {
       const parts = this.#parts(session, message);
-      if (parts.get(part)?.ended === false) continue;
-      parts.set(part, { text, ended: false });
+      if (parts.get(part)?.state === "open") continue;
+      parts.set(part, { text, state: unaligned ? "recovering" : "open" });
+      if (unaligned) continue;
       append.push({ message, part, offset: 0, text });
     }
     this.send(session, { snapshot, append });
@@ -59,8 +82,8 @@ export class NativeTextReports {
 
   start(session: string, message: string, part: PartFact, text: string): void {
     const parts = this.#parts(session, message);
-    if (parts.get(part.id)?.ended === false) return;
-    parts.set(part.id, { text, ended: false });
+    if (parts.get(part.id)?.state === "open") return;
+    parts.set(part.id, { text, state: "open" });
     this.send(session, {
       upsert: { parts: [{ message, part }] },
       append: [{ message, part: part.id, offset: 0, text }],
@@ -74,7 +97,7 @@ export class NativeTextReports {
     text: string,
   ): boolean {
     const value = this.#sessions.get(session)?.get(message)?.get(part);
-    if (value === undefined || value.ended) return false;
+    if (value?.state !== "open") return false;
     const offset = value.text.length;
     value.text += text;
     this.send(session, { append: [{ message, part, offset, text }] });
@@ -82,7 +105,7 @@ export class NativeTextReports {
   }
 
   end(session: string, message: string, part: PartFact, text: string): void {
-    this.#parts(session, message).set(part.id, { text, ended: true });
+    this.#parts(session, message).set(part.id, { text, state: "ended" });
     this.send(session, {
       upsert: { parts: [{ message, part }] },
       final: [{ key: { message, part: part.id }, text, kind: part.kind }],

@@ -117,6 +117,12 @@ export interface TranscriptInvalid {
   kind?: OpenValue<"edit" | "tail" | "compaction">;
 }
 
+/** Native reply timing corrected independently of the message body. @implementedBy adapter */
+export interface TranscriptClockFact {
+  message: string;
+  lastOutput: number;
+}
+
 /** Design section 2.3: updates for one session on one stream. @implementedBy adapter */
 export interface TranscriptReport {
   stream: StreamID;
@@ -133,6 +139,7 @@ export interface TranscriptReport {
   }[];
   state?: SessionStateFact;
   invalid?: TranscriptInvalid;
+  clocks?: TranscriptClockFact[];
   delivered?: DeliveryFact[];
 }
 

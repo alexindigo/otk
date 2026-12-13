@@ -2167,6 +2167,14 @@ export function createReportBridge(
       });
       transcriptAppend(session, view, input.append ?? []);
       transcriptEnded(session, view, input.ended ?? [], input.final);
+      for (const { message, lastOutput } of input.clocks ?? []) {
+        if (!Number.isFinite(lastOutput)) continue;
+        publishTranscript(session, {
+          op: "message.clock",
+          messageID: message,
+          lastOutput,
+        });
+      }
       transcriptState(input);
       if (input.invalid) {
         view.invalid = true;

@@ -3150,6 +3150,7 @@ Deno.test("host maps prompt, permissions, model and agent lists, creation and su
   });
   assertEquals(calls.at(-1), ["reply", {
     requestID: "request",
+    ownerSessionID: id,
     optionId: "option",
     note: "exact",
   }]);

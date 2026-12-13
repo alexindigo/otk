@@ -971,6 +971,27 @@ Deno.test("append uses a reported part identity, checks offsets, and settles raw
   );
 });
 
+Deno.test("a reported native output clock refines the message without replacing its body", function testReportedClock() {
+  const { bridge, stream, calls } = fixture();
+  bridge.transcript({
+    stream,
+    session,
+    clocks: [{ message: "m", lastOutput: 12 }],
+  });
+  assertEquals(
+    calls.filter(function published([name]) {
+      return name === "publish";
+    }),
+    [
+      ["publish", session, {
+        op: "message.clock",
+        messageID: "m",
+        lastOutput: 12,
+      }],
+    ],
+  );
+});
+
 Deno.test("transcript state and invalidation keep the existing publication routes", function testState() {
   const { bridge, stream, calls } = fixture();
   bridge.transcript({

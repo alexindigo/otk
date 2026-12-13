@@ -328,6 +328,8 @@ export interface PermissionsListResult {
 /** Draft 9 A13. @implementedBy otk */
 export interface PermissionReplyInput {
   requestID: string;
+  /** Original request owner, when known to the caller. */
+  ownerSessionID?: SessionID;
   optionId: string;
   note?: string;
 }

@@ -1246,10 +1246,15 @@ export function hostContractAdapter(
             );
           },
           async replyPermission(input, operation) {
-            const { requestID, optionId, message: note } = input;
+            const { requestID, optionId, message: note, sessionID } = input;
             await contractResult(
               permissions.reply!(
-                omitUndefined({ requestID, optionId, note }),
+                omitUndefined({
+                  requestID,
+                  optionId,
+                  note,
+                  ownerSessionID: sessionID as SessionID,
+                }),
                 call(undefined, operation),
               ),
             );

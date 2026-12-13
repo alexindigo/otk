@@ -13,6 +13,7 @@ import { DatabaseSync } from "node:sqlite";
 import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
 import { requireCapability } from "@otk/harness";
 import { waitFor } from "../../../tests/support/opencode.ts";
+import type { SessionID } from "@otk/contract";
 
 test("permission reply without pending instance resolves and always sends a directory", async () => {
   let resolved = 0;
@@ -45,6 +46,46 @@ test("permission reply without pending instance resolves and always sends a dire
     optionId: "once",
   });
   assertEquals(resolved, 1);
+});
+
+test("contract permission reply retains the caller's native owner for a cold request", async function testContractPermissionOwner() {
+  const id = "opcv1-cold" as SessionID;
+  const signal = new AbortController().signal;
+  const client = new Client(
+    { ...cfg().harness, url: "http://native" },
+    function reply(input) {
+      const url = new URL(String(input));
+      assertEquals([url.pathname, url.searchParams.get("directory")], [
+        "/permission/cold/reply",
+        "/cold",
+      ]);
+      return Promise.resolve(Response.json(true));
+    },
+  );
+  const { contract } = permissions(client, {
+    cached() {
+      return undefined;
+    },
+    validate() {
+      return Promise.resolve([]);
+    },
+    resolve(wanted, owned) {
+      assertEquals([wanted, owned], [id, signal]);
+      return Promise.resolve("/cold");
+    },
+  }, function missing() {
+    return undefined;
+  }, function pending() {
+    return [];
+  });
+  assertEquals(
+    await contract.reply!({
+      ownerSessionID: id,
+      requestID: "cold",
+      optionId: "once",
+    }, { signal }),
+    {},
+  );
 });
 
 test("bootstrap permission reply retains its listing instance even when session metadata names another directory", async () => {

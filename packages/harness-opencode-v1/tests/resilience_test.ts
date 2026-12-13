@@ -974,6 +974,131 @@ test("held V1 reply resumes from a snapshot before buffered reconnect appends", 
   }
 });
 
+test("V1 contract hold publishes the native cut before a queued delta", async function testContractHoldCut() {
+  const snapshot = Promise.withResolvers<Response>();
+  let reads = 0;
+  const id = "opcv1-root" as SessionID;
+  const part = {
+    id: "text",
+    messageID: "msg_live",
+    sessionID: "root",
+    type: "text",
+    time: { start: 2 },
+  };
+  const record = await recording(function native(url) {
+    if (url.pathname !== "/session/root/message") return;
+    reads++;
+    return snapshot.promise;
+  });
+  try {
+    const call = { signal: new AbortController().signal };
+    await record.drain();
+    const holding = record.adapter.live.hold!({ ids: [id] }, call);
+    await wait(() => reads === 1);
+    record.send("message.part.delta", {
+      ...part,
+      partID: part.id,
+      field: "text",
+      delta: "after\n",
+    });
+    snapshot.resolve(Response.json([{
+      info: info(),
+      parts: [{ ...part, text: "before\n" }],
+    }]));
+    await holding;
+    await record.drain();
+    assertEquals(
+      record.buffers.source(part.id, id, part.messageID),
+      "before\nafter\n",
+    );
+    await record.adapter.live.release!({ ids: [id] }, call);
+  } finally {
+    snapshot.resolve(Response.json([]));
+    await record.adapter.core.stop();
+  }
+});
+
+test("stock V1's empty open-part checkpoint cannot erase acquired text on reconnect", async function testUnpersistedReconnectText() {
+  const id = "opcv1-root";
+  const retained: string[] = [];
+  const part = {
+    id: "text",
+    messageID: "msg_live",
+    sessionID: "root",
+    type: "text",
+    time: { start: 2 },
+    text: "",
+  };
+  const record = await recording(
+    function native(url) {
+      const row = { info: info(), parts: [part] };
+      if (url.pathname === "/session/root/message") {
+        return Promise.resolve(Response.json([row]));
+      }
+      if (url.pathname === "/session/root/message/msg_live") {
+        return Promise.resolve(Response.json(row));
+      }
+    },
+    undefined,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    retained,
+  );
+  function delta(text: string): void {
+    record.send("message.part.delta", {
+      ...part,
+      partID: part.id,
+      field: "text",
+      delta: text,
+    });
+  }
+  try {
+    record.send("message.updated", { info: info() });
+    record.send("message.part.updated", { part });
+    delta("Last complete line\nUnfinished");
+    await record.drain();
+    retained.push(id);
+    record.disconnect();
+    await wait(() => record.streams() === 2);
+    record.send("server.connected");
+    await record.drain();
+    assertEquals(
+      record.buffers.source(part.id, id, part.messageID),
+      "Last complete line\nUnfinished",
+    );
+    delta("not an aligned append\n");
+    await record.drain();
+    assertEquals(
+      record.buffers.source(part.id, id, part.messageID),
+      "Last complete line\nUnfinished",
+    );
+    record.send("message.part.updated", {
+      part: {
+        ...part,
+        text: "Last complete line\nAuthoritative end\n",
+        time: { start: 2, end: 3 },
+      },
+    });
+    await record.drain();
+    const { source } = await record.adapter.source.read!({
+      id: id as SessionID,
+      ref: sourceRef({
+        origin: "message",
+        id: part.messageID,
+        path: `p:${part.id}`,
+      }),
+    }, { signal: new AbortController().signal });
+    assertEquals(
+      JSON.parse(source.preview).text,
+      "Last complete line\nAuthoritative end\n",
+    );
+  } finally {
+    await record.adapter.core.stop();
+  }
+});
+
 test("retained reconnect source acquires recovery only while watched", async () => {
   let reads = 0;
   const raw = {

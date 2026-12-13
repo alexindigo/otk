@@ -34,6 +34,10 @@ export function transcriptChange(
       };
     case "message.remove":
       return { remove: { messages: [event.messageID] } };
+    case "message.clock":
+      return {
+        clocks: [{ message: event.messageID, lastOutput: event.lastOutput }],
+      };
     case "part.upsert": {
       const raw = native?.[0];
       const part = transcriptPartFact(event.part, raw);
