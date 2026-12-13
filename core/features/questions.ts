@@ -31,15 +31,11 @@ export function register(
     handler: async (ctx, id) => {
       const target = ctx.sessionTarget(id);
       const bridge = reportedReads(target.harness.core);
-      await bridge?.refreshQuestions(
-        id as Parameters<NonNullable<typeof bridge>["refreshQuestions"]>[0],
-        ctx.execution?.signal,
-      );
-      const retained = bridge?.requestViews(id);
-      const rows = retained
-        ? retained.flatMap(function question(op) {
-          return op.op === "question.upsert" ? [op.request] : [];
-        })
+      const rows = bridge
+        ? await bridge.listQuestions(
+          id as Parameters<typeof bridge.listQuestions>[0],
+          ctx.execution?.signal,
+        )
         : await capability(target, "questions").listQuestions(
           id,
           ctx.execution?.signal,

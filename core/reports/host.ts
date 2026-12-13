@@ -1407,7 +1407,10 @@ export function hostContractAdapter(
         read,
         result: contractResult,
         session: sessionWithRevert,
-        now: bridgeDeps.now,
+        listQuestions(id, signal) {
+          return bridge?.listQuestions(id as SessionID, signal) ??
+            Promise.resolve([]);
+        },
       }),
       ...(prompt?.send && prompt.abort && declared("prompt.send") &&
         declared("prompt.abort") && {

@@ -67,6 +67,7 @@ import type {
   HarnessState,
   Message,
   Part,
+  QuestionRequest,
   RunStatus,
   SessionMetadata,
   SupervisionEvidence,
@@ -161,6 +162,10 @@ export interface ReportBridge extends ReportPort {
     input: { session: SessionID; correlation: string },
   ): Delivery | undefined;
   requestViews(session: string): RequestUpsert[];
+  listQuestions(
+    session: SessionID,
+    signal?: AbortSignal,
+  ): Promise<QuestionRequest[]>;
   formCut(): number;
   mergeLocationForms(
     items: FormRequest[],
@@ -2548,6 +2553,16 @@ export function createReportBridge(
     signal?.throwIfAborted();
   }
 
+  async function listQuestions(
+    session: SessionID,
+    signal?: AbortSignal,
+  ): Promise<QuestionRequest[]> {
+    await refreshQuestions(session, signal);
+    return listRequestViews(session).flatMap(function question(op) {
+      return op.op === "question.upsert" ? [omitUndefined(op.request)] : [];
+    });
+  }
+
   function recordPermissionFreshness(
     state: RequestState,
     key: string,
@@ -3087,6 +3102,7 @@ export function createReportBridge(
     applyPulledRequests,
     deliveryFor,
     requestViews: listRequestViews,
+    listQuestions,
     refreshQuestions,
     mergeListed,
     hasTranscriptSnapshot,

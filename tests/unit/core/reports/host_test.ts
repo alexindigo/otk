@@ -2874,6 +2874,53 @@ Deno.test("local prompt queue policy does not advertise a native inbox", async f
   }
 });
 
+Deno.test("contract hosting lists a child's live question from its parent's request scope", async function testHostedQuestionFamily() {
+  const index = new IndexStore();
+  const pulls: SessionID[] = [];
+  const { harness, sink, reporter, liveStream } = fixture(
+    undefined,
+    true,
+    environment,
+    {
+      questions: {
+        list({ id }) {
+          pulls.push(id);
+          return Promise.resolve({ items: [] });
+        },
+        answer() {
+          return Promise.resolve({});
+        },
+      },
+    },
+  );
+  await harness.core.start({
+    ...sink,
+    retainedSessions: [],
+    index,
+    indexUpsert: index.upsertMetadata.bind(index),
+  });
+  try {
+    const stream = liveStream();
+    reporter.sessions({
+      stream,
+      upsert: [session, { ...session, id: child, parentID: id }],
+    });
+    reporter.requests({
+      stream,
+      session: child,
+      upsert: [{ kind: "question", id: "ask" }],
+    });
+    const questions = harness.capabilities.questions!;
+    const rows = await questions.listQuestions(id);
+    assertEquals(rows.map((row) => [row.id, row.sessionID]), [["ask", child]]);
+    reporter.requests({ stream, session: child, remove: ["ask"] });
+    assertEquals(await questions.listQuestions(id), []);
+    assertEquals(pulls, [id, id]);
+  } finally {
+    await harness.core.stop();
+  }
+});
+
 Deno.test("contract hosting: project preparation checks before effect and preserves expected values", async function testProjectEdit() {
   const f = maximal(), op = operation(), { signal } = new AbortController();
   await f.harness.core.start(f.sink);

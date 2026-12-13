@@ -12,12 +12,18 @@ export function hostedRegistration(
   },
   messages: MessagePolicy,
   publication = testPublication(messages),
+  storage?: Context["storage"],
 ) {
   const host = hostContractAdapter({
     registration: declared,
     environment: { id: "test", epoch: 1, facets: {} },
     settings: {},
     publication,
+    ...(storage && {
+      adapterStorage: function adapterStorage() {
+        return storage;
+      },
+    }),
     adapter(report, ports) {
       return declared.create({
         instanceID: "test" as InstanceID,
