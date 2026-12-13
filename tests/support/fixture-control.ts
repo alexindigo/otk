@@ -176,6 +176,7 @@ export const profiles = {
   "contract-initial-question": "neutral",
   "contract-empty-question": "neutral",
   "contract-permission-feedback": "neutral",
+  "contract-permission-options": "neutral",
   "contract-question-feedback": "neutral",
   "contract-task-pending": "neutral",
   "contract-task-background": "neutral",

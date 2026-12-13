@@ -615,9 +615,10 @@ export function register(
       directory: text(p, "directory")!,
       title: text(p, "title", true),
       parentID: sessionID(p, "parentID", true),
+      instance: text(p, "instance", true),
     }),
     async handler(ctx, p) {
-      const scope = { directory: p.directory };
+      const scope = { directory: p.directory, instance: p.instance };
       const target = p.parentID
         ? ctx.prepareSessionTarget
           ? await ctx.prepareSessionTarget(p.parentID, ctx.execution)
@@ -626,10 +627,11 @@ export function register(
         ? await ctx.preparePlacedTarget(scope, ctx.execution)
         : ctx.placedTarget(scope, ctx.execution);
       requireSessionSource(target, p.parentID);
+      const { instance: _instance, ...input } = p;
       const session = await nativeEffect(
         ctx,
         (operation) =>
-          target.harness.core.createSession(p, operation).then((value) =>
+          target.harness.core.createSession(input, operation).then((value) =>
             admitCreated(target, value)
           ),
         createdReceipt,

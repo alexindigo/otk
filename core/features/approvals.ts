@@ -7,6 +7,7 @@ import {
   OperationFailure,
 } from "@otk/protocol";
 import {
+  allowOnceOption,
   type ApprovalDecision,
   type ApprovalSnapshot,
   canAutoApprove,
@@ -14,6 +15,7 @@ import {
   type IndexEntry,
   type OperationContext,
   type PermissionActivityPage,
+  permissionActivityReply,
   type PermissionReply,
   type PermissionRequest,
   type PermissionsCapability,
@@ -673,8 +675,9 @@ export class PermissionFeature implements FrameSource {
           for (const request of requests) {
             if (this.#closed) return;
             const rule = this.decision(request.sessionID);
+            const option = allowOnceOption(request.options);
             if (
-              !rule.enabled ||
+              !rule.enabled || !option ||
               this.#journal.get(this.#key(request.sessionID, request.id))
             ) {
               continue;
@@ -692,7 +695,7 @@ export class PermissionFeature implements FrameSource {
               await this.#answer(request, {
                 sessionID: request.sessionID,
                 requestID: request.id,
-                reply: "once",
+                optionId: option.id,
               }, {
                 rule,
                 rejected: (error) => {
@@ -783,6 +786,12 @@ export class PermissionFeature implements FrameSource {
     custody?: { resending: boolean },
   ): Promise<void> {
     const rule = automatic?.rule;
+    const option = request.options.find((option) =>
+      option.id === input.optionId
+    );
+    if (!option) {
+      throw rejectedReply("Permission option is no longer offered", operation);
+    }
     const key = this.#key(request.sessionID, request.id);
     if (this.#closed) {
       throw rejectedReply("Server is stopping", operation);
@@ -846,11 +855,14 @@ export class PermissionFeature implements FrameSource {
         checkpoint: () => Promise.resolve(),
       } satisfies OperationContext
       : undefined);
+    const reply = permissionActivityReply(option.kind);
     const activity = {
       session: request.sessionID,
       requestID: request.id,
-      request: JSON.stringify(request),
-      reply: input.reply,
+      request: JSON.stringify(
+        reply === "option" ? { ...request, optionId: option.id } : request,
+      ),
+      reply,
       source: rule ? "auto" as const : "manual" as const,
       owner: rule?.scope === "session" ? rule.id : manualOwner,
       rule: rule && JSON.stringify(rule),
@@ -1145,23 +1157,31 @@ export class PermissionFeature implements FrameSource {
           input.before,
           ACTIVITY_PAGE_SIZE + 1,
         );
-        const entries = rows.slice(0, ACTIVITY_PAGE_SIZE).map((row) => ({
-          id: row.id,
-          request: JSON.parse(row.request) as PermissionRequest,
-          reply: row.reply,
-          source: row.source,
-          owner: row.source === "auto" ? row.owner : undefined,
-          ...(row.rule === undefined
-            ? {}
-            : { rule: JSON.parse(row.rule) as ApprovalDecision }),
-          message: row.message,
-          time: row.time,
-          outcome: row.outcome,
-          error: row.error,
-          ...(row.failure
-            ? { failure: JSON.parse(row.failure) as PublicFailure }
-            : {}),
-        }));
+        const entries = rows.slice(0, ACTIVITY_PAGE_SIZE).map(
+          function journalEntry(row) {
+            const { optionId, ...request } = JSON.parse(row.request) as
+              & PermissionRequest
+              & { optionId?: string };
+            return {
+              id: row.id,
+              request,
+              reply: row.reply,
+              ...(row.reply === "option" ? { optionId } : {}),
+              source: row.source,
+              owner: row.source === "auto" ? row.owner : undefined,
+              ...(row.rule === undefined
+                ? {}
+                : { rule: JSON.parse(row.rule) as ApprovalDecision }),
+              message: row.message,
+              time: row.time,
+              outcome: row.outcome,
+              error: row.error,
+              ...(row.failure
+                ? { failure: JSON.parse(row.failure) as PublicFailure }
+                : {}),
+            };
+          },
+        );
         return {
           entries,
           before: rows.length > ACTIVITY_PAGE_SIZE

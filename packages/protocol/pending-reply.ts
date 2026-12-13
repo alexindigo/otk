@@ -40,7 +40,7 @@ export type ReplyToolOutcome = "completed" | "error";
 export type PendingReplyInput =
   | {
     method: "permission.reply";
-    reply: "once" | "always" | "reject";
+    optionId: string;
     message?: string;
   }
   | { method: "question.reply"; answers: string[][] }

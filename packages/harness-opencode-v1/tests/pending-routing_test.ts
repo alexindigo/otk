@@ -4,6 +4,7 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { type DigestPort, type HarnessSink, SessionIndex } from "@otk/harness";
 import type { ContentOp, SessionMetadata } from "@otk/protocol";
 import { OpencodeV1Adapter } from "../adapter.ts";
+import { permissionOptions } from "../permissions.ts";
 import { sourceRef } from "../records.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { test } from "../../../tests/support/resources.ts";
@@ -265,6 +266,7 @@ test("V1 permission publishes while live project discovery is held", async () =>
         title: "bash",
         patterns: [command],
         alwaysPatterns: [],
+        options: permissionOptions,
         toolCall: "probe-call",
         detail: { kind: "bash", command, cwd: "/project" },
       },

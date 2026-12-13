@@ -20,6 +20,7 @@ import {
 } from "@otk/protocol";
 import { opencodeV2SessionID as ids } from "@otk/harness-opencode-v2-server";
 import {
+  containerEnvironmentView,
   createDockerHarness,
   createDockerProfile,
   dockerConfigForProfile,
@@ -53,6 +54,10 @@ import { OpencodeV2Test } from "../support/opencode-v2.ts";
 import { ownedProcess } from "../support/process.ts";
 import { encodeBase64 } from "@std/encoding/base64";
 import { WebSocketPeerTransport } from "../../core/peers/websocket.ts";
+import { fakeAcp } from "./fake-acp.ts";
+import composition from "../fixtures/adapter-composition.json" with {
+  type: "json",
+};
 
 async function signingGit(cwd: string, ...args: string[]) {
   const result = await new Deno.Command("git", {
@@ -441,9 +446,28 @@ async function verifyPeerSigning(
   }
 }
 
+async function adapterReady(ws: WsClient, profileID: string, after = 0) {
+  const frame = await ws.wait(function ready(value) {
+    return ws.frames.indexOf(value) >= after && value.t === "harness" &&
+      value.target?.profileID === profileID &&
+      value.target?.status === "connected";
+  });
+  assert(frame.t === "harness" && frame.target);
+  return frame.target;
+}
+
+function readPrompt(ws: WsClient, sessionID: string) {
+  return ws.rpc<MessagePage>("session.messages", { sessionID });
+}
+
+function answered(page: MessagePage) {
+  return JSON.stringify(page).includes("ACP end of turn");
+}
+
 function mixedCheckout(
   remembered: boolean,
   test: Deno.TestContext,
+  adapterCase?: "present" | "missing" | "disabled",
 ): Promise<void> {
   return withResources("multi-harness docker lifetime", async () => {
     assertEquals(Deno.env.get("OTK_DOCKER_TEST_DISPOSABLE"), "1");
@@ -506,12 +530,31 @@ function mixedCheckout(
       }),
     );
     const { claude: _claude, ...template } = SHIPPED_TEMPLATE;
+    let image: string = template.image;
+    if (adapterCase === "present" || adapterCase === "disabled") {
+      image = `localhost/otk-acp-test:${crypto.randomUUID()}`;
+      const root = await tempDir("otk-acp-test-image-");
+      const entry = composition.secondary.executable;
+      await Deno.writeTextFile(join(root, entry), fakeAcp, { mode: 0o755 });
+      await Deno.writeTextFile(
+        join(root, "Containerfile"),
+        `FROM ${template.image}\nCOPY ${entry} /usr/local/bin/${entry}\n`,
+      );
+      await dockerPodman("build", "--tag", image, root);
+      resources().defer(
+        "remove the ACP test image",
+        async function removeImage() {
+          await dockerPodman("rmi", image);
+        },
+      );
+    }
     const templateName = `many-${crypto.randomUUID()}`;
     const templateFile = join(config, `${templateName}.toml`);
     await Deno.writeTextFile(
       templateFile,
       stringify({
         ...template,
+        image,
         name: templateName,
         mounts: [project, shared],
         shared: [],
@@ -526,7 +569,13 @@ function mixedCheckout(
       "remove the test's unique template",
       () => Deno.remove(templateFile),
     );
-    const app = await SidecarTest.start(native, {}, { container: true });
+    const app = await SidecarTest.start(
+      native,
+      adapterCase === "disabled"
+        ? { adapters: { disabled: [composition.secondary.kind] } }
+        : {},
+      { container: true },
+    );
     const install = createHash("sha256").update(app.statePath).digest("hex");
     const podman = dockerPodman;
     const containerIDs = async () =>
@@ -700,6 +749,83 @@ function mixedCheckout(
     assertEquals(parallel.ownerKind, "container-default");
     assertEquals((await containerIDs()).length, 1);
     const oneName = `otk-oc-${one.owner}`;
+    if (adapterCase === "disabled") {
+      await ws.close();
+      ws = await connect();
+      const welcome = await ws.wait(function roster(value) {
+        return value.t === "welcome";
+      });
+      assert(welcome.t === "welcome");
+      assertEquals(
+        welcome.roster?.instances.filter(function secondary(value) {
+          return value.kind === composition.secondary.kind;
+        }),
+        [],
+      );
+      await ws.close();
+      return;
+    }
+    if (adapterCase === "missing") {
+      await ws.wait(function missingDependency(value) {
+        return value.t === "error" && value.code === "dependency-missing" &&
+          value.message === composition.secondary.missingDependency;
+      });
+      await ws.wait(function unavailableHere(value) {
+        return value.t === "harness" && value.target?.profileID === one.owner &&
+          value.target?.status === "reconnecting";
+      });
+      await ws.close();
+      return;
+    }
+    if (adapterCase === "present") {
+      const adapter = await adapterReady(ws, one.owner);
+      const { session } = await ws.rpc<{ session: ContentSession }>(
+        "tasks.createSession",
+        { directory: project, instance: adapter.id },
+      );
+      assertEquals(session.owner, adapter.id);
+      await ws.rpc("session.prompt", {
+        sessionID: session.id,
+        mode: "normal",
+        parts: [{ kind: "text", text: "ACP test prompt" }],
+      });
+      await waitFor(
+        readPrompt.bind(undefined, ws, session.id),
+        answered,
+        10_000,
+      );
+      await ws.close();
+      await app.restart();
+      ws = await connect();
+      assertEquals((await adapterReady(ws, one.owner)).id, adapter.id);
+      await waitFor(
+        readPrompt.bind(undefined, ws, session.id),
+        answered,
+        10_000,
+      );
+      const old = await ws.rpc<MessagePage>("session.messages", {
+        sessionID: one.id,
+      });
+      assertEquals(old.session.owner, one.owner);
+      const after = ws.frames.length;
+      await podman("restart", oneName);
+      const detached = await ws.wait(function retired(value) {
+        return ws.frames.indexOf(value) >= after && value.t === "harness" &&
+          value.target?.id === adapter.id &&
+          value.target?.status === "reconnecting";
+      });
+      assertEquals(
+        (await adapterReady(ws, one.owner, ws.frames.indexOf(detached) + 1)).id,
+        adapter.id,
+      );
+      await waitFor(
+        readPrompt.bind(undefined, ws, session.id),
+        answered,
+        10_000,
+      );
+      await ws.close();
+      return;
+    }
     assertEquals(
       await podman("exec", oneName, "git", "config", "gpg.ssh.program"),
       join(home, ".local/bin/git-ssh-sign"),
@@ -1181,6 +1307,27 @@ Deno.test(
   "One OTK serves host and two container programs on one checkout",
   (test) => mixedCheckout(false, test),
 );
+
+Deno.test(
+  "one running profile hosts the default and a fake ACP adapter across restart",
+  function adapterRoundTrip(test) {
+    return mixedCheckout(false, test, "present");
+  },
+);
+
+Deno.test(
+  "one running profile reports the missing adapter dependency",
+  function unavailableAdapter(test) {
+    return mixedCheckout(false, test, "missing");
+  },
+);
+
+Deno.test(
+  "one running profile does not register a disabled adapter kind",
+  function disabledAdapter(test) {
+    return mixedCheckout(false, test, "disabled");
+  },
+);
 Deno.test(
   "Remembered host session survives changing the program execution instance",
   (test) => mixedCheckout(true, test),
@@ -1191,6 +1338,94 @@ Deno.test("Providers sign in over real callbacks in isolated Podman and host mod
 
 Deno.test("Claude Agent signs in through the selected container's own terminal", () =>
   withResources("external provider browser", verifyExternalProvider));
+
+Deno.test("container place streams all bytes without publishing process env in Podman metadata", function verifyPrivateByteStream() {
+  return withResources(
+    "container place byte stream",
+    async function verifyPipe() {
+      assertEquals(Deno.env.get("OTK_DOCKER_TEST_DISPOSABLE"), "1");
+      const name = `otk-place-test-${crypto.randomUUID()}`;
+      const container = await dockerPodman(
+        "run",
+        "-d",
+        "--name",
+        name,
+        SHIPPED_TEMPLATE.image,
+        "sleep",
+        "infinity",
+      );
+      resources().defer(
+        "remove byte stream container",
+        async function removeFixture() {
+          await dockerPodman("rm", "-f", "--time=0", container);
+        },
+      );
+      const process = containerEnvironmentView({
+        profile: { key: name, home: "/root" },
+        status() {
+          return { container, epoch: 1 };
+        },
+      }).facets.process!;
+      const sentinel = crypto.randomUUID();
+      const { stdin, stdout, stderr } = await process.pipe!({
+        argv: [
+          "python3",
+          "-c",
+          "import os, sys; print(os.environ['OTK_PLACE_SENTINEL'], flush=True); sys.stdout.buffer.write(sys.stdin.buffer.read())",
+        ],
+        env: { OTK_PLACE_SENTINEL: sentinel },
+        cwd: "/",
+      }, { signal: AbortSignal.timeout(30_000) });
+      const received = new Response(stdout).arrayBuffer();
+      const diagnostics = new Response(stderr).text();
+      const payload = new Uint8Array(256);
+      for (let byte = 0; byte < payload.length; byte++) payload[byte] = byte;
+      try {
+        const inspect = await dockerPodman("inspect", container);
+        const [record] = JSON.parse(inspect);
+        assert(!inspect.includes(sentinel));
+        assertEquals(record.ExecIDs?.length, 1);
+        const [execID] = record.ExecIDs;
+        const graphRoot = await dockerPodman(
+          "info",
+          "--format",
+          "{{.Store.GraphRoot}}",
+        );
+        const decoder = new TextDecoder();
+        let found = false;
+        for (const state of [graphRoot, join(graphRoot, "libpod")]) {
+          for await (const file of Deno.readDir(state)) {
+            if (
+              !file.isFile ||
+              !/^(?:db\.sql(?:-wal)?|bolt_state\.db)$/.test(file.name)
+            ) continue;
+            const data = decoder.decode(
+              await Deno.readFile(join(state, file.name)),
+            );
+            found ||= data.includes(execID);
+            assert(
+              !data.includes(sentinel),
+              "exec metadata contained the environment sentinel",
+            );
+          }
+        }
+        assert(
+          found,
+          "expected the live exec session in the runtime's state files",
+        );
+      } finally {
+        const writer = stdin.getWriter();
+        await writer.write(payload);
+        await writer.close();
+      }
+      const bytes = new Uint8Array(await received);
+      const expected = new TextEncoder().encode(`${sentinel}\n`);
+      assertEquals(bytes.slice(0, expected.length), expected);
+      assertEquals(bytes.slice(expected.length), payload);
+      assertEquals(await diagnostics, "");
+    },
+  );
+});
 
 Deno.test("Saved Other container policy and passive views do not run Podman containers", () =>
   withResources("passive startup with saved Other policy", async () => {
@@ -1236,6 +1471,85 @@ Deno.test("Saved Other container policy and passive views do not run Podman cont
       "Saved Other container policy, welcome and passive reads: 0 Podman container creations",
     );
   }));
+
+Deno.test("container place abort sends TERM and kills a child that ignores it", function verifyContainerAbort() {
+  return withResources(
+    "container place abort",
+    async function verifyTermAndKill() {
+      assertEquals(Deno.env.get("OTK_DOCKER_TEST_DISPOSABLE"), "1");
+      const key = `otk-place-abort-${crypto.randomUUID()}`;
+      const container = await dockerPodman(
+        "run",
+        "-d",
+        "--name",
+        key,
+        SHIPPED_TEMPLATE.image,
+        "sleep",
+        "infinity",
+      );
+      resources().defer(
+        "remove abort container",
+        async function removeFixture() {
+          await dockerPodman("rm", "-f", "--time=0", container);
+        },
+      );
+      const process = containerEnvironmentView({
+        profile: { key, home: "/root" },
+        status() {
+          return { container, epoch: 1 };
+        },
+      }).facets.process!;
+      for (const ignore of [false, true]) {
+        const controller = new AbortController();
+        const attached = await process.pipe!({
+          argv: [
+            "python3",
+            "-c",
+            [
+              "import signal",
+              "def term(*_):",
+              "    print('TERM received', flush=True)",
+              ignore ? "    return" : "    raise SystemExit()",
+              "signal.signal(signal.SIGTERM, term)",
+              "print('ready', flush=True)",
+              "while True: signal.pause()",
+            ].join("\n"),
+          ],
+          cwd: "/",
+        }, { signal: controller.signal });
+        const diagnostics = new Response(attached.stderr).text();
+        const stdout = attached.stdout.getReader();
+        try {
+          assertEquals(
+            new TextDecoder().decode((await stdout.read()).value),
+            "ready\n",
+          );
+        } finally {
+          controller.abort();
+        }
+        await waitFor(
+          function state() {
+            return process.state({ handle: attached.handle }, {
+              signal: AbortSignal.timeout(2_000),
+            });
+          },
+          function exited(value) {
+            return value.state === "exited";
+          },
+          12_000,
+        );
+        assertEquals(
+          new TextDecoder().decode((await stdout.read()).value),
+          "TERM received\n",
+        );
+        assertEquals((await stdout.read()).done, true);
+        stdout.releaseLock();
+        if (!ignore) assertEquals(await diagnostics, "");
+        else await diagnostics;
+      }
+    },
+  );
+});
 
 Deno.test("Two profiles from one template launch together on distinct published ports", () =>
   withResources("parallel Docker profiles", async () => {
@@ -1379,6 +1693,53 @@ function otherStatus(frame: ServerFrame): ProgramContainerStatus | undefined {
     return frame.target.container?.status;
   }
 }
+
+Deno.test("Docker Start waits for the agent after Stop", () =>
+  withResources("Docker Stop then Start", async () => {
+    const workspaces = join(Deno.env.get("HOME")!, "Projects");
+    await Deno.mkdir(workspaces, { recursive: true });
+    const project = await Deno.makeTempDir({
+      dir: workspaces,
+      prefix: "otk-stop-start-",
+    });
+    resources().defer(
+      "remove Stop/Start checkout",
+      () => Deno.remove(project, { recursive: true }),
+    );
+    const { app } = await dockerSidecar(new FakeLlm(), project);
+    const ws = new WsClient(app.url);
+    await ws.connect(project);
+    const target = { instance: "other" };
+    for (const waitForStopped of [false, true]) {
+      const beforeStop = ws.frames.length;
+      assertEquals(await ws.rpc("programs.container.stop", target), true);
+      if (waitForStopped) {
+        await waitFor(
+          () =>
+            ws.frames.slice(beforeStop).some((frame) =>
+              frame.t === "programs" &&
+              frame.profiles?.some((profile) =>
+                profile.instance === target.instance &&
+                profile.status === "stopped" && profile.controls
+              )
+            ),
+          Boolean,
+        );
+      }
+      const beforeStart = ws.frames.length;
+      assertEquals(await ws.rpc("programs.container.start", target), true);
+      const frames = ws.frames.slice(beforeStart);
+      const result = frames.findIndex((frame) => frame.t === "request.result");
+      assert(result >= 0);
+      // Require the connected publication before Start's result, not after it.
+      const serving = frames.slice(0, result).findLast((frame) =>
+        frame.t === "harness" && frame.target?.id === target.instance
+      );
+      assert(serving?.t === "harness");
+      assertEquals(serving.target?.status, "connected");
+      assertEquals(serving.target?.container?.status, "running");
+    }
+  }));
 
 Deno.test("Docker V2 reattach retries temporary registration failure after OTK restart", () =>
   withResources("Docker V2 registration across OTK restart", async () => {

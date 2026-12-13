@@ -15,6 +15,7 @@ import {
 } from "../../../core/mod.ts";
 import type { Harness } from "@otk/harness";
 import type { RequestEvent } from "@otk/protocol";
+import { encodeContractCheckpoint } from "../../../core/reports/checkpoint.ts";
 import { test } from "../../support/resources.ts";
 import { fixture } from "./support.ts";
 
@@ -29,6 +30,110 @@ declare module "@otk/protocol" {
     "example-id": { id: string };
   }
 }
+
+test("the request coordinator stores an opaque contract checkpoint independently of a feature encoder", async function testContractCheckpointCustody() {
+  const db = new OtkDb(await fixture(), [requestsMigrations], { busyms: 5000 });
+  const receipts = new Requests(db);
+  const registry = new RpcRegistry({} as Harness, db);
+  const observed = Promise.withResolvers<unknown>();
+  const payload = {
+    kind: "example.unrecognized",
+    data: { values: [1, "opaque"] },
+  };
+  registry.register("requests.example", {
+    params: function params(p) {
+      return { title: String(p.title) };
+    },
+    execution: {
+      kind: "native",
+      scope: function scope() {
+        return {};
+      },
+      receipt: function receipt(id) {
+        return { kind: "example-id", value: { id } };
+      },
+      recover: function recover() {
+        return Promise.resolve({ state: "reload" });
+      },
+    },
+    async handler(ctx, p) {
+      const operation = ctx.execution!;
+      await operation.beforeEffect();
+      const receipt = encodeContractCheckpoint(
+        payload,
+        function diagnostic(value) {
+          throw value;
+        },
+      );
+      await operation.checkpoint(receipt.kind, receipt);
+      const row = receipts.get({
+        principal: "local",
+        client_id: operation.key.clientID,
+        intent_key: operation.key.key,
+      });
+      observed.resolve(
+        row && { kind: row.receipt_kind, value: JSON.parse(row.receipt_json!) },
+      );
+      return p.title;
+    },
+  });
+  const coordinator = new RequestCoordinator({
+    registry,
+    receipts,
+    policy: {
+      windowms: 10000,
+      retentionms: 10000,
+      maxpending: 8,
+      inputbytes: 10000,
+      resultbytes: 10000,
+      resumebatch: 8,
+      sweepbatch: 8,
+      livenessms: 1000,
+      stoppingms: 1000,
+    },
+  });
+  await coordinator.start();
+  const ref = {
+    id: crypto.randomUUID(),
+    clientID: crypto.randomUUID(),
+    key: crypto.randomUUID(),
+    window: coordinator.window().id,
+  };
+  const events: RequestEvent[] = [];
+  const recipient = {
+    send(event: RequestEvent) {
+      events.push(event);
+    },
+    lease: { id: "socket", signal: new AbortController().signal, defer() {} },
+  };
+  try {
+    await coordinator.accept("local", {
+      t: "request",
+      ref,
+      method: "requests.example",
+      params: { title: "example" },
+    }, recipient);
+    await coordinator.idle();
+    assertEquals(events.at(-1)?.t, "request.result");
+    const result = events.at(-1);
+    assertEquals(result?.t === "request.result" && result.outcome.ok, true);
+    assertEquals(await observed.promise, {
+      kind: "contract.checkpoint",
+      value: payload,
+    });
+    assertEquals(
+      receipts.get({
+        principal: "local",
+        client_id: ref.clientID,
+        intent_key: ref.key,
+      })?.receipt_kind,
+      "example-id",
+    );
+  } finally {
+    await coordinator.stop();
+    db.close();
+  }
+});
 
 test("coordinator acknowledges before work, deduplicates and atomically replays original local result", async () => {
   const db = new OtkDb(await fixture(), [requestsMigrations, tasksMigrations], {

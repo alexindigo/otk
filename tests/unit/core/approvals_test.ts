@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { standardPermissionOptions } from "../../fixtures/permission-options.ts";
 import { fixturePage } from "../../support/message-pages.ts";
 import { test } from "../../support/resources.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
@@ -104,6 +105,7 @@ const request = (id: string, sessionID = "tstv1-child"): PermissionRequest => ({
   title: "bash",
   patterns: ["printf exact"],
   alwaysPatterns: ["printf *"],
+  options: standardPermissionOptions,
   time: 1,
   detail: { kind: "bash", command: "printf exact" },
 });
@@ -190,6 +192,91 @@ test("permissions v3 upgrades project choices to host alone without rewriting ac
   }
 });
 
+test("permission activity v5 preserves previous rows, family links, and the ID sequence", async function testPermissionJournalMigration() {
+  const root = await fixture();
+  const legacy = new OtkDb(root, [{
+    ...permissionMigrations,
+    migrations: permissionMigrations.migrations.slice(0, 4),
+  }], { busyms: 5000 });
+  legacy.connection.exec(`
+    INSERT INTO permission_activity(id,session,request_id,request,reply,source,owner,message,time,outcome,error,failure,rule) VALUES
+      (41,'tstv1-child','same','{}','reject','manual','tstv1-root','keep',1,'failed','error','{}','{}'),
+      (90,'tstv1-child','deleted','{}','once','auto',NULL,NULL,2,'confirmed',NULL,NULL,NULL);
+    DELETE FROM permission_activity WHERE id=90;
+    INSERT INTO permission_activity_family VALUES ('tstv1-root',41);
+  `);
+  const previous = legacy.connection.prepare(
+    "SELECT * FROM permission_activity",
+  ).all();
+  legacy.close();
+  const db = new OtkDb(root, [permissionMigrations], { busyms: 5000 });
+  try {
+    assertEquals(
+      db.connection.prepare("SELECT * FROM permission_activity").all(),
+      previous,
+    );
+    const store = new PermissionStore(db);
+    assertEquals(store.list(["tstv1-root"], undefined, 2)[0]?.id, 41);
+    const inserted = db.connection.prepare(
+      "INSERT INTO permission_activity(session,request_id,request,reply,source,time,outcome) VALUES('tstv1-child','new','{}','option','manual',3,'started')",
+    ).run();
+    assertEquals(Number(inserted.lastInsertRowid), 91);
+  } finally {
+    db.close();
+  }
+});
+
+test("an unknown approval kind is dispatched manually and journaled by exact option ID", async function testUnknownManualApproval() {
+  const db = new OtkDb(await fixture(), [permissionMigrations], {
+    busyms: 5000,
+  });
+  const store = new PermissionStore(db), index = new IndexStore();
+  const sessionID = "tstv1-root", requestID = "manual-unknown";
+  const optionId = "opaque-choice";
+  const offered = {
+    ...request(requestID, sessionID),
+    options: [{ id: optionId, label: "Allow once", kind: "vendor.other" }],
+  };
+  const sent: string[] = [];
+  const capability = {
+    listPermissions: function listPermissions() {
+      return Promise.resolve([offered]);
+    },
+    replyPermission: function replyPermission(input: { optionId: string }) {
+      sent.push(input.optionId);
+      return Promise.resolve();
+    },
+  };
+  const feature = new PermissionFeature(store, index, capability);
+  const rpc = new RpcRegistry(backend(capability), db);
+  feature.register(rpc);
+  try {
+    index.reset([entry(sessionID)]);
+    await feature.reply({ sessionID, requestID, optionId });
+    assertEquals(sent, [optionId]);
+    const [row] = store.list([sessionID], undefined, 2);
+    assertEquals({
+      category: row.reply,
+      source: row.source,
+      outcome: row.outcome,
+      optionId: JSON.parse(row.request).optionId,
+    }, {
+      category: "option",
+      source: "manual",
+      outcome: "confirmed",
+      optionId,
+    });
+    const page = await rpc.dispatch("permission.activity", {
+      sessionID,
+    }) as PermissionActivityPage;
+    assertEquals(page.entries[0].optionId, optionId);
+    assertEquals(page.entries[0].request, offered);
+  } finally {
+    feature.close();
+    db.close();
+  }
+});
+
 test("equal native projects and permission IDs keep D90 precedence and independent replies across a reconnect", async () => {
   const root = await fixture();
   const db = new OtkDb(root, [permissionMigrations, sessionOwnersMigrations], {
@@ -212,7 +299,7 @@ test("equal native projects and permission IDs keep D90 precedence and independe
         return Promise.resolve([request("same", id)]);
       },
       replyPermission: (reply) => {
-        replied.push([id, reply.requestID, reply.reply]);
+        replied.push([id, reply.requestID, reply.optionId]);
         return Promise.resolve();
       },
     });
@@ -484,7 +571,7 @@ test("permission owner returns terminal rejection for replies it did not dispatc
         window: coordinator.window().id,
       },
       method: "permission.reply",
-      params: { sessionID: "tstv1-child", requestID, reply: "once" },
+      params: { sessionID: "tstv1-child", requestID, optionId: "once" },
     }, {
       send: (event) => events.push(event),
       lease: {
@@ -732,7 +819,7 @@ test("server session auto-approve rechecks off after held lists, isolates ancest
         rpc.dispatch("permission.reply", {
           sessionID: "tstv1-child",
           requestID: "one",
-          reply: "reject",
+          optionId: "reject",
           message: "conflicting action",
         }),
       Error,
@@ -748,7 +835,7 @@ test("server session auto-approve rechecks off after held lists, isolates ancest
     assertEquals(replies, [{
       sessionID: "tstv1-child",
       requestID: "one",
-      reply: "once",
+      optionId: "once",
     }]);
     assertEquals(feature.owner("tstv1-other"), undefined);
     assertEquals(feature.owner("tstv1-cycle-a"), undefined);
@@ -866,7 +953,7 @@ test("automatic Allow once is kind-agnostic for bash, edit and optional-metadata
       pending.map((item) => ({
         sessionID: item.sessionID,
         requestID: item.id,
-        reply: "once",
+        optionId: "once",
       })),
     );
   } finally {
@@ -902,7 +989,7 @@ test("permission activity journals manual outcomes, errors and shutdown uncertai
     await feature.reply({
       sessionID: "tstv1-root",
       requestID: pending.id,
-      reply: "reject",
+      optionId: "reject",
       message: "Keep exact feedback",
     });
     assertEquals(
@@ -918,7 +1005,7 @@ test("permission activity journals manual outcomes, errors and shutdown uncertai
         feature.reply({
           sessionID: "tstv1-child",
           requestID: pending.id,
-          reply: "once",
+          optionId: "once",
         }),
       Error,
       "no longer pending",
@@ -930,7 +1017,7 @@ test("permission activity journals manual outcomes, errors and shutdown uncertai
         feature.reply({
           sessionID: "tstv1-root",
           requestID: pending.id,
-          reply: "once",
+          optionId: "once",
         }),
       Error,
       "native failure",
@@ -950,7 +1037,7 @@ test("permission activity journals manual outcomes, errors and shutdown uncertai
       await feature.reply({
         sessionID: "tstv1-root",
         requestID: pending.id,
-        reply: "once",
+        optionId: "once",
       }).then(
         () => assert(false, "The reply must reject"),
         (error) => assertEquals(error, rejection),
@@ -995,7 +1082,7 @@ test("permission activity journals manual outcomes, errors and shutdown uncertai
     const reply = feature.reply({
       sessionID: "tstv1-root",
       requestID: pending.id,
-      reply: "once",
+      optionId: "once",
     });
     await waitFor(
       () => store.list(["tstv1-root"], undefined, 101)[0].requestID,

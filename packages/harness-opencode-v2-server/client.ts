@@ -10,11 +10,30 @@ import {
   type FailureFacts,
   type OperationContext,
   OperationFailure,
+  type PermissionOption,
 } from "@otk/protocol";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { DiscoveredService } from "./discovery.ts";
 import { serviceHeaders } from "./discovery.ts";
 import { requestFailureFacts } from "./request-failure.ts";
+
+export const permissionOptions = Object.freeze(
+  [
+    Object.freeze({ id: "once", label: "Allow once", kind: "allow_once" }),
+    Object.freeze({
+      id: "always",
+      label: "Always allow",
+      kind: "allow_always",
+    }),
+    Object.freeze({ id: "reject", label: "Reject", kind: "reject_once" }),
+  ] as const satisfies readonly PermissionOption[],
+);
+
+export function permissionDecision(optionId: string) {
+  const option = permissionOptions.find((value) => value.id === optionId);
+  if (!option) throw new HarnessError("params", "Invalid permission option");
+  return option.id;
+}
 
 export class V2MissingSession extends HarnessError {
   constructor(facts?: FailureFacts) {

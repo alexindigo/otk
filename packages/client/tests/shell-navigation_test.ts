@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { standardPermissionOptions } from "../../../tests/fixtures/permission-options.ts";
 import {
   assert,
   assertEquals,
@@ -3063,6 +3064,7 @@ Deno.test("deleted Close parks input only on the accepted current view release",
         title: "Read",
         patterns: [],
         alwaysPatterns: [],
+        options: standardPermissionOptions,
         detail: { kind: "generic", summary: "Read" },
         time: 1,
       },

@@ -122,7 +122,7 @@ Deno.test("V2 permissions preserve asking owner and distinguish decline from exp
   await f.pending.permissions.replyPermission({
     sessionID: root,
     requestID: "per_1",
-    reply: "once",
+    optionId: "once",
   }, f.operation);
   assertEquals(
     f.calls[0].path,
@@ -139,7 +139,7 @@ Deno.test("V2 permissions preserve asking owner and distinguish decline from exp
   await f.pending.permissions.replyPermission({
     sessionID: helper,
     requestID: "per_1",
-    reply: "reject",
+    optionId: "reject",
   }, f.operation);
   assertEquals(
     f.calls.length,
@@ -158,7 +158,7 @@ Deno.test("V2 permissions preserve asking owner and distinguish decline from exp
   await f.pending.permissions.replyPermission({
     sessionID: helper,
     requestID: "per_feedback",
-    reply: "reject",
+    optionId: "reject",
     message: "Use the read tool instead",
   }, f.operation);
   assertEquals(f.calls[1].body, {
@@ -185,7 +185,7 @@ for (
     const reply = {
       sessionID: helper,
       requestID: request.id,
-      reply: "once" as const,
+      optionId: "once" as const,
     };
     await assertRejects(
       () => f.pending.permissions.replyPermission(reply, f.operation),

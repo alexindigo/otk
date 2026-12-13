@@ -560,7 +560,7 @@ test(
       await state.product("permission.reply", {
         sessionID: finished.id,
         requestID: permissions[0].id,
-        reply: "once",
+        optionId: "once",
       });
       await state.release(finishHold.gate);
       await status(finished.id, "idle");

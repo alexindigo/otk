@@ -52,6 +52,10 @@ import {
   type TranscriptReceiptTicket,
 } from "./transcript-receipt-queue.ts";
 import { claimPendingReply } from "./pending-reply-fence.ts";
+import {
+  contractCheckpointKind,
+  decodeContractCheckpoint,
+} from "../reports/checkpoint.ts";
 
 export type RequestRepository = Pick<
   Requests,
@@ -1281,12 +1285,21 @@ export class RequestCoordinator {
         },
       }),
       checkpoint: (kind, receipt) => {
+        if (kind !== receipt.kind) {
+          throw new TypeError("Checkpoint kind mismatch");
+        }
+        if (receipt.kind === contractCheckpointKind) {
+          this.#checkpoint(
+            entry,
+            this.#receipt({
+              kind: contractCheckpointKind,
+              value: decodeContractCheckpoint(receipt.value),
+            }),
+          );
+          return Promise.resolve();
+        }
         if (!entry.policy.checkpoint) {
           throw new Error("Checkpoint encoder not registered");
-        }
-        const encoded: { kind: string; value: unknown } = receipt;
-        if (kind !== encoded.kind) {
-          throw new TypeError("Checkpoint kind mismatch");
         }
         this.#checkpoint(
           entry,

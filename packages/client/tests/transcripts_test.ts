@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { standardPermissionOptions } from "../../../tests/fixtures/permission-options.ts";
 import {
   assert,
   assertEquals,
@@ -1537,6 +1538,7 @@ Deno.test("warm transcripts reduce permission and question replacement before re
       detail: { kind: "bash", command: "old command" },
       patterns: ["old command"],
       alwaysPatterns: [],
+      options: standardPermissionOptions,
       time: 1,
     };
     const question: QuestionRequest = {
@@ -1653,6 +1655,7 @@ Deno.test("screen attention arriving before scoped ancestry reacquires the autho
       detail: { kind: "bash", command: "printf probe" },
       patterns: ["printf probe"],
       alwaysPatterns: [],
+      options: standardPermissionOptions,
       time: 1,
     };
     f.owner.receive("server", {

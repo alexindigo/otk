@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { standardPermissionOptions } from "../fixtures/permission-options.ts";
 import { knownDerived } from "@otk/protocol";
 import { join } from "@std/path";
 import type { PermissionRequest } from "@otk/protocol";
@@ -47,6 +48,7 @@ export async function attentionScenario(profile: Profile) {
     title: "bash",
     patterns: [`printf item-${n}`],
     alwaysPatterns: [],
+    options: standardPermissionOptions,
     time: 1,
     detail: { kind: "bash", command: `printf item-${n}` },
   }));
@@ -524,6 +526,7 @@ async function nativeAttention(profile: Profile) {
                   title: "bash",
                   patterns: [`printf ${id}`],
                   alwaysPatterns: [],
+                  options: standardPermissionOptions,
                   time: Date.now(),
                   detail: { kind: "bash", command: `printf ${id}` },
                 };

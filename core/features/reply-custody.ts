@@ -61,15 +61,15 @@ export function parseReplyCustody(value: unknown): PendingReplyCustody {
   };
   switch (row.method) {
     case "permission.reply": {
-      const reply = row.reply;
-      if (reply !== "once" && reply !== "always" && reply !== "reject") {
+      const optionId = row.optionId;
+      if (typeof optionId !== "string" || !optionId.length) {
         throw new TypeError("Invalid permission custody");
       }
       const message = text(row, "message", true);
       return {
         ...route,
         method: row.method,
-        reply,
+        optionId,
         ...(message === undefined ? {} : { message }),
       };
     }
@@ -326,7 +326,7 @@ export function replyCustody<P>(options: {
         {
           requestID,
           sessionID,
-          reply: witness.reply,
+          optionId: witness.optionId,
           message: witness.message,
         },
         ctx.execution,
@@ -342,7 +342,7 @@ export function replyCustody<P>(options: {
         const input = {
           requestID,
           sessionID,
-          reply: witness.reply,
+          optionId: witness.optionId,
           message: witness.message,
         };
         await (options.journal

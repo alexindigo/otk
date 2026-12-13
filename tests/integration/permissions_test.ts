@@ -93,7 +93,7 @@ test("I13 permission list and originating child events reach parent subscribers 
     await rootClient.rpc("permission.reply", {
       sessionID: child.id,
       requestID: request.id,
-      reply: "once",
+      optionId: "once",
     });
     await rootClient.wait((f) =>
       f.t === "content" && f.sessionID === child.id &&

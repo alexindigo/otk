@@ -87,6 +87,42 @@ names even when a fixture uses an untyped frame. A method still registered for
 other callers is not a registry error: owner-to-spec edges select the browser
 witnesses that verify which intent the UI actually sends.
 
+### Adapter boundary guard
+
+`deno task test:arch` rejects new adapter-package imports and adapter names in
+shared TypeScript and JavaScript, including scripts and tests. Comments are not
+scanned. `packages/harness-*/` are adapter packages; `packages/harness/` is
+shared. The guard excludes its own files because they intentionally name
+adapters: `tests/arch/adapter-boundary.ts`,
+`tests/arch/adapter-boundary_test.ts`,
+`tests/arch/adapter-boundary-baseline.ts`, and
+`scripts/tests/adapter-boundary-baseline.ts`.
+
+Inside adapter packages, only `adapter-import` is checked: imports from other
+shared workspace packages count against the shrinking baseline, including
+relative imports. `@otk/contract` and the future family library are allowed.
+Files in the guard's `legacyModuleFiles` list are exempt from the `name` rule
+only. Every listed file must exist; additions need the top session's approval.
+
+After removing a leak, run
+`deno run --allow-read scripts/tests/adapter-boundary-baseline.ts` in the test
+guest and use its output to lower the checked-in baseline in the same commit.
+Review the diff: counts may not be raised without the top session's approval.
+
+### Contract snapshot
+
+`deno task test:arch` compares the contract declarations with the checked-in
+snapshot. New exports, new optional members, and required additions on
+OTK-implemented interfaces are additive. Record additions by running
+`deno run --allow-read scripts/tests/contract-snapshot.ts` in the test guest and
+replacing `tests/arch/contract-snapshot-baseline.ts` with its output in the same
+commit. Review the diff.
+
+Breaking changes and invalid implementation tags fail. Until contract version 1,
+a breaking change needs recorded approval: put the exact symbol and, when
+applicable, member in `approvedBreaks` with the approval reason. Do not
+regenerate the snapshot to hide an unapproved break.
+
 ### Canonical visual check
 
 The pre-commit hook compares the staged UI with the baseline PNGs in `HEAD`. It

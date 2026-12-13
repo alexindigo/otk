@@ -58,6 +58,7 @@ export interface ContainerPathsPort {
 type ContainerTarget = Extract<DesiredExecution, { mode: "container" }>;
 type Managed = {
   instance: InstanceRuntime;
+  additional?: readonly InstanceRuntime[];
   lifecycle: ContainerLifecycle;
   scope: ExecutionScope;
   template: string;
@@ -79,6 +80,38 @@ export const unavailableContainer = (cause: unknown) =>
       recovery: "Retry after the selected container is available.",
     },
   );
+
+// Match the Docker registration default for InstancePorts.readyTimeout
+// (packages/harness-opencode-docker/instance.ts:166-176, 763-774).
+const startServingTimeoutMs = 60_000;
+
+export async function awaitServing(
+  instance: InstanceRuntime,
+  { signal, timeoutMs }: { signal: AbortSignal; timeoutMs: number },
+): Promise<void> {
+  signal.throwIfAborted();
+  if (instance.serving) return;
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  const unsubscribe = instance.onServingChange(
+    function servingChanged(serving) {
+      if (serving) resolve();
+    },
+  );
+  const abort = () => reject(signal.reason);
+  signal.addEventListener("abort", abort, { once: true });
+  const timer = setTimeout(function servingTimedOut() {
+    reject(unavailableContainer(
+      new Error(`Container ${instance.descriptor.id} has not connected`),
+    ));
+  }, timeoutMs);
+  try {
+    await promise;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", abort);
+    unsubscribe();
+  }
+}
 
 /** A profile's identity is fixed; its recipe only changes by explicit action. */
 export class ProgramContainerRuntime {
@@ -277,6 +310,28 @@ export class ProgramContainerRuntime {
     }
   }
 
+  instancesFor(desired: DesiredExecution): readonly string[] {
+    const id = this.instanceFor(desired);
+    if (!id) return [];
+    const profile = this.#profiles.get(id);
+    return profile
+      ? this.#instances(profile).map(function instanceID(owner) {
+        return owner.descriptor.id;
+      })
+      : [id];
+  }
+
+  #instances(profile: Managed): readonly InstanceRuntime[] {
+    return [profile.instance, ...profile.additional ?? []];
+  }
+
+  #profileForInstance(id: string): Managed | undefined {
+    return this.#profiles.get(id) ??
+      [...this.#profiles.values()].find((profile) =>
+        profile.additional?.some((owner) => owner.descriptor.id === id)
+      );
+  }
+
   #current(scope: ExecutionScope): Managed | undefined {
     let latest: Managed | undefined;
     for (const profile of this.#profiles.values()) {
@@ -288,7 +343,9 @@ export class ProgramContainerRuntime {
 
   add(profile: Managed, recorded = false): Managed {
     this.#profiles.set(profile.instance.descriptor.id, profile);
-    profile.instance.container = { status: recorded ? "starting" : "stopped" };
+    for (const instance of this.#instances(profile)) {
+      instance.container = { status: recorded ? "starting" : "stopped" };
+    }
     this.#publishPlacement();
     for (const listener of this.#listeners) listener();
     return profile;
@@ -301,20 +358,25 @@ export class ProgramContainerRuntime {
 
   #publishPlacement(): void {
     if (!this.#selected) return;
-    for (const { instance, scope } of this.#profiles.values()) {
+    for (const profile of this.#profiles.values()) {
       const existingSessionsOnly =
-        this.instanceFor(this.#selected(scope)) !== instance.descriptor.id;
-      const state = instance.container!;
-      if (!!state.existingSessionsOnly === existingSessionsOnly) continue;
-      instance.container = { ...state, existingSessionsOnly };
-      this.#life?.publish(instance);
+        this.instanceFor(this.#selected(profile.scope)) !==
+          profile.instance.descriptor.id;
+      for (const instance of this.#instances(profile)) {
+        const state = instance.container!;
+        if (!!state.existingSessionsOnly === existingSessionsOnly) continue;
+        instance.container = { ...state, existingSessionsOnly };
+        this.#life?.publish(instance);
+      }
     }
   }
 
   bind(lifecycle: LifecyclePort): void {
     this.#life = lifecycle;
-    for (const { instance } of this.#profiles.values()) {
-      lifecycle.publish(instance);
+    for (const profile of this.#profiles.values()) {
+      for (const instance of this.#instances(profile)) {
+        lifecycle.publish(instance);
+      }
     }
   }
 
@@ -448,9 +510,6 @@ export class ProgramContainerRuntime {
     if (!profile || (profile.instance.container?.status === status && !cause)) {
       return;
     }
-    if (status === "stopped" || status === "restarting") {
-      profile.instance.settleTranscript();
-    }
     const failure = cause && this.diagnostic && !isCancellation(cause)
       ? publicFailure(
         unavailableContainer(cause),
@@ -467,12 +526,13 @@ export class ProgramContainerRuntime {
         },
       )
       : undefined;
-    profile.instance.container = {
-      ...profile.instance.container,
-      status,
-      failure,
-    };
-    this.#life?.publish(profile.instance);
+    for (const instance of this.#instances(profile)) {
+      if (status === "stopped" || status === "restarting") {
+        instance.settleTranscript();
+      }
+      instance.container = { ...instance.container, status, failure };
+      this.#life?.publish(instance);
+    }
     for (const listener of this.#listeners) listener();
   }
 
@@ -497,7 +557,7 @@ export class ProgramContainerRuntime {
       );
     }
     const prior = typeof desired === "string"
-      ? this.#profiles.get(desired)
+      ? this.#profileForInstance(desired)
       : undefined;
     const id = typeof desired === "string"
       ? desired
@@ -521,18 +581,22 @@ export class ProgramContainerRuntime {
           new Error(`Unknown container instance: ${id}`),
         );
       }
-      const key = profile.instance.descriptor.id;
+      const key = typeof desired === "string"
+        ? desired
+        : profile.instance.descriptor.id;
       this.#launches.set(key, launch);
       pin?.(key);
       this.#abort.signal.throwIfAborted();
       await this.#life!.attach(profile.instance);
+      for (const extra of profile.additional ?? []) {
+        void this.#life!.attach(extra);
+      }
       this.#abort.signal.throwIfAborted();
       if (!profile.instance.serving) await profile.lifecycle.startContainer();
-      if (!profile.instance.serving) {
-        throw unavailableContainer(
-          new Error(`Container ${key} has not connected`),
-        );
-      }
+      await awaitServing(profile.instance, {
+        signal: this.#abort.signal,
+        timeoutMs: startServingTimeoutMs,
+      });
       return key;
     }).catch((cause) => {
       if (isCancellation(cause)) throw cause;
@@ -575,7 +639,7 @@ export class ProgramContainerRuntime {
   }
 
   knows(id: string): boolean {
-    return this.#profiles.has(id);
+    return !!this.#profileForInstance(id);
   }
 
   publishTemplateStatus(

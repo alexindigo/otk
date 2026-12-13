@@ -533,6 +533,12 @@ export interface RevertInfo {
   /** Boundary prompt content; attachments retain metadata-only history refs. */
   prompt?: HistoryEntry;
 }
+export interface PermissionOption {
+  id: string;
+  label: string;
+  /** Known: allow_once, allow_always, reject_once, reject_always. */
+  kind: string;
+}
 export interface PermissionRequest {
   id: string;
   sessionID: string;
@@ -540,6 +546,8 @@ export interface PermissionRequest {
   title: string;
   patterns: string[];
   alwaysPatterns: string[];
+  /** Ordered choices from this request's adapter. IDs are opaque. */
+  options: readonly PermissionOption[];
   detail: PermissionDetail;
   toolCall?: string;
   time: number;

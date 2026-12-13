@@ -16,7 +16,11 @@ import {
 } from "../template.ts";
 import { SHIPPED_TEMPLATE } from "../templates.ts";
 import { createDockerHarness } from "../harness.ts";
-import { DockerInstance, dockerPaths } from "../instance.ts";
+import {
+  DockerInstance,
+  dockerPaths,
+  observedContainerExit,
+} from "../instance.ts";
 import type { PodmanRunner } from "../podman.ts";
 import { launchFingerprint, saveSnapshot } from "../snapshot.ts";
 
@@ -29,6 +33,19 @@ const sink = {} as HarnessSink;
 const binaries = { opencode: "/verified/opencode", claude: "/verified/claude" };
 const releases = () => Promise.resolve(binaries);
 const published = (port = 41414) => ok(`127.0.0.1:${port}`);
+
+Deno.test("a completed wait retires the previous start of an externally restarted container", function waitWitness() {
+  const running = { State: { Status: "running", Running: true } };
+  assertEquals(observedContainerExit(running, ok("137\n")), true);
+  assertEquals(observedContainerExit(running, ok("")), false);
+  assertEquals(
+    observedContainerExit(running, { ...failed(), stdout: "137" }),
+    false,
+  );
+  assertEquals(observedContainerExit(undefined, ok("137\n")), true);
+  const stopped = { State: { Status: "exited", Running: false } };
+  assertEquals(observedContainerExit(stopped, failed()), true);
+});
 
 Deno.test("docker detaches and reattaches without another run", () =>
   withFixture(async ({ config, paths }) => {

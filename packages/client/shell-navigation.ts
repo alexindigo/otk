@@ -61,6 +61,7 @@ import {
   pendingCreationKey,
   type PendingCreationTarget,
   type PendingTaskMember,
+  sessionAdapterOffers,
   sessionCreationOffer,
   type TaskNavigation,
 } from "./task-navigation.ts";
@@ -220,7 +221,11 @@ export interface ShellNavigation {
   openPendingCreation(target: PendingCreationTarget): boolean;
   retryCreation(waiting?: WaitingIdentity): void;
   cancelCreation(waiting?: WaitingIdentity): void;
-  createOffer(): { intent: CreateSessionIntent; label: string } | undefined;
+  createOffer(): {
+    intent: CreateSessionIntent;
+    label: string;
+    adapters?: ReturnType<typeof sessionAdapterOffers>;
+  } | undefined;
   showSettings(): void;
   closeSettings(): void;
   fail(error: unknown): void;
@@ -1388,7 +1393,9 @@ export function createShellNavigation(o: {
       execution?.targetProfile,
     );
     if (
-      execution?.desired.mode === "container" && profile?.status !== "running"
+      target.instance === undefined &&
+      execution?.desired.mode === "container" &&
+      profile?.status !== "running"
     ) {
       const pending: PendingCreation = {
         row: {
@@ -1412,7 +1419,10 @@ export function createShellNavigation(o: {
     try {
       const result = await rpc.call(
         "tasks.createSession",
-        taskID ? { taskID } : { directory },
+        {
+          ...(taskID ? { taskID } : { directory }),
+          ...(target.instance ? { instance: target.instance } : {}),
+        },
         {
           owner: taskID ?? directory,
           signal: recovery?.signal,
@@ -1996,7 +2006,21 @@ export function createShellNavigation(o: {
       if (store.state.pendingSelection) return;
       const intent = taskNavigation.creation();
       if (!intent || !resources.connected(intent.sidecarId)) return;
-      return sessionCreationOffer(intent);
+      const execution = resources.projectExecutionTarget(intent);
+      const profile = resources.programs(intent.sidecarId).profile(
+        execution?.targetProfile,
+      );
+      const roster = resources.sidecars.state.list.find(
+        function sameServer(server) {
+          return server.id === intent.sidecarId;
+        },
+      )?.roster;
+      const adapters = sessionAdapterOffers(
+        profile?.status === "running" ? profile.instance : undefined,
+        roster?.instances ?? [],
+      );
+      const offer = sessionCreationOffer(intent);
+      return adapters.length ? { ...offer, adapters } : offer;
     },
     fail,
     clearError,

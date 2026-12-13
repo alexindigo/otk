@@ -39,6 +39,8 @@ export interface HarnessInstance {
   kind: string;
   version: string;
   label: string;
+  displayName?: string;
+  profileID?: string;
   status: HarnessState;
   container?: import("./programs.ts").ContainerTemplateStatus & {
     status: import("./programs.ts").ProgramContainerStatus;

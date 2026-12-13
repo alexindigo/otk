@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import composition from "../fixtures/adapter-composition.json" with {
+  type: "json",
+};
 import { assert, assertEquals } from "@std/assert";
 import { dependencySpecifiers, Source, sourceInventory } from "./analysis.ts";
 import { dependencyBypasses } from "./bypasses.ts";
@@ -15,12 +18,14 @@ dependencyBypasses((source) =>
 
 // Public library dependencies; each native adapter owns its protocol boundary.
 const allowed: Record<string, readonly string[]> = {
+  contract: [],
   protocol: [],
   content: ["protocol"],
   harness: ["protocol"],
-  "harness-opencode-v1": ["protocol", "content", "harness"],
-  "harness-opencode-v2-server": ["protocol", "content", "harness"],
-  "harness-opencode-docker": ["harness", "protocol"],
+  "harness-antigravity-acp": ["contract"],
+  "harness-opencode-v1": ["protocol", "content", "harness", "contract"],
+  "harness-opencode-v2-server": ["protocol", "content", "harness", "contract"],
+  "harness-opencode-docker": ["harness", "protocol", "contract"],
   store: [],
   signing: [],
   client: ["protocol"],
@@ -1018,8 +1023,10 @@ Deno.test("final application entries compose public kit modules and keep reflect
   );
   assertEquals(
     imports(await read("main.ts")).filter((name) => name?.startsWith("@otk/")),
-    // V0 adds a second selected native adapter; application remains the root.
+    // composition list (contract P7(a))
     [
+      composition.secondary.package,
+      "@otk/contract",
       "@otk/harness-opencode-v1",
       "@otk/harness-opencode-v2-server",
       "@otk/harness-opencode-docker",

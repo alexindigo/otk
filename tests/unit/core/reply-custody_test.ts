@@ -52,14 +52,14 @@ Deno.test("reply custody allowlists only the native route, exact source, and sub
     parseReplyCustody({
       ...witness,
       method: "permission.reply",
-      reply: "reject",
+      optionId: "reject",
       message: "exact reason",
     }),
     {
       method: "permission.reply",
       instance: "secondary",
       identity,
-      reply: "reject",
+      optionId: "reject",
       message: "exact reason",
     },
   );
