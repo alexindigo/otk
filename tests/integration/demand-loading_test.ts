@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../support/transcript-publication.ts";
+import { hostedRegistration } from "../support/hosted-registration.ts";
 import { assert, assertEquals, assertObjectMatch } from "@std/assert";
 import { join } from "@std/path";
 import { start } from "../../main.ts";
@@ -19,10 +16,7 @@ import { providerAreaPath } from "../../core/digest/provider-area.ts";
 import { sessionListReadCodec } from "@otk/harness";
 import { coreBackendFixture } from "../support/core-backend.ts";
 import { startWithManualWorkerClock } from "../fixtures/core/manual-worker-clock.ts";
-import {
-  OpencodeV1Adapter,
-  opencodeV1ReadCodecs,
-} from "@otk/harness-opencode-v1";
+import { opencodeV1ReadCodecs, registration } from "@otk/harness-opencode-v1";
 
 // The native's project directory exists: a missing one has no known repository.
 const idle = Deno.makeTempDirSync({ prefix: "demand-project-" });
@@ -75,12 +69,9 @@ test("@load @messages @transport idle prefetch serves the next older batch with 
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
-  const adapter = withTestReports(
-    OpencodeV1Adapter,
-    native.settings,
-    testPublication(native.settings.messages),
-    fetch,
-    observed,
+  const adapter = hostedRegistration(
+    registration(native.settings, fetch, observed),
+    native.settings.messages,
   );
   try {
     bridge.scope("prefetch-viewer", { sessions: [] });

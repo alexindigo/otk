@@ -1,15 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../support/transcript-publication.ts";
 import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
-import {
-  consumeEvents,
-  OpencodeV1Adapter,
-  opencodeV1ReadCodecs,
-} from "@otk/harness-opencode-v1";
+import { consumeEvents, opencodeV1ReadCodecs } from "@otk/harness-opencode-v1";
 import { DigestBridge } from "../../core/digest/bridge.ts";
 import { catalogConsumer } from "../reuse/directory-catalogs-consumer.ts";
 import { cfg } from "../support/config.ts";
@@ -281,13 +273,7 @@ test("selected worker catalog contributions publish complete values through boun
     reads: opencodeV1ReadCodecs,
     publish() {},
   });
-  const adapter = withTestReports(
-    OpencodeV1Adapter,
-    settings,
-    testPublication(settings.messages),
-    fetch,
-    bridge,
-  );
+  const adapter = catalogConsumer(settings, fetch, bridge);
   bridge.scope("viewer", { sessions: [] });
   const lease = adapter.catalogs.acquire(oc.directory);
   try {
