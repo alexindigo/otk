@@ -282,6 +282,19 @@ export function imageListInput(
   });
 }
 
+export function imageListFact(
+  { id: _id, next, items, ...page }: Legacy.TaskImagePage,
+): Contract.ImagesListResult {
+  return {
+    ...page,
+    items: items.map(function fact({ messageID, partID, ...item }) {
+      return { ...item, message: messageID, part: partID };
+    }),
+    ...(next &&
+      { cursor: { sequence: next[0], message: next[1], part: next[2] } }),
+  };
+}
+
 function imageItem(value: Contract.ImageFact): Legacy.TaskImageItem[] {
   const {
     message,

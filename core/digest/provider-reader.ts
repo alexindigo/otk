@@ -32,11 +32,15 @@ import type {
   TurnUsageSnapshot,
 } from "@otk/protocol";
 import {
+  imageListFact,
   imageListInput,
   imagePage,
-  omitUndefined,
 } from "../reports/capability-data.ts";
-import { sessionIdentity, usageSnapshot } from "../reports/hosted-reads.ts";
+import {
+  sessionIdentity,
+  usageReadFacts,
+  usageSnapshot,
+} from "../reports/hosted-reads.ts";
 import type { ReaderReadResult } from "./reader-generations.ts";
 import type { DirtySession } from "@otk/harness";
 import type { ReaderDeliveries } from "./protocol.ts";
@@ -407,22 +411,7 @@ export function createProviderReader(
             );
           case "usage.get": {
             const { id, turnID } = input as UsageReadInput;
-            const { calls, summary, aggregation } = await native.detail(
-              id,
-              turnID,
-              signal,
-            );
-            return omitUndefined(
-              {
-                calls: calls.map(
-                  function usageFact({ turnID: _turnID, cost, ...fact }) {
-                    return { ...fact, cost: cost ?? undefined };
-                  },
-                ),
-                aggregation,
-                timing: summary.timing,
-              } satisfies UsageReadResult,
-            );
+            return usageReadFacts(await native.detail(id, turnID, signal));
           }
           case "history.list": {
             const { workspace } = input as HistoryListInput;
@@ -469,23 +458,16 @@ export function createProviderReader(
             if (source !== "attached" && source !== "tool") {
               throw new Error("Unsupported image source");
             }
-            const { next, id: _id, items, ...page } = await native
-              .readers["images.list"]!({
+            return imageListFact(
+              await native.readers["images.list"]!({
                 id,
                 before: before &&
                   [before.sequence, before.message, before.part],
                 source: source as "attached" | "tool",
                 filter,
                 limit,
-              }, signal);
-            return {
-              ...page,
-              cursor: next &&
-                { sequence: next[0], message: next[1], part: next[2] },
-              items: items.map(function image({ messageID, partID, ...item }) {
-                return { ...item, message: messageID, part: partID };
-              }),
-            } satisfies ImagesListResult;
+              }, signal),
+            );
           }
         }
         throw new Error("Unregistered foreground reader member");

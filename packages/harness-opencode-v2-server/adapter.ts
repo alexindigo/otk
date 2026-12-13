@@ -511,13 +511,6 @@ export class OpencodeV2ServerAdapter implements Adapter {
     );
     const stream = this.stream;
     const images: Parameters<typeof contractReads>[3] = digest && {
-      list(input, signal) {
-        return digest.read("images.list", input, {
-          owner: crypto.randomUUID(),
-          priority: "user",
-          signal,
-        });
-      },
       async attachment(input, signal) {
         const client = stream.readClient;
         const [item] = await apiImageAttachment(
@@ -666,7 +659,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
         ...contractReads(
           this.transcript,
           this.catalogs,
-          digest,
+          !!digest,
           images,
           () => config.report.status({ changed: ["catalogs.directory"] }),
         ),

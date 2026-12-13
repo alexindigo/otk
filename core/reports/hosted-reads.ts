@@ -29,6 +29,18 @@ export function sessionIdentity(fact: SessionIdentityFact): SessionIdentity {
   });
 }
 
+export function usageReadFacts(
+  { calls, aggregation, summary }: TurnUsageSnapshot,
+): UsageReadResult {
+  return omitUndefined({
+    calls: calls.map(function fact({ turnID: _turnID, cost, ...call }) {
+      return { ...call, cost: cost ?? undefined };
+    }),
+    aggregation,
+    timing: summary.timing,
+  });
+}
+
 /** Compare plain data independently of property order and omitted optionals. */
 export function canonicalResult(value: unknown): string {
   return canonicalRequest(JSON.parse(JSON.stringify(value)));

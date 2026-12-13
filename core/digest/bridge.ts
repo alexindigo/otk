@@ -27,15 +27,19 @@ import type {
   BackgroundIndexCapability,
   ImagesAttachmentInput,
   ImagesAttachmentResult,
+  ImagesListInput,
   MessagesGetInput,
   ReaderReadInput,
   SessionID,
   SessionIdentitiesInput,
   SessionIdentitiesResult,
   Storage,
+  UsageReadInput,
 } from "@otk/contract";
 import type { ReaderReadResult } from "./reader-generations.ts";
 import { openInstanceStorage } from "./reader-storage.ts";
+import { imageListFact } from "../reports/capability-data.ts";
+import { usageReadFacts } from "../reports/hosted-reads.ts";
 
 export interface DigestBridgeOptions {
   /** Runtime identity for tracing, never a provider or cache key. */
@@ -809,9 +813,16 @@ export class DigestBridge implements DigestPort {
     if (
       !this.options.managedReader ||
       (member !== "sessions.identities" && member !== "images.attachment" &&
-        member !== "messages.get") ||
+        member !== "messages.get" && member !== "images.list" &&
+        member !== "usage.get") ||
       !this.options.background?.reads?.includes(member)
     ) return { served: false };
+
+    if (member === "usage.get") {
+      const { id, turnID } = input as UsageReadInput;
+      const detail = await this.detail(id, turnID, signal);
+      return { served: true, value: usageReadFacts(detail) };
+    }
 
     if (member === "messages.get") {
       const value = await this.read(member, input as MessagesGetInput, {
@@ -840,6 +851,31 @@ export class DigestBridge implements DigestPort {
         attachment: { name, mime, dataBase64 },
       };
       return { served: true, value };
+    }
+
+    if (member === "images.list") {
+      const { id, before, source, filter, limit } = input as ImagesListInput;
+      if (typeof id !== "string" || typeof source !== "string") {
+        return { served: false };
+      }
+      if (source !== "attached" && source !== "tool") {
+        return {
+          served: true,
+          value: { items: [], count: 0, complete: false, unsupported: true },
+        };
+      }
+      const page = await this.read(member, {
+        id,
+        source: source === "attached" ? "attached" : "tool",
+        filter,
+        limit,
+        before: before && [before.sequence, before.message, before.part],
+      }, {
+        owner: `image-list:${crypto.randomUUID()}`,
+        priority: "user",
+        signal,
+      });
+      return { served: true, value: imageListFact(page) };
     }
 
     const { ids } = input as SessionIdentitiesInput;

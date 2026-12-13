@@ -2,16 +2,14 @@
 import type {
   AdapterCapabilities,
   AttachmentReference,
+  ContractFailure,
   DirectoryCatalogEntry,
   DirectoryCatalogValues,
   DirectoryCatalogWatchResult,
-  ImageFact,
   PromptHistoryFact,
   SessionAgentFact,
   SessionModelsResult,
   UploadedAttachmentFact,
-  UsageCallFact,
-  UsageReadResult,
 } from "@otk/contract";
 import type { V2Catalogs } from "./catalogs.ts";
 import type { Transcript } from "./transcript.ts";
@@ -26,43 +24,16 @@ type Agent = Awaited<ReturnType<V2Catalogs["agents"]["listAgents"]>>[number];
 type History = NonNullable<
   Awaited<ReturnType<NonNullable<V2Catalogs["history"]>["entry"]>>
 >;
-type ImageSource = "attached" | "tool";
-type ImageCursor = [number, string, string];
-type ImageIdentity = { messageID: string; partID: string };
 interface ImageReads {
-  list(
+  attachment(
     input: {
-      id: string;
-      source: ImageSource;
-      before?: ImageCursor;
-      filter?: string;
-      limit: number;
+      messageID: string;
+      partID: string;
+      sessionID: string;
+      maxBytes: number;
     },
     signal: AbortSignal,
-  ): Promise<{
-    items: (Omit<ImageFact, "source" | "message" | "part"> & ImageIdentity & {
-      source: ImageSource;
-    })[];
-    count: number;
-    complete: boolean;
-    next?: ImageCursor;
-    unsupported?: true;
-  }>;
-  attachment(
-    input: ImageIdentity & { sessionID: string; maxBytes: number },
-    signal: AbortSignal,
   ): Promise<UploadedAttachmentFact | null>;
-}
-
-interface Detail {
-  calls:
-    (Omit<UsageCallFact, "cost"> & { turnID: string; cost: number | null })[];
-  aggregation?: "reported";
-  summary: { timing?: UsageReadResult["timing"] };
-}
-
-interface UsageReads {
-  detail(id: string, turnID: string, signal: AbortSignal): Promise<Detail>;
 }
 
 export function modelFacts(catalog: Models): SessionModelsResult {
@@ -215,21 +186,10 @@ function attachmentFact(
   return { name, mime, dataBase64 };
 }
 
-function usageFacts(value: Detail): UsageReadResult {
-  return {
-    calls: value.calls.map(({ turnID: _, cost, ...call }) => ({
-      ...call,
-      ...(cost === null ? {} : { cost }),
-    })),
-    aggregation: value.aggregation,
-    timing: value.summary.timing,
-  };
-}
-
 export function contractReads(
   transcript: Transcript,
   catalogs: V2Catalogs | undefined,
-  digest: UsageReads | undefined,
+  indexedUsage: boolean,
   images: ImageReads | undefined,
   changed: () => void,
 ): AdapterCapabilities {
@@ -251,13 +211,19 @@ export function contractReads(
           }),
         ),
     },
-    ...(digest && {
+    ...(indexedUsage && {
       usage: {
-        get: ({ id, turnID }, call) =>
-          callRead(call, async (signal) => {
-            ids.decode(id);
-            return usageFacts(await digest.detail(id, turnID, signal));
-          }),
+        get({ id }, { signal }) {
+          signal.throwIfAborted();
+          ids.decode(id);
+          return Promise.reject(
+            {
+              outcome: "unavailable",
+              code: "native.unavailable",
+              text: "The native usage index is unavailable.",
+            } satisfies ContractFailure,
+          );
+        },
       },
     }),
     ...(catalogs && {
@@ -331,45 +297,25 @@ export function contractReads(
     }),
     ...(images && {
       images: {
-        list: ({ id, before, source, filter, limit }, call) =>
-          callRead(call, async (signal) => {
-            if (source !== "attached" && source !== "tool") {
-              return {
-                items: [],
-                count: 0,
-                complete: false,
-                unsupported: true,
-              };
-            }
-            const { items, count, complete, next, unsupported } = await images
-              .list({
-                id,
-                source: source === "attached" ? "attached" : "tool",
-                limit,
-                filter,
-                before: before &&
-                  [before.sequence, before.message, before.part],
-              }, signal);
-            return {
-              items: items.map(({ messageID, partID, ...item }) => ({
-                ...item,
-                message: messageID,
-                part: partID,
-              })),
-              count,
-              complete,
-              unsupported,
-              ...(next
-                ? {
-                  cursor: {
-                    sequence: next[0],
-                    message: next[1],
-                    part: next[2],
-                  },
-                }
-                : {}),
-            };
-          }),
+        list({ source }, { signal }) {
+          signal.throwIfAborted();
+          if (source !== "attached" && source !== "tool") {
+            return Promise.resolve({
+              items: [],
+              count: 0,
+              complete: false,
+              unsupported: true as const,
+            });
+          }
+          // Only the A10 reader owns the incremental native gallery index.
+          return Promise.reject(
+            {
+              outcome: "unavailable",
+              code: "native.unavailable",
+              text: "The native image index is unavailable.",
+            } satisfies ContractFailure,
+          );
+        },
         attachment: ({ id, ref, maxBytes }, call) =>
           callRead(call, async (signal) => {
             const part = await images.attachment({

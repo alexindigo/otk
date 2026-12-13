@@ -334,10 +334,16 @@ export function additionalCapabilities(
     ...(images?.list && images.attachment && declared("images.list") &&
       declared("images.attachment") && {
       images: {
-        async list(input, signal) {
+        async list(page, signal) {
+          const input = imageListInput(page);
+          const context = call(signal);
           return imagePage(
-            input.id,
-            await result(images.list!(imageListInput(input), call(signal))),
+            page.id,
+            await result(
+              read("images.list", input, context, function mainRead() {
+                return images.list!(input, context);
+              }),
+            ),
           );
         },
         async attachment({ sessionID, maxBytes, ...ref }, signal) {

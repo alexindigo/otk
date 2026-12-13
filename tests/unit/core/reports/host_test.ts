@@ -29,6 +29,7 @@ import {
   type ContractHostOptions,
   hostContractAdapter,
 } from "../../../../core/reports/host.ts";
+import { usageReadFacts } from "../../../../core/reports/hosted-reads.ts";
 import { reportedReads } from "../../../../core/reports/reads.ts";
 import { TranscriptPublication } from "../../../../core/transcript-publication.ts";
 
@@ -1807,6 +1808,35 @@ Deno.test("host uses the declared usage reader and falls back to the same contra
   await f.harness.core.stop();
 });
 
+Deno.test("usage reader facts preserve zero cost and omit unknown cost", function testUsageReadFacts() {
+  const tokens = {
+    input: 2,
+    output: 3,
+    reasoning: 0,
+    cache: { read: 0, write: 0 },
+  };
+  const call = {
+    id: "reply",
+    turnID: "turn",
+    model: { provider: "example", model: "test" },
+    tokens,
+    completed: true,
+  };
+  const timing = { state: "known", start: 1, end: 3, workingMs: 2 } as const;
+  const facts = usageReadFacts({
+    sessionID: id,
+    turnID: "turn",
+    revision: 1,
+    calls: [{ ...call, cost: 0 }, { ...call, id: "unknown", cost: null }],
+    summary: { calls: 2, tokens, contextPeak: 2, cost: null, timing },
+  });
+  const { turnID: _, ...fields } = call;
+  assertEquals(facts, {
+    calls: [{ ...fields, cost: 0 }, { ...fields, id: "unknown" }],
+    timing,
+  });
+});
+
 for (const managed of [false, true]) {
   Deno.test(`host uses the identity reader before the adapter (managed: ${managed})`, async function testHostedIdentityReader() {
     const failure = new Error("Identity source unavailable");
@@ -2300,6 +2330,104 @@ const ref = { message: "m", part: "p" };
 const oldRef = { messageID: "m", partID: "p" };
 const uploaded = { name: "sample.png", mime: "image/png", dataBase64: "YQ==" };
 const oldUpload = { kind: "file", source: "upload", ...uploaded };
+
+Deno.test("hosted image lists use the same A10 member and preserve paging", async function testImageListReader() {
+  const input = {
+    id,
+    source: "attached" as const,
+    before: [9, "previous", "part"] as [number, string, string],
+    filter: "sample",
+    limit: 2,
+  };
+  const page = {
+    items: [{
+      ...ref,
+      source: "attached",
+      name: uploaded.name,
+      mime: uploaded.mime,
+      created: 3,
+    }],
+    cursor: { ...ref, sequence: 7 },
+    count: 5,
+    complete: false,
+  };
+  let response: "worker" | "fallback" | "failure" = "worker";
+  let adapterReads = 0;
+  const f = fixture(
+    undefined,
+    true,
+    environment,
+    {
+      images: {
+        list() {
+          adapterReads++;
+          return Promise.resolve({ items: [], count: 0, complete: true });
+        },
+        attachment: () => Promise.resolve({}),
+      },
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      readMember(request, signal): Promise<ReaderReadResult> {
+        signal.throwIfAborted();
+        assertEquals(request, {
+          member: "images.list",
+          input: {
+            ...input,
+            before: { sequence: 9, message: "previous", part: "part" },
+          },
+        });
+        if (response === "failure") {
+          return Promise.reject(new Error("Native image index unavailable"));
+        }
+        return Promise.resolve(
+          response === "worker"
+            ? { served: true, value: page }
+            : { served: false },
+        );
+      },
+      scope() {},
+      release() {},
+      hydrate: () => Promise.resolve(),
+    },
+  );
+  await f.harness.core.start(f.sink);
+  try {
+    f.declare(["images.list", "images.attachment"]);
+    const images = f.harness.capabilities.images!;
+    assertEquals(await images.list(input), {
+      id,
+      count: 5,
+      complete: false,
+      items: [{
+        ...oldRef,
+        source: "attached",
+        name: uploaded.name,
+        mime: uploaded.mime,
+        created: 3,
+      }],
+      next: [7, ref.message, ref.part],
+    });
+    assertEquals(adapterReads, 0);
+    response = "failure";
+    await assertRejects(() => images.list(input));
+    assertEquals(adapterReads, 0);
+    response = "fallback";
+    assertEquals(await images.list(input), {
+      id,
+      items: [],
+      count: 0,
+      complete: true,
+    });
+    assertEquals(adapterReads, 1);
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
 const recalled = {
   input: "text",
   mode: "normal",
