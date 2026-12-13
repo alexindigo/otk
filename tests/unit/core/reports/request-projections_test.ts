@@ -261,7 +261,6 @@ Deno.test("activity upserts preserve fresh request evidence without promoting au
   assertEquals(row?.activity, expected);
   assertEquals(row?.activityAuthority, "stale");
 });
-
 Deno.test("an admitted owner without a directory is read once and the raw form waits for it", async function testAdmittedMissingLocation() {
   const index = new IndexStore();
   const reads: string[] = [];

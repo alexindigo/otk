@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../../../tests/support/transcript-publication.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { fixtureMessagePolicy } from "../../../tests/support/message-pages.ts";
 import { assertEquals, assertRejects, assertThrows } from "@std/assert";
@@ -146,7 +149,8 @@ test("public adapter qualifies every capability boundary, including externally c
     JSON.stringify({ role: "user" }),
   );
   db.close();
-  const adapter = new OpencodeV1Adapter(
+  const adapter = withTestReports(
+    OpencodeV1Adapter,
     {
       ...cfg(),
       harness: {

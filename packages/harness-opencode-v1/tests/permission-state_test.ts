@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../../../tests/support/transcript-publication.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
@@ -76,7 +79,8 @@ test("native pending permission events own normalized family reads and removal w
       ),
     );
   };
-  const adapter = new Opencode1Adapter(
+  const adapter = withTestReports(
+      Opencode1Adapter,
       settings,
       testPublication(settings.messages),
       fetcher,

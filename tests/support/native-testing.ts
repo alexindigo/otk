@@ -118,7 +118,7 @@ export function nativeHarness(native: TestNative): Harness {
       harness: settings.harness,
       messages: settings.messages,
     }, testPublication(settings.messages))
-    : new OpencodeV1Adapter({
+    : withTestReports(OpencodeV1Adapter, {
       ...settings,
       harness: { ...settings.harness, url: native.url, db: native.db },
     }, testPublication());

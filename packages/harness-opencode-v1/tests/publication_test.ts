@@ -1,30 +1,41 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import type { HarnessSink } from "@otk/harness";
+import type { ReportPort } from "@otk/contract";
 import { connectionPublication } from "../publication.ts";
 
 Deno.test("connection publication ports permanently drop every publication after their own abort", () => {
   const calls: string[] = [], controller = new AbortController();
-  const target: HarnessSink & {
-    error(value: { code: string; message: string }): void;
-  } = {
-    error: () => calls.push("error"),
-    connection: () => calls.push("connection"),
-    indexReset: () => calls.push("reset"),
-    indexUpsert: () => calls.push("upsert"),
-    indexRemove: () => calls.push("remove"),
+  const target: Parameters<typeof connectionPublication>[0] = {
+    packet: () => calls.push("reset"),
+    session: () => calls.push("upsert"),
     content: () => calls.push("content"),
     heldContent: () => calls.push("held content"),
     heldRepair: () => calls.push("held repair"),
-    bootstrapComplete: () => calls.push("bootstrap"),
     invalidate: () => calls.push("invalidated"),
   };
-  const old = connectionPublication(target, controller.signal);
-  const publish = (sink: HarnessSink) => {
+  const report: ReportPort = {
+    open: () => ({ stream: "live" }),
+    close() {},
+    status: () => calls.push("status"),
+    sessions: () => calls.push("sessions"),
+    requests() {},
+    transcript() {},
+    projects() {},
+  };
+  function activeStream() {
+    return "live";
+  }
+  const old = connectionPublication(
+    target,
+    report,
+    activeStream,
+    controller.signal,
+  );
+  const publish = (sink: ReturnType<typeof connectionPublication>) => {
     sink.connection("connected");
-    sink.indexReset([]);
-    sink.indexRemove("s");
-    sink.indexUpsert({
+    sink.packet([]);
+    sink.remove("s");
+    sink.session({
       id: "s",
       projectID: "p",
       directory: "/p",
@@ -45,7 +56,7 @@ Deno.test("connection publication ports permanently drop every publication after
     sink.heldRepair?.("s", { kind: "message", messageID: "m" });
     sink.bootstrapComplete();
     sink.invalidate({ version: { generation: 1, revision: 0 } });
-    (sink as typeof target).error?.({
+    sink.error({
       code: "inventory",
       message: "Safe inventory failure",
     });
@@ -55,6 +66,8 @@ Deno.test("connection publication ports permanently drop every publication after
   controller.abort();
   const replacement = connectionPublication(
     target,
+    report,
+    activeStream,
     new AbortController().signal,
   );
   publish(old);
@@ -65,31 +78,35 @@ Deno.test("connection publication ports permanently drop every publication after
   assertEquals(calls.length, 20);
 });
 
-Deno.test("V1 joins seed publication and fences a page after connection retirement", async function joinsProjectSeeds() {
+Deno.test("V1 reports project seeds while active and fences them after connection retirement", function fencesProjectSeeds() {
   const controller = new AbortController();
-  const held = Promise.withResolvers<void>();
-  const witnessed: boolean[] = [];
-  const target: HarnessSink = {
-    connection() {},
-    indexReset() {},
-    indexUpsert() {},
-    indexRemove() {},
+  let published = 0;
+  const target: Parameters<typeof connectionPublication>[0] = {
+    packet() {},
+    session() {},
     content() {},
     invalidate() {},
-    bootstrapComplete() {},
-    async projectSeeds(_rows, current) {
-      witnessed.push(current!());
-      await held.promise;
-      witnessed.push(current!());
+  };
+  const report: ReportPort = {
+    open: () => ({ stream: "live" }),
+    close() {},
+    status() {},
+    sessions() {},
+    requests() {},
+    transcript() {},
+    projects: () => {
+      published++;
     },
   };
-  const sink = connectionPublication(target, controller.signal);
-  const joined = sink.projectSeeds?.([]);
-  assertEquals(joined instanceof Promise, true);
-  assertEquals(witnessed, [true]);
+  const sink = connectionPublication(
+    target,
+    report,
+    () => "live",
+    controller.signal,
+  );
+  sink.projectSeeds([]);
+  assertEquals(published, 1);
   controller.abort();
-  held.resolve();
-  await joined;
-  assertEquals(sink.projectSeeds?.([]), undefined);
-  assertEquals(witnessed, [true, false]);
+  sink.projectSeeds([]);
+  assertEquals(published, 1);
 });

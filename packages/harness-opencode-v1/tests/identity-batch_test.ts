@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../../../tests/support/transcript-publication.ts";
 import { assertEquals, assertRejects } from "@std/assert";
 import type { DigestPort, NativeReadLane } from "@otk/harness";
 import { DigestNativeDb, OpencodeV1Adapter } from "@otk/harness-opencode-v1";
@@ -34,13 +37,15 @@ test("V1 identity batches preserve default and background admission", async func
     deleteIntent: unexpected,
     stop: () => Promise.resolve(),
   };
-  const worker = new OpencodeV1Adapter(
+  const worker = withTestReports(
+    OpencodeV1Adapter,
     config,
     testPublication(config.messages),
     unexpected,
     digest,
   );
-  const native = new OpencodeV1Adapter(
+  const native = withTestReports(
+    OpencodeV1Adapter,
     config,
     testPublication(config.messages),
     () => Promise.resolve(Response.json({ id: "ses_one", directory: "/repo" })),
@@ -66,7 +71,8 @@ test("V1 identity batches preserve default and background admission", async func
 
 test("native identities project only fresh keyed facts without content enrichment", async () => {
   const calls: string[] = [];
-  const adapter = new OpencodeV1Adapter(
+  const adapter = withTestReports(
+    OpencodeV1Adapter,
     cfg(),
     testPublication(cfg().messages),
     (input) => {

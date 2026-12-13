@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../support/transcript-publication.ts";
 import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
@@ -103,7 +106,8 @@ test("idle project bootstrap leaves native instances and project visit clocks un
     settings.harness.url = oc.url;
     settings.harness.db = oc.db;
     const requests: string[] = [];
-    adapter = new Opencode1Adapter(
+    adapter = withTestReports(
+      Opencode1Adapter,
       settings,
       testPublication(settings.messages),
       (input, options) => {
@@ -195,7 +199,8 @@ test("deleted project metadata does not prevent healthy sessions connecting and 
     const settings = cfg();
     settings.harness.url = oc.url;
     settings.harness.db = join(oc.root, "missing.db");
-    adapter = new Opencode1Adapter(
+    adapter = withTestReports(
+      Opencode1Adapter,
       settings,
       testPublication(settings.messages),
     );

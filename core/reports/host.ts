@@ -611,6 +611,18 @@ export function hostContractAdapter(
         formsChanged: function formsChanged() {
           if (!life.signal.aborted) notify(formListeners, "forms");
         },
+        readOutcomes: adapter.capabilities?.["sessions.live"]?.outcomes &&
+          function readOutcomes(input, { signal }) {
+            if (!isDeclared("sessions.live.outcomes")) {
+              return Promise.resolve({ items: [] });
+            }
+            return contractResult(
+              adapter.capabilities!["sessions.live"]!.outcomes!(
+                input,
+                call(signal),
+              ),
+            );
+          },
         readProjects: adapter.capabilities?.["projects.native"]?.list &&
           function readProjects(signal) {
             return contractResult(

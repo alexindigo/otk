@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../../../tests/support/transcript-publication.ts";
 import { assertEquals } from "@std/assert";
 import { SessionIndex } from "@otk/harness";
 import { cfg, fixture } from "../../../tests/support/config.ts";
@@ -40,7 +43,8 @@ test("@load @transport project activity reconciliation reads stay constant with 
       time: { created: 1, updated: 2 },
     }));
     let ready = false, reads = 0;
-    const adapter = new OpencodeV1Adapter(
+    const adapter = withTestReports(
+      OpencodeV1Adapter,
       settings,
       testPublication(settings.messages),
       (input, options) => {

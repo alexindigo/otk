@@ -27,6 +27,9 @@ interface ReportingHarness {
   readReportedSession(id: SessionID, signal: AbortSignal): Promise<SessionFact>;
   readProjects(signal: AbortSignal): Promise<NativeProjectListResult>;
   readPageFacts?: import("../../core/reports/page-read.ts").ReadNativePage;
+  liveOutcomes?: NonNullable<
+    Parameters<typeof legacyReportBinding>[0]["readOutcomes"]
+  >;
 }
 
 /** Direct legacy-adapter fixtures use the same real report bridge as main. */
@@ -54,9 +57,17 @@ export function withTestReports<
     readProjects: function readProjects(signal) {
       return adapter.readProjects(signal);
     },
+    readOutcomes: function readOutcomes(input, call) {
+      return adapter.liveOutcomes?.(input, call) ??
+        Promise.resolve({ items: [] });
+    },
   });
   const adapter = new create(
-    { ...config, report: binding.report } as Config,
+    {
+      ...config,
+      report: binding.report,
+      digestReadback: binding.digestReadback,
+    } as unknown as Config,
     publication,
     ...options,
   );
@@ -66,9 +77,25 @@ export function withTestReports<
     if (sink.index) return start.call(adapter.core, sink);
     // Direct fixtures may only record sink output. Report-owned projections
     // need the real index the production host supplies, including its updates.
-    const index = new IndexStore();
+    let packetDepth = 0;
+    const queued = new Map<string, Parameters<HarnessSink["indexUpsert"]>[0]>();
+    const index = new class extends IndexStore {
+      override publicationPacket(apply: () => void): void {
+        packetDepth++;
+        try {
+          super.publicationPacket(apply);
+        } finally {
+          if (--packetDepth === 0 && queued.size) {
+            const flushed = [...queued.values()];
+            queued.clear();
+            for (const entry of flushed) sink.indexUpsert(entry);
+          }
+        }
+      }
+    }();
     index.observe(function record(entry) {
-      sink.indexUpsert(entry);
+      if (packetDepth > 0) queued.set(entry.id, entry);
+      else sink.indexUpsert(entry);
     });
     return start.call(adapter.core, {
       ...sink,

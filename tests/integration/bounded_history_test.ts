@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../support/transcript-publication.ts";
 import { cfg } from "../support/config.ts";
 import { fixtureMessagePolicy } from "../support/message-pages.ts";
 import { v1NativeTests } from "../support/native-contract.ts";
@@ -117,7 +120,8 @@ test("stock WAL metadata and bounded API fallback reach revert, task cards and a
     });
     const reads: URL[] = [];
     for (const mode of ["SQL", "API"]) {
-      const adapter = new Opencode1Adapter(
+      const adapter = withTestReports(
+        Opencode1Adapter,
         {
           ...cfg(),
           harness: {

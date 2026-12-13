@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../../../tests/support/transcript-publication.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { assertEquals } from "@std/assert";
 import { Client } from "../client.ts";
@@ -64,7 +67,8 @@ test("bootstrap permission reply retains its listing instance even when session 
   db.close();
   settings.harness.db = path;
   let connected = false, replies = 0;
-  const adapter = new Opencode1Adapter(
+  const adapter = withTestReports(
+    Opencode1Adapter,
     settings,
     testPublication(settings.messages),
     (input, options) => {

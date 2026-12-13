@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../../../tests/support/transcript-publication.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { type DigestPort, type HarnessSink, SessionIndex } from "@otk/harness";
 import type { ContentOp, SessionMetadata } from "@otk/protocol";
+import { reportedPermissions } from "../../../core/reports/reads.ts";
 import { OpencodeV1Adapter } from "../adapter.ts";
 import { permissionOptions } from "../permissions.ts";
 import { sourceRef } from "../records.ts";
@@ -272,7 +276,7 @@ test("V1 permission publishes while live project discovery is held", async () =>
       },
     ]);
     assertEquals(
-      await f.adapter.capabilities.permissions!.listPermissions(f.parent.id),
+      reportedPermissions(f.adapter.core, f.parent.id),
       requests,
     );
     assertEquals(f.index.getMetadata(f.child.id)?.attention.permissions, 1);
@@ -371,7 +375,17 @@ async function routedAdapter(
       if (directory !== undefined && beforeProjectRefresh) {
         await beforeProjectRefresh(directory);
       }
-      return { projects: [], hints: [] };
+      return {
+        projects: directory !== undefined
+          ? [{
+            directory,
+            sessionCount: 1,
+            lastActivity: 1,
+            authority: "current",
+          }]
+          : [],
+        hints: [],
+      };
     },
     catalog: () => Promise.reject(new Error("No population catalog")),
     async hydrate(ids) {
@@ -409,7 +423,8 @@ async function routedAdapter(
     deleteIntent: () => Promise.resolve(),
   };
   let stream!: ReadableStreamDefaultController<Uint8Array>, ready = false;
-  const adapter = new OpencodeV1Adapter(
+  const adapter = withTestReports(
+    OpencodeV1Adapter,
     cfg(),
     testPublication(cfg().messages),
     (input, init) => {

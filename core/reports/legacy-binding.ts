@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { ReportPort } from "@otk/contract";
-import type { HarnessCore } from "@otk/harness";
+import type { HarnessCore, SessionIndexView } from "@otk/harness";
 import {
   createReportBridge,
   type ReportBridge,
@@ -31,6 +31,8 @@ export function legacyReportBinding(
   },
 ) {
   let bridge: ReportBridge | undefined;
+  let worker: SessionIndexView | undefined;
+  let stopping: Promise<void> | undefined;
   let generation = 0;
   const report: ReportPort = {
     open(input) {
@@ -39,7 +41,7 @@ export function legacyReportBinding(
     },
     close(input) {
       const active = boundStream(input, generation);
-      if (active) bridge?.close(active);
+      if (active && !stopping) bridge?.close(active);
     },
     status(input) {
       bridge?.status(input);
@@ -61,6 +63,32 @@ export function legacyReportBinding(
       if (active) bridge?.projects(active);
     },
   };
+  // Temporary worker and transcript reads. The reporting adapter never holds the
+  // scoped index or sees its request, hierarchy or publication operations.
+  const digestReadback = {
+    hydrated(id: string) {
+      const row = worker?.getMetadata(id);
+      if (row && !row.deleted) return row;
+    },
+    helper(id: string) {
+      return worker?.helper(id);
+    },
+    observeHelper(notify: (id: string) => void) {
+      return worker?.observeDigest(notify);
+    },
+    turns(id: string) {
+      return worker?.get(id)?.digest.turns;
+    },
+    activityRecovery(): readonly string[] {
+      return (worker?.snapshotEntries() ?? []).flatMap(function demand(row) {
+        return !row.deleted &&
+            (row.status !== "idle" || row.attention.error ||
+              row.attention.permissions || row.attention.questions)
+          ? [row.id]
+          : [];
+      });
+    },
+  };
   function bind(core: HarnessCore, readPage?: ReadNativePage): void {
     const { start, stop, subscriptions } = core;
     let pageSink: Parameters<HarnessCore["start"]>[0] | undefined;
@@ -80,8 +108,10 @@ export function legacyReportBinding(
       if (bridge) return await start.call(core, sink);
       const epoch = ++generation;
       pageSink = sink;
+      worker = sink.index;
       const next = createReportBridge({
         ...options,
+        legacyPackets: true,
         sink,
         startGeneration: function startGeneration() {
           return generation;
@@ -93,23 +123,24 @@ export function legacyReportBinding(
       } catch (error) {
         if (generation === epoch) {
           bridge = undefined;
+          worker = undefined;
           generation++;
         }
         throw error;
       }
     };
-    core.stop = async function stopReporting() {
-      const epoch = generation;
+    core.stop = function stopReporting() {
+      if (stopping) return stopping;
       const owner = bridge;
-      try {
-        await stop.call(core);
-      } finally {
-        if (epoch === generation) {
-          await owner?.stopTranscript();
-          bridge = undefined;
-          generation++;
-        }
-      }
+      stopping = stop.call(core).finally(async function stopped() {
+        await owner?.stopTranscript();
+        owner?.dispose();
+        bridge = undefined;
+        worker = undefined;
+        generation++;
+        stopping = undefined;
+      });
+      return stopping;
     };
     core.subscriptions = function reportDemand(id, count) {
       if (!count) {
@@ -124,5 +155,5 @@ export function legacyReportBinding(
       return bridge;
     });
   }
-  return { report, bind, publishReads };
+  return { report, bind, publishReads, digestReadback };
 }
