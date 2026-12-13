@@ -520,7 +520,7 @@ export const adapterBoundaryBaseline: readonly BaselineEntry[] = [
   { path: "tests/support/digest-consumer.ts", rule: "import", count: 2 },
   { path: "tests/support/digest-consumer.ts", rule: "name", count: 9 },
   { path: "tests/support/error-observations.ts", rule: "import", count: 2 },
-  { path: "tests/support/error-observations.ts", rule: "name", count: 18 },
+  { path: "tests/support/error-observations.ts", rule: "name", count: 15 },
   { path: "tests/support/fixture-controller.ts", rule: "name", count: 13 },
   { path: "tests/support/held-native-lanes.ts", rule: "name", count: 1 },
   { path: "tests/support/helper-model-fixture.ts", rule: "import", count: 1 },

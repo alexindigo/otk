@@ -266,7 +266,7 @@ function activityEvidence(
           : undefined,
         terminalObservedLive: terminal.observedLive,
         legacyAcknowledgement: terminal.acknowledgement,
-        terminalFailure: terminal.failure,
+        terminalFailure: omitUndefined(terminal.failure),
       })
       : {}),
   };
@@ -301,7 +301,7 @@ export function sessionFactToMetadata(fact: SessionFact): SessionMetadata {
   const errorState = fact.failure &&
     (fact.cleared?.includes("failure")
       ? { revision: fact.failure.revision, observations: [] }
-      : structuredClone(fact.failure));
+      : omitUndefined(fact.failure));
   return {
     id: fact.id,
     parentID: fact.parentID,
@@ -455,7 +455,7 @@ function runStatusFor(
       at,
       state: "failed",
       cause,
-      ...(failure ? { failure } : {}),
+      ...(failure ? { failure: omitUndefined(failure) } : {}),
     };
   }
   if (state === "retrying" && attempt !== undefined && cause !== undefined) {
@@ -611,6 +611,7 @@ export function partFactToPart(
         name: fact.name ?? kind,
         data: fact.data,
         content: fact.content,
+        failure: fact.publicFailure,
         runAttempt: fact.runAttempt,
         activity: fact.activity && {
           ...fact.activity,
@@ -630,7 +631,6 @@ export function partFactToPart(
           body: activityBody(fact.activity),
         },
       });
-      if (fact.publicFailure) part.failure = fact.publicFailure;
       return part;
     }
     case "tool":
@@ -915,7 +915,8 @@ export function createReportBridge(
     NonNullable<MessageFact["questions"]>
   >();
   const endedParts = new Map<SessionID, Set<string>>();
-  const deleted = new Set<SessionID>();
+  const deleted = new Set<string>();
+  const deletionCuts = new Map<SessionID, number>();
   const suspended = new Set<SessionID>();
   const replies = new Map<SessionID, ActivityFact>();
   const helperActivityStreams = new Map<SessionID, StreamID>();
@@ -1031,6 +1032,7 @@ export function createReportBridge(
     messages.clear();
     endedParts.clear();
     deleted.clear();
+    deletionCuts.clear();
     suspended.clear();
     replies.clear();
     helperActivityStreams.clear();
@@ -1175,11 +1177,7 @@ export function createReportBridge(
   function sessionIndex(input: SessionsReport, stream: Stream): void {
     const upserts = new Map<SessionID, SessionMetadata>();
     for (const fact of input.upsert ?? []) {
-      if (deleted.has(fact.id)) {
-        if (!legacyPackets) continue;
-        // The legacy producer fences its deleted identities until native admission.
-        deleted.delete(fact.id);
-      }
+      if (deleted.has(fact.id)) continue;
       const current = upserts.get(fact.id) ??
         (sink.index
           ? sink.index.getMetadata(fact.id)
@@ -1224,6 +1222,7 @@ export function createReportBridge(
     if (input.complete?.authority === "current") {
       const rows: SessionMetadata[] = [];
       for (const id of input.complete.ids) {
+        if (deleted.has(id)) continue;
         const row = metadata.get(id)?.value;
         if (row) rows.push(row);
         stream.sessions.add(id);
@@ -1256,6 +1255,8 @@ export function createReportBridge(
   }
   function retireDeletedTranscript(id: SessionID): void {
     deleted.add(id);
+    deletionCuts.set(id, ++position);
+    routeReads.delete(id);
     publication.sessionEnded(id, "deleted");
     publication.release(id);
     publication.resetClock(id);
@@ -1275,10 +1276,15 @@ export function createReportBridge(
   function mergeListed(items: readonly SessionMetadata[]): SessionMetadata[] {
     synchronizeStart();
     const index = sink.index;
-    if (!index) return [...items];
+    if (!index) {
+      return items.filter(function live(row) {
+        return !deleted.has(row.id);
+      });
+    }
     const rows: SessionMetadata[] = [];
     index.publicationPacket(function applyList() {
       for (const next of items) {
+        if (deleted.has(next.id)) continue;
         const previous = index.getMetadata(next.id);
         const row = mergeSessionMetadata(previous, next, true);
         if (row !== previous) {
@@ -1444,7 +1450,8 @@ export function createReportBridge(
       });
     for (const entry of rows) {
       if (
-        entry.status === "idle" || active.has(entry.id as SessionID) ||
+        entry.status === "idle" || deleted.has(entry.id) ||
+        active.has(entry.id as SessionID) ||
         ("deleted" in entry && entry.deleted)
       ) continue;
       const row = sink.index?.getMetadata(entry.id) ??
@@ -1469,11 +1476,12 @@ export function createReportBridge(
     if (!ids.length) return;
     const requested = new Set(ids);
     const signal = stream.life.signal;
+    const cut = position;
     void readOutcomes({ ids }, { signal }).then(function apply(result) {
       synchronizeStart();
       if (signal.aborted) return;
       for (const { id, terminal } of result.items) {
-        if (!requested.has(id) || !terminal) continue;
+        if (!requested.has(id) || !terminal || retiredSince(id, cut)) continue;
         const row = sink.index?.getMetadata(id) ?? metadata.get(id)?.value;
         if (!row) continue;
         projectActivity({
@@ -1485,6 +1493,9 @@ export function createReportBridge(
     }).catch(function failed(error) {
       if (!signal.aborted) log({ report: "sessions.live.outcomes", error });
     });
+  }
+  function retiredSince(id: SessionID, cut: number): boolean {
+    return deleted.has(id) || (deletionCuts.get(id) ?? 0) > cut;
   }
   function sessionBootstrap(
     bootstrapped: true | undefined,
@@ -1499,6 +1510,8 @@ export function createReportBridge(
       const stream = accept(input.stream, "sessions");
       if (!stream) return;
       const publishSessions = function publishSessions() {
+        // Only native streamed upserts may lift a deletion fence.
+        for (const { id } of input.upsert ?? []) deleted.delete(id);
         sessionIndex(input, stream);
         sessionActivity(input.activity ?? [], stream, input.stream);
         reconcileCompleteActivity(input);
@@ -2110,7 +2123,7 @@ export function createReportBridge(
       }
       publishTranscript(session, {
         op: "session.error",
-        errorState: structuredClone(failure),
+        errorState: omitUndefined(failure),
         error,
       });
     }
@@ -2439,14 +2452,18 @@ export function createReportBridge(
     stream: StreamID | undefined,
   ): void {
     const index = sink.index;
-    if (!readSession || !index || !stream || !streams.has(stream)) return;
+    if (
+      !readSession || !index || !stream || !streams.has(stream) ||
+      deleted.has(session)
+    ) return;
+    const streamID = stream;
     const missing = [session, ...index.ancestors(session)].find(
       function missingRow(id) {
         const row = index.getMetadata(id);
         return !row || id === session && !row.directory;
       },
     );
-    if (!missing) return;
+    if (!missing || deleted.has(missing)) return;
     const earlier = routeReads.get(missing);
     if (earlier?.task || earlier && earlier.after > now()) return;
     const attempt = {
@@ -2457,15 +2474,24 @@ export function createReportBridge(
     const signal = routes.signal;
     routeReads.set(missing, attempt);
     attempt.task = Promise.resolve().then(function readMissing() {
-      return readSession(missing as SessionID, signal);
-    }).then(function admit(fact) {
       if (
-        signal.aborted || !accept(stream!, "request-route") ||
+        signal.aborted || startGeneration() !== generation ||
+        !streams.has(streamID) || routeReads.get(missing) !== attempt ||
+        deleted.has(session) || deleted.has(missing)
+      ) return;
+      return readSession(missing as SessionID, signal);
+    }).then(function applyRoute(fact) {
+      if (!fact || signal.aborted) return;
+      const owner = accept(streamID, "request-route");
+      if (
+        !owner || routeReads.get(missing) !== attempt || deleted.has(missing) ||
         fact.id !== missing
       ) return;
-      sessions({ stream: stream!, upsert: [fact] });
+      index.publicationPacket(function publishRoute() {
+        sessionIndex({ stream: streamID, upsert: [fact] }, owner);
+      });
     }).catch(function routeFailed(error) {
-      if (!signal.aborted) {
+      if (!signal.aborted && routeReads.get(missing) === attempt) {
         log({ report: "request-route", session: missing as SessionID, error });
       }
     }).finally(function settleRoute() {
@@ -2618,7 +2644,7 @@ export function createReportBridge(
   function requests(report: RequestsReport): void {
     try {
       const stream = accept(report.stream, "requests");
-      if (!stream) return;
+      if (!stream || deleted.has(report.session)) return;
       const input = declaredRequestReport(report);
       if (!input) return;
       const { session } = input;
@@ -2787,7 +2813,10 @@ export function createReportBridge(
     try {
       synchronizeStart();
       const cut = cuts.get(token);
-      if (!cut || session !== cut.session || cut.generation !== generation) {
+      if (
+        !cut || session !== cut.session || cut.generation !== generation ||
+        retiredSince(session, cut.position)
+      ) {
         return;
       }
       const state = requestState(session);

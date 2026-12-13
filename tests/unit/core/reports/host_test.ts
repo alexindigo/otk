@@ -40,6 +40,52 @@ const session = {
 const environment = { id: "place", epoch: 1, facets: {} };
 const settings = { option: true };
 
+Deno.test("live and queried session failures have the same presentation", async function testHostedFailureCoherence() {
+  const failure = {
+    revision: 1,
+    currentRequestID: "request",
+    observations: [{
+      id: "request",
+      source: "http" as const,
+      message: "Not admitted",
+      operation: undefined,
+    }],
+  };
+  const { harness, sink, calls, reporter, liveStream } = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    undefined,
+    {
+      session() {
+        return Promise.resolve({ session: { ...session, failure } });
+      },
+    },
+  );
+  await harness.core.start(sink);
+  try {
+    const stream = liveStream();
+    harness.core.subscriptions(id, 1);
+    reporter.sessions({ stream, upsert: [{ ...session, failure }] });
+    reporter.transcript({ stream, session: id, state: { failure } });
+    const state = (await harness.core.getSession(id)).errorState;
+    const row = calls.findLast(function upsert([kind]) {
+      return kind === "upsert";
+    })?.[1] as import("@otk/protocol").SessionMetadata;
+    assertEquals(state, row.attention.errorState);
+    const report = calls.findLast(function errorState([kind, , op]) {
+      return kind === "content" &&
+        (op as ContentOp | undefined)?.op === "session.error";
+    })?.[2] as Extract<ContentOp, { op: "session.error" }> | undefined;
+    assertEquals(state, report?.errorState);
+    assertEquals(state?.observations[0]?.message, "Not admitted");
+  } finally {
+    await harness.core.stop();
+  }
+});
+
 function fixture(
   check?: CheckResult,
   includeCapabilities = true,

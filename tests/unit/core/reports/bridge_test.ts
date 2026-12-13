@@ -1,14 +1,24 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
 import { markdown } from "@otk/content";
-import type { MessageFact, SessionID } from "@otk/contract";
-import type { HarnessSink, TranscriptIngress } from "@otk/harness";
+import type {
+  MessageFact,
+  SessionFact,
+  SessionID,
+  SessionsLiveOutcomesResult,
+} from "@otk/contract";
+import {
+  type HarnessSink,
+  SessionIndex,
+  type TranscriptIngress,
+} from "@otk/harness";
 import type { ContentOp } from "@otk/protocol";
 import {
   createReportBridge,
   harnessStatusFor,
   messageFactToMessage,
   partFactToPart,
+  type ReportBridgeOptions,
   requestFactToOp,
   sessionFactToMetadata,
   snapshotRange,
@@ -80,6 +90,11 @@ Deno.test("report projection preserves structured execution and record failures"
     diagnosticID: "diagnostic",
     facts: { runVerdict: true as const, reason: "Usage limit reached" },
   };
+  const reported = {
+    ...failure,
+    field: undefined,
+    facts: { ...failure.facts, status: undefined },
+  };
   const message = messageFactToMessage(session, {
     id: "failure",
     role: "context",
@@ -90,14 +105,81 @@ Deno.test("report projection preserves structured execution and record failures"
       state: "failed",
       cause: "Usage limit reached",
     },
-    runFailure: failure,
-    parts: [{ kind: "external", id: "failure:record", publicFailure: failure }],
+    runFailure: reported,
+    parts: [{
+      kind: "external",
+      id: "failure:record",
+      publicFailure: reported,
+    }],
   });
   assert(message.role === "context" && message.runStatus?.state === "failed");
   assertEquals(message.runStatus.failure, failure);
+  assert(!Object.hasOwn(message.runStatus.failure!, "field"));
+  assert(!Object.hasOwn(message.runStatus.failure!.facts!, "status"));
   const part = message.parts[0];
   assert(part.kind === "external");
   assertEquals(part.failure, failure);
+  assert(!Object.hasOwn(part.failure!, "field"));
+  assert(!Object.hasOwn(part.failure!.facts!, "status"));
+});
+
+Deno.test("structured session failures keep exact state and explicit clearing across projections", function testSessionFailureProjection() {
+  const index = new SessionIndex();
+  const { bridge, stream, calls } = fixture([], { index });
+  const observation = {
+    id: "native-error",
+    source: "event" as const,
+    message: "Usage limit reached",
+    failure: {
+      code: "provider.auth",
+      retry: "none" as const,
+      diagnosticID: "diagnostic",
+      facts: { reason: "Usage limit reached" },
+    },
+  };
+  const expected = { revision: 7, observations: [observation] };
+  const reported = {
+    revision: 7,
+    currentRequestID: undefined,
+    observations: [{
+      ...observation,
+      eventID: undefined,
+      failure: { ...observation.failure, diagnosticSource: undefined },
+    }],
+  };
+  const fact = { id: session, failure: reported };
+  bridge.sessions({ stream, upsert: [fact] });
+  bridge.sessions({ stream, upsert: [{ id: session }] });
+  bridge.transcript({ stream, session, state: { failure: reported } });
+  const read = sessionFactToMetadata(fact).attention.errorState;
+  const indexed = index.getMetadata(session)?.attention.errorState;
+  const published = calls.at(-1)?.[2] as ContentOp | undefined;
+  assert(published?.op === "session.error");
+  for (const state of [read, indexed, published.errorState]) {
+    assertEquals(state, expected);
+    assert(!Object.hasOwn(state!, "currentRequestID"));
+    assert(!Object.hasOwn(state!.observations[0], "eventID"));
+    assert(!Object.hasOwn(state!.observations[0].failure!, "diagnosticSource"));
+  }
+  assertEquals(published.error, observation.message);
+
+  const cleared = { revision: 8, observations: [] };
+  bridge.sessions({
+    stream,
+    upsert: [{
+      id: session,
+      failure: { ...reported, revision: 8 },
+      cleared: ["failure"],
+    }],
+  });
+  bridge.transcript({ stream, session, state: { failure: cleared } });
+  assertEquals(index.getMetadata(session)?.attention.errorState, cleared);
+  assertEquals(calls.at(-1), ["publish", session, {
+    op: "session.error",
+    errorState: cleared,
+    error: undefined,
+  }]);
+  assert(Object.hasOwn(calls.at(-1)?.[2] as object, "error"));
 });
 
 Deno.test("reported prompt text stays literal and unstamped across snapshots", function () {
@@ -146,11 +228,21 @@ Deno.test("reported external shell activity retains literal output", function ()
   assertEquals(part.activity?.work, { kind: "shell" });
 });
 
-function fixture(members: string[] = []) {
+function fixture(
+  members: string[] = [],
+  { index, retainedSessions, ...reads }:
+    & Pick<
+      ReportBridgeOptions,
+      "readSession" | "readQuestions" | "readOutcomes"
+    >
+    & Pick<HarnessSink, "index" | "retainedSessions"> = {},
+) {
   const calls: unknown[][] = [];
   const retirements: unknown[][] = [];
   const deleting = new Set<string>();
   const sink = {
+    index,
+    retainedSessions,
     connection: function connection(state, problem) {
       calls.push(
         problem ? ["connection", state, problem] : ["connection", state],
@@ -163,9 +255,11 @@ function fixture(members: string[] = []) {
       calls.push(["capabilities"]);
     },
     indexUpsert: function indexUpsert(entry) {
+      index?.upsertMetadata(entry);
       calls.push(["upsert", entry.id, entry.activityAuthority]);
     },
     indexRemove: function indexRemove(id) {
+      index?.remove(id);
       calls.push(["remove", id]);
     },
     indexReset: function indexReset(entries) {
@@ -269,6 +363,7 @@ function fixture(members: string[] = []) {
     generation++;
   }
   const bridge = createReportBridge({
+    ...reads,
     sink: sink as HarnessSink,
     publication,
     declaredMembers: () => members,
@@ -287,8 +382,11 @@ function fixture(members: string[] = []) {
 }
 
 Deno.test("reported session deletion settles, releases and resets before fencing late reports", function testSessionDeletion() {
-  const { bridge, stream, calls, advance, retirements } = fixture();
+  const { bridge, stream, calls, advance, retirements } = fixture([
+    "questions.list",
+  ]);
   bridge.sessions({ stream, upsert: [{ id: session }] });
+  const { token } = bridge.markRequests({ session });
   bridge.sessions({ stream, remove: [session] });
   assertEquals(retirements, [
     ["session-ended", session, "deleted"],
@@ -298,17 +396,112 @@ Deno.test("reported session deletion settles, releases and resets before fencing
   const count = calls.length;
   bridge.sessions({
     stream,
-    upsert: [{ id: session }],
     activity: [{ session, state: "busy", reply: "r" }],
   });
   bridge.transcript({ stream, session, snapshot: { messages: [] } });
+  const items = [{ id: "stale", kind: "question" }];
+  bridge.requests({ stream, session, upsert: items });
   assertEquals(calls.length, count);
+
+  bridge.sessions({ stream, upsert: [{ id: session }] });
+  assertEquals(calls.slice(count), [["upsert", session, "unknown"]]);
+  bridge.applyPulledRequests({ session, token, items });
+  assertEquals(bridge.requestViews(session), []);
+
+  bridge.sessions({ stream, remove: [session] });
   advance();
-  bridge.sessions({
-    stream: bridge.open({}).stream,
-    upsert: [{ id: session }],
+  const next = bridge.open({}).stream;
+  const restarted = calls.length;
+  bridge.sessions({ stream, upsert: [{ id: session }] });
+  assertEquals(calls.slice(restarted), [["diagnostic", {
+    report: "sessions",
+    stream,
+    dropped: 1,
+  }]]);
+  bridge.sessions({ stream: next, upsert: [{ id: session }] });
+  assertEquals(calls.at(-1), ["upsert", session, "unknown"]);
+});
+
+Deno.test("deleted request routes cannot publish a late read across same-stream readmission", async function testDeletedRequestRoute() {
+  const index = new SessionIndex();
+  const begun = Promise.withResolvers<SessionID>();
+  const late = Promise.withResolvers<SessionFact>();
+  const routeReads: SessionID[] = [];
+  const { bridge, stream } = fixture(["questions.list"], {
+    index,
+    readSession: function readSession(id) {
+      routeReads.push(id);
+      begun.resolve(id);
+      return late.promise;
+    },
+    readQuestions: function readQuestions() {
+      return Promise.resolve();
+    },
   });
-  assertEquals(calls.length, count + 1);
+  bridge.sessions({ stream, upsert: [{ id: session }] });
+  const upsert = [{ id: "request", kind: "question" }];
+  bridge.requests({ stream, session, upsert });
+  assertEquals(await begun.promise, session);
+  const oldRoute = bridge.refreshQuestions(session);
+  await Promise.resolve(); // Let refreshQuestions join the original attempt.
+
+  bridge.sessions({ stream, remove: [session] });
+  bridge.requests({ stream, session, upsert });
+  assertEquals(
+    bridge.mergeListed([sessionFactToMetadata({ id: session })]),
+    [],
+  );
+  await Promise.resolve();
+  assertEquals(routeReads, [session]);
+  assertEquals(index.getMetadata(session), undefined);
+
+  bridge.sessions({ stream, upsert: [{ id: session, title: "Fresh" }] });
+  late.resolve({
+    id: session,
+    title: "Stale route",
+    updated: 100,
+    workspace: { kind: "directory", path: "/old" },
+  });
+  await oldRoute;
+  assertEquals(index.getMetadata(session)?.title, "Fresh");
+  assertEquals(index.getMetadata(session)?.directory, "");
+});
+
+Deno.test("retained outcomes cannot cross deletion but still apply to uninterrupted sessions", async function testDeletedRetainedOutcome() {
+  const index = new SessionIndex();
+  const outcomes = Promise.withResolvers<SessionsLiveOutcomesResult>();
+  const { bridge, stream } = fixture([], {
+    index,
+    retainedSessions: [session, other],
+    readOutcomes: function readOutcomes() {
+      return outcomes.promise;
+    },
+  });
+  bridge.sessions({
+    stream,
+    upsert: [{ id: session }, { id: other }],
+    bootstrapped: true,
+  });
+  bridge.sessions({ stream, remove: [session] });
+  bridge.sessions({ stream, upsert: [{ id: session }] });
+  const failure = {
+    code: "provider.auth",
+    retry: "none" as const,
+    diagnosticID: "diagnostic",
+  };
+  const terminal = {
+    terminal: 10,
+    outcome: "failed",
+    failure: { ...failure, field: undefined },
+  };
+  outcomes.resolve({
+    items: [{ id: session, terminal }, { id: other, terminal }],
+  });
+  await outcomes.promise;
+  assertEquals(index.getMetadata(session)?.activity?.terminal, undefined);
+  const published = index.getMetadata(other)?.activity?.terminalFailure;
+  assertEquals(published, failure);
+  assert(!Object.hasOwn(published!, "field"));
 });
 
 Deno.test("unavailable reports publish problems without raising errors", function testStatus() {

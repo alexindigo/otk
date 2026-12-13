@@ -2965,18 +2965,9 @@ export class OpencodeV1Adapter implements Harness {
       ? (p.info as Session)?.id
       : p.sessionID ?? (p.info as Info)?.sessionID ??
         (p.part as RawPart)?.sessionID;
-    if (typeof nativeID === "string" && type.startsWith("message.")) {
-      const id = ids.encode(nativeID);
-      this.#transcript.changed(id);
-      const messageID = type === "message.updated"
-        ? (p.info as Info | undefined)?.id
-        : (p.part as RawPart | undefined)?.messageID ?? p.messageID;
-      if (typeof messageID === "string") {
-        sink.transcript(id, { changed: [messageID] });
-      }
-    }
+    const sessionID = typeof nativeID === "string" ? ids.encode(nativeID) : "";
     if (this.digest && typeof nativeID === "string") {
-      const id = ids.encode(nativeID), revision = ++this.#digestRevision;
+      const id = sessionID, revision = ++this.#digestRevision;
       if (type === "session.deleted") {
         this.#retired.add(id);
         this.#selectionIntents.release(nativeID);
@@ -3087,7 +3078,22 @@ export class OpencodeV1Adapter implements Harness {
     }
     const info = p.info as Info | undefined;
     const raw = p.part as RawPart | undefined;
-    const sessionID = typeof nativeID === "string" ? ids.encode(nativeID) : "";
+    // Digest observation above owns durable generations. Fence only the live
+    // projections here, before they can create state for this retired session.
+    if (
+      this.#retired.has(sessionID) &&
+      type !== "session.created" && type !== "session.updated" &&
+      type !== "session.deleted"
+    ) return;
+    if (sessionID && type.startsWith("message.")) {
+      this.#transcript.changed(sessionID);
+      const messageID = type === "message.updated"
+        ? info?.id
+        : raw?.messageID ?? p.messageID;
+      if (typeof messageID === "string") {
+        sink.transcript(sessionID, { changed: [messageID] });
+      }
+    }
     if (
       sessionID && type === "message.part.updated" && raw &&
       (raw.tool === "task" && raw.state?.status === "completed" ||
@@ -3143,7 +3149,7 @@ export class OpencodeV1Adapter implements Harness {
         // Retain its direct attention/actions while native metadata recovers.
         this.diagnostic("warn", "pending input routing", error);
       }
-      if (!this.#current(controller)) return;
+      if (!this.#current(controller) || this.#retired.has(sessionID)) return;
     }
     let entry = this.#cache.row(sessionID);
     if (
@@ -3159,11 +3165,6 @@ export class OpencodeV1Adapter implements Harness {
       entry = this.#activityEntry(sessionID, event.directory);
       sink.session(entry);
     }
-    if (
-      this.#retired.has(sessionID) &&
-      type !== "session.created" && type !== "session.updated" &&
-      type !== "session.deleted"
-    ) return;
     if (type === "session.created" || type === "session.updated") {
       this.#catalogExecutor?.invalidateSessionLists();
       if (typeof info?.id !== "string" || !info.id) {
