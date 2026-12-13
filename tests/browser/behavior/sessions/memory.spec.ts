@@ -67,10 +67,17 @@ test(
     );
     await project(entries[1].directory).click();
     await expect(page).toHaveURL(/tstv1-atmosphera$/);
+    const missing = "tstv1-missing";
+    await expect.poll(async () =>
+      (await state.product("navigation.default", {
+        directory,
+        preferred: missing,
+      })).remembered
+    ).toBe("deleted");
     await state.product("layout.location", {
       sidecarId: "local",
       directory,
-      sessionID: "tstv1-missing",
+      sessionID: missing,
     });
     await page.reload();
     await project(directory).click();

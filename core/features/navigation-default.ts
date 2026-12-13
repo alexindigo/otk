@@ -5,6 +5,7 @@ import {
   type ProjectDefault,
   type ProjectStatus,
   type RememberedOutcome,
+  type SessionHierarchyNode,
   type SessionMetadata,
   urgentStatus,
 } from "@otk/protocol";
@@ -37,6 +38,7 @@ export class NavigationDefault {
       entries(directory: string): readonly IndexMetadata[];
       status(id: string): ProjectStatus;
       open?(id: string): boolean;
+      openTaskEntries?(): Iterable<IndexMetadata>;
       openMark?(id: string): OpenMark;
       owner?(id: string): OwnerState;
       deleted?(id: string): boolean;
@@ -53,21 +55,27 @@ export class NavigationDefault {
     const reveal = input.attention === true;
     const scopes = [...new Set(this.source.scopes(directory, input.attention))];
     const entries = () => scopes.flatMap((scope) => this.source.entries(scope));
-    const belongs = (row: { id: string }) =>
+    const inCheckout = (row: { id: string }) =>
       scopes.includes(hierarchy.node(row.id)?.projectDirectory ?? "");
+    function belongsToProject(node: SessionHierarchyNode): boolean {
+      // A task owns navigation membership, not the session's native checkout.
+      return node.taskDirectory === undefined
+        ? scopes.includes(node.projectDirectory)
+        : hierarchy.project(node.taskDirectory) === directory;
+    }
     const current = <T extends { id: string }>(row: T) =>
       entries().find((entry) => entry.id === row.id) ?? row;
     const available = (id: string) =>
       reveal || this.source.open?.(id) !== false;
     const eligible = (row: { id: string; deleted?: unknown }) =>
-      belongs(row) && available(row.id) && !current(row).deleted;
+      inCheckout(row) && available(row.id) && !current(row).deleted;
     const recent = (
       a: Pick<SessionMetadata, "id" | "timeUpdated">,
       b: Pick<SessionMetadata, "id" | "timeUpdated">,
     ) => b.timeUpdated - a.timeUpdated || b.id.localeCompare(a.id);
     const attention = () =>
       entries().filter((row) =>
-        !row.deleted && belongs(row) && available(row.id) &&
+        !row.deleted && inCheckout(row) && available(row.id) &&
         this.source.status(row.id) !== "none"
       ).sort((a, b) => {
         const x = this.source.status(a.id), y = this.source.status(b.id);
@@ -121,8 +129,8 @@ export class NavigationDefault {
           sessions.identities,
           signal,
         );
-        const row = rows.find((row) => row.id === id);
-        if (row && hierarchy.node(id)) inProject = belongs(row);
+        const node = rows.some((row) => row.id === id) && hierarchy.node(id);
+        if (node) inProject = belongsToProject(node);
       }
       signal?.throwIfAborted();
       remembered = rememberedOutcome({
@@ -146,12 +154,20 @@ export class NavigationDefault {
       // The catalog includes the retained identities of persisted opens. A
       // paged native recency query can miss the open session behind closed rows.
       // The lamp is a D7 reveal, not a project-default fallback.
+      if (reveal) return result(null);
+      const candidates = [
+        ...entries(),
+        ...this.source.openTaskEntries?.() ?? [],
+      ];
       return result(
-        reveal
-          ? null
-          : entries().filter((row) =>
-            eligible(row) && hierarchy.node(row.id)?.ancestry === "complete"
-          ).sort(recent)[0]?.id ?? null,
+        candidates.filter(({ id, deleted }) => {
+          if (deleted || !available(id) || this.source.deleted?.(id)) {
+            return false;
+          }
+          const node = hierarchy.node(id);
+          return node?.ancestry === "complete" &&
+            (scopes.includes(node.projectDirectory) || belongsToProject(node));
+        }).sort(recent)[0]?.id ?? null,
       );
     }
     const candidates: SessionMetadata[] = [];
