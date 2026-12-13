@@ -18,6 +18,7 @@ import type {
   UsageReadInput,
 } from "@otk/contract";
 import {
+  type DigestPort,
   type Harness,
   type HarnessCore,
   HarnessError,
@@ -34,6 +35,7 @@ import {
   OperationFailure,
   type PromptBlocked,
   type PromptInput,
+  promptPost,
   type PromptReceipt,
 } from "@otk/protocol";
 import { ReaderGenerations } from "../digest/reader-generations.ts";
@@ -81,6 +83,8 @@ export interface ContractHostOptions {
   settings: Settings;
   sink?: HarnessSink;
   publication: TranscriptIngress;
+  /** OTK-only scheduler and projection leases, never passed to the adapter. */
+  digest?: Pick<DigestPort, "scope" | "release" | "hydrate">;
   bridgeDeps: Pick<
     ReportBridgeOptions,
     "now" | "diagnostic" | "recoveryPolicy"
@@ -706,7 +710,10 @@ export function hostContractAdapter(
         replaceReader();
       }
       if (isDeclared("sessions.live.hold")) {
-        for (const id of bound.retainedSessions ?? []) directHolds.add(id);
+        const terminalOnly = new Set(bound.retainedTerminalSessions);
+        for (const id of bound.retainedSessions ?? []) {
+          if (!terminalOnly.has(id)) directHolds.add(id);
+        }
         const ids = [...new Set([...directHolds, ...childHolds])].filter(
           function notHeld(id) {
             return !nativeHolds.has(id);
@@ -746,6 +753,11 @@ export function hostContractAdapter(
       await synchronizing;
       await detach();
     },
+    ...(options.digest?.hydrate && {
+      hydrate(ids: readonly string[], signal?: AbortSignal) {
+        return options.digest!.hydrate!(ids, signal ?? life.signal);
+      },
+    }),
     subscriptions(id, count) {
       publication.subscriptions(id, count);
       changePageDemand(id, count);
@@ -1027,6 +1039,12 @@ export function hostContractAdapter(
       },
     });
     const capabilities: Harness["capabilities"] = {
+      ...(options.digest && {
+        digests: {
+          scope: options.digest.scope.bind(options.digest),
+          release: options.digest.release.bind(options.digest),
+        },
+      }),
       ...(providers && { providers }),
       ...(catalogs && { catalogs }),
       ...(forms?.list && forms.reply && forms.cancel &&
@@ -1141,7 +1159,13 @@ export function hostContractAdapter(
           async prompt(input, operation) {
             return promptResult(
               await contractResult(
-                prompt.send!(promptInput(input), call(undefined, operation)),
+                prompt.send!(
+                  promptInput(input),
+                  call(
+                    undefined,
+                    operation?.beforePrompt ? promptPost(operation) : operation,
+                  ),
+                ),
               ),
             );
           },

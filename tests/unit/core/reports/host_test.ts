@@ -54,6 +54,7 @@ function fixture(
     message?: Adapter["messages"]["get"];
   },
   reader?: Parameters<typeof hostContractAdapter>[0]["reader"],
+  digest?: Parameters<typeof hostContractAdapter>[0]["digest"],
 ) {
   const calls: unknown[][] = [];
   const publication = new TranscriptPublication({
@@ -300,6 +301,7 @@ function fixture(
     sink,
     publication,
     reader,
+    digest,
     bridgeDeps: {
       recoveryPolicy: reads?.message
         ? { recoveryconcurrency: 1, recoverypending: 4 }
@@ -2884,6 +2886,59 @@ Deno.test("host keeps selection and reply coverage that come from outside the bo
   }
 });
 
+Deno.test("host keeps terminal-only retention scalar and owns digest demand", async function testHostedDigestDemand() {
+  const calls: unknown[][] = [];
+  const f = fixture(
+    undefined,
+    true,
+    environment,
+    {
+      "sessions.live": {
+        hold({ ids }) {
+          calls.push(["hold", ids]);
+          return Promise.resolve({});
+        },
+      },
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      hydrate(ids, signal) {
+        calls.push(["hydrate", ids, signal]);
+        return Promise.resolve();
+      },
+      scope(owner, scope) {
+        calls.push(["scope", owner, scope]);
+      },
+      release(owner) {
+        calls.push(["release", owner]);
+      },
+    },
+  );
+  const { core, capabilities } = f.harness;
+  await core.start({
+    ...f.sink,
+    retainedSessions: [id, child],
+    retainedTerminalSessions: [id],
+  });
+  try {
+    const { signal } = new AbortController();
+    await core.hydrate!([id], signal);
+    const scope = { sessions: [child] };
+    capabilities.digests!.scope("view", scope);
+    capabilities.digests!.release("view");
+    assertEquals(calls, [["hold", [child]], ["hydrate", [id], signal], [
+      "scope",
+      "view",
+      scope,
+    ], ["release", "view"]]);
+  } finally {
+    await core.stop();
+  }
+});
+
 Deno.test("host archive witness remains held after the viewer leaves", async function testArchiveWitness() {
   const holds: string[] = [];
   const f = fixture(undefined, true, environment, {
@@ -2986,6 +3041,38 @@ Deno.test("host converts the required reads and captures the publication during 
   core.subscriptions(id, 0);
   assertEquals(calls.at(-1), ["release", { ids: [id] }]);
   await core.stop();
+});
+
+Deno.test("host checks prompt branch authority at the native effect fence", async function testHostedPromptFence() {
+  const { harness, calls, sink } = fixture();
+  await harness.core.start(sink);
+  try {
+    const op = operation();
+    await assertRejects(
+      () =>
+        harness.capabilities.prompt!.prompt({
+          sessionID: id,
+          messageID: "branch-fenced",
+          mode: "normal",
+          parts: [{ kind: "text", text: "Do not send this" }],
+        }, {
+          ...op,
+          beforePrompt: function beforePrompt() {
+            return Promise.reject(new Error("Branch changed"));
+          },
+        }),
+      Error,
+      "Branch changed",
+    );
+    assertEquals(
+      calls.some(function checkpoint(call) {
+        return call[0] === "intent";
+      }),
+      false,
+    );
+  } finally {
+    await harness.core.stop();
+  }
 });
 
 Deno.test("host maps prompt, permissions, model and agent lists, creation and subscription calls", async function testCapabilities() {

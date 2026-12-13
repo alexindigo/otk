@@ -21,6 +21,8 @@ import { MessageRecovery } from "../recovery.ts";
 import { mapIndex } from "../map.ts";
 import { diagnosticsLog } from "../../../core/diagnostics-log.ts";
 import type { Info, Session } from "../types.ts";
+import { sourceRef } from "../records.ts";
+import type { SessionID } from "@otk/contract";
 
 const wait = async (predicate: () => boolean) => {
   const deadline = Date.now() + 3000;
@@ -903,6 +905,12 @@ test("held V1 reply resumes from a snapshot before buffered reconnect appends", 
   const snapshot = Promise.withResolvers<Response>();
   const record = await recording(
     (url) => {
+      if (url.pathname === "/session/root/message/msg_live") {
+        return Promise.resolve(Response.json({
+          info: info(),
+          parts: [{ ...part, text: cut }],
+        }));
+      }
       if (!url.pathname.endsWith("/message")) return;
       reads.push(url.pathname);
       return snapshot.promise;
@@ -948,6 +956,18 @@ test("held V1 reply resumes from a snapshot before buffered reconnect appends", 
         op.op === "part.blocks" && JSON.stringify(op).includes(suffix.trim())
       )
     );
+    record.buffers.source = function forbidPublicationRead() {
+      throw new Error("V1 must own the text it last reported");
+    };
+    const { source } = await record.adapter.source.read!({
+      id: "opcv1-root" as SessionID,
+      ref: sourceRef({
+        origin: "message",
+        id: part.messageID,
+        path: `p:${part.id}`,
+      }),
+    }, { signal: new AbortController().signal });
+    assertEquals(JSON.parse(source.preview).text, cut + suffix);
   } finally {
     snapshot.resolve(Response.json([]));
     await record.adapter.core.stop();
