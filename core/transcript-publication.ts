@@ -216,7 +216,7 @@ export class TranscriptPublication implements TranscriptIngress {
     this.replay.publish(id, op);
   };
 
-  publish(id: string, op: TranscriptObservation): void {
+  publish(id: string, op: TranscriptObservation, durable = true): void {
     this.#acceptRemoval(id, op);
     if (op.op === "session.error" && op.error) this.sessionEnded(id, "error");
     if (
@@ -233,7 +233,7 @@ export class TranscriptPublication implements TranscriptIngress {
         new Set(op.message.parts.map((part) => part.id)),
       );
     }
-    this.#retain(id, op, false);
+    if (durable) this.#retain(id, op, false);
     this.#number(id, op);
   }
 

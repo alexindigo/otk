@@ -334,6 +334,8 @@ export class Transcript {
     string,
     Map<string, { messageID: string; settled?: ShellMessage }>
   >();
+  /** Sessions whose held running compaction preview is already invalidated. */
+  #staleCompactions = new Set<string>();
   /** Live lifecycle authority, never replaced by historical mapping. */
   #compactions = new Map<
     string,
@@ -956,7 +958,7 @@ export class Transcript {
       },
     };
   }
-  #publish(id: string, event: TranscriptObservation): void {
+  #publish(id: string, event: TranscriptObservation, durable = true): void {
     if (!this.#lifetime.signal.aborted) {
       event = this.#causalEvent(id, event);
       if (event.op === "message.upsert") {
@@ -970,7 +972,9 @@ export class Transcript {
       }
     }
     if (!this.#subscriptions.has(id) || this.#lifetime.signal.aborted) {
-      if (!this.#lifetime.signal.aborted) this.publication.retain(id, event);
+      if (!this.#lifetime.signal.aborted && durable) {
+        this.publication.retain(id, event);
+      }
       this.replay.delivery.record({
         sessionID: id,
         operation: event.op,
@@ -981,7 +985,7 @@ export class Transcript {
       });
       return;
     }
-    this.publication.publish(id, event);
+    this.publication.publish(id, event, durable);
   }
   /** Diagnostics share the transcript clock and page catchup with body events. */
   error(id: string, state: import("@otk/protocol").SessionErrorState): void {
@@ -1127,6 +1131,8 @@ export class Transcript {
   subscriptions(id: string, count: number): void {
     ids.decode(id);
     this.publication.subscriptions(id, count);
+    // A viewer can retain a new window; parking again makes it stale again.
+    this.#staleCompactions.delete(id);
     if (count > 0) {
       this.#subscriptions.add(id);
       const boundary = this.#boundaryUses.get(id);
@@ -1187,6 +1193,24 @@ export class Transcript {
       }
     }
     if (id) this.options.digest?.release(`v2-prefetch:${id}`);
+  }
+
+  /**
+   * An unviewed session's held running compaction preview goes stale with its
+   * first delta: invalidate it once then, not per delta. An end or failure
+   * invalidates again; a start begins a new preview.
+   */
+  #compactionRepair(id: string, type: string): void {
+    if (type === "session.compaction.started") {
+      this.#staleCompactions.delete(id);
+      return;
+    }
+    if (this.#subscriptions.has(id)) return;
+    if (type === "session.compaction.delta") {
+      if (this.#staleCompactions.has(id)) return;
+      this.#staleCompactions.add(id);
+    } else this.#staleCompactions.delete(id);
+    this.options.heldRepair?.(id, { kind: "compaction" });
   }
 
   #releaseBoundary(id?: string): void {
@@ -2950,12 +2974,8 @@ export class Transcript {
         kind: "revert",
         boundaryID: text(record(d.revert).messageID) ?? text(d.messageID),
       });
-    } else if (
-      !this.#subscriptions.has(id) &&
-      event.type.startsWith("session.compaction.") &&
-      event.type !== "session.compaction.started"
-    ) {
-      this.options.heldRepair?.(id, { kind: "compaction" });
+    } else if (event.type.startsWith("session.compaction.")) {
+      this.#compactionRepair(id, event.type);
     }
     // Capture execution identity before the viewer/coverage fences. A helper
     // can start or settle while no transcript body is acquired.
@@ -3237,10 +3257,11 @@ export class Transcript {
             summary: known.summary + (text(d.text) ?? ""),
           };
           this.#compactions.set(id, raw);
+          // Live display only: start and end or failure are the durable writes.
           this.#publish(id, {
             op: "message.upsert",
             message: this.#map(raw, id, contextFor(nativeID))!,
-          });
+          }, false);
         } else this.#repairHistory(id);
         return;
       }
