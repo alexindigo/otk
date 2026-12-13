@@ -50,9 +50,14 @@ test("registered V1 answers native session and message reads through the host", 
         return Promise.resolve(Response.json([raw]));
       case "/permission":
       case "/question":
-      case "/agent":
       case "/session/hosted/message":
         return Promise.resolve(Response.json([]));
+      case "/agent":
+        return Promise.resolve(Response.json([
+          { name: "build", mode: "primary", color: "primary", variant: "fast" },
+          { name: "search", mode: "subagent", color: "#abcdef" },
+          { name: "internal", mode: "all", hidden: true },
+        ]));
       case "/session/status":
         return Promise.resolve(Response.json({}));
       case "/session/hosted":
@@ -102,6 +107,23 @@ test("registered V1 answers native session and message reads through the host", 
     await connected.promise;
     assertEquals((await host.core.getSession(id)).title, raw.title);
     assertEquals((await host.core.listMessages(id, {})).items, []);
+    const agents = host.capabilities.agents!;
+    assertEquals(
+      (await agents.listAgents(id, true)).map(({ name, color, variant }) => ({
+        name,
+        color,
+        variant,
+      })),
+      [
+        { name: "build", color: "accent", variant: "fast" },
+      ],
+    );
+    assertEquals(
+      (await agents.listAgents(id)).map(({ name, color }) => ({ name, color })),
+      [
+        { name: "search", color: "#abcdef" },
+      ],
+    );
   } finally {
     await host.core.stop();
   }

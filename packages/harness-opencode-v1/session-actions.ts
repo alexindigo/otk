@@ -18,7 +18,7 @@ export function sessionActions(
   messages: Messages,
   revertCutoff: (id: string) => Promise<string | undefined>,
   launch: Launch,
-): SessionActionsCapability {
+): import("./client.ts").NativeActions<SessionActionsCapability> {
   return {
     async compact(id, model, operation) {
       const dir = await directory.resolve(id);

@@ -33,21 +33,33 @@ export function agents(
   client: Client,
   directory: Directory,
   catalogs?: DirectoryCatalogs,
-): AgentsCapability {
+): AgentsCapability & {
+  catalogAgents(
+    id: string,
+    signal?: AbortSignal,
+  ): Promise<readonly CatalogAgent[]>;
+} {
+  async function catalogAgents(
+    sessionID: string,
+    signal?: AbortSignal,
+  ): Promise<readonly CatalogAgent[]> {
+    signal?.throwIfAborted();
+    const query = { directory: await directory.resolve(sessionID, signal) };
+    signal?.throwIfAborted();
+    return catalogs
+      ? await catalogs.get(query.directory, "agents", signal)
+      : mapAgents(
+        await client.json<Agent[]>("/agent", {
+          lane: "interactive",
+          query,
+          signal,
+        }),
+      );
+  }
   return {
+    catalogAgents,
     async listAgents(sessionID, primary = false, signal) {
-      signal?.throwIfAborted();
-      const query = { directory: await directory.resolve(sessionID, signal) };
-      signal?.throwIfAborted();
-      const values = catalogs
-        ? await catalogs.get(query.directory, "agents", signal)
-        : mapAgents(
-          await client.json<Agent[]>("/agent", {
-            lane: "interactive",
-            query,
-            signal,
-          }),
-        );
+      const values = await catalogAgents(sessionID, signal);
       return values.filter((agent) => primary ? agent.primary : agent.mention)
         .map(({ primary: _primary, mention: _mention, ...agent }) => agent);
     },

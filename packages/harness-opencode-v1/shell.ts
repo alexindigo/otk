@@ -15,7 +15,7 @@ export type Launch = (
   operation: NonNullable<ErrorRequest["operation"]>,
   path: string,
   options: Parameters<Client["request"]>[1] & {
-    operation?: Parameters<ShellCapability["shell"]>[1];
+    operation?: import("./client.ts").NativeOperation;
   },
 ) => NativeLaunch | void;
 
@@ -32,7 +32,7 @@ export function shell(
   client: Client,
   directory: Directory,
   launch: Launch,
-): ShellCapability {
+): import("./client.ts").NativeActions<ShellCapability> {
   return {
     async shell(input, operation) {
       const messageID = input.messageID ?? submissionID();

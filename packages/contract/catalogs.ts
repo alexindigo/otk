@@ -35,6 +35,33 @@ export interface DirectoryAgentFact extends SessionAgentFact {
   variant?: string;
 }
 
+/** Public source of catalog metadata; no native config bodies or credentials. @implementedBy adapter */
+export interface CatalogProvenanceFact {
+  source: "native" | "configuration";
+  path?: string;
+  order?: number;
+}
+
+/** USD per million tokens; zero is a known free rate, absence is unknown. @implementedBy adapter */
+export interface CatalogModelCostFact {
+  input: number;
+  output: number;
+  cache: { read: number; write: number };
+}
+
+/** @implementedBy adapter */
+export interface CatalogModelCostTierFact extends CatalogModelCostFact {
+  tier?: { type: "context"; size: number };
+}
+
+/** Provider facts also describe providers with no current model offers. @implementedBy adapter */
+export interface CatalogProviderFact {
+  id: string;
+  name: string;
+  provenance?: CatalogProvenanceFact[];
+  availability?: "automatic" | "enabled" | "disabled";
+}
+
 /** Draft 9 A6 row 9. @implementedBy adapter */
 export interface DirectoryCatalogValues {
   agents?: DirectoryCatalogEntry<DirectoryAgentFact[]>;

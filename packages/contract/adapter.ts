@@ -7,7 +7,13 @@ import type {
   RevertCommitCapability,
   UsageCapability,
 } from "./hosted-capabilities.ts";
-import type { DirectoryCatalogCapability } from "./catalogs.ts";
+import type {
+  CatalogModelCostFact,
+  CatalogModelCostTierFact,
+  CatalogProvenanceFact,
+  CatalogProviderFact,
+  DirectoryCatalogCapability,
+} from "./catalogs.ts";
 import type {
   ActivityCapability,
   CommandsCapability,
@@ -361,6 +367,13 @@ export interface SessionModelFact {
   name?: string;
   providerName?: string;
   status?: OpenValue<"alpha" | "beta" | "active" | "deprecated">;
+  variants?: string[];
+  free?: boolean;
+  contextLimit?: number;
+  releaseDate?: string;
+  cost?: CatalogModelCostFact;
+  costs?: CatalogModelCostTierFact[];
+  provenance?: CatalogProvenanceFact[];
 }
 
 /** Draft 9 A14. @implementedBy adapter */
@@ -373,6 +386,10 @@ export interface SessionModelDefault {
 export interface SessionModelsResult {
   items: readonly SessionModelFact[];
   defaults?: readonly SessionModelDefault[];
+  defaultState?: OpenValue<"configured" | "applied" | "unknown">;
+  defaultVariant?: string;
+  providers?: readonly CatalogProviderFact[];
+  provenance?: CatalogProvenanceFact[];
 }
 
 /** Draft 9 A6 row 9. @implementedBy adapter */
@@ -382,6 +399,9 @@ export interface SessionAgentFact {
   description?: string;
   color?: string;
   model?: ModelFact;
+  primary?: boolean;
+  mention?: boolean;
+  variant?: string;
 }
 
 /** Draft 9 A6 row 9. @implementedBy adapter */

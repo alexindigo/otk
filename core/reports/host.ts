@@ -23,6 +23,7 @@ import {
   type HarnessCore,
   HarnessError,
   type HarnessSink,
+  markSessionNotFound,
   type TranscriptIngress,
 } from "@otk/harness";
 import {
@@ -106,6 +107,7 @@ function hostedCall(
     signal: operation.signal,
     operation: {
       intent: operation.key.key,
+      ...(operation.key.origin && { origin: operation.key.origin }),
       beforeEffect: function beforeEffect() {
         return operation.beforeEffect();
       },
@@ -138,11 +140,28 @@ function wireFailure(error: unknown): unknown {
     !("text" in error) || typeof error.text !== "string"
   ) return error;
   const { outcome, code, text } = error;
+  const facts =
+    "facts" in error && typeof error.facts === "object" && error.facts !== null
+      ? error.facts
+      : undefined;
+  const publicFacts = {
+    reason: text,
+    ...(facts && "recovery" in facts && typeof facts.recovery === "string" &&
+      { recovery: facts.recovery }),
+    ...(facts && "status" in facts && typeof facts.status === "number" &&
+      { status: facts.status }),
+  };
+  if (
+    outcome === "rejected" && code === "session" && facts &&
+    "sessionAbsent" in facts && facts.sessionAbsent === true
+  ) {
+    return markSessionNotFound(new HarnessError("session", text, publicFacts));
+  }
   return new OperationFailure(
     outcome === "unavailable" || outcome === "rejected" ? outcome : "unknown",
     code,
     undefined,
-    { reason: text },
+    publicFacts,
   );
 }
 
@@ -233,8 +252,20 @@ function promptResult(
   throw new OperationFailure("unknown", "prompt.outcome-unknown", undefined);
 }
 
-function modelCatalog({ items, defaults }: SessionModelsResult): ModelCatalog {
+function modelCatalog(
+  {
+    items,
+    defaults,
+    providers: groups,
+    defaultState,
+    defaultVariant,
+    provenance,
+  }: SessionModelsResult,
+): ModelCatalog {
   const providers = new Map<string, ModelCatalog["providers"][number]>();
+  for (const group of groups ?? []) {
+    providers.set(group.id, { ...group, models: [] });
+  }
   for (const fact of items) {
     const provider = fact.ref.provider ?? "";
     let group = providers.get(provider);
@@ -243,26 +274,41 @@ function modelCatalog({ items, defaults }: SessionModelsResult): ModelCatalog {
       providers.set(provider, group);
     }
     const status: string | undefined = fact.status;
-    group.models.push({
+    group.models.push(omitUndefined({
       id: fact.ref.model,
       name: fact.name ?? fact.ref.model,
       status: status === "alpha" || status === "beta" || status === "deprecated"
         ? status
         : "active",
-      variants: [],
-      free: null,
-    });
+      variants: fact.variants ?? [],
+      free: fact.free ?? null,
+      contextLimit: fact.contextLimit,
+      releaseDate: fact.releaseDate,
+      cost: fact.cost,
+      costs: fact.costs,
+      provenance: fact.provenance,
+    }));
   }
   const model = defaults?.find(function genericDefault(item) {
     return item.purpose === undefined;
   })?.model;
-  return {
+  return omitUndefined({
     providers: [...providers.values()],
-    defaultState: model ? "applied" : "unknown",
+    defaultState: defaultState === "configured"
+      ? "configured"
+      : defaultState === "applied"
+      ? "applied"
+      : defaultState === "unknown"
+      ? "unknown"
+      : model
+      ? "applied"
+      : "unknown",
+    defaultVariant,
+    provenance,
     ...(model
       ? { default: { provider: model.provider ?? "", model: model.model } }
       : {}),
-  };
+  });
 }
 
 function bindLiveDelivery(
@@ -273,10 +319,15 @@ function bindLiveDelivery(
 }
 
 function sessionAgent(item: ProviderModelsResult["agents"]["items"][number]) {
+  const color = item.color;
   return omitUndefined({
     id: item.id,
     name: item.name ?? item.id,
     description: item.description,
+    color: color === "accent" || color === "secondary" || color?.startsWith("#")
+      ? color as import("@otk/protocol").AgentColor
+      : undefined,
+    variant: item.variant,
     model: item.model &&
       { provider: item.model.provider ?? "", model: item.model.model },
   });
@@ -1281,11 +1332,15 @@ export function hostContractAdapter(
       }),
       ...(catalog?.agents && declared("catalogs.session.agents") && {
         agents: {
-          async listAgents(id, _primary, signal) {
+          async listAgents(id, primary, signal) {
             const { items } = await contractResult(
               catalog.agents!({ id: id as SessionID }, call(signal)),
             );
-            return items.map(sessionAgent);
+            return items.filter(function allowed(agent) {
+              return primary
+                ? agent.primary !== false
+                : agent.mention !== false;
+            }).map(sessionAgent);
           },
         },
       }),

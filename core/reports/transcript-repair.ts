@@ -36,7 +36,7 @@ export interface TranscriptRepairOptions {
 export class TranscriptRepair {
   readonly #work = new Map<string, Repair>();
   readonly #overflow = new Set<SessionID>();
-  readonly #running = new Set<Promise<void>>();
+  readonly #running = new Map<string, Promise<void>>();
   #serial = 0;
 
   constructor(readonly options: TranscriptRepairOptions) {}
@@ -151,15 +151,15 @@ export class TranscriptRepair {
   #admit(): void {
     for (const [key, work] of this.#work) {
       if (this.#running.size >= this.options.policy.recoveryconcurrency) break;
-      if (work.state !== "recovering" || work.controller) continue;
+      if (work.state !== "recovering" || this.#running.has(key)) continue;
       work.controller = new AbortController();
       const task = this.#read(key, work, work.controller.signal).finally(
         function settle(this: TranscriptRepair) {
-          this.#running.delete(task);
+          this.#running.delete(key);
           this.#admit();
         }.bind(this),
       );
-      this.#running.add(task);
+      this.#running.set(key, task);
     }
   }
 
@@ -194,6 +194,6 @@ export class TranscriptRepair {
 
   async stop(): Promise<void> {
     this.release();
-    await Promise.all([...this.#running]);
+    await Promise.all([...this.#running.values()]);
   }
 }

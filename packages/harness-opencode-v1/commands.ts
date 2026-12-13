@@ -16,7 +16,7 @@ export function commands(
   launch: Launch,
   catalogs?: DirectoryCatalogs,
   policy?: AttachmentPolicy,
-): CommandsCapability {
+): import("./client.ts").NativeActions<CommandsCapability> {
   return {
     async listCommands(sessionID, signal) {
       const dir = await directory.resolve(sessionID, signal);

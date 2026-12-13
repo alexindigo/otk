@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { projectEditor } from "./project-edit.ts";
+import { contractProjectEditor, projectEditor } from "./project-edit.ts";
 import { nativeProjectMetadata } from "./project-presentation.ts";
 import { DeliveryBackfill, DeliveryJoin, reviewActivity } from "@otk/harness";
 import {
@@ -19,10 +19,12 @@ import type { SessionMetadata as IndexEntry } from "@otk/protocol";
 import type {
   Adapter,
   Call,
+  ImagesCapability,
   MessageFact,
   MessageReads,
   NativeProjectListResult,
   PermissionsCapability,
+  ProjectsNativeCapability,
   QuestionsCapability,
   ReportedCapabilityName,
   SessionFact,
@@ -50,7 +52,12 @@ import {
   type HarnessSink,
   type TranscriptIngress,
 } from "@otk/harness";
-import { Client, HttpFailure, NativeRequestFailure } from "./client.ts";
+import {
+  Client,
+  HttpFailure,
+  type NativeOperation,
+  NativeRequestFailure,
+} from "./client.ts";
 import { type ErrorRequest, SessionErrors } from "./errors.ts";
 import { FailureAttempts } from "./failure-attempts.ts";
 import { sessionErrorMessage, type SessionErrorState } from "@otk/protocol";
@@ -129,6 +136,8 @@ import { hydratedFacts } from "./hydrated-facts.ts";
 import { Transcript } from "./transcript.ts";
 import { catalogEventTypes, DirectoryCatalogs } from "./catalogs.ts";
 import { CatalogExecutor } from "./catalog-executor.ts";
+import { contractReads, directoryCatalog } from "./contract-reads.ts";
+import { contractActions, type NativePorts } from "./contract-actions.ts";
 import { type PendingQuestion, PendingQuestions } from "./pending-questions.ts";
 const BOOTSTRAP_EVENT_LIMIT = 128;
 const BOOTSTRAP_TEXT_BUDGET = 4 * 1024 * 1024;
@@ -179,8 +188,12 @@ export class OpencodeV1Adapter implements Harness {
   readonly creation: SessionsCreateCapability;
   readonly source: SourceCapability;
   readonly usage: UsageCapability;
+  readonly images?: ImagesCapability;
   readonly permissions: PermissionsCapability;
   readonly questions: QuestionsCapability;
+  readonly #agents: ReturnType<typeof agents>;
+  readonly #nativeActions: NativePorts;
+  readonly projectEditor: ProjectsNativeCapability;
   readonly messages: MessageReads = {
     list: async ({ id, before }, { signal }) => {
       await this.#errors.retryHistory(id);
@@ -203,6 +216,7 @@ export class OpencodeV1Adapter implements Harness {
   #target!: HarnessSink;
   readonly #viewers = new Set<string>();
   readonly #unknownAppendBase = new Set<string>();
+  readonly #modelLeases = new Map<string, () => void>();
   readonly #held = new Map<string, object>();
   #cutLive?: (id: string, owner: object) => Promise<void>;
   readonly live: SessionsLiveCapability = {
@@ -255,6 +269,18 @@ export class OpencodeV1Adapter implements Harness {
       sessions: this.sessions,
       messages: this.messages,
       capabilities: {
+        ...contractReads({
+          agents: this.#agents,
+          files: this.capabilities.files!,
+          history: this.#history,
+          models: this.capabilities.models!,
+        }),
+        "catalogs.directory": directoryCatalog(this.catalogs, () => {
+          if (!this.#stopped) {
+            this.cfg.report.status({ changed: ["catalogs.directory"] });
+          }
+        }),
+        ...contractActions(this.#nativeActions),
         "sessions.live": this.live,
         "sessions.create": this.creation,
         "messages.snapshot": {
@@ -262,12 +288,37 @@ export class OpencodeV1Adapter implements Harness {
             this.#transcript.readSnapshotFacts(id, before, scope, signal),
         },
         "projects.native": {
+          ...this.projectEditor,
           list: (_input, { signal }) => this.readProjects(signal),
         },
         source: this.source,
         usage: this.usage,
+        images: this.images,
         permissions: this.permissions,
         questions: this.questions,
+        ...(this.warmSelectedModels && {
+          "models.warm": {
+            warm: ({ id, workspace }, { signal }) => {
+              signal.throwIfAborted();
+              if (workspace.kind !== "directory" || !workspace.path) {
+                throw new HarnessError(
+                  "params",
+                  "A native directory is required",
+                );
+              }
+              const leaseID = crypto.randomUUID();
+              const release = this.warmSelectedModels?.(id, workspace.path);
+              if (release) this.#modelLeases.set(leaseID, release);
+              return Promise.resolve({ leaseID });
+            },
+            release: ({ leaseID }) => {
+              const release = this.#modelLeases.get(leaseID);
+              this.#modelLeases.delete(leaseID);
+              release?.();
+              return Promise.resolve({});
+            },
+          },
+        }),
       },
     };
   }
@@ -639,147 +690,180 @@ export class OpencodeV1Adapter implements Harness {
     this.creation = sessionCreation(this.client);
     const registry = new CapabilityRegistry();
     const launch: Launch = (...args) => this.#launch(...args);
-    registry.register(
-      "prompt",
-      (() => {
-        const capability = prompt(
-          this.client,
-          directory,
-          (id) => {
-            this.#abortCommands(id);
-            this.#errors.cancel(id);
-          },
-          cfg.attachments,
-          (sessionID, messageID, origin) => {
-            const pending = this.#pendingPrompts.get(sessionID) ??
-              new Set<string>();
-            pending.add(messageID);
-            this.#pendingPrompts.set(sessionID, pending);
-            this.#completionChanged(sessionID);
-            this.#retention.observe(sessionID, `submission:${messageID}`, {
-              ...(origin ? { origin } : {}),
-            }, Date.now());
-          },
-          this.#messages,
-          (id, messageID) =>
-            !!this.#retention.get(id, `submission:${messageID}`),
-        );
-        return {
-          ...capability,
-          delivery: v1PromptDelivery,
-          abort: async (id, operation) => {
-            const pending = [...this.#pendingPrompts.get(id) ?? []];
-            await capability.abort(id, operation);
-            for (const message of pending) {
-              this.#consumePrompt(id, message, false);
-            }
-            this.#completionChanged(id);
+    const nativePrompt: NativePorts["prompt"] = (() => {
+      const capability = prompt(
+        this.client,
+        directory,
+        (id) => {
+          this.#abortCommands(id);
+          this.#errors.cancel(id);
+        },
+        cfg.attachments,
+        (sessionID, messageID, origin) => {
+          const pending = this.#pendingPrompts.get(sessionID) ??
+            new Set<string>();
+          pending.add(messageID);
+          this.#pendingPrompts.set(sessionID, pending);
+          this.#completionChanged(sessionID);
+          this.#retention.observe(sessionID, `submission:${messageID}`, {
+            ...(origin ? { origin } : {}),
+          }, Date.now());
+        },
+        this.#messages,
+        (id, messageID) => !!this.#retention.get(id, `submission:${messageID}`),
+      );
+      return {
+        ...capability,
+        delivery: v1PromptDelivery,
+        abort: async (id, operation) => {
+          const pending = [...this.#pendingPrompts.get(id) ?? []];
+          await capability.abort(id, operation);
+          for (const message of pending) {
+            this.#consumePrompt(id, message, false);
+          }
+          this.#completionChanged(id);
+          this.#confirmCompletion(id);
+        },
+        withdraw: async (id, messageID, operation) => {
+          const receipt = await capability.withdraw!(
+            id,
+            messageID,
+            operation,
+          );
+          if (receipt.state === "withdrawn" || receipt.state === "absent") {
+            this.#consumePrompt(id, messageID, false);
             this.#confirmCompletion(id);
-          },
-          withdraw: async (id, messageID, operation) => {
-            const receipt = await capability.withdraw!(
-              id,
-              messageID,
+          }
+          return receipt;
+        },
+        prompt: async (
+          input: Parameters<typeof capability.prompt>[0],
+          operation?: Parameters<typeof capability.prompt>[1],
+        ) => {
+          const messageID = input.messageID ?? submissionID();
+          this.#admitFailureTurn(input.sessionID);
+          const token = this.#errors.begin(
+            input.sessionID,
+            undefined,
+            operation?.key?.key,
+          );
+          try {
+            const receipt = await capability.prompt(
+              { ...input, messageID },
               operation,
             );
-            if (receipt.state === "withdrawn" || receipt.state === "absent") {
-              this.#consumePrompt(id, messageID, false);
-              this.#confirmCompletion(id);
+            // Nothing was posted: release the turn as for a refusal, but
+            // record no failure; core decides what the blocker means.
+            if (receipt?.state === "blocked") {
+              this.#consumePrompt(input.sessionID, messageID, false);
+              this.#completionChanged(input.sessionID);
+              this.#confirmCompletion(input.sessionID);
             }
             return receipt;
-          },
-          prompt: async (
-            input: Parameters<typeof capability.prompt>[0],
-            operation?: Parameters<typeof capability.prompt>[1],
-          ) => {
-            const messageID = input.messageID ?? submissionID();
-            this.#admitFailureTurn(input.sessionID);
-            const token = this.#errors.begin(
-              input.sessionID,
-              undefined,
-              operation?.key.key,
-            );
-            try {
-              const receipt = await capability.prompt(
-                { ...input, messageID },
-                operation,
-              );
-              // Nothing was posted: release the turn as for a refusal, but
-              // record no failure; core decides what the blocker means.
-              if (receipt?.state === "blocked") {
-                this.#consumePrompt(input.sessionID, messageID, false);
-                this.#completionChanged(input.sessionID);
-                this.#confirmCompletion(input.sessionID);
-              }
-              return receipt;
-            } catch (error) {
-              if (
-                error instanceof OperationFailure &&
-                error.outcome === "rejected"
-              ) {
-                this.#consumePrompt(input.sessionID, messageID, false);
-                this.#completionChanged(input.sessionID);
-                this.#confirmCompletion(input.sessionID);
-              }
-              if (!operation?.signal.aborted) {
-                this.#requestFailure(
-                  input.sessionID,
-                  "prompt",
-                  error,
-                  undefined,
-                  operation?.key.origin,
-                  token,
-                );
-              }
-              throw error;
-            } finally {
-              this.#errors.settled(token);
+          } catch (error) {
+            if (
+              error instanceof OperationFailure &&
+              error.outcome === "rejected"
+            ) {
+              this.#consumePrompt(input.sessionID, messageID, false);
+              this.#completionChanged(input.sessionID);
+              this.#confirmCompletion(input.sessionID);
             }
-          },
-        };
-      })(),
-    );
+            if (!operation?.signal.aborted) {
+              this.#requestFailure(
+                input.sessionID,
+                "prompt",
+                error,
+                undefined,
+                operation?.key?.origin,
+                token,
+              );
+            }
+            throw error;
+          } finally {
+            this.#errors.settled(token);
+          }
+        },
+      };
+    })();
+    registry.register("prompt", nativePrompt);
     // V1 shell tools run inside a turn, outside the native PTY registry.
     // V1 can run a shell command, but cannot advertise shell.terminate.
-    registry.register("shell", shell(this.client, directory, launch));
-    registry.register(
-      "commands",
-      (() => {
-        const capability = commands(
-          this.client,
-          directory,
-          launch,
-          this.catalogs,
-          cfg.attachments,
-        );
-        return {
-          ...capability,
-          command: async (
-            input: Parameters<typeof capability.command>[0],
-            operation?: Parameters<typeof capability.command>[1],
-          ) => {
-            try {
-              return await capability.command(input, operation);
-            } catch (error) {
-              if (!operation?.signal.aborted) {
-                this.#requestFailure(
-                  input.sessionID,
-                  "command",
-                  error,
-                  undefined,
-                  operation?.key.origin,
-                  undefined,
-                  operation?.key.key,
-                );
-              }
-              throw error;
+    const nativeShell = shell(this.client, directory, launch);
+    registry.register("shell", nativeShell);
+    const nativeCommands: NativePorts["commands"] = (() => {
+      const capability = commands(
+        this.client,
+        directory,
+        launch,
+        this.catalogs,
+        cfg.attachments,
+      );
+      return {
+        ...capability,
+        command: async (
+          input: Parameters<typeof capability.command>[0],
+          operation?: Parameters<typeof capability.command>[1],
+        ) => {
+          try {
+            return await capability.command(input, operation);
+          } catch (error) {
+            if (!operation?.signal.aborted) {
+              this.#requestFailure(
+                input.sessionID,
+                "command",
+                error,
+                undefined,
+                operation?.key?.origin,
+                undefined,
+                operation?.key?.key,
+              );
             }
-          },
-        };
-      })(),
-    );
+            throw error;
+          }
+        },
+      };
+    })();
+    registry.register("commands", nativeCommands);
     registry.register("history", this.#history);
-    if (digest) registry.register("images", imageReads(digest));
+    if (digest) {
+      const images = imageReads(digest);
+      registry.register("images", images);
+      this.images = {
+        async list({ id, source, before, limit, filter }, { signal }) {
+          signal.throwIfAborted();
+          if (source !== "attached" && source !== "tool") {
+            return { items: [], count: 0, complete: false, unsupported: true };
+          }
+          const { items, next, ...summary } = await images.list({
+            id,
+            source: source === "tool" ? "tool" : "attached",
+            before: before && [before.sequence, before.message, before.part],
+            limit,
+            filter,
+          }, signal);
+          return {
+            ...summary,
+            items: items.map(function fact({ messageID, partID, ...value }) {
+              return { ...value, message: messageID, part: partID };
+            }),
+            cursor: next &&
+              { sequence: next[0], message: next[1], part: next[2] },
+          };
+        },
+        async attachment({ id, ref, maxBytes }, { signal }) {
+          const value = await images.attachment({
+            sessionID: id,
+            messageID: ref.message,
+            partID: ref.part,
+            maxBytes,
+          }, signal);
+          if (!value) return {};
+          const { name, mime, dataBase64 } = value;
+          return { attachment: { name, mime, dataBase64 } };
+        },
+      };
+    }
     registry.register("catalogs", {
       watch: (directory, listener, signal, files) => {
         if (files) {
@@ -813,7 +897,8 @@ export class OpencodeV1Adapter implements Harness {
       },
     });
     registry.register("files", files(this.client, directory, this.catalogs));
-    registry.register("agents", agents(this.client, directory, this.catalogs));
+    this.#agents = agents(this.client, directory, this.catalogs);
+    registry.register("agents", this.#agents);
     registry.register("models", models(this.client, directory, this.catalogs));
     const readUsage = digest
       ? digest.detail.bind(digest)
@@ -916,49 +1001,47 @@ export class OpencodeV1Adapter implements Harness {
         )).revert?.messageID,
       launch,
     );
-    registry.register(
-      "sessionActions",
-      {
-        ...nativeActions,
-        remove: async (id) => {
-          ids.decode(id);
-          if (!digest) return await nativeActions.remove(id);
-          let metadata = this.#metadata(id);
-          if (!metadata) {
-            metadata = mapIndex(
-              await this.client.json<Session>(
-                `/session/${encodeURIComponent(ids.decode(id))}`,
-                { lane: "interactive" },
-              ),
+    const nativeSessionActions: NativePorts["sessionActions"] = {
+      ...nativeActions,
+      remove: async (id, operation?: NativeOperation) => {
+        ids.decode(id);
+        if (!digest) return await nativeActions.remove(id, operation);
+        let metadata = this.#metadata(id);
+        if (!metadata) {
+          metadata = mapIndex(
+            await this.client.json<Session>(
+              `/session/${encodeURIComponent(ids.decode(id))}`,
+              { lane: "interactive" },
+            ),
+          );
+          if (metadata.id !== id) {
+            throw new HarnessError(
+              "session",
+              "Session metadata does not match the requested session.",
             );
-            if (metadata.id !== id) {
-              throw new HarnessError(
-                "session",
-                "Session metadata does not match the requested session.",
-              );
-            }
-            this.#errors.register(id);
-            this.#errorEntry(metadata);
-            this.#sink.session(metadata);
           }
-          const intent = crypto.randomUUID(), connection = this.#connection;
-          await digest.deleteIntent(id, intent, "begin", connection);
-          try {
-            await nativeActions.remove(id);
-            await digest.deleteIntent(id, intent, "confirmed", connection);
-            await digest.deleted(
-              connection,
-              id,
-              ++this.#digestRevision,
-              metadata,
-            );
-          } catch (error) {
-            await digest.deleteIntent(id, intent, "failed", connection);
-            throw error;
-          }
-        },
+          this.#errors.register(id);
+          this.#errorEntry(metadata);
+          this.#sink.session(metadata);
+        }
+        const intent = crypto.randomUUID(), connection = this.#connection;
+        await digest.deleteIntent(id, intent, "begin", connection);
+        try {
+          await nativeActions.remove(id, operation);
+          await digest.deleteIntent(id, intent, "confirmed", connection);
+          await digest.deleted(
+            connection,
+            id,
+            ++this.#digestRevision,
+            metadata,
+          );
+        } catch (error) {
+          await digest.deleteIntent(id, intent, "failed", connection);
+          throw error;
+        }
       },
-    );
+    };
+    registry.register("sessionActions", nativeSessionActions);
     const permission = permissions(
       this.client,
       directory,
@@ -976,26 +1059,37 @@ export class OpencodeV1Adapter implements Harness {
     );
     this.questions = question.contract;
     registry.register("questions", question);
-    registry.register(
-      "revert",
-      revert(this.client, directory, (id) => this.core.getSession(id)),
+    const nativeRevert = revert(
+      this.client,
+      directory,
+      (id) => this.core.getSession(id),
     );
-    registry.register(
-      "restore",
-      restore(this.client, directory, (id) => this.core.getSession(id)),
+    const nativeRestore = restore(
+      this.client,
+      directory,
+      (id) => this.core.getSession(id),
     );
-    registry.register(
-      "projectEdit",
-      projectEditor(
-        this.client,
-        (project) => {
-          this.catalogs.invalidateProject(project.id);
-          const update = nativeProjectMetadata({ ...project });
-          if (update) this.#sink?.projectMetadata(update, "edit");
-        },
-        () => this.#connection,
-      ),
+    registry.register("revert", nativeRevert);
+    registry.register("restore", nativeRestore);
+    this.#nativeActions = {
+      prompt: nativePrompt,
+      shell: nativeShell,
+      commands: nativeCommands,
+      sessionActions: nativeSessionActions,
+      revert: nativeRevert,
+      restore: nativeRestore,
+    };
+    const nativeProjectEdit = projectEditor(
+      this.client,
+      (project) => {
+        this.catalogs.invalidateProject(project.id);
+        const update = nativeProjectMetadata({ ...project });
+        if (update) this.#sink?.projectMetadata(update, "edit");
+      },
+      () => this.#connection,
     );
+    this.projectEditor = contractProjectEditor(nativeProjectEdit);
+    registry.register("projectEdit", nativeProjectEdit);
     this.capabilities = registry.capabilities;
   }
   retainInventory(references: readonly SessionID[]): void {
@@ -1478,6 +1572,9 @@ export class OpencodeV1Adapter implements Harness {
   #permissionInventories = new Map<string, number>();
   async #shutdown(): Promise<void> {
     this.#textReports.release();
+    for (const release of this.#modelLeases.values()) release();
+    this.#modelLeases.clear();
+    this.#unknownAppendBase.clear();
     this.#replyOutput.release();
     this.#held.clear();
     this.#cutLive = undefined;
@@ -1541,6 +1638,7 @@ export class OpencodeV1Adapter implements Harness {
   }
   #releaseView(id: string): void {
     this.#viewers.delete(id);
+    this.#unknownAppendBase.delete(id);
     this.#errors.release(id);
     this.#colors.release(id);
     this.#reverts.delete(id);
@@ -1784,7 +1882,7 @@ export class OpencodeV1Adapter implements Harness {
     const token = this.#errors.begin(
       sessionID,
       operation,
-      options?.operation?.key.key,
+      options?.operation?.key?.key,
     );
     // V1 session.error has no request key. Only this HTTP continuation owns
     // the launch record; the event path can only borrow observed prompt facts.
@@ -1802,7 +1900,7 @@ export class OpencodeV1Adapter implements Harness {
             operation,
             error,
             recordID,
-            options?.operation?.key.origin,
+            options?.operation?.key?.origin,
             token,
           );
           const cause = error instanceof NativeRequestFailure
@@ -2144,6 +2242,7 @@ export class OpencodeV1Adapter implements Harness {
     if (!this.#current(controller)) return;
     const sink = this.#sink;
     this.#hydrated.clear();
+    this.#unknownAppendBase.clear();
     this.#records.release();
     this.#reverts.clear();
     this.#selectionIntents.clear();
@@ -2715,6 +2814,7 @@ export class OpencodeV1Adapter implements Harness {
   #disposeSession(id: string): Promise<void> {
     const sink = this.#sink;
     this.#textReports.release(id);
+    this.#unknownAppendBase.delete(id);
     this.#replyOutput.release(id);
     this.publication?.sessionEnded(id, "deleted");
     this.#pendingPrompts.delete(id);

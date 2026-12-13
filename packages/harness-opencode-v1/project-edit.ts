@@ -6,7 +6,17 @@ import {
   type ProjectEditField,
   type ProjectEditSnapshot,
 } from "@otk/protocol";
-import type { Client } from "./client.ts";
+import type {
+  NativeProjectSettingsFact,
+  ProjectsNativeCapability,
+  WorkspaceFact,
+} from "@otk/contract";
+import {
+  callAction,
+  type Client,
+  type NativeOperation,
+  refuseAction,
+} from "./client.ts";
 import {
   type NativeProject,
   projectColors,
@@ -43,7 +53,11 @@ export function projectEditor(
   client: Client,
   changed: (project: NativeProject) => void,
   generation: () => number = () => 0,
-): ProjectEditCapability {
+): Pick<ProjectEditCapability, "read"> & {
+  prepare(
+    ...args: Parameters<ProjectEditCapability["prepare"]>
+  ): Promise<(operation?: NativeOperation) => Promise<ProjectEditSnapshot>>;
+} {
   let schema: { generation: number; fields: ProjectEditField[] } | undefined;
   async function fields(signal?: AbortSignal) {
     const current = generation();
@@ -158,5 +172,54 @@ export function projectEditor(
         return result;
       };
     },
+  };
+}
+
+function projectWorkspace(workspace: WorkspaceFact): string {
+  if (workspace.kind !== "directory" || !workspace.path) {
+    return refuseAction("params", "A native directory is required.");
+  }
+  return workspace.path;
+}
+
+function projectSettings(
+  value: ProjectEditSnapshot,
+): NativeProjectSettingsFact {
+  return {
+    project: {
+      id: value.projectID,
+      name: value.values.name,
+      color: value.values.color,
+    },
+    workspace: { kind: "directory", path: value.directory },
+    iconSource: value.iconSource,
+    values: value.values,
+    fields: value.fields,
+    colors: value.colors,
+    hints: value.hints,
+  };
+}
+
+export function contractProjectEditor(
+  port: ReturnType<typeof projectEditor>,
+): ProjectsNativeCapability {
+  return {
+    async read({ workspace }, { signal }) {
+      return {
+        settings: projectSettings(
+          await port.read(projectWorkspace(workspace), signal),
+        ),
+      };
+    },
+    edit: ({ workspace, projectID, patch, expected }, call) =>
+      callAction(call, async (operation) => {
+        const run = await port.prepare(
+          { directory: projectWorkspace(workspace), projectID },
+          patch,
+          operation.signal,
+          expected,
+        );
+        return { settings: projectSettings(await run(operation)) };
+      }),
   };
 }

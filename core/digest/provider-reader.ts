@@ -27,6 +27,7 @@ import type {
   TurnUsageSnapshot,
 } from "@otk/protocol";
 import {
+  historyEntry,
   imageListInput,
   imagePage,
   omitUndefined,
@@ -95,11 +96,11 @@ export async function readProviderUsage(
 function historyPartFact(part: PromptPart): PromptPartFact {
   if (part.kind !== "file" || part.source !== "path") return part;
   const { range, ...file } = part;
-  return {
-    ...file,
-    ...(range &&
-      { range: { start: range.start, end: range.end ?? range.start } }),
-  };
+  if (!range) return file;
+  const { start, end } = range;
+  return end === undefined
+    ? { ...file, from: start }
+    : { ...file, range: { start, end } };
 }
 
 /** The old transport codecs still chunk the result after the A10 read. */
@@ -122,20 +123,7 @@ export async function readProviderMember<K extends keyof ProviderReadKinds>(
             : { kind: "directory", path: directory },
         } satisfies HistoryListInput,
       }) as HistoryListResult;
-      // The two providers' existing history variants have the same fields as
-      // the open A10 history facts; the worker still serves their legacy wire.
-      result = value.items.map(function historyEntry(entry) {
-        return {
-          ...entry,
-          parts: entry.parts.map(function inclusiveRange(part) {
-            if (
-              part.kind !== "file" || part.source !== "path" || !part.range ||
-              part.range.start !== part.range.end
-            ) return part;
-            return { ...part, range: { start: part.range.start } };
-          }),
-        };
-      });
+      result = value.items.map(historyEntry);
       break;
     }
     case "history.attachments": {
