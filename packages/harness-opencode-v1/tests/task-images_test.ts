@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import { DigestImages } from "@otk/harness";
 import { opencodeV1DigestMigrations } from "../digest-migrations.ts";
 import { OpencodeV1DigestSink } from "../digest.ts";
 import { OperationFailure } from "@otk/protocol";
+import { DigestBridge } from "../../../core/digest/bridge.ts";
 import { cfg } from "../../../tests/support/config.ts";
+import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
+import { registration } from "../registration.ts";
 import { v1SqlImageAttachment, v1SqlImageFacts } from "../task-images.ts";
 
 Deno.test("V1 API image reads use the exact message and attachment without SQL", async () => {
@@ -72,6 +75,110 @@ Deno.test("V1 API image reads use the exact message and attachment without SQL",
   } finally {
     sink.close();
   }
+});
+
+Deno.test("V1 hosted image attachment fallback reads only the exact bounded native message", async function testHostedImageFallback() {
+  const settings = cfg();
+  settings.attachments.maxbytes = 512;
+  const port = new DigestBridge({
+    provider: "opencode-v1",
+    statePath: "unused",
+    policy: settings.digest,
+    publish() {},
+  });
+  // This fixture exercises the foreground fallback without opening a worker.
+  port.admission = function admit(signal) {
+    signal.throwIfAborted();
+    return Promise.resolve(function release() {});
+  };
+  const sessionID = "opcv1-ses_one", messageID = "msg_one";
+  const ref = { sessionID, messageID, partID: "file:0", maxBytes: 3 };
+  const info = { id: messageID, sessionID: "ses_one", role: "user" };
+  const attachment = {
+    name: "screen.png",
+    mime: "image/png",
+    dataBase64: "AAAA",
+  };
+  const message = {
+    info,
+    parts: [{
+      type: "file",
+      messageID,
+      sessionID: info.sessionID,
+      mime: attachment.mime,
+      filename: attachment.name,
+      url: `data:${attachment.mime};base64,${attachment.dataBase64}`,
+    }],
+  };
+  const requests: string[] = [];
+  let response = () => Response.json(message);
+  const host = hostedRegistration(
+    registration(settings, function request(input, init) {
+      requests.push(`${init?.method} ${new URL(String(input)).pathname}`);
+      return Promise.resolve(response());
+    }, port),
+    settings.messages,
+  );
+  const images = host.capabilities.images!;
+  const { signal } = new AbortController();
+  assertEquals(
+    await images.list({ id: sessionID, source: "attached", limit: 1 }, signal),
+    { id: sessionID, count: 0, complete: false, items: [], unsupported: true },
+  );
+  assertEquals(requests, []);
+  assertEquals(await images.attachment(ref, signal), {
+    ...attachment,
+    kind: "file",
+    source: "upload",
+  });
+  assertEquals(requests, ["GET /session/ses_one/message/msg_one"]);
+  assertEquals(
+    await images.attachment({ ...ref, sessionID: "opcv1-ses_other" }, signal),
+    null,
+  );
+  assertEquals(
+    await images.attachment({ ...ref, messageID: "msg_other" }, signal),
+    null,
+  );
+  assertEquals(
+    await images.attachment({ ...ref, partID: "file:00" }, signal),
+    null,
+  );
+  assertEquals(requests.slice(1), [
+    "GET /session/ses_other/message/msg_one",
+    "GET /session/ses_one/message/msg_other",
+    "GET /session/ses_one/message/msg_one",
+  ]);
+  const overBudget = await assertRejects(
+    () => images.attachment({ ...ref, maxBytes: 2 }, signal),
+    OperationFailure,
+  );
+  assertEquals(overBudget.code, "image-too-large");
+  response = () => Response.json({ ...message, padding: "x".repeat(2048) });
+  const oversizedBody = await assertRejects(
+    () => images.attachment(ref, signal),
+    OperationFailure,
+  );
+  assertEquals(oversizedBody.code, "image-too-large");
+
+  response = () => new Response("Not found", { status: 404 });
+  assertEquals(await images.attachment(ref, signal), null);
+  response = () => new Response("Unavailable", { status: 503 });
+  const unavailable = await assertRejects(
+    () => images.attachment(ref, signal),
+    OperationFailure,
+  );
+  assertEquals(unavailable.code, "native.unavailable");
+
+  const canceled = new AbortController();
+  response = function responseAfterCancel() {
+    canceled.abort();
+    return Response.json(message);
+  };
+  assert(
+    await assertRejects(() => images.attachment(ref, canceled.signal)) ===
+      canceled.signal.reason,
+  );
 });
 
 Deno.test("V1 image index upgrades without losing headers and resolves tool attachment identities", async () => {

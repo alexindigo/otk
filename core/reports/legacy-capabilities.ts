@@ -334,9 +334,15 @@ export function additionalCapabilities(
       declared("images.attachment") && {
       images: {
         async list(input, signal) {
+          const request = imageListInput(input);
+          const context = call(signal);
           return imagePage(
             input.id,
-            await result(images.list!(imageListInput(input), call(signal))),
+            await result(
+              read("images.list", request, context, function mainRead() {
+                return images.list!(request, context);
+              }),
+            ),
           );
         },
         async attachment({ sessionID, maxBytes, ...ref }, signal) {

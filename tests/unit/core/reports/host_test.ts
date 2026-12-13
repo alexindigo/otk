@@ -9,23 +9,30 @@ import type {
   ReportPort,
   SessionFact,
   SessionID,
+  SessionIdentitiesResult,
 } from "@otk/contract";
-import type { Harness, HarnessSink } from "@otk/harness";
+import type { DigestPort, Harness, HarnessSink } from "@otk/harness";
 import {
   type ContentOp,
   derivedValue,
+  type ImageSource,
   knownDerived,
   type Message,
   type MessagePage,
   type OperationContext,
   OperationFailure,
   reduceMessage,
+  type TaskImagePage,
+  type TaskImagePageInput,
 } from "@otk/protocol";
+import { DigestBridge } from "../../../../core/digest/bridge.ts";
+import type { ReaderReadResult } from "../../../../core/digest/reader-generations.ts";
 import { decideDelivery } from "../../../../core/features/prompt-ledger/scheduler.ts";
 import { IndexStore } from "../../../../core/index/store.ts";
 import { hostContractAdapter } from "../../../../core/reports/host.ts";
 import { reportedReads } from "../../../../core/reports/reads.ts";
 import { TranscriptPublication } from "../../../../core/transcript-publication.ts";
+import { cfg } from "../../../support/config.ts";
 
 const id = "tstv1-a" as SessionID;
 const child = "tstv1-b" as SessionID;
@@ -3257,6 +3264,219 @@ Deno.test("host keeps terminal-only retention scalar and owns digest demand", as
     ], ["release", "view"]]);
   } finally {
     await core.stop();
+  }
+});
+
+Deno.test("host uses the declared digest identities and falls back only when unsupported", async function testHostedDigestIdentities() {
+  const ids = [child, id];
+  const value: SessionIdentitiesResult = {
+    items: [{
+      id: child,
+      workspace: { kind: "directory", path: "/worker" },
+      parentID: id,
+    }, { id, workspace }],
+  };
+  let response: ReaderReadResult | Error = { served: true, value };
+  const late = Promise.withResolvers<ReaderReadResult>();
+  const canceled = new AbortController();
+  const { signal } = new AbortController();
+  let workerReads = 0;
+  const { harness, sink, calls } = fixture(
+    undefined,
+    true,
+    environment,
+    {
+      "index.background": {
+        reads: ["sessions.identities"],
+        setup() {
+          return Promise.resolve({ setup: {} });
+        },
+      },
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      scope() {},
+      release() {},
+      readMember(request, owned) {
+        assertEquals(request, {
+          member: "sessions.identities",
+          input: { ids },
+        });
+        workerReads++;
+        if (owned === canceled.signal) return late.promise;
+        assert(owned === signal);
+        return response instanceof Error
+          ? Promise.reject(response)
+          : Promise.resolve(response);
+      },
+    },
+  );
+  const { core } = harness;
+  function foregroundCalls() {
+    return calls.filter(function identities([name]) {
+      return name === "identities";
+    });
+  }
+  await core.start(sink);
+  try {
+    assertEquals(await core.identities(ids, signal), [
+      { id: child, directory: "/worker", parentID: id },
+      { id, directory: "/work" },
+    ]);
+    assertEquals(foregroundCalls(), []);
+
+    response = { served: true, value: { items: [] } };
+    assertEquals(await core.identities(ids, signal), []);
+    assertEquals(foregroundCalls(), []);
+
+    response = { served: false };
+    assertEquals(await core.identities(ids, signal), [
+      { id, directory: "/work" },
+      { id: child, directory: "", parentID: id },
+    ]);
+    assertEquals(foregroundCalls(), [["identities", { ids }, signal]]);
+
+    const failure = new Error("Identity source unavailable");
+    response = failure;
+    assert(await assertRejects(() => core.identities(ids, signal)) === failure);
+
+    const pending = core.identities(ids, canceled.signal);
+    assertEquals(workerReads, 5);
+    canceled.abort();
+    late.resolve({ served: false });
+    assert(await assertRejects(() => pending) === canceled.signal.reason);
+    assert(
+      await assertRejects(() => core.identities(ids, canceled.signal)) ===
+        canceled.signal.reason,
+    );
+    assertEquals(workerReads, 5);
+    assertEquals(foregroundCalls(), [["identities", { ids }, signal]]);
+  } finally {
+    await core.stop();
+  }
+});
+
+Deno.test("host dispatches keyed digest image reads without retrying empty or failed attachments", async function testHostedDigestImages() {
+  const background = {
+    reads: ["images.list", "images.attachment", "history.list"],
+    setup() {
+      return Promise.resolve({ setup: {} });
+    },
+  };
+  const digest = new DigestBridge({
+    provider: "fixture",
+    statePath: "unused",
+    policy: cfg().digest,
+    background,
+    publish() {},
+  });
+  const { signal } = new AbortController();
+  const pageInput: TaskImagePageInput = {
+    id,
+    source: "tool",
+    before: [8, "prior", "tool:tool1:0"],
+    limit: 2,
+    filter: "screen",
+  };
+  const gallery: TaskImagePage = {
+    id,
+    count: 5,
+    complete: false,
+    next: [7, "current", "tool:tool2:0"],
+    items: [1, 0].map(function item(ordinal): TaskImagePage["items"][number] {
+      return {
+        messageID: "current",
+        partID: `tool:tool2:${ordinal}`,
+        source: "tool",
+        name: `screen-${ordinal}.png`,
+        mime: "image/png",
+        created: 42,
+        path: `/work/screen-${ordinal}.png`,
+        size: 4,
+        tool: "read",
+        agent: "build",
+        text: "screen evidence",
+      };
+    }),
+  };
+  const request = { sessionID: id, ...oldRef, maxBytes: 8 };
+  const part = { ...uploaded, kind: "file", source: "upload" } as const;
+  const workerFailure = new OperationFailure(
+    "unavailable",
+    "worker",
+    undefined,
+  );
+  const workerReads: unknown[][] = [];
+  digest.read = (function read(kind, input, options) {
+    workerReads.push([kind, input]);
+    assert(options.signal === signal);
+    assertEquals(options.priority, "user");
+    if (kind === "images.list") return Promise.resolve(gallery);
+    if (kind !== "images.attachment") throw new Error("Unexpected worker read");
+    const { partID } = input as typeof request;
+    if (partID === "missing") return Promise.resolve([]);
+    if (partID === "failed") return Promise.reject(workerFailure);
+    return Promise.resolve([{ ref: oldRef, part }]);
+  }) as DigestPort["read"];
+  const foreground: string[] = [];
+  const { harness, sink } = fixture(
+    undefined,
+    true,
+    environment,
+    {
+      "index.background": background,
+      images: {
+        list() {
+          foreground.push("images.list");
+          return Promise.resolve({ items: [], count: 0, complete: true });
+        },
+        attachment() {
+          foreground.push("images.attachment");
+          return Promise.resolve({ attachment: uploaded });
+        },
+      },
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    digest,
+  );
+  await harness.core.start(sink);
+  try {
+    const images = harness.capabilities.images!;
+    assertEquals(await images.list(pageInput, signal), gallery);
+    assertEquals(
+      await images.list(
+        { ...pageInput, source: "other" as ImageSource },
+        signal,
+      ),
+      { id, count: 0, complete: false, items: [], unsupported: true },
+    );
+    assertEquals(await images.attachment(request, signal), oldUpload);
+    const missing = { ...request, partID: "missing" };
+    const failed = { ...request, partID: "failed" };
+    assertEquals(await images.attachment(missing, signal), null);
+    assert(
+      await assertRejects(() => images.attachment(failed, signal)) ===
+        workerFailure,
+    );
+    assertEquals(
+      await digest.readMember({ member: "history.list", input: {} }, signal),
+      { served: false },
+    );
+    assertEquals(workerReads, [
+      ["images.list", pageInput],
+      ["images.attachment", request],
+      ["images.attachment", missing],
+      ["images.attachment", failed],
+    ]);
+    assertEquals(foreground, []);
+  } finally {
+    await harness.core.stop();
   }
 });
 

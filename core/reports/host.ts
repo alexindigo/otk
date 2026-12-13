@@ -10,10 +10,13 @@ import type {
   PromptReceipt as ContractReceipt,
   PromptSendInput,
   ProviderModelsResult,
+  ReaderReadInput,
   Registration,
   ReportPort,
   SessionFact,
   SessionID,
+  SessionIdentitiesInput,
+  SessionIdentitiesResult,
   SessionModelsResult,
   Settings,
   Storage,
@@ -42,7 +45,10 @@ import {
   promptPost,
   type PromptReceipt,
 } from "@otk/protocol";
-import { ReaderGenerations } from "../digest/reader-generations.ts";
+import {
+  ReaderGenerations,
+  type ReaderReadResult,
+} from "../digest/reader-generations.ts";
 import {
   createReportBridge,
   messageFactToMessage,
@@ -78,7 +84,11 @@ import {
   declaredMembers,
 } from "./legacy-capabilities.ts";
 import { bindReportedReads } from "./reads.ts";
-import { HostedRevisions, usageDetail } from "./hosted-reads.ts";
+import {
+  HostedRevisions,
+  sessionIdentity,
+  usageDetail,
+} from "./hosted-reads.ts";
 import { formRequest } from "./hosted-forms.ts";
 import { hostedProviders } from "./hosted-providers.ts";
 import { hostedCatalogs } from "./hosted-catalogs.ts";
@@ -97,7 +107,14 @@ export interface ContractHostOptions {
   sink?: HarnessSink;
   publication: TranscriptIngress;
   /** OTK-only scheduler and projection leases, never passed to the adapter. */
-  digest?: Pick<DigestPort, "scope" | "release" | "hydrate">;
+  digest?:
+    & Pick<DigestPort, "scope" | "release" | "hydrate">
+    & {
+      readMember?(
+        input: ReaderReadInput,
+        signal: AbortSignal,
+      ): Promise<ReaderReadResult>;
+    };
   bridgeDeps: Pick<
     ReportBridgeOptions,
     "now" | "diagnostic" | "recoveryPolicy"
@@ -556,9 +573,15 @@ export function hostContractAdapter(
     context: Call,
     fallback: () => Promise<T>,
   ): Promise<T> {
-    const active = reader;
-    if (!active) return await fallback();
-    const result = await active.read({ member, input }, context.signal);
+    const { signal } = context;
+    signal.throwIfAborted();
+    const request = { member, input };
+    const pending = reader
+      ? reader.read(request, signal)
+      : options.digest?.readMember?.(request, signal);
+    if (!pending) return await fallback();
+    const result = await pending;
+    signal.throwIfAborted();
     return result.served ? result.value as T : await fallback();
   }
 
@@ -951,21 +974,20 @@ export function hostContractAdapter(
       return omitUndefined(publication.replay.since(id, position));
     },
     async identities(ids, signal) {
-      const result = await contractResult(
-        adapter.sessions.identities(
-          { ids: ids as readonly SessionID[] },
-          call(signal),
-        ),
+      const input: SessionIdentitiesInput = {
+        ids: ids as readonly SessionID[],
+      };
+      const context = call(signal);
+      const result = await read<SessionIdentitiesResult>(
+        "sessions.identities",
+        input,
+        context,
+        function fallback() {
+          return contractResult(adapter.sessions.identities(input, context));
+        },
       );
-      return result.items.map(function identity(fact) {
-        return omitUndefined({
-          id: fact.id,
-          directory: fact.workspace?.kind === "directory"
-            ? fact.workspace.path ?? ""
-            : "",
-          parentID: fact.parentID,
-        });
-      });
+      context.signal.throwIfAborted();
+      return result.items.map(sessionIdentity);
     },
     async getSession(id, signal, purpose) {
       const result = await contractResult(

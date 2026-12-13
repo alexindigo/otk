@@ -24,7 +24,6 @@ export function sessionDirectory(
       parentID?: string | null;
     }
   >,
-  validate?: Directory["validate"],
 ): Directory {
   return {
     async validate(wanted, signal) {
@@ -32,7 +31,6 @@ export function sessionDirectory(
       const unique = [...new Set(wanted)];
       unique.forEach(ids.decode);
       if (!unique.length) return [];
-      if (validate) return await validate(unique, signal);
       const result: SessionIdentity[] = [];
       // Stock has no batch GET. Serial admission never trusts a cached route.
       for (const id of unique) {

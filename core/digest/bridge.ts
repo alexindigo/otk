@@ -22,7 +22,18 @@ import type {
 import type { SectionObserver } from "../diagnostics.ts";
 import { joinReaderWorker } from "./reader-join.ts";
 import { prepareReaderSetup } from "./reader-setup.ts";
-import type { BackgroundIndexCapability } from "@otk/contract";
+import type {
+  BackgroundIndexCapability,
+  ImagesAttachmentInput,
+  ImagesAttachmentResult,
+  ImagesListInput,
+  ImagesListResult,
+  ReaderReadInput,
+  SessionID,
+  SessionIdentitiesInput,
+  SessionIdentitiesResult,
+} from "@otk/contract";
+import type { ReaderReadResult } from "./reader-generations.ts";
 
 export interface DigestBridgeOptions {
   /** Runtime identity for tracing, never a provider or cache key. */
@@ -722,6 +733,87 @@ export class DigestBridge implements DigestPort {
       (message) =>
         message.t === "retained.list" ? { value: message.items } : undefined,
     );
+  }
+  async readMember(
+    { member, input }: ReaderReadInput,
+    signal: AbortSignal,
+  ): Promise<ReaderReadResult> {
+    signal.throwIfAborted();
+    if (!this.options.background?.reads?.includes(member)) {
+      return { served: false };
+    }
+
+    if (member === "images.list") {
+      const { id, source, before, limit, filter } = input as ImagesListInput;
+      if (source !== "attached" && source !== "tool") {
+        const value: ImagesListResult = {
+          items: [],
+          count: 0,
+          complete: false,
+          unsupported: true,
+        };
+        return { served: true, value };
+      }
+      const { id: _id, items, next, ...summary } = await this.read(
+        member,
+        {
+          id,
+          source: source === "tool" ? "tool" : "attached",
+          before: before && [before.sequence, before.message, before.part],
+          limit,
+          filter,
+        },
+        { owner: crypto.randomUUID(), priority: "user", signal },
+      );
+      signal.throwIfAborted();
+      const value: ImagesListResult = {
+        ...summary,
+        items: items.map(function imageFact({ messageID, partID, ...item }) {
+          return { ...item, message: messageID, part: partID };
+        }),
+        ...(next && {
+          cursor: { sequence: next[0], message: next[1], part: next[2] },
+        }),
+      };
+      return { served: true, value };
+    }
+
+    if (member === "images.attachment") {
+      const { id, ref, maxBytes } = input as ImagesAttachmentInput;
+      const [item] = await this.read(member, {
+        sessionID: id,
+        messageID: ref.message,
+        partID: ref.part,
+        maxBytes,
+      }, { owner: crypto.randomUUID(), priority: "user", signal });
+      signal.throwIfAborted();
+      if (!item) return { served: true, value: {} };
+      const { name, mime, dataBase64 } = item.part;
+      const value: ImagesAttachmentResult = {
+        attachment: { name, mime, dataBase64 },
+      };
+      return { served: true, value };
+    }
+
+    if (member !== "sessions.identities") return { served: false };
+
+    const { ids } = input as SessionIdentitiesInput;
+    const rows = await this.read("identity.batch", { ids: [...ids] }, {
+      owner: `identity:${crypto.randomUUID()}`,
+      priority: "user",
+      signal,
+    });
+    signal.throwIfAborted();
+    const value: SessionIdentitiesResult = {
+      items: rows.map(function identityFact({ id, directory, parentID }) {
+        return {
+          id: id as SessionID,
+          workspace: { kind: "directory", path: directory },
+          ...(parentID !== undefined && { parentID: parentID as SessionID }),
+        };
+      }),
+    };
+    return { served: true, value };
   }
   async read<K extends keyof ProviderReadKinds>(
     kind: K,

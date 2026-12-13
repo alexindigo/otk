@@ -14,7 +14,8 @@ import {
   inlineImageAttachment,
 } from "@otk/harness";
 import type { Info, RawPart } from "./types.ts";
-import type { NativeMessage } from "./messages.ts";
+import type { Messages, NativeMessage } from "./messages.ts";
+import { NativeRequestFailure } from "./client.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 
 function fact(
@@ -112,6 +113,33 @@ export function v1ApiImageAttachment(
       uri: file.url,
     })
     : [];
+}
+
+export async function readV1ImageAttachment(
+  messages: Messages,
+  input: ImageAttachmentInput,
+  attachmentBudget: number,
+  signal: AbortSignal,
+): Promise<HistoryAttachment[]> {
+  signal.throwIfAborted();
+  try {
+    const message = await messages.get(
+      input.sessionID,
+      input.messageID,
+      signal,
+      undefined,
+      attachmentBudget,
+    );
+    signal.throwIfAborted();
+    return v1ApiImageAttachment(message, input);
+  } catch (error) {
+    signal.throwIfAborted();
+    if (
+      error instanceof NativeRequestFailure &&
+      error.code === "resource.missing"
+    ) return [];
+    throw error;
+  }
 }
 
 const data = "CASE WHEN json_valid(p.data) THEN p.data ELSE '{}' END";

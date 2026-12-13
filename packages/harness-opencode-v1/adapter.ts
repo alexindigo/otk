@@ -66,6 +66,7 @@ import { BootstrapDb } from "./db.ts";
 import { terminalFacts, terminalToken } from "./db-hints.ts";
 import { History } from "./history.ts";
 import { imageReads } from "@otk/harness";
+import { readV1ImageAttachment } from "./task-images.ts";
 import { consumeEvents } from "./events.ts";
 import {
   assistantSettled,
@@ -555,14 +556,6 @@ export class OpencodeV1Adapter implements Harness {
           `/session/${encodeURIComponent(ids.decode(id))}`,
           { lane: "interactive", signal },
         ),
-      digest
-        ? (wanted, signal) =>
-          digest.read("identity.batch", { ids: [...wanted] }, {
-            owner: `identity:${crypto.randomUUID()}`,
-            priority: "user",
-            signal,
-          })
-        : undefined,
     );
     const version = () => this.version;
     this.#transcript = new Transcript({
@@ -827,39 +820,34 @@ export class OpencodeV1Adapter implements Harness {
     registry.register("commands", nativeCommands);
     registry.register("history", this.#history);
     if (digest) {
-      const images = imageReads(digest);
-      registry.register("images", images);
+      registry.register("images", imageReads(digest));
+      const messages = this.#messages;
+      const attachmentBudget = cfg.attachments.maxbytes;
       this.images = {
-        async list({ id, source, before, limit, filter }, { signal }) {
+        list(_input, { signal }) {
           signal.throwIfAborted();
-          if (source !== "attached" && source !== "tool") {
-            return { items: [], count: 0, complete: false, unsupported: true };
-          }
-          const { items, next, ...summary } = await images.list({
-            id,
-            source: source === "tool" ? "tool" : "attached",
-            before: before && [before.sequence, before.message, before.part],
-            limit,
-            filter,
-          }, signal);
-          return {
-            ...summary,
-            items: items.map(function fact({ messageID, partID, ...value }) {
-              return { ...value, message: messageID, part: partID };
-            }),
-            cursor: next &&
-              { sequence: next[0], message: next[1], part: next[2] },
-          };
+          // Only the worker can establish the gallery's contents and coverage.
+          return Promise.resolve({
+            items: [],
+            count: 0,
+            complete: false,
+            unsupported: true,
+          });
         },
         async attachment({ id, ref, maxBytes }, { signal }) {
-          const value = await images.attachment({
-            sessionID: id,
-            messageID: ref.message,
-            partID: ref.part,
-            maxBytes,
-          }, signal);
-          if (!value) return {};
-          const { name, mime, dataBase64 } = value;
+          const [item] = await readV1ImageAttachment(
+            messages,
+            {
+              sessionID: id,
+              messageID: ref.message,
+              partID: ref.part,
+              maxBytes,
+            },
+            attachmentBudget,
+            signal,
+          );
+          if (!item) return {};
+          const { name, mime, dataBase64 } = item.part;
           return { attachment: { name, mime, dataBase64 } };
         },
       };
